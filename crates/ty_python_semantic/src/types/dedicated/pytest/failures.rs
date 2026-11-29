@@ -46,6 +46,7 @@ use super::collection::is_pytest_test_file;
 use super::config::{IdOptions, LongStringIds};
 use super::fixtures::{PytestVersion, installed_pytest_version};
 use super::generated::{GENERATE_TESTS_HOOK, HookEffects, class_hook_effects, module_hook_effects};
+use super::markers;
 use super::marks::{self, MarkArguments, MarkReading};
 use super::nodes::{
     CollectionNode, collection_may_be_replaced, module_collection, module_hook_scopes, module_skips,
@@ -69,6 +70,8 @@ pub(super) enum FailureKind {
     Parametrize,
     /// a mark applied to a fixture, which `marked-fixture` reports
     MarkedFixture,
+    /// a mark pytest refuses by its name, which `unknown-mark` reports
+    UnknownMark,
 }
 
 /// an error pytest raises collecting a module, at what it fails
@@ -118,6 +121,7 @@ pub(super) fn module_failures<'db>(
 ) -> ModuleFailures<'db> {
     let mut import = marked_fixtures(db, module);
     import.extend(refused_parameter_sets(db, module));
+    import.extend(refused_marks(db, module));
     import.sort_by_key(|(failure, _)| failure.range.start());
     let mut tests = Vec::new();
     for node_tests in &module_collection(db, module).nodes {
@@ -1224,6 +1228,41 @@ fn refused_parameter_sets<'db>(
                 }
             }
         }
+    }
+    failures
+}
+
+/// the errors pytest raises as the test module `module` is imported, of each mark importing it
+/// certainly makes that pytest refuses by its name (see [`super::markers`])
+fn refused_marks<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<(Failure<'db>, bool)> {
+    if !is_pytest_test_file(db, module) {
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    let mut imported_once_configured = None;
+    for mark in markers::made_marks(db, module) {
+        if !mark.certain {
+            continue;
+        }
+        let Some(message) = markers::refusal(db, module, &mark.name) else {
+            continue;
+        };
+        if !*imported_once_configured
+            .get_or_insert_with(|| markers::imported_once_configured(db, module))
+        {
+            return Vec::new();
+        }
+        failures.push((
+            Failure {
+                file: module,
+                range: mark.range,
+                message: message.into_boxed_str(),
+                kind: FailureKind::UnknownMark,
+                at_import: true,
+                group: None,
+            },
+            true,
+        ));
     }
     failures
 }

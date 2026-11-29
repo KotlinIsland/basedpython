@@ -52,7 +52,7 @@
 //! whichever of the two hooks runs first, the test receives the awaited value, so anyio neither
 //! stops pytest-asyncio's fixtures from being known nor changes what they provide
 
-use ruff_db::files::{directory_listing, system_path_to_file};
+use ruff_db::files::{File, directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast as ast;
@@ -72,7 +72,7 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_ma
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
     AsyncioMode, AsyncioOptions, ConfiguredControls, IdOptions, ImportMode, IssuedWarning,
-    PluginArgument, PytestConfiguration, project_root, pytest_configurations,
+    MarkerOptions, PluginArgument, PytestConfiguration, project_root, pytest_configurations,
 };
 use super::fixtures::{end_of_scope_definition, is_unresolved_import};
 use super::generated::{GENERATE_TESTS_HOOK, GeneratedArguments, module_generated_arguments};
@@ -133,6 +133,16 @@ pub(super) struct SessionPlugins<'db> {
     /// whether only a pytest older than 9.0 runs the session, under configuration it finds past
     /// native toml configuration
     before_pytest_9: bool,
+    /// what the configuration says of the marks pytest refuses, `None` when it cannot be read
+    marks: Option<ConfiguredMarks>,
+}
+
+/// what a session's configuration says of the marks pytest refuses as a test module is imported
+#[derive(Debug, Clone, Default, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct ConfiguredMarks {
+    /// the configuration file, which the lines of its `markers` are written in
+    pub(super) file: Option<File>,
+    pub(super) options: MarkerOptions,
 }
 
 /// what the `pytest_pycollect_makeitem` hooks of a session's plugins may do to the fixtures a test
@@ -327,6 +337,11 @@ impl<'db> SessionPlugins<'db> {
         self.before_pytest_9
     }
 
+    /// what the configuration says of the marks pytest refuses, `None` when it cannot be read
+    pub(super) fn marks(&self) -> Option<&ConfiguredMarks> {
+        self.marks.as_ref()
+    }
+
     /// the module of every registered plugin
     pub(super) fn files(&self, db: &'db dyn Db) -> impl Iterator<Item = ProgramFile<'db>> {
         self.groups
@@ -501,6 +516,14 @@ fn session<'db>(
 
     let mut plugins = session.finish(configuration.asyncio_mode.mode());
     plugins.before_pytest_9 = configuration.before_pytest_9;
+    plugins.marks = match (&configuration.controls, configuration.options) {
+        (_, Some(options)) => Some(ConfiguredMarks {
+            file: configuration.file,
+            options: options.markers.clone(),
+        }),
+        (ConfiguredControls::Unreadable, None) => None,
+        (_, None) => Some(ConfiguredMarks::default()),
+    };
     plugins.ids = match (&configuration.controls, configuration.options) {
         (_, Some(options)) => Some(options.ids.clone()),
         (ConfiguredControls::Unreadable, None) => None,
@@ -1220,6 +1243,7 @@ impl<'db> Session<'db> {
             asyncio_stops: AsyncioStops::default(),
             ids: Some(IdOptions::default()),
             before_pytest_9: false,
+            marks: None,
         }
     }
 }

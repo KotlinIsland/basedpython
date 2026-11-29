@@ -49,6 +49,7 @@ mod module_rename;
 mod on_type_formatting;
 mod override_members;
 mod pasted_imports;
+mod pytest_markers;
 #[cfg(test)]
 mod pytest_test_discovery;
 mod refactor;

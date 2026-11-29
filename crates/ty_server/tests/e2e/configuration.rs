@@ -240,7 +240,7 @@ fn invalid_include_pattern_preserves_rules_and_diagnostics() -> Result<()> {
           "severity": 2,
           "code": "unknown-rule",
           "source": "ty",
-          "message": "Unknown rule `unknown-rule`. Did you mean `unknown-argument`?"
+          "message": "Unknown rule `unknown-rule`. Did you mean `unknown-mark`?"
         }
       ]
     }

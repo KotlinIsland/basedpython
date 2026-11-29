@@ -14,6 +14,7 @@
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
+use ruff_text_size::{TextRange, TextSize};
 use rustc_hash::FxHashMap;
 use ty_python_core::Program;
 
@@ -37,6 +38,8 @@ pub(super) struct PytestConfiguration<'db> {
     /// the directory holding the configuration file, `None` when no file holds pytest
     /// configuration. pytest loads no `conftest.py` above it
     pub(super) directory: Option<SystemPathBuf>,
+    /// the configuration file, `None` when no file holds pytest configuration
+    pub(super) file: Option<File>,
     pub(super) controls: ConfiguredControls<'db>,
     pub(super) asyncio_mode: ConfiguredAsyncioMode,
     /// the options that decide what pytest collects, `None` when no configuration file gives any
@@ -51,6 +54,7 @@ impl PytestConfiguration<'_> {
     pub(super) fn default() -> Self {
         Self {
             directory: None,
+            file: None,
             controls: ConfiguredControls::Default,
             asyncio_mode: ConfiguredAsyncioMode::default(),
             options: None,
@@ -116,6 +120,7 @@ pub(super) fn pytest_configurations<'db>(
             };
             configurations.push(PytestConfiguration {
                 directory: Some(base.to_path_buf()),
+                file: Some(file),
                 controls,
                 asyncio_mode,
                 options,
@@ -155,6 +160,7 @@ pub(super) fn pytest_configurations<'db>(
         {
             configurations.push(PytestConfiguration {
                 directory: Some(pyproject),
+                file: None,
                 controls: ConfiguredControls::Default,
                 asyncio_mode: ConfiguredAsyncioMode::default(),
                 options: None,
@@ -242,19 +248,22 @@ enum ConfigFile {
 }
 
 impl ConfigFile {
-    /// the configuration, with the options that decide the ids of parametrized cases and those
-    /// pytest-asyncio's `pytest_configure` reads read through `scalar`, and its warning filters
-    /// through `lines`, which reads an option of type `linelist`
+    /// the configuration, with the options that decide the ids of parametrized cases, those
+    /// pytest-asyncio's `pytest_configure` reads and those that decide which marks pytest refuses
+    /// read through `scalar`, its warning filters through `lines`, which reads an option of type
+    /// `linelist`, and the lines of its `markers` option, `Err` for a value pytest refuses
     fn with_scalar_options(
         mut self,
         addopts: &[String],
         scalar: &WrittenScalar<'_>,
         lines: &WrittenOption<'_>,
+        markers: Result<Option<Vec<MarkerLine>>, ()>,
     ) -> Self {
         if let Self::Readable { options, .. } = &mut self {
             let read = read_addopts(addopts);
-            options.ids = IdOptions::read(addopts, &read.overrides, scalar);
+            options.ids = IdOptions::read(&read.overrides, scalar);
             options.asyncio = AsyncioOptions::read(&read, scalar, lines);
+            options.markers = MarkerOptions::read(&read, scalar, markers);
         }
         self
     }
@@ -317,6 +326,8 @@ pub(super) struct ConfiguredOptions {
     pub(super) ids: IdOptions,
     /// the options pytest-asyncio's `pytest_configure` reads, and the warning filters
     pub(super) asyncio: AsyncioOptions,
+    /// the options that decide which marks pytest refuses
+    pub(super) markers: MarkerOptions,
 }
 
 impl ConfiguredOptions {
@@ -343,6 +354,7 @@ impl ConfiguredOptions {
             usefixtures: option("usefixtures")?,
             ids: IdOptions::default(),
             asyncio: AsyncioOptions::default(),
+            markers: MarkerOptions::default(),
         })
     }
 }
@@ -459,16 +471,10 @@ pub(super) enum LongStringIds {
 }
 
 impl IdOptions {
-    fn read(addopts: &[String], overrides: &[Adopt], scalar: &WrittenScalar<'_>) -> Self {
-        let mut strict = ScalarOption::read("strict", overrides, scalar);
-        // `--strict` sets the `strict` option, as `-o strict=true` does
-        if addopts
-            .iter()
-            .take_while(|argument| *argument != "--")
-            .any(|argument| argument == "--strict")
-        {
-            strict.overridden = true;
-        }
+    /// the options as `scalar` reads them, with the arguments of `addopts` that may override them,
+    /// among which `--strict` sets the `strict` option, as `-o strict=true` does
+    fn read(overrides: &[Adopt], scalar: &WrittenScalar<'_>) -> Self {
+        let strict = ScalarOption::read("strict", overrides, scalar);
         Self {
             escaping_disabled: ScalarOption::read(
                 "disable_test_id_escaping_and_forfeit_all_rights_to_community_support",
@@ -616,6 +622,147 @@ impl AsyncioOptions {
             || self.default_test_loop_scope.string().map_or(true, |scope| {
                 scope.is_some_and(|scope| !LOOP_SCOPES.contains(&scope))
             })
+    }
+}
+
+/// the option of pytest's configuration holding the markers it registers
+const MARKERS_OPTION: &str = "markers";
+
+/// a line of the `markers` option, which registers a marker
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct MarkerLine {
+    pub(super) text: Box<str>,
+    /// where the configuration file writes it, `None` when an `-o` of `addopts` gives it
+    pub(super) range: Option<TextRange>,
+}
+
+/// whether pytest refuses a mark no marker is registered for, as `MarkGenerator.__getattr__`
+/// reads it
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum MarkStrictness {
+    /// it refuses one, by the option that has it refuse it
+    Strict(&'static str),
+    /// it warns of one
+    Lenient,
+    /// which it does is not known
+    Unknown,
+}
+
+/// the options that decide which marks pytest refuses as a test module is imported: the markers
+/// the configuration registers, and whether pytest refuses a mark no marker is registered for
+///
+/// before 9.0 pytest refuses one under `--strict-markers` or `--strict`, options of the command
+/// line alone. from 9.0 it reads the `strict_markers` option, which falls back to `strict`, and the
+/// two flags set them as an `-o` does. 9.0 applies neither an `-o` of `addopts` nor those flags
+/// there, which 9.1 does
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+pub(super) struct MarkerOptions {
+    /// the lines the file gives `markers`, `None` when pytest refuses its value
+    lines: Option<Box<[MarkerLine]>>,
+    strict_markers: ScalarOption,
+    strict: ScalarOption,
+    /// the arguments of `addopts` that may override `markers`, `strict_markers` or `strict`, in
+    /// order, `--strict-markers` and `--strict` among them
+    overrides: Box<[Adopt]>,
+    /// the flag of `addopts` that has a pytest older than 9.0 refuse the mark
+    strict_flag: Option<&'static str>,
+    /// whether `addopts` gives `--confcutdir`, which may have pytest load `conftest.py` files
+    /// above the configuration's directory
+    pub(super) confcutdir: bool,
+}
+
+impl Default for MarkerOptions {
+    /// the options of a configuration that gives none of them
+    fn default() -> Self {
+        Self {
+            lines: Some(Box::default()),
+            strict_markers: ScalarOption::default(),
+            strict: ScalarOption::default(),
+            overrides: Box::default(),
+            strict_flag: None,
+            confcutdir: false,
+        }
+    }
+}
+
+impl MarkerOptions {
+    fn read(
+        read: &ReadAddopts,
+        scalar: &WrittenScalar<'_>,
+        lines: Result<Option<Vec<MarkerLine>>, ()>,
+    ) -> Self {
+        Self {
+            lines: match lines {
+                Ok(lines) => Some(lines.unwrap_or_default().into_boxed_slice()),
+                Err(()) => None,
+            },
+            strict_markers: ScalarOption::read("strict_markers", &[], scalar),
+            strict: ScalarOption::read("strict", &[], scalar),
+            overrides: read
+                .overrides
+                .iter()
+                .filter(|adopt| {
+                    adopt.may_override(MARKERS_OPTION)
+                        || adopt.may_override("strict_markers")
+                        || adopt.may_override("strict")
+                })
+                .cloned()
+                .collect(),
+            strict_flag: read.strict_flag,
+            confcutdir: read.confcutdir,
+        }
+    }
+
+    /// the lines of `markers` under a pytest that does or does not apply the `-o` arguments of
+    /// `addopts` (`applies_overrides`), `None` when they are not known
+    pub(super) fn lines(&self, applies_overrides: bool) -> Option<Vec<MarkerLine>> {
+        if applies_overrides
+            && let Some(overridden) = last_override(&self.overrides, MARKERS_OPTION).ok()?
+        {
+            return Some(
+                linelist(&overridden)
+                    .into_iter()
+                    .map(|text| MarkerLine {
+                        text: text.into_boxed_str(),
+                        range: None,
+                    })
+                    .collect(),
+            );
+        }
+        self.lines.as_deref().map(<[MarkerLine]>::to_vec)
+    }
+
+    /// whether pytest refuses a mark no marker is registered for, under a pytest of 9.0 or later
+    /// (`since_9`) that does or does not apply the `-o` arguments of `addopts`
+    /// (`applies_overrides`)
+    pub(super) fn strictness(&self, since_9: bool, applies_overrides: bool) -> MarkStrictness {
+        if !since_9 {
+            return self
+                .strict_flag
+                .map_or(MarkStrictness::Lenient, MarkStrictness::Strict);
+        }
+        let boolean = |name: &str, written: &ScalarOption| -> Result<Option<bool>, ()> {
+            if applies_overrides && let Some(overridden) = last_override(&self.overrides, name)? {
+                return ScalarOption {
+                    written: Some(Scalar::Text(overridden.into_boxed_str())),
+                    ..ScalarOption::default()
+                }
+                .boolean();
+            }
+            written.boolean()
+        };
+        let decided = match boolean("strict_markers", &self.strict_markers) {
+            Ok(Some(strict)) => Ok((strict, "strict_markers")),
+            Ok(None) => {
+                boolean("strict", &self.strict).map(|strict| (strict == Some(true), "strict"))
+            }
+            Err(()) => Err(()),
+        };
+        match decided {
+            Ok((true, option)) => MarkStrictness::Strict(option),
+            Ok((false, _)) => MarkStrictness::Lenient,
+            Err(()) => MarkStrictness::Unknown,
+        }
     }
 }
 
@@ -981,6 +1128,10 @@ struct ReadAddopts {
     overrides: Vec<Adopt>,
     /// the values of the `-W` arguments, in order, `None` when one is given no value
     warning_filters: Option<Vec<String>>,
+    /// the last of `--strict-markers` and `--strict`
+    strict_flag: Option<&'static str>,
+    /// whether it gives `--confcutdir`
+    confcutdir: bool,
 }
 
 /// an argument of `addopts` that may override an option of the configuration with `-o`
@@ -1035,6 +1186,8 @@ fn read_addopts(addopts: &[String]) -> ReadAddopts {
         asyncio_mode: None,
         overrides: Vec::new(),
         warning_filters: Some(Vec::new()),
+        strict_flag: None,
+        confcutdir: false,
     };
     let mut arguments = addopts.iter().peekable();
     while let Some(argument) = arguments.next() {
@@ -1045,8 +1198,23 @@ fn read_addopts(addopts: &[String]) -> ReadAddopts {
                 .map(str::to_owned)
                 .or_else(|| arguments.next_if(|value| !value.starts_with('-')).cloned())
         };
+        if argument == "--confcutdir" || argument.starts_with("--confcutdir=") {
+            read.confcutdir = true;
+        }
         let value = if argument == "--" {
             break;
+        } else if let Some((flag, option)) = [
+            ("--strict-markers", "strict_markers"),
+            ("--strict", "strict"),
+        ]
+        .into_iter()
+        .find(|(flag, _)| argument == flag)
+        {
+            // from 9.0 each sets its option as an `-o` does
+            read.strict_flag = Some(flag);
+            read.overrides
+                .push(Adopt::Override(Box::from(option), Box::from("true")));
+            continue;
         } else if argument == "--asyncio-mode" || argument.starts_with("--asyncio-mode=") {
             let value = value_of(argument.strip_prefix("--asyncio-mode="));
             read.asyncio_mode = Some(value.map_or(AsyncioMode::Unknown, |value| {
@@ -1442,26 +1610,39 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
     let names_django_settings = section.contains_key(DJANGO_SETTINGS_OPTION);
     let asyncio_mode = section
         .get(ASYNCIO_MODE_OPTION)
-        .map(|mode| AsyncioMode::from_value(mode));
+        .map(|mode| AsyncioMode::from_value(&mode.text));
     // an ini value of a list option is split as `shlex.split` does
     let written = |name: &str| {
         section
             .get(name)
-            .map(|value| shell_split(value).ok_or(()))
+            .map(|value| shell_split(&value.text).ok_or(()))
             .transpose()
     };
     let scalar = |name: &str| {
         Ok(section
             .get(name)
-            .map(|value| Scalar::Text(value.as_str().into())))
+            .map(|value| Scalar::Text(value.text.as_str().into())))
     };
     // an ini value of a `linelist` option is split at its lines
-    let lines = |name: &str| Ok(section.get(name).map(|value| linelist(value)));
+    let lines = |name: &str| Ok(section.get(name).map(|value| linelist(&value.text)));
+    let markers = || {
+        Ok(section.get(MARKERS_OPTION).map(|value| {
+            value
+                .lines
+                .iter()
+                .filter(|(line, _)| !line.is_empty())
+                .map(|(line, range)| MarkerLine {
+                    text: Box::from(*line),
+                    range: Some(*range),
+                })
+                .collect()
+        }))
+    };
     let Some(addopts) = section.get("addopts") else {
         return ConfigFile::readable(&[], asyncio_mode, false, names_django_settings, &written)
-            .with_scalar_options(&[], &scalar, &lines);
+            .with_scalar_options(&[], &scalar, &lines, markers());
     };
-    shell_split(addopts).map_or(ConfigFile::Unreadable, |addopts| {
+    shell_split(&addopts.text).map_or(ConfigFile::Unreadable, |addopts| {
         ConfigFile::readable(
             &addopts,
             asyncio_mode,
@@ -1469,8 +1650,127 @@ fn ini_section(text: &str, section: &str) -> ConfigFile {
             names_django_settings,
             &written,
         )
-        .with_scalar_options(&addopts, &scalar, &lines)
+        .with_scalar_options(&addopts, &scalar, &lines, markers())
     })
+}
+
+/// where a value of a toml document is written: each element of an array, or else the whole value
+enum TomlValueRanges {
+    Elements(Vec<TextRange>),
+    Whole(TextRange),
+}
+
+/// where the value at `path` of the toml document `text` is written, `None` where it is not found
+fn toml_value_ranges(text: &str, path: &[&str]) -> Option<TomlValueRanges> {
+    fn entry<'a, 'i>(
+        table: &'a toml::de::DeTable<'i>,
+        key: &str,
+    ) -> Option<&'a toml::Spanned<toml::de::DeValue<'i>>> {
+        table
+            .iter()
+            .find(|(name, _)| name.get_ref().as_ref() == key)
+            .map(|(_, value)| value)
+    }
+    fn range(span: std::ops::Range<usize>) -> Option<TextRange> {
+        Some(TextRange::new(
+            TextSize::try_from(span.start).ok()?,
+            TextSize::try_from(span.end).ok()?,
+        ))
+    }
+    let document = toml::de::DeTable::parse(text).ok()?;
+    let (last, tables) = path.split_last()?;
+    let mut table = document.get_ref();
+    for key in tables {
+        let toml::de::DeValue::Table(inner) = entry(table, key)?.get_ref() else {
+            return None;
+        };
+        table = inner;
+    }
+    let value = entry(table, last)?;
+    Some(match value.get_ref() {
+        toml::de::DeValue::Array(elements) => TomlValueRanges::Elements(
+            elements
+                .iter()
+                .map(|element| range(element.span()))
+                .collect::<Option<_>>()?,
+        ),
+        _ => TomlValueRanges::Whole(range(value.span())?),
+    })
+}
+
+/// the lines of the `markers` option at `path` of the toml document `text`, which `lines` reads,
+/// each where it is written: the element of an array that gives it, or the string that holds it
+fn toml_marker_lines(
+    text: &str,
+    path: &[&str],
+    lines: Result<Option<Vec<String>>, ()>,
+) -> Result<Option<Vec<MarkerLine>>, ()> {
+    let Some(lines) = lines? else {
+        return Ok(None);
+    };
+    let ranges = toml_value_ranges(text, path);
+    // where each line of a string is written in it, read off the lines of its source in order,
+    // which give a line as it is where no escape is written in it
+    let mut source_lines = match &ranges {
+        Some(TomlValueRanges::Whole(range)) => source_line_ranges(text, *range),
+        _ => Vec::new(),
+    }
+    .into_iter();
+    Ok(Some(
+        lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let range = match &ranges {
+                    Some(TomlValueRanges::Elements(elements)) => elements.get(index).copied(),
+                    Some(TomlValueRanges::Whole(whole)) => Some(
+                        source_lines
+                            .clone()
+                            .position(|range| &text[range] == line.as_str())
+                            .and_then(|position| source_lines.nth(position))
+                            .unwrap_or(*whole),
+                    ),
+                    None => None,
+                };
+                MarkerLine {
+                    text: line.into_boxed_str(),
+                    range,
+                }
+            })
+            .collect(),
+    ))
+}
+
+/// the stripped lines of the source of the string `text` writes at `range`, each where it is
+/// written, its quotes left out
+fn source_line_ranges(text: &str, range: TextRange) -> Vec<TextRange> {
+    let Some(source) = text.get(range.to_std_range()) else {
+        return Vec::new();
+    };
+    let quotes = if source.starts_with("\"\"\"") || source.starts_with("'''") {
+        3
+    } else {
+        1
+    };
+    let Some(body) = source.get(quotes..source.len().saturating_sub(quotes)) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut offset = range.start().to_usize() + quotes;
+    for line in body.split('\n') {
+        let stripped = line.trim();
+        if !stripped.is_empty() {
+            let start = offset + (line.len() - line.trim_start().len());
+            if let (Ok(start), Ok(length)) = (
+                TextSize::try_from(start),
+                TextSize::try_from(stripped.len()),
+            ) {
+                ranges.push(TextRange::at(start, length));
+            }
+        }
+        offset += line.len() + 1;
+    }
+    ranges
 }
 
 /// the configuration of a `pytest.toml`, which is pytest's even when it holds none
@@ -1479,7 +1779,7 @@ fn pytest_toml(text: &str) -> ConfigFile {
         return ConfigFile::Unreadable;
     };
     match document.get("pytest") {
-        Some(toml::Value::Table(options)) => native_toml_options(options),
+        Some(toml::Value::Table(options)) => native_toml_options(text, &["pytest"], options),
         Some(_) => ConfigFile::Unreadable,
         // pytest refuses options written outside any table
         None if document.values().any(|value| !value.is_table()) => ConfigFile::Unreadable,
@@ -1541,17 +1841,27 @@ fn pyproject_toml(text: &str) -> ConfigFile {
                     options.contains_key(DJANGO_SETTINGS_OPTION),
                     &written,
                 )
-                .with_scalar_options(&addopts, &scalar, &lines)
+                .with_scalar_options(
+                    &addopts,
+                    &scalar,
+                    &lines,
+                    toml_marker_lines(
+                        text,
+                        &["tool", "pytest", "ini_options", MARKERS_OPTION],
+                        lines(MARKERS_OPTION),
+                    ),
+                )
             })
         }
         Some(_) => ConfigFile::Unreadable,
-        None if has_native_options => native_toml_options(options),
+        None if has_native_options => native_toml_options(text, &["tool", "pytest"], options),
         None => ConfigFile::NoPytestConfiguration,
     }
 }
 
-/// options read in pytest's toml mode, where `addopts` is a list of strings and nothing else
-fn native_toml_options(options: &toml::Table) -> ConfigFile {
+/// options read in pytest's toml mode, where `addopts` is a list of strings and nothing else, from
+/// the table at `path` of the document `text`
+fn native_toml_options(text: &str, path: &[&str], options: &toml::Table) -> ConfigFile {
     let addopts = match options.get("addopts") {
         None => Some(Vec::new()),
         Some(toml::Value::Array(addopts)) => string_array(addopts),
@@ -1577,7 +1887,16 @@ fn native_toml_options(options: &toml::Table) -> ConfigFile {
             options.contains_key(DJANGO_SETTINGS_OPTION),
             &written,
         )
-        .with_scalar_options(&addopts, &scalar, &written)
+        .with_scalar_options(
+            &addopts,
+            &scalar,
+            &written,
+            toml_marker_lines(
+                text,
+                &[path, &[MARKERS_OPTION]].concat(),
+                written(MARKERS_OPTION),
+            ),
+        )
     })
 }
 
@@ -1607,28 +1926,48 @@ fn string_array(values: &[toml::Value]) -> Option<Vec<String>> {
         .collect()
 }
 
-type IniSections<'a> = FxHashMap<&'a str, FxHashMap<&'a str, String>>;
+type IniSections<'a> = FxHashMap<&'a str, FxHashMap<&'a str, IniValue<'a>>>;
+
+/// a value of an ini file: its lines, joined, and where each is written
+#[derive(Debug)]
+struct IniValue<'a> {
+    text: String,
+    lines: Vec<(&'a str, TextRange)>,
+}
 
 fn finish_ini_value<'a>(
     sections: &mut IniSections<'a>,
     section: Option<&'a str>,
-    value: Option<(&'a str, Vec<&'a str>)>,
+    value: Option<(&'a str, Vec<(&'a str, TextRange)>)>,
 ) {
     if let (Some(section), Some((name, lines))) = (section, value) {
+        let text = lines
+            .iter()
+            .map(|(line, _)| *line)
+            .collect::<Vec<_>>()
+            .join("\n");
         sections
             .entry(section)
             .or_default()
-            .insert(name, lines.join("\n"));
+            .insert(name, IniValue { text, lines });
     }
 }
 
 /// the sections of an ini file, read as `iniconfig` reads it without stripping inline comments,
 /// or `None` where `iniconfig` raises a parse error
-fn parse_ini(text: &str) -> Option<IniSections<'_>> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+fn parse_ini(original: &str) -> Option<IniSections<'_>> {
+    let text = original.strip_prefix('\u{feff}').unwrap_or(original);
+    // where `part`, a slice of the file's text, is written in it
+    let range_of = |part: &str| {
+        let start = part.as_ptr() as usize - original.as_ptr() as usize;
+        Some(TextRange::at(
+            TextSize::try_from(start).ok()?,
+            TextSize::try_from(part.len()).ok()?,
+        ))
+    };
     let mut sections = IniSections::default();
     let mut section: Option<&str> = None;
-    let mut value: Option<(&str, Vec<&str>)> = None;
+    let mut value: Option<(&str, Vec<(&str, TextRange)>)> = None;
 
     for line in text.lines() {
         if line.trim_start().starts_with(['#', ';']) {
@@ -1654,9 +1993,11 @@ fn parse_ini(text: &str) -> Option<IniSections<'_>> {
                 continue;
             }
             // a line opening with `[` that is not a header continues a value
-            value.as_mut()?.1.push(line.trim());
+            let part = line.trim();
+            value.as_mut()?.1.push((part, range_of(part)?));
         } else if line.starts_with(char::is_whitespace) {
-            value.as_mut()?.1.push(line.trim());
+            let part = line.trim();
+            value.as_mut()?.1.push((part, range_of(part)?));
         } else {
             let (name, data) = match line.split_once('=') {
                 Some((name, data)) if !name.contains(':') => (name, data),
@@ -1677,7 +2018,7 @@ fn parse_ini(text: &str) -> Option<IniSections<'_>> {
                 if data.is_empty() {
                     Vec::new()
                 } else {
-                    vec![data]
+                    vec![(data, range_of(data)?)]
                 },
             ));
         }
@@ -1749,8 +2090,8 @@ fn shell_split(text: &str) -> Option<Vec<String>> {
 mod tests {
     use super::{
         AsyncioMode, ConfigFile, ConfiguredOptions, ImportMode, IssuedWarning, ListOption,
-        PluginArgument, PluginControls, WarningFilters, ini_section, parse_ini, pyproject_toml,
-        pytest_toml, shell_split,
+        MarkStrictness, PluginArgument, PluginControls, WarningFilters, ini_section, parse_ini,
+        pyproject_toml, pytest_toml, shell_split,
     };
 
     /// whether the filters of `filterwarnings`, then of `-W`, may make an error of a
@@ -1894,8 +2235,8 @@ mod tests {
         )
         .unwrap();
         let pytest = &sections["pytest"];
-        assert_eq!(pytest["addopts"], "-p no:django\n-q");
-        assert_eq!(pytest["other"], "x ; kept");
+        assert_eq!(pytest["addopts"].text, "-p no:django\n-q");
+        assert_eq!(pytest["other"].text, "x ; kept");
 
         assert!(
             parse_ini("addopts = -q").is_none(),
@@ -2172,6 +2513,146 @@ mod tests {
         assert_eq!(
             values(&read("-dopython_classes=Suite").python_classes).as_deref(),
             Some("Check")
+        );
+    }
+
+    /// each line of `markers` under a pytest that does or does not apply the `-o` arguments of
+    /// `addopts`, with the text of `text` it is written at
+    fn marker_lines(
+        text: &str,
+        config: &ConfigFile,
+        applies: bool,
+    ) -> Option<Vec<(String, Option<String>)>> {
+        Some(
+            options(config)
+                .markers
+                .lines(applies)?
+                .into_iter()
+                .map(|line| {
+                    let written = line.range.map(|range| text[range].to_owned());
+                    (line.text.into_string(), written)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn reads_the_markers_and_where_they_are_written() {
+        let ini = "[pytest]\nmarkers =\n    slow: tests that take long\n    network\n";
+        assert_eq!(
+            marker_lines(ini, &ini_section(ini, "pytest"), true),
+            Some(vec![
+                (
+                    "slow: tests that take long".to_owned(),
+                    Some("slow: tests that take long".to_owned())
+                ),
+                ("network".to_owned(), Some("network".to_owned())),
+            ])
+        );
+
+        let array = "[tool.pytest.ini_options]\nmarkers = [\"slow: long\", \"network\"]\n";
+        assert_eq!(
+            marker_lines(array, &pyproject_toml(array), true),
+            Some(vec![
+                ("slow: long".to_owned(), Some("\"slow: long\"".to_owned())),
+                ("network".to_owned(), Some("\"network\"".to_owned())),
+            ])
+        );
+
+        // each line of a string is where it is written in the string, or the whole string where
+        // an escape is written in it
+        let string = "[tool.pytest.ini_options]\nmarkers = \"\"\"\nslow: long\n  network\ntab\\tbed\n\"\"\"\n";
+        assert_eq!(
+            marker_lines(string, &pyproject_toml(string), true),
+            Some(vec![
+                ("slow: long".to_owned(), Some("slow: long".to_owned())),
+                ("network".to_owned(), Some("network".to_owned())),
+                (
+                    "tab\tbed".to_owned(),
+                    Some("\"\"\"\nslow: long\n  network\ntab\\tbed\n\"\"\"".to_owned())
+                ),
+            ])
+        );
+
+        let native = "[pytest]\nmarkers = [\"slow: long\"]\n";
+        assert_eq!(
+            marker_lines(native, &pytest_toml(native), true),
+            Some(vec![(
+                "slow: long".to_owned(),
+                Some("\"slow: long\"".to_owned())
+            )])
+        );
+
+        // an `-o` of `addopts` gives the lines in place of the file's, where it applies
+        let overridden = "[pytest]\naddopts = -o \"markers=fast: quick\"\nmarkers = slow: long\n";
+        let config = ini_section(overridden, "pytest");
+        assert_eq!(
+            marker_lines(overridden, &config, true),
+            Some(vec![("fast: quick".to_owned(), None)])
+        );
+        assert_eq!(
+            marker_lines(overridden, &config, false),
+            Some(vec![(
+                "slow: long".to_owned(),
+                Some("slow: long".to_owned())
+            )])
+        );
+    }
+
+    #[test]
+    fn reads_whether_an_unregistered_mark_is_refused() {
+        let strictness = |text: &str, since_9: bool, applies: bool| {
+            options(&ini_section(text, "pytest"))
+                .markers
+                .strictness(since_9, applies)
+        };
+        // before 9.0 only the flags decide
+        assert_eq!(
+            strictness("[pytest]\nstrict_markers = true\n", false, false),
+            MarkStrictness::Lenient
+        );
+        assert_eq!(
+            strictness("[pytest]\naddopts = --strict\n", false, false),
+            MarkStrictness::Strict("--strict")
+        );
+        // from 9.0 the options do, `strict_markers` over `strict`
+        assert_eq!(
+            strictness("[pytest]\nstrict = true\n", true, false),
+            MarkStrictness::Strict("strict")
+        );
+        assert_eq!(
+            strictness(
+                "[pytest]\nstrict = true\nstrict_markers = false\n",
+                true,
+                true
+            ),
+            MarkStrictness::Lenient
+        );
+        assert_eq!(
+            strictness("[pytest]\nstrict_markers = maybe\n", true, true),
+            MarkStrictness::Unknown
+        );
+        // the flags of `addopts` set them only where its overrides apply
+        assert_eq!(
+            strictness("[pytest]\naddopts = --strict-markers\n", true, false),
+            MarkStrictness::Lenient
+        );
+        assert_eq!(
+            strictness("[pytest]\naddopts = --strict-markers\n", true, true),
+            MarkStrictness::Strict("strict_markers")
+        );
+        assert_eq!(
+            strictness(
+                "[pytest]\nstrict_markers = true\naddopts = -o strict_markers=false\n",
+                true,
+                true
+            ),
+            MarkStrictness::Lenient
+        );
+        // an override pytest refuses leaves it unknown
+        assert_eq!(
+            strictness("[pytest]\naddopts = -o strict_markers\n", true, true),
+            MarkStrictness::Unknown
         );
     }
 }

@@ -13432,6 +13432,5163 @@ def above() -> int:
     return 1
 ```
 
+## A mark pytest refuses by its name
+
+A mark is any attribute of `pytest.mark`, which `MarkGenerator.__getattr__` makes a mark of. Once
+pytest is configured, before it imports a test module, it refuses a mark no marker is registered for
+under strict markers, which fails the import, so pytest collects none of the module's tests.
+
+### Under strict markers
+
+The markers are pytest's own, which its plugins register as they are configured, those of the
+`markers` option, and those the hooks of the plugins and `conftest.py` files a run may load
+register:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("skipping",)
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+
+class PytestPluginManager:
+    def pytest_configure(self, config: Config) -> None:
+        config.addinivalue_line("markers", "tryfirst: call the hook first")
+```
+
+`/.venv/<path-to-site-packages>/_pytest/skipping.py`:
+
+```py
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None:
+    config.addinivalue_line("markers", "skip(reason=None): skip the test")
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+strict_markers = true
+markers = ["slow: tests that take long"]
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("markers", "network: tests that reach the network")
+```
+
+`test_registered.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slow
+def test_slow() -> None: ...
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+
+# ok
+@pytest.mark.skip
+def test_skipped() -> None: ...
+
+# ok
+@pytest.mark.tryfirst
+def test_first() -> None: ...
+```
+
+`test_unregistered.py`:
+
+```py
+import pytest
+
+# snapshot
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+```snapshot
+error[unknown-mark]: `slo` is not a registered marker, which `strict_markers` refuses
+ --> src/test_unregistered.py:4:14
+  |
+4 | @pytest.mark.slo
+  |              ^^^
+```
+
+A mark is refused wherever importing the module makes it: a mark a variable holds, `pytestmark`, a
+class's decorator, or a method's:
+
+`test_made.py`:
+
+```py
+from pytest import mark
+
+# error: [unknown-mark] "`held` is not a registered marker, which `strict_markers` refuses"
+held = mark.held
+
+# error: [unknown-mark] "`module_wide` is not a registered marker, which `strict_markers` refuses"
+pytestmark = [mark.module_wide]
+
+# error: [unknown-mark] "`on_class` is not a registered marker, which `strict_markers` refuses"
+@mark.on_class
+class TestGrouped:
+    # error: [unknown-mark] "`on_method` is not a registered marker, which `strict_markers` refuses"
+    @mark.on_method
+    def test_method(self) -> None: ...
+```
+
+A mark made only once the module is imported, or that only some imports make, is not reported:
+
+`test_not_at_import.py`:
+
+```py
+import sys
+
+import pytest
+
+def test_body() -> None:
+    # ok
+    pytest.mark.in_body
+
+if sys.platform == "linux":
+    # ok
+    @pytest.mark.on_linux
+    def test_linux() -> None: ...
+```
+
+A misspelling of `parametrize` is refused whatever the options say, and so is a name that starts
+with `_`, which `MarkGenerator` refuses before anything else:
+
+`test_misspelled.py`:
+
+```py
+import pytest
+
+# error: [unknown-mark] "`parameterize` is not a registered marker, and pytest takes it for a misspelling of `parametrize`"
+@pytest.mark.parameterize
+def test_misspelled() -> None: ...
+
+# error: [unknown-mark] "a mark's name cannot start with `_`"
+@pytest.mark._private
+def test_private() -> None: ...
+```
+
+### A `conftest.py` of another directory registers markers for every module
+
+A run that collects `a/` before `b/` registers `network` before it imports `b/test_b.py`, so the
+mark is not refused there:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`a/conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("markers", "network: tests that reach the network")
+```
+
+`b/test_b.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+
+# error: [unknown-mark] "`database` is not a registered marker, which `strict_markers` refuses"
+@pytest.mark.database
+def test_database() -> None: ...
+```
+
+### A registration that is not read
+
+A hook that hands the configuration to a function with no source to read may register any marker, so
+no mark is refused for its name:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/markers_lib.pyi`:
+
+```pyi
+def register(config: object) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import markers_lib
+
+def pytest_configure(config):
+    markers_lib.register(config)
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.anything
+def test_anything() -> None: ...
+```
+
+### A function the configuration is handed to is read in turn
+
+A function of the project the configuration is handed to is read too, and so is a line a name holds.
+what holds the configuration is read by its type, which pytest's hook specification gives an
+unannotated hook parameter:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+LINE = "network: tests that reach the network"
+
+def register(config):
+    config.addinivalue_line("markers", LINE)
+
+def pytest_configure(config):
+    register(config)
+```
+
+`test_read.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+
+# error: [unknown-mark] "`database` is not a registered marker, which `strict_markers` refuses"
+@pytest.mark.database
+def test_database() -> None: ...
+```
+
+### Uses of the configuration whose effect is not read
+
+Every use of what holds the configuration is read, and one whose effect is not leaves the markers
+unknown, so no mark is refused for its name.
+
+#### A bound `addinivalue_line` used as a value
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    add = config.addinivalue_line
+    add("markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The configuration handed to a builtin that may call its methods
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    getattr(config, "addinivalue_line")("markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The list `getini("markers")` returns, which holds the registered lines
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.getini("markers").append("network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A function of the standard library handed a bound method of it
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import functools
+
+def pytest_configure(config):
+    functools.partial(config.addinivalue_line, "markers")("network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A global the configuration is stored in, which any code may read
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+_config = None
+
+def register():
+    if _config is not None:
+        _config.addinivalue_line("markers", "network: tests that reach the network")
+
+def pytest_configure(config):
+    global _config
+    _config = config
+    register()
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A container the configuration is put in
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def register(config):
+    config.addinivalue_line("markers", "network: tests that reach the network")
+
+def pytest_configure(config):
+    for each in [config]:
+        register(each)
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A class whose constructor the checker makes up, as a dataclass's is
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+from dataclasses import dataclass
+
+from _pytest.config import Config
+
+@dataclass
+class Registrar:
+    config: Config
+
+    def __post_init__(self) -> None:
+        self.config.addinivalue_line("markers", "network: tests that reach the network")
+
+def pytest_configure(config):
+    Registrar(config)
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin the plugin manager loads by its name, whose hooks are not read
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.pluginmanager.import_plugin("network_markers")
+```
+
+`network_markers.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### An attribute of an instance the configuration is stored in, by a method
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Holder:
+    def bind(self, config):
+        self.config = config
+
+    def register(self):
+        self.config.addinivalue_line("markers", "network: tests that reach the network")
+
+def pytest_configure(config):
+    holder = Holder()
+    holder.bind(config)
+    holder.register()
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### An attribute of a class the configuration is stored in, by a class method
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Holder:
+    config = None
+
+    @classmethod
+    def bind(cls, config):
+        cls.config = config
+
+def pytest_configure(config):
+    Holder.bind(config)
+    if Holder.config is not None:
+        Holder.config.addinivalue_line("markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### An instance of a subclass a base class's `__init__` stores the configuration in
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Base:
+    def __init__(self, config):
+        self.config = config
+
+class Registrar(Base):
+    def register(self):
+        self.config.addinivalue_line("markers", "network: tests that reach the network")
+
+def make(kind: type[Base], config) -> Base:
+    return kind(config)
+
+def pytest_configure(config):
+    registrar = make(Registrar, config)
+    if isinstance(registrar, Registrar):
+        registrar.register()
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The plugins the plugin manager hands out, the configuration among them
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    for plugin in config.pluginmanager.get_plugins():
+        if hasattr(plugin, "getini"):
+            plugin.getini("markers").append("network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin pytest passes `pytest_plugin_registered`, which may be the configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_plugin_registered(plugin, plugin_name):
+    if plugin_name == "pytestconfig":
+        getattr(plugin, "addinivalue_line")("markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A method of pytest's `Config` called on the configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+def pytest_configure(config):
+    pytest.Config.addinivalue_line(config, "markers", "network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The private state of the configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config._inicache["markers"].append("network: tests that reach the network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The private state of `pytest.mark`, which it checks a mark's name against
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+def pytest_configure(config):
+    pytest.mark._markers.add("network")
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### An option the parser declares as `markers`, with a default of its own
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_addoption(parser):
+    parser.addini("markers", "markers", type="linelist", default=["network: tests that reach the network"])
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The configuration another instance holds
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Holder:
+    def __init__(self, config):
+        self.config = config
+
+    def register(self, other):
+        other.config.getini("markers").append("network: tests that reach the network")
+
+def pytest_configure(config):
+    holder = Holder(config)
+    holder.register(holder)
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### The parser the configuration keeps
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config._parser.addini("markers", "markers", type="linelist", default=["network: tests that reach the network"])
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin a method of a class registers
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Registrar:
+    def pytest_configure(self, config):
+        config.addinivalue_line("markers", "network: tests that reach the network")
+
+class Helper:
+    def __init__(self, config):
+        self.config = config
+
+    def register(self):
+        self.config.pluginmanager.register(Registrar())
+
+def pytest_configure(config):
+    Helper(config).register()
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin a factory makes, which may be of a subclass
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Base:
+    pass
+
+class Registrar(Base):
+    def pytest_configure(self, config):
+        config.addinivalue_line("markers", "network: tests that reach the network")
+
+def make() -> Base:
+    return Registrar()
+
+def pytest_configure(config):
+    config.pluginmanager.register(make())
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin whose hooks are attributes of the instance
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+class Registrar:
+    def __init__(self):
+        self.pytest_configure = lambda config: config.addinivalue_line("markers", "network: tests that reach the network")
+
+def pytest_configure(config):
+    config.pluginmanager.register(Registrar())
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A plugin manager of another project, whose hooks are not pytest's
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import pluggy
+
+def pytest_configure(config):
+    manager = pluggy.PluginManager("mine")
+    manager.hook.mine_configure(config=config)
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.py`:
+
+```py
+from typing import Any
+
+class PluginManager:
+    hook: Any
+    def __init__(self, project_name: str) -> None: ...
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+#### A hook a plugin specifies, which may be passed the configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import network_hooks
+
+def pytest_addhooks(pluginmanager):
+    pluginmanager.add_hookspecs(network_hooks)
+
+def pytest_configure(config):
+    config.hook.pytest_network(cfg=config)
+
+def pytest_network(cfg):
+    cfg.getini("markers").append("network: tests that reach the network")
+```
+
+`network_hooks.py`:
+
+```py
+def pytest_network(cfg): ...
+```
+
+`test_open.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+### What holds the configuration is followed
+
+A hook parameter pytest passes the configuration holds it whatever its annotation says, and so does
+a value that may be a `Config`. a `__new__` it is handed to is read as an `__init__` is, a plugin a
+hook registers as an instance it constructs has its hooks read, those of a plugin it registers in
+turn among them, and a use whose effect is known, such as another option of the parser or the
+configuration, a plugin asked for by another name, or a hook of pytest's called through the
+configuration, leaves the markers known:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+from typing import Any
+
+from _pytest.config import Config
+
+class Nested:
+    def pytest_configure(self, config):
+        config.addinivalue_line("markers", "registered: registered by a plugin a plugin registers")
+
+class Registered:
+    def pytest_configure(self, config):
+        config.pluginmanager.register(Nested())
+
+class Constructed:
+    def __new__(cls, config):
+        config.addinivalue_line("markers", "constructed: registered by `__new__`")
+        return super().__new__(cls)
+
+def register(config: Config | None):
+    if config is not None:
+        config.addinivalue_line("markers", "handed: registered by a function handed the configuration")
+
+def pytest_addoption(parser):
+    parser.addini("network_timeout", "how long a test may wait for the network")
+
+def pytest_configure(config: Any):
+    config.pluginmanager.register(Registered())
+    Constructed(config)
+    register(config if config else None)
+    config.getini("network_timeout")
+    config.pluginmanager.getplugin("terminalreporter")
+    config.hook.pytest_unconfigure(config=config)
+```
+
+`test_followed.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.registered
+def test_registered() -> None: ...
+
+# ok
+@pytest.mark.constructed
+def test_constructed() -> None: ...
+
+# ok
+@pytest.mark.handed
+def test_handed() -> None: ...
+
+# error: [unknown-mark] "`database` is not a registered marker, which `strict_markers` refuses"
+@pytest.mark.database
+def test_database() -> None: ...
+```
+
+### A module pytest imports before it is configured
+
+pytest checks a mark only once it is configured. a module it imports before, as a plugin, or that a
+plugin, a `conftest.py` or a package holding one imports, makes its marks unchecked, and pytest's
+import of it later finds it imported:
+
+#### A module a `conftest.py` names in `pytest_plugins`
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["test_early"]
+```
+
+`test_early.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.early
+def test_early() -> None: ...
+```
+
+#### A module a package's `__init__.py` imports, as importing a `conftest.py` in it does
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`pkg/__init__.py`:
+
+```py
+from . import test_early
+```
+
+`pkg/conftest.py`:
+
+```py
+```
+
+`pkg/test_early.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.early
+def test_early() -> None: ...
+```
+
+#### A module a `conftest.py` may import by a name only known as it runs
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`conftest.py`:
+
+```py
+import importlib
+
+importlib.import_module("test_" + "early")
+```
+
+`test_early.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.early
+def test_early() -> None: ...
+```
+
+#### A module an `__init__.py` may import through an import that does not resolve
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`__init__.py`:
+
+```py
+from . import test_early  # error: [import-not-found]
+```
+
+`conftest.py`:
+
+```py
+```
+
+`test_early.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.early
+def test_early() -> None: ...
+```
+
+### `--confcutdir` may load a `conftest.py` above the configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict-markers --confcutdir=..
+```
+
+`test_cut.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.network
+def test_network() -> None: ...
+```
+
+### Without strict markers pytest only warns
+
+pytest warns of an unregistered mark with a `PytestUnknownMarkWarning`, which is not reported. a
+warning filter may make the warning an error, which fails the import, but whether one does depends
+on every change of the filters made before the import, by a hook, a module the import runs or a
+package any of them imports, which is not read:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+filterwarnings =
+    error::pytest.PytestUnknownMarkWarning
+```
+
+`test_warned.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### Before pytest 9.0 a hook may write the options
+
+pytest 8 reads strict markers from the options of the command line, which a hook may write:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 2)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict-markers
+```
+
+`conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.option.strict_markers = False
+```
+
+`test_written.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### Before pytest 9.0 a hook may change the arguments
+
+pytest 8 reads strict markers from the arguments `addopts` gives, which a plugin's
+`pytest_load_initial_conftests` may change before pytest reads them:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 2)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager:
+    hook: Any
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+    def get_plugins(self) -> set[Any]: ...
+    def getplugin(self, name: str) -> Any: ...
+    def import_plugin(self, modname: str) -> None: ...
+    def add_hookspecs(self, module_or_class: object) -> None: ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+    hook: Any
+    option: Any
+    _inicache: dict[str, Any]
+    _parser: Any
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.py`:
+
+```py
+from _pytest.config import Config, PytestPluginManager
+from _pytest.config.argparsing import Parser
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_addoption(parser: Parser, pluginmanager: PytestPluginManager) -> None: ...
+def pytest_addhooks(pluginmanager: PytestPluginManager) -> None: ...
+def pytest_plugin_registered(plugin: object, plugin_name: str, manager: PytestPluginManager) -> None: ...
+def pytest_load_initial_conftests(early_config: Config, parser: Parser, args: list[str]) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/argparsing.py`:
+
+```py
+from typing import Any
+
+class Parser:
+    def addini(self, name: str, help: str, type: str | None = None, default: Any = None) -> None: ...
+    def addoption(self, *names: str, **attrs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict-markers -p plugin
+```
+
+`plugin.py`:
+
+```py
+def pytest_load_initial_conftests(early_config, parser, args):
+    args.remove("--strict-markers")
+```
+
+`test_written.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### A `MarkGenerator` the project makes
+
+pytest checks only the marks of its own `pytest.mark`, which it configures:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+```
+
+`test_own_generator.py`:
+
+```py
+from _pytest.mark.structures import MarkGenerator
+
+made = MarkGenerator()
+
+# ok
+@made.slo
+def test_typo() -> None: ...
+```
+
+### Before pytest 9.0 the options do not decide
+
+pytest 8 reads neither the `strict_markers` option nor `strict`, and only warns:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 2)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_markers = true
+strict = true
+```
+
+`test_options.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### Before pytest 9.0 `--strict-markers` and `--strict` decide
+
+pytest 8 refuses an unregistered mark under either flag of `addopts`, and checks strict markers
+before a misspelling of `parametrize`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 2)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict
+```
+
+`test_flag.py`:
+
+```py
+import pytest
+
+# error: [unknown-mark] "`slo` is not a registered marker, which `--strict` refuses"
+@pytest.mark.slo
+def test_typo() -> None: ...
+
+# error: [unknown-mark] "`parametrise` is not a registered marker, which `--strict` refuses"
+@pytest.mark.parametrise
+def test_misspelled() -> None: ...
+```
+
+### pytest 9.0 applies neither the flags of `addopts` nor its `-o`
+
+pytest 9.0 reads the `strict_markers` option, but the flags and `-o` arguments of `addopts` set it
+only from pytest 9.1:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 1)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict-markers -o strict=true
+```
+
+`test_flag.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### pytest 9.0 reads the options of native toml configuration
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 1)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.toml`:
+
+```toml
+[pytest]
+strict = true
+markers = ["slow: tests that take long"]
+```
+
+`test_option.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.slow
+def test_slow() -> None: ...
+
+# error: [unknown-mark] "`slo` is not a registered marker, which `strict` refuses"
+@pytest.mark.slo
+def test_typo() -> None: ...
+```
+
+### A `.by` test module
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.mark.structures import MARK_GEN as mark
+from _pytest.mark.structures import MarkGenerator
+
+__all__ = ["Config", "MarkGenerator", "mark"]
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    _markers: set[str]
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+MARK_GEN = MarkGenerator()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --strict-markers
+markers =
+    slow: tests that take long
+```
+
+`test_based.by`:
+
+```by
+import pytest
+
+# ok
+@pytest.mark.slow
+def test_slow(): ...
+
+# error: [unknown-mark] "`slo` is not a registered marker, which `strict_markers` refuses"
+@pytest.mark.slo
+def test_typo(): ...
+```
+
 ## Fixtures from installed plugins
 
 A distribution provides a pytest plugin through an entry point in the `pytest11` group of its

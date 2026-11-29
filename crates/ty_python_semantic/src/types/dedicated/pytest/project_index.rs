@@ -67,6 +67,13 @@ pub(super) struct ModuleIndex {
     bindings: Box<[Rebinding]>,
 }
 
+impl ModuleIndex {
+    /// the modules its imports resolve to
+    pub(super) fn imports(&self) -> &[File] {
+        &self.imports
+    }
+}
+
 /// a name a module binds to what another name holds
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
 struct Rebinding {

@@ -871,6 +871,45 @@ fn a_static_answer_gives_what_pytest_fails_to_collect_as_an_error() -> Result<()
     Ok(())
 }
 
+/// the tests read from the text of a module whose import pytest fails for a mark no marker is
+/// registered for, under strict markers, are an error at the mark's name in place of the module's
+/// tests
+#[test]
+fn a_static_answer_gives_a_module_an_unregistered_mark_fails_as_an_error() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/pytest.ini"),
+            "[pytest]\nstrict_markers = true\nmarkers =\n    slow: tests that take long\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/test_marks.py"),
+            "import pytest\n\n\n@pytest.mark.slow\ndef test_slow():\n    pass\n\n\n@pytest.mark.slo\ndef test_typo():\n    pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    let uri = server.file_uri("project/tests/test_marks.py");
+    let answer = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    let message = "`slo` is not a registered marker, which `strict_markers` refuses";
+    assert_eq!(
+        answer["files"][0]["tests"],
+        json!([{
+            "kind": "error",
+            "name": "test_marks.py",
+            "message": message,
+            "summary": message,
+            "range": {"start": {"line": 8, "character": 13}, "end": {"line": 8, "character": 16}},
+            "selectionRange": {"start": {"line": 8, "character": 13}, "end": {"line": 8, "character": 16}},
+            "unittest": false,
+            "children": [],
+        }]),
+        "{answer:#}"
+    );
+    Ok(())
+}
+
 /// a whole-project answer read from the text leaves out a test module a run of pytest given no
 /// path does not collect, outside `testpaths` or below a directory `norecursedirs` names, which a
 /// request for the module alone still answers

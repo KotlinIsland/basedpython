@@ -1615,7 +1615,7 @@ impl<'db> DjangoTags<'db> {
 
 /// `scopes` with the plugins the modules among them register while pytest runs (see
 /// [`runtime_registrations`]), `None` when one of those is not read
-fn with_registered<'db>(
+pub(super) fn with_registered<'db>(
     db: &'db dyn Db,
     mut scopes: Vec<PluginScope<'db>>,
 ) -> Option<Vec<PluginScope<'db>>> {
@@ -1760,7 +1760,7 @@ fn is_known_keeping_hook<'db>(db: &'db dyn Db, definition: Definition<'db>, hook
 
 /// the definitions of the method `hook` an instance of `class` finds, the first its hierarchy
 /// binds, `None` when a base that is not statically known may bind it
-fn class_hook_definitions<'db>(
+pub(super) fn class_hook_definitions<'db>(
     db: &'db dyn Db,
     class: ClassLiteral<'db>,
     hook: &str,
@@ -2387,7 +2387,7 @@ fn function_may_affect_items<'db>(
 
 /// the function pytest's `_pytest.hookspec` specifies the hook `hook` by, as the session of `file`
 /// resolves it
-fn hook_specification<'db>(
+pub(super) fn hook_specification<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     hook: &str,
@@ -2404,7 +2404,7 @@ fn hook_specification<'db>(
 }
 
 /// the types the annotations of the hook specification `spec` give its parameters, by name
-fn specified_parameter_types<'db>(
+pub(super) fn specified_parameter_types<'db>(
     db: &'db dyn Db,
     spec: Definition<'db>,
 ) -> Vec<(Name, Type<'db>)> {
@@ -2424,7 +2424,7 @@ fn specified_parameter_types<'db>(
 
 /// types the expressions of a hook's body, where an unannotated parameter the body never binds
 /// again holds what the hook's specification says
-struct HookTyping<'db> {
+pub(super) struct HookTyping<'db> {
     db: &'db dyn Db,
     env: ProgramEnvironment<'db>,
     function: Definition<'db>,
@@ -2437,7 +2437,7 @@ struct HookTyping<'db> {
 impl<'db> HookTyping<'db> {
     /// the typing of the body of `node`, the function `function` defines, a hook specified by
     /// `spec`
-    fn new(
+    pub(super) fn new(
         db: &'db dyn Db,
         function: Definition<'db>,
         node: &ast::StmtFunctionDef,
@@ -2477,7 +2477,7 @@ impl<'db> HookTyping<'db> {
 
     /// the type of `expression`, where an unannotated parameter of a hook holds what the hook's
     /// specification says
-    fn type_of(&self, expression: &ast::Expr) -> Type<'db> {
+    pub(super) fn type_of(&self, expression: &ast::Expr) -> Type<'db> {
         self.specified_type(expression).unwrap_or_else(|| {
             crate::types::definition_expression_type(self.db, self.function, expression)
         })
@@ -3682,7 +3682,7 @@ pub(super) fn may_be_module_global<'db>(
 }
 
 /// what an expression resolves to: a module, or the definitions that bind it
-enum Resolved<'db> {
+pub(super) enum Resolved<'db> {
     /// a module, imported in the file of the definition the import is
     Module(ModuleName, ProgramFile<'db>),
     Definition(Definition<'db>),
@@ -3690,7 +3690,7 @@ enum Resolved<'db> {
 
 /// what `expression`, written in `scope`, may resolve to, through names, imports, module
 /// attributes and assignments. what none of those reach resolves to nothing
-fn resolved_values<'db>(
+pub(super) fn resolved_values<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
     expression: &ast::Expr,
@@ -3715,7 +3715,7 @@ fn resolved_values<'db>(
 }
 
 /// what `definition` binds (see [`resolved_values`])
-fn definition_values<'db>(
+pub(super) fn definition_values<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     visited: &mut FxHashSet<Definition<'db>>,

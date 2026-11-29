@@ -51,6 +51,7 @@ use crate::docstring::Docstring;
 use crate::goto::Definitions;
 use crate::import_order;
 use crate::override_members;
+use crate::pytest_markers::offered_markers;
 use crate::symbols::QueryPattern;
 use crate::{Db, all_symbols, signature_help};
 use ruff_db::files::File;
@@ -186,7 +187,27 @@ pub fn completion<'db>(
         }
         ContextKind::NonImport(ref non_import) => match non_import.target {
             CompletionTargetAst::ObjectDot { expr } => {
-                completions.extend(model.attribute_completions(expr));
+                // after `pytest.mark.` the markers a run of the module registers stand for the
+                // marks it makes, in place of the attributes `MarkGenerator` declares for pytest's
+                // own markers
+                let markers = offered_markers(&model, &expr.value).unwrap_or_default();
+                completions.extend(model.attribute_completions(expr).into_iter().filter(
+                    |completion| {
+                        !markers
+                            .iter()
+                            .any(|marker| marker.name.as_str() == completion.name.as_str())
+                    },
+                ));
+                for marker in markers {
+                    let mut builder = Completion::builder(marker.name.as_str())
+                        .kind(CompletionKind::Property)
+                        .detail(marker.listed.as_str())
+                        .context_specific(true);
+                    if !marker.description.is_empty() {
+                        builder = builder.documentation(marker.description);
+                    }
+                    completions.add(builder);
+                }
                 add_extension_completions(expr, &model, file, &mut completions);
                 add_postfix_completions(
                     expr,
@@ -18278,6 +18299,214 @@ raise <CURSOR>
                 "#,
             );
         builder
+    }
+
+    /// after `pytest.mark.` the markers pytest registers stand for the marks it makes: its own, the
+    /// configuration's and those of a `conftest.py`
+    #[test]
+    fn mark_offers_the_registered_markers() {
+        let snapshot = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.<CURSOR>
+                def test_query(): ...
+                "#,
+            )
+            .completion_test_builder()
+            .build()
+            .snapshot();
+        assert_snapshot!(snapshot, @"
+        network
+        skip
+        slow
+        dict(pytest.mark)
+        isinstance(pytest.mark, object)
+        list(pytest.mark)
+        not pytest.mark
+        (pytest.mark)
+        print(pytest.mark)
+        repr(pytest.mark)
+        set(pytest.mark)
+        str(pytest.mark)
+        tuple(pytest.mark)
+        type(pytest.mark)
+        __annotations__
+        __class__
+        __delattr__
+        __dict__
+        __dir__
+        __doc__
+        __eq__
+        __format__
+        __getattr__
+        __getattribute__
+        __getstate__
+        __hash__
+        __init__
+        __init_subclass__
+        __module__
+        __ne__
+        __new__
+        __reduce__
+        __reduce_ex__
+        __repr__
+        __setattr__
+        __sizeof__
+        __str__
+        __subclasshook__
+        ");
+    }
+
+    /// `from pytest import mark` makes the same marks
+    #[test]
+    fn mark_imported_by_name_offers_the_registered_markers() {
+        let snapshot = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                from pytest import mark
+
+                @mark.sl<CURSOR>
+                def test_query(): ...
+                "#,
+            )
+            .completion_test_builder()
+            .build()
+            .snapshot();
+        assert_snapshot!(snapshot, @"
+        slow
+        __init_subclass__
+        __subclasshook__
+        ");
+    }
+
+    /// the markers are offered alongside the other attributes of `pytest.mark`, the ones its class
+    /// declares for pytest's own markers left out for them
+    #[test]
+    fn mark_offers_the_markers_alongside_the_attributes() {
+        let builder = crate::pytest_markers::marker_test_builder_declaring(
+            "skip: MarkDecorator\n                ",
+        )
+        .source(
+            "test_example.py",
+            r#"
+            import pytest
+
+            pytest.mark.<CURSOR>
+            "#,
+        )
+        .completion_test_builder();
+        let test = builder.build();
+        let names: Vec<&str> = test
+            .completions()
+            .iter()
+            .map(|completion| completion.name.as_str())
+            .collect();
+        assert_eq!(
+            names.iter().filter(|name| **name == "skip").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(names.contains(&"__getattr__"), "{names:?}");
+        assert!(names.contains(&"network"), "{names:?}");
+    }
+
+    /// a marker only a `conftest.py` of another directory registers is not offered: a run of the
+    /// module does not load it
+    #[test]
+    fn mark_leaves_out_a_marker_another_directory_registers() {
+        let snapshot = crate::pytest_markers::marker_test_builder()
+            .source(
+                "other/conftest.py",
+                r#"
+                def pytest_configure(config):
+                    config.addinivalue_line("markers", "elsewhere: registered in another directory")
+                "#,
+            )
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.<CURSOR>
+                def test_query(): ...
+                "#,
+            )
+            .completion_test_builder()
+            .build()
+            .snapshot();
+        assert_snapshot!(snapshot, @"
+        network
+        skip
+        slow
+        dict(pytest.mark)
+        isinstance(pytest.mark, object)
+        list(pytest.mark)
+        not pytest.mark
+        (pytest.mark)
+        print(pytest.mark)
+        repr(pytest.mark)
+        set(pytest.mark)
+        str(pytest.mark)
+        tuple(pytest.mark)
+        type(pytest.mark)
+        __annotations__
+        __class__
+        __delattr__
+        __dict__
+        __dir__
+        __doc__
+        __eq__
+        __format__
+        __getattr__
+        __getattribute__
+        __getstate__
+        __hash__
+        __init__
+        __init_subclass__
+        __module__
+        __ne__
+        __new__
+        __reduce__
+        __reduce_ex__
+        __repr__
+        __setattr__
+        __sizeof__
+        __str__
+        __subclasshook__
+        ");
+    }
+
+    /// a marker's completion carries what its registration says of it
+    #[test]
+    fn mark_completion_carries_the_registration() {
+        let builder = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.netw<CURSOR>
+                def test_query(): ...
+                "#,
+            )
+            .completion_test_builder();
+        let test = builder.build();
+        let [completion] = test.completions() else {
+            panic!("expected one completion, got {:?}", test.completions());
+        };
+        assert_eq!(
+            completion.detail.as_deref(),
+            Some("network(host): tests that reach the network")
+        );
+        let documentation = completion
+            .documentation
+            .as_ref()
+            .expect("the description of `network`");
+        assert_snapshot!(documentation.render(crate::MarkupKind::PlainText), @"tests that reach the network");
     }
 
     fn pytest_completions(source: &str) -> String {

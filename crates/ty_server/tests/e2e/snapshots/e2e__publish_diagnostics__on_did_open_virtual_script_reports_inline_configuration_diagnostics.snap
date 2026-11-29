@@ -42,7 +42,7 @@ PublishDiagnosticsParams {
                 "ty",
             ),
             message: String(
-                "Unknown rule `unknown-rule`. Did you mean `unknown-argument`?",
+                "Unknown rule `unknown-rule`. Did you mean `unknown-mark`?",
             ),
             tags: None,
             related_information: None,

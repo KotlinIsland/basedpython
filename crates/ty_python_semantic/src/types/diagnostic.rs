@@ -234,6 +234,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
     registry.register_lint(&MARKED_FIXTURE);
+    registry.register_lint(&UNKNOWN_MARK);
     registry.register_lint(&UNANNOTATED_MODEL_FIELD);
     registry.register_lint(&ESCAPING_LOCAL);
     registry.register_lint(&UNDECLARED_RAISE);
@@ -2398,6 +2399,50 @@ declare_lint! {
     /// ```
     pub(crate) static MARKED_FIXTURE = {
         summary: "detects a pytest mark applied to a fixture",
+        status: LintStatus::stable("0.0.4"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a pytest mark that pytest refuses by its name as it imports a test module: one
+    /// no marker is registered for under strict markers, which `--strict-markers` or `--strict`
+    /// in `addopts` before pytest 9.0, and the `strict_markers` or `strict` option from 9.0,
+    /// turn on, a misspelling of `parametrize`, which pytest refuses whatever its options say,
+    /// and a name that starts with `_`. A mark is checked where importing the module certainly
+    /// makes it from pytest's own `pytest.mark`: in a decorator, a parameter's default, a class's
+    /// bases or an assignment at the top of the module or of a class body in it, outside any
+    /// other statement, where nothing pytest imports before it is configured imports the module.
+    ///
+    /// The markers are those pytest registers, those the `markers` option of the configuration
+    /// gives, and those the hooks of every plugin and `conftest.py` a run may load register with
+    /// `config.addinivalue_line("markers", ...)`. Every use a hook makes of the configuration,
+    /// the plugin manager or the parser is read, and where one cannot be read, or code writes the
+    /// private state of `pytest.mark`, or `addopts` gives `--confcutdir`, no mark is reported for
+    /// its name.
+    ///
+    /// ## Why is this bad?
+    /// Importing the module fails, and pytest collects none of its tests. Without strict
+    /// markers pytest only warns of an unregistered mark, which this rule leaves alone.
+    ///
+    /// ## Example
+    ///
+    /// ```toml
+    /// [tool.pytest.ini_options]
+    /// addopts = "--strict-markers"
+    /// markers = ["slow: tests that take long"]
+    /// ```
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.mark.slo  # error: [unknown-mark]
+    /// def test_import() -> None: ...
+    /// ```
+    pub(crate) static UNKNOWN_MARK = {
+        summary: "detects a pytest mark pytest refuses by its name",
         status: LintStatus::stable("0.0.4"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

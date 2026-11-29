@@ -5,6 +5,7 @@ use crate::goto::{
     Definitions, GotoTarget, docstring_for_call_definition, docstring_for_parameter_field,
     find_goto_target, find_goto_target_impl,
 };
+use crate::pytest_markers::named_marker_registrations;
 use crate::{Db, MarkupKind, RangedValue};
 use ruff_db::files::FileRange;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -124,7 +125,23 @@ fn hover_inner<'db>(
         })
     };
 
-    let docs = if let Some(decorated) = &decorated {
+    // a mark's name shows what registers its marker, as `pytest --markers` lists it
+    let marker_docs = named_marker_registrations(&model, &goto_target)
+        .filter(|registrations| !registrations.is_empty())
+        .map(|registrations| {
+            let mut lines: Vec<String> = Vec::new();
+            for marker in registrations {
+                let line = format!("@pytest.mark.{}", marker.listed);
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+            HoverContent::Docstring(Docstring::new(lines.join("\n\n")))
+        });
+
+    let docs = if marker_docs.is_some() {
+        marker_docs
+    } else if let Some(decorated) = &decorated {
         decorated.docstring.clone().map(HoverContent::Docstring)
     } else if keyword_argument.is_some() || typed_dict_key.is_some() {
         None
@@ -9457,6 +9474,44 @@ type U<CURSOR> = MyType
            |    |
            |    source
         ");
+    }
+
+    /// a mark's name shows the line that registers its marker
+    #[test]
+    fn hover_mark_shows_its_registration() {
+        let test = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.netw<CURSOR>ork("example.com")
+                def test_query(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @r#"
+        MarkDecorator
+        ---------------------------------------------
+        @pytest.mark.network(host): tests that reach the network
+
+        ---------------------------------------------
+        ```python
+        MarkDecorator
+        ```
+        ---
+        @pytest.mark.network(host): tests that reach the network
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/test_example.py:4:14
+          |
+        4 | @pytest.mark.network("example.com")
+          |              ^^^^-^^
+          |              |   |
+          |              |   Cursor offset
+          |              source
+        "#);
     }
 
     impl CursorTest {

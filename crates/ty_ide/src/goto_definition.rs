@@ -1,6 +1,7 @@
 use crate::django_template::django_string_definition;
 use crate::goto::{django_lookup_definitions, find_goto_target};
-use crate::{Db, NavigationTargets, RangedValue};
+use crate::pytest_markers::named_marker_registrations;
+use crate::{Db, NavigationTarget, NavigationTargets, RangedValue};
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_text_size::{Ranged, TextSize};
@@ -28,12 +29,30 @@ pub fn goto_definition(
 
     let model = SemanticModel::new(db, file);
     let goto_target = find_goto_target(&model, &module, offset)?;
-    let definition_targets = goto_target
+
+    // a mark's name goes to what registers its marker, a line of the configuration or a call of
+    // `addinivalue_line`, where one is read, as well as to what `MarkGenerator` declares of it
+    let registered: Vec<NavigationTarget> = named_marker_registrations(&model, &goto_target)
+        .into_iter()
+        .flatten()
+        .filter_map(|marker| marker.site)
+        .map(|(site, range)| NavigationTarget::new(site, range))
+        .collect();
+
+    let declared = goto_target
         .definitions(&model, ImportAliasResolution::ResolveAliases)
         .filter(|definitions| !definitions.is_empty())
-        .or_else(|| django_lookup_definitions(&model, &module, &goto_target))?
-        .goto_definition(&model, &goto_target)?
-        .into_navigation_targets(model.db());
+        .or_else(|| django_lookup_definitions(&model, &module, &goto_target))
+        .and_then(|definitions| definitions.goto_definition(&model, &goto_target))
+        .map(|definitions| definitions.into_navigation_targets(model.db()));
+    let definition_targets = match declared {
+        Some(declared) if !registered.is_empty() => {
+            NavigationTargets::unique(registered.into_iter().chain(declared.iter().cloned()))
+        }
+        Some(declared) => declared,
+        None if !registered.is_empty() => NavigationTargets::unique(registered),
+        None => return None,
+    };
 
     Some(RangedValue {
         range: FileRange::new(file.file(db), goto_target.range()),
@@ -205,6 +224,100 @@ def f(items):
                 "#,
             );
         builder
+    }
+
+    /// a mark's name goes to the line of the configuration that registers its marker
+    #[test]
+    fn goto_definition_of_a_mark_goes_to_its_configuration_line() {
+        let test = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.sl<CURSOR>ow
+                def test_query(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:4:14
+          |
+        4 | @pytest.mark.slow
+          |              ^^^^ Clicking here
+        info: Found 1 definition
+         --> src/pytest.ini:4:5
+          |
+        4 |     slow: tests that take long
+          |     --------------------------
+        ");
+    }
+
+    /// a mark `MarkGenerator` declares goes to its declaration as well
+    #[test]
+    fn goto_definition_of_a_declared_mark_goes_to_its_declaration_too() {
+        let test = crate::pytest_markers::marker_test_builder_declaring(
+            "skip: MarkDecorator\n                ",
+        )
+        .source(
+            "test_example.py",
+            r#"
+            import pytest
+
+            @pytest.mark.sk<CURSOR>ip
+            def test_query(): ...
+            "#,
+        )
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:4:14
+          |
+        4 | @pytest.mark.skip
+          |              ^^^^ Clicking here
+        info: Found 2 definitions
+         --> site-packages/_pytest/mark/structures.pyi:8:5
+          |
+        8 |     skip: MarkDecorator
+          |     ----
+          |
+         ::: site-packages/_pytest/skipping.py:5:5
+          |
+        5 |     config.addinivalue_line("markers", "skip(reason=None): skip the test")
+          |     ----------------------------------------------------------------------
+        "#);
+    }
+
+    /// and to the call of `addinivalue_line` of a plugin or `conftest.py`
+    #[test]
+    fn goto_definition_of_a_mark_goes_to_its_registering_call() {
+        let test = crate::pytest_markers::marker_test_builder()
+            .source(
+                "test_example.py",
+                r#"
+                import pytest
+
+                @pytest.mark.netw<CURSOR>ork
+                def test_query(): ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/test_example.py:4:14
+          |
+        4 | @pytest.mark.network
+          |              ^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/conftest.py:3:5
+          |
+        3 |     config.addinivalue_line("markers", "network(host): tests that reach the network")
+          |     ---------------------------------------------------------------------------------
+        "#);
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
-use ruff_db::files::FilePath;
+use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
 use ruff_python_ast::name::Name;
@@ -32,7 +32,9 @@ use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 use crate::place::known_module_symbol;
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
-use crate::types::diagnostic::{INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics};
+use crate::types::diagnostic::{
+    INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics, UNKNOWN_MARK,
+};
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
     ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
@@ -2682,6 +2684,7 @@ mod failures;
 mod fixtures;
 mod generated;
 mod literal_requests;
+mod markers;
 mod marks;
 mod nodes;
 mod plugins;
@@ -2727,6 +2730,47 @@ pub fn pytest_test_cases<'db>(
         return Some(&[]);
     }
     cases::binding_cases(db, test.binding)
+}
+
+/// a registration of a marker pytest knows for a module's sessions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PytestMarker {
+    pub name: Name,
+    /// what `pytest --markers` lists of the marker after `@pytest.mark.`, as the installed
+    /// pytest lists it
+    pub listed: String,
+    /// what the line says of the marker
+    pub description: String,
+    /// where the line is written: a line of the `markers` option of a configuration file, or a
+    /// call of `addinivalue_line`. `None` for one an `-o` of `addopts` gives
+    pub site: Option<(File, TextRange)>,
+}
+
+/// every registration of a marker a run of `file` itself registers that is read (see
+/// `markers::marker_registry`), in no particular order. a marker may be registered more than once
+pub fn pytest_markers<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<PytestMarker> {
+    // pytest 9.2 strips what follows a marker's name as it lists it
+    let strips = fixtures::installed_pytest_version(db, file.program(db))
+        .is_none_or(|version| version.is_at_least(9, 2));
+    markers::marker_registry(db, file)
+        .offered()
+        .iter()
+        .map(|marker| PytestMarker {
+            name: marker.name.clone(),
+            listed: marker.listed(strips),
+            description: marker.description().to_owned(),
+            site: marker.site,
+        })
+        .collect()
+}
+
+/// whether `ty` is pytest's `MarkGenerator`, the type of `pytest.mark`, whose attributes are marks
+pub fn is_pytest_mark_generator<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    is_mark_generator(db, env, ty)
 }
 
 /// an error pytest raises collecting a test module, which the checker proves before anything runs
@@ -2892,6 +2936,7 @@ pub(in crate::types) fn report_collection_failures(
     for (failure, tests) in reported {
         let lint = match failure.kind {
             failures::FailureKind::MarkedFixture => &MARKED_FIXTURE,
+            failures::FailureKind::UnknownMark => &UNKNOWN_MARK,
             failures::FailureKind::Parametrize | failures::FailureKind::Signature => {
                 &INVALID_PARAMETRIZE
             }
