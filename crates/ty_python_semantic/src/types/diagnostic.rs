@@ -233,6 +233,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
+    registry.register_lint(&MARKED_FIXTURE);
     registry.register_lint(&UNANNOTATED_MODEL_FIELD);
     registry.register_lint(&ESCAPING_LOCAL);
     registry.register_lint(&UNDECLARED_RAISE);
@@ -2304,20 +2305,43 @@ declare_lint! {
 
 declare_lint! {
     /// ## What it does
-    /// Checks `@pytest.mark.parametrize` argument names against the names the
-    /// decorated test uses, and each parameter set's arity against the number
-    /// of names.
+    /// Checks the `@pytest.mark.parametrize` marks of a test, its own and those of the classes and
+    /// the module it is collected under, for what pytest refuses as it collects the test:
+    ///
+    /// - a name the test does not use
+    /// - a value set of other than as many values as there are names, or one that is no sequence
+    /// - a name given twice, by one mark or by two
+    /// - `request`, the name of pytest's own fixture
+    /// - an `ids` list of other than as many ids as there are value sets
+    /// - `pytest.HIDDEN_PARAM` hiding the ids of more than one value set
+    /// - an `indirect` list naming a name the mark does not pass
+    /// - a `pytest.param` given a `usefixtures` mark
+    /// - what the configuration refuses: two value sets given one id under
+    ///   `strict_parametrization_ids`, a value too long for an id under
+    ///   `parametrize_long_str_id_strategy = disallow`, and no value sets at all under
+    ///   `empty_parameter_set_mark = fail_at_collect`
     ///
     /// A test uses the names it asks the fixtures for, those its `usefixtures`
     /// marks and the autouse fixtures that serve it give, those a
     /// `pytest_generate_tests` hook adds to `metafunc.fixturenames`, and those
     /// the fixtures of any of these ask for in turn. A name is reported only
-    /// when every name the test may use can be read.
+    /// when every name the test may use can be read. Anything else is reported only when every
+    /// value it is made of is written out, so that nothing that runs before pytest may change it.
+    ///
+    /// A mark is read only where nothing may change it before pytest applies it: its arguments are
+    /// written where it is applied, rather than in a mark a variable holds, no
+    /// `pytest_generate_tests` hook that may change the marks of `metafunc.definition` serves the
+    /// test, and the module or class body that binds the test or its classes gives them no mark
+    /// beyond their decorators, nor uses them in a way that may change their marks. Nothing is reported for a test pytest may not collect, or may collect in its own
+    /// way: one only some paths bind, one of a module whose import may skip, one a falsy `__test__`
+    /// may leave out, a generator test, or one of a module a collection hook, a
+    /// `pytest_pycollect_makemodule` or `pytest_pycollect_makeitem` hook or `-p no:python` may
+    /// collect otherwise. A mark's error is reported once, at the mark, whichever tests it is
+    /// raised for.
     ///
     /// ## Why is this bad?
-    /// pytest raises a collection error when a parametrized name is not one
-    /// the test uses, or when a value row's length does not match the number
-    /// of names. These fail only when the test is collected.
+    /// pytest fails the collection of the module the test is in, or of the class it is collected
+    /// under, and so runs none of its tests. This happens only when the tests are collected.
     ///
     /// ## Example
     ///
@@ -2327,10 +2351,42 @@ declare_lint! {
     /// @pytest.mark.parametrize("a, b", [(1, 2), (3,)])  # error: row has 1 value, expected 2
     /// def test_add(a: int, b: int) -> None:
     ///     ...
+    ///
+    /// @pytest.mark.parametrize("x", [1, 2], ids=["one"])  # error: 1 id for 2 value sets
+    /// def test_ids(x: int) -> None:
+    ///     ...
     /// ```
     pub(crate) static INVALID_PARAMETRIZE = {
-        summary: "detects a pytest parametrize name or arity mismatch",
+        summary: "detects a pytest `parametrize` mark that pytest fails to collect",
         status: LintStatus::stable("0.0.1-alpha.36"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a pytest mark applied to a fixture, above or below `@pytest.fixture`, where
+    /// the installed pytest is 9.0 or later. A fixture is checked where importing its module
+    /// certainly defines it: at the top of the module or of a class body in it, outside any other
+    /// statement, in a module whose import may not skip.
+    ///
+    /// ## Why is this bad?
+    /// A mark does nothing to a fixture, and pytest 9 refuses one as it is applied: importing the
+    /// module fails, and pytest runs none of the tests that need it. pytest 8 warns instead.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.mark.usefixtures("database")  # error: [marked-fixture]
+    /// @pytest.fixture
+    /// def user(): ...
+    /// ```
+    pub(crate) static MARKED_FIXTURE = {
+        summary: "detects a pytest mark applied to a fixture",
+        status: LintStatus::stable("0.0.4"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

@@ -1978,6 +1978,18 @@ text by the server, which runs nothing. a file is one or the other, never both:
     `--strict-config` refuses, is in the answer's `errors`, beside what was collected, each with
     its `message`, and its `name` and the `uri` of its directory where it has them
 
+- read from the text, a file is what a run of pytest given no path, from the project's root as
+    the collection is run, collects: an answer for every file leaves out a test module outside its
+    `testpaths`, which such a run uses only when the project's root holds its configuration, or
+    the paths its `addopts` gives, one below a directory its `norecursedirs` names, and one a
+    `collect_ignore` or `collect_ignore_glob` of a `conftest.py`, or an `--ignore` or
+    `--ignore-glob` of its `addopts`, leaves out, which a request for that file alone still
+    answers, as a run given its path collects it. where `by check` proves pytest fails to collect
+    a file, as `invalid-parametrize` or `marked-fixture` reports, its tests are one item of `kind`
+    `error` in their place, named by the file, with what `by check` says as its `message` and
+    where it says it as its `range`, and where it proves pytest fails to collect a class, the
+    class is such an item, named by the class, after the other items collected where it is
+
 - the tests of a file django's runner runs are read from the text (see
     [what runs a file's tests](#what-runs-a-files-tests))
 

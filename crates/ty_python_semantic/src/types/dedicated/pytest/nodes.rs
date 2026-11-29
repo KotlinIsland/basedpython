@@ -63,8 +63,8 @@ use super::collection::{
     is_pytest_test_file, merged_conventions,
 };
 use super::config::{
-    ConfiguredControls, LeftOut, PluginControls, Positional, PytestConfiguration, Selection,
-    project_root, pytest_configurations,
+    ConfiguredControls, LeftOut, PluginArgument, PluginControls, Positional, PytestConfiguration,
+    Selection, project_root, pytest_configurations,
 };
 use super::fixtures::{
     FixtureSearchScope, autouse_fixtures, declared_parameter_names, enclosing_classes,
@@ -134,6 +134,13 @@ impl<'db> NodeTests<'db> {
     /// the functions collected, by the definitions of their `def`s
     pub(super) fn tests(&self) -> impl Iterator<Item = Definition<'db>> + '_ {
         self.tests.iter().map(|(test, _)| *test)
+    }
+
+    /// the functions collected, each with whether pytest certainly collects it there
+    pub(super) fn tests_with_certainty(
+        &self,
+    ) -> impl Iterator<Item = (Definition<'db>, bool)> + '_ {
+        self.tests.iter().copied()
     }
 }
 
@@ -322,6 +329,13 @@ impl<'db> Collector<'db> {
                     }
                 }
                 Collected::Class(class) => {
+                    // a falsy `__test__` the scope gives the class after its body leaves it out,
+                    // and one whose truthiness is not known may
+                    let certain = match assigned_flag {
+                        Some(TestFlag::LeftOut) => continue,
+                        Some(TestFlag::ByName) => false,
+                        Some(TestFlag::Collected) | None => certain,
+                    };
                     // pytest finds a class again inside itself through a nested class bound to one
                     // that encloses it, and recurses until it fails with a `RecursionError`, so the
                     // walk is not taken again
@@ -334,6 +348,9 @@ impl<'db> Collector<'db> {
                 // a class that is not seen may be collected by its name, whatever its base, which
                 // it may make concrete, and never certainly
                 Collected::Subclass(class) => {
+                    if assigned_flag == Some(TestFlag::LeftOut) {
+                        continue;
+                    }
                     if !classes.contains(&class)
                         && is_class_name
                         && class_collection_kind(db, class, name)
@@ -774,6 +791,37 @@ pub(super) fn project_collection<'db>(
         tests,
         seeing,
     }
+}
+
+/// for each file, the test modules other than it that collect a test it defines, or a test under a
+/// class it defines, whose marks it may then write
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn collected_elsewhere<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
+    let mut elsewhere: FxHashMap<ProgramFile<'db>, FxIndexSet<ProgramFile<'db>>> =
+        FxHashMap::default();
+    for module in collected_test_modules(db, program) {
+        for node_tests in &module_collection(db, *module).nodes {
+            let node = node_tests.node();
+            for test in node_tests.tests() {
+                let defining = std::iter::once(test.program_file(db))
+                    .chain(node.classes.iter().map(|class| class.program_file(db)));
+                for file in defining {
+                    if file != node.module {
+                        elsewhere.entry(file).or_default().insert(node.module);
+                    }
+                }
+            }
+        }
+    }
+    let mut elsewhere: FxHashMap<_, Box<[_]>> = elsewhere
+        .into_iter()
+        .map(|(file, modules)| (file, modules.into_iter().collect()))
+        .collect();
+    elsewhere.shrink_to_fit();
+    elsewhere
 }
 
 /// whether pytest-asyncio's item hook, replacing the items of `items`, may have pytest not run
@@ -1295,6 +1343,49 @@ fn run_may_leave_out<'db>(
 /// the hook through which a plugin may have pytest leave a path out of a run
 const IGNORE_HOOK: &str = "pytest_ignore_collect";
 
+/// the hook through which a plugin may make the collector of a module in place of pytest's own
+const MAKEMODULE_HOOK: &str = "pytest_pycollect_makemodule";
+
+/// whether a hook or plugin may collect `module` in place of pytest's own collector, or change
+/// what is reported of its collection, so that an error pytest's own collector would raise may not
+/// be raised or reported: a collection hook that may affect the module's tests (see
+/// [`collection_hooks_may_affect`]), a `pytest_pycollect_makemodule` of a `conftest.py` or plugin
+/// that serves it, a `pytest_pycollect_makeitem` of a `conftest.py` that serves it or of a plugin
+/// other than pytest's own, anyio's and pytest-asyncio's, which make the items pytest's own would
+/// (see [`super::plugins::ItemHooks`]), or a `-p no:python`, which has pytest collect no module at
+/// all. what of these is not read may
+pub(super) fn collection_may_be_replaced<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    if collection_hooks_may_affect(db, module) {
+        return true;
+    }
+    if module_hook_scopes(db, module)
+        .iter()
+        .any(|scope| implements_hook(db, *scope, MAKEMODULE_HOOK))
+    {
+        return true;
+    }
+    if session_plugins(db, module)
+        .iter()
+        .any(|session| session.item_hooks().other)
+        || searched_conftests(db, module)
+            .iter()
+            .any(|(conftest, _)| implements_hook(db, PluginScope::Module(*conftest), ITEM_HOOK))
+    {
+        return true;
+    }
+    module_configurations(db, module).is_none_or(|configurations| {
+        configurations
+            .iter()
+            .any(|configuration| match configuration.controls {
+                ConfiguredControls::Default => false,
+                ConfiguredControls::Read(controls) => controls.arguments.iter().any(
+                    |argument| matches!(argument, PluginArgument::Block(name) if &**name == "python"),
+                ),
+                ConfiguredControls::Unreadable => true,
+            })
+    })
+}
+
 /// the hooks through which every plugin of the session sees the tests pytest collects, whatever
 /// their path, and may mark them, deselect them or remove them (`config.hook`). a
 /// `pytest_collection` that returns a value has the process it runs in leave collecting to it,
@@ -1462,7 +1553,10 @@ fn with_registered<'db>(
 
 /// the `conftest.py` files that apply to `module` and the plugins of its sessions, pytest's own
 /// left out
-fn module_hook_scopes<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<PluginScope<'db>> {
+pub(super) fn module_hook_scopes<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+) -> Vec<PluginScope<'db>> {
     let mut scopes: Vec<PluginScope<'db>> = searched_conftests(db, module)
         .iter()
         .map(|(conftest, _)| PluginScope::Module(*conftest))
@@ -3660,11 +3754,11 @@ const DEFAULT_NORECURSEDIRS: [&str; 9] = [
 
 /// the directories below the first-party root `root` a run of pytest looks in for tests, each with
 /// the `norecursedirs` it leaves out below them, `None` when those are not known, for every
-/// configuration the run may use: what every value `testpaths` may have selects, as
-/// [`run_selects`] reads it, taken from the configuration's directory, where the run is taken to
-/// start. a `glob` pattern among them has the run look anywhere below `root`, and a file in the
-/// directory it is in. what is walked may be more than a run looks in, and
-/// [`module_may_be_left_out`] has a module only some run looks in collected only maybe
+/// configuration the run may use: what every set of paths the run may be given selects (see
+/// [`given_paths`]), taken from the configuration's directory, where the run is taken to start. a
+/// `glob` pattern among them has the run look anywhere below `root`, and a file in the directory
+/// it is in. what is walked may be more than a run looks in, and [`module_may_be_left_out`] has a
+/// module only some run looks in collected only maybe
 fn walks<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
@@ -3672,15 +3766,8 @@ fn walks<'db>(
 ) -> Vec<(SystemPathBuf, Option<Patterns>)> {
     let mut walks = Vec::new();
     for configuration in pytest_configurations(db, root, project_root(db, program, root)) {
-        let options = configuration.options;
-        let norecursedirs: Option<Patterns> = match options {
-            Some(options) => options
-                .norecursedirs
-                .values(&DEFAULT_NORECURSEDIRS)
-                .map(|values| values.into_iter().map(Box::from).collect()),
-            None => Some(DEFAULT_NORECURSEDIRS.into_iter().map(Box::from).collect()),
-        };
-        let candidates = options.and_then(|options| options.testpaths.candidates(&[]));
+        let norecursedirs = configured_norecursedirs(&configuration);
+        let candidates = given_paths(&configuration);
         let mut starts: Vec<SystemPathBuf> = Vec::new();
         match (configuration.directory.as_deref(), candidates) {
             (Some(directory), Some(candidates)) => {
@@ -3710,6 +3797,215 @@ fn walks<'db>(
         }
     }
     walks
+}
+
+/// the `norecursedirs` of `configuration`, `None` when they are not known
+fn configured_norecursedirs(configuration: &PytestConfiguration<'_>) -> Option<Patterns> {
+    match configuration.options {
+        Some(options) => options
+            .norecursedirs
+            .values(&DEFAULT_NORECURSEDIRS)
+            .map(|values| values.into_iter().map(Box::from).collect()),
+        None => Some(DEFAULT_NORECURSEDIRS.into_iter().map(Box::from).collect()),
+    }
+}
+
+/// every set of paths a run of pytest given no path on its command line, using `configuration`,
+/// may be given, each relative to the configuration's directory, `None` when they are not known:
+/// the positional arguments of `addopts`, which pytest collects in place of `testpaths`, or, when
+/// each of those may be an option's value instead (see [`Positional::certain`]), any one of them
+/// that is a path or what `testpaths` gives. a node id is taken for the path of its module
+fn given_paths(configuration: &PytestConfiguration<'_>) -> Option<Vec<Vec<String>>> {
+    let testpaths = || configuration.options?.testpaths.candidates(&[]);
+    match configuration.controls {
+        ConfiguredControls::Default => testpaths(),
+        ConfiguredControls::Read(controls) => positional_paths(controls, testpaths),
+        ConfiguredControls::Unreadable => None,
+    }
+}
+
+/// every set of paths the positional arguments of `addopts` in `controls` may give a run: those
+/// that certainly are paths, or else any one of those that may be, or what `otherwise` gives, as
+/// the run takes when none is. a node id is taken for the path of its module
+fn positional_paths(
+    controls: &PluginControls,
+    otherwise: impl FnOnce() -> Option<Vec<Vec<String>>>,
+) -> Option<Vec<Vec<String>>> {
+    let path = |positional: &Positional| {
+        let argument = &*positional.argument;
+        argument.split("::").next().unwrap_or(argument).to_string()
+    };
+    let certain: Vec<String> = controls
+        .positional
+        .iter()
+        .filter(|positional| positional.certain)
+        .map(path)
+        .collect();
+    if !certain.is_empty() {
+        return Some(vec![certain]);
+    }
+    let mut given: Vec<Vec<String>> = controls
+        .positional
+        .iter()
+        .map(|positional| vec![path(positional)])
+        .collect();
+    given.extend(otherwise()?);
+    Some(given)
+}
+
+/// whether a run of pytest given no path, from `invocation`, may collect the test module `module`:
+/// for some configuration the run may use, a walk of the paths it may be given finds the module,
+/// by its path or by the file its path reaches through a symbolic link, and nothing certainly
+/// leaves the module out (see [`certainly_ignored`]). a run uses `testpaths` only when it is made
+/// from the configuration's directory, and looks in `invocation` itself otherwise. a
+/// `pytest_ignore_collect` hook other than pytest's own may decide otherwise, and so may collect it
+pub(super) fn run_may_collect<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    invocation: &SystemPath,
+) -> bool {
+    let program = module.program(db);
+    let Some(path) = module.file(db).path(db).as_system_path() else {
+        return true;
+    };
+    if ignore_hooks_may_decide(db, module) {
+        return true;
+    }
+    let canonical = db.system().canonicalize_path(path).ok();
+    for configuration in pytest_configurations(db, invocation, Some(invocation)) {
+        let given = if configuration.directory.as_deref() == Some(invocation) {
+            given_paths(&configuration)
+        } else {
+            match configuration.controls {
+                ConfiguredControls::Default => Some(vec![Vec::new()]),
+                ConfiguredControls::Read(controls) => {
+                    positional_paths(controls, || Some(vec![Vec::new()]))
+                }
+                ConfiguredControls::Unreadable => None,
+            }
+        };
+        let Some(given) = given else {
+            return true;
+        };
+        if certainly_ignored(db, module, path, &configuration, invocation) {
+            continue;
+        }
+        let norecursedirs = configured_norecursedirs(&configuration);
+        for paths in given {
+            for start in testpath_starts(db, invocation, &paths) {
+                let Ok(start) = system_path_to_directory(db, &start) else {
+                    continue;
+                };
+                let found =
+                    &collected_files(db, program, start, norecursedirs.clone()).test_modules;
+                if found.contains(&module) {
+                    return true;
+                }
+                // a module found through a symbolic link is the file the link reaches
+                let reaches_module = |found: &ProgramFile<'db>| {
+                    let Some(found) = found.file(db).path(db).as_system_path() else {
+                        return false;
+                    };
+                    found.file_name() == path.file_name()
+                        && canonical.is_some()
+                        && db.system().canonicalize_path(found).ok() == canonical
+                };
+                if found.iter().any(reaches_module) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// whether a `pytest_ignore_collect` hook other than pytest's own, of a `conftest.py` or plugin
+/// that may serve `module`, may decide whether pytest collects it, whatever `collect_ignore` and
+/// `norecursedirs` say
+fn ignore_hooks_may_decide<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    module_hook_scopes(db, module)
+        .iter()
+        .any(|scope| implements_hook(db, *scope, IGNORE_HOOK))
+}
+
+/// whether a run from `invocation` using `configuration` certainly leaves out `module`, at `path`,
+/// which it does not collect as a path it is given: as it looks in each directory down to the
+/// module, the `collect_ignore` or `collect_ignore_glob` the nearest `conftest.py` that binds it
+/// above that directory gives lists the directory or module next in the way, or an `--ignore` or
+/// `--ignore-glob` of the configuration's `addopts` names the module or a directory it is in
+/// (`_pytest.config.Config._getconftest_pathlist`)
+fn certainly_ignored<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    path: &SystemPath,
+    configuration: &PytestConfiguration<'db>,
+    invocation: &SystemPath,
+) -> bool {
+    let conftests = searched_conftests(db, module);
+    // the entry of each name the nearest `conftest.py` that binds it, at or above `directory`,
+    // gives, or `None` when that is not known: one every session loads, binding the name to a list
+    // written out
+    let nearest = |directory: &SystemPath, name: &str| -> Option<(SystemPathBuf, Vec<String>)> {
+        for (conftest, loaded) in conftests.iter().copied() {
+            let conftest_directory = conftest.file(db).path(db).as_system_path()?.parent()?;
+            if !directory.starts_with(conftest_directory) {
+                continue;
+            }
+            if !binds_symbol(db, conftest, name) {
+                continue;
+            }
+            if !loaded {
+                return None;
+            }
+            return Some((
+                conftest_directory.to_path_buf(),
+                literal_paths(db, conftest, name)?,
+            ));
+        }
+        Some((SystemPathBuf::default(), Vec::new()))
+    };
+    // each path pytest checks as it looks for the module, below `invocation`
+    let mut checked: Vec<&SystemPath> = path
+        .ancestors()
+        .take_while(|ancestor| *ancestor != invocation && ancestor.starts_with(invocation))
+        .collect();
+    checked.reverse();
+    for entry in checked {
+        let Some(directory) = entry.parent() else {
+            continue;
+        };
+        if let Some((base, listed)) = nearest(directory, "collect_ignore")
+            && listed
+                .iter()
+                .any(|listed| base.join(listed).as_path() == entry)
+        {
+            return true;
+        }
+        if let Some((base, globs)) = nearest(directory, "collect_ignore_glob")
+            && globs
+                .iter()
+                .any(|glob| fnmatch(entry.as_str(), base.join(glob).as_str()))
+        {
+            return true;
+        }
+    }
+    let ConfiguredControls::Read(controls) = configuration.controls else {
+        return false;
+    };
+    let names = |left_out: &SystemPath| path.starts_with(left_out);
+    let matches_glob = |glob: &SystemPath| {
+        path.ancestors()
+            .any(|ancestor| fnmatch(ancestor.as_str(), glob.as_str()))
+    };
+    controls
+        .left_out
+        .iter()
+        .flatten()
+        .any(|left_out| match left_out {
+            LeftOut::Path(entry) => names(&invocation.join(&**entry)),
+            LeftOut::Glob(glob) => matches_glob(&invocation.join(&**glob)),
+            LeftOut::NodeId(_) => false,
+        })
 }
 
 /// the directories a run from `directory` looks in for `testpaths`: each directory it gives that

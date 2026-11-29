@@ -18,14 +18,14 @@ use crate::{
         diagnostic::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
             FINAL_ON_NON_METHOD, INEFFECTIVE_PRIVATE, INVALID_ARGUMENT_TYPE, INVALID_FIXTURE_TYPE,
-            INVALID_PARAMETER_DEFAULT, INVALID_PARAMETRIZE, INVALID_PARAMSPEC, INVALID_TYPE_FORM,
-            InvalidDecoratorDef, MISSING_ATTRIBUTE, REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION,
-            REIFIED_CLASSMETHOD, STATIC_ASSERT_ERROR, TRAILING_LAMBDA_PARAMETERS,
-            TRAILING_LAMBDA_RETURN_TYPE, TYPE_ASSERTION_FAILURE, UNKNOWN_FIXTURE, UNSOUND_RETURN,
-            USELESS_OVERLOAD_BODY, add_type_expression_reference_link,
-            check_runtime_checkable_argument, is_invalid_typed_dict_literal,
-            report_bad_argument_to_get_protocol_members, report_bad_argument_to_protocol_interface,
-            report_bool_as_int, report_implicit_return_type, report_invalid_decorator_def,
+            INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef,
+            MISSING_ATTRIBUTE, REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD,
+            STATIC_ASSERT_ERROR, TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE,
+            TYPE_ASSERTION_FAILURE, UNKNOWN_FIXTURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
+            add_type_expression_reference_link, check_runtime_checkable_argument,
+            is_invalid_typed_dict_literal, report_bad_argument_to_get_protocol_members,
+            report_bad_argument_to_protocol_interface, report_bool_as_int,
+            report_implicit_return_type, report_invalid_decorator_def,
             report_invalid_explicit_return, report_invalid_generator_function_return_type,
             report_invalid_repeated_underscore, report_invalid_total_ordering_call,
             report_issubclass_check_against_protocol_with_non_method_members,
@@ -264,7 +264,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         });
         self.validate_unpacked_typed_dict_kwargs(parameters);
 
-        self.check_pytest_function(function);
+        self.check_pytest_function();
 
         // basedpython: enforce `local` (no escape), both on the function's own
         // parameters and on a trailing-lambda block's `it`, which is borrowed
@@ -956,10 +956,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// Check a pytest test or fixture function: its parameters against the
-    /// fixtures they resolve to, and any `@pytest.mark.parametrize` markers
-    /// against the function's signature. A function pytest does not manage is
-    /// left untouched.
-    fn check_pytest_function(&self, function_node: &ast::StmtFunctionDef) {
+    /// fixtures they resolve to. A function pytest does not manage is left
+    /// untouched. Its `parametrize` marks are checked with the module, as pytest
+    /// collects it (see `pytest::report_collection_failures`).
+    fn check_pytest_function(&self) {
         let env = self.program_environment();
         let db = self.db();
         // what this checks is only ever reported, and nothing is reported for a file that is not
@@ -973,8 +973,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
             return;
         }
-
-        self.check_parametrize(function_node, function);
 
         let callable = function.signature(db);
         let Some(signature) = callable.iter().last() else {
@@ -1054,89 +1052,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         builder
                             .into_diagnostic(format_args!("No fixture named `{name}` is defined"));
                     }
-                }
-            }
-        }
-    }
-
-    /// Check every `@pytest.mark.parametrize` marker on `function_node`: each
-    /// name against the names pytest computes for the test, and each value
-    /// row's length against the number of names.
-    fn check_parametrize(&self, function_node: &ast::StmtFunctionDef, function: FunctionType<'db>) {
-        let env = self.program_environment();
-        let db = self.db();
-
-        for decorator in &function_node.decorator_list {
-            let Some(marker) =
-                pytest::parametrize_marker(db, env, function.definition(db), decorator)
-            else {
-                continue;
-            };
-
-            for name in &marker.names {
-                if pytest::may_use_fixture_name(db, function, name) {
-                    continue;
-                }
-                let Some(builder) = self
-                    .context
-                    .report_lint(&INVALID_PARAMETRIZE, marker.argnames)
-                else {
-                    continue;
-                };
-                // pytest's message for a name the test does not use says what the mark passes
-                // it to, and names a parameter the test takes with a default
-                let has_default = function_node
-                    .parameters
-                    .args
-                    .iter()
-                    .chain(&function_node.parameters.kwonlyargs)
-                    .any(|parameter| {
-                        parameter.default.is_some() && parameter.name().as_str() == name
-                    });
-                let function_name = &function_node.name;
-                if has_default {
-                    builder.into_diagnostic(format_args!(
-                        "`{function_name}` already takes an argument `{name}` with a default value",
-                    ));
-                } else {
-                    let used = match marker.passes_indirectly(name) {
-                        Some(true) => "fixture",
-                        Some(false) => "argument",
-                        None => "argument or fixture",
-                    };
-                    builder.into_diagnostic(format_args!(
-                        "`{function_name}` uses no {used} `{name}` to parametrize",
-                    ));
-                }
-            }
-
-            if marker.names.len() > 1
-                && let Some(argvalues) = marker.argvalues
-            {
-                self.check_parametrize_arity(argvalues, marker.names.len());
-            }
-        }
-    }
-
-    /// Check that each literal value row in `argvalues` has `arity` elements.
-    /// Rows that are not list/tuple literals cannot be checked and are skipped.
-    fn check_parametrize_arity(&self, argvalues: &ast::Expr, arity: usize) {
-        let rows = match argvalues {
-            ast::Expr::List(list) => &list.elts,
-            ast::Expr::Tuple(tuple) => &tuple.elts,
-            _ => return,
-        };
-        for row in rows {
-            let row_len = match row {
-                ast::Expr::Tuple(tuple) => tuple.elts.len(),
-                ast::Expr::List(list) => list.elts.len(),
-                _ => continue,
-            };
-            if row_len != arity {
-                if let Some(builder) = self.context.report_lint(&INVALID_PARAMETRIZE, row) {
-                    builder.into_diagnostic(format_args!(
-                        "parametrize value set has {row_len} values, but {arity} names were given",
-                    ));
                 }
             }
         }

@@ -2,5 +2,4 @@
 source: crates/ty_server/tests/e2e/test_cases.rs
 expression: "listing_of(&mut server, \"test_set_marks.py\")"
 ---
-test_skipped_set
-test_set_using_fixtures
+error test_set_marks.py: `pytest.param` cannot add a `usefixtures` mark 5:53-5:86

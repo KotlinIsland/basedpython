@@ -380,7 +380,7 @@ fn file_alone(
             uri,
             source: STATIC.to_owned(),
             unsaved: false,
-            tests: read,
+            tests: static_tests(db, file, ty_ide::test_runner(db, file), read, encoding),
         },
     }
 }
@@ -454,10 +454,23 @@ fn every_file(
             answer.errors(found);
         }
         for file in &db.project().files(db) {
-            if found.is_some() && ty_ide::test_runner(db, file) == TestRunner::Pytest {
+            let file_runner = ty_ide::test_runner(db, file);
+            if found.is_some() && file_runner == TestRunner::Pytest {
                 continue;
             }
-            let tests = read(file);
+            // a file a run of pytest given no path, from the project's root as the collection runs
+            // it, does not collect is no test file of the project, though a request for it alone
+            // answers it, as a run given its path collects it
+            if file_runner == TestRunner::Pytest
+                && !ty_python_semantic::pytest_run_may_collect(
+                    db,
+                    db.program_file(file),
+                    db.project().root(db),
+                )
+            {
+                continue;
+            }
+            let tests = static_tests(db, file, file_runner, read(file), encoding);
             if tests.is_empty() {
                 continue;
             }
@@ -466,7 +479,7 @@ fn every_file(
             };
             read_files.push((
                 TestFile {
-                    runner: runner(db, file),
+                    runner: file_runner.as_str().to_owned(),
                     manage: manage(db, file),
                     uri,
                     source: STATIC.to_owned(),
@@ -949,6 +962,78 @@ fn runner(db: &ProjectDatabase, file: File) -> String {
 
 fn manage(db: &ProjectDatabase, file: File) -> Option<Uri> {
     file_to_uri(db, ty_ide::enclosing_django_manage_script(db, file)?)
+}
+
+/// `tests`, the tests read from the text of `file`, whose tests `runner` runs, as a static answer
+/// gives them: where the checker proves pytest fails to collect the module, an error in place of
+/// every test, and where it proves pytest fails to collect a class, an error in place of the class,
+/// after the rest, as pytest's collection has them
+/// ([`ty_python_semantic::pytest_collection_errors`])
+fn static_tests(
+    db: &ProjectDatabase,
+    file: File,
+    runner: TestRunner,
+    mut tests: Vec<TestItem>,
+    encoding: PositionEncoding,
+) -> Vec<TestItem> {
+    if runner != TestRunner::Pytest {
+        return tests;
+    }
+    for error in ty_python_semantic::pytest_collection_errors(db, db.program_file(file)) {
+        let range = error.range.and_then(|range| {
+            range
+                .to_lsp_range(db, file, encoding)
+                .map(|range| range.local_range())
+        });
+        let item = |name: String| TestItem {
+            name,
+            kind: ERROR.to_owned(),
+            id: None,
+            range,
+            selection_range: range,
+            message: Some(error.message.clone()),
+            unittest: false,
+            children: Vec::new(),
+        };
+        match error.classes.split_last() {
+            Some((class, outer)) => {
+                if let Some(item) = replace_class(&mut tests, outer, class, item(class.clone())) {
+                    tests.push(item);
+                }
+            }
+            None => {
+                tests.clear();
+                let path = file.path(db).as_str();
+                tests.push(item(
+                    path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+                ));
+            }
+        }
+    }
+    tests
+}
+
+/// puts `error` in place of the class named `class` among `items`, where it is collected in the
+/// classes named `outer`, outermost first, after the other items collected with it, or gives it
+/// back when no class is collected there
+fn replace_class(
+    items: &mut Vec<TestItem>,
+    outer: &[String],
+    class: &str,
+    error: TestItem,
+) -> Option<TestItem> {
+    let Some((first, rest)) = outer.split_first() else {
+        items.retain(|item| !(item.kind == CLASS && item.name == class));
+        items.push(error);
+        return None;
+    };
+    match items
+        .iter_mut()
+        .find(|item| item.kind == CLASS && item.name == *first)
+    {
+        Some(item) => replace_class(&mut item.children, rest, class, error),
+        None => Some(error),
+    }
 }
 
 /// The tests in `file`, arranged under the classes they are collected in.

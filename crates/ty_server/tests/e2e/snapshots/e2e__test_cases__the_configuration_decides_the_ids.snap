@@ -1,6 +1,6 @@
 ---
 source: crates/ty_server/tests/e2e/test_cases.rs
-expression: listing(&mut server)
+expression: "format!(\"{}\\n\\n{}\", listing(&mut server),\nlisting_of(&mut server, \"test_duplicates.py\"))"
 ---
 test_values
   test_values[1] 6:31-6:32
@@ -11,11 +11,9 @@ test_values
 test_ids
   test_ids[first] 9:31-9:58
   test_ids[B] 9:60-9:61
-test_stacked
-test_duplicates
 test_hidden
-  test_hidden 19:31-19:32
-  test_hidden[b] 19:34-19:35
+  test_hidden 12:31-12:32
+  test_hidden[b] 12:34-12:35
 test_fixture
   test_fixture[one] -
   test_fixture[two] -
@@ -33,3 +31,5 @@ TestBody
 test_callable_ids
 test_module_scope
 test_plain
+
+error test_duplicates.py: value sets 0 and 1 are given the same id `1`, which `strict_parametrization_ids` refuses 2:34-2:35

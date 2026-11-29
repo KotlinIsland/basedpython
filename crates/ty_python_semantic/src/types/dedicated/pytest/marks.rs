@@ -69,6 +69,11 @@ impl<'a, 'db> MarkArguments<'a, 'db> {
         self.unreadable
     }
 
+    /// each keyword argument, over every call, with the definition whose scope types it
+    pub(super) fn keywords(&self) -> &[(Definition<'db>, &'a ast::Keyword)] {
+        &self.keywords
+    }
+
     /// the name of each keyword argument, over every call
     pub(super) fn keyword_names(&self) -> impl Iterator<Item = &str> {
         self.keywords

@@ -19,6 +19,7 @@
 
 use ruff_db::files::FilePath;
 use ruff_db::parsed::parsed_module;
+use ruff_db::system::SystemPath;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, HasNodeIndex};
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
@@ -29,7 +30,9 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::place::known_module_symbol;
+use crate::types::context::InferContext;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::diagnostic::{INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics};
 use crate::types::infer::{function_known_decorators, original_class_type};
 use crate::types::{
     ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
@@ -2033,11 +2036,11 @@ fn may_be<'db>(db: &'db dyn Db, ty: Type<'db>, is_one: &dyn Fn(Type<'db>) -> boo
 /// check anchors its diagnostics to.
 pub(in crate::types) struct ParametrizeMarker<'ast> {
     /// the `argnames` expression
-    pub(in crate::types) argnames: &'ast ast::Expr,
+    argnames: &'ast ast::Expr,
     /// the names parsed out of `argnames`
-    pub(in crate::types) names: Vec<Name>,
+    names: Vec<Name>,
     /// the `argvalues` expression, when one is supplied
-    pub(in crate::types) argvalues: Option<&'ast ast::Expr>,
+    argvalues: Option<&'ast ast::Expr>,
     /// which of the names it passes to the fixtures of those names
     indirect: Indirect,
 }
@@ -2143,7 +2146,7 @@ impl ParametrizeMarker<'_> {
     }
 
     /// whether the marker passes `name` to the fixture of that name: `None` when that is not known
-    pub(in crate::types) fn passes_indirectly(&self, name: &Name) -> Option<bool> {
+    fn passes_indirectly(&self, name: &Name) -> Option<bool> {
         match &self.indirect {
             Indirect::None => Some(false),
             Indirect::All => Some(true),
@@ -2501,6 +2504,7 @@ mod closure;
 mod collection;
 mod completion;
 mod config;
+mod failures;
 mod fixtures;
 mod generated;
 mod literal_requests;
@@ -2547,6 +2551,194 @@ pub fn pytest_test_cases<'db>(
         return Some(&[]);
     }
     cases::binding_cases(db, test.binding)
+}
+
+/// an error pytest raises collecting a test module, which the checker proves before anything runs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PytestCollectionError {
+    /// the names of the classes, outermost first, down to the class whose collection fails, empty
+    /// when the module's does
+    pub classes: Vec<String>,
+    pub message: String,
+    /// where in the module's file what pytest fails is written, when it is written there
+    pub range: Option<TextRange>,
+}
+
+/// the errors pytest certainly raises collecting `file` (see `failures::certain_failures`): one of
+/// the module, which fails its whole collection, or else one of each class whose collection fails
+/// and that is not collected in a class that fails, in the order pytest collects them
+pub fn pytest_collection_errors<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Vec<PytestCollectionError> {
+    if !collection::is_pytest_test_file(db, file) {
+        return Vec::new();
+    }
+    let failures = failures::certain_failures(db, file);
+    let error = |classes: &[Name], failure: &failures::Failure<'db>| PytestCollectionError {
+        classes: classes.iter().map(ToString::to_string).collect(),
+        message: failure.message.to_string(),
+        range: (failure.file == file).then_some(failure.range),
+    };
+    if let Some(failure) = failures.import.first() {
+        return vec![error(&[], failure)];
+    }
+    if let Some(failure) = failures
+        .tests
+        .iter()
+        .flat_map(|test| &test.failures)
+        .find(|failure| failure.at_import)
+    {
+        return vec![error(&[], failure)];
+    }
+    if let Some(failure) = failures
+        .tests
+        .iter()
+        .filter(|test| test.classes.is_empty())
+        .find_map(|test| test.failures.first())
+    {
+        return vec![error(&[], failure)];
+    }
+    let mut failed: Vec<(&[Name], &failures::Failure<'db>)> = Vec::new();
+    for test in &failures.tests {
+        let Some(failure) = test.failures.first() else {
+            continue;
+        };
+        if failed
+            .iter()
+            .any(|(classes, _)| test.classes.starts_with(classes))
+        {
+            continue;
+        }
+        // a class collected in this one is never collected once this one fails
+        failed.retain(|(classes, _)| !classes.starts_with(&test.classes));
+        failed.push((&test.classes, failure));
+    }
+    failed
+        .into_iter()
+        .map(|(classes, failure)| error(classes, failure))
+        .collect()
+}
+
+/// whether a run of pytest given no path, from `invocation`, may collect the test module `file`:
+/// `testpaths`, which it uses when `invocation` is its configuration's directory, and the
+/// positional arguments of `addopts` say where it looks, `norecursedirs` which directories it
+/// leaves out as it looks there, and `collect_ignore`, `collect_ignore_glob`, `--ignore` and
+/// `--ignore-glob` what it leaves out. a run given the module's path collects it whatever these
+/// say
+pub fn pytest_run_may_collect<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    invocation: &SystemPath,
+) -> bool {
+    nodes::run_may_collect(db, file, invocation)
+}
+
+/// a test an error is raised for, by its function and the names of its classes
+type RaisedFor<'a, 'db> = (Definition<'db>, &'a [Name]);
+
+/// reports in `file` what pytest certainly raises collecting it, or importing it, as
+/// `invalid-parametrize` or `marked-fixture` (see `failures::certain_failures`), and what it raises
+/// collecting another module of a mark written in `file`, of a test or class `file` defines that the
+/// other module collects, but for an argument the signature of the call that gives it refuses, which
+/// the checker reports as the call's error. an error of a mark is reported once, at the mark,
+/// whichever tests it is raised for
+pub(in crate::types) fn report_collection_failures(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    diagnostics: &mut TypeCheckDiagnostics,
+) {
+    let failures = failures::certain_failures(db, file);
+    // what the modules that collect a test defined here raise of a mark written here
+    let elsewhere: Vec<failures::CertainFailures<'_, '_>> =
+        if fixtures::installed_pytest_version(db, file.program(db)).is_some() {
+            nodes::collected_elsewhere(db, file.program(db))
+                .get(&file)
+                .into_iter()
+                .flatten()
+                .map(|module| failures::certain_failures(db, *module))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    // each error once, with the tests it is raised for, by their functions and classes
+    let mut reported: Vec<(&failures::Failure<'_>, Vec<RaisedFor<'_, '_>>)> = Vec::new();
+    let raised = failures
+        .import
+        .iter()
+        .map(|failure| (*failure, None))
+        .chain(
+            std::iter::once(&failures)
+                .chain(&elsewhere)
+                .flat_map(|failures| &failures.tests)
+                .flat_map(|test| {
+                    test.failures
+                        .iter()
+                        .map(move |failure| (failure, Some((test.test, &*test.classes))))
+                }),
+        );
+    for (failure, test) in raised {
+        if failure.kind == failures::FailureKind::Signature || failure.file != file {
+            continue;
+        }
+        let same = reported.iter().position(|(seen, _)| {
+            seen.range == failure.range
+                && match (&seen.group, &failure.group) {
+                    (Some(seen), Some(group)) => seen == group,
+                    (None, None) => seen.message == failure.message,
+                    _ => false,
+                }
+        });
+        let index = same.unwrap_or_else(|| {
+            reported.push((failure, Vec::new()));
+            reported.len() - 1
+        });
+        if let Some(test) = test
+            && let Some((_, tests)) = reported.get_mut(index)
+            && !tests.contains(&test)
+        {
+            tests.push(test);
+        }
+    }
+    if reported.is_empty() {
+        return;
+    }
+    let env = ProgramEnvironment::from_file(file);
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let context = InferContext::new(
+        db,
+        &env,
+        global_scope(db, file),
+        file.file(db),
+        file,
+        &parsed,
+    );
+    for (failure, tests) in reported {
+        let lint = match failure.kind {
+            failures::FailureKind::MarkedFixture => &MARKED_FIXTURE,
+            failures::FailureKind::Parametrize | failures::FailureKind::Signature => {
+                &INVALID_PARAMETRIZE
+            }
+        };
+        // a test is collected only from code that runs, which ty may take for unreachable
+        let Some(builder) = context.report_lint_in_any_code(lint, failure.range) else {
+            continue;
+        };
+        let mut diagnostic = builder.into_diagnostic(&*failure.message);
+        match tests.len() {
+            0 | 1 => {}
+            2 => {
+                diagnostic.info("pytest raises it for 1 other test the mark is applied to");
+            }
+            count => {
+                diagnostic.info(format_args!(
+                    "pytest raises it for {} other tests the mark is applied to",
+                    count - 1
+                ));
+            }
+        }
+    }
+    diagnostics.extend(&context.finish().diagnostics);
 }
 
 /// the autouse fixtures pytest sets up for each test it collects from `file`, by the binding the

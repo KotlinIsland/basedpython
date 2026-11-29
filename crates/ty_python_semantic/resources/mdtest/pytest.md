@@ -995,6 +995,20 @@ class TestUnrelated:
         return 1
 ```
 
+A mark's error is reported once, whichever tests it is raised for:
+
+`test_every_test.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`test_first` uses no argument `x` to parametrize"
+pytestmark = [pytest.mark.parametrize("x", [1])]
+
+def test_first() -> None: ...
+def test_second() -> None: ...
+```
+
 `other/test_subclass.py`:
 
 ```py
@@ -9868,6 +9882,1949 @@ def test_function() -> None: ...
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nothere", [1])  # error: [invalid-parametrize] "uses no argument `nothere`"
 async def test_coroutine() -> None: ...
+```
+
+## What pytest refuses of a `parametrize` mark
+
+pytest applies each `parametrize` mark of a test it collects, and fails the collection of the
+module, or of the class the test is collected under, when it refuses one. Beyond the names the test
+uses, what it refuses is read off the mark's arguments, where each value is written out, so that
+nothing that runs before pytest may change it.
+
+### Value sets
+
+Each value set has as many values as the mark has names: a `pytest.param` its arguments, a list or
+tuple its elements, and a string its characters. A value that is no sequence has no values at all:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_sets.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+@pytest.mark.parametrize("a, b", [pytest.param(1)])
+def test_param(a, b) -> None: ...
+
+# error: [invalid-parametrize] "parametrize value set is not a sequence, but 2 names were given"
+@pytest.mark.parametrize("a, b", [1])
+def test_number(a, b) -> None: ...
+
+# error: [invalid-parametrize] "parametrize value set has 3 values, but 2 names were given"
+@pytest.mark.parametrize("a, b", ["xyz"])
+def test_string(a, b) -> None: ...
+
+# ok
+@pytest.mark.parametrize("a, b", ["xy", pytest.param(1, 2), (3, 4)])
+def test_two(a, b) -> None: ...
+```
+
+One name with a comma after it takes each value set as a sequence holding the value, from pytest
+9.1:
+
+`test_comma.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "parametrize value set is not a sequence, but 1 name was given"
+@pytest.mark.parametrize("x,", [1])
+def test_number(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x,", [(1,)])
+def test_tuple(x) -> None: ...
+```
+
+A value set code builds is not read:
+
+`test_built.py`:
+
+```py
+import pytest
+
+def rows() -> list[tuple[int, int]]:
+    return [(1, 2)]
+
+ROW = (1,)
+
+# ok
+@pytest.mark.parametrize("a, b", rows())
+def test_rows(a, b) -> None: ...
+
+# ok
+@pytest.mark.parametrize("a, b", [ROW + (2,)])
+def test_concatenated(a, b) -> None: ...
+```
+
+### Names
+
+`request` names pytest's own fixture, and a name is passed once, by one mark or by all of them
+together. pytest applies the mark nearest the `def` first, so the one above it is the one that
+passes a name again:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_names.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`request` is pytest's own fixture, which cannot be parametrized"
+@pytest.mark.parametrize("request", [1])
+def test_request(request) -> None: ...
+
+# error: [invalid-parametrize] "`x` is given more than once"
+@pytest.mark.parametrize("x, x", [(1, 2)])
+def test_twice(x) -> None: ...
+
+# error: [invalid-parametrize] "`x` is parametrized by another `parametrize` mark of `test_stacked` too"
+@pytest.mark.parametrize("x", [1])
+@pytest.mark.parametrize("x", [2])
+def test_stacked(x) -> None: ...
+```
+
+pytest applies a class's marks after its test's own, so a class's mark is the one that passes a name
+again. A mark of a class is checked against each test collected under it:
+
+`test_class.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`x` is parametrized by another `parametrize` mark of `test_again` too"
+@pytest.mark.parametrize("x", [1])
+class TestAgain:
+    @pytest.mark.parametrize("x", [2])
+    def test_again(self, x) -> None: ...
+
+# error: [invalid-parametrize] "`test_ignores` uses no argument `y` to parametrize"
+@pytest.mark.parametrize("y", [1])
+class TestUnused:
+    def test_uses(self, y) -> None: ...
+    def test_ignores(self) -> None: ...
+
+# ok
+@pytest.mark.parametrize("z", [1])
+class TestUses:
+    @pytest.mark.parametrize("w", [2])
+    def test_both(self, z, w) -> None: ...
+```
+
+A name a `pytest_generate_tests` hook adds is one the test uses:
+
+`test_hook.py`:
+
+```py
+import pytest
+
+def pytest_generate_tests(metafunc):
+    metafunc.fixturenames.append("added")
+
+# ok
+@pytest.mark.parametrize("added", [1])
+class TestAdded:
+    def test_added(self) -> None: ...
+```
+
+### `ids`
+
+`ids` gives as many ids as there are value sets, or none at all, and an empty `argvalues` is one
+value set of its own. `pytest.HIDDEN_PARAM` leaves out the id of one value set at most:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_ids.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`ids` gives 1 id for 2 value sets"
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_short(x) -> None: ...
+
+# error: [invalid-parametrize] "`pytest.HIDDEN_PARAM` hides the id of more than one value set"
+@pytest.mark.parametrize("x", [1, 2], ids=[pytest.HIDDEN_PARAM, pytest.HIDDEN_PARAM])
+def test_hidden(x) -> None: ...
+
+# error: [invalid-parametrize] "hides the id of more than one value set"
+@pytest.mark.parametrize("x", [pytest.param(1, id=pytest.HIDDEN_PARAM), 2], ids=[None, pytest.HIDDEN_PARAM])
+def test_hidden_param(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=[])
+def test_none(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [], ids=["only"])
+def test_empty(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=[pytest.HIDDEN_PARAM, "b"])
+def test_hidden_once(x) -> None: ...
+```
+
+`ids` code builds is not read:
+
+`test_built_ids.py`:
+
+```py
+import pytest
+
+def make() -> list[str]:
+    return ["a", "b"]
+
+IDS = make()
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=IDS)
+def test_built(x) -> None: ...
+```
+
+### `indirect`
+
+`indirect` names only names the mark passes, a string by its characters:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_indirect.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def x(request):
+    return request.param
+
+# error: [invalid-parametrize] "`indirect` names `y`, which this mark does not pass"
+@pytest.mark.parametrize("x", [1], indirect=["y"])
+def test_other(x) -> None: ...
+
+# error: [invalid-parametrize] "`indirect` names `y`, which this mark does not pass"
+@pytest.mark.parametrize("x", [1], indirect="xy")
+def test_characters(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [1], indirect="x")
+def test_string(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x, y", [(1, 2)], indirect=["x"])
+def test_some(x, y) -> None: ...
+```
+
+### `pytest.param`
+
+From pytest 8.4, `pytest.param` refuses a `usefixtures` mark as the module is imported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_param.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`pytest.param` cannot add a `usefixtures` mark"
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.usefixtures("tmp_path"))])
+def test_usefixtures(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [pytest.param(1, marks=[pytest.mark.skip]), pytest.param(2, id=None)])
+def test_other_marks(x) -> None: ...
+```
+
+### What may change the marks before pytest applies them
+
+pytest applies a test's marks as they are once its `pytest_generate_tests` hooks have run, so a hook
+that may reach the test's item, `metafunc.definition`, may change them first, as may anything that
+reaches a test's `pytestmark`, or a mark through a name that holds it. Nothing is reported then:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_hook_reads.py`:
+
+```py
+import pytest
+
+def pytest_generate_tests(metafunc):
+    metafunc.definition.own_markers.clear()
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_cleared_by_hook(x) -> None: ...
+```
+
+`test_cleared.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_cleared(x) -> None: ...
+
+test_cleared.pytestmark.clear()  # error: [missing-attribute]
+```
+
+`test_held.py`:
+
+```py
+import pytest
+
+held = pytest.mark.parametrize("x", [1, 2], ids=["a"])
+
+# ok
+@held
+def test_held(x) -> None: ...
+```
+
+A hook that reads no more of `metafunc` than `fixturenames` leaves the marks alone:
+
+`appended/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    metafunc.fixturenames.append("added")
+```
+
+`appended/test_appended.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`ids` gives 1 id for 2 value sets"
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_appended(x) -> None: ...
+```
+
+Code that reaches no test, class or module object leaves the marks alone, whatever it reaches
+through `getattr` or `__dict__`:
+
+`test_unrelated.py`:
+
+```py
+import pytest
+
+class Settings:
+    value = 1
+
+    def __init__(self) -> None:
+        self.__dict__["other"] = 2
+
+def read(settings: Settings) -> int:
+    return getattr(settings, "value")
+
+# error: [invalid-parametrize] "`test_unrelated` uses no argument `missing` to parametrize"
+@pytest.mark.parametrize("missing", [1])
+def test_unrelated() -> None: ...
+```
+
+A hook that only reads a mark other than `parametrize` off the test's item leaves the marks alone:
+
+`reading/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.get_closest_marker("slow"):
+        pass
+```
+
+`reading/test_reading.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`test_reading` uses no argument `missing` to parametrize"
+@pytest.mark.parametrize("missing", [1])
+def test_reading() -> None: ...
+```
+
+pytest parametrizes no generator test: from pytest 8.4 it refuses one, and before it leaves one out:
+
+`test_generator.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_generator(x):
+    yield x
+```
+
+A test is read where pytest collects it, under any name:
+
+`test_alias.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+@pytest.mark.parametrize("a, b", [(1,)])
+def _implementation(a, b) -> None: ...
+
+test_alias = _implementation
+```
+
+### What pytest may not collect
+
+What pytest may not collect, or may collect in its own way, raises nothing: a class a falsy
+`__test__` leaves out, a module whose import may skip, and a module a `conftest.py`'s
+`pytest_pycollect_makeitem` may make other items of:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+from _pytest.outcomes import importorskip as importorskip
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+def importorskip(modname: str) -> object: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_left_out.py`:
+
+```py
+import pytest
+
+class TestLeftOut:
+    # ok
+    @pytest.mark.parametrize("x", [1, 2], ids=["a"])
+    def test_left_out(self, x) -> None: ...
+
+TestLeftOut.__test__ = False  # error: [missing-attribute]
+```
+
+`test_skipped.py`:
+
+```py
+import pytest
+
+pytest.importorskip("not_installed")
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_skipped(x) -> None: ...
+```
+
+`made/conftest.py`:
+
+```py
+def pytest_pycollect_makeitem(collector, name, obj):
+    return None
+```
+
+`made/test_made.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_made(x) -> None: ...
+```
+
+### The marks of a module
+
+The module's `pytestmark` is applied to every test it collects:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_module.py`:
+
+```py
+import pytest
+
+pytestmark = [
+    # error: [invalid-parametrize] "`ids` gives 3 ids for 2 value sets"
+    pytest.mark.parametrize("x", [1, 2], ids=["a", "b", "c"])
+]
+
+def test_marked(x) -> None: ...
+```
+
+### A mark made by `with_args`
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_with_args.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "`ids` gives 1 id for 2 value sets"
+@pytest.mark.parametrize.with_args("x", [1, 2], ids=["a"])
+def test_with_args(x) -> None: ...
+```
+
+### What the configuration refuses
+
+pytest refuses two value sets given one id under `strict_parametrization_ids`, a string value too
+long for an id it makes under `parametrize_long_str_id_strategy = disallow`, and a mark with no
+value sets under `empty_parameter_set_mark = fail_at_collect`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_parametrization_ids = true
+parametrize_long_str_id_strategy = disallow
+empty_parameter_set_mark = fail_at_collect
+```
+
+`test_configured.py`:
+
+```py
+import pytest
+
+LONG = "a" * 101
+
+# error: [invalid-parametrize] "value sets 0 and 1 are given the same id `1`, which `strict_parametrization_ids` refuses"
+@pytest.mark.parametrize("x", [1, 1])
+def test_duplicate(x) -> None: ...
+
+# error: [invalid-parametrize] "the value of `x` in value set 0 is too long for an id"
+@pytest.mark.parametrize("x", [LONG])
+def test_long(x) -> None: ...
+
+# error: [invalid-parametrize] "parametrize is given no value sets"
+@pytest.mark.parametrize("x", [])
+def test_empty(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [LONG, 1], ids=["long", "one"])
+def test_named(x) -> None: ...
+```
+
+### A hook that may give the ids leaves duplicates unreported
+
+A `pytest_make_parametrize_id` hook may tell two value sets apart:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+strict_parametrization_ids = true
+```
+
+`conftest.py`:
+
+```py
+def pytest_make_parametrize_id(config, val, argname):
+    return None
+```
+
+`test_hooked.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.parametrize("x", [1, 1])
+def test_duplicate(x) -> None: ...
+```
+
+### A `.by` test module
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_based.by`:
+
+```by
+import pytest
+
+# error: [invalid-parametrize] "`ids` gives 1 id for 2 value sets"
+@pytest.mark.parametrize("x", [1, 2], ids=["a"])
+def test_ids(x: int): ...
+```
+
+### Before pytest 8.4
+
+Before pytest 9.1 one name with a comma after it takes each value set whole, and before pytest 8.4
+`pytest.param` takes a `usefixtures` mark:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 3, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_older.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.parametrize("x,", [1])
+def test_comma(x) -> None: ...
+
+# ok
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.usefixtures("tmp_path"))])
+def test_usefixtures(x) -> None: ...
+```
+
+## A mark applied to a fixture
+
+### pytest 9 refuses it
+
+A mark does nothing to a fixture, and from pytest 9 importing the module fails, above
+`@pytest.fixture` or below it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def base() -> int:
+    return 1
+
+# snapshot
+@pytest.mark.usefixtures("base")
+@pytest.fixture
+def above() -> int:
+    return 1
+```
+
+```snapshot
+error[marked-fixture]: the mark `usefixtures` cannot be applied to the fixture `above`
+ --> src/conftest.py:8:1
+  |
+8 | @pytest.mark.usefixtures("base")
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+`test_fixtures.py`:
+
+```py
+import pytest
+
+@pytest.fixture(scope="module")
+# error: [marked-fixture] "the mark `skip` cannot be applied to the fixture `below`"
+@pytest.mark.skip
+def below() -> int:
+    return 1
+
+class TestFixtures:
+    # error: [marked-fixture] "the mark `slow` cannot be applied to the fixture `method`"
+    @pytest.mark.slow
+    @pytest.fixture
+    def method(self) -> int:
+        return 1
+
+# ok
+@pytest.mark.skip
+def test_marked(below) -> None: ...
+```
+
+Two marks below `@pytest.fixture` are one error, and a fixture that does not exist at runtime raises
+none:
+
+`test_two_marks.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+import pytest
+
+@pytest.fixture
+# error: [marked-fixture] "the mark `skip` cannot be applied to the fixture `twice`"
+@pytest.mark.skip
+@pytest.mark.xfail
+def twice() -> int:
+    return 1
+
+if TYPE_CHECKING:
+    # ok
+    @pytest.mark.skip
+    @pytest.fixture
+    def typed() -> int:
+        return 1
+```
+
+A mark called with a function alone applies itself to that function and returns it, so it applies
+nothing to the fixture:
+
+`test_passed_through.py`:
+
+```py
+import pytest
+
+def passthrough(function):
+    return function
+
+# ok
+@pytest.mark.slow(passthrough)
+@pytest.fixture
+def passed() -> int:
+    return 1
+```
+
+Another decorator between the mark and `@pytest.fixture` may hand the mark something else:
+
+`test_wrapped.py`:
+
+```py
+import pytest
+from _pytest.fixtures import FixtureFunctionDefinition
+
+def wrap(fixture: FixtureFunctionDefinition) -> FixtureFunctionDefinition:
+    return fixture
+
+# ok
+@pytest.mark.skip
+@wrap
+@pytest.fixture
+def wrapped() -> int:
+    return 1
+```
+
+### pytest 8 warns
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import HIDDEN_PARAM as HIDDEN_PARAM
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+import enum
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class _HiddenParam(enum.Enum):
+    token = 0
+
+HIDDEN_PARAM = _HiddenParam.token
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+    def with_args(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    __name__: str
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_older.py`:
+
+```py
+import pytest
+
+# ok
+@pytest.mark.usefixtures("tmp_path")
+@pytest.fixture
+def above() -> int:
+    return 1
 ```
 
 ## Fixtures from installed plugins

@@ -104,6 +104,9 @@ pub(super) struct SessionPlugins<'db> {
     groups: Box<[Box<[PluginScope<'db>]>]>,
     /// the first plugin the session may register that the checker cannot read
     unreadable: Option<UnreadablePlugin>,
+    /// the first plugin the session may register that cannot be read for more than the arguments
+    /// its `pytest_generate_tests` hook may supply, which may then do anything as pytest collects
+    unread_plugin: Option<UnreadablePlugin>,
     /// the names the `pytest_generate_tests` hooks of the session's modules may parametrize
     /// directly, which need no fixture
     generated: Box<[Name]>,
@@ -249,6 +252,13 @@ impl<'db> SessionPlugins<'db> {
     /// why some fixture of the session cannot be known, if one cannot
     pub(super) fn unreadable(&self) -> Option<&UnreadablePlugin> {
         self.unreadable.as_ref()
+    }
+
+    /// whether a plugin the session may register cannot be read for more than the arguments its
+    /// `pytest_generate_tests` hook may supply, whose effects on the marks of a test are read from
+    /// the hook itself
+    pub(super) fn plugins_unread(&self) -> bool {
+        self.unread_plugin.is_some()
     }
 
     /// which asynchronous fixtures pytest-asyncio is known to run and await, as far as the session's
@@ -430,10 +440,13 @@ pub(super) fn session_plugins<'db>(
         let stop = configuration.directory.as_deref();
         let conftests = initial_conftests(db, request_file.program(db), directory, stop);
         let mut session = session(db, request_file, configuration, &conftests);
-        if session.unreadable.is_none()
-            && let Some(conftest) = initial_conftest_elsewhere(db, request_file, directory, stop)
-        {
-            session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
+        if let Some(conftest) = initial_conftest_elsewhere(db, request_file, directory, stop) {
+            if session.unread_plugin.is_none() {
+                session.unread_plugin = Some(UnreadablePlugin::ConftestElsewhere(conftest.clone()));
+            }
+            if session.unreadable.is_none() {
+                session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
+            }
         }
         session.conftests = conftests.into_iter().rev().collect();
         session
@@ -635,6 +648,7 @@ struct Session<'db> {
     registering: Provenance,
     next_group: usize,
     unreadable: Option<UnreadablePlugin>,
+    unread_plugin: Option<UnreadablePlugin>,
     generated: Vec<Name>,
     import_mode: ImportMode,
     /// the directories importing a `conftest.py` or the test module has put on `sys.path` ahead
@@ -656,6 +670,7 @@ impl<'db> Session<'db> {
             registering: Provenance::Other,
             next_group: 0,
             unreadable: None,
+            unread_plugin: None,
             generated: Vec::new(),
             import_mode: ImportMode::Prepend,
             sys_path_front: Vec::new(),
@@ -664,6 +679,11 @@ impl<'db> Session<'db> {
     }
 
     fn mark_unreadable(&mut self, reason: UnreadablePlugin) {
+        if self.unread_plugin.is_none()
+            && !matches!(reason, UnreadablePlugin::GeneratesArguments(_))
+        {
+            self.unread_plugin = Some(reason.clone());
+        }
         if self.unreadable.is_none() {
             tracing::debug!("pytest fixtures cannot be determined: {reason}");
             self.unreadable = Some(reason);
@@ -1188,6 +1208,7 @@ impl<'db> Session<'db> {
         SessionPlugins {
             groups: groups.into_boxed_slice(),
             unreadable: self.unreadable,
+            unread_plugin: self.unread_plugin,
             generated: self.generated.into_boxed_slice(),
             awaited_fixtures,
             item_hooks,

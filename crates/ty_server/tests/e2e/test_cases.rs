@@ -210,7 +210,8 @@ fn listing(server: &mut TestServer) -> String {
 }
 
 /// each class, test and case of the project's file at `path` by its id, each under the item it is
-/// collected under, and a case with its range as `line:column-line:column`, or `-` when it has none
+/// collected under, and a case with its range as `line:column-line:column`, or `-` when it has none,
+/// and each error by its name and message
 fn listing_of(server: &mut TestServer, path: &str) -> String {
     fn walk(items: &Value, depth: usize, out: &mut Vec<String>) {
         for item in items.as_array().into_iter().flatten() {
@@ -225,7 +226,14 @@ fn listing_of(server: &mut TestServer, path: &str) -> String {
                 None => "-".to_owned(),
             };
             let id = item["id"].as_str().unwrap_or_default();
-            if item["kind"] == "case" {
+            if item["kind"] == "error" {
+                out.push(format!(
+                    "{}error {}: {} {range}",
+                    "  ".repeat(depth),
+                    item["name"].as_str().unwrap_or_default(),
+                    item["message"].as_str().unwrap_or_default()
+                ));
+            } else if item["kind"] == "case" {
                 assert_eq!(item["range"], item["selectionRange"], "{item:#}");
                 let name = item["name"].as_str().unwrap_or_default();
                 assert!(id.ends_with(name), "{item:#}");
@@ -278,15 +286,38 @@ fn a_generate_tests_hook_hides_every_case() -> Result<()> {
     Ok(())
 }
 
-/// the configuration decides how pytest tells ids apart and escapes them: duplicates fail the
-/// collection under `strict_parametrization_ids`, and an id is kept as written with escaping off
+/// the configuration decides how pytest tells ids apart and escapes them: an id is kept as written
+/// with escaping off, and under `strict_parametrization_ids` duplicates fail the collection of
+/// their module, which is then an error in place of its tests
 #[test]
 fn the_configuration_decides_the_ids() -> Result<()> {
-    let mut server = server(&[(
-        "pytest.ini",
-        "[pytest]\nstrict_parametrization_ids = true\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = true\n",
-    )])?;
-    insta::assert_snapshot!(listing(&mut server));
+    // `test_cases.py` without the tests whose ids are given twice
+    let unique = TEST
+        .replace(
+            "@pytest.mark.parametrize(\"x\", [1, 2])\n@pytest.mark.parametrize(\"y\", [\"a\", \"a\"])\ndef test_stacked(x, y): ...\n\n",
+            "",
+        )
+        .replace(
+            "@pytest.mark.parametrize(\"x\", [1, 1, \"a1\", \"a1\", \"b\", \"b\"])\ndef test_duplicates(x): ...\n\n",
+            "",
+        );
+    assert!(!unique.contains("test_stacked") && !unique.contains("test_duplicates"));
+    let mut server = server(&[
+        (
+            "pytest.ini",
+            "[pytest]\nstrict_parametrization_ids = true\ndisable_test_id_escaping_and_forfeit_all_rights_to_community_support = true\n",
+        ),
+        ("test_cases.py", unique.as_str()),
+        (
+            "test_duplicates.py",
+            "import pytest\n\n@pytest.mark.parametrize(\"x\", [1, 1, \"a1\", \"a1\"])\ndef test_duplicates(x): ...\n",
+        ),
+    ])?;
+    insta::assert_snapshot!(format!(
+        "{}\n\n{}",
+        listing(&mut server),
+        listing_of(&mut server, "test_duplicates.py")
+    ));
     Ok(())
 }
 
@@ -419,9 +450,9 @@ fn a_tuple_pytestmark_lists_no_cases() -> Result<()> {
 }
 
 /// `pytest.param` fails a parameter set with a `usefixtures` mark as the module runs, so pytest
-/// collects nothing from it, and no test of the module lists its cases
+/// collects nothing from it, and the module is an error in place of its tests
 #[test]
-fn a_parameter_set_using_fixtures_hides_the_cases_of_its_module() -> Result<()> {
+fn a_parameter_set_using_fixtures_is_an_error_of_its_module() -> Result<()> {
     let mut server = server(&[(
         "test_set_marks.py",
         r#"import pytest

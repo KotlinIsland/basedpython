@@ -12,7 +12,9 @@
 //! it without naming it, may parametrize through it, and leaves the hook able to supply any name
 //!
 //! reading `metafunc.definition` or `metafunc.config`, and passing what they hold on, supplies
-//! nothing: what a hook writes through either is ignored, by decision. through private api the
+//! nothing: what a hook writes through either is ignored, by decision, but for the marks of the
+//! test's item `metafunc.definition` reaches, which a hook may change before pytest applies them.
+//! one that only reads a mark other than `parametrize` off it by name, or its name, changes none. through private api the
 //! test's item can add to its fixture table (`_fixtureinfo.name2fixturedefs`) and the configuration
 //! can register a plugin (`pluginmanager.register`), and neither write is read
 //!
@@ -64,9 +66,12 @@ pub(super) enum AddedFixtureNames {
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct HookEffects {
     /// the names they may supply arguments for
-    pub(super) arguments: GeneratedArguments,
+    arguments: GeneratedArguments,
     /// the names they may add to `metafunc.fixturenames`
     pub(super) added: AddedFixtureNames,
+    /// whether they may reach `metafunc.definition`, the test's item, through which they may
+    /// change its marks before pytest applies them
+    reaches_definition: bool,
 }
 
 impl HookEffects {
@@ -74,6 +79,7 @@ impl HookEffects {
         Self {
             arguments: GeneratedArguments::Names(Box::default()),
             added: AddedFixtureNames::Names(Box::default()),
+            reaches_definition: false,
         }
     }
 
@@ -81,7 +87,13 @@ impl HookEffects {
         Self {
             arguments: GeneratedArguments::Any,
             added: AddedFixtureNames::Any,
+            reaches_definition: true,
         }
+    }
+
+    /// whether they may reach the test's item, and change its marks
+    pub(super) fn may_reach_definition(&self) -> bool {
+        self.reaches_definition
     }
 
     /// what either these or `other` may do
@@ -99,6 +111,7 @@ impl HookEffects {
                 }
                 _ => AddedFixtureNames::Any,
             },
+            reaches_definition: self.reaches_definition || other.reaches_definition,
         }
     }
 }
@@ -291,6 +304,7 @@ fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffect
 
     let mut visitor = HookBody::default();
     visitor.visit_body(&function.body);
+    let reaches_definition = visitor.reaches_definition;
     let arguments = if visitor.any {
         GeneratedArguments::Any
     } else {
@@ -312,6 +326,7 @@ fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffect
                 return HookEffects {
                     arguments,
                     added: AddedFixtureNames::Any,
+                    reaches_definition,
                 };
             };
             if !names.contains(&name) {
@@ -320,7 +335,11 @@ fn hook_effects<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HookEffect
         }
         AddedFixtureNames::Names(names.into_boxed_slice())
     };
-    HookEffects { arguments, added }
+    HookEffects {
+        arguments,
+        added,
+        reaches_definition,
+    }
 }
 
 /// the body scope of the function `definition` defines
@@ -437,6 +456,8 @@ struct HookBody {
     added_function_names: Vec<Name>,
     /// whether it may add any name to `metafunc.fixturenames`
     adds_any: bool,
+    /// whether it may change the marks of `metafunc.definition`, the test's item
+    reaches_definition: bool,
 }
 
 impl HookBody {
@@ -483,6 +504,36 @@ fn is_metafunc(expression: &ast::Expr) -> bool {
     expression
         .as_name_expr()
         .is_some_and(|name| name.id == METAFUNC)
+}
+
+/// whether `expression` is `metafunc.definition`, the test's item
+fn is_definition(expression: &ast::Expr) -> bool {
+    expression.as_attribute_expr().is_some_and(|attribute| {
+        attribute.attr.as_str() == "definition" && is_metafunc(&attribute.value)
+    })
+}
+
+/// the methods of a node that read its marks by name (`Node.get_closest_marker`,
+/// `Node.iter_markers`, `Node.iter_markers_with_node`)
+const MARK_READERS: [&str; 3] = [
+    "get_closest_marker",
+    "iter_markers",
+    "iter_markers_with_node",
+];
+
+/// the attributes of a node that hold a string
+const NAME_ATTRIBUTES: [&str; 3] = ["nodeid", "name", "originalname"];
+
+/// whether `arguments`, of one of [`MARK_READERS`], name a mark other than `parametrize`, a string
+/// written out
+fn reads_other_mark(arguments: &ast::Arguments) -> bool {
+    let name = match (&*arguments.args, &*arguments.keywords) {
+        ([name], []) => name,
+        ([], [keyword]) if keyword.arg.as_ref().is_some_and(|arg| arg == "name") => &keyword.value,
+        _ => return false,
+    };
+    name.as_string_literal_expr()
+        .is_some_and(|name| name.value.to_str() != "parametrize")
 }
 
 /// whether `expression` is `metafunc.fixturenames`
@@ -599,10 +650,38 @@ impl<'ast> Visitor<'ast> for HookBody {
                 self.parametrize(&call.arguments);
                 self.visit_arguments(&call.arguments);
             }
+            // reading a mark other than `parametrize` off the test's item, or its name, changes no
+            // mark: what is read is a mark of another name, or a string
+            ast::Expr::Call(call)
+                if let ast::Expr::Attribute(method) = call.func.as_ref()
+                    && MARK_READERS.contains(&method.attr.as_str())
+                    && is_definition(&method.value)
+                    && reads_other_mark(&call.arguments) =>
+            {
+                self.visit_arguments(&call.arguments);
+            }
+            ast::Expr::Attribute(attribute)
+                if NAME_ATTRIBUTES.contains(&attribute.attr.as_str())
+                    && attribute.ctx.is_load()
+                    && is_definition(&attribute.value) => {}
+            // any other use of the test's item may change its marks
+            ast::Expr::Attribute(attribute)
+                if attribute.attr.as_str() == "definition"
+                    && attribute.ctx.is_load()
+                    && is_metafunc(&attribute.value) =>
+            {
+                self.reaches_definition = true;
+            }
             ast::Expr::Attribute(attribute)
                 if SUPPLYING_NOTHING.contains(&attribute.attr.as_str())
                     && attribute.ctx.is_load()
                     && is_metafunc(&attribute.value) => {}
+            // what else `metafunc` holds may parametrize, but it reaches no mark: the marks of the
+            // test's function, class and module were read into their nodes before the hook runs
+            ast::Expr::Attribute(attribute) if is_metafunc(&attribute.value) => {
+                self.any = true;
+                self.reaches_definition |= attribute.attr.as_str() == "definition";
+            }
             ast::Expr::Name(name)
                 if matches!(
                     name.id.as_str(),
@@ -610,6 +689,7 @@ impl<'ast> Visitor<'ast> for HookBody {
                 ) =>
             {
                 self.any = true;
+                self.reaches_definition = true;
             }
             expression => walk_expr(self, expression),
         }

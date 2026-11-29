@@ -190,7 +190,7 @@ pub(super) fn binding_cases<'db>(
 /// the options that decide the ids of the cases of a test collected from `module`, the same for
 /// every session that may run it, or `None` when a hook of the session, the module or the class
 /// `class` may parametrize the test or give its cases ids, or the sessions differ
-fn case_options<'db>(
+pub(super) fn case_options<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     class: Option<Definition<'db>>,
@@ -526,15 +526,15 @@ fn module_rebinds<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleRebinds
 
 /// the id a parameter set gets
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-enum SetId {
+pub(super) enum SetId {
     Id(String),
     /// `pytest.HIDDEN_PARAM`, which leaves the set out of the case's id
     Hidden,
 }
 
 /// a parameter set of a parametrization, with its id
-struct ParameterSet {
-    id: SetId,
+pub(super) struct ParameterSet {
+    pub(super) id: SetId,
     /// the expression that writes it, where the test's binding's file does
     range: Option<TextRange>,
 }
@@ -553,7 +553,7 @@ struct Parametrization {
 
 /// what an id pytest 9.1 makes of a long `str` or `bytes` value is
 #[derive(Clone, Copy)]
-enum LongStrings {
+pub(super) enum LongStrings {
     /// the value, as pytest 9.1 has it
     Kept,
     /// what `parametrize_long_str_id_strategy` says, from pytest 9.2
@@ -573,7 +573,7 @@ enum GivenId<'a, 'db> {
 }
 
 /// what pytest makes an id of, read off a value
-enum ValueId {
+pub(super) enum ValueId {
     /// a `str`, which is escaped
     Text(String),
     /// a `bytes`, which is escaped
@@ -584,14 +584,48 @@ enum ValueId {
     Unnamed,
 }
 
-struct Reader<'a, 'db> {
-    db: &'db dyn Db,
-    env: ProgramEnvironment<'db>,
+/// where the marks pytest applies to a test are held
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum MarkOrigin {
+    /// a decorator of the test's function
+    Function,
+    /// a decorator of a class the test is collected under, or of one of its bases
+    Class,
+    /// a `pytestmark` of the module the test is collected from, or of a class body
+    Pytestmark,
+}
+
+/// an expression that holds marks pytest applies to a test
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MarkSite<'db> {
+    /// the definition whose scope the expression is written in
+    pub(super) definition: Definition<'db>,
+    pub(super) expression: TextRange,
+    pub(super) origin: MarkOrigin,
+}
+
+/// what a source of the marks pytest applies to a test gives (see [`Reader::each_mark`])
+pub(super) enum ReadMarks<'db, T> {
+    /// it is not read: it may give any marks
+    Unknown,
+    /// the expression at `site` is read as `reading` says, giving `marks` marks, and what was made
+    /// of each `parametrize` mark among them
+    Read {
+        site: MarkSite<'db>,
+        reading: MarkReading,
+        marks: usize,
+        parametrize: Vec<T>,
+    },
+}
+
+pub(super) struct Reader<'a, 'db> {
+    pub(super) db: &'db dyn Db,
+    pub(super) env: ProgramEnvironment<'db>,
     /// the file of the test's binding
-    file: ProgramFile<'db>,
-    function: FunctionType<'db>,
-    options: &'a IdOptions,
-    long_strings: LongStrings,
+    pub(super) file: ProgramFile<'db>,
+    pub(super) function: FunctionType<'db>,
+    pub(super) options: &'a IdOptions,
+    pub(super) long_strings: LongStrings,
 }
 
 impl<'db> Reader<'_, 'db> {
@@ -603,86 +637,160 @@ impl<'db> Reader<'_, 'db> {
         function: Definition<'db>,
         classes: &[Definition<'db>],
     ) -> Option<Vec<Parametrization>> {
-        let db = self.db;
         let mut parametrizations = Vec::new();
-        if decorators_may_mark(db, function) {
-            return None;
-        }
-        let DefinitionKind::Function(function_ref) = function.kind(db) else {
-            return None;
-        };
-        let parsed = parsed_module(db, function.python_file(db)).load(db);
-        for decorator in function_ref.node(&parsed).decorator_list.iter().rev() {
-            self.read_mark(function, &decorator.expression, true, &mut parametrizations)?;
+        self.each_mark(
+            function,
+            classes,
+            &mut |_, arguments| self.parametrization(arguments),
+            &mut |read| match read {
+                ReadMarks::Unknown => None,
+                ReadMarks::Read {
+                    site,
+                    reading,
+                    marks,
+                    parametrize,
+                } => match reading {
+                    MarkReading::Unreadable => None,
+                    // what `decorators_may_mark` lets through on a function gives it no mark
+                    MarkReading::NotAMark if site.origin == MarkOrigin::Function => Some(()),
+                    MarkReading::NotAMark => None,
+                    MarkReading::Read if marks > 1 && !parametrize.is_empty() => None,
+                    MarkReading::Read => {
+                        for parametrization in parametrize {
+                            parametrizations.push(parametrization?);
+                        }
+                        Some(())
+                    }
+                },
+            },
+        )?;
+        Some(parametrizations)
+    }
+
+    /// reads each mark pytest applies to the test `function` defines, collected under `classes`,
+    /// innermost first, in the order it applies them (`iter_markers`): the function's decorators,
+    /// the one nearest the `def` first, then each class's marks, its bases' before its own and the
+    /// body's `pytestmark` before its decorators, and last the module's `pytestmark`. what each
+    /// expression that holds marks gives is handed to `apply`, with what `parametrize` makes of
+    /// each `parametrize` mark it may give, and a source of marks that is not read is handed to it
+    /// as [`ReadMarks::Unknown`]. `apply` returning `None` stops the reading, which then gives
+    /// `None`
+    pub(super) fn each_mark<T>(
+        &self,
+        function: Definition<'db>,
+        classes: &[Definition<'db>],
+        parametrize: &mut dyn FnMut(MarkSite<'db>, &MarkArguments<'_, 'db>) -> T,
+        apply: &mut dyn FnMut(ReadMarks<'db, T>) -> Option<()>,
+    ) -> Option<()> {
+        let db = self.db;
+        match function.kind(db) {
+            DefinitionKind::Function(function_ref) if !decorators_may_mark(db, function) => {
+                let parsed = parsed_module(db, function.python_file(db)).load(db);
+                for decorator in function_ref.node(&parsed).decorator_list.iter().rev() {
+                    self.read_mark(
+                        function,
+                        &decorator.expression,
+                        MarkOrigin::Function,
+                        parametrize,
+                        apply,
+                    )?;
+                }
+            }
+            _ => apply(ReadMarks::Unknown)?,
         }
 
         for class in classes {
-            let class = original_class_type(db, *class)?;
-            let mut hierarchy = Vec::new();
-            for base in class.iter_mro(db) {
-                match base {
-                    ClassBase::Class(base) if base.is_object(db) => {}
-                    ClassBase::Class(base) => hierarchy.push(base.static_class_literal(db)?.0),
-                    ClassBase::Generic => {}
-                    ClassBase::Protocol
-                    | ClassBase::TypedDict(_)
-                    | ClassBase::Any
-                    | ClassBase::Dynamic(_)
-                    | ClassBase::Divergent(_) => return None,
-                }
-            }
-            for base in hierarchy.iter().rev() {
-                let definition = base.definition(db);
+            let Some(hierarchy) = self.marked_hierarchy(*class) else {
+                apply(ReadMarks::Unknown)?;
+                continue;
+            };
+            for definition in hierarchy.iter().rev() {
                 let DefinitionKind::Class(class_ref) = definition.kind(db) else {
-                    return None;
+                    apply(ReadMarks::Unknown)?;
+                    continue;
                 };
                 let parsed = parsed_module(db, definition.python_file(db)).load(db);
                 let node = class_ref.node(&parsed);
                 let body = semantic_index(db, definition.program_file(db))
                     .node_scope(NodeWithScopeRef::Class(node))
                     .to_scope_id(db, definition.program_file(db));
-                self.read_pytestmark(body, &mut parametrizations)?;
+                self.read_pytestmark(body, parametrize, apply)?;
                 for decorator in node.decorator_list.iter().rev() {
                     self.read_mark(
-                        definition,
+                        *definition,
                         &decorator.expression,
-                        false,
-                        &mut parametrizations,
+                        MarkOrigin::Class,
+                        parametrize,
+                        apply,
                     )?;
                 }
             }
         }
 
-        self.read_pytestmark(global_scope(db, self.file), &mut parametrizations)?;
-        Some(parametrizations)
+        self.read_pytestmark(global_scope(db, self.file), parametrize, apply)
+    }
+
+    /// the classes whose marks a test collected under `class` carries, `class` itself first and
+    /// its bases after it (`get_unpacked_marks(consider_mro=True)`), or `None` when they are not
+    /// known
+    fn marked_hierarchy(&self, class: Definition<'db>) -> Option<Vec<Definition<'db>>> {
+        let db = self.db;
+        let class = original_class_type(db, class)?;
+        let mut hierarchy = Vec::new();
+        for base in class.iter_mro(db) {
+            match base {
+                ClassBase::Class(base) if base.is_object(db) => {}
+                ClassBase::Class(base) => {
+                    hierarchy.push(base.static_class_literal(db)?.0.definition(db));
+                }
+                ClassBase::Generic => {}
+                ClassBase::Protocol
+                | ClassBase::TypedDict(_)
+                | ClassBase::Any
+                | ClassBase::Dynamic(_)
+                | ClassBase::Divergent(_) => return None,
+            }
+        }
+        Some(hierarchy)
     }
 
     /// reads the marks of the `pytestmark` a module or class body binds, in order (see
-    /// [`ordered_pytestmark`])
-    fn read_pytestmark(
+    /// [`ordered_pytestmark`] and [`Self::each_mark`])
+    fn read_pytestmark<T>(
         &self,
         scope: ScopeId<'db>,
-        parametrizations: &mut Vec<Parametrization>,
+        parametrize: &mut dyn FnMut(MarkSite<'db>, &MarkArguments<'_, 'db>) -> T,
+        apply: &mut dyn FnMut(ReadMarks<'db, T>) -> Option<()>,
     ) -> Option<()> {
-        for (definition, node) in ordered_pytestmark(self.db, scope)? {
+        let Some(marks) = ordered_pytestmark(self.db, scope) else {
+            return apply(ReadMarks::Unknown);
+        };
+        for (definition, node) in marks {
             let parsed = parsed_module(self.db, definition.python_file(self.db)).load(self.db);
-            let mark = <&ast::Expr>::try_from(parsed.get_by_index(node)).ok()?;
-            self.read_mark(definition, mark, false, parametrizations)?;
+            let Ok(mark) = <&ast::Expr>::try_from(parsed.get_by_index(node)) else {
+                apply(ReadMarks::Unknown)?;
+                continue;
+            };
+            self.read_mark(definition, mark, MarkOrigin::Pytestmark, parametrize, apply)?;
         }
         Some(())
     }
 
-    /// reads the mark `expression` written in the scope of `definition`, adding the
-    /// parametrization a `parametrize` mark makes. `None` when the mark is not read, may be one of
-    /// several, one of them `parametrize`, or the expression is not a mark where `function` says
-    /// one held by the test's own decorators may be something else that gives it no mark
-    fn read_mark(
+    /// reads the mark `expression`, written in the scope of `definition` (see
+    /// [`Self::each_mark`])
+    fn read_mark<T>(
         &self,
         definition: Definition<'db>,
         expression: &ast::Expr,
-        function: bool,
-        parametrizations: &mut Vec<Parametrization>,
+        origin: MarkOrigin,
+        parametrize: &mut dyn FnMut(MarkSite<'db>, &MarkArguments<'_, 'db>) -> T,
+        apply: &mut dyn FnMut(ReadMarks<'db, T>) -> Option<()>,
     ) -> Option<()> {
+        let site = MarkSite {
+            definition,
+            expression: expression.range(),
+            origin,
+        };
         let mut read = Vec::new();
         let mut marks = 0;
         let reading = marks::read_mark(
@@ -693,23 +801,16 @@ impl<'db> Reader<'_, 'db> {
             &mut |name, arguments| {
                 marks += 1;
                 if name == "parametrize" {
-                    read.push(self.parametrization(arguments));
+                    read.push(parametrize(site, arguments));
                 }
             },
         );
-        match reading {
-            MarkReading::Unreadable => None,
-            // what `decorators_may_mark` lets through on a function gives it no mark
-            MarkReading::NotAMark if function => Some(()),
-            MarkReading::NotAMark => None,
-            MarkReading::Read if marks > 1 && !read.is_empty() => None,
-            MarkReading::Read => {
-                for parametrization in read {
-                    parametrizations.push(parametrization?);
-                }
-                Some(())
-            }
-        }
+        apply(ReadMarks::Read {
+            site,
+            reading,
+            marks,
+            parametrize: read,
+        })
     }
 
     /// the parametrization a `parametrize` mark given `arguments` makes, or `None` when it is not
@@ -826,7 +927,7 @@ impl<'db> Reader<'_, 'db> {
 
     /// the parameter set `set` of a parametrization of `names`, written in the scope of
     /// `definition`, with the element of `ids` at its index
-    fn parameter_set(
+    pub(super) fn parameter_set(
         &self,
         definition: Definition<'db>,
         set: &ast::Expr,
@@ -957,7 +1058,11 @@ impl<'db> Reader<'_, 'db> {
 
     /// what pytest makes an id of in `value`, written in the scope of `definition`
     /// (`IdMaker._idval_from_value`), or `None` when that is not known
-    fn value_id(&self, definition: Definition<'db>, value: &ast::Expr) -> Option<ValueId> {
+    pub(super) fn value_id(
+        &self,
+        definition: Definition<'db>,
+        value: &ast::Expr,
+    ) -> Option<ValueId> {
         let db = self.db;
         if !self.evaluates(definition, value, 0) {
             return None;
@@ -1049,7 +1154,12 @@ impl<'db> Reader<'_, 'db> {
     /// depend on `TYPE_CHECKING` or on the configured python version or platform, none of which
     /// need hold then, and a name another module binds, a builtin among them, may have been
     /// rebound by a `conftest.py`
-    fn evaluates(&self, definition: Definition<'db>, expression: &ast::Expr, depth: usize) -> bool {
+    pub(super) fn evaluates(
+        &self,
+        definition: Definition<'db>,
+        expression: &ast::Expr,
+        depth: usize,
+    ) -> bool {
         if depth > 16 {
             return false;
         }
@@ -1179,7 +1289,7 @@ impl<'db> Reader<'_, 'db> {
     }
 
     /// whether `callee`, written in the scope of `definition`, is `pytest.param`
-    fn is_pytest_param(&self, definition: Definition<'db>, callee: &ast::Expr) -> bool {
+    pub(super) fn is_pytest_param(&self, definition: Definition<'db>, callee: &ast::Expr) -> bool {
         is_known_module_symbol(
             self.db,
             &self.env,
@@ -1190,14 +1300,12 @@ impl<'db> Reader<'_, 'db> {
     }
 
     /// whether `expression`, written in the scope of `definition`, is `pytest.HIDDEN_PARAM`
-    fn is_hidden_param(&self, definition: Definition<'db>, expression: &ast::Expr) -> bool {
-        let crate::place::Place::Defined(place) =
-            known_module_symbol(self.db, &self.env, KnownModule::Pytest, "HIDDEN_PARAM").place
-        else {
-            return false;
-        };
-        place.ty.is_singleton(self.db, &self.env)
-            && decorator_expression_type(self.db, definition, expression) == place.ty
+    pub(super) fn is_hidden_param(
+        &self,
+        definition: Definition<'db>,
+        expression: &ast::Expr,
+    ) -> bool {
+        is_hidden_param(self.db, &self.env, definition, expression)
     }
 
     /// `text`, escaped as the configuration has pytest escape it (`_ascii_escaped_by_config`)
@@ -1477,6 +1585,22 @@ impl<'db> Reader<'_, 'db> {
     }
 }
 
+/// whether `expression`, written in the scope of `definition`, is `pytest.HIDDEN_PARAM`
+pub(super) fn is_hidden_param<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    expression: &ast::Expr,
+) -> bool {
+    let crate::place::Place::Defined(place) =
+        known_module_symbol(db, env, KnownModule::Pytest, "HIDDEN_PARAM").place
+    else {
+        return false;
+    };
+    place.ty.is_singleton(db, env)
+        && decorator_expression_type(db, definition, expression) == place.ty
+}
+
 /// the marks the `pytestmark` a module or class body binds holds, in order, each with the
 /// definition whose value holds it, or `None` when they are not known: it is bound more than once,
 /// may be unbound, holds anything but marks in a list or tuple display, maybe joined with `+` or
@@ -1601,7 +1725,7 @@ fn held_in<'db>(
 /// the names `argnames` gives, and whether each parameter set is passed whole, as the value of the
 /// one name (`ParameterSet._parse_parametrize_args`): a string of names separated by commas, each
 /// stripped, or a list or tuple of strings, taken as they are
-fn parametrize_argnames(argnames: &ast::Expr) -> Option<(Vec<Name>, bool)> {
+pub(super) fn parametrize_argnames(argnames: &ast::Expr) -> Option<(Vec<Name>, bool)> {
     match argnames {
         ast::Expr::StringLiteral(literal) => {
             let text = literal.value.to_str();
@@ -1631,7 +1755,7 @@ fn parametrize_argnames(argnames: &ast::Expr) -> Option<(Vec<Name>, bool)> {
 }
 
 /// the elements of a list or tuple display holding no starred element
-fn displayed_elements(expression: &ast::Expr) -> Option<&[ast::Expr]> {
+pub(super) fn displayed_elements(expression: &ast::Expr) -> Option<&[ast::Expr]> {
     let elements = match expression {
         ast::Expr::List(list) => &list.elts[..],
         ast::Expr::Tuple(tuple) => &tuple.elts[..],

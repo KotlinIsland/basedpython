@@ -787,6 +787,272 @@ fn an_edit_that_changes_the_tests_read_from_the_text_tells_the_client() -> Resul
     Ok(())
 }
 
+/// the tests read from the text of a module pytest fails to collect, as the checker proves it
+/// does, are an error in place of the module's tests, and those of a class pytest fails to
+/// collect an error in place of the class, after the rest, as pytest's collection has them
+#[test]
+fn a_static_answer_gives_what_pytest_fails_to_collect_as_an_error() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/tests/test_ids.py"),
+            "import pytest\n\n\n@pytest.mark.parametrize(\"x\", [1, 2], ids=[\"a\"])\ndef test_ids(x):\n    pass\n\n\ndef test_plain():\n    pass\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/test_marked.py"),
+            "import pytest\n\n\n@pytest.mark.usefixtures(\"tmp_path\")\n@pytest.fixture\ndef marked():\n    return 1\n\n\ndef test_plain():\n    pass\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/test_class.py"),
+            "import pytest\n\n\n@pytest.mark.parametrize(\"x\", [1])\nclass TestUnused:\n    def test_ignores(self):\n        pass\n\n\nclass TestFine:\n    def test_fine(self):\n        pass\n\n\ndef test_plain():\n    pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    let file = |name: &str| {
+        all["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ids_file = file("tests/test_ids.py");
+    assert_eq!(
+        ids_file["tests"],
+        json!([{
+            "kind": "error",
+            "name": "test_ids.py",
+            "message": "`ids` gives 1 id for 2 value sets",
+            "range": {"start": {"line": 3, "character": 42}, "end": {"line": 3, "character": 47}},
+            "selectionRange": {"start": {"line": 3, "character": 42}, "end": {"line": 3, "character": 47}},
+            "unittest": false,
+            "children": [],
+        }]),
+        "{all:#}"
+    );
+    assert_eq!(
+        outline(&file("tests/test_marked.py")["tests"]),
+        ["error test_marked.py @ 3"],
+        "{all:#}"
+    );
+    let class_file = file("tests/test_class.py");
+    assert_eq!(
+        outline(&class_file["tests"]),
+        [
+            "class TestFine @ 9",
+            "  function TestFine::test_fine @ 10",
+            "function test_plain @ 14",
+            "error TestUnused @ 3",
+        ],
+        "{all:#}"
+    );
+    assert_eq!(
+        class_file["tests"][2]["message"],
+        "`test_ignores` uses no argument `x` to parametrize"
+    );
+
+    let uri = server.file_uri("project/tests/test_ids.py");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(alone["files"][0]["tests"], ids_file["tests"], "{alone:#}");
+    Ok(())
+}
+
+/// a whole-project answer read from the text leaves out a test module a run of pytest given no
+/// path does not collect, outside `testpaths` or below a directory `norecursedirs` names, which a
+/// request for the module alone still answers
+#[test]
+fn a_static_answer_leaves_out_what_a_run_does_not_collect() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\nnorecursedirs = [\"skipped\"]\n\n[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(
+            SystemPath::new("project/other/test_other.py"),
+            "def test_other():\n    pass\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/skipped/test_skipped.py"),
+            "def test_skipped():\n    pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    let uris: Vec<&str> = all["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["uri"].as_str())
+        .collect();
+    assert_eq!(uris.len(), 1, "{all:#}");
+    assert!(uris[0].ends_with("tests/test_a.py"), "{all:#}");
+
+    for path in [
+        "project/other/test_other.py",
+        "project/tests/skipped/test_skipped.py",
+    ] {
+        let uri = server.file_uri(path);
+        let alone = server
+            .send_request_await::<TestItems>(json!({ "uri": uri }))
+            .expect("an answer");
+        assert_eq!(
+            alone["files"][0]["tests"].as_array().map(Vec::len),
+            Some(1),
+            "{alone:#}"
+        );
+    }
+    Ok(())
+}
+
+/// the uris of the files of a whole-project answer read from the text
+fn static_uris(server: &mut TestServer) -> Vec<String> {
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    all["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["uri"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// a class pytest fails to collect inside a class it collects is an error named by the class, in
+/// the class around it after the tests that class keeps
+#[test]
+fn a_static_answer_gives_a_nested_class_pytest_fails_to_collect_as_an_error() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/tests/test_nested.py"),
+            "import pytest\n\n\nclass TestOuter:\n    def test_outer(self):\n        pass\n\n    class TestInner:\n        @pytest.mark.parametrize(\"x\", [1, 2], ids=[\"a\"])\n        def test_inner(self, x):\n            pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let uri = server.file_uri("project/tests/test_nested.py");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(
+        outline(&alone["files"][0]["tests"]),
+        [
+            "class TestOuter @ 3",
+            "  function TestOuter::test_outer @ 4",
+            "  error TestInner @ 8",
+        ],
+        "{alone:#}"
+    );
+    Ok(())
+}
+
+/// the run whose tests a whole-project answer read from the text lists is made from the project's
+/// root, as the collection is, so a configuration above it has its `testpaths` unused
+#[test]
+fn a_static_answer_runs_from_the_project_s_root() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(
+            SystemPath::new("pytest.ini"),
+            "[pytest]\ntestpaths = elsewhere\n",
+        )?
+        .with_file(
+            SystemPath::new("elsewhere/test_elsewhere.py"),
+            "def test_elsewhere():\n    pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let uris = static_uris(&mut server);
+    assert!(
+        uris.iter()
+            .any(|uri| uri.ends_with("project/tests/test_a.py")),
+        "{uris:#?}"
+    );
+    Ok(())
+}
+
+/// a test module a run reaches through a symbolic link below `testpaths` is listed
+#[test]
+fn a_static_answer_follows_a_symbolic_link() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n\n[tool.ty.environment]\npython = \"env\"\n",
+        )?
+        .with_file(
+            SystemPath::new("project/shared/test_shared.py"),
+            "def test_shared():\n    pass\n",
+        )?;
+    std::os::unix::fs::symlink(
+        "../shared",
+        builder
+            .file_path(SystemPath::new("project/tests/linked"))
+            .as_std_path(),
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let uris = static_uris(&mut server);
+    assert!(
+        uris.iter().any(|uri| uri.ends_with("test_shared.py")),
+        "{uris:#?}"
+    );
+    Ok(())
+}
+
+/// a whole-project answer read from the text leaves out a test module a `conftest.py`'s
+/// `collect_ignore` lists, which a request for the module alone still answers, but for one below a
+/// `conftest.py` nearer it that binds `collect_ignore` again, which pytest reads in its place
+#[test]
+fn a_static_answer_leaves_out_what_collect_ignore_lists() -> Result<()> {
+    let mut server = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(
+            SystemPath::new("project/tests/conftest.py"),
+            "collect_ignore = [\"test_ignored.py\", \"sub/test_kept.py\"]\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/test_ignored.py"),
+            "def test_ignored():\n    pass\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/sub/conftest.py"),
+            "collect_ignore = []\n",
+        )?
+        .with_file(
+            SystemPath::new("project/tests/sub/test_kept.py"),
+            "def test_kept():\n    pass\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let uris = static_uris(&mut server);
+    assert!(
+        !uris.iter().any(|uri| uri.ends_with("test_ignored.py")),
+        "{uris:#?}"
+    );
+    assert!(
+        uris.iter().any(|uri| uri.ends_with("sub/test_kept.py")),
+        "{uris:#?}"
+    );
+    let uri = server.file_uri("project/tests/test_ignored.py");
+    let alone = server
+        .send_request_await::<TestItems>(json!({ "uri": uri }))
+        .expect("an answer");
+    assert_eq!(
+        outline(&alone["files"][0]["tests"]),
+        ["function test_ignored @ 0"],
+        "{alone:#}"
+    );
+    Ok(())
+}
+
 /// writes `content` to `path`, below the test's directory
 fn write(builder: &TestServerBuilder, path: &str, content: &Value) -> Result<()> {
     std::fs::write(

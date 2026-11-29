@@ -509,6 +509,17 @@ impl IdOptions {
         }
     }
 
+    /// the option that has pytest fail a parametrization that gives two parameter sets one id:
+    /// `strict_parametrization_ids`, or `strict`, which it falls back to, or `None` when neither
+    /// does or that is not known
+    pub(super) fn duplicate_ids_refused_by(&self) -> Option<&'static str> {
+        match self.strict_parametrization_ids.boolean().ok()? {
+            Some(true) => Some("strict_parametrization_ids"),
+            Some(false) => None,
+            None => (self.strict.boolean().ok()? == Some(true)).then_some("strict"),
+        }
+    }
+
     /// what pytest makes of a long `str` or `bytes` value as an id it generates, `None` when that
     /// is not known or the option holds a value pytest refuses
     pub(super) fn long_string_ids(&self) -> Option<LongStringIds> {
