@@ -122,8 +122,11 @@ struct Item {
 /// whether `error` is the transpiler refusing a block for needing a python newer than
 /// `3.{minor}`, and no newer than `3.{floor}`
 fn refuses_for_version(error: &str, minor: u8, floor: u8) -> bool {
-    (minor + 1..=floor)
-        .any(|needed| error.contains(&format!("requires python 3.{needed} or newer")))
+    // a lowering's refusal, or the parser's of syntax the target python does not have
+    (minor + 1..=floor).any(|needed| {
+        error.contains(&format!("requires python 3.{needed} or newer"))
+            || error.contains(&format!("(syntax was added in Python 3.{needed})"))
+    })
 }
 
 /// extract the `by` fenced code blocks of a markdown file, in order
@@ -357,6 +360,13 @@ const EXCLUDED: &[(&str, &str, &str)] = &[];
 /// entry that no longer matches a checker-clean block fails the test, and so does one that
 /// none of its blocks is refused for below its version
 const REQUIRES: &[(&str, Option<&str>, u8, &str)] = &[
+    (
+        "basedpython_dedent_strings.md",
+        Some("replacement fields"),
+        12,
+        "a string nested in a replacement field reuses the f-string's quote or holds a backslash, \
+         which python allows from 3.12",
+    ),
     (
         "basedpython_reified_generics.md",
         None,

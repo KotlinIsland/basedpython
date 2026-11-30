@@ -13,7 +13,7 @@ use by_transforms::{Config, PythonVersion, transpile};
 
 mod common;
 mod interpreters;
-use common::python;
+use common::{python, run_source};
 
 /// transpiles `program` for the interpreter that runs it and asserts it prints `ok`
 fn runs(program: &str) {
@@ -25,11 +25,8 @@ fn runs(program: &str) {
         ..Config::default()
     };
     let transpiled = transpile(program, &config).expect("transpile should succeed");
-    let output = Command::new(&python.command)
-        .arg("-c")
-        .arg(&transpiled)
-        .output()
-        .expect("failed to spawn python");
+    // the program holds the runtime's helpers, past the 32 KiB windows allows a command line
+    let output = run_source(&mut Command::new(&python.command), &transpiled);
     assert!(
         output.status.success(),
         "transpiled program failed on {python}:\n--- stderr ---\n{}\n--- transpiled ---\n{transpiled}",

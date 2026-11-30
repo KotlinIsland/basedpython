@@ -17,8 +17,21 @@ use common::{by_executable, user_config_directory_env_var, without_user_configur
 /// starts it, and with [`test_cache_home`] for its cache
 fn by_command() -> Command {
     let mut command = common::by_command();
-    command.env("XDG_CACHE_HOME", test_cache_home());
+    command.envs(cache_home(test_cache_home()));
     command
+}
+
+/// `text` as python's `repr` of a string writes it between its quotes: a windows path's `\`
+/// doubled
+fn in_repr(text: &str) -> String {
+    text.replace('\\', "\\\\")
+}
+
+/// the variables that make `dir` the user cache directory of a `by` started with them: windows
+/// reads `LOCALAPPDATA` where unix reads `XDG_CACHE_HOME`
+fn cache_home(dir: impl AsRef<Path>) -> [(&'static str, PathBuf); 2] {
+    let dir = dir.as_ref().to_path_buf();
+    [("XDG_CACHE_HOME", dir.clone()), ("LOCALAPPDATA", dir)]
 }
 
 /// the user cache directory `by` shares with ty, where `by run` keeps what it transpiles a
@@ -100,6 +113,12 @@ impl Drop for Scratch {
     }
 }
 
+/// what a process wrote, as text whose every line ends with `\n`: python writes its output in
+/// text mode, which ends a line with `\r\n` on windows
+fn output_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
 /// every test starts the `by` under test through `common`, which keeps the user-level
 /// configuration of the machine running the tests away from it: no other test source names the
 /// binary, and none spawns the path `common` hands out for another program to start
@@ -176,7 +195,7 @@ fn run_transpile(source: &str, extra_args: &[&str]) -> String {
     assert!(
         output.status.success(),
         "by exited with error:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
 }
@@ -225,8 +244,7 @@ fn resource_project(name: &str) -> Scratch {
     reason = "skip notices belong on the harness's stderr"
 )]
 fn refused_for_python_version(result: &std::process::Output) -> bool {
-    let refused = String::from_utf8_lossy(&result.stderr)
-        .contains("a native build needs python 3.11 or later");
+    let refused = output_text(&result.stderr).contains("a native build needs python 3.11 or later");
     if refused {
         eprintln!("skipping: this host's python is below the native compilation floor");
     }
@@ -246,7 +264,7 @@ fn compile_in(dir: &Path) -> Option<std::process::Output> {
     assert!(
         result.status.success(),
         "by exited with error:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     Some(result)
 }
@@ -309,7 +327,7 @@ fn compiling_one_module_leaves_the_others_importable() {
         assert!(
             result.status.success(),
             "by exited with error:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            output_text(&result.stderr)
         );
         true
     };
@@ -358,7 +376,7 @@ fn a_compile_leaves_a_build_tree_readable() {
         .current_dir(&dir)
         .output()
         .expect("failed to spawn by");
-    let answer = String::from_utf8_lossy(&restaged.stdout);
+    let answer = output_text(&restaged.stdout);
     assert!(
         answer.contains("\"generated\""),
         "the tree is still one a re-stage can read:\n{answer}"
@@ -384,8 +402,8 @@ fn a_project_with_no_basedpython_source_builds_into_its_module_tree() {
         .current_dir(&dir)
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
+    let stdout = output_text(&result.stdout);
+    let stderr = output_text(&result.stderr);
     assert!(result.status.success(), "by build failed:\n{stderr}");
     assert!(
         stdout.lines().any(|line| line == "package pkg"),
@@ -426,7 +444,7 @@ fn a_second_output_directory_is_not_carried_into_the_first() {
         assert!(
             result.status.success(),
             "by build failed:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            output_text(&result.stderr)
         );
     };
     build_into("one");
@@ -481,7 +499,7 @@ fn a_build_takes_back_the_artifacts_a_compile_left() {
     assert!(
         result.status.success(),
         "by exited with error:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     assert!(out.join("main.py").exists(), "the build wrote the module");
     assert!(
@@ -508,7 +526,7 @@ fn compile_refuses_to_carry_a_file_over_an_artifact_it_wrote() {
     if refused_for_python_version(&result) {
         return;
     }
-    let stderr = String::from_utf8_lossy(&result.stderr);
+    let stderr = output_text(&result.stderr);
     assert!(!result.status.success(), "by should have failed:\n{stderr}");
     assert!(
         stderr.contains("already wrote an artifact of that name"),
@@ -552,11 +570,11 @@ fn compile_does_not_read_the_tree_it_writes() {
         assert!(
             result.status.success(),
             "by exited with error:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            output_text(&result.stderr)
         );
         // the count `compile` reports, not the per-artifact lines: `--emit-c-only`
         // does not print those, so counting them compares nothing to nothing
-        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stderr = output_text(&result.stderr);
         let reported = stderr
             .lines()
             .find_map(|line| line.strip_prefix("compiled ")?.strip_suffix(" module(s)"))
@@ -624,7 +642,7 @@ fn compile_emits_only_the_files_it_was_given_and_still_resolves_the_others() {
     assert!(
         result.status.success(),
         "by exited with error:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
 
     assert!(out.join("wanted.c").exists(), "the named file is compiled");
@@ -675,7 +693,7 @@ fn compile_checks_the_files_it_was_given_as_check_does() {
         .current_dir(&dir)
         .output()
         .expect("failed to spawn by");
-    let checked = String::from_utf8_lossy(&checked.stdout).into_owned();
+    let checked = output_text(&checked.stdout);
     assert!(
         checked.contains("Cannot instantiate abstract class `C`"),
         "the check reports the instantiation:\n{checked}"
@@ -693,7 +711,7 @@ fn compile_checks_the_files_it_was_given_as_check_does() {
     if refused_for_python_version(&compiled) {
         return;
     }
-    let reported = String::from_utf8_lossy(&compiled.stderr);
+    let reported = output_text(&compiled.stderr);
     assert!(
         compiled.status.success(),
         "by exited with error:\n{reported}"
@@ -743,7 +761,7 @@ fn compile_reports_each_diagnostic_once() {
     if refused_for_python_version(&compiled) {
         return;
     }
-    let reported = String::from_utf8_lossy(&compiled.stderr);
+    let reported = output_text(&compiled.stderr);
     assert!(
         reported.contains(&checked) && reported.matches("--> main.by").count() == 1,
         "`by compile main.by` reports what `by check main.by` reports, once\n\
@@ -751,7 +769,7 @@ fn compile_reports_each_diagnostic_once() {
     );
 
     let compiled = by(&["compile", "--emit-c-only"]);
-    let reported = String::from_utf8_lossy(&compiled.stderr);
+    let reported = output_text(&compiled.stderr);
     assert!(
         reported.matches("--> main.by").count() == 1
             && reported.matches("--> lib.py").count() == 1
@@ -793,18 +811,18 @@ fn build_transpile_and_compile_read_the_user_configuration_as_check_does() {
     assert!(
         checked.status.success(),
         "the user's configuration ignores the rule\n{}",
-        String::from_utf8_lossy(&checked.stdout)
+        output_text(&checked.stdout)
     );
 
     let built = by(&["build"]);
-    let reported = String::from_utf8_lossy(&built.stderr);
+    let reported = output_text(&built.stderr);
     assert!(
         built.status.success() && !reported.contains("invalid-assignment"),
         "`by build` reads the user's configuration as `by check` does\n{reported}"
     );
 
     let transpiled = by(&["transpile", "main.by"]);
-    let reported = String::from_utf8_lossy(&transpiled.stderr);
+    let reported = output_text(&transpiled.stderr);
     assert!(
         transpiled.status.success() && !reported.contains("invalid-assignment"),
         "`by transpile main.by` reads the user's configuration as `by check main.by` does\n{reported}"
@@ -814,7 +832,7 @@ fn build_transpile_and_compile_read_the_user_configuration_as_check_does() {
     if refused_for_python_version(&compiled) {
         return;
     }
-    let reported = String::from_utf8_lossy(&compiled.stderr);
+    let reported = output_text(&compiled.stderr);
     assert!(
         compiled.status.success() && !reported.contains("invalid-assignment"),
         "`by compile` reads the user's configuration as `by check` does\n{reported}"
@@ -865,11 +883,7 @@ fn build_lowers_as_the_user_configuration_asks() {
         "[lowering]\nfloat-literals = \"literal\"\n",
     );
     let built = by(&["build"]);
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
+    assert!(built.status.success(), "{}", output_text(&built.stderr));
     let emitted = fs::read_to_string(project.join("build/main.py")).unwrap();
     assert!(
         emitted.contains("ratio: Literal[1.5]"),
@@ -894,11 +908,11 @@ fn run_takes_the_environment_the_user_configuration_names() {
     );
     let checked = by(&["check"]);
     assert!(
-        String::from_utf8_lossy(&checked.stderr).contains("Invalid `environment.python` setting"),
+        output_text(&checked.stderr).contains("Invalid `environment.python` setting"),
         "the check refuses the environment\n{checked:?}"
     );
     let ran = by(&["run", "main"]);
-    let reported = String::from_utf8_lossy(&ran.stderr);
+    let reported = output_text(&ran.stderr);
     assert!(
         !ran.status.success() && reported.contains("`environment.python` is"),
         "`by run` takes the environment the user's configuration names\n{ran:?}"
@@ -912,7 +926,7 @@ fn run_takes_its_main_module_from_the_user_configuration() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
             ),
             ("app.by", "print(\"ran app\")\n"),
         ],
@@ -920,7 +934,7 @@ fn run_takes_its_main_module_from_the_user_configuration() {
     );
     let ran = by(&["run"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("ran app"),
+        ran.status.success() && output_text(&ran.stdout).contains("ran app"),
         "`by run` runs the module the user's configuration names\n{ran:?}"
     );
 }
@@ -950,7 +964,7 @@ fn compile_reads_its_options_from_the_user_configuration() {
     assert!(
         compiled.status.success(),
         "{}",
-        String::from_utf8_lossy(&compiled.stderr)
+        output_text(&compiled.stderr)
     );
     let emitted = fs::read_to_string(project.join("build/calls.c")).unwrap();
     assert!(
@@ -981,13 +995,13 @@ fn build_and_transpile_refuse_a_misconfigured_project_as_check_does() {
     let refusal = "Invalid `environment.python` setting";
     let checked = by(&["check"]);
     assert!(
-        !checked.status.success() && String::from_utf8_lossy(&checked.stderr).contains(refusal),
+        !checked.status.success() && output_text(&checked.stderr).contains(refusal),
         "the check refuses the project\n{checked:?}"
     );
     for command in [&["build"][..], &["transpile", "main.by"]] {
         let refused = by(command);
         assert!(
-            !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains(refusal),
+            !refused.status.success() && output_text(&refused.stderr).contains(refusal),
             "`by {}` refuses the project as `by check` does\n{refused:?}",
             command.join(" ")
         );
@@ -1001,7 +1015,7 @@ fn run_build_transpile_and_compile_hide_what_a_baseline_suppresses_as_check_does
     fs::create_dir_all(&*dir).unwrap();
     fs::write(
         dir.join("pyproject.toml"),
-        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\n\
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\n\
          [tool.ty]\nbaseline = \"baseline.json\"\n",
     )
     .unwrap();
@@ -1027,8 +1041,8 @@ fn run_build_transpile_and_compile_hide_what_a_baseline_suppresses_as_check_does
     let reported = |output: &std::process::Output| {
         format!(
             "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stdout),
+            output_text(&output.stderr)
         )
     };
     let checked = by(&["check"]);
@@ -1185,11 +1199,11 @@ fn a_user_configuration_where_the_tests_run_reaches_none_of_them() {
         .env(user_config_directory_env_var(), &*dir)
         .output()
         .expect("failed to spawn the tests again");
-    let reported = String::from_utf8_lossy(&rerun.stdout);
+    let reported = output_text(&rerun.stdout);
     assert!(
         rerun.status.success() && reported.contains("1 passed"),
         "the test passes whatever user-level configuration it runs under\n{reported}\n{}",
-        String::from_utf8_lossy(&rerun.stderr)
+        output_text(&rerun.stderr)
     );
 }
 
@@ -1305,7 +1319,7 @@ fn run_finds_a_uv_workspace_member_in_src_layout() {
 
     let ran = by(&["run", "m.app"]);
     assert_eq!(
-        String::from_utf8_lossy(&ran.stdout),
+        output_text(&ran.stdout),
         "hi 1\n",
         "`by run` finds the member before the workspace is synced\n{ran:?}"
     );
@@ -1323,7 +1337,7 @@ fn run_finds_a_uv_workspace_member_in_src_layout() {
 
     let ran = by(&["run", "m.app"]);
     assert_eq!(
-        String::from_utf8_lossy(&ran.stdout),
+        output_text(&ran.stdout),
         "hi 1\n",
         "`by run` finds the member in a synced workspace\n{ran:?}"
     );
@@ -1344,7 +1358,7 @@ fn run_and_build_refuse_a_module_two_module_roots_provide() {
     for (path, source) in [
         (
             "pyproject.toml",
-            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
         ),
         ("src/x.by", "def fx() -> str:\n    return \"src\"\n"),
         ("x/__init__.by", "def fx() -> int:\n    return 1\n"),
@@ -1363,7 +1377,7 @@ fn run_and_build_refuse_a_module_two_module_roots_provide() {
             .expect("failed to spawn by")
     };
     let refused = |output: &std::process::Output| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         !output.status.success()
             && stderr.contains(&format!(
                 "`by check` resolves the module `x` to `{}`",
@@ -1377,12 +1391,11 @@ fn run_and_build_refuse_a_module_two_module_roots_provide() {
 
     let reported = |output: &std::process::Output| {
         !output.status.success()
-            && String::from_utf8_lossy(&output.stderr)
+            && output_text(&output.stderr)
                 .contains("Module `x` resolves to another module once the project is built")
     };
     let nothing_ran = |output: &std::process::Output| {
-        output.stdout.is_empty()
-            && !String::from_utf8_lossy(&output.stderr).contains("AttributeError")
+        output.stdout.is_empty() && !output_text(&output.stderr).contains("AttributeError")
     };
 
     let ran = by(&["run", "main"]);
@@ -1393,7 +1406,7 @@ fn run_and_build_refuse_a_module_two_module_roots_provide() {
 
     fs::write(
         dir.join("pyproject.toml"),
-        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
          [tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n",
     )
     .unwrap();
@@ -1475,7 +1488,7 @@ fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
         let dir = Scratch::new(format_args!("by_cli_left_out_{name}"));
         let configuration = |rule: &str| {
             format!(
-                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n{environment}\
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n{environment}\
                  [tool.ty.rules]\nshadowed-first-party-module = \"{rule}\"\n"
             )
         };
@@ -1514,7 +1527,7 @@ fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
 
         let refused = |output: &std::process::Output| {
             !output.status.success()
-                && String::from_utf8_lossy(&output.stderr)
+                && output_text(&output.stderr)
                     .contains(&format!("`by check` resolves the module `{module}` to"))
         };
         let ran = by(&["run", "main"]);
@@ -1534,7 +1547,7 @@ fn run_and_build_refuse_a_module_check_reads_and_the_build_leaves_out() {
         let checked = by(&["check", "--output-format", "concise"]);
         assert!(
             !checked.status.success()
-                && String::from_utf8_lossy(&checked.stdout).contains(&format!(
+                && output_text(&checked.stdout).contains(&format!(
                     "Module `{module}` resolves to another module once the project is built"
                 )),
             "{name}: `by check` reports the module\n{checked:?}"
@@ -1599,7 +1612,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
             (
                 "pyproject.toml",
                 &*format!(
-                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
                      {environment}[tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n"
                 ),
             ),
@@ -1621,7 +1634,7 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
                 .expect("failed to spawn by")
         };
         let refused = |output: &std::process::Output| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
             !output.status.success()
                 && stderr.contains(&format!("`by check` resolves the module `{module}` to"))
                 && stderr.contains(&format!("python finds no `{module}` to import"))
@@ -1639,11 +1652,12 @@ fn run_and_build_refuse_a_module_the_build_never_lays_out() {
                 paths,
             ]
             .concat());
-            let stdout = String::from_utf8_lossy(&checked.stdout);
+            let stdout = output_text(&checked.stdout);
             assert!(
                 !checked.status.success()
                     && stdout.contains(&format!(
-                        "{main}:1:1: error[shadowed-first-party-module] Module `{module}`"
+                        "{}:1:1: error[shadowed-first-party-module] Module `{module}`",
+                        main.replace('/', std::path::MAIN_SEPARATOR_STR)
                     )),
                 "{name}: `by check {}` reports the module at its import\n{checked:?}",
                 paths.join(" ")
@@ -1679,7 +1693,7 @@ fn an_ignore_file_hides_only_a_basedpython_source_in_a_git_repository() {
             &[
                 (
                     "pyproject.toml",
-                    "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+                    "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
                 ),
                 (".gitignore", "/generated.py\n/notes.by\n"),
                 ("generated.py", "V = 'generated'\n"),
@@ -1694,7 +1708,7 @@ fn an_ignore_file_hides_only_a_basedpython_source_in_a_git_repository() {
             write_project(&dir, &[(".git/HEAD", "ref: refs/heads/main\n")]);
         }
         let ran = run_in_place(&dir, cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&ran.stderr);
+        let stderr = output_text(&ran.stderr);
         if git {
             assert!(
                 !ran.status.success()
@@ -1704,7 +1718,7 @@ fn an_ignore_file_hides_only_a_basedpython_source_in_a_git_repository() {
             );
         } else {
             assert_eq!(
-                String::from_utf8_lossy(&ran.stdout),
+                output_text(&ran.stdout),
                 "generated notes\n",
                 "{name}: nothing is hidden\n{ran:?}"
             );
@@ -1727,7 +1741,7 @@ fn run_and_build_take_a_name_each_report_of_which_is_suppressed() {
     };
     write(
         "pyproject.toml",
-        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
          [tool.ty.environment]\nextra-paths = [\"../shared\"]\n\
          [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
     );
@@ -1748,8 +1762,7 @@ fn run_and_build_take_a_name_each_report_of_which_is_suppressed() {
     };
     let refused = |output: &std::process::Output| {
         !output.status.success()
-            && String::from_utf8_lossy(&output.stderr)
-                .contains("`by check` resolves the module `helpers` to")
+            && output_text(&output.stderr).contains("`by check` resolves the module `helpers` to")
     };
 
     let ran = by(&["run", "main"]);
@@ -1769,8 +1782,7 @@ fn run_and_build_take_a_name_each_report_of_which_is_suppressed() {
     let ran = by(&["run", "main"]);
     assert!(
         !refused(&ran)
-            && String::from_utf8_lossy(&ran.stderr)
-                .contains("ModuleNotFoundError: No module named 'helpers'"),
+            && output_text(&ran.stderr).contains("ModuleNotFoundError: No module named 'helpers'"),
         "`by run` runs the program, which fails to import the name\n{ran:?}"
     );
     let built = by(&["build"]);
@@ -1831,7 +1843,7 @@ fn check_run_and_build_take_a_script_with_its_own_directory_at_the_head() {
         for (path, contents) in files.iter().copied().chain([
             (
                 "pyproject.toml",
-                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src\"]\n\
                  [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
             ),
@@ -1868,7 +1880,7 @@ fn check_run_and_build_take_a_script_with_its_own_directory_at_the_head() {
                 "{name}: `by check` passes\n{checked:?}"
             );
             assert_eq!(
-                String::from_utf8_lossy(&ran.stdout),
+                output_text(&ran.stdout),
                 "deploying\n",
                 "{name}: `by run` runs the script\n{ran:?}"
             );
@@ -1879,16 +1891,17 @@ fn check_run_and_build_take_a_script_with_its_own_directory_at_the_head() {
             assert!(launcher.is_file(), "{name}: the tree holds its launcher");
             continue;
         };
-        let stdout = String::from_utf8_lossy(&checked.stdout);
+        let stdout = output_text(&checked.stdout);
         assert!(
             !checked.status.success()
                 && stdout.contains(&format!(
-                    "{at}: error[shadowed-first-party-module] Module `app`"
+                    "{}: error[shadowed-first-party-module] Module `app`",
+                    at.replace('/', std::path::MAIN_SEPARATOR_STR)
                 )),
             "{name}: `by check` reports the name at the script's import\n{checked:?}"
         );
         let refuses = |output: &std::process::Output| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
             !output.status.success()
                 && stderr.contains(&format!("`{}` runs", canonical(&dir.join(script))))
                 && stderr.contains(&format!(
@@ -1921,7 +1934,7 @@ fn run_and_build_take_directories_the_build_leaves_out() {
     for (path, contents) in [
         (
             "pyproject.toml",
-            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
              [tool.basedpython.build]\nexclude = [\"tests\"]\n\
              [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n",
         ),
@@ -1955,7 +1968,7 @@ fn run_and_build_take_directories_the_build_leaves_out() {
     assert!(checked.status.success(), "`by check` passes\n{checked:?}");
     let ran = by(&["run", "main"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "7",
+        ran.status.success() && output_text(&ran.stdout).trim() == "7",
         "`by run` runs the program\n{ran:?}"
     );
     let built = by(&["build", "--out", "out"]);
@@ -2005,7 +2018,7 @@ fn the_lint_and_the_build_agree_on_the_tree() {
             (
                 "pyproject.toml",
                 &*format!(
-                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                    "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
                      [tool.ty.environment]\nroot = [\"lib\", \".\"]\n{configuration}\
                      [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n"
                 ),
@@ -2030,7 +2043,7 @@ fn the_lint_and_the_build_agree_on_the_tree() {
         if let Some(module) = reported {
             assert!(
                 !checked.status.success()
-                    && String::from_utf8_lossy(&checked.stdout).contains(&format!(
+                    && output_text(&checked.stdout).contains(&format!(
                         "Module `{module}` resolves to another module once the project is built"
                     )),
                 "{name}: `by check` reports the module\n{checked:?}"
@@ -2045,7 +2058,7 @@ fn the_lint_and_the_build_agree_on_the_tree() {
                 "{name}: `by check` passes\n{checked:?}"
             );
             assert!(
-                ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "1",
+                ran.status.success() && output_text(&ran.stdout).trim() == "1",
                 "{name}: `by run` runs the program\n{ran:?}"
             );
         }
@@ -2082,11 +2095,11 @@ fn environment_with_pth(root: &Path, pth: &str) -> Option<PathBuf> {
     if !purelib.status.success() {
         eprintln!(
             "skipping: {python} cannot say where a virtual environment keeps its packages:\n{}",
-            String::from_utf8_lossy(&purelib.stderr)
+            output_text(&purelib.stderr)
         );
         return None;
     }
-    let site_packages = PathBuf::from(String::from_utf8_lossy(&purelib.stdout).trim());
+    let site_packages = PathBuf::from(output_text(&purelib.stdout).trim());
     fs::write(site_packages.join("_editable.pth"), pth).unwrap();
     Some(site_packages)
 }
@@ -2131,11 +2144,7 @@ fn run_takes_an_installed_module_ahead_of_an_editable_install_s() {
     assert!(checked.status.success(), "`by check` passes\n{checked:?}");
     let ran = by(&["run", "main"]);
     assert!(ran.status.success(), "`by run` runs\n{ran:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&ran.stdout),
-        "installed\n",
-        "{ran:?}"
-    );
+    assert_eq!(output_text(&ran.stdout), "installed\n", "{ran:?}");
 }
 
 /// an editable install of a directory of the project stays among the installed packages, where
@@ -2185,7 +2194,7 @@ fn run_takes_a_module_of_a_root_beside_a_package_an_editable_install_brings() {
 
     let ran = by(&["run", "main"]);
     assert!(ran.status.success(), "`by run` runs\n{ran:?}");
-    assert_eq!(String::from_utf8_lossy(&ran.stdout), "MODULE\n", "{ran:?}");
+    assert_eq!(output_text(&ran.stdout), "MODULE\n", "{ran:?}");
 }
 
 /// `by check` searches `PYTHONPATH` before the module roots, and python searches it after the
@@ -2225,7 +2234,7 @@ fn run_takes_a_package_of_pythonpath_beside_a_portion_of_the_project() {
     assert!(checked.status.success(), "`by check` passes\n{checked:?}");
     let ran = by(&["run", "main"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "EXTERNAL",
+        ran.status.success() && output_text(&ran.stdout).trim() == "EXTERNAL",
         "`by run` runs the package of `PYTHONPATH`\n{ran:?}"
     );
 }
@@ -2268,7 +2277,7 @@ fn run_takes_a_package_a_symlink_of_another_root_points_at() {
     assert!(checked.status.success(), "`by check` passes\n{checked:?}");
     let ran = by(&["run", "main"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "SRC",
+        ran.status.success() && output_text(&ran.stdout).trim() == "SRC",
         "`by run` runs the package\n{ran:?}"
     );
 
@@ -2276,7 +2285,7 @@ fn run_takes_a_package_a_symlink_of_another_root_points_at() {
     std::os::unix::fs::symlink(".", dir.join("lib").join("ns")).unwrap();
     let ran = by(&["run", "main"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "SRC",
+        ran.status.success() && output_text(&ran.stdout).trim() == "SRC",
         "`by run` runs the package beside the links\n{ran:?}"
     );
 }
@@ -2317,7 +2326,7 @@ fn run_takes_a_package_beside_an_excluded_directory_below_no_root() {
     assert!(checked.status.success(), "`by check` passes\n{checked:?}");
     let ran = by(&["run", "main"]);
     assert!(
-        ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "PACKAGE",
+        ran.status.success() && output_text(&ran.stdout).trim() == "PACKAGE",
         "`by run` runs the package\n{ran:?}"
     );
 }
@@ -2365,12 +2374,12 @@ fn two_directory_packages_of_one_name_are_one_package_whatever_their_order() {
         };
 
         let checked = by(&["check", "--output-format", "concise"]);
-        let stdout = String::from_utf8_lossy(&checked.stdout);
+        let stdout = output_text(&checked.stdout);
         if first == "m1" {
             assert!(checked.status.success(), "`by check` passes\n{checked:?}");
             let ran = by(&["run", "main"]);
             assert!(
-                ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "1",
+                ran.status.success() && output_text(&ran.stdout).trim() == "1",
                 "`by run` runs the package\n{ran:?}"
             );
         } else {
@@ -2432,14 +2441,14 @@ fn run_takes_the_workspace_root_s_module_ahead_of_a_member_s_package_of_its_name
             .expect("failed to spawn by")
     };
     let checked = by(&["check", "--output-format", "concise"]);
-    let stdout = String::from_utf8_lossy(&checked.stdout);
+    let stdout = output_text(&checked.stdout);
     assert!(
         !stdout.contains("shadowed-first-party-module"),
         "`by check` reports nothing of `m`\n{checked:?}"
     );
     let ran = by(&["run", "main2"]);
     assert_eq!(
-        String::from_utf8_lossy(&ran.stdout).trim(),
+        output_text(&ran.stdout).trim(),
         "ROOT",
         "`by run` runs the root's module\n{ran:?}"
     );
@@ -2494,7 +2503,7 @@ fn compile_writes_each_package_member_at_its_own_place_in_the_output_tree() {
     assert!(
         result.status.success(),
         "by exited with error:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
 
     // four sources, four artefacts — a package's own file is the `__init__` inside
@@ -2557,7 +2566,7 @@ fn compile_refuses_two_sources_that_would_write_the_same_artifact() {
         return;
     }
     assert!(!result.status.success(), "the clash is refused");
-    let stderr = String::from_utf8_lossy(&result.stderr);
+    let stderr = output_text(&result.stderr);
     assert!(
         stderr.contains("would both be compiled as the module `m`"),
         "{stderr}"
@@ -2597,7 +2606,7 @@ fn compile_declines_a_package_body_whose_package_has_no_importable_name() {
     if refused_for_python_version(&result) {
         return;
     }
-    let stderr = String::from_utf8_lossy(&result.stderr);
+    let stderr = output_text(&result.stderr);
     // declining one source is not a failed build — the rest of the project is
     // compiled, and what was left out is said rather than silently produced
     assert!(result.status.success(), "{stderr}");
@@ -2642,7 +2651,7 @@ async def total(s: str, n: int) -> int:
         assert!(
             status.status.success(),
             "by exited with error:\n{}",
-            String::from_utf8_lossy(&status.stderr)
+            output_text(&status.stderr)
         );
         Some(std::fs::read_to_string(out.join("sound.c")).expect("the C is readable"))
     };
@@ -2689,7 +2698,7 @@ fn compile_reads_whether_to_follow_the_recursion_limit_from_the_project() {
         assert!(
             result.status.success(),
             "by exited with error:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            output_text(&result.stderr)
         );
         Some(fs::read_to_string(dir.join("build").join("deep.c")).expect("the C is readable"))
     };
@@ -2743,7 +2752,7 @@ fn compile_reads_whether_to_bind_functions_early_from_the_project() {
         assert!(
             result.status.success(),
             "by exited with error:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            output_text(&result.stderr)
         );
         Some(fs::read_to_string(dir.join("build").join("calls.c")).expect("the C is readable"))
     };
@@ -2781,12 +2790,9 @@ fn run_executes_module() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "hello from by run"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "hello from by run");
 }
 
 /// a typed dict literal's class says it is closed, which only 3.15's `typing.TypedDict` can say.
@@ -2820,9 +2826,9 @@ fn run_needs_no_typing_extensions_for_a_typed_dict_literal() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    assert_eq!(output_text(&output.stdout).trim(), "ok");
 }
 
 /// a program is checked against the packages of the python `--python` names to run it on, not
@@ -2860,11 +2866,11 @@ fn run_checks_against_the_python_it_runs_on() {
     if !purelib.status.success() {
         eprintln!(
             "skipping: {python} cannot say where a virtual environment keeps its packages:\n{}",
-            String::from_utf8_lossy(&purelib.stderr)
+            output_text(&purelib.stderr)
         );
         return;
     }
-    let site_packages = PathBuf::from(String::from_utf8_lossy(&purelib.stdout).trim());
+    let site_packages = PathBuf::from(output_text(&purelib.stdout).trim());
     fs::create_dir_all(site_packages.join("fancypkg")).unwrap();
     fs::write(site_packages.join("fancypkg/__init__.py"), "VALUE = 42\n").unwrap();
 
@@ -2897,9 +2903,9 @@ fn run_checks_against_the_python_it_runs_on() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+    assert_eq!(output_text(&output.stdout).trim(), "42");
 }
 
 /// the environment a program is checked against is the one the interpreter `--python` names
@@ -2940,11 +2946,11 @@ fn run_checks_against_the_environment_a_launcher_runs_in() {
     if !purelib.status.success() {
         eprintln!(
             "skipping: {python} cannot say where a virtual environment keeps its packages:\n{}",
-            String::from_utf8_lossy(&purelib.stderr)
+            output_text(&purelib.stderr)
         );
         return;
     }
-    let site_packages = PathBuf::from(String::from_utf8_lossy(&purelib.stdout).trim());
+    let site_packages = PathBuf::from(output_text(&purelib.stdout).trim());
     fs::create_dir_all(site_packages.join("fancypkg")).unwrap();
     fs::write(site_packages.join("fancypkg/__init__.py"), "VALUE = 42\n").unwrap();
     let launcher = dir.path().join("launcher").join("python3");
@@ -2988,9 +2994,9 @@ fn run_checks_against_the_environment_a_launcher_runs_in() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+    assert_eq!(output_text(&output.stdout).trim(), "42");
 }
 
 /// a program a signal ends makes `by run` exit as a shell reports that, with 128 and the
@@ -3014,7 +3020,7 @@ fn run_exits_with_the_signal_that_ended_the_program() {
         output.status.code(),
         Some(128 + 9),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -3132,14 +3138,11 @@ fn run_leaves_a_signal_it_was_started_ignoring_ignored() {
         .args(["-c", "trap '' HUP; exec \"$0\" run main"])
         .arg(by_executable())
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env("XDG_CACHE_HOME", test_cache_home())
+        .envs(cache_home(test_cache_home()))
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("True"),
-        "{output:?}"
-    );
+    assert!(output_text(&output.stdout).contains("True"), "{output:?}");
 }
 
 /// the program of a `by run` under a terminal that hangs up: `command` is what the terminal starts,
@@ -3209,7 +3212,7 @@ while os.waitpid(pid, os.WNOHANG)[0] == 0:
         .args(["-c", driver])
         .args(command)
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env("XDG_CACHE_HOME", test_cache_home())
+        .envs(cache_home(test_cache_home()))
         .current_dir(dir.path())
         .output()
         .expect("the driver runs");
@@ -3268,9 +3271,9 @@ fn run_names_the_by_source_for_file_and_argv() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 3, "unexpected output:\n{stdout}");
     // the entry module, `sys.argv[0]`, and a module the entry imported
@@ -3325,11 +3328,11 @@ fn run_runs_in_the_directory_it_was_started_in() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
@@ -3372,8 +3375,7 @@ fn run_writes_its_notes_to_the_file_it_is_given() {
         .current_dir(&*dir)
         .output()
         .expect("failed to spawn by");
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stderr = output_text(&output.stderr);
     let notes = fs::read_to_string(dir.join("notes.jsonl")).unwrap_or_default();
 
     assert_eq!(output.status.code(), Some(0), "{stderr}");
@@ -3414,7 +3416,7 @@ fn run_replaces_the_notes_an_earlier_run_left() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(stderr.contains("invalid-assignment"), "{stderr}");
     assert!(!notes.exists(), "{stderr}");
 }
@@ -3435,7 +3437,7 @@ fn run_refuses_a_path_naming_no_file_before_checking() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     // named as python names it, by the `repr` of the path made absolute, which on windows
     // spells each separator `\` and doubles it
@@ -3477,7 +3479,7 @@ fn run_refuses_a_script_it_cannot_read_as_python_does() {
         .expect("failed to spawn by");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert_eq!(
         stderr,
@@ -3513,7 +3515,7 @@ fn run_refuses_a_script_named_without_a_separator_it_cannot_read_as_python_does(
         .expect("failed to spawn by");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert_eq!(
         stderr,
@@ -3533,8 +3535,8 @@ fn ran(command: &mut Command, dir: &Path) -> (Option<i32>, String, String) {
         .expect("failed to spawn");
     (
         output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output_text(&output.stdout),
+        output_text(&output.stderr),
     )
 }
 
@@ -3610,7 +3612,7 @@ fn in_place(dir: &Path, cache: &Path) -> Command {
     let mut command = by_command();
     command
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env("XDG_CACHE_HOME", cache)
+        .envs(cache_home(cache))
         .arg("run")
         .current_dir(dir);
     command
@@ -3685,8 +3687,8 @@ fn run_in_place_writes_into_the_project_through_a_package() {
     project_writing_a_migration(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["manage.py"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let migration = dir.path().join("app/migrations/0001_initial.py");
     assert_eq!(
@@ -3698,7 +3700,7 @@ fn run_in_place_writes_into_the_project_through_a_package() {
         ),
         "the program named somewhere else than the project:\n{stderr}"
     );
-    assert_eq!(fs::read_to_string(&migration).unwrap(), "# widget\n");
+    assert_eq!(output_text(&fs::read(&migration).unwrap()), "# widget\n");
     assert!(
         !stderr.contains("wrote back"),
         "a run in place has nothing to write back:\n{stderr}"
@@ -3730,7 +3732,7 @@ fn run_in_place_makes_new_files_where_it_runs() {
         cache.path(),
         &["../startapp.by", "blog"],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         files_below(&dir.path().join("site")),
@@ -3773,14 +3775,14 @@ fn run_in_place_imports_a_directory_package_as_a_regular_package() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let app = canonical(&dir.path().join("src/app"));
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
-            format!("list ['{app}']"),
+            format!("list ['{}']", in_repr(&app)),
             format!("{app}{}__init__.py", std::path::MAIN_SEPARATOR),
             format!("{app}{}models.by", std::path::MAIN_SEPARATOR),
         ],
@@ -3806,7 +3808,7 @@ fn run_in_place_traceback_names_by_lines() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["boom.by"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     let boom = dir.path().join("boom.by");
     let helper = canonical(&dir.path().join("helper.by"));
@@ -3849,7 +3851,7 @@ fn run_in_place_traceback_keeps_the_frames_of_a_py_entry() {
     project_with_a_py_entry_into_a_failing_by(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_frames_of_a_py_entry(dir.path(), &stderr);
 }
@@ -3901,7 +3903,7 @@ fn run_traceback_keeps_the_frames_of_a_py_entry() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_frames_of_a_py_entry(dir.path(), &stderr);
 }
@@ -3942,14 +3944,14 @@ fn run_in_place_runs_a_src_layout_project_from_its_directories() {
     let separator = std::path::MAIN_SEPARATOR;
 
     let output = run_in_place(dir.path(), cache.path(), &["script.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
         [
             root.clone(),
-            format!("['{package}']"),
+            format!("['{}']", in_repr(&package)),
             format!("{package}{separator}core.by"),
             "4".to_owned(),
         ],
@@ -3957,8 +3959,8 @@ fn run_in_place_runs_a_src_layout_project_from_its_directories() {
     );
 
     let output = run_in_place(dir.path(), cache.path(), &["pkg.main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -3993,8 +3995,8 @@ fn run_in_place_finds_the_same_files_beside_file_and_through_the_package() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout, "written through the package\nwritten beside __file__\n",
@@ -4021,8 +4023,8 @@ fn run_in_place_refuses_a_by_and_a_py_of_one_module() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "the program ran:\n{stdout}");
     assert!(stdout.is_empty(), "the program ran:\n{stdout}");
     assert!(
@@ -4062,7 +4064,7 @@ fn build_out_into(dir: &Path, out: &Path) -> std::process::Output {
 /// the build
 #[test]
 fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
-    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
+    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n";
     let layouts: [(&str, &str, ProjectFiles<'_>); 2] = [
         (
             "hidden",
@@ -4092,7 +4094,7 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
         )
         .unwrap();
         let ran = run_in_place(dir.path(), cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&ran.stderr);
+        let stderr = output_text(&ran.stderr);
         assert!(
             !ran.status.success() && ran.stdout.is_empty(),
             "{module}: ran\n{stderr}"
@@ -4112,7 +4114,7 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
         )
         .unwrap();
         let refused = |output: &std::process::Output| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
             !output.status.success()
                 && stderr.contains(&format!("`by check` resolves the module `{module}` to"))
                 && stderr.contains(&format!("python finds no `{module}` to import"))
@@ -4134,7 +4136,7 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
 /// before python fails to import it
 #[test]
 fn check_reports_what_run_and_build_refuse_of_an_import() {
-    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
+    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n";
     let layouts: [(&str, &str, ProjectFiles<'_>, &str, &str); 2] = [
         (
             "mod",
@@ -4173,7 +4175,7 @@ fn check_reports_what_run_and_build_refuse_of_an_import() {
         )
         .unwrap();
         let ran = run_in_place(dir.path(), cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&ran.stderr);
+        let stderr = output_text(&ran.stderr);
         assert!(
             !ran.status.success() && ran.stdout.is_empty() && stderr.contains(reported),
             "{module}: the check reports the import\n{stderr}"
@@ -4187,7 +4189,7 @@ fn check_reports_what_run_and_build_refuse_of_an_import() {
         )
         .unwrap();
         let refuses = |output: &std::process::Output| {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
             !output.status.success()
                 && stderr.contains(&format!("`by check` resolves the module `{module}` to"))
                 && stderr.contains(refused)
@@ -4214,7 +4216,7 @@ fn run_in_place_takes_a_package_from_the_first_module_root_holding_it() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src\", \"lib\"]\n",
             ),
             ("src/app/a.by", "A: int = 1\n"),
@@ -4231,10 +4233,10 @@ fn run_in_place_takes_a_package_from_the_first_module_root_holding_it() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "['_by_runtime', 'a', 'main']\napp.b\n",
         "{stderr}"
     );
@@ -4252,7 +4254,7 @@ fn run_in_place_imports_a_module_of_a_root_below_another_by_both_names() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src\", \"src/inner\"]\n",
             ),
             ("src/inner/mod.by", "X: int = 27\n"),
@@ -4268,10 +4270,10 @@ fn run_in_place_imports_a_module_of_a_root_below_another_by_both_names() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "mod 27\ninner.mod 27\n",
         "{stderr}"
     );
@@ -4299,13 +4301,9 @@ fn run_in_place_a_child_started_with_safe_path_finds_the_module_roots() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "False \nFalse \n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "False \nFalse \n", "{stderr}");
 }
 
 /// a `.by` module added while the program runs to the directory of the package python takes, of
@@ -4320,7 +4318,7 @@ fn run_in_place_imports_a_module_added_to_the_package_python_takes() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src\", \"lib\"]\n",
             ),
             ("src/app/a.by", "A: int = 1\n"),
@@ -4341,13 +4339,9 @@ fn run_in_place_imports_a_module_added_to_the_package_python_takes() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["app.main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "3\napp.other\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "3\napp.other\n", "{stderr}");
 }
 
 /// a directory the build leaves out is no package of the program run in place, however the program
@@ -4365,7 +4359,7 @@ fn run_in_place_imports_no_directory_the_build_leaves_out() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src/app_root\", \".\"]\n\
                  [tool.basedpython.build]\nexclude = [\"excl\", \"pkg/assets\"]\n",
             ),
@@ -4386,10 +4380,10 @@ fn run_in_place_imports_no_directory_the_build_leaves_out() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "excl not found\nexcl.ex not found\npkg.assets not found\nsrc imported\napp imported\n",
         "{stderr}"
     );
@@ -4399,7 +4393,7 @@ fn run_in_place_imports_no_directory_the_build_leaves_out() {
         run_in_place(dir.path(), cache.path(), &["main"]),
         build_out_into(dir.path(), out.path()),
     ] {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(!output.status.success(), "not refused:\n{stderr}");
         assert!(
             stderr.contains("python finds no `pkg.assets` to import"),
@@ -4434,10 +4428,10 @@ fn run_in_place_imports_no_module_of_a_by_deleted_since_it_started() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "True\nFalse None\n",
         "{stderr}"
     );
@@ -4464,10 +4458,10 @@ fn run_in_place_imports_and_lists_a_package_s_copy_of_the_runtime() {
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "pkg._by_runtime\n['_by_runtime', 'a']\n",
         "{stderr}"
     );
@@ -4484,7 +4478,7 @@ fn run_in_place_imports_a_py_added_since_it_started_where_the_build_lays_it_out(
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.basedpython.build]\nexclude = [\"skipped.py\"]\n",
             ),
             (
@@ -4498,20 +4492,16 @@ fn run_in_place_imports_a_py_added_since_it_started_where_the_build_lays_it_out(
         ],
     );
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "1 True\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "1 True\n", "{stderr}");
 }
 
 /// a module of the project named as one of by's own, a package among them, and one at a place
 /// the build writes a file of its own at, are refused by `by run` as `by build` refuses them
 #[test]
 fn run_and_build_refuse_a_module_where_by_has_its_own() {
-    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n";
+    let project = "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n";
     let layouts: [(&str, ProjectFiles<'_>, &str); 4] = [
         (
             "main",
@@ -4550,9 +4540,11 @@ fn run_and_build_refuse_a_module_where_by_has_its_own() {
             run_in_place(dir.path(), cache.path(), &[module]),
             build_out_into(dir.path(), out.path()),
         ] {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
+            // the path the build writes is spelled as the platform spells one
+            let said = said.replace('/', std::path::MAIN_SEPARATOR_STR);
             assert!(!output.status.success(), "{said}: not refused\n{stderr}");
-            assert!(stderr.contains(said), "{said}\n{stderr}");
+            assert!(stderr.contains(&said), "{said}\n{stderr}");
         }
     }
 }
@@ -4562,6 +4554,10 @@ fn run_and_build_refuse_a_module_where_by_has_its_own() {
 /// as it is in the built program
 #[test]
 fn run_in_place_imports_a_project_module_named_as_one_by_s_machinery_uses() {
+    // the project is 3.13's: an older python imports `collections` itself as it starts
+    if python_at_least(13, "the modules python imports as it starts are 3.13's").is_none() {
+        return;
+    }
     for name in [
         "collections",
         "copyreg",
@@ -4592,12 +4588,8 @@ fn run_in_place_imports_a_project_module_named_as_one_by_s_machinery_uses() {
             ],
         );
         let output = run_in_place(dir.path(), cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "project\n",
-            "{name}\n{stderr}"
-        );
+        let stderr = output_text(&output.stderr);
+        assert_eq!(output_text(&output.stdout), "project\n", "{name}\n{stderr}");
     }
 }
 
@@ -4612,7 +4604,7 @@ fn run_in_place_refuses_a_module_two_module_roots_provide_as_the_build_does() {
     for (path, source) in [
         (
             "pyproject.toml",
-            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
              [tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n",
         ),
         ("src/x.by", "def fx() -> str:\n    return \"src\"\n"),
@@ -4624,7 +4616,7 @@ fn run_in_place_refuses_a_module_two_module_roots_provide_as_the_build_does() {
         fs::write(path, source).unwrap();
     }
     let refused = |output: &std::process::Output| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         !output.status.success()
             && output.stdout.is_empty()
             && stderr.contains(&format!(
@@ -4656,7 +4648,7 @@ fn run_in_place_does_not_run_a_program_that_does_not_check() {
     fs::write(dir.path().join("main.by"), "x: int = 'no'\nprint('ran')\n").unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(!output.status.success(), "the program ran:\n{stdout}");
     assert!(!stdout.contains("ran"), "the program ran:\n{stdout}");
 }
@@ -4696,8 +4688,8 @@ fn run_in_place_runs_a_project_with_no_basedpython_source() {
 
     for target in ["main", "main.py"] {
         let output = run_in_place(dir.path(), cache.path(), &[target, "a", "b"]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = output_text(&output.stdout);
+        let stderr = output_text(&output.stderr);
         assert!(
             output.status.success(),
             "{target}: by run failed:\n{stderr}"
@@ -4734,8 +4726,8 @@ fn run_in_place_serves_the_children_of_a_project_with_no_basedpython_source() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "late\n0 hello late \n", "{stderr}");
 }
@@ -4749,8 +4741,8 @@ fn run_in_place_refuses_a_module_a_project_with_no_basedpython_source_does_not_h
     project_with_no_basedpython_source(dir.path());
 
     let output = run_in_place(dir.path(), cache.path(), &["nothere"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
     assert_eq!(
         stderr, "ImportError: No module named 'nothere'\n",
@@ -4817,7 +4809,7 @@ fn run_in_place_writes_nothing_into_the_project_but_what_the_program_writes() {
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("out.txt")).unwrap(),
@@ -4893,9 +4885,9 @@ fn run_in_place_reuses_what_an_earlier_run_cached() {
         assert!(
             output.status.success(),
             "by run failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        output_text(&output.stdout)
     };
 
     assert_eq!(run(), "one other\n");
@@ -4998,7 +4990,7 @@ fn run_in_place_two_runs_of_one_project_at_once() {
         let mut line = String::new();
         stdout.read_line(&mut line).unwrap();
         assert_eq!(
-            line,
+            output_text(line.as_bytes()),
             format!("{name} started\n"),
             "run {name} did not start"
         );
@@ -5006,11 +4998,7 @@ fn run_in_place_two_runs_of_one_project_at_once() {
     }
     fs::write(dir.path().join("mod19.by"), "VALUE = 100\n").unwrap();
     let quick = run_in_place(dir.path(), cache.path(), &["quick"]);
-    assert!(
-        quick.status.success(),
-        "{}",
-        String::from_utf8_lossy(&quick.stderr)
-    );
+    assert!(quick.status.success(), "{}", output_text(&quick.stderr));
     fs::write(dir.path().join("go"), "").unwrap();
     for ((mut child, name), mut stdout) in children.into_iter().zip(outputs) {
         let mut rest = String::new();
@@ -5019,7 +5007,11 @@ fn run_in_place_two_runs_of_one_project_at_once() {
         let mut stderr = String::new();
         std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
         assert!(status.success(), "run {name} failed:\n{stderr}");
-        assert_eq!(rest, format!("{name} 271\n"), "{stderr}");
+        assert_eq!(
+            output_text(rest.as_bytes()),
+            format!("{name} 271\n"),
+            "{stderr}"
+        );
         assert!(!stderr.contains("note:"), "{stderr}");
     }
 }
@@ -5100,11 +5092,7 @@ fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
     let cache = tempdir().expect("tempdir");
     let outlived = project_outliving_its_run(dir.path(), "outlived");
     let output = run_in_place(&outlived, cache.path(), &["main"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
 
     let killed = project_outliving_its_run(dir.path(), "killed");
     let mut by = in_place(&killed, cache.path())
@@ -5134,11 +5122,7 @@ fn run_in_place_a_program_and_its_children_keep_their_run_directory() {
     fs::create_dir_all(&fresh).unwrap();
     fs::write(fresh.join("main.by"), "print('fresh')\n").unwrap();
     let output = run_in_place(&fresh, cache.path(), &["main"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
 
     for project in [&outlived, &killed] {
         fs::write(project.join("go"), "").unwrap();
@@ -5186,11 +5170,7 @@ fn run_anew(project: &Path, cache: &Path, times: u32) {
     for time in 0..times {
         fs::write(project.join("tick.by"), format!("TIME: int = {time}\n")).unwrap();
         let output = run_in_place(project, cache, &["tick"]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "{}", output_text(&output.stderr));
     }
 }
 
@@ -5212,11 +5192,7 @@ fn run_in_place_a_child_keeps_its_run_directory_through_the_project_s_own_collec
     );
     for project in [&held, &daemon] {
         let output = run_in_place(project, cache.path(), &["main"]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "{}", output_text(&output.stderr));
         run_anew(project, cache.path(), 9);
         let run = fs::read_to_string(project.join("run")).unwrap();
         assert!(Path::new(&run).is_dir(), "{run} was collected");
@@ -5254,11 +5230,7 @@ fn run_in_place_a_child_that_closed_its_hold_is_told_its_run_directory_was_colle
              done.write(said)\n",
     );
     let output = run_in_place(&project, cache.path(), &["main"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
     // later runs without `helper.by` leave nothing listing its transpile, which goes with the
     // run directory
     let helper = fs::read_to_string(project.join("helper.by")).unwrap();
@@ -5372,13 +5344,9 @@ fn run_in_place_hands_nothing_to_an_exec_given_an_environment_or_another_program
         )
         .unwrap();
         let output = run_in_place(dir.path(), cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "{exec}: by run failed:\n{stderr}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "0 []\n",
-            "{exec}: {stderr}"
-        );
+        assert_eq!(output_text(&output.stdout), "0 []\n", "{exec}: {stderr}");
     }
 }
 
@@ -5441,17 +5409,17 @@ fn run_in_place_leaves_os_exec_the_interpreter_s_own() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "True True True True True True\ngiven\n",
         "{stderr}"
     );
     let output = run_in_place(dir.path(), cache.path(), &["put"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "yes\n", "{stderr}");
+    assert_eq!(output_text(&output.stdout), "yes\n", "{stderr}");
 }
 
 /// an exec that fails takes back the descriptor of the run directory's lock it was to hand over:
@@ -5482,10 +5450,10 @@ fn run_in_place_takes_the_lock_back_from_an_exec_that_fails() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "exec refused\n[]\n",
         "{stderr}"
     );
@@ -5529,13 +5497,9 @@ fn run_in_place_hands_nothing_to_this_python_kept_from_its_boot() {
         )
         .unwrap();
         let output = run_in_place(dir.path(), cache.path(), &["main"]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "{exec}: by run failed:\n{stderr}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "0 None\n",
-            "{exec}: {stderr}"
-        );
+        assert_eq!(output_text(&output.stdout), "0 None\n", "{exec}: {stderr}");
     }
 }
 
@@ -5558,8 +5522,8 @@ fn run_in_place_reports_an_uncaught_exception_as_python_does() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = output_text(&output.stderr);
+    let stdout = output_text(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     let main = canonical(&dir.path().join("main.by"));
     let traceback = &stderr[stderr.find("Traceback").expect(&stderr)..];
@@ -5580,7 +5544,7 @@ fn run_in_place_reports_an_uncaught_exception_as_python_does() {
     let imports_traceback = Command::new(&python)
         .args(["-c", "import sys; print(sys.version_info >= (3, 13))"])
         .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+        .is_ok_and(|output| output_text(&output.stdout).trim() == "True");
     assert_eq!(
         stdout,
         if imports_traceback {
@@ -5624,9 +5588,9 @@ fn run_in_place_starts_by_when_a_descriptor_closes_as_it_starts() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n", "{stderr}");
+    assert_eq!(output_text(&output.stdout), "2\n", "{stderr}");
 }
 
 /// a program that puts calls of its own in `os` and `_thread`, as gevent's and eventlet's monkey
@@ -5663,10 +5627,10 @@ fn run_in_place_transpiles_again_in_a_program_that_replaces_os_calls() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "before 1\nafter 2\n",
         "{stderr}"
     );
@@ -5701,16 +5665,16 @@ fn run_in_place_starts_by_with_its_standard_descriptors_alone() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let modern = Command::new(&python)
         .args(["-c", "import sys; print(sys.version_info >= (3, 13))"])
         .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+        .is_ok_and(|output| output_text(&output.stdout).trim() == "True");
     let environment = if modern { "yes" } else { "None" };
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         format!("0 False {environment}\n"),
         "{stderr}"
     );
@@ -5755,13 +5719,9 @@ fn run_in_place_takes_the_lock_again_without_changing_sys_path() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "1 True\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "1 True\n", "{stderr}");
 }
 
 /// the descriptor a python of the program holds its run directory through is handed only to the
@@ -5811,10 +5771,10 @@ fn run_in_place_hands_the_run_directory_s_lock_only_across_exec() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "system\n0\ninheriting\n0\nexec 1 1\nexec 2 1\nexec 3 1\n",
         "{stderr}"
     );
@@ -5831,8 +5791,8 @@ fn run_refuses_in_build_naming_what_replaces_it() {
         .args(["--in-build", "main"])
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stdout.is_empty(), "ran the program:\n{stdout}");
     assert!(
@@ -5856,13 +5816,9 @@ fn run_and_repl_take_in_place_as_what_they_always_do() {
             .arg("main")
             .output()
             .expect("failed to spawn by");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "{flags:?}: {stderr}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            main,
-            "{flags:?}"
-        );
+        assert_eq!(output_text(&output.stdout).trim(), main, "{flags:?}");
     }
     let (status, stdout, stderr) = repl_in_place_session(
         dir.path(),
@@ -5886,7 +5842,7 @@ fn run_in_place_compiled(dir: &Path, cache: &Path, python: &str, args: &[&str]) 
         .args(args)
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
         eprintln!("skipping: no working C toolchain");
         return None;
@@ -5895,7 +5851,7 @@ fn run_in_place_compiled(dir: &Path, cache: &Path, python: &str, args: &[&str]) 
         output.status.success(),
         "by run --in-place --compiled failed:\n{stderr}"
     );
-    Some(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
+    Some(output_text(&output.stdout))
 }
 
 /// a program that asks of a module whether it was imported from the extension `--compiled` built
@@ -6259,7 +6215,7 @@ fn run_in_place_pytest_reports_an_error_as_pytest_alone_does() {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .output()
             .expect("python runs");
-        let alone = String::from_utf8_lossy(&alone.stdout).replace("\r\n", "\n");
+        let alone = output_text(&alone.stdout);
         let reported = errors_reported(&stdout);
         for error in [
             "ModuleNotFoundError: No module named 'missing_module_of_the_frames_test'",
@@ -6486,7 +6442,7 @@ fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
         ])
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(4), "{stderr}");
     assert!(
         stderr.contains("`by run` runs pytest 8.0 or later, and this is pytest 7.4.4"),
@@ -6509,10 +6465,7 @@ fn in_place_pytest(
         .args(args)
         .output()
         .expect("failed to spawn by");
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-    )
+    (output.status.code(), output_text(&output.stdout))
 }
 
 /// pytest collects a `.by` test module where it is, under its `.by` path, which is its node id,
@@ -6883,7 +6836,7 @@ fn run_in_place_pytest_reports_no_run_a_test_starts() {
         .args(["-p", "no:cacheprovider", "tests/test_calc.by::test_add"])
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert_eq!(
         stdout.matches("##teamcity[enteredTheMatrix]").count(),
         2,
@@ -7664,8 +7617,8 @@ fn run_django_tests_reports_teamcity_messages() {
         "teamcity",
         &["polls.tests.test_greet", "polls.tests.test_views"],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
 
     let project = dunce::canonicalize(dir.path()).unwrap();
@@ -7789,7 +7742,7 @@ fn run_django_tests_reports_what_cannot_be_loaded_in_its_file() {
         "teamcity",
         &["polls.tests.test_bad", "polls.tests.test_views.NoTests"],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stdout = output_text(&output.stdout);
     let bad = "polls/tests/test_bad.by";
     let views = "polls/tests/test_views.py";
     let project = dunce::canonicalize(dir.path()).unwrap();
@@ -7938,7 +7891,7 @@ class Streams(SimpleTestCase):
         fs::write(dir.path().join("polls/tests").join(name), text).unwrap();
     }
     let outcome = |output: &std::process::Output| {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = output_text(&output.stderr);
         let ran: Vec<String> = stderr
             .lines()
             .filter(|line| line.starts_with("Ran ") || line.starts_with("FAILED") || *line == "OK")
@@ -7961,8 +7914,8 @@ class Streams(SimpleTestCase):
         };
         let plain = run("");
         let reported = run("teamcity");
-        let stdout = String::from_utf8_lossy(&reported.stdout).replace("\r\n", "\n");
-        let stderr = String::from_utf8_lossy(&reported.stderr);
+        let stdout = output_text(&reported.stdout);
+        let stderr = output_text(&reported.stderr);
         assert_eq!(outcome(&plain), outcome(&reported), "{stdout}{stderr}");
         assert!(stdout.is_ascii(), "{stdout}");
 
@@ -8074,7 +8027,7 @@ fn run_django_tests_places_what_cannot_be_loaded() {
             "polls",
         ],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let started: Vec<&str> = stdout
         .lines()
         .filter(|line| line.starts_with("##teamcity[testStarted "))
@@ -8117,8 +8070,8 @@ fn run_django_tests_reports_the_default_runner_alone() {
         let output = run_django_tests(dir.path(), cache.path(), &python, reporter, args);
         (
             output.status.code(),
-            String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output_text(&output.stdout),
+            output_text(&output.stderr),
         )
     };
 
@@ -8200,8 +8153,8 @@ fn run_django_tests_reports_each_node_by_an_id_of_its_own() {
     ];
     for (args, status, tests) in [(&serial[..], 1, 12), (&parallel, 0, 4)] {
         let output = run_django_tests(dir.path(), cache.path(), &python, "teamcity", args);
-        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = output_text(&output.stdout);
+        let stderr = output_text(&output.stderr);
         assert_eq!(output.status.code(), Some(status), "{stdout}{stderr}");
         let messages = service_messages(&stdout);
         for (started, finished) in [
@@ -8280,8 +8233,8 @@ fn run_django_tests_reports_a_runner_that_runs_pytest() {
             "polls/tests/test_command.by",
         ],
     );
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
     let messages = service_messages(&stdout);
     assert_eq!(
@@ -8329,8 +8282,8 @@ fn run_django_tests_discovers_basedpython_test_modules() {
         let mut arguments = vec!["-v", "2"];
         arguments.extend(args);
         let output = run_django_tests(dir.path(), cache.path(), &python, "teamcity", &arguments);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = output_text(&output.stdout);
+        let stderr = output_text(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {stdout}{stderr}");
         // `test_a (polls.tests.test_greet.T) ... ok`, with the test's name again from python 3.11 on
         let mut ran: Vec<&str> = stderr
@@ -8387,21 +8340,27 @@ fn run_in_place_unittest_discovers_basedpython_test_modules() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    let executable = Command::new(&python)
-        .args(["-c", "import sys; print(sys.executable)"])
+    let interpreter = Command::new(&python)
+        .args([
+            "-c",
+            "import sys; print(sys.executable); print('%d.%d' % sys.version_info[:2])",
+        ])
         .output()
         .expect("python runs");
-    let executable = String::from_utf8_lossy(&executable.stdout);
+    let interpreter = output_text(&interpreter.stdout);
+    let mut interpreter = interpreter.lines();
+    let (executable, version) = (interpreter.next().unwrap(), interpreter.next().unwrap());
+    // the version the build writes for, which a windows installation's layout does not say as a
+    // unix one's `lib/python3.x` does
     fs::write(
         dir.path().join("pyproject.toml"),
         format!(
-            "[tool.basedpython.environment]\npackage-roots = [\".\"]\npython = {:?}\n\n[tool.basedpython.src]\nexclude = [\"pkg/test_left_out*\", \"left_out\"]\n",
-            executable.trim()
+            "[tool.basedpython.environment]\npackage-roots = [\".\"]\npython = {executable:?}\npython-version = {version:?}\n\n[tool.basedpython.src]\nexclude = [\"pkg/test_left_out*\", \"left_out\"]\n"
         ),
     )
     .unwrap();
     let found = |output: &std::process::Output| {
-        let mut found: Vec<String> = String::from_utf8_lossy(&output.stderr)
+        let mut found: Vec<String> = output_text(&output.stderr)
             .lines()
             .filter_map(|line| {
                 let qualified = line.strip_prefix("test_a (")?.split(')').next()?;
@@ -8409,7 +8368,7 @@ fn run_in_place_unittest_discovers_basedpython_test_modules() {
             })
             .collect();
         found.sort_unstable();
-        (found, String::from_utf8_lossy(&output.stderr).into_owned())
+        (found, output_text(&output.stderr))
     };
     let run = |args: &[&str]| {
         let mut arguments = vec!["--python", &python];
@@ -8444,10 +8403,10 @@ fn run_in_place_unittest_discovers_basedpython_test_modules() {
     // a module that does not parse is found, and fails, though it was added since the run started
     let broken = run_in_place(dir.path(), cache.path(), &["--python", &python, "breaks"]);
     assert_eq!(
-        String::from_utf8_lossy(&broken.stdout).trim(),
+        output_text(&broken.stdout).trim(),
         "True",
         "{}",
-        String::from_utf8_lossy(&broken.stderr)
+        output_text(&broken.stderr)
     );
 
     let built = by_command()
@@ -8455,11 +8414,7 @@ fn run_in_place_unittest_discovers_basedpython_test_modules() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
+    assert!(built.status.success(), "{}", output_text(&built.stderr));
     let (found_built, stderr) = found(
         &Command::new(&python)
             .args(["_by_launch.py", "-m", "unittest", "discover", "-v"])
@@ -8515,9 +8470,9 @@ fn run_in_place_coverage_leaves_out_the_run_cache() {
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "4");
+    assert_eq!(output_text(&output.stdout).trim(), "4");
 
     let report = fs::read_to_string(&in_place_report).expect("a report");
     assert_eq!(
@@ -8579,7 +8534,7 @@ fn run_in_place_coverage_of_a_pytest_run_reports_test_modules_at_their_by_lines(
         output.status.code(),
         Some(1),
         "{}",
-        String::from_utf8_lossy(&output.stdout)
+        output_text(&output.stdout)
     );
 
     let report = fs::read_to_string(&in_place_report).expect("a report");
@@ -8631,7 +8586,7 @@ fn run_in_place_coverage_of_a_pytest_run_measures_xdist_workers() {
             .args(workers)
             .output()
             .expect("failed to spawn by");
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = output_text(&output.stdout);
         assert_eq!(output.status.code(), Some(1), "{workers:?}: {stdout}");
         assert_eq!(
             stdout.contains("2 workers ["),
@@ -8687,8 +8642,8 @@ fn run_in_place_child_process_imports_a_by_module() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout,
@@ -8739,8 +8694,8 @@ fn run_in_place_a_child_started_in_the_project_has_the_tree_ahead_of_the_standar
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout, "True True helper True True the project sitecustomize ran True\nTrue\n",
@@ -8793,8 +8748,8 @@ fn run_in_place_reads_extra_paths_python_path_and_module_roots_ahead_of_the_stan
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout, "extra pythonpath root extra pythonpath root \n",
@@ -8849,9 +8804,9 @@ fn a_program_has_its_python_path_as_python_does() {
                 .current_dir(dir.path())
                 .output()
                 .expect("failed to spawn");
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = output_text(&output.stderr);
             assert!(output.status.success(), "{entries:?}:\n{stderr}");
-            String::from_utf8_lossy(&output.stdout).into_owned()
+            output_text(&output.stdout)
         };
         let plain = run(Command::new(&python).args([
             "-c",
@@ -8902,10 +8857,10 @@ fn run_in_place_finds_the_standard_library_a_python_path_names() {
     );
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "shown True \n".repeat(3),
         "{stderr}"
     );
@@ -8960,10 +8915,10 @@ exec(compile(open(runner).read(), runner, "exec"), globals())
             .output()
             .expect("failed to spawn by");
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
+            output_text(&output.stdout),
             "shown\n",
             "at `{at}`:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
     }
 }
@@ -8990,11 +8945,7 @@ fn run_in_place_measures_a_program_installed_editably() {
         .arg(&venv)
         .output()
         .expect("failed to spawn python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let interpreter = venv.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
@@ -9005,7 +8956,7 @@ fn run_in_place_measures_a_program_installed_editably() {
             .args(["-c", code])
             .output()
             .expect("failed to spawn python");
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        output_text(&output.stdout).trim().to_owned()
     };
     let installed = printed(
         &interpreter,
@@ -9029,10 +8980,10 @@ fn run_in_place_measures_a_program_installed_editably() {
         .output()
         .expect("failed to spawn by");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "measured\n",
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -9066,7 +9017,7 @@ fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
     )
     .unwrap();
     let checked = run();
-    let stderr = String::from_utf8_lossy(&checked.stderr);
+    let stderr = output_text(&checked.stderr);
     assert!(!checked.status.success(), "the program ran:\n{stderr}");
     assert!(checked.stdout.is_empty(), "the program ran:\n{stderr}");
     assert!(
@@ -9081,7 +9032,7 @@ fn run_in_place_refuses_a_module_python_path_and_a_module_root_both_provide() {
     )
     .unwrap();
     let laid_out = run();
-    let stderr = String::from_utf8_lossy(&laid_out.stderr);
+    let stderr = output_text(&laid_out.stderr);
     assert!(!laid_out.status.success(), "the program ran:\n{stderr}");
     assert!(laid_out.stdout.is_empty(), "the program ran:\n{stderr}");
     assert!(
@@ -9109,16 +9060,12 @@ fn run_in_place_gives_a_child_started_elsewhere_the_module_roots_ahead_of_the_in
         .arg(&venv)
         .output()
         .expect("failed to spawn python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let installed = Command::new(venv.join("bin/python"))
         .args(["-c", "import site; print(site.getsitepackages()[0])"])
         .output()
         .expect("failed to spawn the environment's python");
-    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    let installed = PathBuf::from(output_text(&installed.stdout).trim());
     fs::write(installed.join("shared.py"), "NAME = 'installed'\n").unwrap();
     fs::write(
         installed.join("project.pth"),
@@ -9146,8 +9093,8 @@ fn run_in_place_gives_a_child_started_elsewhere_the_module_roots_ahead_of_the_in
         .arg(elsewhere.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "project project \n", "{stderr}");
 }
@@ -9176,8 +9123,8 @@ fn run_in_place_a_child_holds_its_run_directory_through_a_lock_file_it_can_only_
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "helper \n", "{stderr}");
 }
@@ -9214,8 +9161,8 @@ fn run_in_place_a_script_imports_from_its_own_directory_and_the_module_roots() {
     );
 
     let output = run_in_place(dir.path(), cache.path(), &["src/app/tool.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "2\nhelper\nTrue\n", "{stderr}");
 }
@@ -9244,8 +9191,8 @@ fn run_in_place_a_module_s_spec_pickles_across_the_program_s_pythons() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "helper _ByModuleLoader \n", "{stderr}");
 }
@@ -9272,7 +9219,7 @@ fn run_in_place_says_a_transpile_is_gone_rather_than_its_by_saved() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert!(
         stderr.contains("the run cache no longer holds the transpile of")
@@ -9315,8 +9262,8 @@ fn run_in_place_spawned_workers_import_the_program_again() {
 
     for target in ["pool_main.by", "pool_main"] {
         let output = run_in_place(dir.path(), cache.path(), &[target]);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = output_text(&output.stdout);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "{target}:\n{stderr}");
         assert_eq!(stdout, "[1, 4, 9]\n", "{target}:\n{stderr}");
     }
@@ -9360,8 +9307,8 @@ fn run_in_place_pkgutil_lists_the_by_modules_of_a_directory() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout,
@@ -9411,8 +9358,8 @@ fn run_in_place_a_restarted_child_serves_a_saved_edit() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["serve.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "first\nedited\n", "{stderr}");
 }
@@ -9456,8 +9403,8 @@ fn run_in_place_imports_a_module_added_while_it_runs() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "hello post list\nhello post \n", "{stderr}");
 }
@@ -9496,8 +9443,8 @@ fn run_in_place_asks_nothing_of_a_directory_holding_no_basedpython_module() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "email.message &lt; root []\n", "{stderr}");
 }
@@ -9535,8 +9482,8 @@ fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "_NamespacePath list\n", "{stderr}");
 }
@@ -9572,8 +9519,8 @@ fn run_in_place_imports_nothing_while_it_answers_an_import() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "list False\n", "{stderr}");
 }
@@ -9603,8 +9550,8 @@ fn run_in_place_refuses_a_by_added_beside_a_py_of_one_module() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "py py True\n", "{stderr}");
 }
@@ -9647,10 +9594,10 @@ fn run_in_place_raises_a_syntax_error_from_a_module_found_not_to_parse_while_it_
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "ext.broken ModuleNotFoundError\n\
          mod 2 unexpected EOF while parsing\n",
         "{stderr}"
@@ -9690,23 +9637,19 @@ fn run_in_place_raises_python_s_exception_for_a_module_added_that_python_could_n
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     // a template string is python 3.14's
     let newer = Command::new(&python)
         .args(["-c", "import sys; print(sys.version_info >= (3, 14))"])
         .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+        .is_ok_and(|output| output_text(&output.stdout).trim() == "True");
     let expected = format!(
         "{}latin SyntaxError 1\nindent IndentationError 2\ntabs TabError 3\nnull SyntaxError None\n",
         if newer { "" } else { "newer SyntaxError 1\n" }
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected,
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), expected, "{stderr}");
 }
 
 /// a virtual environment kept in the project is the environment's, not the project's: no module
@@ -9722,16 +9665,12 @@ fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
         .arg(dir.path().join(".venv"))
         .output()
         .expect("failed to run python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let installed = Command::new(dir.path().join(".venv/bin/python"))
         .args(["-c", "import site; print(site.getsitepackages()[0])"])
         .output()
         .expect("failed to run python");
-    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    let installed = PathBuf::from(output_text(&installed.stdout).trim());
     fs::write(installed.join("installed.py"), "NAME = 'installed'\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -9751,8 +9690,8 @@ fn run_in_place_leaves_a_virtual_environment_in_the_project_to_python() {
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "installed FileFinder\n", "{stderr}");
 }
@@ -9773,16 +9712,12 @@ fn run_in_place_reads_the_installed_packages_of_a_virtual_environment_in_the_pro
         .arg(dir.path().join(".venv"))
         .output()
         .expect("failed to run python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let installed = Command::new(dir.path().join(".venv/bin/python"))
         .args(["-c", "import site; print(site.getsitepackages()[0])"])
         .output()
         .expect("failed to run python");
-    let installed = PathBuf::from(String::from_utf8_lossy(&installed.stdout).trim());
+    let installed = PathBuf::from(output_text(&installed.stdout).trim());
     fs::write(installed.join("colorsys.py"), "WHO = 'installed'\n").unwrap();
     fs::write(
         dir.path().join("main.by"),
@@ -9803,8 +9738,8 @@ fn run_in_place_reads_the_installed_packages_of_a_virtual_environment_in_the_pro
         .arg(elsewhere.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "stdlib stdlib \n", "{stderr}");
 }
@@ -9824,11 +9759,7 @@ fn run_in_place_imports_a_module_added_to_a_project_in_its_virtual_environment()
         .arg(&venv)
         .output()
         .expect("failed to run python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let project = venv.join("src/project");
     fs::create_dir_all(&project).unwrap();
     fs::write(
@@ -9850,8 +9781,8 @@ fn run_in_place_imports_a_module_added_to_a_project_in_its_virtual_environment()
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "views\n", "{stderr}");
 }
@@ -9896,8 +9827,8 @@ fn run_in_place_a_reload_after_an_edit_runs_the_edit() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
         stdout,
@@ -9931,8 +9862,8 @@ fn run_in_place_a_reload_of_an_edit_that_does_not_check_runs_the_last_transpile(
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "1\n", "{stderr}");
     assert_eq!(
@@ -9975,8 +9906,8 @@ fn run_in_place_a_reload_of_an_edit_that_breaks_an_importer_runs_the_last_transp
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(stdout, "2\n2\n", "{stderr}");
     assert!(
@@ -10009,8 +9940,8 @@ fn run_in_place_reading_extra(dir: &Path, env: &[(&str, &Path)]) -> (PathBuf, Pa
         command.env(name, value);
     }
     let output = command.arg("main.py").output().expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("41"), "{stdout}");
@@ -10061,8 +9992,8 @@ fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
 
     let output = retranspile(&project, &run, &["helper.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "{stdout}{stderr}");
     let answer: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
     assert_eq!(answer["source"], "helper.by", "{answer}");
@@ -10097,7 +10028,7 @@ fn run_in_place_checks_a_module_added_with_the_environment_the_run_started_with(
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nextra-paths = [\"$EXTRA\"]\n",
             ),
             ("vendor_a/dep.py", "X = 1\n"),
@@ -10120,9 +10051,9 @@ fn run_in_place_checks_a_module_added_with_the_environment_the_run_started_with(
         .arg(strict.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n", "{stderr}");
+    assert_eq!(output_text(&output.stdout), "3\n", "{stderr}");
 }
 
 /// a check of a module added while the program runs that a later run of the program finds in its
@@ -10148,15 +10079,15 @@ fn run_in_place_checks_a_module_added_again_once_the_user_s_configuration_change
     let run = || {
         let _ = fs::remove_file(dir.path().join("added.by"));
         in_place(dir.path(), cache.path())
-            .env("XDG_CONFIG_HOME", configuration.path())
+            .env(user_config_directory_env_var(), configuration.path())
             .arg("main")
             .output()
             .expect("failed to spawn by")
     };
     let first = run();
-    let stderr = String::from_utf8_lossy(&first.stderr);
+    let stderr = output_text(&first.stderr);
     assert!(first.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(String::from_utf8_lossy(&first.stdout), "3\n", "{stderr}");
+    assert_eq!(output_text(&first.stdout), "3\n", "{stderr}");
 
     fs::write(
         configuration.path().join("ty/ty.toml"),
@@ -10164,7 +10095,7 @@ fn run_in_place_checks_a_module_added_again_once_the_user_s_configuration_change
     )
     .unwrap();
     let second = run();
-    let stderr = String::from_utf8_lossy(&second.stderr);
+    let stderr = output_text(&second.stderr);
     assert!(
         !second.status.success(),
         "the module was imported:\n{stderr}"
@@ -10196,7 +10127,7 @@ fn check_reads_no_user_configuration_from_the_project_under_an_empty_home() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         !stdout.contains("error[used-underscore-name]"),
         "the project's .config was read as the user's:\n{stdout}"
@@ -10218,7 +10149,7 @@ fn run_in_place_keeps_one_run_directory_whatever_home_is_without_a_user_configur
             .arg("main")
             .output()
             .expect("failed to spawn by");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "by run failed:\n{stderr}");
     }
     let runs: Vec<_> = walkdir::WalkDir::new(cache.path())
@@ -10237,7 +10168,7 @@ fn run_in_place_keeps_one_run_directory_whatever_home_is_without_a_user_configur
 
 /// what `by retranspile` printed: one json answer a line, in the order the files were named
 fn retranspile_answers(output: &std::process::Output) -> Vec<serde_json::Value> {
-    String::from_utf8_lossy(&output.stdout)
+    output_text(&output.stdout)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not json: {line}")))
         .collect()
@@ -10345,7 +10276,7 @@ fn retranspile_records_its_answer_beside_the_transpile() {
     let key = answers[0]["key"]
         .as_str()
         .unwrap_or_else(|| panic!("refused: {answers:?}"));
-    let printed = String::from_utf8_lossy(&output.stdout);
+    let printed = output_text(&output.stdout);
     let first_line = printed.split_inclusive('\n').next().unwrap();
     assert_eq!(
         fs::read_to_string(Path::new(key).with_extension("json")).unwrap(),
@@ -10426,8 +10357,8 @@ fn run_in_place_a_reload_after_an_edit_records_the_answer_in_the_run_directory()
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main.py"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     let mut lines = stdout.lines();
     assert_eq!(lines.next(), Some("2"), "{stdout}");
@@ -10584,11 +10515,7 @@ fn retranspile_checks_a_module_against_the_environment_the_run_found() {
         .arg(&venv)
         .output()
         .expect("failed to spawn python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let interpreter = venv.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
@@ -10601,14 +10528,14 @@ fn retranspile_checks_a_module_against_the_environment_the_run_found() {
         ])
         .output()
         .expect("failed to spawn the environment's python");
-    let site = PathBuf::from(String::from_utf8_lossy(&site.stdout).trim());
+    let site = PathBuf::from(output_text(&site.stdout).trim());
     fs::write(site.join("extra.py"), "base = 40\n").unwrap();
     let (project, run) = run_in_place_reading_extra(dir.path(), &[("VIRTUAL_ENV", &venv)]);
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
 
     let output = retranspile(&project, &run, &["helper.by"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "{stdout}{stderr}");
     let answer: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
     assert!(answer["key"].is_string(), "{answer}");
@@ -10658,12 +10585,8 @@ fn coverage_cores(python: &str) -> Vec<String> {
         ])
         .output()
         .expect("failed to spawn python");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout)
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
+    output_text(&output.stdout)
         .lines()
         .map(str::to_owned)
         .collect()
@@ -10741,7 +10664,7 @@ fn run_coverage_reports_by_lines_and_project_files() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
 
     if !importable {
         eprintln!("only checking the refusal: {python} cannot import coverage");
@@ -10760,7 +10683,7 @@ fn run_coverage_reports_by_lines_and_project_files() {
         output.status.success(),
         "by run --coverage failed:\n{stderr}"
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "4");
+    assert_eq!(output_text(&output.stdout).trim(), "4");
     let report = fs::read_to_string(dir.path().join("out/report.lcov")).expect("a report");
 
     assert_eq!(
@@ -10840,12 +10763,12 @@ fn coverage_report(dir: &Path, python: &str, stdout: &str) -> String {
         .current_dir(dir)
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "by run --coverage failed:\n{stderr}"
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{stderr}");
+    assert_eq!(output_text(&output.stdout), stdout, "{stderr}");
     fs::read_to_string(dir.join("report.lcov"))
         .unwrap_or_else(|error| panic!("no report ({error}):\n{stderr}"))
 }
@@ -10949,7 +10872,7 @@ fn run_coverage_reports_a_by_module_that_never_ran() {
             .current_dir(dir.path())
             .output()
             .expect("failed to spawn by");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "{core}: by run failed:\n{stderr}");
         assert!(
             !stderr.contains("CoverageWarning"),
@@ -11000,8 +10923,8 @@ fn run_names_a_hand_written_module_s_project_file_in_a_traceback() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(
         dunce::canonicalize(stdout.trim()).ok(),
         Some(helper.clone()),
@@ -11226,7 +11149,7 @@ fn run_coverage_lets_a_python_that_outlives_the_run_end_quietly() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
         !stderr.contains("Traceback") && !stderr.contains("Exception ignored"),
@@ -11272,8 +11195,8 @@ fn run_coverage_maps_a_module_a_test_runner_compiled() {
     assert!(
         output.status.success(),
         "by run --coverage pytest failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stdout),
+        output_text(&output.stderr)
     );
     let report = fs::read_to_string(&report).expect("a report");
     assert_eq!(
@@ -11321,7 +11244,7 @@ fn profiled_functions(python: &str, snapshot: &Path) -> Vec<Profiled> {
         output.status.success(),
         "pstats could not read {}:\n{}",
         snapshot.display(),
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     let rows: Vec<(ProfiledFunction, u64, u64, Vec<ProfiledFunction>)> =
         serde_json::from_slice(&output.stdout).expect("json");
@@ -11382,10 +11305,10 @@ fn run_in_place_leaves_the_standard_library_s_modules_to_the_program() {
     .unwrap();
 
     let output = run_in_place(dir.path(), cache.path(), &["main"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        output_text(&output.stdout),
         "project traceback project pkgutil\n\
          project traceback project pkgutil [] \n",
         "{stderr}"
@@ -11405,7 +11328,7 @@ fn run_in_place_runs_a_program_under_pythonsafepath() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n\
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
                  [tool.ty.environment]\nroot = [\"src\"]\n",
             ),
             ("src/helper.by", "X: int = 1\n"),
@@ -11426,25 +11349,17 @@ fn run_in_place_runs_a_program_under_pythonsafepath() {
         .arg("main")
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&module.stderr);
+    let stderr = output_text(&module.stderr);
     assert!(module.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&module.stdout),
-        "False\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&module.stdout), "False\n", "{stderr}");
     let script = in_place(dir.path(), cache.path())
         .env("PYTHONSAFEPATH", "1")
         .arg("tools/tool.by")
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&script.stderr);
+    let stderr = output_text(&script.stderr);
     assert!(script.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&script.stdout),
-        "False True\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&script.stdout), "False True\n", "{stderr}");
 }
 
 /// the modules a profile is measured and written with, and coverage.py, are the installation's,
@@ -11489,13 +11404,13 @@ fn run_measures_with_the_installation_s_modules_beside_project_modules_named_as_
     };
 
     let output = run("--profile", "out/run.pstat", "main");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "by run --profile failed:\n{stderr}"
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        output_text(&output.stdout),
         "project project 2\n",
         "{stderr}"
     );
@@ -11515,16 +11430,12 @@ fn run_measures_with_the_installation_s_modules_beside_project_modules_named_as_
         return;
     }
     let output = run("--coverage", "out/report.lcov", "measured");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "by run --coverage failed:\n{stderr}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        "2\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "2\n", "{stderr}");
     let report = fs::read_to_string(dir.path().join("out/report.lcov")).expect("a report");
     let measured = project_file(&dunce::canonicalize(dir.path()).unwrap(), "measured.by");
     assert!(
@@ -11575,17 +11486,12 @@ fn run_profile_names_functions_by_their_project_files() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "by run --profile failed:\n{stderr}"
     );
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        "58\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "58\n", "{stderr}");
     let functions = profiled_functions(&python, &dir.path().join("out/run.pstat"));
     let find = |file: &str, name: &str| {
         functions
@@ -11661,17 +11567,12 @@ fn run_profile_names_the_runtime_s_helpers_by_the_runtime() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "by run --profile failed:\n{stderr}"
     );
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        "6\n",
-        "{stderr}"
-    );
+    assert_eq!(output_text(&output.stdout), "6\n", "{stderr}");
     let functions = profiled_functions(&python, &dir.path().join("run.pstat"));
 
     let runtime = fs::read_to_string(
@@ -11779,7 +11680,7 @@ fn run_profile_leaves_out_by_s_own_machinery() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("ValueError: done"), "{stderr}");
     let functions = profiled_functions(&python, &dir.path().join("run.pstat"));
@@ -11842,7 +11743,7 @@ fn run_profile_maps_a_module_a_test_runner_compiled() {
         output.status.code(),
         Some(1),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     let functions = profiled_functions(&python, &snapshot);
     let test_module = project_file(&project, "tests/test_calc.by")
@@ -11898,11 +11799,10 @@ fn repl_session_of(
         .write_all(input.as_bytes())
         .expect("the session reads its input");
     let output = child.wait_with_output().expect("the session ends");
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
     (
         output.status.code(),
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
+        output_text(&output.stdout),
+        output_text(&output.stderr),
     )
 }
 
@@ -12210,7 +12110,7 @@ fn repl_in_place_session(
     extra: &[&str],
 ) -> (Option<i32>, String, String) {
     let mut command = by_command();
-    command.env("XDG_CACHE_HOME", cache);
+    command.envs(cache_home(cache));
     repl_session_of(command, dir, input, extra)
 }
 
@@ -12236,7 +12136,11 @@ fn repl_in_place_imports_the_project_s_modules_where_they_are() {
     );
     assert_eq!(status, Some(0), "{stderr}");
     let calc = canonical(&dir.path().join("pkg/calc.by"));
-    assert_eq!(stdout, format!("True\n'{calc} 55\\n'\n4\n"), "{stderr}");
+    assert_eq!(
+        stdout,
+        format!("True\n'{} 55\\n'\n4\n", in_repr(&calc)),
+        "{stderr}"
+    );
     assert!(!stderr.contains("wrote back"), "{stderr}");
     let mut expected = before;
     expected.insert(PathBuf::from("pkg/made.txt"));
@@ -12271,7 +12175,7 @@ fn repl_in_place_starts_in_a_file_given_by_its_path_as_a_script() {
         stdout,
         format!(
             "started\n('__main__', None, None, 'scripts/start.by')\nTrue\n'{}'\n",
-            canonical(&scripts)
+            in_repr(&canonical(&scripts))
         ),
         "{stderr}"
     );
@@ -12389,7 +12293,7 @@ impl EditorSession {
                         let output = child.wait_with_output().expect("the session's output");
                         panic!(
                             "the session ended ({status}) without connecting: {}",
-                            String::from_utf8_lossy(&output.stderr)
+                            output_text(&output.stderr)
                         );
                     }
                     assert!(
@@ -12462,11 +12366,10 @@ impl EditorSession {
             rest.push(serde_json::from_str(&line).expect("an event is a line of json"));
             line.clear();
         }
-        // python writes its output in text mode, which ends a line with `\r\n` on windows
         (
             output.status.code(),
-            String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-            String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
+            output_text(&output.stdout),
+            output_text(&output.stderr),
             rest,
         )
     }
@@ -12582,9 +12485,7 @@ fn pytest_project(dir: &Path) -> Option<String> {
         .args(["-c", "import sys; print(sys.executable)"])
         .output()
         .expect("python runs");
-    let executable = String::from_utf8_lossy(&executable.stdout)
-        .trim()
-        .to_owned();
+    let executable = output_text(&executable.stdout).trim().to_owned();
     project_with_partly_covered_modules(dir);
     fs::write(
         dir.join("pyproject.toml"),
@@ -12617,7 +12518,7 @@ fn run_pytest(dir: &Path, python: &str, env: &[(&str, &str)]) -> String {
         .current_dir(dir)
         .output()
         .expect("failed to spawn by");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    output_text(&output.stdout)
 }
 
 /// pytest compiles a test module itself, to rewrite its assertions, and the runner
@@ -12733,8 +12634,8 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(
         stdout.contains("child ran") && stdout.contains("exitcode 0"),
         "the spawned child did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -12762,7 +12663,7 @@ fn run_enters_a_package_through_its_main_module() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         stdout.contains("package main ran"),
         "the package's `__main__` did not run:\n{stdout}"
@@ -12778,11 +12679,10 @@ fn run_in(cwd: &Path, args: &[&str]) -> (bool, String, String) {
         .current_dir(cwd)
         .output()
         .expect("failed to spawn by");
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
     (
         output.status.success(),
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
-        String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n"),
+        output_text(&output.stdout),
+        output_text(&output.stderr),
     )
 }
 
@@ -12978,7 +12878,7 @@ fn run_still_rewrites_traceback_frames_to_by_lines() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("main.by\", line 4"),
         "no mapped entry frame:\n{stderr}"
@@ -13029,9 +12929,8 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert!(
         stdout.contains("main.by\", line 9, in main") && stdout.contains("_ = boom(None)"),
@@ -13095,7 +12994,7 @@ main()
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected a non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("main.by\", line 7, in _trailing_lambda_0")
             && stderr.contains("raise ValueError(\"boom\")"),
@@ -13146,8 +13045,7 @@ fn run_reports_the_call_of_main_at_the_line_main_is_defined_on() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    // python writes its traceback in text mode, which ends a line with `\r\n` on windows
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains(&format!(
             "  File \"{0}\", line 4, in <module>\n    def main():\n  File \"{0}\", line 5, in main\n",
@@ -13183,9 +13081,9 @@ fn run_checks_a_deeply_nested_expression() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "2000");
+    assert_eq!(output_text(&output.stdout).trim(), "2000");
 }
 
 /// python 3.9 to 3.11 compile a syntax tree handed to `compile` under the
@@ -13217,13 +13115,9 @@ fn run_compiles_a_deeply_nested_expression_on_each_interpreter() {
         assert!(
             output.status.success(),
             "by run on {python} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).trim(),
-            "2000",
-            "on {python}"
-        );
+        assert_eq!(output_text(&output.stdout).trim(), "2000", "on {python}");
     }
 }
 
@@ -13249,7 +13143,7 @@ fn run_names_the_by_line_of_a_compile_time_warning() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert!(
         stderr.contains("main.by:4: ") && stderr.contains("invalid escape sequence"),
@@ -13290,8 +13184,7 @@ fn run_names_the_by_line_of_a_compile_time_warning_made_an_error() {
             .output()
             .expect("failed to spawn by");
 
-        // python writes its traceback in text mode, which ends a line with `\r\n` on windows
-        let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+        let stderr = output_text(&output.stderr);
         assert!(
             !output.status.success(),
             "by run {module} succeeded:\n{stderr}"
@@ -13327,9 +13220,9 @@ fn run_force_unwrap_yields_inner_value() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "6");
+    assert_eq!(output_text(&output.stdout).trim(), "6");
 }
 
 #[test]
@@ -13353,9 +13246,9 @@ fn run_invokes_top_level_main() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran main");
+    assert_eq!(output_text(&output.stdout).trim(), "ran main");
 }
 
 #[test]
@@ -13378,12 +13271,9 @@ fn run_invokes_async_main_via_asyncio() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ran async main"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "ran async main");
 }
 
 #[test]
@@ -13403,12 +13293,9 @@ fn run_uses_the_configured_entry_point() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ran the entry point"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "ran the entry point");
 }
 
 #[test]
@@ -13433,12 +13320,9 @@ fn run_reads_the_entry_point_from_pyproject() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ran pkg.cli"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "ran pkg.cli");
 }
 
 #[test]
@@ -13461,12 +13345,9 @@ fn run_reads_the_entry_point_from_basedpython_toml() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ran the entry point"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "ran the entry point");
 }
 
 #[test]
@@ -13491,12 +13372,9 @@ fn run_reads_the_entry_point_from_the_basedpython_section() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ran pkg.cli"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "ran pkg.cli");
 }
 
 #[test]
@@ -13516,9 +13394,9 @@ fn run_prefers_an_explicit_module_over_the_configured_entry_point() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "explicit");
+    assert_eq!(output_text(&output.stdout).trim(), "explicit");
 }
 
 #[test]
@@ -13543,9 +13421,9 @@ fn run_forwards_arguments_to_the_named_entry_point() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "asdf");
+    assert_eq!(output_text(&output.stdout).trim(), "asdf");
 }
 
 #[test]
@@ -13561,7 +13439,7 @@ fn run_without_a_module_or_entry_point_reports_both_ways_out() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("no module given and no entry point configured"),
         "stderr:\n{stderr}"
@@ -13583,16 +13461,9 @@ fn run_main_with_args(source: &str, args: &[&str]) -> (String, String, i32) {
         .output()
         .expect("failed to spawn by");
 
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
     (
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim()
-            .to_owned(),
-        String::from_utf8_lossy(&output.stderr)
-            .replace("\r\n", "\n")
-            .trim()
-            .to_owned(),
+        output_text(&output.stdout).trim().to_owned(),
+        output_text(&output.stderr).trim().to_owned(),
         output.status.code().unwrap_or(-1),
     )
 }
@@ -13796,8 +13667,8 @@ fn run_main_stamped(source: &str, stamps: &[&str]) -> (String, String, i32) {
         .expect("failed to spawn by");
 
     (
-        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        output_text(&output.stdout).trim().to_owned(),
+        output_text(&output.stderr).trim().to_owned(),
         output.status.code().unwrap_or(-1),
     )
 }
@@ -13960,7 +13831,7 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
         eprintln!("skipping: no working C toolchain");
         return;
@@ -13970,7 +13841,7 @@ def main():
         "by run --compiled failed:\n{stderr}"
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "abc123-dirty",
         "stderr:\n{stderr}"
     );
@@ -14025,7 +13896,7 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
         eprintln!("skipping: no working C toolchain");
         return;
@@ -14037,7 +13908,7 @@ def main():
     // a compiled function is installed behind a forwarder, so the answer came from the
     // extension rather than from the source it embeds
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "4 <by native forwarder>",
         "stderr:\n{stderr}"
     );
@@ -14099,7 +13970,7 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
         eprintln!("skipping: no working C toolchain");
         return;
@@ -14111,7 +13982,7 @@ def main():
     // a compiled function is installed behind a forwarder, so the answer came from the
     // extension rather than from the source it embeds
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "True False <by native forwarder>",
         "stderr:\n{stderr}"
     );
@@ -14161,7 +14032,7 @@ def doubled() -> object:
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
         eprintln!("skipping: no working C toolchain");
         return;
@@ -14179,10 +14050,10 @@ def doubled() -> object:
     // a compiled function is installed behind a forwarder, so the answer came from the
     // extension rather than from the source it embeds
     assert_eq!(
-        String::from_utf8_lossy(&imported.stdout).trim(),
+        output_text(&imported.stdout).trim(),
         "4 <by native forwarder>",
         "stderr:\n{}",
-        String::from_utf8_lossy(&imported.stderr)
+        output_text(&imported.stderr)
     );
 }
 
@@ -14342,9 +14213,9 @@ Grid()[(1, 2)]
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1 2");
+    assert_eq!(output_text(&output.stdout).trim(), "1 2");
 }
 
 #[test]
@@ -14372,9 +14243,9 @@ print(A.__sealed_members__ == (B, C))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "True");
+    assert_eq!(output_text(&output.stdout).trim(), "True");
 }
 
 /// a subclass in another module adds itself to the tuple as its statement runs, however it
@@ -14443,9 +14314,9 @@ print(names(shapes.Shape))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stdout = output_text(&output.stdout);
     assert_eq!(
         stdout.trim(),
         "\
@@ -14489,9 +14360,9 @@ print(f(B()), f(C()))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "b c");
+    assert_eq!(output_text(&output.stdout).trim(), "b c");
 }
 
 /// a sealed class declared in a function or class body has its members tuple at
@@ -14528,9 +14399,9 @@ print(sealed.__sealed_members__ == members, Outer.X.__sealed_members__ == (Outer
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "True True");
+    assert_eq!(output_text(&output.stdout).trim(), "True True");
 }
 
 #[test]
@@ -14562,12 +14433,10 @@ print(shout(\"moon\", greeting=\"good night\"))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "hello, world\nGOOD NIGHT, MOON"
     );
 }
@@ -14604,14 +14473,9 @@ print(\"quiet\".shouty)
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
-        "2\nQUIET"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "2\nQUIET");
 }
 
 /// an extension may supply an operator's dunder; the checker accepts the
@@ -14666,12 +14530,10 @@ print(b not in w)
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "12\n-5\nTrue\nTrue\nTrue"
     );
 }
@@ -14713,12 +14575,10 @@ print(Widget().kind)
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "config\nconfig\nwidget\nwidget"
     );
 }
@@ -14750,9 +14610,9 @@ extension str:
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ASDF!");
+    assert_eq!(output_text(&output.stdout).trim(), "ASDF!");
 }
 
 #[test]
@@ -14785,9 +14645,9 @@ print(Holder.value)
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "2");
+    assert_eq!(output_text(&output.stdout).trim(), "2");
 }
 
 #[test]
@@ -14823,9 +14683,9 @@ print(xs.second())
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "b");
+    assert_eq!(output_text(&output.stdout).trim(), "b");
 }
 
 #[test]
@@ -14907,9 +14767,9 @@ print(Color.Green.name)
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Green");
+    assert_eq!(output_text(&output.stdout).trim(), "Green");
 }
 
 #[test]
@@ -14944,7 +14804,7 @@ main()
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected a non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
 
     // frames point at main.by, never at a generated .py in the build dir
     assert!(
@@ -15020,9 +14880,8 @@ except RuntimeError:
         .output()
         .expect("failed to spawn by");
 
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     let printed = &stderr[stderr.find("Traceback").expect(&stderr)..];
     assert_eq!(printed, stdout, "not the traceback python formats");
@@ -15095,9 +14954,8 @@ except ExceptionGroup:
         .output()
         .expect("failed to spawn by");
 
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     let printed = &stderr[stderr.find("  + Exception Group Traceback").expect(&stderr)..];
     assert_eq!(printed, stdout, "not the traceback python formats");
@@ -15142,7 +15000,7 @@ def main():
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     let remote = stderr
         .find("multiprocessing.pool.RemoteTraceback")
@@ -15227,11 +15085,10 @@ boom()
         .output()
         .expect("failed to spawn by");
 
-    // python writes its output in text mode, which ends a line with `\r\n` on windows
-    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    let stderr = output_text(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"),
+        output_text(&output.stdout),
         "[]\n['ValueError from main.by:5']\n",
         "{stderr}"
     );
@@ -15279,9 +15136,9 @@ except KeyError:
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     let frames: Vec<&str> = stderr
         .lines()
         .filter(|line| line.trim_start().starts_with("File "))
@@ -15349,10 +15206,10 @@ print('verified', checked)
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "verified 1",
         "every sourcemap entry should have been checked:\n{stderr}"
     );
@@ -15395,7 +15252,7 @@ boom()
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected a non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
 
     assert!(
         stderr.contains("no longer matches what it was transpiled from"),
@@ -15436,7 +15293,7 @@ fn build_skips_a_source_it_cannot_read() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         !output.status.success(),
         "a module that did not build must not report success:\n{stderr}"
@@ -15549,7 +15406,7 @@ fn a_refused_transpile_is_not_reported_as_a_syntax_error() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("error[transpile-refused]"),
         "the refusal should carry its own code:\n{stderr}"
@@ -15583,7 +15440,7 @@ fn transpile_renders_parse_error_with_location() {
         !output.status.success(),
         "expected non-zero exit on bad input"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("invalid-syntax"),
         "stderr should include invalid-syntax diagnostic:\n{stderr}"
@@ -15600,7 +15457,7 @@ fn transpile_renders_parse_error_with_location() {
         !stderr.contains("transpile failed"),
         "stderr should not include legacy opaque message:\n{stderr}"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         stdout.is_empty(),
         "stdout should be empty when transpile aborts:\n{stdout}"
@@ -15662,7 +15519,7 @@ fn transpile_malformed_inputs_never_panic() {
             .write_all(src.as_bytes())
             .unwrap();
         let output = child.wait_with_output().expect("by did not exit");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(
             !stderr.contains("panicked") && !stderr.contains("RUST_BACKTRACE"),
             "transpiler panicked on malformed input {src:?}:\n{stderr}"
@@ -15690,7 +15547,7 @@ fn run_renders_parse_error_and_aborts() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("invalid-syntax"),
         "stderr should include invalid-syntax diagnostic:\n{stderr}"
@@ -15718,7 +15575,7 @@ fn build_renders_parse_error_and_aborts() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("invalid-syntax"),
         "stderr should include invalid-syntax diagnostic:\n{stderr}"
@@ -15748,7 +15605,7 @@ fn build_prints_its_diagnostics_in_the_format_asked_for() {
         !output.status.success(),
         "a diagnostic still fails the build"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     let diagnostics: Vec<&str> = stderr
         .lines()
         .filter(|line| line.starts_with("::"))
@@ -15780,7 +15637,7 @@ fn build_reads_the_output_format_from_the_environment() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("main.by:1:10: error[invalid-assignment] "),
         "{stderr}"
@@ -15808,8 +15665,8 @@ fn run_refuses_to_execute_on_check_errors() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = output_text(&output.stderr);
+    let stdout = output_text(&output.stdout);
     assert!(
         stderr.contains("unspecialized-reified-generic"),
         "stderr should carry the check error:\n{stderr}"
@@ -15850,7 +15707,7 @@ fn run_min_version_newer_than_interpreter_errors() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected non-zero exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("is newer than") && stderr.contains("3.99"),
         "stderr should explain the version conflict:\n{stderr}"
@@ -15888,9 +15745,9 @@ fn run_honors_explicit_min_version() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "versioned");
+    assert_eq!(output_text(&output.stdout).trim(), "versioned");
 }
 
 #[test]
@@ -15910,7 +15767,7 @@ fn build_skips_hidden_directories() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(
         !stderr.contains("junk"),
@@ -15950,7 +15807,7 @@ fn build_writes_what_the_project_exports_into_its_marker() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build").join("my_lib").join("by.typed")).unwrap(),
@@ -15984,7 +15841,7 @@ fn build_writes_its_lowering_into_its_marker() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build").join("my_lib").join("by.typed")).unwrap(),
@@ -16008,7 +15865,7 @@ fn build_writes_a_marker_for_a_project_that_exports_nothing() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let marker = dir.path().join("build").join("my_lib").join("by.typed");
     assert!(marker.exists(), "expected build/my_lib/by.typed:\n{stderr}");
@@ -16040,7 +15897,7 @@ fn build_mirrors_the_project_and_starts_it_through_its_launcher() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let out = dir.path().join("build");
     assert!(
@@ -16068,10 +15925,10 @@ fn build_mirrors_the_project_and_starts_it_through_its_launcher() {
         .output()
         .expect("failed to spawn python");
     assert_eq!(
-        String::from_utf8_lossy(&ran.stdout).trim(),
+        output_text(&ran.stdout).trim(),
         "src layout",
         "{}",
-        String::from_utf8_lossy(&ran.stderr)
+        output_text(&ran.stderr)
     );
 }
 
@@ -16087,7 +15944,7 @@ fn a_python_path_naming_a_module_root_is_that_root() {
         &[
             (
                 "pyproject.toml",
-                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+                "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
             ),
             ("src/app/__init__.by", ""),
             ("src/app/__main__.by", "print(\"app ran\")\n"),
@@ -16107,7 +15964,7 @@ fn a_python_path_naming_a_module_root_is_that_root() {
         .arg("app")
         .output()
         .expect("failed to spawn by");
-    assert_eq!(String::from_utf8_lossy(&ran.stdout), "app ran\n", "{ran:?}");
+    assert_eq!(output_text(&ran.stdout), "app ran\n", "{ran:?}");
     let built = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("PYTHONPATH", &src)
@@ -16192,7 +16049,7 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let launch = |args: &[&str]| {
@@ -16205,21 +16062,18 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
     };
     let ran = launch(&["_by_launch.py", "-m", "main"]);
     assert_eq!(
-        String::from_utf8_lossy(&ran.stdout),
+        output_text(&ran.stdout),
         "True True\n",
         "{}",
-        String::from_utf8_lossy(&ran.stderr)
+        output_text(&ran.stderr)
     );
     let missing = launch(&["_by_launch.py", "-m", "nope"]);
     let plain = launch(&["-m", "nope"]);
     assert_eq!(missing.status.code(), plain.status.code());
-    assert_eq!(
-        String::from_utf8_lossy(&missing.stderr),
-        String::from_utf8_lossy(&plain.stderr)
-    );
+    assert_eq!(output_text(&missing.stderr), output_text(&plain.stderr));
     // a wrapper that runs the launcher as its script keeps running in the program's python
     let profiled = launch(&["-m", "cProfile", "_by_launch.py", "-m", "main"]);
-    let profiled_out = String::from_utf8_lossy(&profiled.stdout);
+    let profiled_out = output_text(&profiled.stdout);
     assert!(
         profiled_out.starts_with("True True\n") && profiled_out.contains("function calls"),
         "{profiled:?}"
@@ -16236,8 +16090,8 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
         .output()
         .expect("failed to spawn python");
     assert_eq!(
-        String::from_utf8_lossy(&launched.stdout),
-        String::from_utf8_lossy(&plain.stdout),
+        output_text(&launched.stdout),
+        output_text(&plain.stdout),
         "{launched:?}"
     );
     // a script's exit status is its own, and what it raises is reported without the launcher
@@ -16251,7 +16105,7 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
         Some(3)
     );
     let raised = launch(&["_by_launch.py", "exits.py", "boom"]);
-    let raised_err = String::from_utf8_lossy(&raised.stderr);
+    let raised_err = output_text(&raised.stderr);
     assert_eq!(raised.status.code(), Some(1));
     assert!(
         raised_err.contains("ValueError: boom") && !raised_err.contains("_by_launch.py"),
@@ -16302,7 +16156,7 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
         ])
     };
     let checked = by(&["check", "--output-format", "concise"]);
-    let stdout = String::from_utf8_lossy(&checked.stdout);
+    let stdout = output_text(&checked.stdout);
     assert!(
         !checked.status.success()
             && stdout.contains(
@@ -16314,7 +16168,7 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
 
     fs::write(dir.path().join("pyproject.toml"), configuration("ignore")).unwrap();
     let built = wheel_build(&by);
-    let stderr = String::from_utf8_lossy(&built.stderr);
+    let stderr = output_text(&built.stderr);
     assert!(
         !built.status.success() && stderr.contains("python finds no `helpers` to import"),
         "{built:?}"
@@ -16327,7 +16181,7 @@ fn check_and_the_wheel_build_refuse_an_import_the_wheel_does_not_ship() {
     let built = wheel_build(&by);
     assert!(built.status.success(), "{built:?}");
     assert!(
-        String::from_utf8_lossy(&built.stdout)
+        output_text(&built.stdout)
             .lines()
             .any(|line| line == "package app"),
         "{built:?}"
@@ -16390,7 +16244,7 @@ fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
     assert!(checked.status.success(), "{checked:?}");
     let built = wheel_build();
     assert!(built.status.success(), "{built:?}");
-    let manifest = String::from_utf8_lossy(&built.stdout);
+    let manifest = output_text(&built.stdout);
     let shipped: Vec<&str> = manifest
         .lines()
         .filter(|line| line.starts_with("package ") || line.starts_with("namespace-package "))
@@ -16425,7 +16279,7 @@ fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
     let checked = by(&["check", "--output-format", "concise"]);
     assert!(
         !checked.status.success()
-            && String::from_utf8_lossy(&checked.stdout).contains(
+            && output_text(&checked.stdout).contains(
                 "error[unshippable-first-party-module] Module `tools.run` resolves to another \
                  module once the project is installed from its wheel"
             ),
@@ -16434,8 +16288,7 @@ fn check_and_the_wheel_build_ship_a_declared_namespace_package() {
     let built = wheel_build();
     assert!(
         !built.status.success()
-            && String::from_utf8_lossy(&built.stderr)
-                .contains("python finds no `tools.run` to import"),
+            && output_text(&built.stderr).contains("python finds no `tools.run` to import"),
         "{built:?}"
     );
 }
@@ -16544,7 +16397,7 @@ def build_editable(out, settings=None):
             ])
             .output()
             .expect("python runs");
-        let site_packages = String::from_utf8_lossy(&site_packages.stdout);
+        let site_packages = output_text(&site_packages.stdout);
         let stand_in = directory.join("stand-in");
         write_project(&stand_in, &[("uv_build.py", Self::UV_BUILD)]);
         Some(Self {
@@ -16568,7 +16421,7 @@ def build_editable(out, settings=None):
             .args(&self.modules)
             .arg(out)
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-            .env("XDG_CACHE_HOME", test_cache_home())
+            .envs(cache_home(test_cache_home()))
             .env_remove(EnvVars::VIRTUAL_ENV)
             .current_dir(project)
             .output()
@@ -16580,7 +16433,7 @@ def build_editable(out, settings=None):
         let out = self.modules[0].join("dist").join(hook);
         let built = self.build(project, hook, &out);
         assert!(built.status.success(), "{hook}: {built:?}");
-        let name = String::from_utf8_lossy(&built.stdout);
+        let name = output_text(&built.stdout);
         out.join(name.trim().lines().last().unwrap())
     }
 
@@ -16597,7 +16450,7 @@ print('\\n'.join(names))";
             .output()
             .expect("python runs");
         assert!(listed.status.success(), "{listed:?}");
-        String::from_utf8_lossy(&listed.stdout)
+        output_text(&listed.stdout)
             .lines()
             .map(str::to_owned)
             .collect()
@@ -16639,10 +16492,10 @@ print('\\n'.join(names))";
             .current_dir(&self.modules[0])
             .output()
             .expect("python runs");
-        let raised = String::from_utf8_lossy(&output.stderr);
+        let raised = output_text(&output.stderr);
         format!(
             "{}{}",
-            String::from_utf8_lossy(&output.stdout),
+            output_text(&output.stdout),
             raised.lines().last().unwrap_or_default()
         )
     }
@@ -16667,7 +16520,7 @@ print('\\n'.join(names))";
             .current_dir(&dependent)
             .output()
             .expect("failed to spawn by");
-        String::from_utf8_lossy(&checked.stdout)
+        output_text(&checked.stdout)
             .lines()
             .filter(|line| line.starts_with("main.py") && !line.contains("undeclared-dependency"))
             .map(str::to_owned)
@@ -16827,11 +16680,7 @@ fn check_reads_the_python_beside_a_source_an_ignore_file_hides() {
         ],
     );
     let ran = run_in_place(dir.path(), cache.path(), &["app.main"]);
-    assert_eq!(
-        String::from_utf8_lossy(&ran.stdout),
-        "PYTHON PYTHON\n",
-        "{ran:?}"
-    );
+    assert_eq!(output_text(&ran.stdout), "PYTHON PYTHON\n", "{ran:?}");
     // a package that declares its sources authoritative, where a visible one would speak for it
     write_project(dir.path(), &[("src/app/by.typed", "")]);
     let checked = by_command()
@@ -16954,7 +16803,7 @@ fn check_and_the_build_agree_on_a_module_no_file_of_the_project_is() {
             }
             let ran = by(&["run", "app.main"]);
             assert_eq!(
-                String::from_utf8_lossy(&ran.stdout),
+                output_text(&ran.stdout),
                 if accepted { "ran\n" } else { "" },
                 "{name}: run of {program}{ran:?}"
             );
@@ -17035,7 +16884,7 @@ fn a_namespace_package_is_shipped_from_the_root_that_declares_it() {
         .expect("failed to spawn by");
     assert!(
         !checked.status.success()
-            && String::from_utf8_lossy(&checked.stdout)
+            && output_text(&checked.stdout)
                 .contains("error[unshippable-first-party-module] Module `acme.two`"),
         "{checked:?}"
     );
@@ -17346,7 +17195,7 @@ fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
         ])
     };
     let checked = by(&["check", "--output-format", "concise"]);
-    let stdout = String::from_utf8_lossy(&checked.stdout);
+    let stdout = output_text(&checked.stdout);
     assert!(
         !checked.status.success()
             && stdout.contains("error[unshippable-first-party-module] Module `django`")
@@ -17354,7 +17203,7 @@ fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
         "{checked:?}"
     );
     let built = wheel_build();
-    let stderr = String::from_utf8_lossy(&built.stderr);
+    let stderr = output_text(&built.stderr);
     assert!(
         !built.status.success()
             && stderr.contains("where the distribution `django` installed one of the name too"),
@@ -17383,7 +17232,7 @@ fn build_writes_a_sourcemap_beside_the_generated_python() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let out = dir.path().join("build");
     let map = fs::read_to_string(out.join("_by_sourcemap.py")).expect("sourcemap module");
@@ -17441,7 +17290,7 @@ fn sourcemap_table_for(source: &str) -> (Vec<Option<u32>>, String) {
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 
     let out = dir.path().join("build");
@@ -17496,7 +17345,7 @@ fn an_empty_module_maps_to_a_table_of_no_lines_and_runs() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "expected the program to raise");
     assert!(
         stderr.contains("main.by\", line 6, in <module>")
@@ -17587,9 +17436,9 @@ fn run_resolves_a_src_layout_entry_point() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "src layout");
+    assert_eq!(output_text(&output.stdout).trim(), "src layout");
 }
 
 /// the emit target defaults to the version the project configures, so the two
@@ -17613,7 +17462,7 @@ fn build_targets_the_configured_python_version() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let emitted = fs::read_to_string(dir.path().join("build/main.py")).unwrap();
     assert!(
@@ -17639,7 +17488,7 @@ fn build_emits_every_file_it_can_past_a_broken_one() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         dir.path().join("build/good.py").exists(),
         "the parseable file must still be emitted:\n{stderr}"
@@ -17689,7 +17538,7 @@ fn transpile_failures_are_reported_in_source_order() {
     };
 
     let build = by(&["build"]);
-    let stderr = String::from_utf8_lossy(&build.stderr);
+    let stderr = output_text(&build.stderr);
     assert!(!build.status.success(), "{stderr}");
     assert_eq!(
         refusals(&stderr),
@@ -17698,11 +17547,11 @@ fn transpile_failures_are_reported_in_source_order() {
     );
 
     let run = by(&["run", "main"]);
-    let stderr = String::from_utf8_lossy(&run.stderr);
+    let stderr = output_text(&run.stderr);
     assert!(!run.status.success(), "{stderr}");
     assert_eq!(refusals(&stderr), ["--> a.by:1:20"], "got:\n{stderr}");
     assert!(
-        !String::from_utf8_lossy(&run.stdout).contains("main ran"),
+        !output_text(&run.stdout).contains("main ran"),
         "the program ran past a module it could not transpile"
     );
 }
@@ -17730,7 +17579,7 @@ fn build_honours_src_exclude() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(
         !stderr.contains("bad.by"),
@@ -17758,14 +17607,14 @@ fn transpile_proceeds_past_non_syntax_errors() {
     assert!(
         output.status.success(),
         "expected success despite type error:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("invalid-assignment"),
         "stderr should include type-error diagnostic:\n{stderr}"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let body = stdout
         .strip_prefix("from __future__ import annotations\n")
         .unwrap_or(&stdout);
@@ -17798,7 +17647,7 @@ fn transpile_directory_reverses_in_place() {
     assert!(
         output.status.success(),
         "reverse dir failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 
     assert!(!root.join("pkg/models.py").exists(), "original .py removed");
@@ -17835,7 +17684,7 @@ fn transpile_directory_round_trips_through_build() {
     assert!(
         output.status.success(),
         "build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 
     let built = fs::read_to_string(root.join("build/pkg/models.py")).unwrap();
@@ -17919,15 +17768,11 @@ fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
         .args(["transpile", "--min-version", "3.12", "main.by"])
         .output()
         .expect("failed to spawn by");
+    assert!(file.status.success(), "{}", output_text(&file.stderr));
     assert!(
-        file.status.success(),
+        output_text(&file.stdout).contains("print(f\"{\"hello\"} {name}\")"),
         "{}",
-        String::from_utf8_lossy(&file.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&file.stdout).contains("print(f\"{\"hello\"} {name}\")"),
-        "{}",
-        String::from_utf8_lossy(&file.stdout)
+        output_text(&file.stdout)
     );
 
     let tree = by_command()
@@ -17936,11 +17781,7 @@ fn a_project_is_checked_at_the_version_it_is_transpiled_for() {
         .args(["transpile", "--min-version", "3.12", "."])
         .output()
         .expect("failed to spawn by");
-    assert!(
-        tree.status.success(),
-        "{}",
-        String::from_utf8_lossy(&tree.stderr)
-    );
+    assert!(tree.status.success(), "{}", output_text(&tree.stderr));
     let written = fs::read_to_string(dir.path().join("main.py")).unwrap();
     assert!(
         written.contains("print(f\"{\"hello\"} {name}\")"),
@@ -18039,12 +17880,9 @@ a.f()
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "<class 'int'>"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "<class 'int'>");
 }
 
 #[test]
@@ -18111,7 +17949,7 @@ def main():
     assert!(
         check.status.success(),
         "by check failed:\n{}",
-        String::from_utf8_lossy(&check.stdout)
+        output_text(&check.stdout)
     );
 
     let output = by_command()
@@ -18125,12 +17963,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         [
             "<class 'int'>",
             "(<class 'str'>, <class 'int'>)",
@@ -18173,17 +18009,13 @@ A[int]().f()
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "by run should refuse:\n{stderr}");
     assert!(
         stderr.contains("reified generic class `A` requires python 3.12 or newer"),
         "the refusal should name the class and the version it needs:\n{stderr}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "",
-        "nothing should run"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "", "nothing should run");
 }
 
 #[test]
@@ -18250,9 +18082,9 @@ fn declared_reified_generic_runs() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    assert_eq!(output_text(&output.stdout).trim(), "ok");
 }
 
 #[test]
@@ -18292,12 +18124,9 @@ fn reified_generic_infers_specialization_from_arguments() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "True\nFalse"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "True\nFalse");
 }
 
 /// a binding the rewritten call can't see leaves it reading what the checker solved
@@ -18337,12 +18166,9 @@ print(Attribute().m())
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "<class '__main__.K'>"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "<class '__main__.K'>");
 }
 
 /// a literal the runtime can't compare is written as its class, and a test reads that class
@@ -18383,12 +18209,10 @@ print(Field(1.5).has(\"a\"))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         ["True", "False", "True", "True", "False"]
     );
 }
@@ -18444,12 +18268,10 @@ print(C[int]().read())
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         [
             "__main__.U",
             "__main__.U",
@@ -18518,10 +18340,10 @@ Box().kind[float]()
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "<class 'int'>\nTrue\n<class 'str'>\nFalse\n<class 'int'>\n<class 'bytes'>\n<class 'float'>"
     );
 }
@@ -18606,10 +18428,10 @@ print(sorted(s))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "__main__.A[int] 1\n[1, 2]\n{'k': 1}\n(1, 'x')\n[3]"
     );
 }
@@ -18681,7 +18503,7 @@ x(A(True))
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
         "a builtin target now probes rather than erroring:\n{stderr}"
@@ -18690,12 +18512,7 @@ x(A(True))
         !stderr.contains("erased-type-check"),
         "no erased-type-check for a builtin target:\n{stderr}"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
-        "False\nTrue"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "False\nTrue");
 }
 
 #[test]
@@ -18759,10 +18576,10 @@ print(h(A(\"x\")))
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "True\nFalse\nFalse\nTrue\nFalse\nTrue\nFalse"
     );
 }
@@ -18827,12 +18644,12 @@ con(Con[object]())
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
         // covariant Co[int] is Co[object] but not Co[str]; invariant Inv[int]
         // is not Inv[object]; contravariant Con[object] is Con[int]
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "True False\nFalse\nTrue"
     );
 }
@@ -18932,14 +18749,9 @@ print(object() is Sequence[int])
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
-        "True\nTrue\nFalse"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "True\nTrue\nFalse");
 }
 
 #[test]
@@ -18982,12 +18794,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "good ValueError\nbad AssertionError"
     );
 }
@@ -19036,12 +18846,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "declared FileNotFoundError\nundeclared AssertionError"
     );
 }
@@ -19089,12 +18897,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "declared FileNotFoundError\nundeclared AssertionError"
     );
 }
@@ -19150,12 +18956,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "inside the bound PermissionError\noutside the bound AssertionError"
     );
 }
@@ -19205,12 +19009,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "undeclared AssertionError\ndeclared FileNotFoundError"
     );
 }
@@ -19257,12 +19059,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "FileNotFoundError FileNotFoundError\nPermissionError PermissionError\nValueError AssertionError"
     );
 }
@@ -19308,12 +19108,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "FileNotFoundError FileNotFoundError\nPermissionError AssertionError"
     );
 }
@@ -19363,12 +19161,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "declared MyErr\nundeclared AssertionError"
     );
 }
@@ -19407,12 +19203,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "rethrows what it is given\nrethrows what it is given"
     );
 }
@@ -19457,12 +19251,10 @@ def main():
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .replace("\r\n", "\n")
-            .trim(),
+        output_text(&output.stdout).trim(),
         "got 1\ncaught AssertionError"
     );
 }
@@ -19502,7 +19294,7 @@ def main():
     };
 
     let output = check();
-    let rendered = String::from_utf8_lossy(&output.stdout);
+    let rendered = output_text(&output.stdout);
     assert!(
         rendered.contains("override-raise")
             && rendered.contains("which the method it overrides cannot"),
@@ -19519,7 +19311,7 @@ def main():
     assert!(
         output.status.success(),
         "expected no diagnostic under `ty-compatible`:\n{}",
-        String::from_utf8_lossy(&output.stdout)
+        output_text(&output.stdout)
     );
 }
 
@@ -19578,9 +19370,9 @@ fn a_lazy_from_import_resolves_a_submodule_and_refuses_a_missing_name_as_python_
     assert!(
         transpiled.status.success(),
         "{}",
-        String::from_utf8_lossy(&transpiled.stderr)
+        output_text(&transpiled.stderr)
     );
-    let program = String::from_utf8_lossy(&transpiled.stdout).into_owned();
+    let program = output_text(&transpiled.stdout);
     // the laziness is the thing under test, so its absence must not pass silently
     assert!(
         program.contains("_lazy_from(_by_lazy, \"urllib\", {\"parse\": \"parse\"})"),
@@ -19594,12 +19386,8 @@ fn a_lazy_from_import_resolves_a_submodule_and_refuses_a_missing_name_as_python_
             .current_dir(dir.path())
             .output()
             .expect("the interpreter runs");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        assert!(out.status.success(), "{}", output_text(&out.stderr));
+        output_text(&out.stdout).trim().to_string()
     };
     let mut lines = run("import prog; prog.main()")
         .lines()
@@ -19642,7 +19430,7 @@ fn build_carries_a_python_module_into_the_output() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build/helper.py")).unwrap(),
@@ -19670,7 +19458,7 @@ fn build_carries_data_files_into_the_output() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let out = dir.path().join("build").join("app");
     assert_eq!(
@@ -19697,7 +19485,7 @@ fn build_writes_a_stub_as_a_stub() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(
         dir.path().join("build/shapes.pyi").exists(),
@@ -19728,7 +19516,7 @@ fn build_writes_a_stub_as_declarations() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build/shapes.pyi")).unwrap(),
@@ -19752,7 +19540,7 @@ fn build_refuses_two_sources_that_are_one_module() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         !output.status.success(),
         "a collision must fail the build:\n{stderr}"
@@ -19782,7 +19570,7 @@ fn build_deletes_output_the_project_no_longer_has() {
         assert!(
             output.status.success(),
             "by build failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
     };
 
@@ -19818,7 +19606,7 @@ fn build_leaves_output_it_never_wrote_alone() {
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert!(dir.path().join("build/theirs.txt").exists());
 }
@@ -19835,7 +19623,7 @@ fn build_writes_where_out_says() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(dir.path().join("elsewhere/main.py").exists());
     assert!(!dir.path().join("build").exists());
@@ -19857,7 +19645,7 @@ fn build_does_not_read_its_own_output() {
         assert!(
             output.status.success(),
             "by build failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
     }
 
@@ -19885,12 +19673,12 @@ fn build_reports_what_it_read_and_what_it_produced() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let listed: Vec<&str> = stdout.lines().collect();
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     for expected in ["README.md", "src/app/__init__.by", "src/app/helper.py"] {
         let expected = format!(
@@ -19956,12 +19744,12 @@ fn build_writes_the_initializer_of_a_package_without_one() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let listed: Vec<&str> = stdout.lines().collect();
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     let build = dir.path().join("build").join("src");
     for package in ["app", "app/util", "plugins/extra"] {
@@ -20022,7 +19810,7 @@ fn build_lays_out_a_directory_package_apart_from_another_root_s_package_of_its_n
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build builds:\n{stderr}");
     let build = dir.path().join("build");
     assert_eq!(
@@ -20063,12 +19851,12 @@ fn build_does_not_ship_what_lives_outside_the_source_root() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let listed: Vec<&str> = stdout.lines().collect();
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert!(listed.contains(&"package app"), "{stdout}");
     assert!(
@@ -20101,7 +19889,7 @@ fn build_marks_a_package_as_carrying_its_sources() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let out = dir.path().join("build").join("app");
     assert!(
@@ -20135,7 +19923,7 @@ fn build_ships_python_only_when_the_project_says_so() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     let out = dir.path().join("build").join("app");
     assert!(out.join("__init__.py").exists());
@@ -20173,7 +19961,7 @@ fn build_honours_the_configured_exclusions() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(dir.path().join("build/public.json").exists());
     assert!(
@@ -20207,7 +19995,7 @@ fn build_carries_a_directory_a_negated_exclude_takes_back() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(
         dir.path().join("build/dist/kept.py").exists(),
@@ -20243,11 +20031,11 @@ fn build_ships_a_source_directory_that_is_itself_a_package() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         output.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert!(
         stdout.lines().any(|line| line == "package src"),
@@ -20288,9 +20076,9 @@ fn build_reports_what_lowering_needs_at_run_time() {
         assert!(
             output.status.success(),
             "by build failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        output_text(&output.stdout)
     };
 
     let lowered = manifest(&[]);
@@ -20334,7 +20122,7 @@ fn building_wheels_without_a_frontend_says_what_is_missing() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "expected a failure:\n{stderr}");
     assert!(
         stderr.contains("could not find `uv`"),
@@ -20390,7 +20178,7 @@ fn build_emitting(source: &str, settled: Option<&str>) -> String {
         None => command.env_remove("BY_BUILD_LOWERING"),
     };
     let output = command.output().expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     fs::read_to_string(dir.path().join("build").join("main.py")).expect("emitted python")
 }
@@ -20482,9 +20270,9 @@ fn only_a_build_takes_its_lowering_from_the_environment() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by transpile failed:\n{stderr}");
-    let emitted = String::from_utf8_lossy(&output.stdout);
+    let emitted = output_text(&output.stdout);
     assert!(
         emitted.contains("_soundness_check(t(), str)"),
         "a stray variable must not re-lower an unrelated transpile:\n{emitted}"
@@ -20511,7 +20299,7 @@ fn building_wheels_refuses_a_soundness_spec_it_cannot_parse() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success(), "expected a failure");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("unknown soundness position"),
         "the message has to name what was wrong with the spec:\n{stderr}"
@@ -20566,7 +20354,7 @@ fn a_release_hands_each_build_the_stamps_and_the_lowering() {
     let handed = fs::read_to_string(&report).unwrap_or_else(|_| {
         panic!(
             "the release never ran the frontend:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            output_text(&output.stderr)
         )
     });
 
@@ -20624,7 +20412,7 @@ fn a_release_builds_for_the_versions_the_user_configuration_asks_for() {
             .env_remove("VIRTUAL_ENV")
             .output()
             .expect("failed to spawn by");
-        let reported = String::from_utf8_lossy(&output.stderr);
+        let reported = output_text(&output.stderr);
         assert!(
             reported.contains(expected),
             "the release builds for what `{configuration}` asks for\n{reported}"
@@ -20647,7 +20435,7 @@ fn building_wheels_refuses_a_single_target_version() {
         .expect("failed to spawn by");
 
     assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("cannot be used with"),
         "clap has to reject the combination:\n{stderr}"
@@ -20683,9 +20471,9 @@ fn run_imports_a_python_module_beside_the_transpiled_ones() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "MIXED");
+    assert_eq!(output_text(&output.stdout).trim(), "MIXED");
 }
 
 #[test]
@@ -20709,12 +20497,9 @@ fn run_reads_a_data_file_beside_the_program() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "read from disk"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "read from disk");
 }
 
 /// running a project on an interpreter older than it targets used to fail as a
@@ -20751,7 +20536,7 @@ fn run_refuses_an_interpreter_older_than_the_project_targets() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         !output.status.success(),
         "a project that cannot run on this interpreter must say so:\n{stderr}"
@@ -20849,7 +20634,7 @@ fn interpreter_version(python: &Path) -> (u8, u8) {
         ])
         .output()
         .unwrap_or_else(|error| panic!("could not run {}: {error}", python.display()));
-    let rendered = String::from_utf8_lossy(&output.stdout);
+    let rendered = output_text(&output.stdout);
     let mut parts = rendered.split_whitespace();
     let major = parts.next().expect("a major version").parse().unwrap();
     let minor = parts.next().expect("a minor version").parse().unwrap();
@@ -20883,12 +20668,12 @@ fn run_uses_the_environment_the_project_configures() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         environment.ran_it(&stdout),
         "expected the configured environment's interpreter ({}):\n{stdout}\n{}",
         environment.interpreter().display(),
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -20923,11 +20708,11 @@ fn run_from_a_subdirectory_is_still_the_project() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         environment.ran_it(&stdout),
         "the project's `.venv` is the project's wherever this was run:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -20976,8 +20761,8 @@ fn run_starts_the_program_through_a_launcher_with_the_interpreter_it_discovered(
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = output_text(&output.stdout);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert!(
         environment.ran_it(&stdout),
@@ -21037,7 +20822,7 @@ fn build_from_a_subdirectory_builds_the_project() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     // the tree the language server's `by/buildOutput` names for this project, which is the
     // project's `build/` wherever the build was run from
@@ -21077,7 +20862,7 @@ fn an_explicit_output_directory_is_relative_to_where_the_build_runs() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(
         elsewhere.join("here").join("main.py").exists(),
@@ -21119,11 +20904,11 @@ fn run_prefers_the_project_environment_to_the_python_variable() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         project.ran_it(&stdout),
         "the project's environment outranks `$PYTHON`:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -21157,11 +20942,11 @@ fn run_falls_back_to_the_python_variable() {
         .output()
         .expect("failed to spawn by");
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         elsewhere.ran_it(&stdout),
         "with no project environment, `$PYTHON` is the answer:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
 }
 
@@ -21182,9 +20967,9 @@ fn run_finds_a_bare_python_name_on_path() {
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
+    assert_eq!(output_text(&output.stdout).trim(), "1");
 }
 
 /// a relative `--python` that is neither an interpreter nor an environment is
@@ -21202,7 +20987,7 @@ fn run_reports_a_relative_python_that_is_not_one() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "expected a refusal:\n{stderr}");
     assert!(
         stderr.contains("could not run `empty`"),
@@ -21232,7 +21017,7 @@ fn run_refuses_a_configured_environment_that_is_not_one() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "expected a refusal:\n{stderr}");
     assert!(
         stderr.contains("`environment.python`"),
@@ -21257,7 +21042,7 @@ fn run_refuses_a_project_file_that_collides_with_its_shim() {
             .output()
             .expect("failed to spawn by");
 
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = output_text(&output.stderr);
         assert!(!output.status.success(), "expected a refusal:\n{stderr}");
         assert!(
             stderr.contains(&format!("is the module `{own}`, which is one of by's own")),
@@ -21284,7 +21069,7 @@ fn build_does_not_carry_a_compilers_output_directory() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert!(dir.path().join("build").join("main.py").exists());
     assert!(
@@ -21324,10 +21109,7 @@ fn a_test_run_with_a_git_environment_leaves_its_repository_alone() {
         .output()
         .expect("failed to spawn the test binary");
     assert!(ran.status.success(), "{ran:?}");
-    assert!(
-        String::from_utf8_lossy(&ran.stdout).contains("1 passed"),
-        "{ran:?}"
-    );
+    assert!(output_text(&ran.stdout).contains("1 passed"), "{ran:?}");
     assert_eq!(fs::read_to_string(&config).unwrap(), before);
 }
 
@@ -21517,7 +21299,7 @@ fn the_merge_driver_merges_past_a_user_configuration_it_cannot_read() {
         "import json\nimport os\n\n\ndef a():\n    return os.sep\n\n\ndef c():\n    return json.loads(\"3\")\n"
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("read without it"),
+        output_text(&output.stderr).contains("read without it"),
         "the driver says what it could not read\n{output:?}"
     );
 }
@@ -21658,7 +21440,7 @@ fn the_merge_driver_leaves_an_api_lock_both_sides_changed_conflicted() {
         "#api-lock:v=1\n#python:3.10\na:v=int\nm:v=int\ny:v=int\n",
     );
     assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(
         stderr.contains("by generate-api-file --python-version 3.10"),
         "{stderr}"
@@ -21696,7 +21478,7 @@ fn init_writes_a_project_that_builds_and_runs() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by init failed:\n{stderr}");
 
     let project = dir.path().join("demo");
@@ -21718,12 +21500,9 @@ fn init_writes_a_project_that_builds_and_runs() {
     assert!(
         output.status.success(),
         "a new project has to run:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "hello from basedpython"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "hello from basedpython");
 }
 
 /// a directory holding only an executable `uv` that runs `script` in the directory it is run
@@ -21817,7 +21596,7 @@ fn init_leaves_an_existing_venv_alone() {
         &path,
         &["--no-git-merge", "--python-version", "3.12"],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("left as it is"), "{stderr}");
     assert!(!bin.path().join("ran-uv").exists(), "uv was run");
@@ -21839,7 +21618,7 @@ fn init_reports_a_failing_sync_after_setting_up_git_merges() {
         &path,
         &["--git-merge", "--python-version", "3.12"],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("run `uv sync`"), "{stderr}");
     assert!(dir.path().join("pyproject.toml").exists());
@@ -21872,7 +21651,7 @@ fn init_without_uv_writes_nothing() {
         bin.path().as_os_str(),
         &["demo", "--no-git-merge", "--python-version", "3.12"],
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains("is not on `PATH`"), "{stderr}");
     assert!(!dir.path().join("demo").exists());
@@ -21907,7 +21686,7 @@ fn init_refuses_to_write_over_a_project() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "expected a refusal:\n{stderr}");
     assert!(stderr.contains("already exists"), "{stderr}");
     assert!(
@@ -21938,7 +21717,7 @@ fn init_sets_up_git_merges_of_a_project_already_there() {
     let git = |args: &[&str]| {
         let output = git_in(dir.path(), args);
         assert!(output.status.success(), "git {args:?}: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        output_text(&output.stdout).trim().to_string()
     };
     git(&["init", "-q", "-b", "main"]);
     git(&["config", "user.email", "test@example.com"]);
@@ -21971,10 +21750,7 @@ fn init_sets_up_git_merges_of_a_project_already_there() {
 
     let again = init_git_merge(dir.path());
     assert!(again.status.success(), "{again:?}");
-    assert!(
-        String::from_utf8_lossy(&again.stderr).contains("already"),
-        "{again:?}"
-    );
+    assert!(output_text(&again.stderr).contains("already"), "{again:?}");
     assert_eq!(
         fs::read_to_string(dir.path().join(".gitattributes")).unwrap(),
         attributes
@@ -22023,7 +21799,7 @@ fn a_driver_whose_by_does_not_merge_falls_back_to_git_and_is_set_up_again() {
     let dir = tempdir().expect("tempdir");
     let git = |args: &[&str]| {
         let output = git_in(dir.path(), args);
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
+        output_text(&output.stdout).trim().to_string()
     };
     git(&["init", "-q", "-b", "main"]);
     git(&["config", "user.email", "test@example.com"]);
@@ -22083,7 +21859,7 @@ fn init_refuses_to_set_up_git_merges_outside_a_repository() {
     let output = init_git_merge(dir.path());
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("git init"),
+        output_text(&output.stderr).contains("git init"),
         "{output:?}"
     );
     assert!(
@@ -22121,7 +21897,7 @@ fn init_leaves_a_gitattributes_it_cannot_read_alone() {
     let output = init_git_merge(dir.path());
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains(".gitattributes"),
+        output_text(&output.stderr).contains(".gitattributes"),
         "{output:?}"
     );
     assert_eq!(
@@ -22185,10 +21961,7 @@ fn init_refuses_to_set_up_git_merges_with_a_git_older_than_2_44() {
         .output()
         .expect("failed to spawn by");
     assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("2.44"),
-        "{output:?}"
-    );
+    assert!(output_text(&output.stderr).contains("2.44"), "{output:?}");
     assert!(!dir.path().join(".gitattributes").exists());
 }
 
@@ -22215,7 +21988,7 @@ fn init_names_a_by_run_by_a_relative_path_absolutely() {
         .expect("failed to spawn by");
     assert!(output.status.success(), "{output:?}");
     let driver = git_in(&project, &["config", "--get", "merge.by.driver"]);
-    let driver = String::from_utf8_lossy(&driver.stdout);
+    let driver = output_text(&driver.stdout);
     // the directory `by` was run in, as the process sees it, links and all resolved
     let by = dunce::canonicalize(dir.path()).unwrap().join("bin/by");
     assert!(
@@ -22281,7 +22054,7 @@ fn build_in(dir: &Path) {
     assert!(
         result.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
 }
 
@@ -22294,9 +22067,9 @@ fn run_python(python: &str, dir: &Path, args: &[&str]) -> String {
     assert!(
         ran.status.success(),
         "python failed:\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        output_text(&ran.stderr)
     );
-    String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+    output_text(&ran.stdout).trim().to_owned()
 }
 
 /// a build writes the runtime once per package and its modules call into it
@@ -22391,9 +22164,9 @@ fn by_run_runs_a_package_that_imports_relatively() {
     assert!(
         ran.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        output_text(&ran.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "{} {}{} 2");
+    assert_eq!(output_text(&ran.stdout).trim(), "{} {}{} 2");
 }
 
 /// each package carries its own copy of the runtime, so a protocol of one package is built on a
@@ -22442,9 +22215,9 @@ fn a_protocol_extends_a_protocol_of_another_package() {
     assert!(
         ran.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&ran.stderr)
+        output_text(&ran.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "True False");
+    assert_eq!(output_text(&ran.stdout).trim(), "True False");
 }
 
 /// a script in a folder that is no package has no import that works when it is
@@ -22528,7 +22301,7 @@ fn transpiling_a_directory_in_place_writes_no_runtime_file() {
     assert!(
         result.status.success(),
         "by transpile failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     assert!(!holds_file(&dir.join("src"), "_by_runtime.py"));
     assert_eq!(
@@ -22564,7 +22337,7 @@ fn transpiling_a_directory_in_place_writes_the_initializer_of_a_package_without_
     assert!(
         result.status.success(),
         "by transpile failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     for package in ["src/app", "src/app/inner"] {
         assert_eq!(
@@ -22604,11 +22377,11 @@ fn a_restaged_module_finds_a_helper_the_build_never_used() {
         .current_dir(&dir)
         .output()
         .expect("failed to spawn by");
-    let answer = String::from_utf8_lossy(&restaged.stdout);
+    let answer = output_text(&restaged.stdout);
     assert!(
         answer.contains("_try_cast") && answer.contains("app._by_runtime"),
         "the re-staged module imports the helper from the tree's copy:\n{answer}\n{}",
-        String::from_utf8_lossy(&restaged.stderr)
+        output_text(&restaged.stderr)
     );
 }
 
@@ -22621,7 +22394,7 @@ fn checked_paths(dir: &Path, extra: &[&str]) -> Vec<String> {
         .current_dir(dir)
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     let mut paths: Vec<String> = stdout
         .lines()
         .filter(|line| !line.starts_with("Found ") && !line.trim().is_empty())
@@ -22665,7 +22438,7 @@ fn build_into(dir: &Path, out: &str, args: &[&str]) {
     assert!(
         dir.join(out).join("pkg").join("main.py").exists(),
         "by build wrote no tree:\n{}",
-        String::from_utf8_lossy(&build.stderr)
+        output_text(&build.stderr)
     );
 }
 
@@ -22759,7 +22532,7 @@ fn run_through_a_launcher_reading_the_map(files: &[(&str, &str)]) -> (String, St
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     (
         fs::read_to_string(&map).expect("the launcher copied the map"),
@@ -22969,7 +22742,7 @@ impl LspServer {
     fn start(dir: &Path, cache: &Path) -> Self {
         let mut child = by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-            .env("XDG_CACHE_HOME", cache)
+            .envs(cache_home(cache))
             .arg("server")
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -23128,9 +22901,7 @@ fn collection_project(dir: &Path, python: &str, pytest: &str) {
         .args(["-c", "import sys; print(sys.executable)"])
         .output()
         .expect("python runs");
-    let executable = String::from_utf8_lossy(&executable.stdout)
-        .trim()
-        .to_owned();
+    let executable = output_text(&executable.stdout).trim().to_owned();
     fs::write(
         dir.join("pyproject.toml"),
         format!(
@@ -23223,7 +22994,7 @@ fn the_server_lists_the_tests_pytest_collects() {
         .args(["pytest", "--collect-only", "-q", "-p", "no:cacheprovider"])
         .output()
         .expect("failed to spawn by");
-    let pytest_ids: Vec<String> = String::from_utf8_lossy(&collect_only.stdout)
+    let pytest_ids: Vec<String> = output_text(&collect_only.stdout)
         .lines()
         .filter(|line| line.contains("::"))
         .map(str::to_owned)
@@ -23276,11 +23047,7 @@ fn the_server_says_why_pytest_cannot_collect() {
         .arg(&venv)
         .output()
         .expect("failed to spawn python");
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
     let interpreter = venv.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
@@ -23348,11 +23115,7 @@ fn the_server_collects_what_by_run_runs() {
         let answer = server.settled_test_items(&serde_json::json!({}));
         server.shutdown();
         if runs {
-            assert!(
-                ran.status.success(),
-                "{}",
-                String::from_utf8_lossy(&ran.stderr)
-            );
+            assert!(ran.status.success(), "{}", output_text(&ran.stderr));
             assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
             assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
         } else {
@@ -23577,7 +23340,7 @@ fn the_server_places_an_error_of_a_parametrize_mark_at_the_mark() {
     let says_where = Command::new(&python)
         .args(["-c", "import sys; print(sys.version_info >= (3, 11))"])
         .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "True");
+        .is_ok_and(|output| output_text(&output.stdout).trim() == "True");
     let dir = tempdir().expect("tempdir");
     let cache = tempdir().expect("tempdir");
     collection_project(dir.path(), &python, "");
@@ -24499,7 +24262,7 @@ fn the_server_lists_an_item_only_in_its_own_file() {
         .args(["pytest", "--collect-only", "-q", "-p", "no:cacheprovider"])
         .output()
         .expect("failed to spawn by");
-    let pytest_ids: Vec<String> = String::from_utf8_lossy(&collect_only.stdout)
+    let pytest_ids: Vec<String> = output_text(&collect_only.stdout)
         .lines()
         .filter(|line| line.contains("::"))
         .map(str::to_owned)
@@ -24605,7 +24368,7 @@ fn the_server_runs_a_management_command_of_a_by_project_through_by_run() {
         .args(["-c", "import sys; print(sys.prefix)"])
         .output()
         .expect("failed to spawn python");
-    let prefix = String::from_utf8_lossy(&prefix.stdout).trim().to_owned();
+    let prefix = output_text(&prefix.stdout).trim().to_owned();
     fs::write(
         dir.join("pyproject.toml"),
         format!(
@@ -24853,11 +24616,11 @@ for position in sorted(calls(build.__code__), key=str):
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     if stdout.starts_with("no columns") {
         return;
@@ -24938,11 +24701,11 @@ def locate():
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -25006,11 +24769,11 @@ def locate():
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     assert!(
         output.status.success(),
         "by run failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        output_text(&output.stderr)
     );
     assert_eq!(
         stdout.lines().collect::<Vec<_>>(),
@@ -25047,7 +24810,7 @@ fn a_forwarding_function_of_another_file_is_called_through_the_helper() {
 
     // how `wrap` is read depends on the python `by` finds: a python without `lazy` reads it
     // through the polyfill's namespace
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("_by_lazy.wrap", "wrap");
+    let stdout = output_text(&output.stdout).replace("_by_lazy.wrap", "wrap");
     assert!(
         stdout.contains("return _by_specialized(wrap, T)(t)"),
         "a hop keeps to the helper:\n{stdout}"
@@ -25103,8 +24866,8 @@ fn a_sealed_class_closes_over_the_source_of_the_project() {
         assert!(
             output.status.success(),
             "by {args:?} failed:\n{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
+            output_text(&output.stdout),
+            output_text(&output.stderr),
         );
     };
     by(&["check", "pkg"]);
@@ -25155,8 +24918,8 @@ fn run_keeps_the_by_line_a_class_records_for_inspect() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stderr = output_text(&output.stderr);
+    let stdout = output_text(&output.stdout);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert!(
         stdout.contains("6 class Plain:\n"),
@@ -25222,12 +24985,10 @@ fn run_reads_a_subscript_of_another_module_as_what_it_is() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         ["2", "2", "3", "False True", "False True", "False True"]
     );
 }
@@ -25259,10 +25020,10 @@ fn run_keeps_the_name_of_a_helper_the_program_binds_its_own() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output_text(&output.stdout).trim(),
         "(typing.Literal[1], 5, 2)"
     );
 }
@@ -25336,12 +25097,10 @@ fn run_reads_a_type_argument_holding_a_class_of_another_module_for_what_its_defa
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         [
             "False True",
             "False True",
@@ -25394,12 +25153,9 @@ fn run_reads_a_class_of_another_module_past_the_names_this_one_binds() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "False True 5 O"
-    );
+    assert_eq!(output_text(&output.stdout).trim(), "False True 5 O");
 }
 
 /// a test written in place reads what a name of another module holds as a type argument does:
@@ -25480,9 +25236,9 @@ fn run_tests_in_place_as_a_type_argument_tests_what_another_module_holds() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output_text(&output.stdout);
     for (index, line) in stdout.lines().enumerate() {
         assert_eq!(
             line,
@@ -25522,7 +25278,7 @@ fn run_refuses_a_test_of_a_name_bound_only_for_a_checker() {
         .output()
         .expect("failed to spawn by");
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(!output.status.success(), "should be refused");
     assert!(stderr.contains("is not bound when it runs"), "{stderr}");
 }
@@ -25570,7 +25326,7 @@ fn the_file_of_helpers_holds_what_every_module_reads_of_a_stub() {
     assert!(
         result.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     let out = dir.join("out").join("pkg");
     let plain = fs::read_to_string(out.join("plain.py")).unwrap();
@@ -25630,7 +25386,7 @@ fn a_module_holding_its_own_helpers_holds_what_the_program_reads_if_it_tests() {
     assert!(
         result.status.success(),
         "by build failed:\n{}",
-        String::from_utf8_lossy(&result.stderr)
+        output_text(&result.stderr)
     );
     let values = fs::read_to_string(dir.join("out").join("values.py")).unwrap();
     assert!(!values.contains("_by_told"), "{values}");
@@ -25695,12 +25451,10 @@ fn a_module_a_stub_describes_can_not_upset_a_test() {
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         ["True", "True", "False", "True", "[]"]
     );
 }
@@ -25736,12 +25490,10 @@ fn run_records_the_type_argument_of_a_class_a_stub_outside_the_standard_library_
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .collect::<Vec<_>>(),
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
         ["True False", "deque([1])"]
     );
     let transpiled = by_command()
@@ -25750,7 +25502,7 @@ fn run_records_the_type_argument_of_a_class_a_stub_outside_the_standard_library_
         .current_dir(dir.path())
         .output()
         .expect("failed to spawn by");
-    let transpiled = String::from_utf8_lossy(&transpiled.stdout);
+    let transpiled = output_text(&transpiled.stdout);
     assert!(
         transpiled.contains("deque([1])"),
         "a call of a class of the standard library reads as written:\n{transpiled}"
