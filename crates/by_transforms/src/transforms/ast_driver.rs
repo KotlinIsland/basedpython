@@ -5217,41 +5217,49 @@ mod subsumed_lowerings {
     // pass's nestings are a test of their own, which runs beside the others
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_tuple_literal_type_is_written_lowered_at_any_depth() {
         check_every_nesting("TupleLiteralTypePass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_callable_is_written_lowered_at_any_depth() {
         check_every_nesting("CallableSyntaxPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_keyword_subscript_is_written_lowered_at_any_depth() {
         check_every_nesting("KwSubscriptPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_an_anonymous_named_tuple_is_written_lowered_at_any_depth() {
         check_every_nesting("AnonNamedTuplePass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_protocol_is_written_lowered_at_any_depth() {
         check_every_nesting("ProtocolTypePass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_typed_dict_literal_is_written_lowered_at_any_depth() {
         check_every_nesting("TypedDictLiteralPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_cast_is_written_lowered_at_any_depth() {
         check_every_nesting("CheckedCastPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_polyfilled_generic_is_written_lowered_at_any_depth() {
         check_every_nesting("GenericPolyfillPass");
     }
@@ -5292,21 +5300,25 @@ mod subsumed_lowerings {
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn a_shadowed_name_in_a_polyfilled_generic_is_left() {
         check_every_shadow("GenericPolyfillPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn a_copied_part_of_an_extension_is_lowered() {
         check_every_copied_part("ExtensionBlockPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn a_copied_part_of_a_property_is_lowered() {
         check_every_copied_part("PropertiesPass");
     }
 
     #[test]
+    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn a_copied_part_of_every_other_construct_is_lowered() {
         for pass in [
             "ModifiersPass",

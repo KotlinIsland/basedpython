@@ -416,6 +416,7 @@ fn lost(
 /// every construct with every operand, written for the oldest python and for one that needs no
 /// polyfill
 #[test]
+#[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
 fn a_copied_operand_is_the_operand_written() {
     let mut failures = Vec::new();
     for version in [PythonVersion::PY310, PythonVersion::PY313] {

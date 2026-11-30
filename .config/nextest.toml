@@ -91,3 +91,14 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [[profile.ci.overrides]]
 filter = 'test(compiles_without_a_hard_failure)'
 slow-timeout = { period = "60s", terminate-after = 20 }
+
+# The transpiler's exhaustive lowering tests transpile every type a pass writes, in every container
+# and at every python version a lowering differs at, and each transpile infers the types of a large
+# module twice. That is about a quarter of an hour of work at opt-level 1 and hours unoptimized, so
+# they are ignored in the ordinary test jobs and `cargo test (heavy transpiler tests)` runs them in
+# an optimized build, where the slowest takes a few minutes on a fork runner. The test of every
+# shadowed name in a polyfilled generic is there too: unoptimized, it went past the 60s cutoff on a
+# fork runner
+[[profile.ci.overrides]]
+filter = 'package(by_transforms) & (test(/subsumed_lowerings::(every_type_in_|a_copied_part_of_|a_shadowed_name_in_a_polyfilled_generic_is_left)/) | test(=a_copied_operand_is_the_operand_written))'
+slow-timeout = { period = "60s", terminate-after = 15 }

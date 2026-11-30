@@ -723,6 +723,33 @@ jobs:
           # Setting RUSTDOCFLAGS because `cargo doc --check` isn't yet implemented (https://github.com/rust-lang/cargo/issues/10025).
           RUSTDOCFLAGS: "-D warnings"
 
+  cargo-test-heavy-transpiler:
+    name: "cargo test (heavy transpiler tests)"
+    runs-on: ${{ github.repository == 'astral-sh/ruff' && 'depot-ubuntu-22.04-16' || 'ubuntu-latest' }}
+    needs: determine_changes
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-test') && (needs.determine_changes.outputs.code == 'true' || github.ref == 'refs/heads/main') }}
+    timeout-minutes: 60
+    env:
+      # the tests this job runs are ignored in the unoptimized jobs: they take hours at opt-level
+      # 0 and a quarter of an hour at 1 (see `.config/nextest.toml`)
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: by-transforms-optimized
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: "Install Rust toolchain"
+        run: rustup show
+      - uses: $/.github/actions/setup-ruff-workspace
+        with:
+          enable-cache: "true"
+      - name: "Run the heavy transpiler tests"
+        run: uv run --locked --only-dev cargo nextest run -p by_transforms --run-ignored only
+
   cargo-test-linux-release:
     name: "cargo test (linux, release)"
     # release-mode build + test times out on standard github runners, so this
@@ -2141,6 +2168,7 @@ jobs:
       - cargo-deny
       - hawk
       - cargo-test-linux
+      - cargo-test-heavy-transpiler
       - cargo-test-interpreter
       - cargo-test-wasm
       - cargo-build-msrv
