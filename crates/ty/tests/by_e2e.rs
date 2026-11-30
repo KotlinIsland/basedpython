@@ -2386,11 +2386,12 @@ fn two_directory_packages_of_one_name_are_one_package_whatever_their_order() {
     }
 }
 
-/// a module of the workspace root and a package of a uv workspace member's `src` of one name are
-/// reported and refused as the module of two roots of one project are
+/// a module of the workspace root is what a package of a uv workspace member's `src` of one name
+/// stands behind for python as for `by check`, which both search the workspace root first: nothing
+/// is reported, and `by run` runs the root's module
 #[cfg(feature = "test-uv")]
 #[test]
-fn run_refuses_a_module_the_workspace_root_and_a_member_both_provide() {
+fn run_takes_the_workspace_root_s_module_ahead_of_a_member_s_package_of_its_name() {
     let dir = Scratch::new("by_cli_run_uv_member_shadowed");
     for (path, source) in [
         (
@@ -2430,53 +2431,18 @@ fn run_refuses_a_module_the_workspace_root_and_a_member_both_provide() {
             .output()
             .expect("failed to spawn by")
     };
-    // `by check` reports the module the build refuses, in the member's package, which it does
-    // not resolve `m` to, and `by run` stops at the check
     let checked = by(&["check", "--output-format", "concise"]);
     let stdout = String::from_utf8_lossy(&checked.stdout);
     assert!(
-        !checked.status.success()
-            && stdout.contains(&format!(
-                "{}: error[shadowed-first-party-module] Module `m` resolves to another module \
-                 once the project is built",
-                Path::new("pkgs")
-                    .join("m")
-                    .join("src")
-                    .join("m")
-                    .join("__init__.by:1:1")
-                    .display()
-            )),
-        "`by check` reports the module\n{checked:?}"
+        !stdout.contains("shadowed-first-party-module"),
+        "`by check` reports nothing of `m`\n{checked:?}"
     );
     let ran = by(&["run", "main2"]);
-    assert!(
-        !ran.status.success()
-            && String::from_utf8_lossy(&ran.stderr).contains("error[shadowed-first-party-module]"),
-        "`by run` reports the module\n{ran:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "ROOT",
+        "`by run` runs the root's module\n{ran:?}"
     );
-    assert!(ran.stdout.is_empty(), "nothing ran\n{ran:?}");
-
-    // with the rule off, `by run` refuses the module itself
-    fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname = \"w\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n\
-         [tool.uv.workspace]\nmembers = [\"pkgs/*\"]\n\
-         [tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n",
-    )
-    .unwrap();
-    let ran = by(&["run", "main2"]);
-    let stderr = String::from_utf8_lossy(&ran.stderr);
-    assert!(
-        !ran.status.success()
-            && stderr.contains("`by check` resolves the module `m` to")
-            && stderr.contains(&format!("{}m.by`", std::path::MAIN_SEPARATOR))
-            && stderr.contains(&format!(
-                "{}`",
-                Path::new("src").join("m").join("__init__.by").display()
-            )),
-        "`by run` refuses the module\n{ran:?}"
-    );
-    assert!(ran.stdout.is_empty(), "nothing ran\n{ran:?}");
 }
 
 /// write a project of package members under `dir`, each answering with its own
@@ -17363,6 +17329,8 @@ fn check_and_the_wheel_build_refuse_a_package_another_distribution_installs() {
     let by = |args: &[&str]| {
         by_command()
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
             .args(args)
             .current_dir(dir.path())
             .output()
