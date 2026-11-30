@@ -3908,6 +3908,30 @@ class _Described:
             report.by_test, report.by_tests = self._of(item)
         return report
 
+    @pytest.hookimpl(wrapper=True)
+    def pytest_report_to_serializable(self, config, report):
+        # pytest's explanation of a comparison writes each side's text as it is, half a surrogate
+        # pair among it, and a pytest-xdist worker cannot send that
+        return _sendable((yield))
+
+
+def _sendable(value):
+    """`value`, a report as a pytest-xdist worker sends it, with every string utf-8 cannot encode
+    written with backslashes where it cannot."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return value.encode("utf-8", "backslashreplace").decode()
+        return value
+    if isinstance(value, dict):
+        return {_sendable(key): _sendable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sendable(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sendable(item) for item in value)
+    return value
+
 
 class _TeamCity:
     """Reports the run as the TeamCity service messages an IDE's test runner reads.

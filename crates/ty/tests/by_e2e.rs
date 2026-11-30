@@ -23234,6 +23234,10 @@ fn the_server_lists_the_tests_pytest_collects() {
         &serde_json::json!({"uri": format!("file://{}", dunce::canonicalize(dir.path().join("tests/test_gen.py")).unwrap().display()), "testCollection": "static"}),
     );
     server.shutdown();
+    // the collection writes nothing into the project. `by run pytest` below writes bytecode
+    // where python writes it, as pytest run on its own does
+    assert!(!dir.path().join(".pytest_cache").exists());
+    assert!(!dir.path().join("tests/__pycache__").exists());
 
     assert_eq!(
         collected_ids(dir.path(), &answer),
@@ -23289,9 +23293,6 @@ fn the_server_lists_the_tests_pytest_collects() {
         read["files"][0]["tests"][0]["children"],
         serde_json::json!([])
     );
-
-    assert!(!dir.path().join(".pytest_cache").exists());
-    assert!(!dir.path().join("tests/__pycache__").exists());
 }
 
 /// when the interpreter cannot import pytest, every file's tests are read from the text, and the
@@ -23735,150 +23736,178 @@ fn the_server_places_an_error_of_a_parametrize_mark_at_the_mark() {
 /// `conftest` that fails to import, or a `pytest_configure` that raises a usage error or exits,
 /// leaves the collection unavailable: every file's tests are read from the text, and the answer
 /// says why, pytest's error first, whatever pytest writes before it
-#[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn the_server_says_what_stopped_pytest() {
+fn says_what_stopped_pytest(pytest: &str, conftest: Option<&str>, reason: &str) {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
         return;
     }
-    for (pytest, conftest, reason) in [
-        (
-            "addopts = \"--no-such-option-of-the-collection-test\"\n",
-            None,
-            "pytest stopped before it collected anything: unrecognized arguments: \
-             --no-such-option-of-the-collection-test",
-        ),
-        (
-            "",
-            Some("\nimport missing_module_of_the_collection_test\n"),
-            "pytest stopped before it collected anything: ImportError while loading conftest",
-        ),
-        (
-            "",
-            Some(
-                "import pytest\n\n\n\
-                 def pytest_configure(config):\n    \
-                     raise pytest.UsageError(\"a usage error of the collection test\")\n",
-            ),
-            "pytest stopped before it collected anything: a usage error of the collection test",
-        ),
-        (
-            "",
-            Some(
-                "import pytest\n\n\n\
-                 def pytest_configure(config):\n    \
-                     pytest.exit(\"the collection test exits\")\n",
-            ),
-            "pytest stopped before it collected anything: Exit: the collection test exits",
-        ),
-        (
-            "",
-            Some(
-                "def pytest_configure(config):\n    \
-                     raise RuntimeError(\"the collection test fails\")\n",
-            ),
-            "pytest stopped before it collected anything: RuntimeError: the collection test fails",
-        ),
-        (
-            "addopts = \"--markers\"\n",
-            None,
-            "pytest collected nothing, ending with exit code 0",
-        ),
-    ] {
-        let dir = tempdir().expect("tempdir");
-        let cache = tempdir().expect("tempdir");
-        collection_project(dir.path(), &python, pytest);
-        if let Some(conftest) = conftest {
-            fs::write(dir.path().join("conftest.py"), conftest).unwrap();
-        }
-        fs::write(
-            dir.path().join("tests/test_a.py"),
-            "def test_a():\n    pass\n",
-        )
-        .unwrap();
-
-        let mut server = LspServer::start(dir.path(), cache.path());
-        let answer = server.settled_test_items(&serde_json::json!({}));
-        server.shutdown();
-        assert!(
-            answer["collectionUnavailable"]
-                .as_str()
-                .is_some_and(|unavailable| unavailable.starts_with(reason)),
-            "{answer:#}"
-        );
-        assert_eq!(answer["errors"], serde_json::json!([]), "{answer:#}");
-        assert_eq!(
-            collected_ids(dir.path(), &answer),
-            ["tests/test_a.py::test_a"],
-            "{answer:#}"
-        );
-        assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, pytest);
+    if let Some(conftest) = conftest {
+        fs::write(dir.path().join("conftest.py"), conftest).unwrap();
     }
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert!(
+        answer["collectionUnavailable"]
+            .as_str()
+            .is_some_and(|unavailable| unavailable.starts_with(reason)),
+        "{answer:#}"
+    );
+    assert_eq!(answer["errors"], serde_json::json!([]), "{answer:#}");
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/test_a.py::test_a"],
+        "{answer:#}"
+    );
+    assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
+}
+
+#[test]
+fn the_server_says_an_option_pytest_does_not_take_stopped_it() {
+    says_what_stopped_pytest(
+        "addopts = \"--no-such-option-of-the-collection-test\"\n",
+        None,
+        "pytest stopped before it collected anything: unrecognized arguments: \
+         --no-such-option-of-the-collection-test",
+    );
+}
+
+#[test]
+fn the_server_says_a_conftest_that_fails_to_import_stopped_pytest() {
+    says_what_stopped_pytest(
+        "",
+        Some("\nimport missing_module_of_the_collection_test\n"),
+        "pytest stopped before it collected anything: ImportError while loading conftest",
+    );
+}
+
+#[test]
+fn the_server_says_a_usage_error_stopped_pytest() {
+    says_what_stopped_pytest(
+        "",
+        Some(
+            "import pytest\n\n\n\
+             def pytest_configure(config):\n    \
+                 raise pytest.UsageError(\"a usage error of the collection test\")\n",
+        ),
+        "pytest stopped before it collected anything: a usage error of the collection test",
+    );
+}
+
+#[test]
+fn the_server_says_an_exit_stopped_pytest() {
+    says_what_stopped_pytest(
+        "",
+        Some(
+            "import pytest\n\n\n\
+             def pytest_configure(config):\n    \
+                 pytest.exit(\"the collection test exits\")\n",
+        ),
+        "pytest stopped before it collected anything: Exit: the collection test exits",
+    );
+}
+
+#[test]
+fn the_server_says_an_error_of_pytest_configure_stopped_pytest() {
+    says_what_stopped_pytest(
+        "",
+        Some(
+            "def pytest_configure(config):\n    \
+                 raise RuntimeError(\"the collection test fails\")\n",
+        ),
+        "pytest stopped before it collected anything: RuntimeError: the collection test fails",
+    );
+}
+
+#[test]
+fn the_server_says_pytest_collected_nothing() {
+    says_what_stopped_pytest(
+        "addopts = \"--markers\"\n",
+        None,
+        "pytest collected nothing, ending with exit code 0",
+    );
 }
 
 /// what pytest raises once it has collected, a `-k` it cannot read or a configuration
 /// `--strict-config` refuses, is an error of the answer's own, beside what pytest collected, and
 /// what collects without the hook, as `--fixtures` does, is pytest's collection still
-#[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn the_server_lists_what_pytest_collected_before_it_stopped() {
+fn lists_what_pytest_collected_before_it_stopped(pytest: &str, error: Option<&str>) {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
         return;
     }
-    for (pytest, error) in [
-        (
-            "addopts = \"-k 'foo and'\"\n",
-            Some("Wrong expression passed to '-k'"),
-        ),
-        (
-            "addopts = \"--strict-config\"\nno_such_key_of_the_collection_test = 1\n",
-            Some("Unknown config option: no_such_key_of_the_collection_test"),
-        ),
-        ("addopts = \"--fixtures\"\n", None),
-    ] {
-        let dir = tempdir().expect("tempdir");
-        let cache = tempdir().expect("tempdir");
-        collection_project(dir.path(), &python, pytest);
-        fs::write(
-            dir.path().join("tests/test_a.py"),
-            "def test_a():\n    pass\n",
-        )
-        .unwrap();
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, pytest);
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
 
-        let mut server = LspServer::start(dir.path(), cache.path());
-        let answer = server.settled_test_items(&serde_json::json!({}));
-        server.shutdown();
-        assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
-        assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
-        assert_eq!(
-            collected_ids(dir.path(), &answer),
-            ["tests/test_a.py::test_a"],
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+    assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/test_a.py::test_a"],
+        "{answer:#}"
+    );
+    let errors: Vec<&str> = answer["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|error| error["message"].as_str())
+        .collect();
+    match error {
+        Some(error) => assert!(
+            errors.len() == 1 && errors[0].starts_with(error),
             "{answer:#}"
-        );
-        let errors: Vec<&str> = answer["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|error| error["message"].as_str())
-            .collect();
-        match error {
-            Some(error) => assert!(
-                errors.len() == 1 && errors[0].starts_with(error),
-                "{answer:#}"
-            ),
-            None => assert!(errors.is_empty(), "{answer:#}"),
-        }
+        ),
+        None => assert!(errors.is_empty(), "{answer:#}"),
     }
+}
+
+#[test]
+fn the_server_lists_what_pytest_collected_before_a_k_it_cannot_read() {
+    lists_what_pytest_collected_before_it_stopped(
+        "addopts = \"-k 'foo and'\"\n",
+        Some("Wrong expression passed to '-k'"),
+    );
+}
+
+#[test]
+fn the_server_lists_what_pytest_collected_before_strict_config_refused_it() {
+    lists_what_pytest_collected_before_it_stopped(
+        "addopts = \"--strict-config\"\nno_such_key_of_the_collection_test = 1\n",
+        Some("Unknown config option: no_such_key_of_the_collection_test"),
+    );
+}
+
+#[test]
+fn the_server_lists_what_pytest_collects_without_the_hook() {
+    lists_what_pytest_collected_before_it_stopped("addopts = \"--fixtures\"\n", None);
 }
 
 /// an error's `summary` is pytest's own line of it: what pytest's short test summary shows of its
@@ -24201,68 +24230,80 @@ fn the_server_summarises_an_error_without_running_the_project() {
 /// the summary of an error of the whole run: of a usage error, the first line of pytest's error,
 /// none where the error says nothing, and of an internal error, the line python writes its
 /// exception as
-#[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn the_server_summarises_an_error_of_the_whole_run() {
+fn summarises_an_error_of_the_whole_run(pytest: &str, conftest: &str, summary: Option<&str>) {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
         return;
     }
-    for (pytest, conftest, summary) in [
-        (
-            "addopts = \"-k 'foo and'\"\n",
-            "",
-            Some("Wrong expression passed to '-k': foo and: at column 8"),
-        ),
-        (
-            "",
-            "import pytest\n\n\n\
-             def pytest_collection_modifyitems(items):\n    \
-                 raise pytest.UsageError()\n",
-            None,
-        ),
-        (
-            "",
-            "def pytest_collection_modifyitems(items):\n    \
-                 raise RuntimeError(\"a hook of the summary test failed\\nits second line\")\n",
-            Some("RuntimeError: a hook of the summary test failed"),
-        ),
-        (
-            "",
-            "def pytest_collection_modifyitems(items):\n    \
-                 compile(\"a b\", \"<hook>\", \"exec\")\n",
-            Some("SyntaxError: "),
-        ),
-    ] {
-        let dir = tempdir().expect("tempdir");
-        let cache = tempdir().expect("tempdir");
-        collection_project(dir.path(), &python, pytest);
-        fs::write(dir.path().join("conftest.py"), conftest).unwrap();
-        fs::write(
-            dir.path().join("tests/test_a.py"),
-            "def test_a():\n    pass\n",
-        )
-        .unwrap();
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, pytest);
+    fs::write(dir.path().join("conftest.py"), conftest).unwrap();
+    fs::write(
+        dir.path().join("tests/test_a.py"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
 
-        let mut server = LspServer::start(dir.path(), cache.path());
-        let answer = server.settled_test_items(&serde_json::json!({}));
-        server.shutdown();
-        let errors = answer["errors"].as_array().cloned().unwrap_or_default();
-        assert_eq!(errors.len(), 1, "{answer:#}");
-        match summary {
-            Some(summary) => assert!(
-                errors[0]["summary"]
-                    .as_str()
-                    .is_some_and(|line| line.starts_with(summary) && !line.contains('\n')),
-                "{answer:#}"
-            ),
-            None => assert_eq!(errors[0].get("summary"), None, "{answer:#}"),
-        }
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let errors = answer["errors"].as_array().cloned().unwrap_or_default();
+    assert_eq!(errors.len(), 1, "{answer:#}");
+    match summary {
+        Some(summary) => assert!(
+            errors[0]["summary"]
+                .as_str()
+                .is_some_and(|line| line.starts_with(summary) && !line.contains('\n')),
+            "{answer:#}"
+        ),
+        None => assert_eq!(errors[0].get("summary"), None, "{answer:#}"),
     }
+}
+
+#[test]
+fn the_server_summarises_a_usage_error_by_its_first_line() {
+    summarises_an_error_of_the_whole_run(
+        "addopts = \"-k 'foo and'\"\n",
+        "",
+        Some("Wrong expression passed to '-k': foo and: at column 8"),
+    );
+}
+
+#[test]
+fn the_server_gives_a_usage_error_that_says_nothing_no_summary() {
+    summarises_an_error_of_the_whole_run(
+        "",
+        "import pytest\n\n\n\
+         def pytest_collection_modifyitems(items):\n    \
+             raise pytest.UsageError()\n",
+        None,
+    );
+}
+
+#[test]
+fn the_server_summarises_an_internal_error_as_python_writes_it() {
+    summarises_an_error_of_the_whole_run(
+        "",
+        "def pytest_collection_modifyitems(items):\n    \
+             raise RuntimeError(\"a hook of the summary test failed\\nits second line\")\n",
+        Some("RuntimeError: a hook of the summary test failed"),
+    );
+}
+
+#[test]
+fn the_server_summarises_a_syntax_error_of_the_whole_run() {
+    summarises_an_error_of_the_whole_run(
+        "",
+        "def pytest_collection_modifyitems(items):\n    \
+             compile(\"a b\", \"<hook>\", \"exec\")\n",
+        Some("SyntaxError: "),
+    );
 }
 
 /// every file below `dir`, relative to it
