@@ -4003,8 +4003,11 @@ impl PythonClassSnippet {
     /// the class with each import written as `names` says, as a snippet or as
     /// the plain text a client without snippets is given, its placeholders'
     /// defaults in place of the placeholders
-    fn expand(&self, names: &[&str], indent: &str, snippets: bool) -> String {
-        let mut text = self.template.replace("{indent}", indent);
+    fn expand(&self, names: &[&str], indent: &str, line_ending: &str, snippets: bool) -> String {
+        let mut text = self
+            .template
+            .replace("{indent}", indent)
+            .replace('\n', line_ending);
         for (index, name) in names.iter().enumerate() {
             text = text.replace(&format!("{{{index}}}"), name);
         }
@@ -4321,6 +4324,8 @@ fn add_python_class_completions(
     let members = importer.members_in_scope_at(node, node.start());
     let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
     let indent = stylist.indentation().as_str();
+    // the class is written with the file's own line endings, as its import is
+    let line_ending = stylist.line_ending().as_str();
     for snippet in matching {
         let actions: Vec<_> = snippet
             .imports
@@ -4341,14 +4346,14 @@ fn add_python_class_completions(
             .detail(snippet.detail)
             .documentation(format!(
                 "```python\n{}\n```",
-                snippet.expand(&names, indent, false)
+                snippet.expand(&names, indent, "\n", false)
             ))
             .import(import)
             .additional_edits(edits);
         completions.add(if capabilities.snippets {
-            builder.snippet(snippet.expand(&names, indent, true))
+            builder.snippet(snippet.expand(&names, indent, line_ending, true))
         } else {
-            builder.insert(snippet.expand(&names, indent, false))
+            builder.insert(snippet.expand(&names, indent, line_ending, false))
         });
     }
 }
@@ -14519,6 +14524,11 @@ if foo:
             .filter(|c| c.kind == Some(CompletionKind::Snippet))
     }
 
+    /// `text` with the line endings of a file that has none of its own: the platform's
+    fn in_platform_line_endings(text: &str) -> String {
+        text.replace('\n', ruff_source_file::LineEnding::default().as_str())
+    }
+
     /// python: `enum` completes to a whole `Enum` class, and brings the import
     /// of both names it writes as one statement.
     #[test]
@@ -14526,7 +14536,9 @@ if foo:
         let builder = python_class_snippets("main.py", "enu<CURSOR>");
         assert_eq!(
             builder.build().apply("enum"),
-            "from enum import Enum, auto\n\nclass MyEnum(Enum):\n    VALUE = auto()"
+            in_platform_line_endings(
+                "from enum import Enum, auto\n\nclass MyEnum(Enum):\n    VALUE = auto()"
+            )
         );
     }
 
@@ -14569,7 +14581,9 @@ if foo:
         let builder = python_class_snippets("main.py", "datacl<CURSOR>");
         assert_eq!(
             builder.build().apply("dataclass"),
-            "from dataclasses import dataclass\n\n@dataclass\nclass MyData:\n    field: int"
+            in_platform_line_endings(
+                "from dataclasses import dataclass\n\n@dataclass\nclass MyData:\n    field: int"
+            )
         );
     }
 
@@ -14579,7 +14593,9 @@ if foo:
         let builder = python_class_snippets("main.py", "protoc<CURSOR>");
         assert_eq!(
             builder.build().apply("protocol"),
-            "from typing import Protocol\n\nclass MyProtocol(Protocol):\n    "
+            in_platform_line_endings(
+                "from typing import Protocol\n\nclass MyProtocol(Protocol):\n    "
+            )
         );
     }
 
@@ -14589,17 +14605,17 @@ if foo:
         let enum_ = python_class_snippets("main.py", "enu<CURSOR>").snippets_support(true);
         assert_eq!(
             inserted_text(&enum_.build(), "enum"),
-            "class ${1:MyEnum}(Enum):\n    ${2:VALUE} = auto()$0"
+            in_platform_line_endings("class ${1:MyEnum}(Enum):\n    ${2:VALUE} = auto()$0")
         );
         let data = python_class_snippets("main.py", "datacl<CURSOR>").snippets_support(true);
         assert_eq!(
             inserted_text(&data.build(), "dataclass"),
-            "@dataclass\nclass ${1:MyData}:\n    ${2:field}: ${3:int}$0"
+            in_platform_line_endings("@dataclass\nclass ${1:MyData}:\n    ${2:field}: ${3:int}$0")
         );
         let protocol = python_class_snippets("main.py", "protoc<CURSOR>").snippets_support(true);
         assert_eq!(
             inserted_text(&protocol.build(), "protocol"),
-            "class ${1:MyProtocol}(Protocol):\n    $0"
+            in_platform_line_endings("class ${1:MyProtocol}(Protocol):\n    $0")
         );
     }
 
