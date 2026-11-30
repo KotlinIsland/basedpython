@@ -589,8 +589,8 @@ fn held(root: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[test]
-fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
+/// the project of [`IMPORTED`] and [`IMPORTING`], written into a fresh directory
+fn project() -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("a directory");
     let write = |name: &str, source: &str| {
         let path = root.path().join(name);
@@ -608,6 +608,12 @@ fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
     for (name, source, _) in IMPORTING {
         write(name, source);
     }
+    root
+}
+
+#[test]
+fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
+    let root = project();
     let interpreted = interpreted(root.path());
     let held = held(root.path());
     assert_eq!(
@@ -618,18 +624,45 @@ fn a_compiled_module_holds_the_python_of_the_interpreted_build() {
         let expected = &interpreted[name];
         assert_eq!(python, expected, "{name}");
     }
-    let mut unlike = Vec::new();
-    for (name, source, written) in IMPORTING {
-        let python = &interpreted[&Path::new(name).display().to_string()];
-        if !python.contains(written) {
-            unlike.push(format!("{name} is not written with `{written}`: {python}"));
-        }
-        // a module the transpiler writes the same without the project says nothing here
-        let blind = by_transforms::transpile_analysed_at(source, &config(), VERSION)
-            .map(|python| without_rows(&python));
-        if blind.is_ok_and(|blind| blind.contains(written)) {
-            unlike.push(format!("{name} is written the same without the project"));
-        }
-    }
+    let unlike: Vec<String> = IMPORTING
+        .iter()
+        .filter_map(|(name, _, written)| {
+            let python = &interpreted[&Path::new(name).display().to_string()];
+            (!python.contains(written))
+                .then(|| format!("{name} is not written with `{written}`: {python}"))
+        })
+        .collect();
     assert!(unlike.is_empty(), "{}", unlike.join("\n"));
+}
+
+/// the modules of `modules` the transpiler writes as it writes them in the project, knowing
+/// nothing of the modules they import. each transpiles in a database of its own, so the modules
+/// under test are split over two tests to keep each short
+fn written_the_same_without_the_project<'m>(modules: &[(&'m str, &str, &str)]) -> Vec<&'m str> {
+    modules
+        .iter()
+        .filter(|(_, source, written)| {
+            by_transforms::transpile_analysed_at(source, &config(), VERSION)
+                .is_ok_and(|blind| without_rows(&blind).contains(written))
+        })
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+#[test]
+fn the_first_modules_under_test_are_written_otherwise_without_the_project() {
+    let (first, _) = IMPORTING.split_at(IMPORTING.len() / 2);
+    assert_eq!(
+        written_the_same_without_the_project(first),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn the_last_modules_under_test_are_written_otherwise_without_the_project() {
+    let (_, last) = IMPORTING.split_at(IMPORTING.len() / 2);
+    assert_eq!(
+        written_the_same_without_the_project(last),
+        Vec::<&str>::new()
+    );
 }
