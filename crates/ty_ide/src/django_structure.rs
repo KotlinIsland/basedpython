@@ -431,8 +431,10 @@ fn database(values: &Settings<'_, '_>, entry: &settings::Entry) -> Option<Django
             {
                 Some(name.to_string())
             }
+            // rooted, as a path of the system needs no working directory to be found: a test
+            // system's `/src/db.sqlite3` is no absolute path on windows
             Some(Value::Path(path) | Value::Str(path))
-                if SystemPath::new(path.as_str()).is_absolute() =>
+                if SystemPath::new(path.as_str()).as_std_path().has_root() =>
             {
                 Some(path.to_string())
             }

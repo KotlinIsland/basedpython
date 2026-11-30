@@ -1366,7 +1366,7 @@ impl<'db> Runner<'_, 'db> {
                         db.system()
                             .canonicalize_path(path)
                             .map_or(Slot::Unknown, Slot::Path)
-                    } else if path.is_absolute() {
+                    } else if path.as_std_path().has_root() {
                         Slot::Path(path.clone())
                     } else {
                         Slot::Unknown
@@ -1469,7 +1469,7 @@ fn os_path(db: &dyn Db, callee: &str, arguments: &[Slot]) -> Option<Slot> {
             if function == "realpath" {
                 db.system().canonicalize_path(&argument).ok()
             } else {
-                argument.is_absolute().then_some(argument)
+                argument.as_std_path().has_root().then_some(argument)
             }
         }
         _ => return Some(Slot::Unknown),
