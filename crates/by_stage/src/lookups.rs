@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::sourcemap::content_digest;
 
-/// every path `db` looked up, with what it found there, as [`found_by`] spells it. `None` where
-/// any of them was read as something no other process can read it as: see [`found_by`]
+/// every path `db` looked up, with what it found there, as `found_by` spells it. `None` where
+/// any of them was read as something no other process can read it as: see `found_by`
 pub fn looked_up(db: &dyn ruff_db::Db) -> Option<Vec<(PathBuf, String)>> {
     db.files()
         .system_files()

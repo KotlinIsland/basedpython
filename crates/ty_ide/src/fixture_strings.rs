@@ -11,7 +11,7 @@
 //!
 //! each lands on the fixtures pytest finds for the name for the tests or the fixture the string
 //! asks on behalf of, as a parameter of that name would (see
-//! [`ty_python_semantic::literal_fixture_requests`])
+//! [`ty_python_semantic::literal_fixture_requests()`])
 
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;

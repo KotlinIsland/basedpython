@@ -166,7 +166,7 @@ pub fn literal_fixture_string_at<'db>(
 /// what the string whose content is at `range` of `file` is given by every test or fixture it asks
 /// on behalf of, as `request.getfixturevalue` is given it: what the fixture of the name provides,
 /// or the values a `parametrize` mark passes a test under the name directly. a string
-/// [`fixture_strings`] or the indirect names read. `None` where any of them is given what the
+/// `fixture_strings` or the indirect names read. `None` where any of them is given what the
 /// checker cannot tell
 pub fn literal_fixture_request_type<'db>(
     db: &'db dyn Db,

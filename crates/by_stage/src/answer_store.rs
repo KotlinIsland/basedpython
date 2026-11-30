@@ -31,7 +31,7 @@
 //! # garbage
 //!
 //! a store that finds no other process writing into the project collects the garbage: everything
-//! under `tmp/`, every answer but the [`KEPT_ANSWERS`] most recently stored or given, and every
+//! under `tmp/`, every answer but the `KEPT_ANSWERS` most recently stored or given, and every
 //! other project that has not stored or given an answer for 30 days. delete
 //! `basedpython-answers` to empty the store
 
