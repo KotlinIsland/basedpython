@@ -3032,16 +3032,21 @@ import sys
 import time
 
 
+asked: list[int] = []
+
+
 def ask(signum: int, frame: object) -> None:
-    print(f\"got {signal.Signals(signum).name}\", flush=True)
-    sys.exit(7)
+    # printing here could interrupt the print of \"ready\", a write python refuses to reenter
+    asked.append(signum)
 
 
 _ = signal.signal(signal.SIGTERM, ask)
 _ = signal.signal(signal.SIGINT, ask)
 print(\"ready\", flush=True)
-while True:
+while len(asked) == 0:
     time.sleep(0.05)
+print(f\"got {signal.Signals(asked[0]).name}\", flush=True)
+sys.exit(7)
 ";
 
 /// start `by run main` in `dir`, wait for the program to say it is ready, send `by` — and only
