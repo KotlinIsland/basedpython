@@ -377,7 +377,7 @@ impl<'db> TemplateLiteralType<'db> {
     }
 
     /// the fixed text this pattern must start with, if it starts with any
-    pub(crate) fn fixed_prefix(self, db: &'db dyn Db) -> Option<&'db str> {
+    fn fixed_prefix(self, db: &'db dyn Db) -> Option<&'db str> {
         match self.parts(db).first() {
             Some(TemplatePart::Text(text)) => Some(text.as_str()),
             _ => None,
@@ -385,7 +385,7 @@ impl<'db> TemplateLiteralType<'db> {
     }
 
     /// the fixed text this pattern must end with, if it ends with any
-    pub(crate) fn fixed_suffix(self, db: &'db dyn Db) -> Option<&'db str> {
+    fn fixed_suffix(self, db: &'db dyn Db) -> Option<&'db str> {
         match self.parts(db).last() {
             Some(TemplatePart::Text(text)) => Some(text.as_str()),
             _ => None,

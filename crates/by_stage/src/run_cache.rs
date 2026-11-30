@@ -618,7 +618,7 @@ fn publish_directory(dir: &Path, run: &Path, contents: &[(PathBuf, String)]) -> 
 
 /// remove `path`, a run directory or a part of a project's cache, by renaming it under `dir`'s
 /// `tmp/` first, so its name never holds part of it
-pub(crate) fn discard(dir: &Path, path: &Path) {
+fn discard(dir: &Path, path: &Path) {
     if let Ok((aside, ())) = fresh(dir, |aside| fs::rename(path, aside)) {
         let _ = fs::remove_dir_all(aside);
     }

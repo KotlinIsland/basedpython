@@ -116,7 +116,10 @@ pub struct DjangoModelStructure<'db> {
 
 /// the `class` statements of `file` that make a django model as python runs the module: one in
 /// a function body makes a model only if the function is called, and is left out
-pub fn django_module_models<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Vec<Definition<'db>> {
+pub(crate) fn django_module_models<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Vec<Definition<'db>> {
     let program = file.program(db);
     django::module_model_classes(db, file)
         .filter_map(|model| django::class_as_read_by(db, model, program))
@@ -252,7 +255,7 @@ pub fn class_attribute_function<'db>(
 ///
 /// the checker reads `TYPE_CHECKING` as true, which python never does: a test of it is false
 /// at run time, and its negation true
-pub fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<bool> {
+pub(crate) fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<bool> {
     let db = model.db();
     if let ast::Expr::UnaryOp(ast::ExprUnaryOp {
         op: ast::UnaryOp::Not,
@@ -276,7 +279,7 @@ pub fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option
 /// whether what `expr` evaluates to may be anything, as far as the checker knows: its type is
 /// `Unknown` or `Any`, or a union holding one, as a name a library binds through code the
 /// checker can't follow is
-pub fn may_be_anything(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
+pub(crate) fn may_be_anything(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
     let db = model.db();
     match expr.inferred_type(model) {
         None => true,
@@ -318,7 +321,7 @@ const TYPE_CHECKING: &str = "TYPE_CHECKING";
 /// the `class` statements of the classes the globals of `file` hold once the module has run,
 /// with the global's name: `inspect.getmembers(module, inspect.isclass)` as far as the checker
 /// knows it, imported classes included. `None` where a global may or may not hold a class
-pub fn module_global_classes<'db>(
+pub(crate) fn module_global_classes<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<Vec<(Name, Definition<'db>)>> {
@@ -355,7 +358,7 @@ pub fn module_global_classes<'db>(
 
 /// whether the module `file` binds no global `name` anywhere: not in its body, and not through
 /// any import
-pub fn module_global_is_unbound(db: &dyn Db, file: ProgramFile<'_>, name: &str) -> bool {
+pub(crate) fn module_global_is_unbound(db: &dyn Db, file: ProgramFile<'_>, name: &str) -> bool {
     place_table(db, global_scope(db, file))
         .symbol_id(name)
         .is_none()

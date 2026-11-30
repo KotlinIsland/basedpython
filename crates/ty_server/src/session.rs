@@ -3012,7 +3012,7 @@ impl OpenDocumentHandle {
     /// It returns [`None`] for the following cases:
     /// - For virtual file, if it's not yet opened
     /// - For regular file, if it does not exists or is a directory
-    pub(crate) fn notebook_or_file(&self, db: &dyn Db) -> Option<File> {
+    fn notebook_or_file(&self, db: &dyn Db) -> Option<File> {
         match &self.notebook_or_file_path() {
             AnySystemPath::System(path) => system_path_to_file(db, path).ok(),
             AnySystemPath::SystemVirtual(virtual_path) => db
@@ -3033,7 +3033,7 @@ impl OpenDocumentHandle {
         }
     }
 
-    pub(crate) fn is_django_template(&self) -> bool {
+    fn is_django_template(&self) -> bool {
         self.language_id().is_django_template()
     }
 

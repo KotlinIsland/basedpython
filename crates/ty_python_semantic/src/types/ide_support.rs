@@ -90,8 +90,11 @@ pub use data_flow::{ConditionVerdict, DataFlow, ValueVerdict, data_flow};
 pub use django_structure::{
     ClassAttributeValue, DjangoAccessorName, DjangoMetaString, DjangoModelField,
     DjangoModelStructure, DjangoRelation, DjangoRelationKind, DjangoRelationTarget,
-    class_attribute_function, class_attribute_value, django_model_structure, django_module_models,
-    may_be_anything, module_global_classes, module_global_definition, module_global_is_unbound,
+    class_attribute_function, class_attribute_value, django_model_structure,
+    module_global_definition,
+};
+pub(crate) use django_structure::{
+    django_module_models, may_be_anything, module_global_classes, module_global_is_unbound,
     runtime_truthiness,
 };
 pub use unreachable_code::{UnreachableKind, UnreachableRange, unreachable_ranges};
@@ -532,7 +535,7 @@ fn definitions_for_attribute_in_class_hierarchy<'db>(
 /// Nothing in the enclosing scope binds that name; it is reached through the
 /// expected type, so an ordinary scope walk finds nothing to point at. Empty for
 /// every name that resolves the ordinary way.
-pub fn definitions_for_context_sensitive_name<'db>(
+pub(crate) fn definitions_for_context_sensitive_name<'db>(
     model: &SemanticModel<'db>,
     name: &ast::ExprName,
 ) -> Vec<ResolvedDefinition<'db>> {

@@ -151,7 +151,7 @@ pub enum Setting {
 }
 
 /// what a module makes of a setting
-pub enum SettingRead<'a> {
+pub(crate) enum SettingRead<'a> {
     /// it binds no such name
     Unbound,
     Bound(&'a Value),
@@ -160,7 +160,7 @@ pub enum SettingRead<'a> {
 }
 
 impl ModuleSettings {
-    pub fn read(&self, name: &str) -> SettingRead<'_> {
+    pub(crate) fn read(&self, name: &str) -> SettingRead<'_> {
         match self.settings.iter().find(|(setting, _)| setting == name) {
             Some((_, Setting::Bound(value))) => SettingRead::Bound(value),
             Some((_, Setting::MaybeUnbound)) => SettingRead::Unknown,
@@ -1527,7 +1527,7 @@ fn copy_slot(from: &State, slot: &Slot, to: &mut State, depth: usize) -> Slot {
 }
 
 /// whether every definition is the declaration `qualified`
-pub fn all_named(db: &dyn Db, definitions: &[ResolvedDefinition<'_>], qualified: &str) -> bool {
+fn all_named(db: &dyn Db, definitions: &[ResolvedDefinition<'_>], qualified: &str) -> bool {
     !definitions.is_empty()
         && definitions.iter().all(|definition| {
             declaration(db, definition)

@@ -100,7 +100,7 @@ pub fn declaration(db: &dyn Db, resolved: &ResolvedDefinition<'_>) -> Option<Dec
     }
 }
 
-pub fn definition_declaration(db: &dyn Db, definition: Definition<'_>) -> Option<Declaration> {
+fn definition_declaration(db: &dyn Db, definition: Definition<'_>) -> Option<Declaration> {
     let file = definition.program_file(db);
     let index = semantic_index(db, file);
     let scope = definition.file_scope(db);

@@ -66,10 +66,10 @@ pub use types::extensions::{
 pub use types::ide_support::{
     ImplementationsFinder, ImportAliasResolution, OverridableMember, ResolvedDefinition,
     TypeHierarchyClass, class_bases, class_definition_mro, definitions_for_attribute,
-    definitions_for_bin_op, definitions_for_case_name, definitions_for_context_sensitive_name,
-    definitions_for_django_lookup_root, definitions_for_imported_symbol, definitions_for_name,
-    definitions_for_unary_op, instance_member_names, is_within_classes, map_stub_definition,
-    type_hierarchy_mro, type_hierarchy_prepare, type_hierarchy_subtypes, type_hierarchy_supertypes,
+    definitions_for_bin_op, definitions_for_case_name, definitions_for_django_lookup_root,
+    definitions_for_imported_symbol, definitions_for_name, definitions_for_unary_op,
+    instance_member_names, is_within_classes, map_stub_definition, type_hierarchy_mro,
+    type_hierarchy_prepare, type_hierarchy_subtypes, type_hierarchy_supertypes,
 };
 pub use types::implicit_names::implicit_names;
 pub use types::reified_infer::{
@@ -102,7 +102,7 @@ pub use types::{
 };
 
 /// the environment variable that turns fluid specializations off
-pub(crate) const DISABLE_FLUID_SPECIALIZATIONS: &str = "TY_DISABLE_FLUID_SPECIALIZATIONS";
+const DISABLE_FLUID_SPECIALIZATIONS: &str = "TY_DISABLE_FLUID_SPECIALIZATIONS";
 
 /// every environment variable analysis reads, each of which can change what it infers. a result
 /// of analysis kept beyond the process that made it is kept with their values

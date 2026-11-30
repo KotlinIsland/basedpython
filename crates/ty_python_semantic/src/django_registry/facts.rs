@@ -64,7 +64,7 @@ const AUTODISCOVER_MODULES: &str = "django.utils.module_loading.autodiscover_mod
 const IMPORT_MODULE: &str = "importlib.import_module";
 const DJANGO_INCLUDE: &str = "django.urls.conf.include";
 /// the submodule of each installed app `admin.autodiscover()` imports
-pub const ADMIN_MODULE: &str = "admin";
+pub(crate) const ADMIN_MODULE: &str = "admin";
 
 /// how deep an alias of a site or a bound method is followed
 const MAX_DEPTH: usize = 16;
@@ -80,7 +80,7 @@ pub enum Runs {
 impl Runs {
     /// code that runs as `inner` says within code that runs as `self` says
     #[must_use]
-    pub fn and(self, inner: Runs) -> Runs {
+    pub(crate) fn and(self, inner: Runs) -> Runs {
         self.min(inner)
     }
 }
@@ -176,7 +176,7 @@ pub enum Event {
 /// what running a module, or a function, does
 #[derive(Debug, Clone, PartialEq, Eq, Default, get_size2::GetSize)]
 pub struct Facts {
-    pub events: Box<[(Event, Runs)]>,
+    pub(crate) events: Box<[(Event, Runs)]>,
 }
 
 /// the classes django gives a role to that a module declares where python runs it

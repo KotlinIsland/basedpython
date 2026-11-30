@@ -40,15 +40,15 @@ use facts::{ADMIN_MODULE, Event, ReceiverFact, Registration, Runs, file_facts, f
 use settings::{SettingRead, Value, module_settings};
 
 /// the setting that lists the installed apps
-pub const INSTALLED_APPS: &str = "INSTALLED_APPS";
+const INSTALLED_APPS: &str = "INSTALLED_APPS";
 /// the module holding django's default for every setting
 const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
 
 /// the classes django gives a role to, by their qualified names
-pub const MODEL: &str = "django.db.models.base.Model";
-pub const APP_CONFIG: &str = "django.apps.config.AppConfig";
-pub const ADMIN_CONFIG: &str = "django.contrib.admin.apps.AdminConfig";
-pub const MODEL_ADMIN: &str = "django.contrib.admin.options.ModelAdmin";
+pub(crate) const MODEL: &str = "django.db.models.base.Model";
+const APP_CONFIG: &str = "django.apps.config.AppConfig";
+const ADMIN_CONFIG: &str = "django.contrib.admin.apps.AdminConfig";
+pub(crate) const MODEL_ADMIN: &str = "django.contrib.admin.options.ModelAdmin";
 
 /// the method of an app config django calls once every app is registered
 const READY: &str = "ready";
@@ -57,8 +57,8 @@ const READY: &str = "ready";
 const DJANGO_PACKAGE: &str = "django";
 
 /// the modules of an app django imports as it sets it up
-pub const MODELS_MODULE: &str = "models";
-pub const APPS_MODULE: &str = "apps";
+pub(crate) const MODELS_MODULE: &str = "models";
+const APPS_MODULE: &str = "apps";
 
 /// what the settings module holds once it has run, with django's default for each setting it
 /// leaves alone, and the name of each setting read whose value can't be told
@@ -174,7 +174,7 @@ impl<'db> App<'db> {
     /// the app an `INSTALLED_APPS` entry installs: the entry names its package, whose `apps`
     /// submodule may hold the config, or names a config class itself. `None` where which config
     /// django takes, and so the app's label, can't be told
-    pub fn resolve(db: &'db dyn Db, importing: ImportingFile<'db>, entry: &str) -> Option<Self> {
+    fn resolve(db: &'db dyn Db, importing: ImportingFile<'db>, entry: &str) -> Option<Self> {
         let found = resolve_module_named(db, importing, entry).map(|module| {
             let choice =
                 match resolve_module_named(db, importing, &format!("{entry}.{APPS_MODULE}")) {
@@ -305,8 +305,8 @@ pub struct Model<'db> {
 /// the models django registers, by `app_label` and their name in lower case, as
 /// `apps.get_model` finds the one a string names
 pub struct ModelIndex<'a, 'db> {
-    pub models: &'a [Model<'db>],
-    pub by_label: FxHashMap<String, usize>,
+    models: &'a [Model<'db>],
+    by_label: FxHashMap<String, usize>,
 }
 
 impl<'a, 'db> ModelIndex<'a, 'db> {
@@ -370,7 +370,7 @@ impl<'db> InstalledApps<'_, 'db> {
 
     /// the label of the app a model is registered under: its `Meta.app_label`, or the app whose
     /// package holds its module
-    pub fn model_label(&self, model: &ModelRef) -> Option<String> {
+    fn model_label(&self, model: &ModelRef) -> Option<String> {
         match &model.app_label {
             MetaLabel::Literal(label) => Some(label.to_string()),
             MetaLabel::Unset => {
@@ -437,13 +437,13 @@ impl<'db> InstalledApps<'_, 'db> {
     }
 
     /// the file of the submodule `name` of `app`'s package
-    pub fn app_submodule(&self, app: &App<'db>, name: &str) -> Option<File> {
+    fn app_submodule(&self, app: &App<'db>, name: &str) -> Option<File> {
         resolve_real(self.db, self.importing, &format!("{}.{name}", app.name))
     }
 
     /// whether what running `file` does is read: a module of the project's, or of an installed
     /// app's package. a library's other modules register nothing of an app's with django
-    pub fn reads(&self, file: File) -> bool {
+    fn reads(&self, file: File) -> bool {
         let Some(module) =
             file_to_module(self.db, self.db.program_file(file).resolver_file(self.db))
         else {
@@ -599,7 +599,7 @@ pub fn is_djangos_own(db: &dyn Db, definition: Definition<'_>) -> bool {
 }
 
 /// whether `class` makes a class that is `base`, or inherits from it, by their qualified names
-pub fn is_class_of(db: &dyn Db, class: Definition<'_>, base: &str) -> bool {
+pub(crate) fn is_class_of(db: &dyn Db, class: Definition<'_>, base: &str) -> bool {
     if !matches!(class.kind(db), DefinitionKind::Class(_)) {
         return false;
     }
@@ -608,7 +608,7 @@ pub fn is_class_of(db: &dyn Db, class: Definition<'_>, base: &str) -> bool {
 }
 
 /// `module.Class` of every class in `class`'s mro but itself
-pub fn mro_names(db: &dyn Db, class: Definition<'_>) -> Vec<String> {
+pub(crate) fn mro_names(db: &dyn Db, class: Definition<'_>) -> Vec<String> {
     class_definition_mro(db, class)
         .into_iter()
         .filter_map(|base| {
@@ -630,9 +630,9 @@ pub enum MetaLabel {
 /// describes: its module and class name, with the `Meta.app_label` that decides its app
 #[derive(Debug, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
 pub struct ModelRef {
-    pub module: CompactString,
-    pub name: CompactString,
-    pub app_label: MetaLabel,
+    module: CompactString,
+    name: CompactString,
+    app_label: MetaLabel,
 }
 
 impl ModelRef {
@@ -764,9 +764,9 @@ pub(crate) fn project_registry(db: &dyn Db, settings: File) -> ProjectRegistry {
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct InstalledAppLabels {
     /// whether every installed app is known
-    pub(crate) complete: bool,
+    complete: bool,
     /// each installed app, by its package's dotted name and its label
-    pub(crate) apps: Box<[(CompactString, CompactString)]>,
+    apps: Box<[(CompactString, CompactString)]>,
 }
 
 impl InstalledAppLabels {
