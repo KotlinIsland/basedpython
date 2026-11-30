@@ -72,7 +72,7 @@ use ruff_python_ast::helpers::TOP_PARAMETERS_FORM;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     Arguments, Expr, ExprSubscript, Keyword, ModModule, Stmt, StmtAssign, StmtClassDef,
-    StmtFunctionDef,
+    StmtFunctionDef, TypeParams,
 };
 use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextRange};
@@ -253,8 +253,9 @@ struct Ctx<'a> {
     covered: Vec<TextRange>,
 }
 
-/// the typevars an enclosing scope declares: their legacy names (so a nested
-/// function doesn't re-capture them as its own parameters) and their rendered
+/// the typevars an enclosing scope declares: the names its code refers to them by,
+/// legacy or the pep 695 parameters it is already written with (so a nested
+/// function doesn't re-capture them as its own parameters), and their rendered
 /// pep 695 names (so a nested scope doesn't pick a colliding name)
 struct Scope<'a> {
     legacy: HashSet<&'a str>,
@@ -278,10 +279,17 @@ fn convert_scope<'a>(body: &'a [Stmt], bound: &mut Vec<Scope<'a>>, ctx: &mut Ctx
                         ctx.covered.push(conv.args_range);
                         scope
                     }
-                    None => Scope {
-                        legacy: class_bound_typevars(class, ctx.table, &ctx.imported),
-                        rendered: HashSet::new(),
-                    },
+                    None => {
+                        // a class already written with type parameters, as a second pass
+                        // over the module reads one, binds them as the first pass's did
+                        let own = declared_type_params(class.type_params.as_deref());
+                        let mut legacy = class_bound_typevars(class, ctx.table, &ctx.imported);
+                        legacy.extend(own.iter().copied());
+                        Scope {
+                            legacy,
+                            rendered: own.into_iter().map(str::to_owned).collect(),
+                        }
+                    }
                 };
                 bound.push(scope);
                 convert_scope(&class.body, bound, ctx);
@@ -335,6 +343,15 @@ fn class_bound_typevars<'a>(
     names.into_iter().collect()
 }
 
+/// the names of the type parameters a class or function is written with
+fn declared_type_params(type_params: Option<&TypeParams>) -> Vec<&str> {
+    type_params
+        .into_iter()
+        .flat_map(|params| params.iter())
+        .map(|param| param.name().as_str())
+        .collect()
+}
+
 /// the imported typevars `expr` names
 fn imported_typevars<'a>(expr: &'a Expr, imported: &HashSet<&'a str>) -> Vec<&'a str> {
     struct Finder<'a, 'b> {
@@ -359,8 +376,9 @@ fn imported_typevars<'a>(expr: &'a Expr, imported: &HashSet<&'a str>) -> Vec<&'a
     finder.found
 }
 
-/// convert a generic function/method to pep 695 form, returning the legacy
-/// names it claimed as type parameters (empty if it wasn't converted).
+/// convert a generic function/method to pep 695 form, returning the names its
+/// type parameters bind for its nested scopes: the legacy names it claimed, or
+/// the parameters it is already written with (empty if it has neither).
 ///
 /// a function's type parameters are the known typevars in its signature that
 /// aren't already bound by an enclosing scope. unlike classes, function type
@@ -372,7 +390,9 @@ fn convert_function<'a>(
 ) -> (Vec<&'a str>, Vec<String>) {
     // already pep 695
     if func.type_params.is_some() {
-        return (Vec::new(), Vec::new());
+        let own = declared_type_params(func.type_params.as_deref());
+        let rendered = own.iter().map(|name| (*name).to_owned()).collect();
+        return (own, rendered);
     }
 
     let signature = signature_exprs(func);
@@ -1221,6 +1241,23 @@ class Match(Generic[AnyStr]):
     def group[Element](self, default: Element) -> AnyStr | Element: ...
 ";
         assert_eq!(convert_with_imports(src), expected);
+    }
+
+    #[test]
+    fn a_second_pass_leaves_the_methods_of_a_converted_class_alone() {
+        let src = "\
+AnyStr = TypeVar(\"AnyStr\", str, bytes)
+class IO(Generic[AnyStr]):
+    def read(self, n: int = -1, /) -> AnyStr: ...
+";
+        let expected = "\
+AnyStr = TypeVar(\"AnyStr\", str, bytes)
+class IO[in out AnyStr in (str, bytes)]:
+    def read(self, n: int = -1, /) -> AnyStr: ...
+";
+        let once = convert(src);
+        assert_eq!(once, expected);
+        assert_eq!(convert(&once), expected);
     }
 
     #[test]

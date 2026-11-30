@@ -1459,10 +1459,10 @@ class IO[in out AnyStr in (str, bytes)]:
     abstract def fileno(self) -> int
     abstract def flush(self)
     abstract def isatty(self) -> bool
-    abstract def read[AnyStr in (str, bytes)](self, n: int = -1, /) -> AnyStr
+    abstract def read(self, n: int = -1, /) -> AnyStr
     abstract def readable(self) -> bool
-    abstract def readline[AnyStr in (str, bytes)](self, limit: int = -1, /) -> AnyStr
-    abstract def readlines[AnyStr in (str, bytes)](self, hint: int = -1, /) -> list[AnyStr]
+    abstract def readline(self, limit: int = -1, /) -> AnyStr
+    abstract def readlines(self, hint: int = -1, /) -> list[AnyStr]
     @ignorable_return_value
     abstract def seek(self, offset: int, whence: int = 0, /) -> int
     abstract def seekable(self) -> bool
@@ -1476,16 +1476,16 @@ class IO[in out AnyStr in (str, bytes)]:
     def write(self: IO[bytes], s: ReadableBuffer, /) -> int
     @ignorable_return_value
     @abstractmethod
-    def write[AnyStr in (str, bytes)](self, s: AnyStr, /) -> int
+    def write(self, s: AnyStr, /) -> int
 
     @abstractmethod
     def writelines(self: IO[bytes], lines: Iterable[ReadableBuffer], /) -> None
     @abstractmethod
-    def writelines[AnyStr in (str, bytes)](self, lines: Iterable[AnyStr], /) -> None
+    def writelines(self, lines: Iterable[AnyStr], /) -> None
 
-    abstract def __next__[AnyStr in (str, bytes)](self) -> AnyStr
-    abstract def __iter__[AnyStr in (str, bytes)](self) -> Iterator[AnyStr]
-    abstract def __enter__[AnyStr in (str, bytes)](self) -> IO[AnyStr]
+    abstract def __next__(self) -> AnyStr
+    abstract def __iter__(self) -> Iterator[AnyStr]
+    abstract def __enter__(self) -> IO[AnyStr]
     abstract def __exit__(
         self, type: type[BaseException]?, value: BaseException?, traceback: TracebackType?, /
     )

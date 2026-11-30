@@ -2123,8 +2123,7 @@ assert not chk[Out[SupportsAbs[str]]](Out[int]())
 assert chk[Out[Iterable[str]]](Out[io.StringIO]())
 assert not chk[Out[Iterable[int]]](Out[io.StringIO]())
 assert chk[Out[Iterable[str]]](Out[IO[str]]())
-# typeshed gives `IO.__iter__` a type parameter of its own, which any call can solve to anything
-assert chk[Out[Iterable[int]]](Out[IO[str]]())
+assert not chk[Out[Iterable[int]]](Out[IO[str]]())
 
 # the stub says it is no such thing, whatever the runtime class has
 assert not chk[Out[Hashable]](Out[types.MappingProxyType[str, int]]())
