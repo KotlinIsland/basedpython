@@ -1,12 +1,35 @@
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+
 use crate::db::Db;
 
 use anyhow::{Context, Result, anyhow, bail};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use ruff_db::files::File;
-use ruff_db::system::{DbWithWritableSystem as _, OsSystem, SystemPath};
+use ruff_db::system::{DbWithWritableSystem as _, OsSystem, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ty_python_core::platform::PythonPlatform;
 use ty_python_semantic::{PythonEnvironment, SysPrefixPathOrigin};
+
+/// the python sources of an environment `uv sync` installed, read once for every test of the
+/// process that asks for the same environment: a file of tests shares one configuration across
+/// its sections, and installing and reading it again for each section dominated their run time
+struct Installed {
+    /// the site-packages directory, relative to the environment's root
+    site_packages: SystemPathBuf,
+    /// every directory below site-packages, relative to it, each after the one holding it
+    directories: Vec<SystemPathBuf>,
+    /// every python source below site-packages, relative to it, with its text
+    files: Vec<(SystemPathBuf, String)>,
+}
+
+/// what an environment is installed from: its dependencies, python version, uv platform and
+/// lockfile
+type InstallKey = (Vec<String>, PythonVersion, String, Utf8PathBuf);
+
+type Installs = Mutex<HashMap<InstallKey, Arc<OnceLock<Result<Arc<Installed>, String>>>>>;
+
+static INSTALLED: LazyLock<Installs> = LazyLock::new(Installs::default);
 
 /// Setup a virtual environment in the in-memory filesystem of `db` with
 /// the specified dependencies installed.
@@ -18,6 +41,64 @@ pub(crate) fn setup_venv(
     dest_venv_path: &SystemPath,
     lockfile_path: &Utf8Path,
 ) -> Result<()> {
+    // Convert PythonPlatform to uv's platform format
+    let uv_platform = match python_platform {
+        PythonPlatform::Identifier(id) => match id.as_str() {
+            "win32" => "windows",
+            "darwin" => "macos",
+            "linux" => "linux",
+            other => other,
+        },
+        PythonPlatform::All => {
+            bail!("For an mdtest with external dependencies, a Python platform must be specified");
+        }
+    };
+    let key = (
+        dependencies.to_vec(),
+        python_version,
+        uv_platform.to_owned(),
+        lockfile_path.to_owned(),
+    );
+    let once = INSTALLED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key)
+        .or_default()
+        .clone();
+    let installed = once
+        .get_or_init(|| {
+            install(dependencies, python_version, uv_platform, lockfile_path)
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"))
+        })
+        .clone()
+        .map_err(|error| anyhow!(error))?;
+
+    let dest_site_packages = dest_venv_path.join(&installed.site_packages);
+    db.create_directory_all(&dest_site_packages)
+        .context("Failed to create site-packages directory in database")?;
+    for directory in &installed.directories {
+        let dest_path = dest_site_packages.join(directory);
+        db.create_directory_all(&dest_path)
+            .with_context(|| format!("Failed to create directory {dest_path}"))?;
+    }
+    for (file, contents) in &installed.files {
+        let dest_path = dest_site_packages.join(file);
+        db.write_file(&dest_path, contents.clone())
+            .with_context(|| format!("Failed to write file {dest_path}"))?;
+    }
+    File::sync_path(db, &dest_site_packages);
+    Ok(())
+}
+
+/// install `dependencies` with `uv sync` into an environment of its own, and read its python
+/// sources
+fn install(
+    dependencies: &[String],
+    python_version: PythonVersion,
+    uv_platform: &str,
+    lockfile_path: &Utf8Path,
+) -> Result<Installed> {
     // Create a temporary directory for the project
     let temp_dir = tempfile::Builder::new()
         .prefix("mdtest-venv-")
@@ -60,19 +141,6 @@ dependencies = [
         pyproject_toml,
     )
     .context("Failed to write pyproject.toml")?;
-
-    // Convert PythonPlatform to uv's platform format
-    let uv_platform = match python_platform {
-        PythonPlatform::Identifier(id) => match id.as_str() {
-            "win32" => "windows",
-            "darwin" => "macos",
-            "linux" => "linux",
-            other => other,
-        },
-        PythonPlatform::All => {
-            bail!("For an mdtest with external dependencies, a Python platform must be specified");
-        }
-    };
 
     let upgrade_lockfile = std::env::var("MDTEST_UPGRADE_LOCKFILES").is_ok_and(|v| v == "1");
     let use_locked = if upgrade_lockfile {
@@ -145,19 +213,11 @@ dependencies = [
 
     let venv_path = temp_path.join(".venv");
 
-    copy_site_packages_to_db(db, &venv_path, dest_venv_path, python_version)
+    read_site_packages(&venv_path)
 }
 
-/// Copy the site-packages directory from a real virtual environment to the in-memory filesystem of `db`.
-///
-/// This recursively copies all files from the venv's site-packages directory into the
-/// in-memory filesystem at the specified destination path.
-fn copy_site_packages_to_db(
-    db: &mut Db,
-    venv_path: &SystemPath,
-    dest_venv_path: &SystemPath,
-    _python_version: PythonVersion,
-) -> Result<()> {
+/// the python sources of the site-packages directory of the environment at `venv_path`
+fn read_site_packages(venv_path: &SystemPath) -> Result<Installed> {
     // Discover the site-packages directory in the virtual environment
     let system = OsSystem::new(venv_path);
     let env = PythonEnvironment::new(venv_path, SysPrefixPathOrigin::LocalVenv, &system)
@@ -172,23 +232,25 @@ fn copy_site_packages_to_db(
         .next()
         .ok_or_else(|| anyhow!("No site-packages directory found in '{venv_path}'"))?;
 
-    // Create the destination directory structure
     let relative_site_packages = site_packages_path.strip_prefix(venv_path).map_err(|_| {
         anyhow!("site-packages path '{site_packages_path}' is not under venv path '{venv_path}'")
     })?;
-    let dest_site_packages = dest_venv_path.join(relative_site_packages);
-    db.create_directory_all(&dest_site_packages)
-        .context("Failed to create site-packages directory in database")?;
-
-    // Recursively copy all files from site-packages
-    copy_directory_recursive(db, &site_packages_path, &dest_site_packages)?;
-
-    File::sync_path(db, &dest_site_packages);
-
-    Ok(())
+    let mut installed = Installed {
+        site_packages: relative_site_packages.to_path_buf(),
+        directories: Vec::new(),
+        files: Vec::new(),
+    };
+    read_directory_recursive(&site_packages_path, SystemPath::new(""), &mut installed)?;
+    Ok(installed)
 }
 
-fn copy_directory_recursive(db: &mut Db, src: &SystemPath, dest: &SystemPath) -> Result<()> {
+/// read every python source below `src`, which is `relative` below site-packages, into
+/// `installed`
+fn read_directory_recursive(
+    src: &SystemPath,
+    relative: &SystemPath,
+    installed: &mut Installed,
+) -> Result<()> {
     use std::fs;
 
     for entry in fs::read_dir(src.as_std_path())
@@ -211,7 +273,7 @@ fn copy_directory_recursive(db: &mut Db, src: &SystemPath, dest: &SystemPath) ->
             )
         })?;
 
-        let dest_path = dest.join(file_name_str);
+        let relative_path = relative.join(file_name_str);
 
         if file_type.is_dir() {
             // Skip __pycache__ directories and other unnecessary directories
@@ -219,10 +281,8 @@ fn copy_directory_recursive(db: &mut Db, src: &SystemPath, dest: &SystemPath) ->
                 continue;
             }
 
-            db.create_directory_all(&dest_path)
-                .with_context(|| format!("Failed to create directory {dest_path}"))?;
-
-            copy_directory_recursive(db, src_path, &dest_path)?;
+            installed.directories.push(relative_path.clone());
+            read_directory_recursive(src_path, &relative_path, installed)?;
         } else if file_type.is_file() {
             let is_python_source = entry_path.extension().is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("py")
@@ -239,8 +299,7 @@ fn copy_directory_recursive(db: &mut Db, src: &SystemPath, dest: &SystemPath) ->
             let contents = fs::read_to_string(src_path.as_std_path())
                 .with_context(|| format!("Failed to read file {src_path}"))?;
 
-            db.write_file(&dest_path, contents)
-                .with_context(|| format!("Failed to write file {dest_path}"))?;
+            installed.files.push((relative_path, contents));
         }
     }
 

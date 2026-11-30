@@ -62,9 +62,11 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 # slow runners a single heavy file (django, pydantic) approaches or exceeds the
 # aggressive 60s deadlock cutoff. Like the divergence harness, exempt them: the
 # 60s limit is a deadlock stop-gap, not a runtime budget for real installs.
+# `django.md` checks a project against django in each of its many sections, a minute
+# of work unoptimized on a fast machine, and it went past 3 minutes on a fork runner
 [[profile.ci.overrides]]
 filter = 'test(mdtest::external/)'
-slow-timeout = { period = "60s", terminate-after = 3 }
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The linter corpus shards type-check every fixture ruff's linter owns, in an
 # unoptimized build. `f` alone is 611 files — every `flake8_*` directory — and
