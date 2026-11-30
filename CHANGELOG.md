@@ -2,7 +2,11 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
-## unreleased
+## 0.0.4
+
+```sh
+uv add --dev "basedpython>=0.0.4"
+```
 
 ### `by run` and `by repl`
 
@@ -26,18 +30,13 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     module importing it keeps the transpile it had. a `.by` added while the program runs is
     imported too, as django's autoreloader imports a view file just written. `by retranspile`
     does this for the program, and the language server answers `by/retranspile` as it does
-- pytest collects a `.by` test module where it is, under its `.by` node id, with
-    `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
-    modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
-- under pytest-xdist `BY_TEST_REPORTER=teamcity` reports each test a worker runs, which named no
-    test there. each message says which test or suite it is of by a `nodeId`, so that tests running
-    at once are told apart, a file run in two goes is one suite, and an assertion comparing what
-    cannot be written, a side whose `repr` raises or half a surrogate pair, fails its own test
-    rather than ending the run
+- unittest's discovery, and so `manage.py test` and `python -m unittest discover`, finds a `.by`
+    test module where the built program finds its `.py`, in the program and in every python it
+    starts, where it passed having run none of them
 - a module of the project named as one of the standard library's is the project's, as the
-    checker reads it, in the program and in every python it starts. under `--coverage`, coverage.py and every module
-    it imports stay imported from the environment, so a project module named as one of those is
-    the environment's
+    checker reads it, in the program and in every python it starts. under `--coverage`,
+    coverage.py and every module it imports stay imported from the environment, so a project
+    module named as one of those is the environment's
 - a module the program imports that the build leaves out, as one the configuration excludes, is
     reported as `shadowed-first-party-module`, and refused by `by run` as by `by build`
 - `--in-build`, which ran the program in a staged copy of the project, is refused, saying what
@@ -48,6 +47,100 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     `no .by files found`: a django project written in python runs `by run manage.py migrate`,
     its tests and `runserver`, and a `.by` added while it runs is imported. `by build` builds such
     a project too, as `by compile` does
+- a traceback keeps the frames of a hand-written `.py` entry above the first `.by` frame, where
+    `main.py` calling into a failing `.by` module lost `main.py`'s lines
+
+### pytest
+
+- the fixtures of installed plugins resolve, from pytest's own plugins, the `pytest11` entry
+    points, a `-p` in `addopts` and a `pytest_plugins`, so pytest-django's `client` and
+    pytest-mock's `mocker` take the types they declare and go to their definitions rather than
+    being reported as [`unknown-fixture`](https://kotlinisland.github.io/basedpython/frameworks/pytest/#fixtures-and-dependency-injection).
+    `-p no:<name>` and `--disable-plugin-autoload` in the configuration are read, and a plugin
+    whose module does not resolve provides no fixture, as pytest fails to load it
+- a fixture is looked up as pytest looks it up: in the conftests pytest loads for its
+    configuration, a `conftest.by` among them, through a test class, its bases and the classes it
+    is nested in before the module, among the fixtures a test module or conftest imports, and
+    under every class and module pytest may collect a test in, so a test collected more than once
+    takes what any of them gives it. a name parametrized directly shadows every fixture of its name
+- an async fixture provides what pytest-asyncio awaits from it, in auto mode or declared with
+    `@pytest_asyncio.fixture`, or what anyio's plugin awaits from it, a fixture returning an
+    iterator without yielding provides the iterator, and a fixture's own type variables are
+    unknown in what it provides
+- an unannotated parameter a `parametrize` mark passes directly takes the union of the types of
+    the values the mark passes it, and an annotated one is checked against each of them as
+    `invalid-fixture-type`. a name passed with `indirect` takes the type of the fixture that
+    receives it, whose `request.param` takes the types of its `params` and of the values tests pass
+    its name indirectly
+- the test methods of a collected `Test*` class are typed and checked like test functions, and
+    which tests pytest collects is read from the configuration it finds: `python_files`,
+    `python_classes`, `python_functions`, `testpaths`, `norecursedirs`, and a function's or class's
+    `__test__`
+- only the parameters pytest asks the fixtures for are checked: not one with a default, the
+    receiver of a fixture method or what a `mock.patch` decorator fills. a decorator typed as giving
+    back the function it is applied to is read through, and any other decorator leaves the test's
+    parameters unchecked
+- a fixture's name in a `usefixtures` mark or a `request.getfixturevalue` call is read as a
+    parameter of that name is: a name pytest finds no fixture of is reported as `unknown-fixture`,
+    a `getfixturevalue` call only where its `FixtureLookupError` certainly fails the test, and
+    `request.getfixturevalue("x")` returns what the fixture provides, or a directly parametrized
+    name's values
+- `unknown-fixture` reports a request only where it certainly runs, and leaves unreported what a
+    `pytest_generate_tests` hook that only parametrizes names it spells may supply, the names an
+    f-string fixture name may match, a fixture a function declares and binds later, and a binding
+    that may hold a fixture under pytest before 8.4. it reports a name a test imports from where it
+    is bound to something that is not a fixture
+- `invalid-parametrize` checks a mark's names against the fixtures pytest computes the test uses,
+    and reports whatever else pytest refuses of a `parametrize` mark as it collects a test, for the
+    test's own marks, its classes' and its module's, and a mark applied to a fixture
+- a mark pytest refuses by its name as it imports a test module, a mark no marker is registered
+    for under strict markers, a misspelling of `parametrize` or a name starting with `_`, is
+    reported as [`unknown-mark`](https://kotlinisland.github.io/basedpython/frameworks/pytest/#marks)
+- go to definition, hover and find references follow the fixture the checker types a parameter
+    by, and work from a `usefixtures` or `getfixturevalue` string and from a name a `parametrize`
+    mark passes with `indirect`. a fixture's usage count counts the tests and fixtures that ask for
+    it, and a test or an autouse fixture has none
+- [renaming a fixture](https://kotlinisland.github.io/basedpython/features/editor/#renaming-a-pytest-fixture)
+    renames every request that finds it, parameters with their uses and strings alike, from its
+    `def`, a request or its `name=`, and refuses, saying why, a rename that would change what any
+    request is given
+- completion offers the fixtures a parameter, a `usefixtures` mark, a `getfixturevalue` call or
+    an `indirect` name may ask for, with their types, a test's parametrized names at its parameters
+    and its parameters in a mark's names, and after `pytest.mark.` the markers a run of the module
+    registers, whose registration hover shows and go to definition goes to
+- the `fixtureParameterTypes` inlay hint shows the type pytest passes an unannotated parameter,
+    a fixture's or a `parametrize` mark's values, and `parametrizeArgumentNames` names each value of
+    a mark's parameter sets with the name the mark passes it by
+- a code lens above each test shows the
+    [autouse fixtures](https://kotlinisland.github.io/basedpython/features/editor/#the-autouse-fixtures-of-a-test)
+    pytest sets up for it, and goes to them
+- [`by/testItems`](https://kotlinisland.github.io/basedpython/features/editor/#the-tests-pytest-collects)
+    answers from pytest's own collection by default: the server runs `by collect-tests` as it
+    starts, when a test file, a conftest or the pytest configuration changes and on a save, never
+    in an untrusted workspace, and tells the client of a new answer with `by/testItemsChanged`. each
+    file says whether its tests are pytest's or read from the text, with `collectionUnavailable`
+    saying why, a file edited since is `unsaved`, and a collector that failed is an error item
+    with a one-line summary. the `testCollection` setting, or a request's, chooses `static` instead
+- `by/testItems` lists the cases of a parametrized test as its children, each at the parameter set
+    it came from, with pytest-asyncio 1.4 and 1.5 too. read from the text, a module or class pytest
+    fails to collect is an error in place of its tests, and an error pytest raises applying a
+    `parametrize` mark is at the call that made it
+- pytest collects a `.by` test module where it is, under its `.by` node id, with
+    `--doctest-modules` and the `setup_module` of an `__init__.by` too, in each of its import
+    modes. running pytest needs pytest 8.0 or later, and an older one is refused, saying so
+- under pytest-xdist `BY_TEST_REPORTER=teamcity` reports each test a worker runs, which named no
+    test there. each message says which test or suite it is of by a `nodeId`, so that tests running
+    at once are told apart, a file run in two goes is one suite, and an assertion comparing what
+    cannot be written, a side whose `repr` raises or half a surrogate pair, fails its own test
+    rather than ending the run
+- a `by run pytest` that names its tests by node id, as an editor runs them, asks pytest-xdist
+    for no more workers than it names node ids, and for none when it names one, so a test debugged
+    alone runs where the debugger is
+- [`by run --coverage`](https://kotlinisland.github.io/basedpython/frameworks/pytest/#running-tests)
+    measures every python the program starts, pytest-xdist's workers among them, and the processes
+    multiprocessing forks off
+- an error pytest reports, of a test module, a conftest or a package's `setup_module`, leaves out
+    the frames of by's pytest plugin, as pytest alone reports it
 
 ### `by build` and `by compile`
 
@@ -58,23 +151,161 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
     project. `build/_by_launch.py`, plain python the build writes, starts the program with the
     project's search paths on `sys.path` in the order the checker reads them, as `by run` does,
     and `_by_build.json` records the tree's `layout` and its `searchPath`. `by compile` writes
-    each extension beside the python of its module, and an editable install's `.pth` names the
-    module roots of `build/` in the order the checker reads them
-- `shadowed-first-party-module` reports a name python takes from elsewhere once the project is
-    laid out as a mirror: one the project root, which python searches first for a module run
-    from it, provides for another module than the checker reads. two module roots providing one
-    name are no longer reported where python, searching them in the checker's order, takes the
-    one the checker reads
-- `unshippable-first-party-module` asks the same of a project packaged with `basedpython.build`
-    as a wheel installs it: a package two packaging roots provide, one named as a module of the
-    standard library's, and an import, in a module the wheel ships, of one it does not ship.
-    `uv build` refuses to package what it reports
+    each extension beside the python of its module
+- [`shadowed-first-party-module`](https://kotlinisland.github.io/basedpython/features/packages/#a-name-python-takes-from-elsewhere)
+    reports a name python takes from elsewhere once the project is laid out as a mirror: one the
+    project root, which python searches first for a module run from it, provides for another
+    module than the checker reads, one python imports as it starts, as `os` imports `stat`, a
+    relative import python resolves otherwise in a module of two nested
+    roots, and a module the build leaves out. it reports an import in code the checker takes for
+    unreachable too, but not one under `if TYPE_CHECKING:`, and `by build` and `by run` refuse
+    what it reports. two module roots providing one name are not reported where python, searching
+    them in the checker's order, takes the one the checker reads
+- [`unshippable-first-party-module`](https://kotlinisland.github.io/basedpython/features/packages/#a-name-a-wheel-installs-differently)
+    asks the same of a project packaged with `basedpython.build` as a wheel installs it: a package
+    two packaging roots provide, one named as a module of the standard library's, one another
+    distribution of the environment installs too, and an import, in a module the wheel ships, of
+    one it does not ship. `uv build` refuses to package what it reports, and a namespace package
+    the project declares at the top of a packaging root is shipped
+- an [editable install](https://kotlinisland.github.io/basedpython/packaging/#editable-installs)
+    imports what a wheel of the project installs, where the wheel installs it, from `build/`,
+    through an import hook its `.pth` runs, so a top-level `helpers.py` of the project is not the
+    environment's `helpers`. `by check` of another project with the install in its environment
+    resolves the same names
+- a basedpython source an ignore file hides is no part of the project, and an import of one is
+    reported as of one the configuration excludes
+- `by compile` checks the files it is given as `by check` checks its arguments, rather than the
+    whole project, and reports each diagnostic once
+- `by compile` and `by run --compiled` lower each module out of the whole project, at the version
+    of the interpreter the extension is built for, so a name another module defines is seen
+    through as the interpreted build sees it, and a definition is compiled only where it does
+    what the interpreted python does, and otherwise left to its interpreted definition
+- a [compiled](https://kotlinisland.github.io/basedpython/features/compilation/) module answers
+    as python does in many more places: a loop's closures and its `range` counter, the order a
+    walrus rebinds an operand in, an unbound local or `except ... as` name, a list a loop appends
+    to, a subscript of a compiled generic class, a class another module derives from, a class
+    method filling a type slot, and `obj.__dict__` replaced or deleted
 
 ### django
 
 - a `manage.py` lens runs the command in place, so what it writes, a migration among it, lands in
     the project as it writes it. it runs through `by run` whatever the project's sources, where a
     project with no `.by` source ran on python
+- a relation declared in one module gives its
+    [reverse accessor](https://kotlinisland.github.io/basedpython/frameworks/django/#reverse-accessors-and-the-settings-module)
+    and lookup name to a model of another, read from the modules the settings module's installed
+    apps import as django is set up, and a name a model lacks is reported only where every
+    installed app can be read
+- a relation's `to` written as a string, `"self"`, `"Author"` or `"library.Author"`, points at
+    the model django resolves, a string `through` too, and a relation to the model itself gives it
+    its own reverse accessor. a related name with `%(app_label)s` is formatted with the app's
+    label, and a field class's keywords are read through the constructors that hand them on
+- the model [`AUTH_USER_MODEL`](https://kotlinisland.github.io/basedpython/frameworks/django/#the-user-model)
+    names is the user model wherever django-stubs spell it: `get_user_model()`, `request.user`
+    and `ForeignKey(settings.AUTH_USER_MODEL)`
+- a manager `as_manager()` or `from_queryset()` makes is the class django makes, with the
+    queryset's methods, a manager read through a model is of that model, a queryset or manager
+    class written without its model is generic over it, and a lookup through one whose model is
+    a type variable is checked against the variable
+- without django-stubs, a model has what `ModelBase` gives it, `objects`, `_meta`,
+    `DoesNotExist` and its `<field>_id` columns
+- a model inheriting from a concrete one has the parent link django adds, `place_ptr`, a model
+    gets the fields of its abstract bases as django copies them, a `Meta` option a stub leaves
+    unsaid is read from django's source, and a value read while a class statement runs sees what
+    the models created before it added
+- a lookup spans a reverse relation by its query name, a generic relation, and a relation to a
+    proxy model, and a parent's parent links are left out of its children's lookups
+- a drf declared field is no longer checked against `Field`'s attributes, a concrete model's
+    `Meta` is no longer reported as an attribute override, and only a concrete model's
+    `Meta.ordering` is checked
+- [`by/djangoStructure`](https://kotlinisland.github.io/basedpython/features/editor/#django-structure)
+    answers a django project's structure as django sees it as it sets the project up, for an
+    editor's structure view: its apps, models with their fields and relations, admin, views and
+    templates, forms, serializers, signal receivers, management commands and databases
+- [`by/testItems`](https://kotlinisland.github.io/basedpython/frameworks/django/#running-tests)
+    names what runs a file's tests, `manage.py test` in a django project without pytest-django,
+    and lists the tests django's runner collects there, and `by run manage test` reports the
+    run to an IDE's test runner with `BY_TEST_REPORTER=teamcity`, as a run of pytest does
+
+### editor
+
+- a completion in a class body offers an
+    [override](https://kotlinisland.github.io/basedpython/features/editor/#overriding) as the
+    whole declaration *override methods* writes, its types imported and its body selected, and
+    the [special methods](https://kotlinisland.github.io/basedpython/features/editor/#special-methods)
+    the class does not have yet, `__exit__`, `__iter__`, `__add__` and the rest
+- in a `.py` file, `enum`, `dataclass` and `protocol` complete to the
+    [class python writes](https://kotlinisland.github.io/basedpython/features/editor/#python-classes)
+    for each, with its imports
+- an auto-import taken on a file's first line no longer loses its import in intellij
+- the language server follows workspace folders the client adds and removes: an open document
+    moves to the project now holding it, a client that starts the server before it has a folder
+    no longer gets its working directory as a second workspace, and a `by check` in a folder added
+    later finds the server holding it
+- a document's diagnostics pushed to a client that does not pull them are worked out off the
+    main loop, so the server answers other requests meanwhile and an edit cancels the check
+
+### types
+
+- [`analysis.lexical-return-callable-typevars`](https://kotlinisland.github.io/basedpython/features/lexical-return-callable-typevars/)
+    keeps a type variable that only a returned callable mentions on the function, off by default
+- [`super[...]`](https://kotlinisland.github.io/basedpython/features/super/) given a choice
+    between classes, `super[A if c else B]`, is reported as taking a single class
+- a `cast` to a template literal type, a symbolic operation or a literal the source wrote is
+    folded and checked as the same type written anywhere else: `cast('a' + 'b', v)` is
+    `cast(Literal['ab'], v)`
+- a string literal is disjoint from a template literal type only when the template cannot
+    produce it, so an overload taking `f"v{int}"` is chosen for `"v1"`, and
+    `non-literal-typed-dict-key` takes a template key as a string of unknown value
+- a fluid collection widens by the value a subscript store puts in it, and a use that is not
+    valid even under the widened specialization is an error and widens nothing
+- `__class__` resolves in a function nested in a method, and `nonlocal __class__` there is valid
+- an import is attributed to the distribution of the module it runs, not of the stubs that type
+    it, so `django` with `django-stubs` in a dependency group is no longer reported as undeclared
+    by the [dependency lints](https://kotlinisland.github.io/basedpython/features/dependencies/)
+- the methods of `typing.IO` answer with the class's own type: `BinaryIO.read()` is `bytes` and
+    `TextIO.readline()` is `str`, where each method declared a type variable of its own that no
+    call solved, and was `Never`
+
+### transpiling
+
+- a template literal type, or a folded type, inside an f-string replacement field is written as
+    the [`str` or `Literal[...]`](https://kotlinisland.github.io/basedpython/features/template-literal-types/)
+    it means below python 3.12 too, its strings taking the quote the field can hold, and
+    `by check` reports a string no quote there can hold
+- a line of a dedented string that starts inside a
+    [replacement field](https://kotlinisland.github.io/basedpython/features/dedent-strings/#replacement-fields)
+    is left as it is, a string written with `\r\n` line endings is dedented and holds `\n` as
+    python reads it, and a triple-quoted python string reverses to a basedpython one holding the
+    same text
+- a construct written inside a property accessor body is lowered, where the transpile refused it
+- below python 3.12 a type parameter is renamed by the binding a name reads rather than its text,
+    and a polyfilled alias, a generic decorator `def` and a type written inside another lowering
+    name the parameters the polyfill declares
+- an operand a lowering copies keeps the parentheses it needs, so `(v := x) is not None` no
+    longer runs as `(v := x is not None)`, and a cast of a parenthesized target is valid python
+- an anonymous named tuple field of a type python refuses at runtime, `map[int]`, is written as a
+    string, a template literal type with any type in its holes is written, and a `let` or `final`
+    declaration whose value converts transpiles
+- `by transpile` checks the output at the version it transpiles for, so `--min-version 3.12`
+    accepts the syntax 3.12 reads
+
+### other changes
+
+- `by build`, `by run`, `by transpile`, `by compile` and the language server set the project up
+    as `by check` does, with the user-level configuration and the uv workspace, and hide the
+    diagnostics a baseline suppresses as `by check` does
+- a project rooted at a uv workspace root that configures no `environment.root` searches each
+    member's `src`, `<name>/<name>` and `python` directories after its own roots
+- a PEP 723 script's `[tool.basedpython]` or `[tool.ty]` table replaces the project's
+    [configuration](https://kotlinisland.github.io/basedpython/configuration/) for that script,
+    rather than layering over it
+- a lazily imported namespace package imports as python imports it
+- the api lockfile describes an anonymous named tuple by its fields, names included
+- the formatter no longer drops the `class` keyword and name of a `.by` class decorated by a
+    function named `build_def`, and the linter no longer takes a class decorated by a function
+    named `enum_class` for an enum
+- includes upstream ruff and ty as of astral-sh/ruff c2a50c313ca6
 
 ## 0.0.3
 
