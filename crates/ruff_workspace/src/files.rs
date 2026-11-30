@@ -19,6 +19,13 @@ pub trait ConfigurationFiles {
 
     /// the paths matching the glob `pattern`
     fn glob(&self, pattern: &str) -> GlobResult;
+
+    /// whether the paths are the host's, which the host's rules for an absolute, normalized path
+    /// describe. another program's view spells its paths as that program does: a path of a test
+    /// system's memory file system is rooted at `/` on windows too
+    fn is_host(&self) -> bool {
+        false
+    }
 }
 
 /// the host's file system
@@ -36,6 +43,10 @@ impl ConfigurationFiles for HostFiles {
 
     fn glob(&self, pattern: &str) -> GlobResult {
         Ok(glob::glob(pattern)?.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn is_host(&self) -> bool {
+        true
     }
 }
 

@@ -684,7 +684,7 @@ mod tests {
         CompletionRequest, LanguageKind, Notification as _, PublishDiagnosticsNotification,
         PublishDiagnosticsParams, Request as _, Uri,
     };
-    use ruff_db::system::{OsSystem, SystemPath, TestSystem};
+    use ruff_db::system::{OsSystem, SystemPath};
     use serde_json::json;
 
     use super::{Action, Event, RequestAttempt, dispatch_publish, dispatch_request};
@@ -696,12 +696,17 @@ mod tests {
 
     #[test]
     fn shutdown_finishes_pending_completion_retry() -> anyhow::Result<()> {
+        // the session's default workspace is the working directory, which a uri names only where
+        // it is absolute on the platform, as a memory file system's `/` is not on windows
+        let directory = tempfile::tempdir()?;
+        let working_directory =
+            SystemPath::from_std_path(directory.path()).context("UTF-8 working directory")?;
         let mut session = Session::new(
             ResolvedClientCapabilities::empty(),
             PositionEncoding::default(),
             vec![],
             InitializationOptions::default(),
-            Arc::new(TestSystem::default()),
+            Arc::new(OsSystem::new(working_directory)),
             ClientName::Other,
             true,
             false,

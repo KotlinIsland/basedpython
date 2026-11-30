@@ -3743,7 +3743,8 @@ class Outer:
                             let source = source_text(&self.db, edit.file());
                             let index = ruff_source_file::LineIndex::from_source_text(&source);
                             let location = index.line_column(edit.range().start(), &source);
-                            let path = edit.file().path(&self.db).as_str().to_string();
+                            // the same on every platform: windows joins a test's paths with `\`
+                            let path = edit.file().path(&self.db).as_str().replace('\\', "/");
                             (
                                 path.clone(),
                                 edit.range().start(),

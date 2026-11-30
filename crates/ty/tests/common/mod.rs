@@ -45,7 +45,10 @@ impl CliTest {
         let mut settings = insta::Settings::clone_current();
         settings.add_filter(&tempdir_filter(&project_dir), "<temp_dir>/");
         settings.add_filter(r"\bty\.exe\b", "ty");
-        settings.add_filter(r#"\\(\w\w|\s|\.|")"#, "/$1");
+        settings.add_filter(r"\bby\.exe\b", "by");
+        // a separator before a name of two letters or more, of one letter with an extension, as
+        // `src\x.by`, or before a space, a dot or a quote
+        settings.add_filter(r#"\\(\w\w|\w\.|\s|\.|")"#, "/$1");
         // 0.003s
         settings.add_filter(r"\d.\d\d\ds", "0.000s");
         settings.add_filter(

@@ -1269,9 +1269,11 @@ fn position(siblings: &[Node], kind: NodeKind, id: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Instant;
 
+    use lsp_types::Uri;
     use ruff_db::system::{SystemPath, SystemPathBuf};
     use ty_project::watch::{ChangeEvent, ChangedKind, CreatedKind, DeletedKind};
 
@@ -1482,7 +1484,10 @@ mod tests {
     /// collection cancelled pays what it owed
     #[test]
     fn the_news_a_request_is_owed_is_of_the_whole_project() {
-        let key = SystemPath::new("/p");
+        // a path of the project absolute on each platform, so it can be a file's uri
+        let root = if cfg!(windows) { "C:/p" } else { "/p" };
+        let key = SystemPath::new(root);
+        let test_b = format!("{root}/tests/test_b.py");
         let (sender, events) = crossbeam::channel::unbounded();
         let told = || -> Vec<Option<String>> {
             events
@@ -1501,7 +1506,7 @@ mod tests {
             let written: Written = serde_json::from_value(serde_json::json!({
                 "items": tests
                     .iter()
-                    .map(|test| serde_json::json!({"path": "/p/tests/test_b.py", "id": test, "name": test}))
+                    .map(|test| serde_json::json!({"path": test_b, "id": test, "name": test}))
                     .collect::<Vec<_>>(),
             }))
             .unwrap_or_else(|error| panic!("what `by collect-tests` writes: {error}"));
@@ -1519,7 +1524,8 @@ mod tests {
 
         // nothing owed: the one file whose tests changed
         run(found(&["test_b", "test_b2"]));
-        assert_eq!(told(), [Some("file:///p/tests/test_b.py".to_owned())]);
+        let uri = Uri::from_file_path(Path::new(&test_b)).expect("an absolute path");
+        assert_eq!(told(), [Some(uri.as_str().to_owned())]);
 
         // owed
         collections.schedule(key, Instant::now());

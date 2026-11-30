@@ -236,10 +236,12 @@ impl ResolvedSettings {
         }
     }
 
-    /// Construct settings with an absolute, normalized configuration path.
-    fn new_with_path(settings: Settings, path: PathBuf) -> Self {
-        debug_assert!(path.is_absolute());
-        debug_assert_eq!(path.as_os_str(), fs::normalize_path(&path).as_os_str());
+    /// Construct settings with an absolute, normalized configuration path, as `files` spells one.
+    fn new_with_path(settings: Settings, path: PathBuf, files: &dyn ConfigurationFiles) -> Self {
+        if files.is_host() {
+            debug_assert!(path.is_absolute());
+            debug_assert_eq!(path.as_os_str(), fs::normalize_path(&path).as_os_str());
+        }
         Self {
             settings,
             config_path: Some(path),
@@ -429,7 +431,11 @@ fn resolve_scoped_settings(
     let settings = transformer
         .transform(configuration)
         .into_settings(origin.project_root(pyproject, cwd))?;
-    Ok(ResolvedSettings::new_with_path(settings, config_path))
+    Ok(ResolvedSettings::new_with_path(
+        settings,
+        config_path,
+        files,
+    ))
 }
 
 /// Extract the [`Settings`] from a given `pyproject.toml` and process the
