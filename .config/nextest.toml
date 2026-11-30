@@ -34,8 +34,15 @@ fail-fast = false
 status-level = "skip"
 
 # Mark tests that take longer than 1s as slow.
-# Terminate after 60s as a stop-gap measure to terminate on deadlock.
-slow-timeout =  { period = "1s", terminate-after = 60 }
+# Terminate after 3 minutes as a stop-gap measure to terminate on deadlock.
+#
+# upstream terminates after 60s, on 16-core runners. the fork's runners are slower and their
+# speed varies by more than 2x between runs of the same code, so on them 60s was a coin toss
+# for every test that ran half a minute rather than a deadlock guard: on 2026-11-30 two runs of
+# one commit range timed out a different handful of tests each, the transpiler's template and
+# shadowed-name tests and the server's pytest collection tests among them, which ran 43-55s on
+# one runner and past 60s on another. 3 minutes still catches a deadlock
+slow-timeout =  { period = "1s", terminate-after = 180 }
 
 # Show slow jobs in the final summary
 final-status-level = "slow"
@@ -67,19 +74,6 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 [[profile.ci.overrides]]
 filter = 'test(mdtest::external/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
-
-# The linter corpus shards type-check every fixture ruff's linter owns, in an
-# unoptimized build. `f` alone is 611 files — every `flake8_*` directory — and
-# a single letter is as fine as the sharding gets, so it cannot be split down.
-# It measured 35s on a fast linux runner and 59.6s on windows against the 60s
-# cutoff, which made the cutoff a coin toss rather than a deadlock guard: it
-# fired on 2026-08-09 for a run whose *every* test was ~2x slower (631s of
-# tests on main, 1345s on the same commit range), not for anything the code did.
-# Same reasoning as the two above — the limit is a stop-gap for deadlock, and
-# 3 minutes still catches one.
-[[profile.ci.overrides]]
-filter = 'test(linter_no_panic)'
-slow-timeout = { period = "60s", terminate-after = 3 }
 
 # The native backend's stdlib corpus compiles a real module end to end — lowering it,
 # emitting C, and running the C compiler and linker over it — in an unoptimized build.
