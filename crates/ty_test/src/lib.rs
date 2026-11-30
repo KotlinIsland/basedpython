@@ -626,12 +626,30 @@ fn normalize_site_packages_paths(rendered: &str, python_version: PythonVersion) 
                 .replace(&unix_site_packages_path, "/<path-to-site-packages>/")
                 .replace("/Lib/site-packages/", "/<path-to-site-packages>/");
             normalized.push_str(&line);
+        } else if cfg!(windows) {
+            normalized.push_str(&with_test_paths_slashed(line));
         } else {
             normalized.push_str(line);
         }
     }
 
     normalized
+}
+
+/// `line` with each path of the test's file system it quotes, one rooted at `/`, written with `/`
+/// alone: on windows a path joined to one of them takes `\`, as `/src/lib/ns\b.py`
+fn with_test_paths_slashed(line: &str) -> String {
+    line.split('`')
+        .enumerate()
+        .map(|(index, part)| {
+            if index % 2 == 1 && part.starts_with('/') {
+                part.replace('\\', "/")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("`")
 }
 
 fn expand_site_packages_placeholder(
@@ -735,6 +753,16 @@ mod tests {
             err.to_string(),
             "Multiple sections with `[project]` dependencies in the same file are not allowed. \
              External dependencies must be specified in a single top-level configuration block."
+        );
+    }
+
+    #[test]
+    fn a_quoted_test_path_is_written_with_slashes() {
+        assert_eq!(
+            super::with_test_paths_slashed(
+                "info: `by check` resolves `ns.b` to `/src/lib/ns\\b.py`, not `a\\b`"
+            ),
+            "info: `by check` resolves `ns.b` to `/src/lib/ns/b.py`, not `a\\b`"
         );
     }
 }
