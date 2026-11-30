@@ -5565,14 +5565,18 @@ def installed():
     return INSTALLATION
 
 
-def privately_found(*names):
+def privately_found(*names, within=None):
     """The standard library's modules `names`, for by's own code alone: imported from the
     installation's directories, and left out of `sys.modules` with every module they
     imported, so the program imports each of them as it would were there no `by`, as the project's
     own module where the checker reads one of that name. Each is one that holds none of the
     process's state, which a second copy is no different from the first in, and `None` for one the
     installation has none of. Asked before the program runs, when every module `sys.modules` holds
-    is one python imported as it started, or the interpreter's own."""
+    is one python imported as it started, or the interpreter's own.
+
+    `within`, given, is called with the modules while they are still imported, when all of them
+    are found, and what it returns stands in their place: what it does may import more of them,
+    which imported later would be another copy that knows nothing of these."""
     saved = sys.path[:]
     before = set(sys.modules)
     sys.path[:] = installed()
@@ -5585,6 +5589,8 @@ def privately_found(*names):
                 modules.append(None)
             else:
                 modules.append(sys.modules[name])
+        if within is not None and None not in modules:
+            modules = within(*modules)
     finally:
         sys.path[:] = saved
         for name in set(sys.modules) - before:
@@ -5592,9 +5598,9 @@ def privately_found(*names):
     return tuple(modules)
 
 
-def privately(*names):
+def privately(*names, within=None):
     """`privately_found`, of modules by's code cannot do without."""
-    modules = privately_found(*names)
+    modules = privately_found(*names, within=within)
     missing = [name for name, module in zip(names, modules) if module is None]
     if missing:
         raise ImportError(
@@ -5613,8 +5619,44 @@ _LOCKING = None
 def _locking():
     global _LOCKING
     if _LOCKING is None:
-        _LOCKING = privately("ctypes", "ctypes.wintypes") if os.name == "nt" else privately("fcntl")
+        if os.name == "nt":
+            _LOCKING = privately("_ctypes", within=_lock_file_ex)
+        else:
+            _LOCKING = privately("fcntl")
     return _LOCKING
+
+
+def _lock_file_ex(_ctypes):
+    # `LockFileEx`, bound through `_ctypes` alone: `ctypes` imports `sysconfig`, and with it
+    # `threading` and `warnings`, whose private copies would be second copies of the process's state
+    class Pointer(_ctypes._SimpleCData):
+        _type_ = "P"
+
+    class Dword(_ctypes._SimpleCData):
+        _type_ = "L"
+
+    class Bool(_ctypes._SimpleCData):
+        _type_ = "i"
+
+    class Quad(_ctypes._SimpleCData):
+        _type_ = "Q"
+
+    # an `OVERLAPPED`, two pointer-sized integers, two `DWORD`s and a handle, all zero for a lock
+    # from the start of the file, held in quads so that it is aligned at least as its members are
+    class Overlapped(_ctypes.Array):
+        _type_ = Quad
+        _length_ = -(-(3 * _ctypes.sizeof(Pointer) + 2 * _ctypes.sizeof(Dword)) // 8)
+
+    class Kernel32:
+        _handle = _ctypes.LoadLibrary("kernel32")
+
+    class WinApi(_ctypes.CFuncPtr):
+        _flags_ = _ctypes.FUNCFLAG_STDCALL | _ctypes.FUNCFLAG_USE_LASTERROR
+        _restype_ = Bool
+
+    lock_file = WinApi(("LockFileEx", Kernel32))
+    lock_file.argtypes = [Pointer, Dword, Dword, Dword, Dword, Pointer]
+    return _ctypes, lock_file, Overlapped
 
 
 def _lock_shared(fd):
@@ -5626,32 +5668,12 @@ def _lock_shared(fd):
         return
     import msvcrt
 
-    ctypes, _ = _locking()
-    wintypes = ctypes.wintypes
-
-    class Overlapped(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    lock_file = ctypes.windll.kernel32.LockFileEx
-    lock_file.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(Overlapped),
-    ]
-    lock_file.restype = wintypes.BOOL
+    _ctypes, lock_file, Overlapped = _locking()
     if not lock_file(
-        msvcrt.get_osfhandle(fd), 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(Overlapped())
+        msvcrt.get_osfhandle(fd), 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, _ctypes.byref(Overlapped())
     ):
-        raise ctypes.WinError()
+        code = _ctypes.get_last_error()
+        raise OSError(None, _ctypes.FormatError(code).strip(), None, code)
 
 
 def _still_held():
