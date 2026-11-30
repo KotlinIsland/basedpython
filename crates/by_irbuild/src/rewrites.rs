@@ -72,6 +72,7 @@ mod helper {
     pub(super) const ONCE_BOUND: &str = "_soundness_once_bound";
     pub(super) const LOOP_BIND: &str = "_by_loop_bind";
     pub(super) const VARIANCE: &str = "_by_variance";
+    pub(super) const DATACLASS_SLOTS: &str = "_by_dataclass_slots";
 }
 
 /// what the python of each definition says of lowering it
@@ -538,9 +539,17 @@ impl Reading<'_> {
                 Modifier::Erased => continue,
                 Modifier::DataClass => {
                     let frozen = is_name(&decorator.expression, "frozen_data_class");
-                    written
-                        .next()
-                        .is_some_and(|written| is_data_class(&written.expression, frozen))
+                    // below 3.13 the slots of a class whose body can reach `__class__` are the
+                    // runtime's to add, over a dataclass that adds none
+                    match written.next() {
+                        Some(slots) if is_name(&slots.expression, helper::DATACLASS_SLOTS) => {
+                            written.next().is_some_and(|written| {
+                                is_data_class(&written.expression, frozen, false)
+                            })
+                        }
+                        Some(written) => is_data_class(&written.expression, frozen, true),
+                        None => false,
+                    }
                 }
                 Modifier::Apply(applied) => written
                     .next()
@@ -2089,12 +2098,19 @@ fn reads(expr: &Expr, decorator: &Decorator) -> bool {
         .is_some_and(|path| path.first() == Some(root) && path[1..] == attributes[..])
 }
 
-/// whether `expr` is the decorator a `data class`, or a `frozen` one, is written with
-fn is_data_class(expr: &Expr, frozen: bool) -> bool {
+/// whether `expr` is the decorator a `data class`, or a `frozen` one, is written with, where
+/// that decorator adds the class's slots or leaves them to `_by_dataclass_slots`
+fn is_data_class(expr: &Expr, frozen: bool, slots: bool) -> bool {
+    if !frozen && !slots && is_name(expr, "dataclass") {
+        return true;
+    }
     let Expr::Call(call) = expr else {
         return false;
     };
-    let mut expected = vec!["slots"];
+    let mut expected = Vec::new();
+    if slots {
+        expected.push("slots");
+    }
     if frozen {
         expected.push("frozen");
     }
@@ -2619,6 +2635,39 @@ def f():
             "class C:\n    def __add__(self, other: int) -> int: return other\n",
             "class C:\n    def __add__(self, other: int) -> int: return other\n",
         );
+    }
+
+    #[test]
+    fn a_data_class_is_read_with_the_slots_the_runtime_adds() {
+        // what the transpiler writes below 3.13 for a body that can reach `__class__`
+        for (source, python) in [
+            (
+                "data class C:\n    x: int\n",
+                "@_by_dataclass_slots\n@dataclass\nclass C:\n    x: int\n",
+            ),
+            (
+                "frozen data class C:\n    x: int\n",
+                "@_by_dataclass_slots\n@dataclass(frozen=True)\nclass C:\n    x: int\n",
+            ),
+        ] {
+            assert_eq!(
+                refused(source, Some(python)),
+                Vec::<String>::new(),
+                "{python}"
+            );
+        }
+        for python in [
+            "@_by_dataclass_slots\n@dataclass(frozen=True)\nclass C:\n    x: int\n",
+            "@_by_dataclass_slots\n@dataclass(slots=True)\nclass C:\n    x: int\n",
+            "@_by_dataclass_slots\nclass C:\n    x: int\n",
+            "@dataclass\nclass C:\n    x: int\n",
+        ] {
+            assert_eq!(
+                refused("data class C:\n    x: int\n", Some(python)).len(),
+                1,
+                "{python}"
+            );
+        }
     }
 
     #[test]

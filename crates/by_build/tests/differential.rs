@@ -54403,6 +54403,10 @@ def again(c):
 
 #[test]
 fn a_python_class_over_a_subscripted_base_leaves_the_base_interpreted() {
+    // the source is python 3.12's: a class with type parameters is new there
+    if environment().is_some_and(|(_, toolchain)| !supports(&toolchain, (3, 12))) {
+        return;
+    }
     let Some(compiled) = agree_python_built_leaving(
         "basesubscriptpy",
         "\
@@ -54863,6 +54867,13 @@ def held(x: object) -> bool:
     ) else {
         return;
     };
+    // below 3.13 a module whose lazy import failed is still named for the class the lazy
+    // loader gave it
+    let module = if environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 13))) {
+        "module 'held'"
+    } else {
+        "'_LazyModule' object"
+    };
     project.agree(
         "\
 import m
@@ -54871,11 +54882,13 @@ print(tried(m.held, 1))
 sys.ready = True
 print(tried(m.held, 1))
 ",
-        "\
+        &format!(
+            "\
 held runs False
 RuntimeError: not yet
-AttributeError: module 'held' has no attribute 'Thing'
-AttributeError: module 'held' has no attribute 'Thing'",
+AttributeError: {module} has no attribute 'Thing'
+AttributeError: {module} has no attribute 'Thing'"
+        ),
     );
 }
 
