@@ -1763,16 +1763,23 @@ imported from, and for a file that resolution would never reach
 
 `by run pytest` reports to an IDE's test runner when `BY_TEST_REPORTER=teamcity`
 is set: the pytest plugin `by run` puts beside its runner writes the run to standard
-output as TeamCity service messages, alongside pytest's own output, which is left
-as the arguments ask for. what it writes:
+output as TeamCity service messages. each test's report is in its messages, and
+pytest's own output keeps what is of no test: its header, the warnings summary of the
+warnings no test raised, and the counts. no line of a test as it runs, with `-v` or
+without, no section of a failure, error or captured output, and no short summary. a
+plugin's own `pytest_runtest_logreport` that asks `pytest_report_teststatus` of a report is
+answered no letter and no word, as pytest's line of the test is. each message is on a
+line of its own, after a line break where pytest left a line open, as `--setup-show`
+does. what it writes:
 
 - `enteredTheMatrix` as the session starts, so a client knows the plugin is
     reporting before the first test, and `testCount` with how many tests were
     collected
 - a file that failed to collect, a test module whose import raised, as a test of
     its own at the top level, named by its file: `testStarted`, `testFailed` with the
-    error's line as `message` and the whole report as `details`, and `testFinished`;
-    a file skipped as a whole has `testIgnored` instead
+    error's line as `message`, the whole report as `details`, and `error='true'` and
+    `outcome='error'`, as pytest counts it an error, and `testFinished`; a file skipped
+    as a whole has `testIgnored` instead
 - for each test, the suites it is in: its file, named by the project file it was
     transpiled from or copied out of relative to the project, `tests/test_calc.by`,
     and each class it is collected under, `TestGroup`, each opened before the first
@@ -1781,23 +1788,48 @@ as the arguments ask for. what it writes:
     `test_add[1-2]`, its node id as `metainfo`, `tests/test_calc.py::test_sum`, which
     is what pytest is given to run it again, and `captureStandardOutput` `false`
     while pytest captures its output, which follows as `testStdOut` and
-    `testStdErr`
+    `testStdErr`. every other section pytest captured of the test follows as
+    `testStdErr` under pytest's title of it, `----- Captured log call -----` and the
+    records logged as the test ran, and the warnings it raised under
+    `----- warnings -----`, each as pytest writes it. each section is sent once, when a
+    plugin runs the test again too. with `log_cli`, the live log of a test that runs in
+    the pytest `by run` starts is sent with it as each record is logged, under
+    `----- live log call -----` and pytest's title of each other phase, and the captured
+    log of a phase is left out when the live log sent every record of it. a warning of a
+    test the run stopped in is left to the warnings summary
 - `testFailed` when any of its setup, call or teardown failed: the error's line as
-    `message`, prefixed `error at setup:` or `error at teardown:` for those, and
-    pytest's report of the failure as `details`, every frame at its `.by` line. when
-    the failure is an assertion that failed comparing two values with `==`, and that
+    `message`, and pytest's report of the failure as `details`, every frame at its `.by`
+    line. a test whose setup or teardown failed, and whose call did not fail first, is
+    an error: its `message` is prefixed `error at setup:` or `error at teardown:`, and
+    it carries `error='true'` and `outcome='error'`. a test whose call failed and whose
+    teardown then failed too is its call's failure, with the teardown's report after
+    it in `details`, under `_____ ERROR at teardown of test_x _____`. a test that
+    passed where `xfail(strict=True)` expected it to fail has failed, with
+    `XPASS(strict)` and the reason as `message`, and `outcome='xpassed'`. when the
+    failure is an assertion that failed comparing two values with `==`, and that
     comparison is the one it made, it carries `type='comparisonFailure'`, `actual`,
     the left side, and `expected`, the right side, each a string as it is and
     anything else as `pprint` writes it. `assert a == b or c == d` carries neither
 - `testIgnored` for a test skipped, with the reason, or failing as expected, with
-    `expected failure:` and the reason, then `testFinished` with its `duration` in
-    milliseconds
+    `expected failure:` and the reason, and `outcome='xfailed'`
+- `testFinished` with its `duration` in milliseconds, and `outcome='xpassed'` for a
+    test that passed where `xfail` expected it to fail
+
+each subtest, of pytest's `subtests` fixture, of unittest's `subTest` or of
+pytest-subtests, is a test of its own in its test: `testStarted` with `subtest='true'`,
+named as pytest heads its report, `test_sub [item] (i=1)`, with its test as
+`parentNodeId` and its test's `locationHint`, and no `metainfo`, as it is run by running
+its test. its output, its result and its `testFinished` follow as a test's do. a test a
+subtest of which failed has failed, with `testFailed` and `contains 1 failed subtest` as
+its `message`, as pytest 9 fails one of its `subtests` fixture: by fails it whichever runs
+its subtests, though pytest-subtests and pytest's `subTest` of a unittest test pass it
 
 `enteredTheMatrix` and `testCount` aside, each message has a `nodeId`, the id of the one
 suite or test it is about, and the message that starts a suite or a test has a
-`parentNodeId`, the id of the suite it is in, `0` at the top level. an id is the pytest
-node id, followed by `#2`, `#3` and so on when an earlier suite or test of the run had that
-id, as the second of two tests named alike has
+`parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test for a
+subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
+suite or test of the run had that id, as the second of two tests named alike has. a
+subtest's id is its test's, followed by `[sub]` and its place among its test's subtests
 
 a test that a plugin runs again before pytest moves on to the next, as
 pytest-rerunfailures does, is reported once. a suite is finished once every test collected

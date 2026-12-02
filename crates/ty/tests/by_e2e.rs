@@ -6645,8 +6645,8 @@ impl ServiceMessage {
 }
 
 /// the messages a run wrote, having checked what an IDE builds a tree by: each message of a test or
-/// a suite has its name and id, each id is started once, in what is open, and what is finished was
-/// open with nothing open in it
+/// a suite has its name and id, each id is started once, in what is open, a test in a suite and a
+/// subtest in its test, and what is finished was open with nothing open in it
 fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
     let messages: Vec<ServiceMessage> = stdout
         .split("##teamcity[")
@@ -6709,9 +6709,14 @@ fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
         if message.kind.ends_with("Started") {
             let parent = message.get("parentNodeId").unwrap_or_default();
             assert!(seen.insert(id), "{id} started again:\n{stdout}");
+            // a subtest is in its test, and anything else in a suite
+            let in_suite = message.get("subtest") != Some("true");
             assert!(
-                parent == "0" || open.get(parent).is_some_and(|(_, suite)| *suite),
-                "{id} started in {parent}, which is no open suite:\n{stdout}"
+                (parent == "0" && in_suite)
+                    || open
+                        .get(parent)
+                        .is_some_and(|(_, suite)| *suite == in_suite),
+                "{id} started in {parent}, which is not open, or not what it can be in:\n{stdout}"
             );
             open.insert(id, (parent, message.kind == "testSuiteStarted"));
         } else {
@@ -6788,6 +6793,478 @@ fn run_in_place_pytest_reports_teamcity_messages() {
         (failed.get("actual"), failed.get("expected")),
         (Some("3"), Some("4"))
     );
+}
+
+/// the arguments of a reported run of `files`: with and without `-v`, in the pytest `by run`
+/// starts and, where pytest-xdist can be imported, in two of its workers
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn reported_runs<'a>(python: &str, files: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut runs = vec![];
+    let workers: &[&[&str]] = if imports(python, "xdist") {
+        &[&[], &["-n", "2"]]
+    } else {
+        eprintln!("skipping the workers: {python} cannot import xdist");
+        &[&[]]
+    };
+    for verbose in [&[][..], &["-v"]] {
+        for workers in workers {
+            let mut run = vec!["-p", "no:cacheprovider"];
+            run.extend(verbose.iter().chain(workers.iter()).chain(files));
+            runs.push(run);
+        }
+    }
+    runs
+}
+
+/// a test whose fixture failed is sent as an error, one expected to fail is sent as what pytest
+/// counts it as, and a test that failed and then failed tearing down is sent as its failure, with
+/// what it raised tearing down after it
+#[test]
+fn run_in_place_pytest_reports_each_outcome_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_outcomes.py"),
+        "import pytest\n\n\n\
+         @pytest.fixture\ndef broken():\n    raise RuntimeError(\"db down\")\n\n\n\
+         @pytest.fixture\ndef cleanup():\n    yield\n    raise OSError(\"cleanup failed\")\n\n\n\
+         def test_setup_error(broken):\n    pass\n\n\n\
+         def test_teardown_error(cleanup):\n    pass\n\n\n\
+         def test_both(cleanup):\n    assert 1 == 2\n\n\n\
+         @pytest.mark.xfail(reason=\"known bug\")\ndef test_xfail():\n    assert 1 == 2\n\n\n\
+         @pytest.mark.xfail(reason=\"flaky\")\ndef test_xpass():\n    pass\n\n\n\
+         @pytest.mark.xfail(reason=\"fixed\", strict=True)\ndef test_strict():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_uncollectable.py"),
+        "import a_module_there_is_none_of\n",
+    )
+    .unwrap();
+    let test = |name: &str| format!("tests/test_outcomes.py::{name}");
+
+    for args in reported_runs(
+        &python,
+        &[
+            "--continue-on-collection-errors",
+            "tests/test_outcomes.py",
+            "tests/test_uncollectable.py",
+        ],
+    ) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (id, message) in [
+            (
+                test("test_setup_error"),
+                "error at setup: RuntimeError: db down",
+            ),
+            (
+                test("test_teardown_error"),
+                "error at teardown: OSError: cleanup failed",
+            ),
+            // the last line of what pytest wrote of it
+            (
+                "tests/test_uncollectable.py".to_owned(),
+                "E   ModuleNotFoundError: No module named 'a_module_there_is_none_of'",
+            ),
+        ] {
+            let failed = message_of(&messages, "testFailed", &id);
+            assert_eq!(
+                (
+                    failed.get("message"),
+                    failed.get("error"),
+                    failed.get("outcome")
+                ),
+                (Some(message), Some("true"), Some("error")),
+                "{args:?}: {stdout}"
+            );
+        }
+        // one failure, the call's, and the error of the teardown after it under pytest's heading
+        let both = message_of(&messages, "testFailed", &test("test_both"));
+        assert_eq!(
+            (
+                both.get("message"),
+                both.get("error"),
+                both.get("outcome"),
+                both.get("actual"),
+                both.get("expected")
+            ),
+            (Some("assert 1 == 2"), None, None, Some("1"), Some("2")),
+            "{args:?}: {stdout}"
+        );
+        let details = both.get("details").unwrap_or_default();
+        let (call, teardown) = details
+            .split_once("\n\n_____ ERROR at teardown of test_both _____\n\n")
+            .unwrap_or_else(|| panic!("{args:?}: no teardown heading in {details:?}"));
+        assert!(
+            call.contains("assert 1 == 2") && teardown.contains("OSError: cleanup failed"),
+            "{args:?}: {details}"
+        );
+        assert_eq!(
+            ids(&messages, "testFailed")
+                .iter()
+                .filter(|id| id.ends_with("test_both"))
+                .count(),
+            1,
+            "{args:?}: {stdout}"
+        );
+        let xfail = message_of(&messages, "testIgnored", &test("test_xfail"));
+        assert_eq!(
+            (xfail.get("message"), xfail.get("outcome")),
+            (Some("expected failure: known bug"), Some("xfailed")),
+            "{args:?}: {stdout}"
+        );
+        let xpass = message_of(&messages, "testFinished", &test("test_xpass"));
+        assert_eq!(xpass.get("outcome"), Some("xpassed"), "{args:?}: {stdout}");
+        for kind in ["testFailed", "testIgnored", "testStdOut"] {
+            assert!(
+                !ids(&messages, kind).contains(&&*test("test_xpass")),
+                "{args:?}: {stdout}"
+            );
+        }
+        let strict = message_of(&messages, "testFailed", &test("test_strict"));
+        assert_eq!(
+            (
+                strict.get("message"),
+                strict.get("error"),
+                strict.get("outcome")
+            ),
+            (Some("XPASS(strict) fixed"), None, Some("xpassed")),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// what a run wrote outside its messages, having checked that none of it was written while a test
+/// was running, which would be the test's output, and that each message is on a line of its own
+fn root_output(stdout: &str, args: &[&str]) -> String {
+    let mut running = 0usize;
+    let mut root = String::new();
+    for line in stdout.lines() {
+        if let Some(message) = line.strip_prefix("##teamcity[") {
+            if message.starts_with("testStarted ") {
+                running += 1;
+            } else if message.starts_with("testFinished ") {
+                running -= 1;
+            }
+        } else {
+            assert!(
+                running == 0 && !line.contains("##teamcity["),
+                "{args:?}: {line:?} in a test's output, or before a message:\n{stdout}"
+            );
+            root.push_str(line);
+            root.push('\n');
+        }
+    }
+    root
+}
+
+/// what pytest captured of a test, other than its output, and the warnings it raised, are sent with
+/// it, each under pytest's heading of it, and pytest's terminal report is left with what is of no
+/// test: its header, the warnings of none, and the counts. nothing pytest writes is in a test's
+/// output, with `-v` or without
+#[test]
+fn run_in_place_pytest_leaves_each_test_s_report_to_its_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_output.py"),
+        "import logging\nimport warnings\n\nwarnings.warn(\"at import\", UserWarning)\n\n\n\
+         def test_logs():\n    logging.getLogger(\"app\").warning(\"cache miss\")\n    assert 1 == 2\n\n\n\
+         def test_warns():\n    warnings.warn(\"deprecated thing\", DeprecationWarning)\n",
+    )
+    .unwrap();
+    let test = |name: &str| format!("tests/test_output.py::{name}");
+
+    for args in reported_runs(&python, &["tests/test_output.py"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let logged = message_of(&messages, "testStdErr", &test("test_logs"));
+        assert_eq!(
+            logged.get("out"),
+            Some("----- Captured log call -----\nWARNING  app:test_output.py:8 cache miss\n"),
+            "{args:?}: {stdout}"
+        );
+        let warned = message_of(&messages, "testStdErr", &test("test_warns"))
+            .get("out")
+            .unwrap_or_default();
+        assert!(
+            warned.starts_with("----- warnings -----\n")
+                && warned.contains("DeprecationWarning: deprecated thing\n"),
+            "{args:?}: {stdout}"
+        );
+
+        let root = root_output(&stdout, &args);
+        for reported in [
+            "test session starts",
+            "warnings summary",
+            "UserWarning: at import",
+            "1 failed, 1 passed, ",
+        ] {
+            assert!(
+                root.contains(reported),
+                "{args:?}: no {reported:?} in:\n{root}"
+            );
+        }
+        for of_a_test in [
+            "FAILURES",
+            "short test summary info",
+            "cache miss",
+            "deprecated thing",
+            "PASSED",
+            "test_output.py::test_",
+        ] {
+            assert!(
+                !root.contains(of_a_test),
+                "{args:?}: {of_a_test:?} in:\n{root}"
+            );
+        }
+    }
+}
+
+/// a subtest, of pytest's `subtests` or of unittest's `subTest`, is a test of its own in its
+/// test, at its test's line, named as pytest names it, and a test a subtest of which failed has
+/// failed, as pytest 9 fails it, whichever ran its subtests
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // pytest's own, from pytest 9, or pytest-subtests'
+    if !imports(&python, "_pytest.subtests") && !imports(&python, "pytest_subtests") {
+        eprintln!("skipping: {python} has no subtests");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_sub.py"),
+        "def test_sub(subtests):\n    for i in range(3):\n        with subtests.test(msg=\"item\", i=i):\n            print(\"in\", i)\n            assert i != 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_unit_sub.py"),
+        "import unittest\n\n\nclass TestUnit(unittest.TestCase):\n    def test_sub(self):\n        for i in range(2):\n            with self.subTest(i=i):\n                self.assertNotEqual(i, 1)\n",
+    )
+    .unwrap();
+    let parent = "tests/test_sub.py::test_sub";
+    let unit = "tests/test_unit_sub.py::TestUnit::test_sub";
+    let subtests_of = |messages: &[ServiceMessage], parent: &str| -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| {
+                message.kind == "testStarted" && message.get("parentNodeId") == Some(parent)
+            })
+            .filter_map(|message| message.get("nodeId").map(str::to_owned))
+            .collect()
+    };
+
+    for args in reported_runs(&python, &["tests/test_sub.py", "tests/test_unit_sub.py"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let location = message_of(&messages, "testStarted", parent).get("locationHint");
+        let subtests: Vec<&ServiceMessage> = messages
+            .iter()
+            .filter(|message| {
+                message.kind == "testStarted" && message.get("parentNodeId") == Some(parent)
+            })
+            .collect();
+        assert_eq!(subtests.len(), 3, "{args:?}: {stdout}");
+        for (index, subtest) in subtests.iter().enumerate() {
+            assert_eq!(
+                (
+                    subtest.get("subtest"),
+                    subtest.get("parentNodeId"),
+                    subtest.get("locationHint"),
+                    subtest.get("metainfo")
+                ),
+                (Some("true"), Some(parent), location, None),
+                "{args:?}: {stdout}"
+            );
+            let name = subtest.get("name").unwrap_or_default();
+            // a pytest-xdist worker sends what a subtest is given written as python writes it
+            assert!(
+                name == format!("test_sub [item] (i={index})")
+                    || name == format!("test_sub [item] (i='{index}')"),
+                "{args:?}: {name}"
+            );
+            let id = subtest.get("nodeId").unwrap_or_default();
+            let said = message_of(&messages, "testStdOut", id);
+            assert_eq!(
+                said.get("out"),
+                Some(&*format!("in {index}\n")),
+                "{args:?}: {stdout}"
+            );
+            assert_eq!(
+                ids(&messages, "testFailed").contains(&id),
+                index == 1,
+                "{args:?}: {stdout}"
+            );
+        }
+        let failed = subtests[1].get("nodeId").unwrap_or_default();
+        assert_eq!(
+            message_of(&messages, "testFailed", failed).get("message"),
+            Some("assert 1 != 1"),
+            "{args:?}: {stdout}"
+        );
+        let unit_subtests = subtests_of(&messages, unit);
+        assert_eq!(unit_subtests.len(), 2, "{args:?}: {stdout}");
+        for (index, id) in unit_subtests.iter().enumerate() {
+            let started = message_of(&messages, "testStarted", id);
+            assert_eq!(started.get("subtest"), Some("true"), "{args:?}: {stdout}");
+            assert_eq!(
+                ids(&messages, "testFailed").contains(&id.as_str()),
+                index == 1,
+                "{args:?}: {stdout}"
+            );
+        }
+        for test in [parent, unit] {
+            let failed = message_of(&messages, "testFailed", test);
+            assert_eq!(
+                (failed.get("message"), failed.get("details")),
+                (
+                    Some("contains 1 failed subtest"),
+                    Some("contains 1 failed subtest")
+                ),
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+}
+
+/// a warning of a test the run stopped in, which is not sent, is left to pytest's warnings summary
+#[test]
+fn run_in_place_pytest_leaves_the_warnings_of_a_stopped_test_to_pytest_s_report() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_stopped.py"),
+        "import warnings\n\nimport pytest\n\n\n\
+         def test_a():\n    warnings.warn(\"before exit\")\n\n\n\
+         def test_b():\n    warnings.warn(\"in exit test\")\n    pytest.exit(\"stop now\")\n",
+    )
+    .unwrap();
+
+    for verbose in [&[][..], &["-v"]] {
+        let mut args = vec!["-p", "no:cacheprovider"];
+        args.extend(verbose);
+        args.push("tests/test_stopped.py");
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(2), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let warned = message_of(&messages, "testStdErr", "tests/test_stopped.py::test_a")
+            .get("out")
+            .unwrap_or_default();
+        assert!(
+            warned.contains("UserWarning: before exit\n"),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            !ids(&messages, "testFinished").contains(&"tests/test_stopped.py::test_b"),
+            "{args:?}: {stdout}"
+        );
+        // the test the run stopped in is left running, so what pytest writes after it is not
+        // checked to be outside a test
+        let root: Vec<&str> = stdout
+            .lines()
+            .filter(|line| !line.starts_with("##teamcity["))
+            .collect();
+        let root = root.join("\n");
+        assert!(
+            root.contains("UserWarning: in exit test") && !root.contains("before exit"),
+            "{args:?}: {root}"
+        );
+    }
+}
+
+/// with `log_cli`, the live log of a test is sent with it as each record is logged, under pytest's
+/// title of the phase, and pytest's captured log of the phase, which holds the same records, is not
+/// sent again. a pytest-xdist worker writes no live log, and its test's captured log is sent
+#[test]
+fn run_in_place_pytest_sends_the_live_log_with_its_test() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_live.py"),
+        "import logging\n\n\ndef test_logs():\n    logging.getLogger(\"app\").warning(\"cache miss\")\n",
+    )
+    .unwrap();
+    let record = "WARNING  app:test_live.py:5 cache miss\n";
+
+    for mut args in reported_runs(&python, &["tests/test_live.py"]) {
+        args.extend(["-o", "log_cli=true"]);
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(0), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let logged: Vec<&str> = messages
+            .iter()
+            .filter(|message| {
+                message.kind == "testStdErr"
+                    && message.get("nodeId") == Some("tests/test_live.py::test_logs")
+            })
+            .filter_map(|message| message.get("out"))
+            .collect();
+        let section = if args.contains(&"-n") {
+            "----- Captured log call -----\n"
+        } else {
+            "----- live log call -----\n"
+        };
+        assert_eq!(logged, [format!("{section}{record}")], "{args:?}: {stdout}");
+        let root = root_output(&stdout, &args);
+        assert!(!root.contains("cache miss"), "{args:?}: {root}");
+    }
 }
 
 /// a run is reported by the pytest it was asked of, and a run a test starts is not asked to be: what

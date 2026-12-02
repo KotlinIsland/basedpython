@@ -3140,8 +3140,11 @@ if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
 
 from _pytest.assertion.rewrite import AssertionRewritingHook, assertstate_key, rewrite_asserts
 from _pytest.doctest import DoctestModule
+from _pytest.logging import _LiveLoggingStreamHandler
 from _pytest.pathlib import absolutepath
 from _pytest.python import path_matches_patterns
+from _pytest.skipping import xfailed_key
+from _pytest.warnings import warning_record_to_str
 
 import _pytest._code
 import _pytest.config
@@ -3636,6 +3639,7 @@ def pytest_configure(config):
     names = _Names(config)
     comparisons = _Comparisons()
     config.pluginmanager.register(comparisons, "_by_comparisons")
+    config.pluginmanager.register(_StrictXPasses(), "_by_strict_xpasses")
     # a pytest-xdist worker sends its reports to the pytest that started it, which writes
     # the messages: it is the one whose output the IDE reads
     if worker is not None:
@@ -3857,6 +3861,30 @@ class _Comparisons:
         return None
 
 
+class _StrictXPasses:
+    """Puts on the report of a test that passed where `xfail(strict=True)` expected it to fail the
+    reason it was expected to, which pytest writes into the failure it reports in its place."""
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        # pytest's own `pytest_runtest_makereport` of `xfail`, where it fails such a test
+        xfailed = item.stash.get(xfailed_key, None)
+        if (
+            report is not None
+            and report.failed
+            and xfailed is not None
+            and xfailed.strict
+            and call.when == "call"
+            and call.excinfo is None
+            and not item.config.option.runxfail
+        ):
+            # a report of a plugin's own need not take it
+            with contextlib.suppress(AttributeError):
+                report.by_strict_xpass = xfailed.reason
+        return report
+
+
 class _Described:
     """Puts on each report a pytest-xdist worker sends what the pytest that started it says of
     the test, which is known there by its node id alone."""
@@ -3946,6 +3974,10 @@ class _TeamCity:
 
     A failing `==` is reported with what each side was, `actual` the left and
     `expected` the right, as PyCharm reports python's.
+
+    A test's own output is sent with it: what it wrote, each other section pytest captured of it,
+    under its title, and the warnings it raised. pytest's terminal report is left with what is of
+    no test: its header, the warnings of none, and the counts.
     """
 
     def __init__(self, config, names, comparisons):
@@ -3982,6 +4014,13 @@ class _TeamCity:
         self._ids = _by_teamcity.Ids()
         # what the run is asked to be reported by, while it runs
         self._taken = None
+        # the warnings sent with a test, by its node id and pytest's text of each
+        self._warned = collections.Counter()
+        # pytest's logging plugin, when its live log of the test this process runs is sent with
+        # the test, and the phase it is logging
+        self._logging = None
+        self._live_when = None
+        self._live_shown = False
 
     def _message(self, kind, **attributes):
         # a plugin that runs tests in processes forked from this one reports them here
@@ -3996,8 +4035,14 @@ class _TeamCity:
             with self._capture.global_and_fixture_disabled():
                 self._write(text)
 
-    @staticmethod
-    def _write(text):
+    def _write(self, text):
+        # a message is a line of its own, and pytest's terminal can have left one open, as
+        # `--setup-show` does
+        if self._config.pluginmanager.get_plugin("terminalreporter") is not None:
+            terminal = self._config.get_terminal_writer()
+            if terminal.width_of_current_line:
+                terminal.line()
+                terminal.flush()
         try:
             sys.stdout.write(text)
         except UnicodeEncodeError:
@@ -4006,10 +4051,71 @@ class _TeamCity:
 
     def pytest_sessionstart(self, session):
         self._taken = _by_teamcity.taken()
+        plugins = self._config.pluginmanager
+        terminal = plugins.get_plugin("terminalreporter")
+        if terminal is not None:
+            _leave_the_tests(terminal, self._warned)
+            plugins.register(_NoTestLines(), "_by_no_test_lines")
+        logging = plugins.get_plugin("logging-plugin")
+        if isinstance(getattr(logging, "log_cli_handler", None), _LiveLoggingStreamHandler):
+            self._send_the_live_log(logging)
         self._message("enteredTheMatrix")
 
     def pytest_unconfigure(self, config):
         _by_teamcity.put_back(self._taken)
+
+    def _send_the_live_log(self, logging):
+        # pytest's live log writes each record as it is logged, while the test runs: of a test this
+        # process runs, it is sent with the test, under pytest's title of each phase it logs in
+        self._logging = logging
+        handler = logging.log_cli_handler
+        set_when, emit = handler.set_when, handler.emit
+
+        def logging_in(when):
+            set_when(when)
+            self._live_when, self._live_shown = when, False
+
+        def write(record):
+            test = self._held
+            if test is None:
+                return emit(record)
+            try:
+                text = handler.format(record) + handler.terminator
+            except Exception:
+                handler.handleError(record)
+                return None
+            if self._live_when and not self._live_shown:
+                self._live_shown = True
+                text = f"----- live log {self._live_when} -----\n" + text
+            test["live"][id(record)] = record
+            self._message("testStdErr", **test["names"], out=text)
+            return None
+
+        handler.set_when, handler.emit = logging_in, write
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        # whether every record pytest captured of the phase was sent as the live log, by the
+        # report of the phase, which the test keeps
+        test = self._held
+        if self._logging is not None and test is not None and test["item"] is item:
+            captured = self._logging.report_handler.records
+            sent = all(id(record) in test["live"] for record in captured)
+            test["logged"][id(report)] = sent
+        return report
+
+    def pytest_warning_recorded(self, warning_message, when, nodeid, location):
+        # a warning raised in no test, or in a test that cannot be told from another running under
+        # its node id, is left to pytest's report
+        if when != "runtest" or not nodeid:
+            return
+        running = [*self._running.values()]
+        if self._held is not None:
+            running.append(self._held)
+        of = [test for test in running if test["nodeid"] == nodeid]
+        if len(of) == 1:
+            of[0]["warnings"].append(warning_record_to_str(warning_message))
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_configure_node(self, node):
@@ -4032,12 +4138,14 @@ class _TeamCity:
             locationHint=_by_teamcity.location(path),
         )
         if report.failed:
+            # pytest counts a file that failed to collect as an error
             self._message(
                 "testFailed",
                 name=name,
                 nodeId=node,
                 message=_crash(report),
                 details=str(report.longrepr),
+                **_ERROR,
             )
         else:
             self._message("testIgnored", name=name, nodeId=node, message=_skip_reason(report))
@@ -4112,8 +4220,15 @@ class _TeamCity:
             "index": index,
             "id": test["id"],
             "names": names,
+            "location": test["location"],
             "suites": [suite for suite, _, _ in test["suites"]],
             "phases": [],
+            "warnings": [],
+            "subtests": 0,
+            # the records of its live log sent with it, by their ids, and whether the captured
+            # records of each phase were all among them, by the id of the phase's report
+            "live": {},
+            "logged": {},
             "item": None,
             # whether pytest said it has finished, and whether its worker died in it
             "said": False,
@@ -4234,44 +4349,47 @@ class _TeamCity:
 
     def _finish(self, test):
         names, phases = test["names"], test["phases"]
+        own = []
+        failed_subtests = 0
         for report in phases:
-            for title, content in report.sections:
-                if not content or not title.endswith(" " + report.when):
-                    continue
-                if "stdout" in title:
-                    self._message("testStdOut", **names, out=content)
-                elif "stderr" in title:
-                    self._message("testStdErr", **names, out=content)
-        failed = [report for report in phases if report.failed]
-        skipped = [report for report in phases if report.skipped]
+            previous = own[-1] if own else None
+            if _is_subtest(report):
+                failed_subtests += report.failed
+                self._subtest(test, report, previous)
+            else:
+                own.append(report)
+                logged = test["logged"].get(id(report), False)
+                self._output(names, report, previous, logged)
+        if test["warnings"]:
+            warnings = _section("warnings", "".join(test["warnings"]))
+            self._message("testStdErr", **names, out=warnings)
+            # what was sent with the test is left out of pytest's warnings summary
+            for text in test["warnings"]:
+                self._warned[test["nodeid"], text] += 1
+        failed = [report for report in own if report.failed]
+        skipped = [report for report in own if report.skipped]
+        finished = {}
         if failed:
-            first = failed[0]
-            comparison = self._comparisons.of(first, test["item"])
-            message = _crash(first)
-            if first.when in ("setup", "teardown"):
-                message = f"error at {first.when}: {message}"
-            attributes = {}
-            if comparison is not None:
-                actual, expected = comparison
-                attributes = {"type": "comparisonFailure", "expected": expected, "actual": actual}
-            self._message(
-                "testFailed",
-                **names,
-                message=message,
-                details="\n\n".join(str(report.longrepr) for report in failed),
-                **attributes,
-            )
+            self._failed(names, failed, test["item"])
         elif test["died"]:
             self._message("testFailed", **names, message="the worker running it died", details="")
         elif skipped:
-            self._message("testIgnored", **names, message=_skip_reason(skipped[0]))
-        elif not phases:
+            self._ignored(names, skipped[0])
+        elif not own:
             self._message("testIgnored", **names, message="nothing was reported of it")
-        duration = sum(report.duration for report in phases)
-        self._message("testFinished", **names, duration=str(int(duration * 1000)))
+        elif failed_subtests:
+            # a test a subtest of which failed has failed, as pytest 9 fails it, whichever
+            # subtests ran: pytest-subtests and pytest's own `unittest` subtests pass it
+            s = "s" if failed_subtests > 1 else ""
+            message = f"contains {failed_subtests} failed subtest{s}"
+            self._message("testFailed", **names, message=message, details=message)
+        elif any(_xfailed(report) for report in own):
+            finished = _XPASSED
+        duration = sum(report.duration for report in own)
+        self._message("testFinished", **names, duration=str(int(duration * 1000)), **finished)
         for report in phases:
             # pytest keeps each report to the end of the run
-            for said in ("by_comparison", "by_test", "by_tests"):
+            for said in ("by_comparison", "by_strict_xpass", "by_test", "by_tests"):
                 getattr(report, "__dict__", {}).pop(said, None)
         self._starting.pop(test["nodeid"], None)
         self._done[test["id"]] += 1
@@ -4287,6 +4405,86 @@ class _TeamCity:
             if not left:
                 self._close_suite(suite)
 
+    def _output(self, names, report, previous, logged=False):
+        # what was captured of a test, each section once: a report holds every section the
+        # reports of the test before it held, `previous` the last of them, which a plugin that runs
+        # the test again keeps too. pytest's log of a phase the live log sent every record of is
+        # not sent again
+        before = collections.Counter(map(tuple, previous.sections if previous else ()))
+        for title, content in map(tuple, report.sections):
+            if before[title, content] > 0:
+                before[title, content] -= 1
+                continue
+            if not content or (logged and title.startswith("Captured log")):
+                continue
+            if "stdout" in title:
+                self._message("testStdOut", **names, out=content)
+            elif "stderr" in title:
+                self._message("testStdErr", **names, out=content)
+            else:
+                self._message("testStdErr", **names, out=_section(title, content))
+
+    def _failed(self, names, failed, item):
+        # one failure is sent of a test, the first of its phases that failed, with what the others
+        # raised after it under pytest's own heading of each
+        first = failed[0]
+        comparison = self._comparisons.of(first, item)
+        message = _crash(first)
+        compared = {}
+        if comparison is not None:
+            actual, expected = comparison
+            compared = {"type": "comparisonFailure", "expected": expected, "actual": actual}
+        outcome = {}
+        strict = getattr(first, "by_strict_xpass", None)
+        if strict is not None:
+            message = f"XPASS(strict) {strict}" if strict else "XPASS(strict)"
+            outcome = _XPASSED
+        elif first.when in _ERRING:
+            message = f"error at {first.when}: {message}"
+            outcome = _ERROR
+        details = [str(first.longrepr)]
+        for report in failed[1:]:
+            if report.when in _ERRING:
+                details.append(f"_____ ERROR at {report.when} of {_head_line(report)} _____")
+            details.append(str(report.longrepr))
+        self._message(
+            "testFailed",
+            **names,
+            message=message,
+            details="\n\n".join(details),
+            **compared,
+            **outcome,
+        )
+
+    def _ignored(self, names, report):
+        outcome = {"outcome": "xfailed"} if _xfailed(report) else {}
+        self._message("testIgnored", **names, message=_skip_reason(report), **outcome)
+
+    def _subtest(self, test, report, previous):
+        # a subtest is a test of its own, in its test, which is where it is
+        test["subtests"] += 1
+        parent = test["names"]["nodeId"]
+        names = {
+            "name": _plain(_head_line(report)),
+            "nodeId": self._ids.of(f"{parent}[sub]{test['subtests']}"),
+        }
+        self._message(
+            "testStarted",
+            **names,
+            parentNodeId=parent,
+            locationHint=test["location"],
+            subtest="true",
+        )
+        self._output(names, report, previous)
+        if report.failed:
+            self._failed(names, [report], None)
+        elif report.skipped:
+            self._ignored(names, report)
+        finished = _XPASSED if report.passed and _xfailed(report) else {}
+        self._message(
+            "testFinished", **names, duration=str(int(report.duration * 1000)), **finished
+        )
+
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session):
         again = [running for tests in self._again.values() for running in tests]
@@ -4301,6 +4499,130 @@ class _TeamCity:
                 self._finish(running)
         for suite in reversed(list(self._open)):
             self._close_suite(suite)
+
+
+# the phases a failure of is an error of the test, as pytest counts it, and the attributes an
+# error, and a test that passed where it was expected to fail, are sent with
+_ERRING = ("setup", "teardown")
+_ERROR = {"error": "true", "outcome": "error"}
+_XPASSED = {"outcome": "xpassed"}
+
+
+def _xfailed(report):
+    # pytest's own mark of a report of a test that was expected to fail
+    return hasattr(report, "wasxfail")
+
+
+def _head_line(report):
+    # what pytest heads the report with in its terminal report
+    return report.head_line or "test session"
+
+
+def _section(title, content):
+    # a section of what pytest captured of a test, headed as pytest heads it
+    return f"----- {title} -----\n{content}" + ("" if content.endswith("\n") else "\n")
+
+
+def _is_subtest(report):
+    """Whether `report` is a subtest's, of pytest's own `subtests` or of pytest-subtests."""
+    for module, name in (
+        ("_pytest.subtests", "SubtestReport"),
+        ("pytest_subtests.plugin", "SubTestReport"),
+    ):
+        # a report is of a module's class only once the module is imported
+        report_class = getattr(sys.modules.get(module), name, None)
+        if report_class is not None and isinstance(report, report_class):
+            return True
+    return False
+
+
+class _NoTestLines:
+    """Has pytest's terminal reporter write no line of a test as it runs: each test is sent, and
+    its line would be its output.
+
+    pytest asks `pytest_report_teststatus` what to write of a report, and writes nothing for a
+    report it is answered no letter and no word for, counting it as the category it is answered.
+    It is answered that while a report is being reported: a plugin of its own that asks of a
+    report in `pytest_runtest_logreport` is answered it too, and one that asks later, as a
+    summary does, is answered what pytest would."""
+
+    def __init__(self):
+        self._reporting = 0
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        self._reporting += 1
+        try:
+            return (yield)
+        finally:
+            self._reporting -= 1
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_report_teststatus(self, report, config):
+        status = yield
+        if not self._reporting or status is None:
+            return status
+        return status[0], "", ""
+
+
+def _leave_the_tests(terminal, warned):
+    """Has pytest's terminal reporter `terminal` leave each test to the messages that are sent of
+    it: no line `-v` writes of a test as it starts, no section of a test's failure or output, and
+    no line of a test in the short summary. `warned` counts the warnings sent with a test, which
+    the warnings summary leaves out. The reporter's hooks were bound to it as it was registered,
+    and what they call of it is looked up on its class, which is the one replaced: a reporter a
+    plugin replaced pytest's with, as pytest-sugar does, has its own of these replaced too."""
+
+    class Quiet(type(terminal)):
+        # the line `-v` writes of a test as it starts
+        @property
+        def showlongtestinfo(self):
+            return False
+
+        def summary_errors(self):
+            pass
+
+        def summary_failures(self):
+            pass
+
+        def summary_xfailures(self):
+            pass
+
+        def summary_passes(self):
+            pass
+
+        def summary_xpasses(self):
+            pass
+
+        def short_test_summary(self):
+            pass
+
+        def summary_warnings(self):
+            every = self.stats.get("warnings")
+            if not every:
+                return super().summary_warnings()
+            sent = collections.Counter(warned)
+            kept = []
+            for warning in every:
+                if sent[warning.nodeid, warning.message] > 0:
+                    sent[warning.nodeid, warning.message] -= 1
+                else:
+                    kept.append(warning)
+            if not kept and self.hasopt("w") and self._already_displayed_warnings is None:
+                # pytest's own count of the warnings it has written, by which it titles those
+                # raised as it writes its summary the final ones
+                self._already_displayed_warnings = 0
+                return None
+            # the counts are of every warning
+            self.stats["warnings"] = kept
+            try:
+                return super().summary_warnings()
+            finally:
+                self.stats["warnings"] = every
+
+    terminal.__class__ = Quiet
+    # the path of a test's file, which pytest writes as the first of its tests starts without `-v`
+    terminal.showfspath = False
 
 
 def _ended(running):
