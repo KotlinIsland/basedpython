@@ -1,0 +1,31 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: test.inlay_hints_with_settings(&settings)
+---
+
+from typing import Callable, Generic, TypeVar
+
+class Source[[out ]T]:
+    def get(self) -> T: ...
+
+class Sink[[in ]T]:
+    def put(self, value: T) -> None: ...
+
+class Both[[in out ]T]:
+    value: T
+
+class Pack[[out ]*Ts]:
+    def get(self) -> tuple[*Ts]: ...
+
+class Spec[[in ]**P]:
+    def get(self) -> Callable[P, None]: ...
+
+class Plain:
+    pass
+
+type Alias[[in out ]T] = list[T]
+
+U = TypeVar("U", infer_variance=True)
+
+class Legacy(Generic[U]):
+    def get(self) -> U: ...

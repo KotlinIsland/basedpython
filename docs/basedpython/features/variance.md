@@ -182,3 +182,6 @@ type Alias[⟨in out ⟩T] = list[T]
 
 a parameter ty infers as bivariant is not hinted — basedpython has no spelling
 for it
+
+a `.py` file shows the same hints, but accepting one writes nothing: python has
+no variance keyword

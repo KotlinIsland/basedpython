@@ -237,8 +237,8 @@ impl InlayHintKind {
                 "Variance",
                 Generics,
                 Following,
-                "The variance inferred for a class's type parameter that does not declare one: \
-                 out, in or in out.",
+                "The variance inferred for a type parameter that does not declare one: out, in or \
+                 in out.",
                 "class Reader[T]:\n    def read(self) -> T: ...\n",
             ),
             Self::Reification => about(

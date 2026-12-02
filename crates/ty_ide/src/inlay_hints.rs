@@ -252,12 +252,11 @@ impl InlayHint {
         }
     }
 
-    /// basedpython: the variance inferred for a type parameter that declares
-    /// none, shown where the keyword would be written: before the name, after a
-    /// `reified` the parameter writes.
+    /// the variance inferred for a type parameter that declares none, shown where
+    /// basedpython writes the keyword: before the name, after a `reified` the parameter writes
     ///
-    /// `writable` says the keyword can be written there: a variadic pack has no
-    /// variance syntax, and a reified parameter may not declare one.
+    /// `writable` says the keyword can be written there: python has no variance syntax, a pack
+    /// has none either, and a reified parameter may not declare one
     fn inferred_variance(position: TextSize, variance: ast::Variance, writable: bool) -> Self {
         let keyword = match variance {
             ast::Variance::Covariant => "out",
@@ -892,7 +891,7 @@ pub enum InlayHintKind {
     ParametrizeArgumentName,
     /// basedpython: a function's inferred exception set
     Raises,
-    /// basedpython: the variance inferred for a class type parameter
+    /// the variance inferred for a type parameter
     Variance,
     /// basedpython: a type parameter reified without saying so
     Reification,
@@ -1398,8 +1397,8 @@ pub struct InlayHintSettings {
     /// ```
     pub inferred_raises: bool,
 
-    /// basedpython: whether to show the variance ty infers for a class type
-    /// parameter that does not declare one.
+    /// whether to show the variance ty infers for a type parameter that does
+    /// not declare one
     ///
     /// ```by
     /// class A["out "T]:
@@ -2499,18 +2498,18 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         ));
     }
 
-    /// basedpython: hint the variance ty infers for each type parameter of
-    /// `class` that does not declare one.
+    /// hint the variance ty infers for each type parameter of the generic `owner` that does not
+    /// declare one. python has no variance syntax, so there the hint only shows it
     ///
     /// `reified` names the type parameters the owner reifies without saying so, which may not
-    /// declare a variance any more than one that says so may.
+    /// declare a variance any more than one that says so may
     fn add_inferred_variances(
         &mut self,
         type_params: Option<&ast::TypeParams>,
         reified: &[Name],
         owner: impl FnOnce(&SemanticModel<'db>) -> Option<Type<'db>>,
     ) {
-        if !self.settings.enabled(InlayHintKind::Variance) || !self.is_basedpython() {
+        if !self.settings.enabled(InlayHintKind::Variance) {
             return;
         }
 
@@ -2519,8 +2518,8 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         };
 
         // only look the owner up once, and only when something could be hinted.
-        // a variadic or keyword-variadic pack has no variance syntax of its own,
-        // so its variance is always inferred and always worth showing
+        // a pack, or a python `**P`, has no variance syntax of its own, so its
+        // variance is always inferred and always worth showing
         let undeclared = || {
             type_params.iter().filter(|type_param| match type_param {
                 ast::TypeParam::TypeVar(type_var) => type_var.variance.is_none(),
@@ -2548,7 +2547,9 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
             let (position, writable) = match type_param {
                 ast::TypeParam::TypeVar(type_var) => (
                     type_var.name.start(),
-                    !type_var.is_reified && !reified.contains(&type_var.name.id),
+                    self.is_basedpython()
+                        && !type_var.is_reified
+                        && !reified.contains(&type_var.name.id),
                 ),
                 ast::TypeParam::TypeVarTuple(_) | ast::TypeParam::ParamSpec(_) => {
                     (type_param.range().start(), false)
@@ -7206,7 +7207,7 @@ Source with applied edits:
 
         assert_snapshot!(test.inlay_hints(), @"
 
-        type Alias1[AB: int = bool] = tuple[AB, list[AB]]
+        type Alias1[[in out ]AB: int = bool] = tuple[AB, list[AB]]
         ");
     }
 
@@ -7222,7 +7223,7 @@ Source with applied edits:
         assert_snapshot!(test.inlay_hints(), @"
 
         from typing import Callable
-        type Alias2[**AB = [int, str]] = Callable[AB, tuple[AB]]
+        type Alias2[[in ]**AB = [int, str]] = Callable[AB, tuple[AB]]
         ");
     }
 
@@ -7236,7 +7237,7 @@ Source with applied edits:
 
         assert_snapshot!(test.inlay_hints(), @"
 
-        type Alias3[*AB = ()] = tuple[tuple[*AB], tuple[*AB]]
+        type Alias3[[out ]*AB = ()] = tuple[tuple[*AB], tuple[*AB]]
         ");
     }
 
@@ -8117,7 +8118,7 @@ Source with applied edits:
 
         assert_snapshot!(test.inlay_hints(), @r#"
 
-        class MyClass[T, U]:
+        class MyClass[[in out ]T, [in out ]U]:
             def __init__(self, x: list[T], y: tuple[U, U]):
                 self.x[: list[T]] = x
                 self.y[: tuple[U, U]] = y
@@ -10767,7 +10768,7 @@ Source with applied edits:
 
         assert_snapshot!(test.inlay_hints(), @"
 
-        class Foo[T]: ...
+        class Foo[[out ]T]: ...
 
         a[: <class 'Foo[int]'>] = Foo[int]
         ---------------------------------------------
@@ -13415,7 +13416,7 @@ Source with applied edits:
         class A: ...
 
         @dataclass
-        class B[T]:
+        class B[[in out ]T]:
             x: T
 
         b[: B[A]] = B[[A]]([x=]foo.A())
@@ -13930,6 +13931,74 @@ Source with applied edits:
             inferred_variance: true,
             ..InlayHintSettings::none()
         }));
+    }
+
+    /// ty infers the variance of a python type parameter as it does a basedpython one, but
+    /// python has no keyword to write it with, so the hint only shows it
+    #[test]
+    fn inferred_variance_in_python() {
+        let mut test = inlay_hint_test(
+            "
+            from typing import Callable, Generic, TypeVar
+
+            class Source[T]:
+                def get(self) -> T: ...
+
+            class Sink[T]:
+                def put(self, value: T) -> None: ...
+
+            class Both[T]:
+                value: T
+
+            class Pack[*Ts]:
+                def get(self) -> tuple[*Ts]: ...
+
+            class Spec[**P]:
+                def get(self) -> Callable[P, None]: ...
+
+            class Plain:
+                pass
+
+            type Alias[T] = list[T]
+
+            U = TypeVar(\"U\", infer_variance=True)
+
+            class Legacy(Generic[U]):
+                def get(self) -> U: ...
+            ",
+        );
+
+        let settings = InlayHintSettings {
+            inferred_variance: true,
+            ..InlayHintSettings::none()
+        };
+        assert!(
+            test.collect_hints(&settings)
+                .iter()
+                .all(|hint| hint.text_edits.is_empty())
+        );
+        assert_snapshot!(test.inlay_hints_with_settings(&settings));
+    }
+
+    /// a stub is python too, so it has nothing to write either
+    #[test]
+    fn inferred_variance_in_a_stub() {
+        let test = inlay_hint_test_in(
+            "main.pyi",
+            "
+            class Source[T]:
+                def get(self) -> T: ...
+            ",
+            Options::default(),
+        );
+
+        let settings = InlayHintSettings {
+            inferred_variance: true,
+            ..InlayHintSettings::none()
+        };
+        let hints = test.collect_hints(&settings);
+        assert_eq!(hints.len(), 1);
+        assert!(hints.iter().all(|hint| hint.text_edits.is_empty()));
     }
 
     /// a pack declares no variance of its own — there is no `out *Ts` to write —
