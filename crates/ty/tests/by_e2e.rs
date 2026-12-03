@@ -7368,9 +7368,17 @@ def test_skip():
         } else {
             ("{'a': 1, 'b': 2}", "{'a': 1, 'b': 3}")
         };
+        let right_range = |line: u32, start: u32, end: u32| {
+            serde_json::json!({
+                "file": file, "line": line, "endLine": line, "start": start, "end": end,
+            })
+        };
         assert_eq!(
             dict["exception"]["comparison"],
-            serde_json::json!({"op": "==", "left": sides.0, "right": sides.1}),
+            serde_json::json!({
+                "op": "==", "left": sides.0, "right": sides.1,
+                "rightRange": right_range(33, 31, 47),
+            }),
             "{args:?}: {dict}"
         );
         // a comparison is sent of a failed test where its standard message carries one
@@ -7391,7 +7399,10 @@ def test_skip():
         let text = report(&test("test_text"));
         assert_eq!(
             text["exception"]["comparison"],
-            serde_json::json!({"op": "==", "left": "one\ntwo\nthree", "right": "one\n2\nthree"}),
+            serde_json::json!({
+                "op": "==", "left": "one\ntwo\nthree", "right": "one\n2\nthree",
+                "rightRange": right_range(37, 32, 47),
+            }),
             "{args:?}: {text}"
         );
 
@@ -7411,7 +7422,10 @@ def test_skip():
                 "type": "AssertionError",
                 "message": "assert (3 * 3) == 10",
                 "explanation": ["assert (3 * 3) == 10"],
-                "comparison": {"op": "==", "left": "9", "right": "10"},
+                "comparison": {
+                    "op": "==", "left": "9", "right": "10",
+                    "rightRange": right_range(42, 20, 22),
+                },
             }),
             "{args:?}: {square}"
         );
@@ -7592,6 +7606,350 @@ def test_skip():
         let messages = service_messages(&stdout);
         let helped = test_report(&messages, &test("test_helper"), &stdout);
         assert_eq!(helped["frames"][1]["locals"], locals, "{args:?}: {helped}");
+    }
+}
+
+/// the `comparison` of a failed `==` has where its right side is written, `rightRange`, for an
+/// IDE to write the actual value over: in the test's own file, the `.by` of a `.by` test, its
+/// 1-based lines and the utf-16 columns it starts at and ends before, whatever the right side is.
+/// it is left out where that cannot be told exactly: of an assertion in another file, of a file
+/// saved since it was imported, and of a `.by` assertion whose right side the transpile wrote
+#[test]
+fn run_in_place_pytest_reports_where_the_right_side_of_a_failed_comparison_is_in_teamcity_messages()
+{
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/conftest.by"),
+        "import pytest\n\npytest.register_assert_rewrite(\"helpers\")\n\n\n@pytest.fixture\ndef base() -> int:\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/helpers.py"),
+        "def shared(value):\n    assert value == 7\n",
+    )
+    .unwrap();
+    let body = r#"
+
+def check(value):
+    assert value == 7
+
+
+def test_int():
+    total = 1 + 2
+    assert total == 4
+
+
+def test_text():
+    assert "abc" == "xyz"
+
+
+def test_dict():
+    assert {"a": 1} == {
+        "a": 2,
+    }
+
+
+def test_name():
+    expected = 5
+    assert 1 + 1 == expected
+
+
+def test_call():
+    assert 1 + 1 == int("5")
+
+
+def test_unicode():
+    assert "é😀" + "x" == "é😀y"
+
+
+def test_helper():
+    check(2)
+
+
+def test_chain():
+    assert 1 == 1 == 2
+
+
+def test_not_equal():
+    assert 1 != 1
+"#;
+    let python_test = format!(
+        "from helpers import shared\n{body}\n\ndef test_other_file():\n    shared(2)\n\n\ndef test_walrus():\n    assert (y := 1) == (z := 2)\n"
+    );
+    let by_test = format!(
+        "# the tests of test_right.py, in a .by\n{}\n\ndef test_left_written():\n    let x: int | None = 1\n    assert (x ?? 2) == 3\n\n\ndef test_right_written():\n    let x: int | None = 1\n    assert 3 == (x ?? 2)\n",
+        body.replace("    total =", "    let total =")
+            .replace("    expected =", "    let expected =")
+    );
+    // a test that saves its own file before it fails, alone in its file, as the tests after it in
+    // that file would fail in a file saved since it was imported
+    let edited = "def test_edited():\n    with open(__file__, encoding=\"utf-8\") as handle:\n        text = handle.read()\n    with open(__file__, \"w\", encoding=\"utf-8\") as handle:\n        handle.write(\"\\n\" + text)\n    assert 1 == 2\n";
+    let files = [
+        ("tests/test_right.py", python_test.as_str()),
+        ("tests/test_right_by.by", by_test.as_str()),
+        ("tests/test_edited.py", edited),
+        ("tests/test_edited_by.by", edited),
+    ];
+    // the place of each test's right side, `None` for a comparison with none, by the test
+    let common = [
+        ("test_int", Some((10, 10, 20, 21))),
+        ("test_text", Some((14, 14, 20, 25))),
+        ("test_dict", Some((18, 20, 23, 5))),
+        ("test_name", Some((25, 25, 20, 28))),
+        ("test_call", Some((29, 29, 20, 28))),
+        ("test_unicode", Some((33, 33, 26, 32))),
+        ("test_helper", Some((5, 5, 20, 21))),
+        ("test_chain", Some((41, 41, 21, 22))),
+    ];
+    let expected = [
+        (
+            "tests/test_right.py",
+            &[("test_other_file", None), ("test_walrus", None)][..],
+        ),
+        (
+            "tests/test_right_by.by",
+            &[
+                ("test_left_written", Some((50, 50, 23, 24))),
+                ("test_right_written", None),
+            ][..],
+        ),
+        ("tests/test_edited.py", &[("test_edited", None)][..]),
+        ("tests/test_edited_by.by", &[("test_edited", None)][..]),
+    ];
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+
+    for args in reported_runs(&python, &names) {
+        for (name, text) in files {
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (file, tests) in expected {
+            let mut tests = tests.to_vec();
+            if file.starts_with("tests/test_right") {
+                tests.extend(common);
+            }
+            for (test, place) in tests {
+                let id = format!("{file}::{test}");
+                let report = test_report(&messages, &id, &stdout);
+                let comparison = &report["exception"]["comparison"];
+                assert!(comparison.is_object(), "{args:?}: {id}: {report}");
+                let written = place.map(|(line, end_line, start, end)| {
+                    serde_json::json!({
+                        "file": file, "line": line, "endLine": end_line,
+                        "start": start, "end": end,
+                    })
+                });
+                assert_eq!(
+                    comparison.get("rightRange"),
+                    written.as_ref(),
+                    "{args:?}: {id}: {report}"
+                );
+            }
+            // a comparison that is no `==` is sent none
+            if file.starts_with("tests/test_right") {
+                let id = format!("{file}::test_not_equal");
+                let report = test_report(&messages, &id, &stdout);
+                assert_eq!(
+                    report["exception"].get("comparison"),
+                    None,
+                    "{args:?}: {id}: {report}"
+                );
+            }
+        }
+    }
+}
+
+/// a failed assertion is reported comparing the two sides of an `==` only where that `==` is the one
+/// comparison it explained: pytest explains each comparison in an assertion, those nested in its
+/// sides and those that held too, and an assertion that failed at another operator, or explained
+/// another comparison besides, has none, in its standard messages and in its `byTestReport`, and
+/// neither has the next failure of an assertion whose earlier one was caught
+#[test]
+fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_teamcity_messages()
+{
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let inner = "def test_inner_left():\n    assert str(1 == 2) == \"False\" < \"A\"\n\n\ndef test_inner_right():\n    assert \"False\" == str(1 == 2) < \"A\"\n";
+    fs::write(
+        dir.path().join("tests/test_decided.py"),
+        format!(
+            "from contextlib import nullcontext, suppress\n\n\n{inner}\n\ndef test_caught_before():\n    for x, cm in ((1, suppress(AssertionError)), (2, nullcontext())):\n        with cm: assert x == 2 < 1\n\n\ndef test_is():\n    assert (1 == 1) is None\n\n\ndef test_equal():\n    assert 1 == 2\n"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path().join("tests/test_decided_by.by"), inner).unwrap();
+    let files = ["tests/test_decided.py", "tests/test_decided_by.by"];
+
+    for args in reported_runs(&python, &files) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let undecided = [
+            "tests/test_decided.py::test_inner_left",
+            "tests/test_decided.py::test_inner_right",
+            "tests/test_decided.py::test_caught_before",
+            "tests/test_decided.py::test_is",
+            "tests/test_decided_by.by::test_inner_left",
+            "tests/test_decided_by.by::test_inner_right",
+        ];
+        for id in undecided {
+            let failed = message_of(&messages, "testFailed", id);
+            assert_eq!(
+                (
+                    failed.get("type"),
+                    failed.get("expected"),
+                    failed.get("actual")
+                ),
+                (None, None, None),
+                "{args:?}: {id}: {stdout}"
+            );
+            let report = test_report(&messages, id, &stdout);
+            assert_eq!(
+                report["exception"].get("comparison"),
+                None,
+                "{args:?}: {id}: {report}"
+            );
+        }
+        let id = "tests/test_decided.py::test_equal";
+        let failed = message_of(&messages, "testFailed", id);
+        assert_eq!(
+            (
+                failed.get("type"),
+                failed.get("expected"),
+                failed.get("actual")
+            ),
+            (Some("comparisonFailure"), Some("2"), Some("1")),
+            "{args:?}: {stdout}"
+        );
+        let report = test_report(&messages, id, &stdout);
+        assert_eq!(
+            report["exception"]["comparison"]["rightRange"],
+            serde_json::json!({
+                "file": "tests/test_decided.py", "line": 22, "endLine": 22, "start": 16, "end": 17,
+            }),
+            "{args:?}: {report}"
+        );
+    }
+}
+
+/// what reporting a test reads of python's own is held from before the run: a test that patches
+/// `open` is reported as one that does not, its failure with where its right side is written, and
+/// what the patch counts of `open` is what the test did
+#[test]
+fn run_in_place_pytest_reports_a_test_that_patches_open_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_patched.py"),
+        r#"import builtins
+
+import pytest
+
+real_open = builtins.open
+opened = []
+
+
+@pytest.fixture
+def no_io(monkeypatch):
+    def refuse(*args, **kwargs):
+        pytest.fail("file IO is not allowed in unit tests")
+
+    monkeypatch.setattr(builtins, "open", refuse)
+
+
+@pytest.fixture
+def tracked(monkeypatch):
+    def tracking(file, *args, **kwargs):
+        opened.append(file)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking)
+    yield
+    assert opened == []
+
+
+def test_refused(no_io):
+    assert 1 == 2
+
+
+def test_tracked(tracked):
+    assert 3 == 4
+
+
+def test_after():
+    assert 5 == 6
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_patched_by.by"),
+        "import builtins\n\nimport pytest\n\n\ndef refuse(*args: object, **kwargs: object) -> None:\n    pytest.fail(\"file IO is not allowed in unit tests\")\n\n\ndef test_refused(monkeypatch: pytest.MonkeyPatch):\n    monkeypatch.setattr(builtins, \"open\", refuse)\n    assert 1 == 2\n",
+    )
+    .unwrap();
+    let files = ["tests/test_patched.py", "tests/test_patched_by.by"];
+    let expected = [
+        ("tests/test_patched.py", "test_refused", 29),
+        ("tests/test_patched.py", "test_tracked", 33),
+        ("tests/test_patched.py", "test_after", 37),
+        ("tests/test_patched_by.by", "test_refused", 12),
+    ];
+
+    for args in reported_runs(&python, &files) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        assert!(
+            !stdout.contains("INTERNALERROR") && stdout.contains("4 failed in"),
+            "{args:?}: {stdout}"
+        );
+        let messages = service_messages(&stdout);
+        for (file, test, line) in expected {
+            let id = format!("{file}::{test}");
+            let failed = message_of(&messages, "testFailed", &id);
+            // a failure of the test's own, with no error of its teardown after it
+            assert_eq!(
+                (failed.get("error"), failed.get("type")),
+                (None, Some("comparisonFailure")),
+                "{args:?}: {id}: {stdout}"
+            );
+            let report = test_report(&messages, &id, &stdout);
+            assert_eq!(
+                report["exception"]["comparison"]["rightRange"],
+                serde_json::json!({
+                    "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
+                }),
+                "{args:?}: {id}: {report}"
+            );
+        }
     }
 }
 

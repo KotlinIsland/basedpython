@@ -1815,7 +1815,10 @@ does. what it writes:
     failure is an assertion that failed comparing two values with `==`, and that
     comparison is the one it made, it carries `type='comparisonFailure'`, `actual`,
     the left side, and `expected`, the right side, each a string as it is and
-    anything else as `pprint` writes it. `assert a == b or c == d` carries neither
+    anything else as `pprint` writes it. an assertion that explained another comparison
+    besides carries neither, as `assert a == b or c == d` and `assert str(a == b) == c`, and
+    nor does one whose comparison failed at another operator, as `assert a == b < c` failing
+    at the `<`
 - `testIgnored` for a test skipped, with the reason, or failing as expected, with
     `expected failure:` and the reason, and `outcome='xfailed'`
 - `byTestReport`, the test's report as json in `data`, described below
@@ -1840,8 +1843,11 @@ message right before its `testFinished`. its `data` is a json object, for an IDE
 test's failure. it is read off the report pytest made of the test: what it says of a value is
 what pytest wrote of it, and no `__repr__`, `__str__` or comparison of the test's is called that
 pytest did not call reporting it, but the `__repr__` of the values a failed test is
-parametrized with. a test whose report could not be read, as one that broke what reading it
-takes, is sent none, and the run goes on:
+parametrized with. what reading it takes of python's library, `open` and `compile` among it, is
+held from before the run, so a test that patches `open` is reported as one that does not. a test
+whose report could not be read, as one whose `__repr__` raised, `pytest.fail()` among what it
+can raise, is sent none, and the run goes on, but for ctrl-c and `sys.exit()`, which stop it
+there as they would anywhere else in pytest:
 
 ```json
 {"outcome": "failed", "phase": "call", "durationMs": 0,
@@ -1849,7 +1855,9 @@ takes, is sent none, and the run goes on:
  "paramReprs": {"n": "3", "sq": "10"},
  "exception": {"type": "AssertionError", "message": "assert (3 * 3) == 10",
                "explanation": ["assert (3 * 3) == 10"],
-               "comparison": {"op": "==", "left": "9", "right": "10"}},
+               "comparison": {"op": "==", "left": "9", "right": "10",
+                              "rightRange": {"file": "tests/test_square.py", "line": 7,
+                                             "endLine": 7, "start": 20, "end": 22}}},
  "causes": [],
  "frames": [{"file": "tests/test_square.py", "line": 7, "function": "test_square",
              "library": false, "test": true, "args": {"n": "3", "sq": "10"}, "locals": {}}],
@@ -1894,7 +1902,22 @@ takes, is sent none, and the run goes on:
     expected where its `testFailed` would have: the two sides of the `==`
     as pytest's full diff wrote them, one item a line, so a line diff of them is a diff of
     their items, where pytest wrote one, with `-v` or on CI, and otherwise as `actual` and
-    `expected` are
+    `expected` are. `rightRange` is where the right side of that `==` is written, for an IDE
+    to write the actual value over it: `file`, named as a frame's is, the `.by` of a `.by`
+    test, `line` and `endLine`, the 1-based lines it starts and ends on, and `start` and
+    `end`, the columns it starts at on `line` and ends before on `endLine`, counted from 0 in
+    utf-16 code units, as an editor counts them. it is whatever the right side is, a literal,
+    a name or a call, and of a chained comparison it is the right side of the pair that
+    failed, `2` of `assert 1 == 1 == 2`. it is there only where it can be told exactly, and
+    left out otherwise: of an assertion that is not `assert <left> == <right>` in the file of
+    the test's own function, as one in a helper of another module, of a right side holding a
+    `:=`, whose name writing over it would leave unbound, of a file whose code has changed
+    since it was imported, and of a `.by` assertion any of the text of which, from the end of
+    the left side to the end of the assertion's last line, the transpile wrote rather than
+    copied from the `.by`, as `(x ?? 1)` on the right of `assert 1 == (x ?? 1)`, or in a
+    `.by` that starts with a byte order mark or ends a line with a `\r` alone. a file saved
+    since it was imported keeps it where its code is what ran, as when only a comment
+    changed, and it is then where the right side is in the file as it is now
 - `causes`: the exceptions chained to it as pytest reports them, in pytest's order, the
     innermost first: each with its `type`, `message` and `frames`, and `relation`, how the
     entry links to the next exception outward, the next entry, or `exception` for the last:
