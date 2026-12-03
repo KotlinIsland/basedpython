@@ -1891,7 +1891,8 @@ there as they would anywhere else in pytest:
                "comparison": {"op": "==", "left": "9", "right": "10", "actualLiteral": "9",
                               "rightRange": {"file": "tests/test_square.py", "line": 7,
                                              "endLine": 7, "start": 20, "end": 22,
-                                             "literal": false, "repeated": false}}},
+                                             "literal": false, "repeated": false,
+                                             "inTest": true}}},
  "causes": [],
  "frames": [{"file": "tests/test_square.py", "line": 7, "function": "test_square",
              "library": false, "test": true, "args": {"n": "3", "sq": "10"}, "locals": {}}],
@@ -2041,7 +2042,19 @@ there as they would anywhere else in pytest:
     told of the python the `.by` is transpiled to, whose loops are those the `.by` writes, a
     `while` whose value is assigned among them, and the block of a trailing lambda, `once` or
     not, is a function, counted through as any other. it is left out where the test's function
-    cannot be told in the file as it is now
+    cannot be told in the file as it is now.
+    `inTest` is whether the assertion is written in the test's own function: in its body, or in
+    a function or a class defined in it, at any depth, rather than in a helper the test calls,
+    another function of the test's file or a method of the test's class. it is told of what
+    the assertion is written in, and not of what calls it: an assertion in a function defined
+    in the test is in the test wherever it is called from. the test's own function is the one
+    pytest runs as the test, whose frame `frames` marks `test`, which pytest finds through the
+    `__wrapped__` `functools.wraps` sets and through a `functools.partial`: a unittest test's is
+    its method, and a test whose decorator sets no `__wrapped__` is the function the decorator
+    returned, so an assertion written in the decorated `def` is not in it, as `frames` says
+    too. of a `.by` test it is told of the python the `.by` is transpiled to, and the block of
+    a trailing lambda, `once` or not, is a function defined where the block is written. it is
+    left out where `repeated` is
 - `members`, in `exception` and in each entry of `causes`, of an exception group: pytest
     writes a group as python writes it, and these are the members python's text of it
     writes, in its order, each with its `type`, its `message`, what the text's line of it

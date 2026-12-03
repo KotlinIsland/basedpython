@@ -7681,7 +7681,7 @@ def test_failed_teardown(cleanup):
             if columns {
                 comparison["rightRange"] = serde_json::json!({
                     "file": file, "line": line, "endLine": line, "start": start, "end": end,
-                    "literal": literal, "repeated": false,
+                    "literal": literal, "repeated": false, "inTest": true,
                 });
             }
             comparison
@@ -8097,7 +8097,9 @@ def test_not_equal():
                             serde_json::json!({
                                 "file": file, "line": line, "endLine": end_line,
                                 "start": start, "end": end, "literal": literal,
-                                "repeated": false,
+                                // `check`, the helper `test_helper` calls, is the one function
+                                // an assertion here is written in that is not its test's
+                                "repeated": false, "inTest": test != "test_helper",
                             })
                         });
                 assert_eq!(
@@ -8284,6 +8286,210 @@ def test_helper_in_a_loop_of_the_module():
     }
 }
 
+/// `rightRange` says whether the assertion is `inTest`, written in the test's own function: in its
+/// body, or in a function or a class defined in it at any depth, the block of a `.by` trailing
+/// lambda, `once` or not, among them, rather than in a helper the test calls, a function of the
+/// module or a method of the test's class. the test's function is the one pytest runs: a unittest
+/// test's is its method, and of a decorator that sets no `__wrapped__` it is what the decorator
+/// returned. of a `.by` test it is told of the python the `.by` is transpiled to. it is left out,
+/// as `repeated` is, of a test whose code is not in the file as it is now
+#[test]
+fn run_in_place_pytest_reports_whether_a_failed_comparison_is_in_the_test_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let columns = reports_columns(&python);
+    let body = r#"import unittest
+
+import pytest
+
+
+def check(x):
+    assert x == 2
+
+
+def test_direct():
+    x = 1
+    assert x == 2
+
+
+def test_helper():
+    check(1)
+
+
+def test_nested_function():
+    def check_inside():
+        assert 1 == 2
+
+    check_inside()
+
+
+def test_function_nested_twice():
+    def outer():
+        def inner():
+            assert 1 == 2
+
+        inner()
+
+    outer()
+
+
+def test_class_body():
+    class C:
+        assert 1 == 2
+
+
+def test_method_of_a_class_in_the_test():
+    class C:
+        def check(self):
+            assert 1 == 2
+
+    C().check()
+
+
+def test_nested_function_through_a_lambda():
+    def check_inside():
+        assert 1 == 2
+
+    (lambda: check_inside())()
+
+
+def test_helper_through_a_lambda():
+    (lambda: check(1))()
+
+
+@pytest.mark.parametrize("x", [1])
+def test_decorated(x):
+    assert x == 2
+
+
+@pytest.mark.parametrize("x", [1])
+def test_decorated_helper(x):
+    check(x)
+
+
+def without_wraps(f):
+    def wrapper():
+        return f()
+
+    return wrapper
+
+
+@without_wraps
+def test_decorator_without_wraps():
+    assert 1 == 2
+
+
+def moved_down(f):
+    f.__code__ = f.__code__.replace(co_firstlineno=f.__code__.co_firstlineno + 100)
+    return f
+
+
+@moved_down
+def test_code_moved_down():
+    check(1)
+
+
+class TestPlain:
+    def test_method(self):
+        assert 1 == 2
+
+    def test_helper_method(self):
+        self.check()
+
+    def check(self):
+        assert 1 == 2
+
+
+class TestCase(unittest.TestCase):
+    def test_method(self):
+        assert 1 == 2
+
+    def test_helper_method(self):
+        self.check()
+
+    def check(self):
+        assert 1 == 2
+"#;
+    let by_test = format!(
+        "{}\n\ndef run(f: () -> None):\n    f()\n\n\ndef run_once(once f: () -> None):\n    f()\n\n\n\
+         def test_trailing_lambda():\n    run:\n        assert 1 == 2\n\n\n\
+         def test_once_block():\n    run_once():\n        assert 1 == 2\n\n\n\
+         def check_in_a_block():\n    run:\n        assert 1 == 2\n\n\n\
+         def test_block_of_a_helper():\n    check_in_a_block()\n",
+        body.replace("    x = 1", "    let x = 1")
+    );
+    let files = [
+        ("tests/test_in_test.py", body.to_owned()),
+        ("tests/test_in_test_by.by", by_test),
+    ];
+    for (name, text) in &files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let common = [
+        ("test_direct", Some(true)),
+        ("test_helper", Some(false)),
+        ("test_nested_function", Some(true)),
+        ("test_function_nested_twice", Some(true)),
+        ("test_class_body", Some(true)),
+        ("test_method_of_a_class_in_the_test", Some(true)),
+        ("test_nested_function_through_a_lambda", Some(true)),
+        ("test_helper_through_a_lambda", Some(false)),
+        ("test_decorated[1]", Some(true)),
+        ("test_decorated_helper[1]", Some(false)),
+        ("test_decorator_without_wraps", Some(false)),
+        ("test_code_moved_down", None),
+        ("TestPlain::test_method", Some(true)),
+        ("TestPlain::test_helper_method", Some(false)),
+        ("TestCase::test_method", Some(true)),
+        ("TestCase::test_helper_method", Some(false)),
+    ];
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+
+    for args in reported_runs(&python, &names) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (file, _) in &files {
+            let mut tests = common.to_vec();
+            if *file == "tests/test_in_test_by.by" {
+                tests.extend([
+                    ("test_trailing_lambda", Some(true)),
+                    ("test_once_block", Some(true)),
+                    ("test_block_of_a_helper", Some(false)),
+                ]);
+            }
+            for (test, in_test) in tests {
+                let id = format!("{file}::{test}");
+                let report = test_report(&messages, &id, &stdout);
+                let written = &report["exception"]["comparison"].get("rightRange");
+                assert_eq!(written.is_some(), columns, "{args:?}: {id}: {report}");
+                if let Some(written) = written {
+                    assert_eq!(
+                        written.get("inTest"),
+                        in_test.map(serde_json::Value::Bool).as_ref(),
+                        "{args:?}: {id}: {report}"
+                    );
+                    // both are told of the test's function, and left out together
+                    assert_eq!(
+                        written.get("repeated").is_some(),
+                        in_test.is_some(),
+                        "{args:?}: {id}: {report}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// telling where the right side of a failed `==` is written matches the code that failed, and the
 /// test's code, to what the file compiles to, in as long as the code is long however deeply its
 /// functions nest: a run of a test whose assertion is many functions down, and of one whose
@@ -8370,7 +8576,7 @@ fn run_in_place_pytest_tells_where_the_right_side_is_of_deeply_nested_code_in_te
                         serde_json::json!({
                             "file": file, "line": line, "endLine": line,
                             "start": start, "end": start + 1,
-                            "literal": true, "repeated": false,
+                            "literal": true, "repeated": false, "inTest": true,
                         })
                     })
                     .as_ref(),
@@ -9439,6 +9645,7 @@ fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_
                     serde_json::json!({
                         "file": "tests/test_decided.py", "line": 22, "endLine": 22,
                         "start": 16, "end": 17, "literal": true, "repeated": false,
+                        "inTest": true,
                     })
                 })
                 .as_ref(),
@@ -9543,7 +9750,7 @@ def test_after():
                     .then(|| {
                         serde_json::json!({
                             "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
-                            "literal": true, "repeated": false,
+                            "literal": true, "repeated": false, "inTest": true,
                         })
                     })
                     .as_ref(),
