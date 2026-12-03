@@ -3063,12 +3063,12 @@ def _escape(value):
     )
 
 
-def shown(left, right):
+def shown(left, right, pformat=pprint.pformat):
     """How the two sides of a comparison are written, two strings as their text and anything else
-    as python writes it, or `None` for a side that cannot be written."""
+    as `pformat` writes it, or `None` for a side that cannot be written."""
     try:
         if not (isinstance(left, str) and isinstance(right, str)):
-            left, right = pprint.pformat(left), pprint.pformat(right)
+            left, right = pformat(left), pformat(right)
         # a subclass of `str` writes itself its own way, and no more than half a surrogate pair
         # can be sent by a pytest-xdist worker
         return tuple(
@@ -3101,11 +3101,22 @@ def location(path, line=None):
 
 def file_name(path):
     """The project file the file at `path` stands for, relative to the project when it is in it."""
-    project_file, _ = _by_runner.project_location(os.fspath(path), None)
-    relative = os.path.relpath(os.path.abspath(project_file), _by_runner.ROOT)
+    return place(path, None)[0]
+
+
+# what `place` uses of `os`, bound as this is imported: a test can patch what a module holds while
+# it runs
+_fspath, _relpath, _abspath = os.fspath, os.path.relpath, os.path.abspath
+
+
+def place(path, line):
+    """The project file the 1-based `line` of the file at `path` stands for, named as `file_name`
+    names it, and its line: `None` for a line the transpiler wrote on its own."""
+    project_file, line = _by_runner.project_location(_fspath(path), line)
+    relative = _relpath(_abspath(project_file), _by_runner.ROOT)
     if relative.split(os.sep)[0] == os.pardir:
-        return project_file
-    return relative.replace(os.sep, "/")
+        return project_file, line
+    return relative.replace(os.sep, "/"), line
 "###;
 
 /// the pytest plugin that moves a test module's functions to the `.by` it was
@@ -3117,11 +3128,16 @@ import ast
 import collections
 import contextlib
 import copy
+import importlib.machinery
+import inspect
 import itertools
+import json
 import os
 import pathlib
 import re
+import site
 import sys
+import sysconfig
 import traceback
 import types
 
@@ -3138,7 +3154,11 @@ if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
         f"and this is pytest {pytest.__version__}"
     )
 
+from _pytest._code import getrawcode
+from _pytest._io.pprint import PrettyPrinter
+from _pytest._io.saferepr import saferepr
 from _pytest.assertion.rewrite import AssertionRewritingHook, assertstate_key, rewrite_asserts
+from _pytest.compat import get_real_func
 from _pytest.doctest import DoctestModule
 from _pytest.logging import _LiveLoggingStreamHandler
 from _pytest.pathlib import absolutepath
@@ -3147,6 +3167,7 @@ from _pytest.skipping import xfailed_key
 from _pytest.warnings import warning_record_to_str
 
 import _pytest._code
+import _pytest._code.code
 import _pytest.config
 import _pytest.nodes
 import _pytest.python
@@ -3639,7 +3660,11 @@ def pytest_configure(config):
     names = _Names(config)
     comparisons = _Comparisons()
     config.pluginmanager.register(comparisons, "_by_comparisons")
+    config.pluginmanager.register(_PrettyPrinted(comparisons), "_by_pretty_printed")
     config.pluginmanager.register(_StrictXPasses(), "_by_strict_xpasses")
+    _read_the_frames_pytest_reports()
+    _record_the_pieces_of_test_ids()
+    config.pluginmanager.register(_Details(config), "_by_details")
     # a pytest-xdist worker sends its reports to the pytest that started it, which writes
     # the messages: it is the one whose output the IDE reads
     if worker is not None:
@@ -3710,7 +3735,33 @@ class _Names:
             "nodeid": outside + (item.nodeid if nodeid is None else nodeid),
             "location": self._test_location(item.location),
             "suites": [self._of_suite(suite, _suite_id(suite, outside)) for suite in suites],
+            "params": self._params(item),
         }
+
+    @staticmethod
+    def _params(item):
+        # what the test is parametrized with, a piece of its id at a time, in the id's order: the
+        # names each piece parametrizes it by, the id pytest made of it, and whether pytest passes
+        # their values to fixtures (see `_record_the_pieces_of_test_ids`). `None` where it could
+        # not be told
+        try:
+            callspec = getattr(item, "callspec", None)
+            if callspec is None:
+                return []
+            pieces = getattr(callspec, "_by_pieces", None)
+            ids = list(callspec._idlist)
+            if pieces is None or len(pieces) != len(ids):
+                return None
+            return [
+                {
+                    "names": [_plain(name) for name in names],
+                    "id": _plain(piece_id),
+                    **({"fixture": True} if fixture else {}),
+                }
+                for (names, fixture), piece_id in zip(pieces, ids)
+            ]
+        except Exception:
+            return None
 
     def _of_suite(self, suite, suite_id):
         known = suite.stash.get(self._suite, None)
@@ -3762,6 +3813,62 @@ class _Names:
         )
 
 
+# while pytest parametrizes a test, the `indirect` it was asked to: which names pass their values
+# to fixtures, `None` where it could not be told
+_PARAMETRIZING = []
+
+
+def _record_the_pieces_of_test_ids():
+    """Has each callspec pytest makes say, of each piece of the id it gives its test, which names
+    the piece parametrizes the test by, and whether pytest passes their values to fixtures, as it
+    does a parametrized fixture's and those `indirect=` names. pytest makes a piece each time it
+    parametrizes a test, as it makes a callspec of the one before, and keeps the piece's id alone.
+    A callspec of which it could not be told keeps none, and its test's `params` are `null`."""
+    found = vars(_pytest.python)
+    # pytest 9 renamed `CallSpec2`, and warns of the old name
+    callspec_class = found.get("CallSpec") or found.get("CallSpec2")
+    setmulti = callspec_class.setmulti
+    if getattr(setmulti, "_by_records", False):
+        return
+    parametrize = _pytest.python.Metafunc.parametrize
+    signature = inspect.signature(parametrize)
+
+    def recording_parametrize(self, *args, **kwargs):
+        __tracebackhide__ = True
+        try:
+            indirect = signature.bind(self, *args, **kwargs).arguments.get("indirect", False)
+        except Exception:
+            indirect = None
+        _PARAMETRIZING.append(indirect)
+        try:
+            return parametrize(self, *args, **kwargs)
+        finally:
+            _PARAMETRIZING.pop()
+
+    def recording_setmulti(self, *args, **kwargs):
+        __tracebackhide__ = True
+        made = setmulti(self, *args, **kwargs)
+        try:
+            pieces = getattr(self, "_by_pieces", ())
+            # a piece pytest hides adds nothing to the id
+            if len(made._idlist) > len(self._idlist):
+                names = tuple(kwargs["argnames"])
+                indirect = _PARAMETRIZING[-1] if _PARAMETRIZING else None
+                fixture = indirect is True or (
+                    isinstance(indirect, (list, tuple)) and all(name in indirect for name in names)
+                )
+                pieces = (*pieces, (names, fixture))
+            if len(pieces) == len(made._idlist):
+                object.__setattr__(made, "_by_pieces", pieces)
+        except Exception:
+            pass
+        return made
+
+    recording_setmulti._by_records = True
+    callspec_class.setmulti = recording_setmulti
+    _pytest.python.Metafunc.parametrize = recording_parametrize
+
+
 def _suites(item):
     # the collectors from the file down: no directory or package
     chain = item.listchain()[:-1]
@@ -3785,7 +3892,9 @@ def _plain(name):
 
 
 class _Comparisons:
-    """Puts on the report of a phase that failed in an `==` what the two sides were."""
+    """Puts on the report of a phase that failed in an `==` what the two sides were: as the standard
+    messages write them, `by_comparison`, and, where pytest's full diff wrote them, one item a
+    line, as it wrote them, `by_compared` (see `_PrettyPrinted`)."""
 
     def __init__(self):
         # each `==` an assertion failing in the phase running compared, which
@@ -3806,7 +3915,8 @@ class _Comparisons:
             frame = frame.f_back
         if frame is None:
             return None
-        record = (frame, frame.f_lineno, frame.f_lasti, left, right)
+        # with what pytest's full diff wrote of each side, which `_PrettyPrinted` fills in
+        record = (frame, frame.f_lineno, frame.f_lasti, left, right, {})
         # an assertion explains each comparison it failed in, one call each; a
         # comparison it has explained already is the assertion failing again
         if (
@@ -3831,15 +3941,18 @@ class _Comparisons:
         if comparison is not None and report is not None:
             # a report of a plugin's own need not take it
             with contextlib.suppress(AttributeError):
-                report.by_comparison = comparison
+                for said, sides in comparison.items():
+                    if sides is not None:
+                        setattr(report, said, sides)
         return report
 
-    def of(self, report, item):
+    def of(self, report, item, said="by_comparison"):
         # a report a plugin made in place of the one it was put on is the one of its phase,
         # when the phase was reported once
         ours = item is not None and item is self._item
         found = self._found.get(report.when, []) if ours else []
-        return getattr(report, "by_comparison", found[0] if len(found) == 1 else None)
+        only = found[0] if len(found) == 1 else None
+        return getattr(report, said, None if only is None else only[said])
 
     @staticmethod
     def _comparison(compared, call):
@@ -3856,9 +3969,59 @@ class _Comparisons:
             and compared[0][0] is tb.tb_frame
             and compared[0][1] == tb.tb_lineno
         ):
-            _, _, _, left, right = compared[0]
-            return _by_teamcity.shown(left, right)
+            _, _, _, left, right, printed = compared[0]
+            full = None
+            if "left" in printed and "right" in printed:
+                full = _by_teamcity.shown(printed["left"], printed["right"])
+            return {"by_comparison": _by_teamcity.shown(left, right), "by_compared": full}
         return None
+
+
+class _PrettyPrinted:
+    """Keeps what pytest's full diff of a failing `==` wrote of each side, one item a line, which
+    it writes with `-v` and on CI: what pytest's pretty printer answers for the two sides while
+    pytest explains the comparison. Nothing is written that pytest did not write."""
+
+    def __init__(self, comparisons):
+        self._comparisons = comparisons
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_assertrepr_compare(self, config, op, left, right):
+        __tracebackhide__ = True
+        if op != "==":
+            return (yield)
+        printed = {}
+        # pytest 9 writes each side as lines, and pytest 8 as text
+        owns = {
+            name: getattr(PrettyPrinter, name)
+            for name in ("pformat", "pformat_lines")
+            if hasattr(PrettyPrinter, name)
+        }
+
+        def recording(name):
+            own = owns[name]
+
+            def written(printer, value, *args, **kwargs):
+                __tracebackhide__ = True
+                text = own(printer, value, *args, **kwargs)
+                shown = text if isinstance(text, str) else "\n".join(text)
+                for side, compared in (("left", left), ("right", right)):
+                    if value is compared:
+                        printed.setdefault(side, shown)
+                return text
+
+            return written
+
+        for name in owns:
+            setattr(PrettyPrinter, name, recording(name))
+        try:
+            return (yield)
+        finally:
+            for name, own in owns.items():
+                setattr(PrettyPrinter, name, own)
+            compared = self._comparisons._compared
+            if compared and compared[-1][3] is left and compared[-1][4] is right:
+                compared[-1][5].update(printed)
 
 
 class _StrictXPasses:
@@ -3883,6 +4046,242 @@ class _StrictXPasses:
             with contextlib.suppress(AttributeError):
                 report.by_strict_xpass = xfailed.reason
         return report
+
+
+# what the reporter uses of the standard library, bound as the plugin is loaded: a test can patch
+# what a module holds while it runs, as `monkeypatch.setattr(json, "dumps", ...)` does
+_dumps = json.dumps
+_abspath, _realpath, _isabs = os.path.abspath, os.path.realpath, os.path.isabs
+_join, _SEP = os.path.join, os.sep
+_FROZEN = importlib.machinery.FrozenImporter
+
+# pytest's formatter of a failure, which pytest 9 renamed
+_FORMATTER = getattr(_pytest._code.code, "ExceptionInfoFormatter", None) or getattr(
+    _pytest._code.code, "FormattedExcinfo"
+)
+
+# while a report is being made, what each entry of the traceback pytest writes into it is of, by
+# the entry's id (see `_read_the_frames_pytest_reports`)
+_RECORDING = []
+
+# what a report is given when what its `byTestReport` says of it could not be told: its test is
+# sent none
+_UNTOLD = ""
+
+
+def _read_the_frames_pytest_reports():
+    """Has pytest's formatter of a failure say, while a report is being made, which frame each
+    entry of the traceback it writes into the report is of: pytest's filter of a test's frames,
+    `--full-trace`, `--tb` and its cut of a recursion choose the frames, and only pytest's report
+    of them says which it chose."""
+    own = _FORMATTER.repr_traceback_entry
+    if getattr(own, "_by_reads", False):
+        return
+
+    def repr_traceback_entry(self, entry, *args, **kwargs):
+        __tracebackhide__ = True
+        written = own(self, entry, *args, **kwargs)
+        if _RECORDING and entry is not None:
+            _RECORDING[-1][id(written)] = (written, entry)
+        return written
+
+    repr_traceback_entry._by_reads = True
+    _FORMATTER.repr_traceback_entry = repr_traceback_entry
+
+
+class _Details:
+    """Puts on the report of each phase of a test what the test's `byTestReport` says of the phase
+    beyond its standard messages, where the test ran: as `by_details`, the exception a phase failed
+    with, the exceptions chained to it, and the frames of each pytest's report of it holds, read
+    off that report; and as `by_log`, the records pytest's logging captured in a phase. Each is
+    plain data, which a pytest-xdist worker sends as it is. A file is named as python names it,
+    and the pytest that writes the messages names it as the project does once the test has
+    finished: a test can patch what that takes while it runs.
+
+    No `__repr__`, `__str__` or comparison of the test's values is called that pytest did not call
+    reporting the test, but that of the values a failed test is parametrized with, which pytest
+    writes as it reports the failure. A passing phase that logged nothing has neither, and what
+    could not be told leaves `by_details` `_UNTOLD`."""
+
+    def __init__(self, config):
+        self._config = config
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_makereport(self, item, call):
+        __tracebackhide__ = True
+        read = {}
+        _RECORDING.append(read)
+        try:
+            report = yield
+        finally:
+            _RECORDING.remove(read)
+        if report is None:
+            return report
+        try:
+            log = self._log()
+            details = None
+            if call.excinfo is not None and (report.failed or _xfailed(report)):
+                details = _failure(item, call.excinfo, report, read)
+        except Exception:
+            log, details = None, _UNTOLD
+        # a report of a plugin's own need not take them
+        with contextlib.suppress(Exception):
+            if log:
+                report.by_log = log
+            if details is not None:
+                report.by_details = details
+        return report
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        # a subtest's report is made of its test's while the test runs, holding the records its
+        # test has logged so far, which are not the subtest's
+        if _is_subtest(report):
+            with contextlib.suppress(Exception):
+                getattr(report, "__dict__", {}).pop("by_log", None)
+
+    def _log(self):
+        # the records of the phase, of which pytest's log of it is written, in one pass
+        logging = self._config.pluginmanager.get_plugin("logging-plugin")
+        if logging is None:
+            return None
+        return [_log_record(record) for record in logging.report_handler.records]
+
+
+def _failure(item, excinfo, report, read):
+    """The exception of `excinfo` that failed the phase `report` is of, the exceptions chained to
+    it, each with what pytest's crash line of it says, and the frames of each the report holds,
+    by the entries of the report `read` says the frames of."""
+    value = excinfo.value
+    # pytest's chain of the exception: the cause it was raised from, or else the exception it was
+    # raised while handling, each once, and none it was raised `from None` while handling
+    chain = [(value, None)]
+    seen = {id(value)}
+    error = value
+    while True:
+        if error.__cause__ is not None:
+            error, relation = error.__cause__, "cause"
+        elif error.__context__ is not None and not error.__suppress_context__:
+            error, relation = error.__context__, "context"
+        else:
+            break
+        if id(error) in seen:
+            break
+        seen.add(id(error))
+        chain.append((error, relation))
+    # pytest's report of each, the innermost first. it writes one report of the exception alone
+    # where it shows no chain: of a fixture it could not find, under `--tb=native`, and of an item
+    # of a plugin's own that writes its failure itself
+    written = getattr(report.longrepr, "chain", None)
+    if written is None or len(written) != len(chain):
+        crash = getattr(report.longrepr, "reprcrash", None)
+        written = [None] * (len(chain) - 1) + [(None, crash, None)]
+    test = _test_code(item)
+    shown = []
+    # each exception's relation is how it led to the exception after it, outward
+    for (error, relation), each in zip(reversed(chain), written):
+        reprtraceback, reprcrash = (None, None) if each is None else each[:2]
+        text = getattr(reprcrash, "message", None)
+        shown.append(
+            {
+                "type": _type_name(type(error)),
+                "message": None if text is None else _message(text, type(error)),
+                "explanation": [] if text is None else text.split("\n"),
+                "relation": relation,
+                "frames": _frames(reprtraceback, read, test),
+            }
+        )
+    *causes, outermost = shown
+    exception = {key: outermost[key] for key in ("type", "message", "explanation")}
+    for cause in causes:
+        del cause["explanation"]
+    details = {"exception": exception, "causes": causes, "frames": outermost["frames"]}
+    callspec = getattr(item, "callspec", None)
+    if report.failed and callspec is not None:
+        # pytest writes the values of a failed test's parameters as it reports it
+        details["paramReprs"] = {
+            _plain(name): saferepr(value) for name, value in callspec.params.items()
+        }
+    return details
+
+
+def _message(text, error_type):
+    # what pytest's crash line of an exception says after the name of its type, which it leaves
+    # out of an assertion it rewrote
+    name = _type_name(error_type)
+    if text.startswith(name + ": "):
+        return text[len(name) + 2 :]
+    return "" if text == name else text
+
+
+def _frames(reprtraceback, read, test):
+    """The frames of the entries of `reprtraceback`, pytest's report of the traceback of one
+    exception, deepest last: those `read` says it wrote of a frame, but one written as the
+    exception's value alone, as `pytest.fail(pytrace=False)` asks. Each has its file as python
+    names it, `frozen` for code python holds rather than reads, and the arguments and locals
+    pytest wrote of it."""
+    frames = []
+    for written in getattr(reprtraceback, "reprentries", ()):
+        known = read.get(id(written))
+        if known is None or known[0] is not written or written.style == "value":
+            continue
+        entry = known[1]
+        code = entry.frame.code.raw
+        args = getattr(written, "reprfuncargs", None)
+        local = getattr(written, "reprlocals", None)
+        frame = {
+            "file": code.co_filename,
+            "line": entry.lineno + 1,
+            "function": entry.name,
+            "test": test is not None and code is test,
+            "args": {} if args is None else {name: shown for name, shown in args.args},
+            "locals": {} if local is None else _locals(local.lines),
+        }
+        if entry.frame.f_globals.get("__loader__") is _FROZEN:
+            frame["frozen"] = True
+        frames.append(frame)
+    return frames
+
+
+def _locals(lines):
+    # the locals pytest wrote of a frame, each a line of its name, padded, ` = ` and its value
+    shown = {}
+    for line in lines:
+        name, equals, value = line.partition(" = ")
+        if equals:
+            shown[name.rstrip()] = value
+    return shown
+
+
+def _test_code(item):
+    # the code of the test's own function, whose frame is the test's, as pytest finds it to cut
+    # its report of a failure at
+    if not isinstance(item, pytest.Function):
+        return None
+    try:
+        return getrawcode(get_real_func(item.obj))
+    except Exception:
+        return None
+
+
+def _log_record(record):
+    # a record pytest's logging captured, the message of which it wrote as it captured it, as its
+    # level, logger, message, file as python names it, and line
+    message = record.__dict__.get("message")
+    if not isinstance(message, str):
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = saferepr(record.msg)
+    return (record.levelname, record.name, message, record.pathname, record.lineno)
+
+
+def _type_name(error_type):
+    # the name python writes an exception's type by
+    module = error_type.__module__
+    if module in ("builtins", "__main__"):
+        return error_type.__qualname__
+    return f"{module}.{error_type.__qualname__}"
 
 
 class _Described:
@@ -4021,6 +4420,8 @@ class _TeamCity:
         self._logging = None
         self._live_when = None
         self._live_shown = False
+        # which files are of no project, once a test is reported
+        self._library = None
 
     def _message(self, kind, **attributes):
         # a plugin that runs tests in processes forked from this one reports them here
@@ -4088,7 +4489,9 @@ class _TeamCity:
                 self._live_shown = True
                 text = f"----- live log {self._live_when} -----\n" + text
             test["live"][id(record)] = record
-            self._message("testStdErr", **test["names"], out=text)
+            self._message(
+                "testStdErr", **test["names"], out=text, **_section_of("live log", self._live_when)
+            )
             return None
 
         handler.set_when, handler.emit = logging_in, write
@@ -4116,6 +4519,7 @@ class _TeamCity:
         of = [test for test in running if test["nodeid"] == nodeid]
         if len(of) == 1:
             of[0]["warnings"].append(warning_record_to_str(warning_message))
+            of[0]["warning_records"].append(warning_message)
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_configure_node(self, node):
@@ -4223,7 +4627,9 @@ class _TeamCity:
             "location": test["location"],
             "suites": [suite for suite, _, _ in test["suites"]],
             "phases": [],
+            "params": test.get("params"),
             "warnings": [],
+            "warning_records": [],
             "subtests": 0,
             # the records of its live log sent with it, by their ids, and whether the captured
             # records of each phase were all among them, by the id of the phase's report
@@ -4350,11 +4756,12 @@ class _TeamCity:
     def _finish(self, test):
         names, phases = test["names"], test["phases"]
         own = []
-        failed_subtests = 0
+        failed_subtests = []
         for report in phases:
             previous = own[-1] if own else None
             if _is_subtest(report):
-                failed_subtests += report.failed
+                if report.failed:
+                    failed_subtests.append(report)
                 self._subtest(test, report, previous)
             else:
                 own.append(report)
@@ -4362,34 +4769,65 @@ class _TeamCity:
                 self._output(names, report, previous, logged)
         if test["warnings"]:
             warnings = _section("warnings", "".join(test["warnings"]))
-            self._message("testStdErr", **names, out=warnings)
+            self._message("testStdErr", **names, out=warnings, **_section_of("warnings"))
             # what was sent with the test is left out of pytest's warnings summary
             for text in test["warnings"]:
                 self._warned[test["nodeid"], text] += 1
         failed = [report for report in own if report.failed]
         skipped = [report for report in own if report.skipped]
         finished = {}
+        # the report the test came to what it did by, and what it came to and in which phase where
+        # no report says
+        decided, outcome, phase = None, None, None
         if failed:
             self._failed(names, failed, test["item"])
+            decided = failed[0]
         elif test["died"]:
             self._message("testFailed", **names, message="the worker running it died", details="")
+            outcome = "failed"
         elif skipped:
             self._ignored(names, skipped[0])
+            decided = skipped[0]
         elif not own:
             self._message("testIgnored", **names, message="nothing was reported of it")
+            outcome = "skipped"
         elif failed_subtests:
             # a test a subtest of which failed has failed, as pytest 9 fails it, whichever
             # subtests ran: pytest-subtests and pytest's own `unittest` subtests pass it
-            s = "s" if failed_subtests > 1 else ""
-            message = f"contains {failed_subtests} failed subtest{s}"
+            count = len(failed_subtests)
+            s = "s" if count > 1 else ""
+            message = f"contains {count} failed subtest{s}"
             self._message("testFailed", **names, message=message, details=message)
-        elif any(_xfailed(report) for report in own):
-            finished = _XPASSED
+            outcome, phase = "failed", failed_subtests[0].when
+        else:
+            xpassed = [report for report in own if _xfailed(report)]
+            if xpassed:
+                finished = _XPASSED
+            last = _ran_last(own)
+            calls = [report for report in last if report.when == "call"]
+            decided = (xpassed or calls or last)[-1]
+        if decided is not None:
+            outcome, phase = _outcome(decided), decided.when
         duration = sum(report.duration for report in own)
+        self._report(
+            names,
+            {"outcome": outcome, "phase": phase, "duration": duration, "params": test["params"]},
+            decided,
+            test["item"],
+            {"log": _ran_last(own), "warnings": test["warning_records"]},
+        )
         self._message("testFinished", **names, duration=str(int(duration * 1000)), **finished)
         for report in phases:
             # pytest keeps each report to the end of the run
-            for said in ("by_comparison", "by_strict_xpass", "by_test", "by_tests"):
+            for said in (
+                "by_comparison",
+                "by_compared",
+                "by_details",
+                "by_log",
+                "by_strict_xpass",
+                "by_test",
+                "by_tests",
+            ):
                 getattr(report, "__dict__", {}).pop(said, None)
         self._starting.pop(test["nodeid"], None)
         self._done[test["id"]] += 1
@@ -4405,7 +4843,7 @@ class _TeamCity:
             if not left:
                 self._close_suite(suite)
 
-    def _output(self, names, report, previous, logged=False):
+    def _output(self, names, report, previous, logged):
         # what was captured of a test, each section once: a report holds every section the
         # reports of the test before it held, `previous` the last of them, which a plugin that runs
         # the test again keeps too. pytest's log of a phase the live log sent every record of is
@@ -4422,7 +4860,77 @@ class _TeamCity:
             elif "stderr" in title:
                 self._message("testStdErr", **names, out=content)
             else:
-                self._message("testStdErr", **names, out=_section(title, content))
+                self._message(
+                    "testStdErr", **names, out=_section(title, content), **_captured(title)
+                )
+
+    def _report(self, names, result, decided, item, sections):
+        """Sends the `byTestReport` of a test: what it came to, `result`, the exception of the
+        report `decided` it, and the log records and warnings of it, `sections`, each file named
+        as the project names it. A test none can be told of is sent none: the reporter never
+        breaks a run."""
+        try:
+            data = self._data(result, decided, item, sections)
+        except Exception:
+            data = None
+        if data is not None:
+            self._message("byTestReport", **names, data=data)
+
+    def _data(self, result, decided, item, sections):
+        details = getattr(decided, "by_details", None)
+        if details == _UNTOLD:
+            return None
+        details = details or {}
+        exception = details.get("exception")
+        if exception is not None:
+            # the sides of the `==` the standard message carries, as pytest's full diff wrote
+            # them where it wrote them
+            standard = self._comparisons.of(decided, item)
+            if standard is not None:
+                left, right = self._comparisons.of(decided, item, "by_compared") or standard
+                exception = {**exception, "comparison": {"op": "==", "left": left, "right": right}}
+        if self._library is None:
+            self._library = _Library()
+        frame, located = self._library.frame, self._library.located
+        data = {
+            "outcome": result["outcome"],
+            "phase": result["phase"],
+            "durationMs": int(result["duration"] * 1000),
+            "params": result["params"],
+        }
+        if "paramReprs" in details:
+            data["paramReprs"] = details["paramReprs"]
+        data.update(
+            {
+                "exception": exception,
+                "causes": [
+                    {**cause, "frames": [frame(each) for each in cause["frames"]]}
+                    for cause in details.get("causes", ())
+                ],
+                "frames": [frame(each) for each in details.get("frames", ())],
+                "sections": {
+                    "log": [
+                        {
+                            "level": level,
+                            "logger": logger,
+                            "message": message,
+                            **located(path, line),
+                        }
+                        for report in sections["log"]
+                        for level, logger, message, path, line in getattr(report, "by_log", ())
+                    ],
+                    "warnings": [
+                        {
+                            "category": warning.category.__name__,
+                            "message": str(warning.message),
+                            **located(warning.filename, warning.lineno),
+                        }
+                        for warning in sections["warnings"]
+                    ],
+                },
+            }
+        )
+        return _dumps(data, ensure_ascii=False, separators=(",", ":"))
 
     def _failed(self, names, failed, item):
         # one failure is sent of a test, the first of its phases that failed, with what the others
@@ -4475,12 +4983,25 @@ class _TeamCity:
             locationHint=test["location"],
             subtest="true",
         )
-        self._output(names, report, previous)
+        self._output(names, report, previous, False)
         if report.failed:
             self._failed(names, [report], None)
         elif report.skipped:
             self._ignored(names, report)
         finished = _XPASSED if report.passed and _xfailed(report) else {}
+        # the records pytest logged in a subtest are known as the text of its log alone
+        self._report(
+            names,
+            {
+                "outcome": _outcome(report),
+                "phase": report.when,
+                "duration": report.duration,
+                "params": test["params"],
+            },
+            report,
+            None,
+            {"log": [], "warnings": []},
+        )
         self._message(
             "testFinished", **names, duration=str(int(report.duration * 1000)), **finished
         )
@@ -4511,6 +5032,114 @@ _XPASSED = {"outcome": "xpassed"}
 def _xfailed(report):
     # pytest's own mark of a report of a test that was expected to fail
     return hasattr(report, "wasxfail")
+
+
+def _outcome(report):
+    # what a test came to by the report that decided it, as its standard messages say it
+    if report.failed:
+        if getattr(report, "by_strict_xpass", None) is not None:
+            return "xpassed"
+        return "error" if report.when in _ERRING else "failed"
+    if report.skipped:
+        return "xfailed" if _xfailed(report) else "skipped"
+    return "xpassed" if _xfailed(report) else "passed"
+
+
+def _ran_last(reports):
+    # the reports of the last time a test ran, of one a plugin ran again: each time starts with
+    # its setup
+    setups = [index for index, report in enumerate(reports) if report.when == "setup"]
+    return reports[setups[-1] :] if setups else reports
+
+
+# the phases of a test, by which the title pytest gives a section it captured of one ends
+_PHASES = ("setup", "call", "teardown")
+
+
+def _section_of(section, phase=None):
+    """The attributes a `testStdErr` that holds a section by writes is marked with, so that the
+    section is told from what the test wrote, which can hold its heading: `bySection`, what it is,
+    and `phase`, the phase of the test it is of, where it is of one."""
+    marked = {"bySection": section}
+    if phase in _PHASES:
+        marked["phase"] = phase
+    return marked
+
+
+def _captured(title):
+    # the attributes of a section pytest captured of a test under `title`, which pytest writes
+    # `Captured <what> <phase>`
+    what, _, phase = title.rpartition(" ")
+    if phase not in _PHASES or not what.startswith("Captured "):
+        return _section_of(title)
+    return _section_of(what[len("Captured ") :], phase)
+
+
+class _Library:
+    """Which files are no part of the project: python's standard library, the environment's
+    installed packages, and by's own python, which runs the program. A file is of one as python
+    names it, as the environment names the directory, or with each of their links resolved: an
+    installed package can be a link out of the directory, as uv's `link-mode=symlink` and nix
+    install one."""
+
+    def __init__(self):
+        paths = sysconfig.get_paths()
+        directories = {paths[key] for key in ("stdlib", "platstdlib", "purelib", "platlib")}
+        directories.update(site.getsitepackages())
+        if site.ENABLE_USER_SITE:
+            directories.add(site.getusersitepackages())
+        self._directories = tuple(
+            {
+                _join(resolve(directory), "")
+                for directory in directories
+                for resolve in (_abspath, _realpath)
+            }
+        )
+        own = [*_by_runner._MACHINERY, *_by_runner.BY_CODE]
+        self._own = {resolve(path) for path in own for resolve in (_abspath, _realpath)}
+        # what each file and line was found to be, which a test logging a record a line asks
+        # again of each
+        self._located = {}
+        self._held = {}
+
+    def located(self, path, line):
+        """Where the 1-based `line` of a file python names `path` is in the project, and a file
+        python names by no path, as it names code it holds rather than reads, as it names it."""
+        key = (path, line)
+        known = self._located.get(key)
+        if known is None:
+            if _isabs(path):
+                file, line = _by_teamcity.place(path, line)
+                known = {"file": file, "line": line}
+            else:
+                known = {"file": path, "line": line}
+            self._located[key] = known
+        return known
+
+    def _holds(self, path):
+        held = self._held.get(path)
+        if held is None:
+            held = any(
+                found in self._own or found.startswith(self._directories)
+                for found in (_abspath(path), _realpath(path))
+            )
+            self._held[path] = held
+        return held
+
+    def frame(self, frame):
+        """A frame `_Details` sent, its file named as the project names it, and whether it is of
+        no part of the project: in a file of none, or code python holds rather than reads, as it
+        holds modules of its standard library."""
+        path = frame["file"]
+        library = self._holds(path) if _isabs(path) else frame.get("frozen", False)
+        return {
+            **self.located(path, frame["line"]),
+            "function": frame["function"],
+            "library": library,
+            "test": frame["test"],
+            "args": frame["args"],
+            "locals": frame["locals"],
+        }
 
 
 def _head_line(report):

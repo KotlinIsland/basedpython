@@ -1796,7 +1796,13 @@ does. what it writes:
     the pytest `by run` starts is sent with it as each record is logged, under
     `----- live log call -----` and pytest's title of each other phase, and the captured
     log of a phase is left out when the live log sent every record of it. a warning of a
-    test the run stopped in is left to the warnings summary
+    test the run stopped in is left to the warnings summary. a section is never sent in the
+    message of what the test wrote to its standard error, which can hold a line like its
+    heading: each is a `testStdErr` of its own, starting with its heading, and carries
+    `bySection`, `log`, `warnings` or `live log`, or what pytest titled another section with,
+    `Captured <what> <phase>`, `<what>`, and `phase`, `setup`, `call` or `teardown`, where it is
+    of a phase. the live log is sent a record a message, the first of a phase starting with the
+    heading, each marked. what the test wrote itself carries neither
 - `testFailed` when any of its setup, call or teardown failed: the error's line as
     `message`, and pytest's report of the failure as `details`, every frame at its `.by`
     line. a test whose setup or teardown failed, and whose call did not fail first, is
@@ -1812,6 +1818,7 @@ does. what it writes:
     anything else as `pprint` writes it. `assert a == b or c == d` carries neither
 - `testIgnored` for a test skipped, with the reason, or failing as expected, with
     `expected failure:` and the reason, and `outcome='xfailed'`
+- `byTestReport`, the test's report as json in `data`, described below
 - `testFinished` with its `duration` in milliseconds, and `outcome='xpassed'` for a
     test that passed where `xfail` expected it to fail
 
@@ -1823,6 +1830,88 @@ its test. its output, its result and its `testFinished` follow as a test's do. a
 subtest of which failed has failed, with `testFailed` and `contains 1 failed subtest` as
 its `message`, as pytest 9 fails one of its `subtests` fixture: by fails it whichever runs
 its subtests, though pytest-subtests and pytest's `subTest` of a unittest test pass it
+
+`byTestReport` is sent of each test and each subtest, with its `name` and `nodeId`, as the
+message right before its `testFinished`. its `data` is a json object, for an IDE's card of the
+test's failure. it is read off the report pytest made of the test: what it says of a value is
+what pytest wrote of it, and no `__repr__`, `__str__` or comparison of the test's is called that
+pytest did not call reporting it, but the `__repr__` of the values a failed test is
+parametrized with. a test whose report could not be read, as one that broke what reading it
+takes, is sent none, and the run goes on:
+
+```json
+{"outcome": "failed", "phase": "call", "durationMs": 0,
+ "params": [{"names": ["n", "sq"], "id": "3-10"}],
+ "paramReprs": {"n": "3", "sq": "10"},
+ "exception": {"type": "AssertionError", "message": "assert (3 * 3) == 10",
+               "explanation": ["assert (3 * 3) == 10"],
+               "comparison": {"op": "==", "left": "9", "right": "10"}},
+ "causes": [],
+ "frames": [{"file": "tests/test_square.py", "line": 7, "function": "test_square",
+             "library": false, "test": true, "args": {"n": "3", "sq": "10"}, "locals": {}}],
+ "sections": {"log": [{"level": "WARNING", "logger": "app", "message": "cache miss",
+                       "file": "tests/test_square.py", "line": 6}],
+              "warnings": [{"category": "DeprecationWarning", "message": "old",
+                            "file": "tests/test_square.py", "line": 5}]}}
+```
+
+- `outcome`: `passed`, `failed`, `error`, `skipped`, `xfailed` or `xpassed`, as the
+    standard messages say it: a strict xpass is `xpassed`, and a setup or teardown error
+    `error`. `phase`: `setup`, `call` or `teardown`, the phase that decided it, that of its
+    first failed subtest for a test a subtest of which failed, `???` for a test pytest-xdist
+    reports its worker died in, as pytest-xdist names that phase, and `null` for a test whose
+    worker died with no report of it and one of which nothing was reported. of a test a
+    plugin ran again, as pytest-rerunfailures does, they are of the last time it ran.
+    `durationMs`: the `duration` of its `testFinished`
+- `params`: the pieces of the bracket of the test's node id, one each time pytest
+    parametrized the test, in the order they are in the bracket, which for stacked
+    `@pytest.mark.parametrize` decorators is the one nearest the function first:
+    `test_x[1-3]` of `parametrize("b", [3])` over `parametrize("a", [1, 2])` is
+    `[{"names": ["a"], "id": "1"}, {"names": ["b"], "id": "3"}]`. each has `names`, the
+    names the piece parametrizes the test by, `["n", "sq"]` for `parametrize("n, sq", ...)`
+    and the fixture's name for a parametrized fixture, and `id`, the id pytest made of it,
+    as `ids=` and `pytest.param(id=)` give it. a piece pytest passes the values of to
+    fixtures, of `@pytest.fixture(params=...)` or of names `indirect=` gives, has
+    `"fixture": true`. a piece's `id` holds the suffix pytest adds to make a duplicate
+    unique, `a0`, and an id can hold a `-` of its own: the node id is the test's name, and
+    the pieces are not to be read back out of it. empty for a test that is not
+    parametrized, and `null` where it could not be told, as of a test a pytest-xdist worker
+    died before reporting. a subtest has its test's
+- `paramReprs`, of a test that failed or errored only: the value of each name of `params`,
+    a parametrized fixture's the value it was given, as pytest's `saferepr` writes it, cut at
+    its length, as pytest writes them reporting the failure
+- `exception`: what the deciding phase raised, of a test that failed, errored or failed as
+    expected, `null` otherwise: its `type`, as python names it, and what pytest's line of its
+    failure says, its `message`, after the name of its type, and `explanation`, its lines,
+    as pytest writes them under the line that raised it without the `E`. both follow `-v`
+    as pytest's do, and `message` is `null` and `explanation` empty where pytest wrote no
+    such line, as of a doctest or a fixture it could not find. `comparison` is there when
+    the test's `testFailed` carries `type='comparisonFailure'`, and of a test that failed as
+    expected where its `testFailed` would have: the two sides of the `==`
+    as pytest's full diff wrote them, one item a line, so a line diff of them is a diff of
+    their items, where pytest wrote one, with `-v` or on CI, and otherwise as `actual` and
+    `expected` are
+- `causes`: the exceptions chained to it as pytest reports them, in pytest's order, the
+    innermost first: each with its `type`, `message` and `frames`, and `relation`, how the
+    entry links to the next exception outward, the next entry, or `exception` for the last:
+    `cause` where it is that exception's `__cause__`, raised `from` it, and `context` where
+    it is that exception's `__context__`, the one it was raised while handling. a context
+    `raise ... from None` hides is left out, as pytest leaves it out
+- `frames`: the frames of the exception pytest's report holds, the deepest last, chosen as
+    pytest chooses them, by its filter of a test's frames, `--full-trace` and its cut of a
+    recursion: `file`, relative to the project when it is in it and the `.by` of a `.by`
+    module, and its 1-based `line`; `function`; `library`, whether it is python's standard
+    library, an installed package or by's own, as python names the file or with its links
+    resolved; `test`, whether it is the test function's; `args`, the arguments pytest wrote
+    of it, of a frame it writes in full only, as `--tb=auto` writes the first and the last
+    and `--tb=long` each, and `{}` otherwise; and `locals`, the locals pytest wrote of it
+    with `--showlocals`, and `{}` otherwise. each value is as pytest wrote it, cut where it
+    cut it. with `--tb=native`, of which pytest's report holds python's text alone, there
+    are none, and of a failure pytest reports no frame of, as `pytest.fail(pytrace=False)`
+    asks, a doctest, or an item of a plugin's own that writes its failure itself, none either
+- `sections`: `log`, each record pytest's logging captured of the test, and `warnings`,
+    each warning it raised. what the test wrote is its `testStdOut` and `testStdErr`. a
+    subtest's `log` is empty, its log being sent as text
 
 `enteredTheMatrix` and `testCount` aside, each message has a `nodeId`, the id of the one
 suite or test it is about, and the message that starts a suite or a test has a

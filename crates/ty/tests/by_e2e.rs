@@ -6456,7 +6456,8 @@ fn run_in_place_pytest_refuses_a_pytest_older_than_it_runs() {
 }
 
 /// `by run --in-place --python PYTHON pytest ARGS` in `dir`, with `env` set: its exit status and
-/// standard output
+/// standard output. `CI` and `BUILD_NUMBER` are taken out of the environment unless `env` sets
+/// them, as pytest explains a comparison in full on CI, which it says it is by either
 fn in_place_pytest(
     dir: &Path,
     cache: &Path,
@@ -6465,6 +6466,8 @@ fn in_place_pytest(
     args: &[&str],
 ) -> (Option<i32>, String) {
     let output = in_place(dir, cache)
+        .env_remove("CI")
+        .env_remove("BUILD_NUMBER")
         .envs(env.iter().copied())
         .args(["--python", python, "pytest"])
         .args(args)
@@ -7163,6 +7166,1194 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
                 "{args:?}: {stdout}"
             );
         }
+    }
+}
+
+/// the `byTestReport` of the test `id`, its data parsed, having checked that it is the message
+/// before the test's `testFinished`
+fn test_report(messages: &[ServiceMessage], id: &str, stdout: &str) -> serde_json::Value {
+    let finished = messages
+        .iter()
+        .position(|message| message.kind == "testFinished" && message.get("nodeId") == Some(id))
+        .unwrap_or_else(|| panic!("no testFinished of {id}:\n{stdout}"));
+    let report = finished
+        .checked_sub(1)
+        .map(|before| &messages[before])
+        .filter(|before| before.kind == "byTestReport" && before.get("nodeId") == Some(id))
+        .unwrap_or_else(|| panic!("no byTestReport of {id} before its testFinished:\n{stdout}"));
+    let data = report.get("data").unwrap_or_default();
+    serde_json::from_str(data).unwrap_or_else(|error| panic!("{error}: {data}"))
+}
+
+/// each finished test is sent a `byTestReport` before its `testFinished`, the json an IDE builds
+/// its card of the test's failure by: what it came to and in which phase, its parameters, the
+/// exception it failed with, what pytest explained of it and the two sides of the `==` it failed,
+/// the exceptions chained to it, the frames pytest shows of each, which of them are a library's and
+/// which the test's, with the arguments pytest writes of each, and what was captured of the test
+#[test]
+fn run_in_place_pytest_sends_a_report_of_each_test_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_report.py"),
+        r#"import json
+import logging
+import warnings
+
+import pytest
+
+
+def helper(x):
+    raise ValueError(f"bad {x}")
+
+
+class Bad:
+    def __repr__(self):
+        raise RuntimeError("no repr")
+
+
+def check(value):
+    assert value is None
+
+
+@pytest.fixture
+def broken():
+    raise RuntimeError("db down")
+
+
+@pytest.fixture
+def cleanup():
+    yield
+    raise OSError("cleanup failed")
+
+
+def test_dict():
+    assert {"a": 1, "b": 2} == {"a": 1, "b": 3}
+
+
+def test_text():
+    assert "one\ntwo\nthree" == "one\n2\nthree"
+
+
+@pytest.mark.parametrize("n, sq", [(3, 10), (2, 4)])
+def test_square(n, sq):
+    assert n * n == sq
+
+
+def test_helper():
+    helper(1)
+
+
+def test_chain():
+    try:
+        helper(2)
+    except ValueError as error:
+        raise RuntimeError("wrapped") from error
+
+
+def test_library():
+    json.loads("{")
+
+
+def test_output():
+    print("out")
+    logging.getLogger("app").warning("cache miss")
+    warnings.warn("old", DeprecationWarning)
+
+
+def test_bad_repr():
+    check(Bad())
+
+
+def test_setup_error(broken):
+    pass
+
+
+def test_teardown_error(cleanup):
+    pass
+
+
+@pytest.mark.xfail(reason="known bug")
+def test_xfail():
+    assert 1 == 2
+
+
+@pytest.mark.xfail(reason="flaky")
+def test_xpass():
+    pass
+
+
+@pytest.mark.skip(reason="not here")
+def test_skip():
+    pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_frames.by"),
+        "def total(a: int, b: int) -> None:\n    let sum = a + b\n    raise ValueError(f\"sum {sum}\")\n\n\ndef test_by():\n    total(1, 2)\n",
+    )
+    .unwrap();
+    let file = "tests/test_report.py";
+    let test = |name: &str| format!("{file}::{name}");
+    let frame = |line: u32, function: &str, is_test: bool, args: serde_json::Value| {
+        serde_json::json!({
+            "file": file, "line": line, "function": function, "library": false,
+            "test": is_test, "args": args, "locals": {},
+        })
+    };
+
+    for args in reported_runs(&python, &[file, "tests/test_frames.by"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let report = |id: &str| test_report(&messages, id, &stdout);
+        assert_eq!(
+            ids(&messages, "byTestReport").len(),
+            ids(&messages, "testFinished").len(),
+            "{args:?}: {stdout}"
+        );
+
+        let dict = report(&test("test_dict"));
+        assert_eq!(
+            (&dict["outcome"], &dict["phase"], &dict["params"]),
+            (&"failed".into(), &"call".into(), &serde_json::json!([])),
+            "{args:?}: {dict}"
+        );
+        assert!(dict["durationMs"].is_u64(), "{args:?}: {dict}");
+        assert_eq!(
+            dict["exception"]["type"], "AssertionError",
+            "{args:?}: {dict}"
+        );
+        // one item a line, as pytest's full diff writes them with `-v`, and as the standard
+        // message has them without, of which pytest writes no full diff
+        let sides = if args.contains(&"-v") {
+            (
+                "{\n    'a': 1,\n    'b': 2,\n}",
+                "{\n    'a': 1,\n    'b': 3,\n}",
+            )
+        } else {
+            ("{'a': 1, 'b': 2}", "{'a': 1, 'b': 3}")
+        };
+        assert_eq!(
+            dict["exception"]["comparison"],
+            serde_json::json!({"op": "==", "left": sides.0, "right": sides.1}),
+            "{args:?}: {dict}"
+        );
+        // a comparison is sent of a failed test where its standard message carries one
+        for finished in ids(&messages, "testFailed") {
+            let compared = report(finished)["exception"].get("comparison").is_some();
+            let standard = messages.iter().any(|message| {
+                message.kind == "testFailed"
+                    && message.get("nodeId") == Some(finished)
+                    && message.get("type") == Some("comparisonFailure")
+            });
+            assert_eq!(compared, standard, "{args:?}: {finished}: {stdout}");
+        }
+        assert_eq!(
+            dict["frames"],
+            serde_json::json!([frame(33, "test_dict", true, serde_json::json!({}))]),
+            "{args:?}: {dict}"
+        );
+        let text = report(&test("test_text"));
+        assert_eq!(
+            text["exception"]["comparison"],
+            serde_json::json!({"op": "==", "left": "one\ntwo\nthree", "right": "one\n2\nthree"}),
+            "{args:?}: {text}"
+        );
+
+        let square = report(&test("test_square[3-10]"));
+        let args_of_square = serde_json::json!({"n": "3", "sq": "10"});
+        assert_eq!(
+            (&square["params"], &square["paramReprs"]),
+            (
+                &serde_json::json!([{"names": ["n", "sq"], "id": "3-10"}]),
+                &args_of_square
+            ),
+            "{args:?}: {square}"
+        );
+        assert_eq!(
+            square["exception"],
+            serde_json::json!({
+                "type": "AssertionError",
+                "message": "assert (3 * 3) == 10",
+                "explanation": ["assert (3 * 3) == 10"],
+                "comparison": {"op": "==", "left": "9", "right": "10"},
+            }),
+            "{args:?}: {square}"
+        );
+        assert_eq!(
+            square["frames"],
+            serde_json::json!([frame(42, "test_square", true, args_of_square)]),
+            "{args:?}: {square}"
+        );
+        let passed = report(&test("test_square[2-4]"));
+        assert_eq!(
+            passed,
+            serde_json::json!({
+                "outcome": "passed", "phase": "call", "durationMs": passed["durationMs"],
+                "params": [{"names": ["n", "sq"], "id": "2-4"}], "exception": null, "causes": [],
+                "frames": [],
+                "sections": {"log": [], "warnings": []},
+            }),
+            "{args:?}: {passed}"
+        );
+
+        let helped = report(&test("test_helper"));
+        assert_eq!(
+            helped["exception"],
+            serde_json::json!({
+                "type": "ValueError", "message": "bad 1", "explanation": ["ValueError: bad 1"],
+            }),
+            "{args:?}: {helped}"
+        );
+        assert_eq!(
+            helped["frames"],
+            serde_json::json!([
+                frame(46, "test_helper", true, serde_json::json!({})),
+                frame(9, "helper", false, serde_json::json!({"x": "1"})),
+            ]),
+            "{args:?}: {helped}"
+        );
+
+        let chained = report(&test("test_chain"));
+        assert_eq!(
+            (&chained["exception"]["type"], &chained["frames"]),
+            (
+                &"RuntimeError".into(),
+                &serde_json::json!([frame(53, "test_chain", true, serde_json::json!({}))])
+            ),
+            "{args:?}: {chained}"
+        );
+        assert_eq!(
+            chained["causes"],
+            serde_json::json!([{
+                "type": "ValueError",
+                "message": "bad 2",
+                "relation": "cause",
+                "frames": [
+                    frame(51, "test_chain", true, serde_json::json!({})),
+                    frame(9, "helper", false, serde_json::json!({"x": "2"})),
+                ],
+            }]),
+            "{args:?}: {chained}"
+        );
+
+        let library = report(&test("test_library"));
+        let frames = library["frames"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            frames.first(),
+            Some(&frame(57, "test_library", true, serde_json::json!({}))),
+            "{args:?}: {library}"
+        );
+        assert!(
+            frames.len() > 1
+                && frames[1..].iter().all(|frame| frame["library"] == true
+                    && frame["test"] == false
+                    && Path::new(frame["file"].as_str().unwrap_or_default()).is_absolute()),
+            "{args:?}: {library}"
+        );
+
+        let output = report(&test("test_output"));
+        assert_eq!(
+            (&output["outcome"], &output["exception"]),
+            (&"passed".into(), &serde_json::Value::Null),
+            "{args:?}: {output}"
+        );
+        assert_eq!(
+            output["sections"],
+            serde_json::json!({
+                "log": [{
+                    "level": "WARNING", "logger": "app", "message": "cache miss",
+                    "file": file, "line": 62,
+                }],
+                "warnings": [{
+                    "category": "DeprecationWarning", "message": "old", "file": file, "line": 63,
+                }],
+            }),
+            "{args:?}: {output}"
+        );
+
+        // a repr that raises is written as pytest writes it
+        let bad = report(&test("test_bad_repr"));
+        let value = bad["frames"][1]["args"]["value"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            value.starts_with("<[RuntimeError('no repr') raised in repr()] Bad object at 0x"),
+            "{args:?}: {bad}"
+        );
+
+        for (name, phase, error, line, function) in [
+            ("test_setup_error", "setup", "RuntimeError", 23, "broken"),
+            ("test_teardown_error", "teardown", "OSError", 29, "cleanup"),
+        ] {
+            let errored = report(&test(name));
+            assert_eq!(
+                (
+                    &errored["outcome"],
+                    &errored["phase"],
+                    &errored["exception"]["type"],
+                    &errored["frames"]
+                ),
+                (
+                    &"error".into(),
+                    &phase.into(),
+                    &error.into(),
+                    &serde_json::json!([frame(line, function, false, serde_json::json!({}))])
+                ),
+                "{args:?}: {errored}"
+            );
+        }
+        for (name, outcome, phase, exception) in [
+            ("test_xfail", "xfailed", "call", Some("AssertionError")),
+            ("test_xpass", "xpassed", "call", None),
+            ("test_skip", "skipped", "setup", None),
+        ] {
+            let reported = report(&test(name));
+            assert_eq!(
+                (
+                    &reported["outcome"],
+                    &reported["phase"],
+                    reported["exception"]["type"].as_str()
+                ),
+                (&outcome.into(), &phase.into(), exception),
+                "{args:?}: {reported}"
+            );
+        }
+
+        // the frames of a `.by` test module are at its lines
+        let by = report("tests/test_frames.by::test_by");
+        let by_frame = |line: u32, function: &str, is_test: bool, args: serde_json::Value| {
+            serde_json::json!({
+                "file": "tests/test_frames.by", "line": line, "function": function,
+                "library": false, "test": is_test, "args": args, "locals": {},
+            })
+        };
+        assert_eq!(
+            by["frames"],
+            serde_json::json!([
+                by_frame(7, "test_by", true, serde_json::json!({})),
+                by_frame(3, "total", false, serde_json::json!({"a": "1", "b": "2"})),
+            ]),
+            "{args:?}: {by}"
+        );
+    }
+
+    // a frame's locals are sent as pytest writes them, with `--showlocals` alone
+    for (showlocals, locals) in [
+        (&[][..], serde_json::json!({})),
+        (&["--showlocals"], serde_json::json!({"x": "1"})),
+    ] {
+        let mut args = vec!["-p", "no:cacheprovider"];
+        args.extend(showlocals);
+        args.push("tests/test_report.py::test_helper");
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let helped = test_report(&messages, &test("test_helper"), &stdout);
+        assert_eq!(helped["frames"][1]["locals"], locals, "{args:?}: {helped}");
+    }
+}
+
+/// a subtest's `byTestReport` is of the subtest, and its test's of the test
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_sends_a_report_of_each_subtest_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "_pytest.subtests") && !imports(&python, "pytest_subtests") {
+        eprintln!("skipping: {python} has no subtests");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_sub.py"),
+        "def test_sub(subtests):\n    for i in range(3):\n        with subtests.test(msg=\"item\", i=i):\n            print(\"in\", i)\n            assert i != 1\n",
+    )
+    .unwrap();
+    let parent = "tests/test_sub.py::test_sub";
+
+    for args in reported_runs(&python, &["tests/test_sub.py"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for index in 0..3 {
+            let id = format!("{parent}[sub]{}", index + 1);
+            let report = test_report(&messages, &id, &stdout);
+            assert_eq!(
+                (
+                    &report["outcome"],
+                    &report["phase"],
+                    &report["sections"]["log"]
+                ),
+                (
+                    &(if index == 1 { "failed" } else { "passed" }).into(),
+                    &"call".into(),
+                    &serde_json::json!([])
+                ),
+                "{args:?}: {report}"
+            );
+            let frames = &report["frames"];
+            if index == 1 {
+                assert_eq!(
+                    (
+                        &report["exception"]["message"],
+                        &frames[0]["function"],
+                        &frames[0]["test"],
+                        &frames[0]["line"]
+                    ),
+                    (
+                        &"assert 1 != 1".into(),
+                        &"test_sub".into(),
+                        &true.into(),
+                        &5.into()
+                    ),
+                    "{args:?}: {report}"
+                );
+            } else {
+                assert_eq!(report["exception"], serde_json::Value::Null, "{report}");
+            }
+        }
+        let report = test_report(&messages, parent, &stdout);
+        assert_eq!(
+            (&report["outcome"], &report["phase"], &report["exception"]),
+            (&"failed".into(), &"call".into(), &serde_json::Value::Null),
+            "{args:?}: {report}"
+        );
+    }
+}
+
+/// a test's `params` are the pieces of its id, one each time pytest parametrized it, in the id's
+/// order whichever way it was parametrized: the names each piece parametrizes it by and the id
+/// pytest made of it, from `ids=` and `pytest.param(id=)` too, with the suffix that makes it
+/// unique, and `fixture` for the piece of a parametrized fixture or of `indirect=` names.
+/// `paramReprs`, of a failed test only, writes each value, a fixture's among them
+#[test]
+fn run_in_place_pytest_reports_the_pieces_of_a_test_s_id_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_params.py"),
+        r#"import pytest
+
+
+@pytest.fixture(params=["x", "y"], ids=["ex", "why"])
+def letter(request):
+    return request.param
+
+
+@pytest.fixture
+def doubled(request):
+    return request.param * 2
+
+
+@pytest.mark.parametrize("b", [3])
+@pytest.mark.parametrize("a", [1, 2])
+def test_stacked(a, b):
+    pass
+
+
+def test_fixture(letter):
+    assert letter == "x"
+
+
+@pytest.mark.parametrize("doubled", [5], indirect=True)
+def test_indirect(doubled):
+    pass
+
+
+@pytest.mark.parametrize("n, sq", [pytest.param(3, 10, id="three"), (2, 4)])
+def test_ids(n, sq):
+    assert n * n == sq
+
+
+@pytest.mark.parametrize("v", ["a", "a"])
+def test_dupes(v):
+    pass
+
+
+def test_plain():
+    pass
+"#,
+    )
+    .unwrap();
+    let test = |name: &str| format!("tests/test_params.py::{name}");
+
+    for args in reported_runs(&python, &["tests/test_params.py"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (name, params, reprs) in [
+            (
+                "test_stacked[1-3]",
+                serde_json::json!([{"names": ["a"], "id": "1"}, {"names": ["b"], "id": "3"}]),
+                None,
+            ),
+            (
+                "test_fixture[ex]",
+                serde_json::json!([{"names": ["letter"], "id": "ex", "fixture": true}]),
+                None,
+            ),
+            (
+                "test_fixture[why]",
+                serde_json::json!([{"names": ["letter"], "id": "why", "fixture": true}]),
+                Some(serde_json::json!({"letter": "'y'"})),
+            ),
+            (
+                "test_indirect[5]",
+                serde_json::json!([{"names": ["doubled"], "id": "5", "fixture": true}]),
+                None,
+            ),
+            (
+                "test_ids[three]",
+                serde_json::json!([{"names": ["n", "sq"], "id": "three"}]),
+                Some(serde_json::json!({"n": "3", "sq": "10"})),
+            ),
+            (
+                "test_dupes[a1]",
+                serde_json::json!([{"names": ["v"], "id": "a1"}]),
+                None,
+            ),
+            ("test_plain", serde_json::json!([]), None),
+        ] {
+            let report = test_report(&messages, &test(name), &stdout);
+            assert_eq!(
+                (&report["params"], report.get("paramReprs")),
+                (&params, reprs.as_ref()),
+                "{args:?}: {name}: {report}"
+            );
+        }
+    }
+}
+
+/// a test that patches what the reporter uses, or is parametrized with values whose own code
+/// raises, is reported and the run goes on: the reporter calls no code of the test's pytest did not
+/// call, and what it could not tell of a test leaves it without a `byTestReport` rather than
+/// breaking the run
+#[test]
+fn run_in_place_pytest_reports_a_test_that_patches_or_parametrizes_with_hostile_values_in_teamcity_messages()
+ {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_hostile.py"),
+        r#"import enum
+import json
+import logging
+
+import pytest
+
+
+def test_patched_json_logs(monkeypatch):
+    monkeypatch.setattr(json, "dumps", lambda *args, **kwargs: "not json")
+    logging.getLogger("x").warning("hi")
+
+
+def test_patched_json_fails(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise RuntimeError("no json for you")
+
+    monkeypatch.setattr(json, "dumps", refuse)
+    assert 1 == 2
+
+
+class Lazy:
+    def __getattr__(self, name):
+        raise RuntimeError(f"not configured: {name}")
+
+
+@pytest.mark.parametrize("obj", [Lazy()], ids=["lazy"])
+def test_lazy(obj):
+    pass
+
+
+class Color(enum.Enum):
+    RED = 1
+
+    def __str__(self):
+        raise RuntimeError("no str")
+
+
+@pytest.mark.parametrize("c", [Color.RED], ids=["red"])
+def test_enum(c):
+    pass
+
+
+def test_after():
+    pass
+"#,
+    )
+    .unwrap();
+    let test = |name: &str| format!("tests/test_hostile.py::{name}");
+
+    for args in reported_runs(&python, &["tests/test_hostile.py"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        assert!(
+            !stdout.contains("INTERNALERROR") && stdout.contains("1 failed, 4 passed"),
+            "{args:?}: {stdout}"
+        );
+        let messages = service_messages(&stdout);
+        let report = |id: &str| test_report(&messages, id, &stdout);
+        let logs = report(&test("test_patched_json_logs"));
+        assert_eq!(
+            logs["sections"]["log"][0]["message"], "hi",
+            "{args:?}: {logs}"
+        );
+        let fails = report(&test("test_patched_json_fails"));
+        assert_eq!(
+            (&fails["outcome"], &fails["exception"]["type"]),
+            (&"failed".into(), &"AssertionError".into()),
+            "{args:?}: {fails}"
+        );
+        for (name, params) in [
+            (
+                "test_lazy[lazy]",
+                serde_json::json!([{"names": ["obj"], "id": "lazy"}]),
+            ),
+            (
+                "test_enum[red]",
+                serde_json::json!([{"names": ["c"], "id": "red"}]),
+            ),
+        ] {
+            let parametrized = report(&test(name));
+            assert_eq!(
+                (&parametrized["outcome"], &parametrized["params"]),
+                (&"passed".into(), &params),
+                "{args:?}: {parametrized}"
+            );
+        }
+        report(&test("test_after"));
+    }
+}
+
+/// the reporter calls each `__repr__` and `__eq__` of a test's values pytest calls reporting the
+/// test under each `--tb`, `--showlocals`, `-v` and `--full-trace`, and no other: pytest's own
+/// report is what it reads, its cut of a recursion among it
+#[test]
+fn run_in_place_pytest_reports_a_test_calling_only_what_pytest_calls_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_calls.py"),
+        r#"import inspect
+import os
+import sys
+
+LOG = os.path.join(os.path.dirname(__file__), "calls.log")
+
+
+def note(what):
+    with open(LOG, "a") as handle:
+        handle.write(what + "\n")
+
+
+class R:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        note(f"repr {self.name}")
+        return f"R({self.name})"
+
+
+def a(x):
+    return b(x)
+
+
+def b(x):
+    return c(x)
+
+
+def c(x):
+    raise ValueError("deep")
+
+
+def test_frames():
+    local = R("local")
+    a(R("arg"))
+
+
+def g(y):
+    raise KeyError("k")
+
+
+def test_chain():
+    try:
+        g(R("cause"))
+    except KeyError as error:
+        raise RuntimeError("w") from error
+
+
+class E:
+    def __eq__(self, other):
+        note("eq E")
+        return False
+
+    __hash__ = object.__hash__
+
+
+def recurse(e):
+    return recurse(E())
+
+
+def test_recursion():
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(len(inspect.stack()) + 40)
+    try:
+        recurse(E())
+    finally:
+        sys.setrecursionlimit(limit)
+"#,
+    )
+    .unwrap();
+    let log = dir.path().join("tests/calls.log");
+    let calls = |reporter: bool, extra: &[&str]| -> Vec<String> {
+        let _ = fs::remove_file(&log);
+        let mut args = vec!["-p", "no:cacheprovider", "tests/test_calls.py"];
+        args.extend(extra);
+        let env: &[(&str, &str)] = if reporter {
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")]
+        } else {
+            &[]
+        };
+        let (code, stdout) = in_place_pytest(dir.path(), cache.path(), &python, env, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        if reporter {
+            let messages = service_messages(&stdout);
+            assert_eq!(
+                ids(&messages, "byTestReport").len(),
+                3,
+                "{args:?}: {stdout}"
+            );
+        }
+        let mut called: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        called.sort();
+        called
+    };
+
+    for extra in [
+        &[][..],
+        &["--tb=short"],
+        &["--tb=native"],
+        &["--tb=no"],
+        &["--tb=line"],
+        &["--showlocals"],
+        &["-v"],
+        &["--full-trace"],
+    ] {
+        assert_eq!(calls(true, extra), calls(false, extra), "{extra:?}");
+    }
+}
+
+/// what pytest writes of a failure has no frame of the reporter's in it: with `--full-trace`, which
+/// shows each frame, and where pytest writes python's own report of an exception, as pytest 8
+/// writes one whose chain is a cycle
+#[test]
+fn run_in_place_pytest_writes_no_frame_of_the_reporter_into_a_failure_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_traced.py"),
+        "def test_fails():\n    assert 1 == 2\n\n\n\
+         def test_cycle():\n    a = ValueError(\"a\")\n    b = TypeError(\"b\")\n    a.__context__ = b\n    b.__context__ = a\n    raise a\n\n\n\
+         def test_cause_cycle():\n    a = ValueError(\"a\")\n    b = TypeError(\"b\")\n    a.__cause__ = b\n    b.__cause__ = a\n    raise a\n",
+    )
+    .unwrap();
+
+    for extra in [&[][..], &["--full-trace"], &["--tb=native"]] {
+        let mut args = vec!["-p", "no:cacheprovider", "tests/test_traced.py"];
+        args.extend(extra);
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        assert_eq!(ids(&messages, "testFailed").len(), 3, "{args:?}: {stdout}");
+        for failed in messages
+            .iter()
+            .filter(|message| message.kind == "testFailed")
+        {
+            let details = failed.get("details").unwrap_or_default();
+            assert!(!details.contains("_by_pytest.py"), "{args:?}: {details}");
+        }
+    }
+}
+
+/// of a test a plugin ran again, as pytest-rerunfailures runs a flaky one, the report is of the last
+/// time it ran
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_the_last_run_of_a_test_run_again_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "pytest_rerunfailures") {
+        eprintln!("skipping: {python} cannot import pytest_rerunfailures");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_rerun.py"),
+        r#"import os
+
+import pytest
+
+STATE = os.path.join(os.path.dirname(__file__), "runs.state")
+
+
+@pytest.mark.flaky(reruns=2)
+def test_flaky():
+    runs = int(open(STATE).read()) if os.path.exists(STATE) else 0
+    open(STATE, "w").write(str(runs + 1))
+    assert runs >= 1
+
+
+@pytest.mark.flaky(reruns=1)
+def test_always():
+    assert 1 == 2
+"#,
+    )
+    .unwrap();
+
+    for args in reported_runs(&python, &["tests/test_rerun.py"]) {
+        let _ = fs::remove_file(dir.path().join("tests/runs.state"));
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let flaky = test_report(&messages, "tests/test_rerun.py::test_flaky", &stdout);
+        assert_eq!(
+            (&flaky["outcome"], &flaky["exception"], &flaky["frames"]),
+            (
+                &"passed".into(),
+                &serde_json::Value::Null,
+                &serde_json::json!([])
+            ),
+            "{args:?}: {flaky}"
+        );
+        let always = test_report(&messages, "tests/test_rerun.py::test_always", &stdout);
+        assert_eq!(
+            (&always["outcome"], &always["exception"]["message"]),
+            (&"failed".into(), &"assert 1 == 2".into()),
+            "{args:?}: {always}"
+        );
+    }
+}
+
+/// a frame of an installed package is a library's though the package is a link out of the
+/// environment's directory, as uv's `link-mode=symlink` and nix install one
+#[cfg(unix)]
+#[test]
+fn run_in_place_pytest_reports_a_frame_of_a_linked_package_as_a_library_s_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let environment = dir.path().join(".venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&environment)
+        .output()
+        .expect("python runs");
+    assert!(created.status.success(), "{created:?}");
+    let linked_python = environment.join("bin").join("python");
+    let directories = |python: &Path| -> String {
+        let output = Command::new(python)
+            .args([
+                "-c",
+                "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+            ])
+            .output()
+            .expect("python runs");
+        output_text(&output.stdout).trim().to_owned()
+    };
+    // the environment finds pytest where the test's python has it
+    let packages = PathBuf::from(directories(&linked_python));
+    fs::write(
+        packages.join("_outer.pth"),
+        format!("{}\n", directories(Path::new(&python))),
+    )
+    .unwrap();
+    let outside = tempdir().expect("tempdir");
+    fs::write(
+        outside.path().join("linklib.py"),
+        "def explode():\n    raise ValueError(\"linked\")\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("linklib.py"),
+        packages.join("linklib.py"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        format!(
+            "[tool.basedpython.environment]\npython = {:?}\n",
+            linked_python.display().to_string()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_linked.py"),
+        "import linklib\n\n\ndef test_linked():\n    linklib.explode()\n",
+    )
+    .unwrap();
+
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &linked_python.display().to_string(),
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &["-p", "no:cacheprovider", "tests/test_linked.py"],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    let messages = service_messages(&stdout);
+    let report = test_report(&messages, "tests/test_linked.py::test_linked", &stdout);
+    let frames = &report["frames"];
+    assert_eq!(
+        (
+            &frames[0]["library"],
+            &frames[1]["function"],
+            &frames[1]["library"]
+        ),
+        (&false.into(), &"explode".into(), &true.into()),
+        "{report}"
+    );
+}
+
+/// each section by sends with a test is a `testStdErr` of its own, marked as the section it is,
+/// and what the test wrote to its standard error is not, though it writes a section's heading
+#[test]
+fn run_in_place_pytest_marks_each_section_it_sends_with_a_test_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_sections.py"),
+        "import logging\nimport sys\nimport warnings\n\n\n\
+         def test_sections():\n    sys.stderr.write(\"----- Captured log call -----\\n\")\n    logging.getLogger(\"app\").warning(\"cache miss\")\n    warnings.warn(\"old\", DeprecationWarning)\n",
+    )
+    .unwrap();
+    let id = "tests/test_sections.py::test_sections";
+
+    for live in [false, true] {
+        for mut args in reported_runs(&python, &["tests/test_sections.py"]) {
+            if live {
+                args.extend(["-o", "log_cli=true"]);
+            }
+            let (code, stdout) = in_place_pytest(
+                dir.path(),
+                cache.path(),
+                &python,
+                &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+                &args,
+            );
+            assert_eq!(code, Some(0), "{args:?}: {stdout}");
+            let messages = service_messages(&stdout);
+            let errors: Vec<(Option<&str>, Option<&str>, &str)> = messages
+                .iter()
+                .filter(|message| message.kind == "testStdErr" && message.get("nodeId") == Some(id))
+                .map(|message| {
+                    (
+                        message.get("bySection"),
+                        message.get("phase"),
+                        message.get("out").unwrap_or_default(),
+                    )
+                })
+                .collect();
+            // a pytest-xdist worker writes no live log
+            let log = if live && !args.contains(&"-n") {
+                (
+                    Some("live log"),
+                    Some("call"),
+                    "----- live log call -----\n",
+                )
+            } else {
+                (Some("log"), Some("call"), "----- Captured log call -----\n")
+            };
+            assert_eq!(errors.len(), 3, "{args:?}: {stdout}");
+            assert!(
+                errors.contains(&(None, None, "----- Captured log call -----\n")),
+                "{args:?}: {errors:?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .any(|(section, phase, out)| (*section, *phase) == (log.0, log.1)
+                        && out.starts_with(log.2)
+                        && out.contains("cache miss")),
+                "{args:?}: {errors:?}"
+            );
+            assert!(
+                errors
+                    .iter()
+                    .any(|(section, phase, out)| *section == Some("warnings")
+                        && phase.is_none()
+                        && out.starts_with("----- warnings -----\n")),
+                "{args:?}: {errors:?}"
+            );
+        }
+    }
+}
+
+/// of a failure pytest reports no frame of, as a doctest's, no frame is sent, and each cause's
+/// `relation` is how it links to the exception after it: a context `raise ... from None` hides is
+/// left out
+#[test]
+fn run_in_place_pytest_reports_the_frames_and_chain_pytest_reports_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/doubling.py"),
+        "def double(x):\n    \"\"\"\n    >>> double(2)\n    5\n    \"\"\"\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_chains.py"),
+        r#"def test_chain():
+    try:
+        try:
+            raise KeyError("inner")
+        except KeyError:
+            raise ValueError("middle")
+    except ValueError as error:
+        raise RuntimeError("outer") from error
+
+
+def test_hidden():
+    try:
+        raise KeyError("hidden")
+    except KeyError:
+        raise RuntimeError("alone") from None
+"#,
+    )
+    .unwrap();
+
+    for args in reported_runs(
+        &python,
+        &[
+            "--doctest-modules",
+            "tests/doubling.py",
+            "tests/test_chains.py",
+        ],
+    ) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let doctest = test_report(&messages, "tests/doubling.py::doubling.double", &stdout);
+        assert_eq!(
+            (&doctest["outcome"], &doctest["frames"], &doctest["causes"]),
+            (
+                &"failed".into(),
+                &serde_json::json!([]),
+                &serde_json::json!([])
+            ),
+            "{args:?}: {doctest}"
+        );
+        let chained = test_report(&messages, "tests/test_chains.py::test_chain", &stdout);
+        let relations: Vec<(&str, &str)> = chained["causes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|cause| {
+                (
+                    cause["type"].as_str().unwrap_or_default(),
+                    cause["relation"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            relations,
+            [("KeyError", "context"), ("ValueError", "cause")],
+            "{args:?}: {chained}"
+        );
+        let hidden = test_report(&messages, "tests/test_chains.py::test_hidden", &stdout);
+        assert_eq!(
+            (&hidden["exception"]["message"], &hidden["causes"]),
+            (&"alone".into(), &serde_json::json!([])),
+            "{args:?}: {hidden}"
+        );
     }
 }
 
