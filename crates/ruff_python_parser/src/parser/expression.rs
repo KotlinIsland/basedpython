@@ -259,7 +259,11 @@ impl<'src> Parser<'src> {
             // `in` is a hard keyword, so its presence in subscript-start
             // position is unambiguously variance.
             self.bump(TokenKind::In);
-            if self.at(TokenKind::Identifier) && self.src_text(self.current_token_range()) == "out"
+            // `in out` is invariant only where a type follows: `Box[in out]` is a
+            // contravariant use of a type parameter named `out`
+            if self.at(TokenKind::Identifier)
+                && self.src_text(self.current_token_range()) == "out"
+                && self.peek_is_name(0)
             {
                 self.bump(TokenKind::Identifier);
                 Some(UseSiteVariance::InOut)

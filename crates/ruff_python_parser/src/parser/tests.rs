@@ -2210,6 +2210,9 @@ fn basedpython_use_site_variance_in_any_slice_element() {
             vec![None, Some(UseSiteVariance::Out)],
         ),
         ("a: X[out cast int]\n", vec![None]),
+        // `in out` is invariant only before a type: here `out` is the type
+        ("a: X[in out]\n", vec![Some(UseSiteVariance::In)]),
+        ("a: X[in out out]\n", vec![Some(UseSiteVariance::InOut)]),
     ] {
         let parsed = parse_basedpython_module(source);
         assert_eq!(
@@ -2955,6 +2958,63 @@ fn basedpython_reified_type_param_parses_for_every_kind() {
             function_type_param_reification(parsed.syntax()),
             expected,
             "unexpected reification for {source:?}"
+        );
+    }
+}
+
+/// `out` is a keyword only before a name, so it can also name a type parameter
+#[test]
+fn basedpython_out_names_a_type_param_where_no_name_follows() {
+    use ruff_python_ast::Variance;
+
+    for (source, expected) in [
+        ("class C[out T]: ...\n", ("T", Some(Variance::Covariant))),
+        ("class C[out]: ...\n", ("out", None)),
+        ("class C[out: int]: ...\n", ("out", None)),
+        ("class C[out = int]: ...\n", ("out", None)),
+        ("class C[in out T]: ...\n", ("T", Some(Variance::Invariant))),
+        (
+            "class C[in out]: ...\n",
+            ("out", Some(Variance::Contravariant)),
+        ),
+        (
+            "class C[out match]: ...\n",
+            ("match", Some(Variance::Covariant)),
+        ),
+        ("class C[reified out]: ...\n", ("out", None)),
+        (
+            "class C[out reified]: ...\n",
+            ("reified", Some(Variance::Covariant)),
+        ),
+        (
+            "class C[reified out out]: ...\n",
+            ("out", Some(Variance::Covariant)),
+        ),
+        // `reified` takes the same names a variance keyword does
+        ("class C[reified match]: ...\n", ("match", None)),
+    ] {
+        let parsed = parse_basedpython_module(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "{source:?}: {:?}",
+            parsed.errors()
+        );
+        let [Stmt::ClassDef(class)] = parsed.syntax().body.as_slice() else {
+            panic!("expected a single class definition");
+        };
+        let [TypeParam::TypeVar(type_var)] = class
+            .type_params
+            .as_ref()
+            .expect("type params")
+            .type_params
+            .as_slice()
+        else {
+            panic!("expected a single type variable");
+        };
+        assert_eq!(
+            (type_var.name.id.as_str(), type_var.variance),
+            expected,
+            "unexpected reading of {source:?}"
         );
     }
 }

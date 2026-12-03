@@ -1,0 +1,219 @@
+---
+source: crates/ruff_python_parser/tests/fixtures.rs
+input_file: crates/ruff_python_parser/resources/inline/err/type_param_variance_py.py
+---
+## AST
+
+```
+Module(
+    ModModule {
+        node_index: NodeIndex(None),
+        range: 0..62,
+        body: [
+            ClassDef(
+                StmtClassDef {
+                    node_index: NodeIndex(None),
+                    range: 0..19,
+                    decorator_list: [],
+                    name: Identifier {
+                        id: Name("A"),
+                        range: 6..7,
+                        node_index: NodeIndex(None),
+                    },
+                    type_params: Some(
+                        TypeParams {
+                            range: 7..14,
+                            node_index: NodeIndex(None),
+                            type_params: [
+                                TypeVar(
+                                    TypeParamTypeVar {
+                                        node_index: NodeIndex(None),
+                                        range: 8..13,
+                                        name: Identifier {
+                                            id: Name("T"),
+                                            range: 12..13,
+                                            node_index: NodeIndex(None),
+                                        },
+                                        lower_bound: None,
+                                        bound: None,
+                                        is_type_mapping: false,
+                                        default: None,
+                                        variance: Some(
+                                            Covariant,
+                                        ),
+                                        is_reified: false,
+                                        is_some_hole: false,
+                                    },
+                                ),
+                            ],
+                            separators: TypeParamSeparators {
+                                positional_only_count: None,
+                                keyword_only_start: None,
+                                slash_range: None,
+                                star_range: None,
+                            },
+                        },
+                    ),
+                    arguments: None,
+                    body: [
+                        Expr(
+                            StmtExpr {
+                                node_index: NodeIndex(None),
+                                range: 16..19,
+                                value: EllipsisLiteral(
+                                    ExprEllipsisLiteral {
+                                        node_index: NodeIndex(None),
+                                        range: 16..19,
+                                    },
+                                ),
+                            },
+                        ),
+                    ],
+                },
+            ),
+            ClassDef(
+                StmtClassDef {
+                    node_index: NodeIndex(None),
+                    range: 20..38,
+                    decorator_list: [],
+                    name: Identifier {
+                        id: Name("B"),
+                        range: 26..27,
+                        node_index: NodeIndex(None),
+                    },
+                    type_params: Some(
+                        TypeParams {
+                            range: 27..33,
+                            node_index: NodeIndex(None),
+                            type_params: [
+                                TypeVar(
+                                    TypeParamTypeVar {
+                                        node_index: NodeIndex(None),
+                                        range: 28..32,
+                                        name: Identifier {
+                                            id: Name("T"),
+                                            range: 31..32,
+                                            node_index: NodeIndex(None),
+                                        },
+                                        lower_bound: None,
+                                        bound: None,
+                                        is_type_mapping: false,
+                                        default: None,
+                                        variance: Some(
+                                            Contravariant,
+                                        ),
+                                        is_reified: false,
+                                        is_some_hole: false,
+                                    },
+                                ),
+                            ],
+                            separators: TypeParamSeparators {
+                                positional_only_count: None,
+                                keyword_only_start: None,
+                                slash_range: None,
+                                star_range: None,
+                            },
+                        },
+                    ),
+                    arguments: None,
+                    body: [
+                        Expr(
+                            StmtExpr {
+                                node_index: NodeIndex(None),
+                                range: 35..38,
+                                value: EllipsisLiteral(
+                                    ExprEllipsisLiteral {
+                                        node_index: NodeIndex(None),
+                                        range: 35..38,
+                                    },
+                                ),
+                            },
+                        ),
+                    ],
+                },
+            ),
+            TypeAlias(
+                StmtTypeAlias {
+                    node_index: NodeIndex(None),
+                    range: 39..61,
+                    name: Name(
+                        ExprName {
+                            node_index: NodeIndex(None),
+                            range: 44..45,
+                            id: Name("X"),
+                            ctx: Store,
+                        },
+                    ),
+                    type_params: Some(
+                        TypeParams {
+                            range: 45..55,
+                            node_index: NodeIndex(None),
+                            type_params: [
+                                TypeVar(
+                                    TypeParamTypeVar {
+                                        node_index: NodeIndex(None),
+                                        range: 46..54,
+                                        name: Identifier {
+                                            id: Name("T"),
+                                            range: 53..54,
+                                            node_index: NodeIndex(None),
+                                        },
+                                        lower_bound: None,
+                                        bound: None,
+                                        is_type_mapping: false,
+                                        default: None,
+                                        variance: Some(
+                                            Invariant,
+                                        ),
+                                        is_reified: false,
+                                        is_some_hole: false,
+                                    },
+                                ),
+                            ],
+                            separators: TypeParamSeparators {
+                                positional_only_count: None,
+                                keyword_only_start: None,
+                                slash_range: None,
+                                star_range: None,
+                            },
+                        },
+                    ),
+                    value: Name(
+                        ExprName {
+                            node_index: NodeIndex(None),
+                            range: 58..61,
+                            id: Name("int"),
+                            ctx: Load,
+                        },
+                    ),
+                    cases: [],
+                    is_private: false,
+                },
+            ),
+        ],
+    },
+)
+```
+## Errors
+
+  |
+1 | class A[out T]: ...
+  |         ^^^ Syntax Error: variance keywords are not valid in `.py` files
+2 | class B[in T]: ...
+3 | type X[in out T] = int
+  |
+
+
+  |
+1 | class A[out T]: ...
+2 | class B[in T]: ...
+  |         ^^ Syntax Error: variance keywords are not valid in `.py` files
+3 | type X[in out T] = int
+  |
+
+
+  |
+1 | class A[out T]: ...
+2 | class B[in T]: ...
+3 | type X[in out T] = int
+  |        ^^^^^^ Syntax Error: variance keywords are not valid in `.py` files

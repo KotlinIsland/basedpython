@@ -8946,23 +8946,30 @@ impl<'src> Parser<'src> {
             // type X[T: int = int, U: (int, int) = int] = int
         } else {
             // basedpython variance keywords: `out T`, `in T`, `in out T`
+            let variance_start = self.node_start();
             let variance = if self.eat(TokenKind::In) {
-                if self.at(TokenKind::Identifier)
-                    && self.src_text(self.current_token_range()) == "out"
-                {
+                if self.at_out_modifier() {
                     self.bump(TokenKind::Identifier);
                     Some(Variance::Invariant)
                 } else {
                     Some(Variance::Contravariant)
                 }
-            } else if self.at(TokenKind::Identifier)
-                && self.src_text(self.current_token_range()) == "out"
-            {
+            } else if self.at_out_modifier() {
                 self.bump(TokenKind::Identifier);
                 Some(Variance::Covariant)
             } else {
                 None
             };
+            if variance.is_some() {
+                // test_err type_param_variance_py
+                // class A[out T]: ...
+                // class B[in T]: ...
+                // type X[in out T] = int
+                self.error_if_not_basedpython_at(
+                    "variance keywords are not valid in `.py` files".to_string(),
+                    self.node_range(variance_start),
+                );
+            }
 
             let name = self.parse_identifier();
 
@@ -9120,6 +9127,18 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// whether the current token is the `out` variance keyword, rather than a type parameter
+    /// named `out`: only a name may follow the keyword
+    fn at_out_modifier(&mut self) -> bool {
+        // test_ok type_param_named_out
+        // type X[out] = int
+        // class A[out, in_]: ...
+        // def f[out: int = int](): ...
+        self.at(TokenKind::Identifier)
+            && self.src_text(self.current_token_range()) == "out"
+            && declares_a_name(self.peek())
+    }
+
     /// basedpython: consumes a leading `reified` modifier on a type parameter, reporting an error
     /// in `.py` files.
     ///
@@ -9132,10 +9151,13 @@ impl<'src> Parser<'src> {
         {
             return false;
         }
-        if !matches!(
-            self.peek(),
-            TokenKind::Identifier | TokenKind::Star | TokenKind::DoubleStar | TokenKind::In
-        ) {
+        let next = self.peek();
+        if !(declares_a_name(next)
+            || matches!(
+                next,
+                TokenKind::Star | TokenKind::DoubleStar | TokenKind::In
+            ))
+        {
             return false;
         }
 
