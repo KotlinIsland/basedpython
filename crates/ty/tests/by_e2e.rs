@@ -8263,6 +8263,554 @@ def test_parse_not_called():
     }
 }
 
+/// `by run pytest` in `dir` reporting under `BY_TEST_REPORTER=teamcity`, with `CI` and
+/// `BUILD_NUMBER` set to `ci` where it is `Some`, and taken out of the environment otherwise, as
+/// pytest explains a comparison in full on CI, which it says it is by either
+fn in_place_pytest_reporting(
+    dir: &Path,
+    cache: &Path,
+    python: &str,
+    ci: Option<&str>,
+    args: &[&str],
+) -> (Option<i32>, String) {
+    let mut command = in_place(dir, cache);
+    command.env(EnvVars::BY_TEST_REPORTER, "teamcity");
+    for name in ["CI", "BUILD_NUMBER"] {
+        match ci {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let output = command
+        .args(["--python", python, "pytest"])
+        .args(args)
+        .output()
+        .expect("failed to spawn by");
+    (output.status.code(), output_text(&output.stdout))
+}
+
+/// the lines of the explanation pytest wrote in `message` without the blank line and the line
+/// saying it cut, which it adds where it cuts the explanation of a comparison, what followed that
+/// line following the last line kept: what `explanation` is of a test whose explanation pytest
+/// cut once, after the name of the exception's type on its first line
+fn without_the_cut(message: &str) -> Option<Vec<String>> {
+    let written: Vec<&str> = message.lines().collect();
+    let at = written
+        .iter()
+        .position(|line| line.contains("...Full output truncated"))?;
+    if at < 2 || !written[at - 1].trim().is_empty() {
+        return None;
+    }
+    let after = &written[at][written[at].find("show")? + "show".len()..];
+    let mut expected: Vec<String> = written[..at - 2]
+        .iter()
+        .map(|&line| line.to_owned())
+        .collect();
+    expected.push(format!("{}{after}", written[at - 2]));
+    expected.extend(written[at + 1..].iter().map(|&line| line.to_owned()));
+    Some(expected)
+}
+
+/// the lines of a report's `explanation`
+fn explanation_of(report: &serde_json::Value) -> Vec<String> {
+    report["exception"]["explanation"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// whether `explanation` is the lines `written`, its first line after the name of the
+/// exception's type
+fn is_written(explanation: &[String], written: &[String]) -> bool {
+    !written.is_empty()
+        && explanation.len() == written.len()
+        && explanation[0].ends_with(&written[0])
+        && explanation[1..] == written[1..]
+}
+
+/// pytest cuts its explanation of a comparison that would run past its limits, unless with `-vv`
+/// or on CI, ending the last line it kept with `...` and adding a blank line and one that says it
+/// cut. `explanation` leaves out the two lines it added, and says `truncated`, where the assertion
+/// explained that one comparison: what the assertion writes after the explanation then follows
+/// the last line kept, as the `)` of `(x and a == b)` does, and the exception's notes follow it.
+/// it is told of an explanation of a plugin's own `pytest_assertrepr_compare` too, which pytest
+/// cuts, and of one pytest 9.2 cuts twice. `message`, `testFailed` and pytest's own output keep
+/// them, and an assertion that explained two comparisons keeps them in `explanation` too
+#[test]
+fn run_in_place_pytest_reports_an_explanation_without_pytest_s_cut_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let notes = Command::new(&python)
+        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 11))"])
+        .status()
+        .is_ok_and(|status| status.success());
+    fs::write(
+        dir.path().join("tests/test_cut.py"),
+        r#"import pytest
+
+TEXT = "\n".join(f"line {i}" for i in range(12))
+CHANGED = TEXT.replace("line 5", "LINE 5")
+
+
+def test_text():
+    assert TEXT == CHANGED
+
+
+def test_list():
+    assert list(range(100)) == list(range(1, 101))
+
+
+def test_short():
+    assert 1 == 2
+
+
+def test_message():
+    assert TEXT == CHANGED, "a message\nover two lines"
+
+
+def test_and():
+    assert TEXT and TEXT == CHANGED
+
+
+def test_two():
+    assert TEXT == "" or TEXT == CHANGED
+
+
+def test_noted():
+    try:
+        assert TEXT == CHANGED
+    except AssertionError as error:
+        if not hasattr(error, "add_note"):
+            pytest.skip("notes are python 3.11's")
+        error.add_note("a note")
+        raise
+
+
+def test_twice():
+    # pytest 9.2 cuts the explanation its own hook answers, and cuts what is left of it again
+    lower = "\n".join([chr(97 + i % 26) * 80 for i in range(20)])
+    upper = "\n".join([chr(65 + i % 26) * 80 for i in range(20)])
+    assert lower == upper
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("tests/hooked")).unwrap();
+    fs::write(
+        dir.path().join("tests/hooked/conftest.py"),
+        "def pytest_assertrepr_compare(op, left, right):\n    \
+         if op == \"==\" and type(left).__name__ == \"Box\":\n        \
+         return [\"boxes differ\"] + [f\"line {i}\" for i in range(20)]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/hooked/test_hooked.py"),
+        "class Box:\n    pass\n\n\ndef test_hooked():\n    assert Box() == Box()\n",
+    )
+    .unwrap();
+    let files = ["tests/test_cut.py", "tests/hooked/test_hooked.py"];
+    let footer = "...Full output truncated";
+    // each test, whether pytest cuts its explanation without `-v` and with it, the list's only
+    // with it, which writes its full diff, and how the explanation ends where it is cut
+    let mut tests = vec![
+        ("tests/test_cut.py::test_text", true, true, "..."),
+        ("tests/test_cut.py::test_list", false, true, "..."),
+        ("tests/test_cut.py::test_short", false, false, ""),
+        ("tests/test_cut.py::test_message", true, true, "..."),
+        ("tests/test_cut.py::test_and", true, true, "...)"),
+        ("tests/test_cut.py::test_two", false, false, ""),
+        ("tests/test_cut.py::test_twice", true, true, "..."),
+        (
+            "tests/hooked/test_hooked.py::test_hooked",
+            true,
+            true,
+            "...",
+        ),
+    ];
+    if notes {
+        tests.push(("tests/test_cut.py::test_noted", true, true, "a note"));
+    }
+
+    for args in reported_runs(&python, &files) {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, None, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        // pytest's own output writes each cut as it does
+        assert!(stdout.contains(footer), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let verbose = args.contains(&"-v");
+        for (id, plain, with_v, end) in &tests {
+            let report = test_report(&messages, id, &stdout);
+            let message = report["exception"]["message"].as_str().unwrap();
+            let explanation = explanation_of(&report);
+            let failed = message_of(&messages, "testFailed", id);
+            // the standard message is pytest's crash line as it wrote it
+            assert_eq!(
+                failed.get("message").map(|line| line.ends_with(message)),
+                Some(true),
+                "{args:?}: {id}: {report}"
+            );
+            if !(if verbose { *with_v } else { *plain }) {
+                assert_eq!(
+                    report["exception"].get("truncated"),
+                    None,
+                    "{args:?}: {id}: {report}"
+                );
+                let written: Vec<String> = message.lines().map(str::to_owned).collect();
+                assert!(
+                    is_written(&explanation, &written),
+                    "{args:?}: {id}: {report}"
+                );
+                // both comparisons of `test_two` are cut, each keeping its lines
+                assert_eq!(
+                    message.matches(footer).count(),
+                    if id.ends_with("test_two") { 2 } else { 0 },
+                    "{args:?}: {id}: {report}"
+                );
+                continue;
+            }
+            assert_eq!(
+                report["exception"]["truncated"], true,
+                "{args:?}: {id}: {report}"
+            );
+            assert_eq!(
+                message.matches(footer).count(),
+                1,
+                "{args:?}: {id}: {report}"
+            );
+            let expected = without_the_cut(message).unwrap();
+            assert!(
+                is_written(&explanation, &expected),
+                "{args:?}: {id}: {report}"
+            );
+            // pytest's mark on the last line it kept is kept
+            assert!(
+                explanation.last().unwrap().ends_with(end),
+                "{args:?}: {id}: {report}"
+            );
+        }
+    }
+
+    // pytest cuts nothing on CI, nor with `-vv`
+    for (ci, args) in [
+        (
+            Some("true"),
+            vec!["-p", "no:cacheprovider", "tests/test_cut.py"],
+        ),
+        (
+            None,
+            vec!["-p", "no:cacheprovider", "-vv", "tests/test_cut.py"],
+        ),
+    ] {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, ci, &args);
+        assert_eq!(code, Some(1), "{ci:?} {args:?}: {stdout}");
+        assert!(!stdout.contains(footer), "{ci:?} {args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for id in ids(&messages, "byTestReport") {
+            let report = test_report(&messages, id, &stdout);
+            assert_eq!(
+                report["exception"].get("truncated"),
+                None,
+                "{ci:?} {args:?}: {id}: {report}"
+            );
+        }
+    }
+}
+
+/// an explanation a cut other than pytest's own took part in, as one a plugin put in the place of
+/// pytest's, which answers a copy of the lines it is given, is sent as pytest wrote it, with no
+/// `truncated`, whatever the cut answered
+#[test]
+fn run_in_place_pytest_reports_an_explanation_a_plugin_s_cut_took_part_in_as_written_in_teamcity_messages()
+ {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::create_dir_all(dir.path().join("tests/foreign")).unwrap();
+    fs::write(
+        dir.path().join("tests/foreign/conftest.py"),
+        "import _pytest.assertion.truncate\n\n\n\
+         def no_cut(lines, *args, **kwargs):\n    return [str(line) for line in lines]\n\n\n\
+         _pytest.assertion.truncate._truncate_explanation = no_cut\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/foreign/test_foreign.py"),
+        "def test_long():\n    assert list(range(30)) == list(range(1, 31))\n\n\n\
+         def test_text():\n    \
+         assert \"\\n\".join(map(str, range(20))) == \"\\n\".join(map(str, range(1, 21)))\n",
+    )
+    .unwrap();
+
+    for args in reported_runs(&python, &["tests/foreign"]) {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, None, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for test in ["test_long", "test_text"] {
+            let id = format!("tests/foreign/test_foreign.py::{test}");
+            let report = test_report(&messages, &id, &stdout);
+            let message = report["exception"]["message"].as_str().unwrap();
+            let written: Vec<String> = message.lines().map(str::to_owned).collect();
+            assert_eq!(
+                report["exception"].get("truncated"),
+                None,
+                "{args:?}: {id}: {report}"
+            );
+            assert!(
+                is_written(&explanation_of(&report), &written),
+                "{args:?}: {id}: {report}"
+            );
+        }
+    }
+}
+
+/// explaining comparisons in threads leaves pytest's cut, and the step that cuts by it, as they
+/// were, each the same function before the threads ran and after, and a later cut is told
+#[test]
+fn run_in_place_pytest_reads_pytest_s_cut_of_comparisons_explained_in_threads_in_teamcity_messages()
+{
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_threads.py"),
+        r#"import threading
+
+import _pytest.assertion.truncate as truncate
+
+NAMES = ("_truncate_explanation", "truncate_if_required", "materialize_with_truncation")
+BEFORE = {name: getattr(truncate, name) for name in NAMES if hasattr(truncate, name)}
+TEXT = "\n".join(f"line {i}" for i in range(12))
+
+
+def work():
+    for i in range(300):
+        try:
+            assert TEXT == TEXT.replace("line 5", f"LINE {i}")
+        except AssertionError:
+            pass
+
+
+def test_threads():
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+
+def test_after():
+    changed = [name for name, own in BEFORE.items() if getattr(truncate, name) is not own]
+    assert not changed
+
+
+def test_cut():
+    assert TEXT == TEXT.replace("line 5", "LINE 5")
+"#,
+    )
+    .unwrap();
+
+    for args in reported_runs(&python, &["tests/test_threads.py"]) {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, None, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for test in ["test_threads", "test_after"] {
+            let id = format!("tests/test_threads.py::{test}");
+            let report = test_report(&messages, &id, &stdout);
+            assert_eq!(report["outcome"], "passed", "{args:?}: {id}: {report}");
+        }
+        let id = "tests/test_threads.py::test_cut";
+        let report = test_report(&messages, id, &stdout);
+        let message = report["exception"]["message"].as_str().unwrap();
+        assert_eq!(
+            report["exception"]["truncated"], true,
+            "{args:?}: {id}: {report}"
+        );
+        assert!(
+            is_written(&explanation_of(&report), &without_the_cut(message).unwrap()),
+            "{args:?}: {id}: {report}"
+        );
+    }
+}
+
+/// the sides of a failed `==` of values made of python's own literal types are written as pytest
+/// explained it, before a `finally` of the test could change them, in `comparison` and in the
+/// standard `actual` and `expected`. a value of a class of the test's own is written as the test
+/// is reported, after the `finally`, so that the reporter calls the `__repr__` pytest does and the
+/// one of each side the standard messages write of the assertion reported, and none of an
+/// assertion whose failure the test caught, nor of one that explained another comparison
+#[test]
+fn run_in_place_pytest_reports_the_sides_of_a_comparison_as_pytest_explained_it_in_teamcity_messages()
+ {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_sides.py"),
+        r#"import os
+
+import pytest
+
+LOG = os.path.join(os.path.dirname(__file__), "calls.log")
+
+
+def note(what):
+    with open(LOG, "a") as handle:
+        handle.write(what + "\n")
+
+
+class R:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        note(f"repr {self.name}")
+        return f"R({self.name})"
+
+    def __eq__(self, other):
+        note(f"eq {self.name}")
+        return False
+
+    __hash__ = object.__hash__
+
+
+def test_left():
+    items = [1]
+    try:
+        assert items == [2]
+    finally:
+        items.clear()
+
+
+def test_right():
+    expected = [2]
+    try:
+        assert [1] == expected
+    finally:
+        expected.append(3)
+
+
+def test_calls():
+    items = [R("a")]
+    try:
+        assert items == [R("b")]
+    finally:
+        items.clear()
+
+
+def test_two():
+    assert [R("c")] == [R("d")] or [R("e")] == [R("f")]
+
+
+def test_raises_then_passes():
+    with pytest.raises(AssertionError):
+        assert [R("g")] == [R("h")]
+
+
+def test_polls_then_passes():
+    for attempt in range(5):
+        try:
+            assert [R(f"i{attempt}")] == [R(f"j{attempt}")]
+            break
+        except AssertionError:
+            pass
+
+
+def test_caught():
+    try:
+        assert R("k") == R("l")
+    except AssertionError:
+        pass
+"#,
+    )
+    .unwrap();
+    let files = ["tests/test_sides.py"];
+
+    for args in reported_runs(&python, &files) {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, None, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let verbose = args.contains(&"-v");
+        // each test's standard sides, and an item of each side as pytest's full diff writes it,
+        // as it explained the failure
+        for (test, actual, expected, left_item, right_item) in [
+            ("test_left", "[1]", "[2]", "1,", "2,"),
+            ("test_right", "[1]", "[2]", "1,", "2,"),
+            // written after the `finally` emptied the list
+            ("test_calls", "[]", "[R(b)]", "R(a),", "R(b),"),
+        ] {
+            let id = format!("tests/test_sides.py::{test}");
+            let failed = message_of(&messages, "testFailed", &id);
+            assert_eq!(
+                (failed.get("actual"), failed.get("expected")),
+                (Some(actual), Some(expected)),
+                "{args:?}: {id}: {stdout}"
+            );
+            let report = test_report(&messages, &id, &stdout);
+            let comparison = &report["exception"]["comparison"];
+            let (left, right) = (
+                comparison["left"].as_str().unwrap(),
+                comparison["right"].as_str().unwrap(),
+            );
+            if verbose {
+                // as pytest's full diff wrote them, one item a line
+                assert!(
+                    left.contains(left_item) && right.contains(right_item) && !right.contains('3'),
+                    "{args:?}: {id}: {report}"
+                );
+            } else {
+                assert_eq!(
+                    (left, right),
+                    (actual, expected),
+                    "{args:?}: {id}: {report}"
+                );
+            }
+        }
+    }
+
+    let log = dir.path().join("tests/calls.log");
+    let calls = |reporter: bool, extra: &[&str]| -> BTreeMap<String, usize> {
+        let _ = fs::remove_file(&log);
+        let mut args = vec!["-p", "no:cacheprovider"];
+        args.extend(extra);
+        args.push("tests/test_sides.py");
+        let env: &[(&str, &str)] = if reporter {
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")]
+        } else {
+            &[]
+        };
+        let (code, stdout) = in_place_pytest(dir.path(), cache.path(), &python, env, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let mut called = BTreeMap::new();
+        for line in fs::read_to_string(&log).unwrap_or_default().lines() {
+            *called.entry(line.to_owned()).or_insert(0) += 1;
+        }
+        called
+    };
+    for extra in [&[][..], &["-v"]] {
+        let mut expected = calls(false, extra);
+        // the standard messages write each side of the one `==` of `test_calls`, its item too,
+        // as the test is reported, after the `finally` emptied the left side, and of no other
+        // test: the failures of the last three are caught
+        *expected.entry("repr b".to_owned()).or_insert(0) += 1;
+        assert_eq!(calls(true, extra), expected, "{extra:?}");
+    }
+}
+
 /// a failed assertion is reported comparing the two sides of an `==` only where that `==` is the one
 /// comparison it explained: pytest explains each comparison in an assertion, those nested in its
 /// sides and those that held too, and an assertion that failed at another operator, or explained

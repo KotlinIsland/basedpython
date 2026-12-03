@@ -1820,8 +1820,15 @@ does. what it writes:
     failure is an assertion that failed comparing two values with `==`, and that
     comparison is the one it made, it carries `type='comparisonFailure'`, `actual`,
     the left side, and `expected`, the right side, each a string as it is and
-    anything else as `pprint` writes it. an assertion that explained another comparison
-    besides carries neither, as `assert a == b or c == d` and `assert str(a == b) == c`, and
+    anything else as `pprint` writes it. of two values made of the types `actualLiteral` is
+    sent of, within its bounds, they are as the values were when the assertion failed, before a
+    `finally` of the test could change them, but in a run with a plugin pytest calls
+    `pytest_assertion_pass` of. any other value, as one of a class of the test's own, is written
+    as the test is reported, after its `finally` ran, so that an assertion whose failure the
+    test catches calls no `__repr__` of it: a `finally` that changed such a value shows it
+    changed. an assertion
+    that explained another comparison besides carries neither, as `assert a == b or c == d`
+    and `assert str(a == b) == c`, and
     nor does one whose comparison failed at another operator, as `assert a == b < c` failing
     at the `<`
 - `testIgnored` for a test skipped, with the reason, or failing as expected, with
@@ -1903,12 +1910,24 @@ there as they would anywhere else in pytest:
     failure says, its `message`, after the name of its type, and `explanation`, its lines,
     as pytest writes them under the line that raised it without the `E`. both follow `-v`
     as pytest's do, and `message` is `null` and `explanation` empty where pytest wrote no
-    such line, as of a doctest or a fixture it could not find. `comparison` is there when
+    such line, as of a doctest or a fixture it could not find. pytest cuts its explanation of a
+    comparison that runs past its limits, of lines and of characters, which a pytest that has
+    them takes from `truncation_limit_lines` and `truncation_limit_chars`, a `0` of both turning
+    the cut off, but with `-vv` or on CI. it ends the last line it keeps with `...` and adds a
+    blank line and one saying `...Full output truncated`, which means nothing beside the full
+    diff of `comparison`. `explanation` leaves those two lines out, and is then sent with
+    `"truncated": true`, where the assertion that failed explained that one comparison and
+    pytest's own cut cut it: what the assertion writes after the explanation follows the last
+    line pytest kept, as the `)` of `assert (x and a == b)` does. `message`, `testFailed` and
+    pytest's own output keep them, and so does `explanation` of an assertion that explained
+    another comparison besides, as `assert a == b or c == d`, and of one a plugin's own cut, put
+    in the place of pytest's, took part in, neither of which has `truncated`, as one pytest cut
+    nothing of has none. `comparison` is there when
     the test's `testFailed` carries `type='comparisonFailure'`, and of a test that failed as
     expected where its `testFailed` would have: the two sides of the `==`
     as pytest's full diff wrote them, one item a line, so a line diff of them is a diff of
-    their items, where pytest wrote one, with `-v` or on CI, and otherwise as `actual` and
-    `expected` are. they are text, not python: `9` is the int and the str alike, and a str
+    their items, where pytest wrote one, with `-v` or on CI, each as pytest explained the
+    failure, and otherwise as `actual` and `expected` are. they are text, not python: `9` is the int and the str alike, and a str
     holding half a surrogate pair, `"\udc80"`, is written with the escape `\udc80` in its
     place, as a str holding that backslash is. `actualLiteral` is the left side, the actual
     value, exactly: a python literal on one line that reads back as that very value, for an

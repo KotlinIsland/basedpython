@@ -3129,6 +3129,7 @@ import builtins
 import codecs
 import collections
 import contextlib
+import contextvars
 import copy
 import importlib.machinery
 import importlib.util
@@ -3174,6 +3175,8 @@ from _pytest.warnings import warning_record_to_str
 import _pytest._code
 import _pytest._code.code
 import _pytest.assertion.rewrite
+import _pytest.assertion.truncate
+import _pytest.assertion.util
 import _pytest.config
 import _pytest.nodes
 import _pytest.python
@@ -3680,10 +3683,11 @@ def pytest_configure(config):
     config.pluginmanager.register(_PrettyPrinted(comparisons), "_by_pretty_printed")
     config.pluginmanager.register(_StrictXPasses(), "_by_strict_xpasses")
     _read_the_frames_pytest_reports()
+    _read_pytest_s_cuts()
     if _GROUP is not None:
         _read_what_python_s_text_shows()
     _record_the_pieces_of_test_ids()
-    config.pluginmanager.register(_Details(config), "_by_details")
+    config.pluginmanager.register(_Details(config, comparisons), "_by_details")
     # a pytest-xdist worker sends its reports to the pytest that started it, which writes
     # the messages: it is the one whose output the IDE reads
     if worker is not None:
@@ -3917,17 +3921,93 @@ class _Comparisons:
     messages write them, `by_comparison`, and, where pytest's full diff wrote them, one item a
     line, as it wrote them, `by_compared` (see `_PrettyPrinted`), the left side as a python
     literal, `by_actual_literal` (see `_literal_text`), and where the right side is written,
-    `by_right_range` (see `_Sources`)."""
+    `by_right_range` (see `_Sources`). The sides of values whose writing calls no code of the
+    test's are written as the assertion fails, before a `finally` of the test can change them,
+    and others as the test is reported (see `_formatting`).
+
+    It also tells, of an assertion whose one explained comparison pytest cut the explanation of,
+    its explanation without the lines pytest's cut added (see `_Cuts` and `untruncated`)."""
 
     def __init__(self):
         # each comparison an assertion failing in the phase running explained, of any operator,
         # which the report of the phase matches to the assertion it failed in
         self._compared = []
+        # what pytest's rewrite of the assertion that failed last in the phase running formatted
+        # its message of, and the message, as `(explanation, formatted)`
+        self._formatted = None
+        # of the report last made, its exception, the lines of its message, and the lines of its
+        # message without those pytest's cut of an explanation added, `(value, lines, kept)` (see
+        # `_cut_of`)
+        self._cut = None
         # what each report of the test last reported on compared, by its phase
         self._item = None
         self._found = {}
         # where the right side of each `==` that failed is written
         self._sources = _Sources()
+
+    # pytest's rewrite of an assertion explains each comparison by `_reprcompare`, which pytest
+    # sets for each test, and formats the message of an assertion that failed by
+    # `_format_explanation`: each is read as the test runs, and put back as it was after it
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        explain = _ASSERTION_UTIL._reprcompare
+        format_ = _REWRITE._format_explanation
+        if explain is not None and _CUT_STEP is not None:
+            _ASSERTION_UTIL._reprcompare = _Explaining(explain)
+        _REWRITE._format_explanation = _Formatting(self, format_)
+        try:
+            return (yield)
+        finally:
+            _ASSERTION_UTIL._reprcompare = explain
+            _REWRITE._format_explanation = format_
+
+    def _formatting(self, explanation, formatted, frame):
+        # the sides of the one comparison the assertion that failed explained, if it is an `==`
+        # of two values made of the types `_literal_text` writes alone, within its bounds, written
+        # as the standard messages write them before a `finally` of the test can change them:
+        # `pprint` calls no code of the test's writing them. a side of any other value is
+        # written as the test is reported, as an assertion whose failure is caught is never
+        # reported, and nothing more is called of it. where pytest calls a plugin's
+        # `pytest_assertion_pass` it formats the message of an assertion that held too, which
+        # is not told apart here, so the report writes them
+        self._formatted = (explanation, formatted)
+        compared = self._compared
+        if (
+            len(compared) == 1
+            and compared[0].op == "=="
+            and compared[0].frame is frame
+            and compared[0].line == frame.f_lineno
+            and _ASSERTION_UTIL._assertion_pass is None
+        ):
+            record = compared[0]
+            # the left side was read as it was explained, its text `actual` there where it is
+            # one of these values
+            if record.actual is not None and _literal_within_bounds(record.right):
+                record.told["sides"] = _by_teamcity.shown(record.left, record.right)
+
+    def untruncated(self, value, explanation):
+        """The lines of `explanation`, the lines of pytest's crash text of the exception `value`
+        the report last made failed with, without those pytest's cut of the explanation of the
+        comparison the assertion explained added, or `None` where pytest cut none or that cannot
+        be told exactly (see `_cut_of`)."""
+        if self._cut is None or self._cut[0] is not value:
+            return None
+        _, lines, kept = self._cut
+        # pytest's crash text is the exception's message after its type's name, which it can
+        # leave out, and its notes, each line of the message as it is, and the text's end
+        # without whitespace
+        count = len(lines)
+        if (
+            len(explanation) < count
+            or not explanation[0].endswith(lines[0])
+            or explanation[1:count] != lines[1:count]
+        ):
+            return None
+        head = explanation[0][: len(explanation[0]) - len(lines[0])]
+        untruncated = [head + kept[0], *kept[1:], *explanation[count:]]
+        if untruncated[-1] != untruncated[-1].rstrip():
+            return None
+        return untruncated
 
     def pytest_assertrepr_compare(self, config, op, left, right):
         # pytest's rewrite of an assertion explains each comparison in it, of every operator and
@@ -3936,8 +4016,9 @@ class _Comparisons:
         # the frame of the assertion: the first that is neither pytest's nor pluggy's
         frame = _getframe(1)
         pair = None
-        while frame is not None and frame.f_globals.get("__name__", "").startswith(
-            ("_pytest.", "pluggy.")
+        while frame is not None and (
+            frame.f_code is _EXPLAINING
+            or frame.f_globals.get("__name__", "").startswith(("_pytest.", "pluggy."))
         ):
             if frame.f_code is _CALL_REPRCOMPARE:
                 pair = _pair_explained(frame, left, right)
@@ -3956,7 +4037,13 @@ class _Comparisons:
             # the text of the left side of an `==` as pytest explains it, before a `finally` of
             # the test can change it, which is read back only of the comparison reported
             actual=_literal_text(left) if op == "==" else None,
+            told={},
         )
+        # pytest's cut of the explanation is read of the comparison the running context is
+        # explaining (see `_Explaining`)
+        cuts = _EXPLAINING_CUTS.get()
+        if cuts is not None:
+            cuts.records.append(record)
         # an assertion explains each comparison it failed in, one call each; a
         # comparison it has explained already is the assertion failing again
         if (
@@ -3974,20 +4061,24 @@ class _Comparisons:
     # is no assertion of the phase
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item):
-        self._compared = []
+        self._compared, self._formatted = [], None
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_call(self, item):
-        self._compared = []
+        self._compared, self._formatted = [], None
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_teardown(self, item, nextitem):
-        self._compared = []
+        self._compared, self._formatted = [], None
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
         compared, self._compared = self._compared, []
+        formatted, self._formatted = self._formatted, None
+        self._cut = None
         report = yield
+        with _Untold():
+            self._cut = self._cut_of(compared, formatted, call)
         comparison = self._comparison(compared, call, item)
         if call.when == "setup" or self._item is not item:
             self._item, self._found = item, {}
@@ -4008,29 +4099,73 @@ class _Comparisons:
         only = found[0] if len(found) == 1 else None
         return getattr(report, said, None if only is None else only[said])
 
-    def _comparison(self, compared, call, item):
+    def _decided(self, compared, call):
+        # the comparison of the assertion that failed the phase, of any operator, which it is
+        # only when it was the one comparison that assertion explained: of `a == b or c == d`
+        # neither is, and of `str(a == b) == c < d` neither is
         if call.excinfo is None or not isinstance(call.excinfo.value, AssertionError):
             return None
         tb = call.excinfo.value.__traceback__
         while tb is not None and tb.tb_next is not None:
             tb = tb.tb_next
-        # the comparison is the assertion's that failed only when it was the one
-        # comparison that assertion explained: of `a == b or c == d` neither is, and of
-        # `str(a == b) == c < d` neither is, nor of `a == b < c` once it fails at the `<`
         if (
             tb is not None
             and len(compared) == 1
             and compared[0].frame is tb.tb_frame
             and compared[0].line == tb.tb_lineno
-            and compared[0].op == "=="
         ):
-            record = compared[0]
+            return compared[0]
+        return None
+
+    def _cut_of(self, compared, formatted, call):
+        """The message of the exception the phase failed with, and the message pytest formats
+        of the same text without the lines its cut of the explanation of the one comparison the
+        assertion explained added, as `(value, lines, kept)`, the exception and the lines of
+        each, or `None` where pytest cut none or that cannot be told exactly.
+
+        It is told of an assertion whose message is the one `_Formatting` saw pytest format, held
+        by the exception as it is, an `AssertionError` itself, and which explained one
+        comparison, whose explanation, as `_Cuts` saw it, the text pytest formatted holds once:
+        of an assertion explaining another besides, the text of one can be left out of the
+        message, as of `str(a == b) == c`, and the text of the other could hold it. pytest's
+        formatting writes each line of an explanation after its first as a line of its own, in
+        its order, so the message without the lines is the message less those lines, what the
+        text has after the explanation, as the `)` of `(x and a == b)`, then following the last
+        line the cut kept."""
+        record = self._decided(compared, call)
+        said = None if record is None else record.told.get("explained")
+        if said is None or formatted is None:
+            return None
+        value = call.excinfo.value
+        explanation, message = formatted
+        if type(value) is not AssertionError:
+            return None
+        args = value.args
+        if len(args) != 1 or args[0] is not message:
+            return None
+        whole, kept = said
+        if explanation.count(whole) != 1:
+            return None
+        lines = message.split("\n")
+        kept_lines = _format_explanation(explanation.replace(whole, kept)).split("\n")
+        if len(lines) - len(kept_lines) != whole.count("\n") - kept.count("\n"):
+            return None
+        return (value, lines, kept_lines)
+
+    def _comparison(self, compared, call, item):
+        # nor is the comparison of `a == b < c` the assertion's once it fails at the `<`
+        record = self._decided(compared, call)
+        if record is not None and record.op == "==":
             printed = record.printed
             full = None
             if "left" in printed and "right" in printed:
                 full = _by_teamcity.shown(printed["left"], printed["right"])
+            if "sides" in record.told:
+                sides = record.told["sides"]
+            else:
+                sides = _by_teamcity.shown(record.left, record.right)
             return {
-                "by_comparison": _by_teamcity.shown(record.left, record.right),
+                "by_comparison": sides,
                 "by_compared": full,
                 "by_actual_literal": _actual_literal(record.left, record.actual),
                 "by_right_range": self._sources.right_range(
@@ -4043,10 +4178,200 @@ class _Comparisons:
 # what `_Comparisons` records of a comparison an assertion explained: the assertion's frame, the
 # line and instruction it was explained at, its two sides, what pytest's full diff wrote of each,
 # which `_PrettyPrinted` fills in, which pair of a chained comparison the two sides are, its
-# operator, and the text of the left side of an `==` as a literal (see `_literal_text`)
+# operator, the text of the left side of an `==` as a literal (see `_literal_text`), and what is
+# told of it as it is explained and as its assertion fails, `told`: where they are told then,
+# the two sides as the standard messages write them, `sides` (see `_Comparisons._formatting`),
+# and where pytest cut its explanation, the text the assertion's message is formatted of holds of
+# the explanation and what it holds of the lines pytest kept, `explained` (see `_Cuts`)
 _Compared = collections.namedtuple(
-    "_Compared", ("frame", "line", "lasti", "left", "right", "printed", "pair", "op", "actual")
+    "_Compared",
+    ("frame", "line", "lasti", "left", "right", "printed", "pair", "op", "actual", "told"),
 )
+
+
+# what explaining a comparison and formatting the message of a failed assertion take of pytest,
+# bound as the plugin is loaded. pytest's formatting of a message is a function of its text alone,
+# which calls no code of the test's
+_ASSERTION_UTIL = _pytest.assertion.util
+_REWRITE = _pytest.assertion.rewrite
+_TRUNCATE = _pytest.assertion.truncate
+_format_explanation = _pytest.assertion.util.format_explanation
+
+# pytest's cut of the explanation of a comparison, `_truncate_explanation`, answers the very list
+# of lines it was given where it cuts none, and otherwise a new list, of the lines it kept and then
+# the lines it adds, a blank line and one saying it cut. pytest's `callbinrepr` puts in the message
+# what a step that cuts by it answers: on pytest 9.2 `materialize_with_truncation`, beside which
+# pytest names how many lines the cut adds, and on pytest 8.0 to 9.1 `truncate_if_required`, whose
+# cut adds two. `_CUT_STEP` is the step's name, or `None` of a pytest that has neither, whose cut
+# is not told. what pytest's module defines of each as it is imported is held here: a cut or step
+# a plugin put in their place is read as none of pytest's, whatever it answers
+_PYTEST_S_CUT = vars(_TRUNCATE).get("_truncate_explanation")
+if _PYTEST_S_CUT is None:
+    _CUT_STEP = _CUT_ADDS = None
+elif "materialize_with_truncation" in vars(_TRUNCATE):
+    _CUT_STEP = "materialize_with_truncation"
+    _CUT_ADDS = vars(_TRUNCATE).get("TRUNCATION_FOOTER_LINES")
+    if type(_CUT_ADDS) is not int:
+        _CUT_STEP = _CUT_ADDS = None
+elif "truncate_if_required" in vars(_TRUNCATE):
+    _CUT_STEP, _CUT_ADDS = "truncate_if_required", 2
+else:
+    _CUT_STEP = _CUT_ADDS = None
+_PYTEST_S_STEP = None if _CUT_STEP is None else vars(_TRUNCATE)[_CUT_STEP]
+
+# the `_Cuts` of the comparison the running thread, or task, is explaining, which the cut and the
+# step read as pytest calls them (see `_read_pytest_s_cuts`)
+_EXPLAINING_CUTS = contextvars.ContextVar("_by_explaining_cuts", default=None)
+
+
+def _read_pytest_s_cuts():
+    """Has pytest's cut and step say what they answer, while a comparison is being explained, to
+    its `_Cuts`, each put in pytest's module once, in the place of what is there as the plugin is
+    configured. Neither reads anything where no comparison is being explained, in a thread or a
+    task of its own, and what each calls is what was there before it."""
+    if _CUT_STEP is None:
+        return
+    cut = _TRUNCATE._truncate_explanation
+    if not getattr(cut, "_by_reads", False):
+
+        def _truncate_explanation(lines, *args, **kwargs):
+            __tracebackhide__ = True
+            answered = cut(lines, *args, **kwargs)
+            cuts = _EXPLAINING_CUTS.get()
+            if cuts is not None:
+                cuts.cut(cut, lines, answered)
+            return answered
+
+        _truncate_explanation._by_reads = True
+        _TRUNCATE._truncate_explanation = _truncate_explanation
+    step = getattr(_TRUNCATE, _CUT_STEP)
+    if not getattr(step, "_by_reads", False):
+
+        def stepping(lines, *args, **kwargs):
+            __tracebackhide__ = True
+            cuts = _EXPLAINING_CUTS.get()
+            if cuts is not None:
+                cuts.stepping()
+            answered = step(lines, *args, **kwargs)
+            if cuts is not None:
+                cuts.stepped(step, lines, answered)
+            return answered
+
+        stepping._by_reads = True
+        setattr(_TRUNCATE, _CUT_STEP, stepping)
+
+
+class _Cuts:
+    """What pytest's cuts of the explanation of one comparison kept, read as pytest explains it:
+    of each list of lines pytest's step answered, how many of its first lines are lines pytest
+    kept, the rest being those its cut added, or `None` where that is not told. A list pytest
+    cut and then cut again keeps no lines its first cut added only where the second kept no more
+    lines than the first: pytest 9.2 cuts the explanation its own `pytest_assertrepr_compare`
+    answers, and steps through it again in `callbinrepr`, which can cut it once more. Nothing is
+    told of an explanation a cut or step other than pytest's own took part in, as one a plugin put
+    in their place.
+
+    It reads the cut while pytest's `callbinrepr` runs, calling no code of the test's, and holds
+    `records`, what `_Comparisons` recorded of the comparison as it was explained."""
+
+    def __init__(self):
+        self.records = []
+        # by the identity of each list the step answered, the list, held so that its identity
+        # is no other's, and how many of its lines pytest kept
+        self._kept = {}
+        # the list the cut answered last where it cut, the list the step answered last, and
+        # whether a cut or step that is not pytest's took part
+        self._cut = None
+        self._last = None
+        self._foreign = False
+
+    def cut(self, own, lines, answered):
+        if own is not _PYTEST_S_CUT:
+            self._foreign = True
+        elif answered is not lines:
+            self._cut = answered
+
+    def stepping(self):
+        self._cut = None
+
+    def stepped(self, own, lines, answered):
+        if own is not _PYTEST_S_STEP:
+            self._foreign = True
+        given = self._kept.get(id(lines))
+        if given is not None and given[0] is not lines:
+            given = None
+        if answered is self._cut:
+            kept = len(answered) - _CUT_ADDS
+            if given is not None and (given[1] is None or kept > given[1]):
+                kept = None
+            self._kept[id(answered)] = (answered, kept)
+        elif given is not None:
+            # a step that cuts none answers each line it was given, in its order
+            self._kept[id(answered)] = (answered, given[1])
+        self._last = answered
+
+    def said(self, text):
+        """What `text`, the explanation pytest's `callbinrepr` answered, puts in the text an
+        assertion's message is formatted of where pytest cut it, and what it puts there of the
+        lines pytest kept, or `None` where it cut none or that cannot be told. `callbinrepr`
+        answers the lines the step answered last, a line break in one written as a backslash and
+        an `n`, after the first each on a line of its own marked `~`, each `%` written `%%`,
+        which the rewrite's `%` format of it writes `%` again."""
+        if self._foreign or text is None:
+            return None
+        answered = self._last
+        given = self._kept.get(id(answered))
+        if given is None or given[0] is not answered or given[1] is None:
+            return None
+        lines = [line.replace("\n", "\\n") for line in answered]
+        whole = "\n~".join(lines)
+        if text != whole.replace("%", "%%"):
+            return None
+        return whole, "\n~".join(lines[: given[1]])
+
+
+class _Explaining:
+    """pytest's `callbinrepr`, by which the rewrite of an assertion explains a comparison of the
+    test running, telling the record of the comparison what pytest cut of its explanation (see
+    `_Cuts`), which is read in the running context alone."""
+
+    def __init__(self, own):
+        self._own = own
+
+    def __call__(self, op, left, right):
+        __tracebackhide__ = True
+        cuts = _Cuts()
+        token = _EXPLAINING_CUTS.set(cuts)
+        try:
+            text = self._own(op, left, right)
+        finally:
+            _EXPLAINING_CUTS.reset(token)
+        with _Untold():
+            said = cuts.said(text)
+            if said is not None and len(cuts.records) == 1:
+                cuts.records[0].told["explained"] = said
+        return text
+
+
+# the frame of `_Explaining`, which explains a comparison of the assertion in the frame it was
+# called from
+_EXPLAINING = _Explaining.__call__.__code__
+
+
+class _Formatting:
+    """pytest's formatting of the message of an assertion that failed, which it raises with,
+    telling `_Comparisons` what it formatted, in the frame of the assertion."""
+
+    def __init__(self, comparisons, own):
+        self._comparisons = comparisons
+        self._own = own
+
+    def __call__(self, explanation):
+        __tracebackhide__ = True
+        formatted = self._own(explanation)
+        with _Untold():
+            self._comparisons._formatting(explanation, formatted, _getframe(1))
+        return formatted
 
 
 class _PrettyPrinted:
@@ -5053,15 +5378,18 @@ class _Details:
     them; and as `by_log`, the records pytest's logging captured in a phase. Each is
     plain data, which a pytest-xdist worker sends as it is. A file is named as python names it,
     and the pytest that writes the messages names it as the project does once the test has
-    finished: a test can patch what that takes while it runs.
+    finished: a test can patch what that takes while it runs. The explanation of an exception is
+    without the lines pytest's cut of the explanation of a comparison added, and then `truncated`,
+    where `comparisons` tells them (see `_Comparisons.untruncated`).
 
     No `__repr__`, `__str__` or comparison of the test's values is called that pytest did not call
     reporting the test, but that of the values a failed test is parametrized with, which pytest
     writes as it reports the failure. A passing phase that logged nothing has neither, and what
     could not be told leaves `by_details` `_UNTOLD`."""
 
-    def __init__(self, config):
+    def __init__(self, config, comparisons):
         self._config = config
+        self._comparisons = comparisons
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
@@ -5079,6 +5407,13 @@ class _Details:
             details = None
             if call.excinfo is not None and (report.failed or _xfailed(report)):
                 details = _failure(item, call.excinfo, report, read)
+                # an explanation whose cut cannot be told is sent as pytest wrote it
+                with _Untold():
+                    exception = details["exception"]
+                    explanation = exception["explanation"]
+                    kept = self._comparisons.untruncated(call.excinfo.value, explanation)
+                    if kept is not None:
+                        exception["explanation"], exception["truncated"] = kept, True
         except _STOPPING:
             raise
         except BaseException:
