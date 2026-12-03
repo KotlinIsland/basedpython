@@ -6705,7 +6705,7 @@ fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
     for message in &messages {
         if matches!(
             message.kind.as_str(),
-            "enteredTheMatrix" | "testCount" | "bySession"
+            "enteredTheMatrix" | "testCount" | "bySession" | "byWorkers"
         ) {
             continue;
         }
@@ -10947,6 +10947,98 @@ fn run_in_place_pytest_sends_the_session_in_teamcity_messages() {
             );
         }
     }
+}
+
+/// the workers pytest-xdist starts are sent as `byWorkers` as it starts them, after `bySession`
+/// and before the first test: how many it starts, as its header counts them, and how many `-n`
+/// asked for, once `auto` is a number, which a run of `--tx` alone has none of. a run without
+/// workers sends none, and so does one whose workers could not be set up
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_sends_the_workers_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !imports(&python, "xdist") {
+        eprintln!("skipping: {python} cannot import xdist");
+        return;
+    }
+    let file = "tests/test_calc.by";
+    // the `byWorkers` a run sends, `None` where it sends none
+    let sent = |args: &[&str], code: Option<i32>| {
+        let mut run = vec!["-p", "no:cacheprovider"];
+        run.extend(args);
+        let (ended, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &run,
+        );
+        assert_eq!(ended, code, "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let kinds: Vec<&str> = messages
+            .iter()
+            .map(|message| message.kind.as_str())
+            .collect();
+        let at: Vec<usize> = (0..kinds.len())
+            .filter(|at| kinds[*at] == "byWorkers")
+            .collect();
+        let &[at] = &at[..] else {
+            assert!(at.is_empty(), "{args:?}: {stdout}");
+            return None;
+        };
+        assert_eq!(
+            kinds[..at],
+            ["enteredTheMatrix", "bySession"],
+            "{args:?}: {stdout}"
+        );
+        let data = messages[at].get("data").unwrap_or_default();
+        let workers: serde_json::Value =
+            serde_json::from_str(data).unwrap_or_else(|error| panic!("{error}: {data}"));
+        // what pytest-xdist's header says it created
+        let created = workers["workers"]
+            .as_u64()
+            .map(|count| format!("created: {count}/{count} worker"));
+        assert!(
+            created.is_some_and(|created| stdout.contains(&created)),
+            "{args:?}: {workers} {stdout}"
+        );
+        Some(workers)
+    };
+
+    assert_eq!(
+        sent(&["-n", "2", file], Some(1)),
+        Some(serde_json::json!({"workers": 2, "asked": 2}))
+    );
+    // `auto` asks for as many as it finds cores
+    let auto = sent(&["-n", "auto", file], Some(1)).expect("workers");
+    let asked = auto["asked"].as_u64().expect("asked");
+    assert_eq!(auto, serde_json::json!({"workers": asked, "asked": asked}));
+    // `--maxprocesses` starts no more than it says, whatever was asked
+    assert_eq!(
+        sent(&["-n", "auto", "--maxprocesses", "2", file], Some(1)),
+        Some(serde_json::json!({"workers": asked.min(2), "asked": asked}))
+    );
+    assert_eq!(
+        sent(&["--tx", "2*popen", "--dist", "load", file], Some(1)),
+        Some(serde_json::json!({"workers": 2}))
+    );
+    for args in [
+        &[file][..],
+        &["-n", "0", file],
+        // one named test runs in no worker
+        &["-n", "2", "tests/test_calc.by::test_sum"],
+    ] {
+        assert_eq!(sent(args, Some(1)), None);
+    }
+    // a proxy gateway without an id stops pytest-xdist before it sets its workers up
+    assert_eq!(sent(&["-n", "2", "--px", "popen", file], Some(4)), None);
 }
 
 /// a test's `params` are the pieces of its id, one each time pytest parametrized it, in the id's

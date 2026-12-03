@@ -1774,7 +1774,8 @@ does. what it writes:
 
 - `enteredTheMatrix` as the session starts, so a client knows the plugin is
     reporting before the first test, then `bySession`, the session as json, described
-    below, and `testCount` with how many tests were collected
+    below, `byWorkers` under pytest-xdist, the workers it starts, described below too, and
+    `testCount` with how many tests were collected
 - a file that failed to collect, a test module whose import raised, as a test of
     its own at the top level, named by its file: `testStarted`, `testFailed` with the
     error's line as `message`, the whole report as `details`, and `error='true'` and
@@ -2177,10 +2178,30 @@ could be told of is sent none:
 - `xdist`: whether pytest-xdist runs the tests in workers, which it does not with `-n 0`,
     nor in a run that names one test, which runs it in no worker
 
-`enteredTheMatrix`, `bySession` and `testCount` aside, each message has a `nodeId`, the id of
-the one suite or test it is about, and the message that starts a suite or a test has a
-`parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test for a
-subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
+`byWorkers` is sent once where pytest-xdist runs the tests in workers, by the pytest that starts
+them, as it starts them: after `bySession` and before the first test, with a json object in
+`data`, escaped as `bySession`'s is. `bySession` is sent before pytest-xdist knows how many it
+starts, so they are sent in a message of their own:
+
+```json
+{"workers": 4, "asked": 16}
+```
+
+- `workers`: how many workers pytest-xdist starts, as its header's `created: 4/4 workers`
+    counts them: as many as `-n` asks for, cut to `--maxprocesses`, or one for each worker
+    the `--tx` options name, `--tx 2*popen` two
+- `asked`: how many workers `-n` asked for, `-n auto` and `-n logical` as the number
+    pytest-xdist turned them into, and a run that names its tests by node id as the number `by`
+    cuts it to. it is left out of a run of `--tx` alone, which asks for none with `-n`
+
+a run of no workers sends no `byWorkers`: one without pytest-xdist, one of `-n 0`, and one that
+names one test. nor does one whose workers pytest-xdist could not set up, as one given a
+`--px` without an `id`, which stops before it starts them
+
+`enteredTheMatrix`, `bySession`, `byWorkers` and `testCount` aside, each message has a
+`nodeId`, the id of the one suite or test it is about, and the message that starts a suite or a
+test has a `parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test
+for a subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
 suite or test of the run had that id, as the second of two tests named alike has. a
 subtest's id is its test's, followed by `[sub]` and its place among its test's subtests,
 counted from 1: `tests/test_sub.py::test_sub[sub]1` is the first

@@ -6510,6 +6510,9 @@ class _TeamCity:
         # asked to run them all
         self._times = len(specs) if config.getoption("dist") == "each" else 1
         self._uncounted = self._times
+        # workers none can be told of are sent none
+        with _Untold():
+            self._message("byWorkers", data=_workers(config, specs))
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_xdist_node_collection_finished(self, node, ids):
@@ -7073,6 +7076,18 @@ def _session(config):
         "args": [_plain(_fspath(argument)) for argument in config.invocation_params.args],
         "xdist": config.pluginmanager.has_plugin("dsession"),
     }
+    return _dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _workers(config, specs):
+    """The json of the `byWorkers` of a run pytest-xdist starts the workers of `specs` for: how
+    many it starts, as its header's `created:` counts them, and how many `-n` asked for, as
+    pytest-xdist holds it once it has turned `auto` and `logical` into a number, which a run of
+    `--tx` alone has none of."""
+    data = {"workers": len(specs)}
+    asked = getattr(config.option, "numprocesses", None)
+    if type(asked) is int:
+        data["asked"] = asked
     return _dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
