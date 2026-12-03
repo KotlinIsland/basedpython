@@ -1773,8 +1773,8 @@ line of its own, after a line break where pytest left a line open, as `--setup-s
 does. what it writes:
 
 - `enteredTheMatrix` as the session starts, so a client knows the plugin is
-    reporting before the first test, and `testCount` with how many tests were
-    collected
+    reporting before the first test, then `bySession`, the session as json, described
+    below, and `testCount` with how many tests were collected
 - a file that failed to collect, a test module whose import raised, as a test of
     its own at the top level, named by its file: `testStarted`, `testFailed` with the
     error's line as `message`, the whole report as `details`, and `error='true'` and
@@ -1923,9 +1923,50 @@ there as they would anywhere else in pytest:
     the pieces are not to be read back out of it. empty for a test that is not
     parametrized, and `null` where it could not be told, as of a test a pytest-xdist worker
     died before reporting. a subtest has its test's
+- `subtest`, of a subtest only: what it was given, as its heading, its `name`, writes it:
+    `msg`, its message, `null` where its report holds none, as of a subtest given none and of
+    one of unittest given one that is not a str, which pytest 9.0 and pytest-subtests drop, and
+    `params`, the text the heading writes of each keyword it was given, by name, in the
+    heading's order:
+    `{"msg": "item", "params": {"i": "1", "word": "'a'"}}` of
+    `subtests.test(msg="item", i=1, word="a")` and of `self.subTest("item", i=1, word="a")`,
+    and `{"msg": null, "params": {}}` of a subtest given nothing. the text of a value is what
+    the subtest's implementation wrote of it: pytest 9.1 and later the `saferepr` they made of
+    it as the subtest ran, pytest 9.0 a `saferepr`, and pytest-subtests a `repr`, the names in
+    their alphabetical order. under pytest-xdist, pytest 9.1 and later send a worker's text as
+    a str, which the heading then writes as python writes a str, `"'1'"` of `i=1`. nothing is
+    called of what a subtest was given to send it: each is read off the heading,
+    `[<msg>] (<name>=<text>, ...)`. a message that is a str is written as it is, and pytest 9
+    writes one that is not as python's `format` writes it. what the heading writes so that it
+    reads more than one way is left out, as the `params` of `(a='x, b=1', b=2)`, which reads as
+    `a='x` too: the keywords are read one way only where the heading writes `, <name>=` of each
+    after the first once. so are the `params` of a subtest given a keyword whose name holds
+    a `,` or a `=`, which only `**` can give, and a message the heading does not write, as
+    pytest-subtests writes none that is not a str
 - `paramReprs`, of a test that failed or errored only: the value of each name of `params`,
     a parametrized fixture's the value it was given, as pytest's `saferepr` writes it, cut at
     its length, as pytest writes them reporting the failure
+- `reason`, of a test skipped, failing as expected, or passing where `xfail` expected it to
+    fail, strict or not: the reason pytest holds of it, its text as the report holds it, but
+    for what pytest writes before what it was given: the name of the type of what
+    `pytest.skip()` raised, `Skipped:`, and a space before a skip's reason, as python writes an
+    exception, `[NOTRUN]` and a space before the reason of `xfail(run=False)`, and `reason:`
+    and a space, which pytest 8.0 to 8.3 write before what `pytest.xfail()` was given. each is
+    left out only where the report holds the very text pytest wrote, and a reason a plugin
+    writes over it is sent as it is. a skip's `reason` is what its `testIgnored`'s `message`
+    says after `Skipped:` and a space, as pytest words it: `unconditional skip` of
+    `@pytest.mark.skip` given none, `condition:`, a space and the string of `skipif` given a
+    string, and `could not import ...` of `pytest.importorskip()`. it is left out of a test
+    pytest holds no reason of, or an empty one, as `xfail` given none, of one whose reason is
+    not a str, which the standard messages write as python's `str` writes it, and of any other
+    test, as one that failed where `xfail(raises=...)` expected another exception
+- `skippedAt`, of a skipped test: where pytest says the skip came from, its `file`, named
+    as a frame's is, the `.by` of a `.by` test, and its 1-based `line`: the line that called
+    `pytest.skip()` or `pytest.importorskip()`, in the test or a helper or fixture it called,
+    and pytest's own where it called `pytest.skip()` itself, as of a `unittest.SkipTest`
+    raised in a test that is not unittest's, and the first line of the test's own `def`, at
+    its first decorator, for a skip of a mark, `pytestmark` among them, of unittest, and of a
+    fixture as it is set up, which pytest puts at the test that asked for it
 - `exception`: what the deciding phase raised, of a test that failed, errored or failed as
     expected, `null` otherwise: its `type`, as python names it, and what pytest's line of its
     failure says, its `message`, after the name of its type, and `explanation`, its lines,
@@ -2071,8 +2112,38 @@ raised:
  "omittedMembers": 0}
 ```
 
-`enteredTheMatrix` and `testCount` aside, each message has a `nodeId`, the id of the one
-suite or test it is about, and the message that starts a suite or a test has a
+`bySession` is sent once, right after `enteredTheMatrix` and before the first test, with what
+pytest's header of the session writes as a json object in `data`, escaped as `byTestReport`'s
+is. under pytest-xdist it is sent by the pytest that started the workers. a session none of it
+could be told of is sent none:
+
+```json
+{"python": {"version": "3.13.1", "implementation": "CPython",
+            "executable": "/project/.venv/bin/python"},
+ "pytest": {"version": "9.0.2"},
+ "plugins": [{"name": "by-pytest", "version": "0"},
+             {"name": "pytest-xdist", "version": "3.8.0"}],
+ "rootdir": "/project", "configfile": "/project/pyproject.toml",
+ "args": ["-n", "2", "tests"], "xdist": true}
+```
+
+- `python`: the python that runs pytest, its `version` and `implementation` as python's
+    `platform` names them, and its `executable`
+- `pytest`: its `version`
+- `plugins`: each plugin of an installed distribution that pytest registered, its
+    distribution's `name` and `version`, in the order of the `plugins:` line of pytest's
+    header, which writes each without `pytest-`, `xdist-3.8.0`. a distribution of several
+    plugins is there once, as it is in the header, and one whose every plugin is turned off,
+    with `-p no:rerunfailures`, is not there. by's own, `by-pytest`, is among them
+- `rootdir` and `configfile`: the absolute paths of the rootdir and of the configuration file
+    pytest found, or was given with `-c`, and `configfile` is `null` where it found none
+- `args`: the arguments pytest was given on its command line, as they were given, without
+    `addopts` and `PYTEST_ADDOPTS`
+- `xdist`: whether pytest-xdist runs the tests in workers, which it does not with `-n 0`,
+    nor in a run that names one test, which runs it in no worker
+
+`enteredTheMatrix`, `bySession` and `testCount` aside, each message has a `nodeId`, the id of
+the one suite or test it is about, and the message that starts a suite or a test has a
 `parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test for a
 subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
 suite or test of the run had that id, as the second of two tests named alike has. a

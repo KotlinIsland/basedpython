@@ -3181,6 +3181,7 @@ import json
 import math
 import os
 import pathlib
+import platform
 import re
 import site
 import sys
@@ -3723,7 +3724,7 @@ def pytest_configure(config):
     comparisons = _Comparisons()
     config.pluginmanager.register(comparisons, "_by_comparisons")
     config.pluginmanager.register(_PrettyPrinted(comparisons), "_by_pretty_printed")
-    config.pluginmanager.register(_StrictXPasses(), "_by_strict_xpasses")
+    config.pluginmanager.register(_Reasons(), "_by_reasons")
     _read_the_frames_pytest_reports()
     _read_pytest_s_cuts()
     if _GROUP is not None:
@@ -4970,34 +4971,108 @@ def _literal_within_bounds(value):
     return True
 
 
-class _StrictXPasses:
+class _Reasons:
     """Puts on the report of a test that passed where `xfail(strict=True)` expected it to fail the
-    reason it was expected to, which pytest writes into the failure it reports in its place."""
+    reason it was expected to, which pytest writes into the failure it reports in its place, as
+    `by_strict_xpass`, and on the report of a phase pytest skipped, or that `xfail` expected to
+    fail, what pytest was given of its reason where pytest wrote more, as `by_reason` (see
+    `_given_reason`)."""
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
         report = yield
+        if report is None:
+            return report
         # pytest's own `pytest_runtest_makereport` of `xfail`, where it fails such a test
         xfailed = item.stash.get(xfailed_key, None)
-        if (
-            report is not None
-            and report.failed
-            and xfailed is not None
-            and xfailed.strict
-            and call.when == "call"
-            and call.excinfo is None
-            and not item.config.option.runxfail
-        ):
-            # a report of a plugin's own need not take it
-            with contextlib.suppress(AttributeError):
-                report.by_strict_xpass = xfailed.reason
+        if report.failed:
+            if (
+                xfailed is not None
+                and xfailed.strict
+                and call.when == "call"
+                and call.excinfo is None
+                and not item.config.option.runxfail
+            ):
+                # a report of a plugin's own need not take it
+                with contextlib.suppress(AttributeError):
+                    report.by_strict_xpass = xfailed.reason
+        elif report.skipped or _xfailed(report):
+            with _Untold():
+                given = _given_reason(report, call, xfailed)
+                if given is not None:
+                    report.by_reason = given
         return report
+
+
+# what pytest's `pytest.skip()` and `pytest.xfail()` raise
+_SKIPPED, _XFAILED = pytest.skip.Exception, pytest.xfail.Exception
+
+
+def _given_reason(report, call, xfailed):
+    """What the reason of a skipped phase, or of one `xfail` expected to fail, was given, where
+    pytest wrote more than that: `[<what pytest wrote>, <what it was given>]`, and `None` where it
+    wrote that alone. pytest writes a skip's reason after the name of the type of what
+    `pytest.skip()` raised, as python writes an exception, `Skipped: `, and before what
+    `pytest.xfail()` was given pytest 8.0 to 8.3 write `reason: `, and `[NOTRUN] ` before the
+    reason of `xfail(run=False)`. Each is told by what the phase raised, and the text pytest wrote
+    of it then: a reason a plugin writes over it is its own (see `_reason`)."""
+    error = None if call.excinfo is None else call.excinfo.value
+    message = getattr(error, "msg", None)
+    if not isinstance(message, str):
+        return None
+    if _xfailed(report):
+        written = report.wasxfail
+        if not isinstance(error, _XFAILED) or written not in (message, "reason: " + message):
+            return None
+        reason = getattr(xfailed, "reason", None)
+        if (
+            xfailed is not None
+            and not xfailed.run
+            and isinstance(reason, str)
+            and message == "[NOTRUN] " + reason
+        ):
+            return [written, reason]
+        return None if written == message else [written, message]
+    longrepr = report.longrepr
+    if isinstance(error, _SKIPPED) and isinstance(longrepr, tuple) and len(longrepr) == 3:
+        written = longrepr[2]
+        name = _type_name(type(error))
+        # python's text of the exception, which writes its notes after it
+        if isinstance(written, str) and (
+            written.startswith(f"{name}: {message}") if message else written == name
+        ):
+            return [written, written[len(name) + len(": ") :]]
+    return None
+
+
+def _reason(report):
+    """The reason pytest holds of the report of a skipped phase, of one `xfail` expected to fail,
+    or of a test that passed where it was expected to, and where pytest says a skip came from: the
+    file as python names it and the 1-based line, `None` otherwise. The reason is pytest's text as
+    the report holds it, but for what `_given_reason` tells it wrote of it, which is left out where
+    the report still holds what pytest wrote, and `None` where it is empty or no `str`."""
+    at = None
+    if _xfailed(report):
+        written = report.wasxfail
+    elif getattr(report, "by_strict_xpass", None) is not None:
+        written = report.by_strict_xpass
+    elif report.skipped and isinstance(report.longrepr, tuple) and len(report.longrepr) == 3:
+        path, line, written = report.longrepr
+        at = (path, line)
+    else:
+        return None, None
+    given = getattr(report, "by_reason", None)
+    if isinstance(given, (list, tuple)) and len(given) == 2 and given[0] == written:
+        written = given[1]
+    return (_plain(written) if isinstance(written, str) and written else None), at
 
 
 # what the reporter uses of the standard library, bound as the plugin is loaded: a test can patch
 # what a module holds while it runs, as `monkeypatch.setattr(json, "dumps", ...)` does
 _dumps = json.dumps
 _abspath, _realpath, _isabs = os.path.abspath, os.path.realpath, os.path.isabs
+_fspath = os.fspath
+_python_version, _python_implementation = platform.python_version, platform.python_implementation
 _join, _SEP = os.path.join, os.sep
 _FROZEN = importlib.machinery.FrozenImporter
 _getframe, _get_paths = sys._getframe, sysconfig.get_paths
@@ -6029,6 +6104,9 @@ class _TeamCity:
         if isinstance(getattr(logging, "log_cli_handler", None), _LiveLoggingStreamHandler):
             self._send_the_live_log(logging)
         self._message("enteredTheMatrix")
+        # a session none can be told of is sent none
+        with _Untold():
+            self._message("bySession", data=_session(self._config))
 
     def pytest_unconfigure(self, config):
         _by_teamcity.put_back(self._taken)
@@ -6399,6 +6477,7 @@ class _TeamCity:
                 "by_compared",
                 "by_details",
                 "by_log",
+                "by_reason",
                 "by_strict_xpass",
                 "by_test",
                 "by_tests",
@@ -6496,8 +6575,19 @@ class _TeamCity:
             "durationMs": int(result["duration"] * 1000),
             "params": result["params"],
         }
+        if "subtest" in result:
+            # what the subtest was given, which is left out where its heading cannot be read
+            with _Untold():
+                data["subtest"] = _given(*result["subtest"])
         if "paramReprs" in details:
             data["paramReprs"] = details["paramReprs"]
+        reason, at = (None, None) if decided is None else _reason(decided)
+        if reason is not None:
+            data["reason"] = reason
+        if at is not None:
+            # where pytest says a skip came from, which a plugin's own skip can say otherwise
+            with _Untold():
+                data["skippedAt"] = located(*at)
         data.update(
             {
                 "exception": exception,
@@ -6578,8 +6668,9 @@ class _TeamCity:
         # a subtest is a test of its own, in its test, which is where it is
         test["subtests"] += 1
         parent = test["names"]["nodeId"]
+        heading = _subtest_name(report)
         names = {
-            "name": _plain(_subtest_name(report)),
+            "name": _plain(heading),
             "nodeId": self._ids.of(f"{parent}[sub]{test['subtests']}"),
         }
         self._message(
@@ -6603,6 +6694,7 @@ class _TeamCity:
                 "phase": report.when,
                 "duration": report.duration,
                 "params": test["params"],
+                "subtest": (report, heading),
             },
             report,
             None,
@@ -6626,6 +6718,39 @@ class _TeamCity:
                 self._finish(running)
         for suite in reversed(list(self._open)):
             self._close_suite(suite)
+
+
+def _session(config):
+    """The json of the `bySession` of the run of `config`: what pytest's header of a session writes,
+    read where pytest reads it. The python, its version and implementation as `platform` names them
+    and its executable, pytest's version, each plugin of a distribution, as the header's `plugins`
+    lists them, its name and version, the `rootdir` and `configfile` pytest found, the arguments
+    pytest was given, and whether pytest-xdist runs the tests in workers, which it does with its
+    `dsession` plugin registered."""
+    plugins = []
+    for _, distribution in config.pluginmanager.list_plugin_distinfo():
+        plugin = {
+            "name": _plain(distribution.project_name),
+            "version": _plain(distribution.version),
+        }
+        # a distribution can register more than one plugin, and the header names it once
+        if plugin not in plugins:
+            plugins.append(plugin)
+    inipath = config.inipath
+    data = {
+        "python": {
+            "version": _python_version(),
+            "implementation": _python_implementation(),
+            "executable": sys.executable,
+        },
+        "pytest": {"version": pytest.__version__},
+        "plugins": plugins,
+        "rootdir": _fspath(config.rootpath),
+        "configfile": None if inipath is None else _fspath(inipath),
+        "args": [_plain(_fspath(argument)) for argument in config.invocation_params.args],
+        "xdist": config.pluginmanager.has_plugin("dsession"),
+    }
+    return _dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 # the phases a failure of is an error of the test, as pytest counts it, and the attributes an
@@ -6816,6 +6941,98 @@ def _subtest_name(report):
         report, "sub_test_description"
     )
     return describe()
+
+
+# what `_given` could not read of a subtest, and what `_keywords` reads more than one way
+_UNREAD, _AMBIGUOUS = object(), object()
+
+
+def _given(report, heading):
+    """What a subtest was given, as `heading`, what `_subtest_name` named it by, writes it: `msg`,
+    its message, `None` where its report holds none, and `params`, the text the heading writes of
+    each keyword it was given, by its name, in the order the heading writes them. pytest 9.1 and
+    later write the `saferepr` pytest made of each value as the subtest ran, pytest 9.0 a
+    `saferepr` and pytest-subtests a `repr` of the value, each made as the heading is.
+
+    The heading is `[<msg>] (<name>=<text>, ...)`, `(<name>=<text>, ...)`, `[<msg>]` or
+    `(<subtest>)`, and each is read off it: nothing is called of what the subtest was given. Each
+    implementation writes a message that is a `str` as it is, and pytest 9 one that is not as
+    `format` writes it, which is read off the heading too. What the heading does not write, as
+    pytest-subtests writes no message that is not a `str`, or writes so that it reads more than one
+    way, is left out."""
+    context = report.context
+    msg, names = context.msg, [*context.kwargs]
+    given = {"msg": None if msg is None else _UNREAD, "params": _UNREAD}
+    if not names:
+        given["params"] = {}
+        if msg is not None and heading.startswith("[") and heading.endswith("]"):
+            given["msg"] = heading[1:-1]
+    elif heading.endswith(")"):
+        # where the keywords can start: the heading's start, or after the message
+        if msg is None:
+            starts = [0]
+        elif type(msg) is str:
+            written = f"[{msg}] "
+            starts = [len(written)] if heading.startswith(written) else []
+        else:
+            starts = [0, *(at + len("] ") for at in _found(heading, "] (", 0))]
+        read = [
+            (start, _keywords(heading[start + 1 : -1], names))
+            for start in starts
+            if heading.startswith("(", start)
+        ]
+        read = [(start, reading) for start, reading in read if reading is not None]
+        if len(read) == 1:
+            start, reading = read[0]
+            if given["msg"] is _UNREAD and start:
+                given["msg"] = heading[1 : start - len("] ")]
+            if reading is not _AMBIGUOUS:
+                given["params"] = dict(reading)
+    return {key: told for key, told in given.items() if told is not _UNREAD}
+
+
+def _keywords(body, names):
+    """The text `body`, `<name>=<text>, <name>=<text>, ...`, writes of each of `names`, each name
+    once, a list of each name and its text in the order written: `None` where it reads no such way,
+    and `_AMBIGUOUS` where it reads more than one.
+
+    A name that holds no `,` or `=`, as a keyword argument's does, starts `body` as `<name>=` or is
+    written after another's text as `, <name>=`, and no two of those can overlap. So the name
+    `body` starts with is the first, and each place each other name is written at is where its
+    text starts: `body` reads one way where each other is written once, and more than one where
+    one is written more than once. Names that hold either are not read."""
+    if any("," in name or "=" in name for name in names):
+        return None
+    firsts = [name for name in names if body.startswith(f"{name}=")]
+    if len(firsts) != 1:
+        return None
+    first = firsts[0]
+    start = len(first) + len("=")
+    places = []
+    for name in names:
+        if name == first:
+            continue
+        found = body.find(f", {name}=", start)
+        if found == -1:
+            return None
+        if body.find(f", {name}=", found + 1) != -1:
+            return _AMBIGUOUS
+        places.append((found, name))
+    reading = []
+    name = first
+    for found, after in sorted(places):
+        reading.append((name, body[start:found]))
+        name, start = after, found + len(f", {after}=")
+    reading.append((name, body[start:]))
+    return reading
+
+
+def _found(text, part, start):
+    # each place in `text` from `start` that `part` starts at
+    at = text.find(part, start)
+    while at != -1:
+        yield at
+        at = text.find(part, at + 1)
 
 
 def _head_line(report):

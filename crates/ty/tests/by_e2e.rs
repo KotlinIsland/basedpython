@@ -6703,7 +6703,10 @@ fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
     // each suite and test that is open, by its id: what it is in, and whether it is a suite
     let mut open: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
     for message in &messages {
-        if matches!(message.kind.as_str(), "enteredTheMatrix" | "testCount") {
+        if matches!(
+            message.kind.as_str(),
+            "enteredTheMatrix" | "testCount" | "bySession"
+        ) {
             continue;
         }
         let (Some(id), Some(_)) = (message.get("nodeId"), message.get("name")) else {
@@ -9530,6 +9533,549 @@ fn run_in_place_pytest_sends_a_report_of_each_subtest_in_teamcity_messages() {
             (&"failed".into(), &"call".into(), &serde_json::Value::Null),
             "{args:?}: {report}"
         );
+    }
+}
+
+/// the `byTestReport` of a skipped test carries the reason pytest holds of it, without the
+/// `Skipped: ` pytest writes before it, and where the skip came from, the `.by` line of a `.by`
+/// test, and that of a test expected to fail, or that passed where it was expected to, the reason
+/// it was expected to, without the `reason: ` pytest 8.0 to 8.3 write before what `pytest.xfail()`
+/// was given. a test pytest holds no reason of has none
+#[test]
+fn run_in_place_pytest_sends_the_reason_of_a_skip_or_an_xfail_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_reasons.py"),
+        r#"import pytest
+
+
+@pytest.fixture
+def unready():
+    pytest.skip("not ready")
+
+
+@pytest.mark.skip(reason="decorated")
+def test_decorated():
+    pass
+
+
+@pytest.mark.skip
+def test_unconditional():
+    pass
+
+
+def test_in_body():
+    pytest.skip("in the body")
+
+
+def test_no_reason():
+    pytest.skip()
+
+
+def test_in_setup(unready):
+    pass
+
+
+@pytest.mark.skipif(True, reason="never here")
+def test_skipif():
+    pass
+
+
+def test_importorskip():
+    pytest.importorskip("a_module_there_is_none_of")
+
+
+@pytest.mark.xfail(reason="known bug")
+def test_xfail():
+    assert 1 == 2
+
+
+@pytest.mark.xfail
+def test_xfail_no_reason():
+    assert 1 == 2
+
+
+def test_xfail_call():
+    pytest.xfail("not yet")
+
+
+@pytest.mark.xfail(reason="fixed", strict=True)
+def test_strict():
+    pass
+
+
+@pytest.mark.xfail(reason="flaky")
+def test_xpass():
+    pass
+
+
+@pytest.mark.xfail(reason="wrong error", raises=KeyError)
+def test_raises():
+    raise ValueError("not a key")
+
+
+@pytest.mark.xfail(reason="slow", run=False)
+def test_not_run():
+    pass
+
+
+@pytest.mark.xfail(run=False)
+def test_not_run_no_reason():
+    pass
+
+
+@pytest.fixture
+def leaving():
+    yield
+    pytest.skip("on the way out")
+
+
+def test_in_teardown(leaving):
+    pass
+
+
+class OwnSkip(pytest.skip.Exception):
+    pass
+
+
+def test_own_skip():
+    raise OwnSkip("its own")
+"#,
+    )
+    .unwrap();
+    // a plugin that writes a reason of its own over pytest's
+    fs::create_dir_all(dir.path().join("tests/rewritten")).unwrap();
+    fs::write(
+        dir.path().join("tests/rewritten/conftest.py"),
+        r#"import pytest
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.skipped and isinstance(report.longrepr, tuple):
+        path, line, _ = report.longrepr
+        report.longrepr = (path, line, "Skipped: a plugin's own")
+    if hasattr(report, "wasxfail"):
+        report.wasxfail = "reason: a plugin's own"
+    return report
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/rewritten/test_rewritten.py"),
+        "import pytest\n\n\ndef test_skip():\n    pytest.skip(\"own\")\n\n\n\
+         def test_xfail():\n    pytest.xfail(\"own\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_module_skip.py"),
+        "import pytest\n\npytestmark = pytest.mark.skip(reason=\"the whole module\")\n\n\n\
+         def test_one():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_skip.by"),
+        "import pytest\n\n\ndef test_by_skip():\n    let reason = \"in a .by\"\n    pytest.skip(reason)\n\n\n\
+         @pytest.mark.skip(reason=\"marked in a .by\")\ndef test_by_marked():\n    pass\n",
+    )
+    .unwrap();
+    let reasons = "tests/test_reasons.py";
+    // each test's outcome, its reason, and the line of its file its skip came from
+    let rewritten = "tests/rewritten/test_rewritten.py";
+    let expected: [(&str, &str, Option<&str>, Option<u64>); 23] = [
+        (reasons, "test_decorated", Some("decorated"), Some(9)),
+        (
+            reasons,
+            "test_unconditional",
+            Some("unconditional skip"),
+            Some(14),
+        ),
+        (reasons, "test_in_body", Some("in the body"), Some(20)),
+        (reasons, "test_no_reason", None, Some(24)),
+        // pytest says a skip of a fixture comes from the test, as it is the test that asked for it
+        (reasons, "test_in_setup", Some("not ready"), Some(27)),
+        (reasons, "test_skipif", Some("never here"), Some(31)),
+        (
+            reasons,
+            "test_importorskip",
+            Some(
+                "could not import 'a_module_there_is_none_of': No module named 'a_module_there_is_none_of'",
+            ),
+            Some(37),
+        ),
+        (reasons, "test_xfail", Some("known bug"), None),
+        (reasons, "test_xfail_no_reason", None, None),
+        (reasons, "test_xfail_call", Some("not yet"), None),
+        (reasons, "test_strict", Some("fixed"), None),
+        (reasons, "test_xpass", Some("flaky"), None),
+        (reasons, "test_raises", None, None),
+        // without the `[NOTRUN] ` pytest writes before it
+        (reasons, "test_not_run", Some("slow"), None),
+        (reasons, "test_not_run_no_reason", None, None),
+        (
+            reasons,
+            "test_in_teardown",
+            Some("on the way out"),
+            Some(82),
+        ),
+        // without the name of its type, as python writes it
+        (reasons, "test_own_skip", Some("its own"), Some(94)),
+        (
+            rewritten,
+            "test_skip",
+            Some("Skipped: a plugin's own"),
+            Some(5),
+        ),
+        (
+            rewritten,
+            "test_xfail",
+            Some("reason: a plugin's own"),
+            None,
+        ),
+        (
+            "tests/test_module_skip.py",
+            "test_one",
+            Some("the whole module"),
+            Some(6),
+        ),
+        (
+            "tests/test_skip.by",
+            "test_by_skip",
+            Some("in a .by"),
+            Some(6),
+        ),
+        (
+            "tests/test_skip.by",
+            "test_by_marked",
+            Some("marked in a .by"),
+            Some(9),
+        ),
+        // a test that ran has no reason
+        ("tests/test_calc.by", "test_add", None, None),
+    ];
+    let outcomes = [
+        "skipped", "skipped", "skipped", "skipped", "skipped", "skipped", "skipped", "xfailed",
+        "xfailed", "xfailed", "xpassed", "xpassed", "failed", "xfailed", "xfailed", "skipped",
+        "skipped", "skipped", "xfailed", "skipped", "skipped", "skipped", "passed",
+    ];
+
+    for args in reported_runs(
+        &python,
+        &[
+            reasons,
+            rewritten,
+            "tests/test_module_skip.py",
+            "tests/test_skip.by",
+            "tests/test_calc.by",
+        ],
+    ) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for ((file, name, reason, line), outcome) in expected.iter().zip(outcomes) {
+            let id = format!("{file}::{name}");
+            let report = test_report(&messages, &id, &stdout);
+            let skipped_at = line.map(|line| serde_json::json!({"file": file, "line": line}));
+            assert_eq!(
+                (
+                    report["outcome"].as_str(),
+                    report.get("reason").and_then(serde_json::Value::as_str),
+                    report.get("skippedAt")
+                ),
+                (Some(outcome), *reason, skipped_at.as_ref()),
+                "{args:?} {id}: {report}"
+            );
+            // the reason is what the standard message of a skip of pytest's own writes after
+            // `Skipped: `
+            if outcome == "skipped" && *file != rewritten && *name != "test_own_skip" {
+                let ignored = message_of(&messages, "testIgnored", &id).get("message");
+                let written =
+                    reason.map_or("Skipped".to_owned(), |reason| format!("Skipped: {reason}"));
+                assert_eq!(ignored, Some(&*written), "{args:?} {id}: {stdout}");
+            }
+        }
+    }
+}
+
+/// the `byTestReport` of a subtest carries what it was given, as its heading writes it: its
+/// `msg`, `null` where it was given none, and the text of each keyword it was given, as `params`.
+/// what the heading writes so that it can be read more than one way is left out
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_sends_what_each_subtest_was_given_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // pytest's own, from pytest 9, or pytest-subtests'
+    if !imports(&python, "_pytest.subtests") && !imports(&python, "pytest_subtests") {
+        eprintln!("skipping: {python} has no subtests");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_given.py"),
+        r#"def test_given(subtests):
+    with subtests.test(msg="item", i=1, word="a"):
+        pass
+    with subtests.test(msg="only"):
+        pass
+    with subtests.test():
+        pass
+    with subtests.test(a="x, b=1", b=2):
+        pass
+    with subtests.test(**{f"k{i:02}": i for i in range(40)}):
+        pass
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_unit_given.py"),
+        r#"import unittest
+
+
+class TestUnit(unittest.TestCase):
+    def test_given(self):
+        with self.subTest("unit", i=1):
+            pass
+        with self.subTest():
+            pass
+"#,
+    )
+    .unwrap();
+    let given = "tests/test_given.py::test_given";
+    let unit = "tests/test_unit_given.py::TestUnit::test_given";
+
+    for args in reported_runs(
+        &python,
+        &["tests/test_given.py", "tests/test_unit_given.py"],
+    ) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(0), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let subtest = |id: &str| {
+            let name = message_of(&messages, "testStarted", id)
+                .get("name")
+                .unwrap_or_default()
+                .to_owned();
+            (name, test_report(&messages, id, &stdout)["subtest"].clone())
+        };
+        // a pytest-xdist worker of pytest 9.1 and later sends the text of what a subtest was given,
+        // which the heading then writes as python writes a str
+        let (name, first) = subtest(&format!("{given}[sub]1"));
+        let texts = [("1", "'a'"), ("'1'", "\"'a'\"")];
+        assert!(
+            texts.iter().any(|(i, word)| {
+                first == serde_json::json!({"msg": "item", "params": {"i": i, "word": word}})
+                    && name == format!("[item] (i={i}, word={word})")
+            }),
+            "{args:?}: {name} {first}"
+        );
+        for (index, expected) in [
+            (2, serde_json::json!({"msg": "only", "params": {}})),
+            (3, serde_json::json!({"msg": null, "params": {}})),
+            // `(a='x, b=1', b=2)` reads as `a='x` too
+            (4, serde_json::json!({"msg": null})),
+        ] {
+            assert_eq!(
+                subtest(&format!("{given}[sub]{index}")).1,
+                expected,
+                "{args:?}: {stdout}"
+            );
+        }
+        // each of many keywords, read at once
+        let many = &subtest(&format!("{given}[sub]5")).1["params"];
+        assert!(
+            (0..40).all(|i| {
+                let text = many[format!("k{i:02}")].as_str().unwrap_or_default();
+                text == i.to_string() || text == format!("'{i}'")
+            }) && many.as_object().map(serde_json::Map::len) == Some(40),
+            "{args:?}: {many}"
+        );
+        let (name, first) = subtest(&format!("{unit}[sub]1"));
+        assert!(
+            ["1", "'1'"].iter().any(|i| {
+                first == serde_json::json!({"msg": "unit", "params": {"i": i}})
+                    && name == format!("[unit] (i={i})")
+            }),
+            "{args:?}: {name} {first}"
+        );
+        assert_eq!(
+            subtest(&format!("{unit}[sub]2")).1,
+            serde_json::json!({"msg": null, "params": {}}),
+            "{args:?}: {stdout}"
+        );
+        // a test is not a subtest
+        assert_eq!(
+            test_report(&messages, given, &stdout).get("subtest"),
+            None,
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// the session is sent as `bySession` before its first test, once under pytest-xdist: the python
+/// and pytest that run it, the plugins pytest's header lists, the rootdir and configfile it found,
+/// the arguments it was given, and whether pytest-xdist runs its tests in workers
+#[test]
+fn run_in_place_pytest_sends_the_session_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(dir.path().join("custom.ini"), "[pytest]\n").unwrap();
+    let asked = |code: &str| {
+        let output = Command::new(&python)
+            .args(["-c", code])
+            .output()
+            .expect("python runs");
+        output_text(&output.stdout).trim().to_owned()
+    };
+    let python_said = serde_json::json!({
+        "version": asked("import platform; print(platform.python_version())"),
+        "implementation": asked("import platform; print(platform.python_implementation())"),
+        "executable": asked("import sys; print(sys.executable)"),
+    });
+    let pytest_said =
+        serde_json::json!({"version": asked("import pytest; print(pytest.__version__)")});
+    let workers = imports(&python, "xdist");
+
+    let mut runs: Vec<Vec<&str>> = vec![
+        vec!["-p", "no:cacheprovider", "tests/test_calc.by"],
+        vec![
+            "-p",
+            "no:cacheprovider",
+            "-c",
+            "custom.ini",
+            "tests/test_calc.by",
+        ],
+    ];
+    if workers {
+        runs.push(vec![
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "2",
+            "tests/test_calc.by",
+        ]);
+        // one named test runs in no worker
+        runs.push(vec![
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "2",
+            "tests/test_calc.by::test_sum",
+        ]);
+    }
+    for args in runs {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let kinds: Vec<&str> = messages
+            .iter()
+            .map(|message| message.kind.as_str())
+            .collect();
+        let at = kinds.iter().position(|kind| *kind == "bySession");
+        assert_eq!(
+            (
+                kinds.iter().filter(|kind| **kind == "bySession").count(),
+                at.map(|at| kinds[..at].to_vec())
+            ),
+            (1, Some(vec!["enteredTheMatrix"])),
+            "{args:?}: {stdout}"
+        );
+        let data = messages[at.unwrap_or_default()]
+            .get("data")
+            .unwrap_or_default();
+        let session: serde_json::Value =
+            serde_json::from_str(data).unwrap_or_else(|error| panic!("{error}: {data}"));
+        // pytest's header, which it writes before the first test
+        let header = |label: &str| {
+            stdout
+                .lines()
+                .take_while(|line| !line.starts_with("##teamcity[testStarted "))
+                .find_map(|line| line.strip_prefix(label))
+                .map(str::to_owned)
+        };
+        let rootdir = header("rootdir: ").unwrap_or_else(|| panic!("no rootdir in {stdout}"));
+        let configfile =
+            header("configfile: ").map(|file| Path::new(&rootdir).join(file).display().to_string());
+        // what the header writes of each plugin, its distribution without `pytest-`
+        let mut listed: Vec<String> = vec![];
+        for plugin in session["plugins"].as_array().into_iter().flatten() {
+            let name = format!(
+                "{}-{}",
+                plugin["name"].as_str().unwrap_or_default(),
+                plugin["version"].as_str().unwrap_or_default()
+            );
+            let name = name.strip_prefix("pytest-").unwrap_or(&name).to_owned();
+            if !listed.contains(&name) {
+                listed.push(name);
+            }
+        }
+        assert_eq!(
+            (
+                &session["python"],
+                &session["pytest"],
+                header("plugins: "),
+                session["rootdir"].as_str(),
+                session["configfile"].as_str().map(str::to_owned),
+                &session["args"],
+                &session["xdist"]
+            ),
+            (
+                &python_said,
+                &pytest_said,
+                Some(listed.join(", ")).filter(|listed| !listed.is_empty()),
+                Some(&*rootdir),
+                configfile,
+                &serde_json::json!(args),
+                &serde_json::json!(args.contains(&"tests/test_calc.by") && args.contains(&"-n"))
+            ),
+            "{args:?}: {stdout}"
+        );
+        if args.contains(&"-c") {
+            assert_eq!(
+                session["configfile"].as_str().map(Path::new),
+                Some(&*Path::new(&rootdir).join("custom.ini")),
+                "{args:?}: {stdout}"
+            );
+        }
+        if workers {
+            assert!(
+                session["plugins"].as_array().is_some_and(|plugins| plugins
+                    .iter()
+                    .any(|plugin| plugin["name"] == "pytest-xdist")),
+                "{args:?}: {stdout}"
+            );
+        }
     }
 }
 
