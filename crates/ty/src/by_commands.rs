@@ -4521,6 +4521,9 @@ _ASSERT, _COMPARE, _EQ, _NAMED = ast.Assert, ast.Compare, ast.Eq, ast.NamedExpr
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CODE_TYPE = types.CodeType
+_POSITIONED = hasattr(_CODE_TYPE, "co_positions")
+# python 3.14 and later key a slice among the constants of a code object by what it holds
+_SLICE_KEYED = sys.version_info >= (3, 14)
 
 # how many files `_Sources` keeps what it compiled of
 _SOURCES_KEPT = 8
@@ -4566,6 +4569,9 @@ class _Sources:
         test = _test_code(item)
         if test is None or test.co_filename != path or not _isabs(path) or lasti < 0:
             return None
+        # the columns of an instruction, which python says from 3.11 on
+        if not _POSITIONED:
+            return None
         compiled = self._compile(path, item.config)
         if compiled is None:
             return None
@@ -4575,7 +4581,7 @@ class _Sources:
         found = [
             generated
             for generated in compiled_codes.get((code.co_name, code.co_firstlineno), ())
-            if moved(generated) == code
+            if _same_code(moved(generated), code)
         ]
         if len(found) != 1:
             return None
@@ -4588,7 +4594,7 @@ class _Sources:
         tests = [
             generated
             for generated in compiled_codes.get((test.co_name, test.co_firstlineno), ())
-            if moved(generated) == test
+            if _same_code(moved(generated), test)
         ]
         repeated = _repeated(enclosing, tests[0] if len(tests) == 1 else None)
         ops = assertion.test.ops
@@ -4745,6 +4751,91 @@ def _repeated(enclosing, test):
         if what.name == test.co_name and first == test.co_firstlineno:
             return False
     return False
+
+
+def _same_code(code, other, compared=None):
+    """Whether two code objects are equal as `==` of python 3.11 and later tells them, by their
+    names, arguments, flags, first line, bytecode, constants, names of locals, line table and
+    exception table, comparing each pair of code objects nested in their constants once, with
+    `compared` what each pair compared so far came to. `==` compares a nested pair twice, once
+    by its key among the constants and once as a constant, which doubles what it costs with each
+    level of nesting."""
+    if code is other:
+        return True
+    compared = {} if compared is None else compared
+    pair = (id(code), id(other))
+    known = compared.get(pair)
+    if known is None:
+        known = compared[pair] = (
+            code.co_name == other.co_name
+            and code.co_argcount == other.co_argcount
+            and code.co_posonlyargcount == other.co_posonlyargcount
+            and code.co_kwonlyargcount == other.co_kwonlyargcount
+            and code.co_flags == other.co_flags
+            and code.co_firstlineno == other.co_firstlineno
+            # the bytecode as python runs it before it specializes it, each cache of an
+            # instruction zeroed, which `==` leaves out
+            and code.co_code == other.co_code
+            and len(code.co_consts) == len(other.co_consts)
+            and all(
+                _same_constant(constant, theirs, compared)
+                for constant, theirs in zip(code.co_consts, other.co_consts)
+            )
+            and code.co_names == other.co_names
+            and code.co_varnames == other.co_varnames
+            and code.co_cellvars == other.co_cellvars
+            and code.co_freevars == other.co_freevars
+            and code.co_linetable == other.co_linetable
+            and code.co_exceptiontable == other.co_exceptiontable
+        )
+    return known
+
+
+def _same_constant(constant, other, compared):
+    # whether two constants of code objects are equal as `==` of the code objects tells them:
+    # by their keys (see `_constant_key`) and as themselves, each of a tuple of them compared
+    # as a tuple's items are, the same object equal to itself
+    if type(constant) is _CODE_TYPE or type(other) is _CODE_TYPE:
+        return (
+            type(constant) is _CODE_TYPE
+            and type(other) is _CODE_TYPE
+            and _same_code(constant, other, compared)
+        )
+    return (_constant_key(constant), constant) == (_constant_key(other), other)
+
+
+def _constant_key(constant):
+    """What python's `_PyCode_ConstantKey` compares a constant of a code object by, which tells
+    apart what `==` alone does not: `1` from `1.0` and `True`, `0.0` from `-0.0`, and a tuple or
+    a frozenset of them."""
+    kind = type(constant)
+    if constant is None or constant is Ellipsis or kind in (int, str, _CODE_TYPE):
+        return constant
+    if kind in (bool, bytes):
+        return (kind, constant)
+    if kind is float:
+        if constant == 0.0 and _copysign(1.0, constant) < 0.0:
+            return (kind, constant, None)
+        return (kind, constant)
+    if kind is complex:
+        real = constant.real == 0.0 and _copysign(1.0, constant.real) < 0.0
+        imaginary = constant.imag == 0.0 and _copysign(1.0, constant.imag) < 0.0
+        if real and imaginary:
+            return (kind, constant, True)
+        if imaginary:
+            return (kind, constant, False)
+        if real:
+            return (kind, constant, None)
+        return (kind, constant)
+    if kind is tuple:
+        return (tuple(map(_constant_key, constant)), constant)
+    if kind is frozenset:
+        return (frozenset(map(_constant_key, constant)), constant)
+    if kind is slice and _SLICE_KEYED:
+        start, stop, step = constant.start, constant.stop, constant.step
+        keys = slice(_constant_key(start), _constant_key(stop), _constant_key(step))
+        return (keys, constant)
+    return (id(constant), constant)
 
 
 def _code_objects(code):

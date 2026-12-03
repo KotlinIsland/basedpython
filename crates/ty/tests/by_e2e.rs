@@ -2,7 +2,7 @@ use by_ir::mangle::mangle;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -8280,6 +8280,102 @@ def test_helper_in_a_loop_of_the_module():
                     );
                 }
             }
+        }
+    }
+}
+
+/// telling where the right side of a failed `==` is written matches the code that failed, and the
+/// test's code, to what the file compiles to, in as long as the code is long however deeply its
+/// functions nest: a run of a test whose assertion is many functions down, and of one whose
+/// assertion is above as many nested functions, ends well within two minutes, and tells where the
+/// right side is. the `.by` nests less deep, as transpiling it takes twice as long with each level
+/// past 20
+#[test]
+fn run_in_place_pytest_tells_where_the_right_side_is_of_deeply_nested_code_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let columns = reports_columns(&python);
+    let indent = |level: usize| "    ".repeat(level);
+    let nested = |depth: usize| {
+        let mut below = String::from("def test_below():\n");
+        for level in 0..depth {
+            let _ = writeln!(below, "{}def f{level}():", indent(level + 1));
+        }
+        let _ = writeln!(below, "{}assert 1 == 2", indent(depth + 1));
+        for level in (0..depth).rev() {
+            let _ = writeln!(below, "{}f{level}()", indent(level + 1));
+        }
+        let mut above = format!("def test_above():\n{}assert 1 == 2\n", indent(1));
+        for level in 0..depth {
+            let _ = writeln!(above, "{}def g{level}():", indent(level + 1));
+        }
+        let _ = writeln!(above, "{}pass", indent(depth + 1));
+        format!("{below}\n\n{above}")
+    };
+    let files = [("tests/test_deep.py", 40), ("tests/test_deep_by.by", 20)];
+    for (name, depth) in files {
+        fs::write(dir.path().join(name), nested(depth)).unwrap();
+    }
+
+    let mut child = in_place(dir.path(), cache.path())
+        .env(EnvVars::BY_TEST_REPORTER, "teamcity")
+        .args(["--python", &python, "pytest", "-p", "no:cacheprovider"])
+        .args(files.map(|(name, _)| name))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn by");
+    let mut output = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut read = Vec::new();
+        output.read_to_end(&mut read).expect("the run's output");
+        read
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the run's status") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            // `by run` passes a `SIGTERM` on to the python it runs, which a kill of it leaves
+            // running
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = child.kill();
+            panic!("the run of deeply nested tests took more than two minutes");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = output_text(&reader.join().expect("the run's output"));
+    assert_eq!(status.code(), Some(1), "{stdout}");
+    let messages = service_messages(&stdout);
+    for (file, depth) in files {
+        // `assert 1 == ` at the indent of the assertion, and its line
+        for (test, line, level) in [
+            ("test_below", depth + 2, depth + 1),
+            ("test_above", 2 * depth + 6, 1),
+        ] {
+            let id = format!("{file}::{test}");
+            let report = test_report(&messages, &id, &stdout);
+            let start = 4 * level + 12;
+            assert_eq!(
+                report["exception"]["comparison"].get("rightRange"),
+                columns
+                    .then(|| {
+                        serde_json::json!({
+                            "file": file, "line": line, "endLine": line,
+                            "start": start, "end": start + 1,
+                            "literal": true, "repeated": false,
+                        })
+                    })
+                    .as_ref(),
+                "{id}: {report}"
+            );
         }
     }
 }
