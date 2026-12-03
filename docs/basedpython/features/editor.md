@@ -1891,7 +1891,7 @@ there as they would anywhere else in pytest:
                "comparison": {"op": "==", "left": "9", "right": "10", "actualLiteral": "9",
                               "rightRange": {"file": "tests/test_square.py", "line": 7,
                                              "endLine": 7, "start": 20, "end": 22,
-                                             "literal": false}}},
+                                             "literal": false, "repeated": false}}},
  "causes": [],
  "frames": [{"file": "tests/test_square.py", "line": 7, "function": "test_square",
              "library": false, "test": true, "args": {"n": "3", "sq": "10"}, "locals": {}}],
@@ -1987,7 +1987,20 @@ there as they would anywhere else in pytest:
     changed, and it is then where the right side is in the file as it is now. of a `.by`
     test, `literal` is told of the python the right side was transpiled to, and is left out
     where the `.by` writes it otherwise, as where the transpile wrote the type of an enum in
-    front of a member the `.by` names alone, `Color.Red` of `Red` in `paint(Red)`
+    front of a member the `.by` names alone, `Color.Red` of `Red` in `paint(Red)`.
+    `repeated` is whether the assertion is in the body of a `for`, `async for` or `while`
+    loop, so that it can have run more than once in the test, each time with its own actual
+    value: a loop anywhere between the assertion and the test's function, or the module where
+    the test's function is not around the assertion, as for a helper of the test's file. what
+    is between them is counted through, an `if`, a `with`, a `try` or a `match`, a class, and a
+    function or a lambda, as one defined in a loop's body runs each time the loop calls it. a
+    loop's `else`, which runs once, is not a body of it, but an `else` in the body of another
+    loop is in that loop. it is told of what the assertion is written in, and not of what calls
+    it: an assertion in a helper the test calls in a loop is not repeated. of a `.by` test it is
+    told of the python the `.by` is transpiled to, whose loops are those the `.by` writes, a
+    `while` whose value is assigned among them, and the block of a trailing lambda, `once` or
+    not, is a function, counted through as any other. it is left out where the test's function
+    cannot be told in the file as it is now
 - `members`, in `exception` and in each entry of `causes`, of an exception group: pytest
     writes a group as python writes it, and these are the members python's text of it
     writes, in its order, each with its `type`, its `message`, what the text's line of it

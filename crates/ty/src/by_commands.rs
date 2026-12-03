@@ -4512,11 +4512,13 @@ def _pair_explained(frame, left, right):
 
 # what the place of a right side is told with, bound as the plugin is loaded: the place is told
 # while the test's patches are in place, as `monkeypatch.setattr(builtins, "open", ...)` makes one
-_open, _walk = open, ast.walk
+_open, _walk, _iter_child_nodes = open, ast.walk, ast.iter_child_nodes
 _catch_warnings, _simplefilter = warnings.catch_warnings, warnings.simplefilter
 _decode_source = importlib.util.decode_source
 _BOM = codecs.BOM_UTF8
 _ASSERT, _COMPARE, _EQ, _NAMED = ast.Assert, ast.Compare, ast.Eq, ast.NamedExpr
+_LOOPS = (ast.For, ast.AsyncFor, ast.While)
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CODE_TYPE = types.CodeType
 
 # how many files `_Sources` keeps what it compiled of
@@ -4526,9 +4528,10 @@ _SOURCES_KEPT = 8
 class _Sources:
     """Where the right side of the `==` an assertion failed in is written, for an IDE to write the
     actual value over: in the file the assertion is in, the `.by` of a `.by` module, as `(path,
-    line, end_line, start, end, literal)`, its 1-based first and last lines, the utf-16 columns it
-    starts at on the first and ends before on the last, from 0, and whether it is a literal (see
-    `_literal_node`), `None` where that is not told, as of a pair before a chain's last.
+    line, end_line, start, end, literal, repeated)`, its 1-based first and last lines, the utf-16
+    columns it starts at on the first and ends before on the last, from 0, whether it is a literal
+    (see `_literal_node`), `None` where that is not told, as of a pair before a chain's last, and
+    whether the assertion is repeated (see `_repeated`), `None` where that is not told.
 
     It is told only where it can be told exactly, of an assertion `assert <left> == <right>`, or of
     a chained comparison whose pair pytest explains is an `==`, in the file of the test's own
@@ -4578,9 +4581,15 @@ class _Sources:
         positions = list(found[0].co_positions())
         # pytest's rewrite of an assertion puts what it writes at the assertion
         at = positions[lasti // 2] if lasti // 2 < len(positions) else None
-        assertion = asserts.get(at)
+        assertion, enclosing = asserts.get(at, (None, None))
         if assertion is None or type(assertion.test) is not _COMPARE:
             return None
+        tests = [
+            generated
+            for generated in compiled_codes.get((test.co_name, test.co_firstlineno), ())
+            if moved(generated) == test
+        ]
+        repeated = _repeated(enclosing, tests[0] if len(tests) == 1 else None)
         ops = assertion.test.ops
         index = (0 if pair in (None, 0) else None) if len(ops) == 1 else pair
         if index is None or not 0 <= index < len(ops) or type(ops[index]) is not _EQ:
@@ -4620,6 +4629,7 @@ class _Sources:
             _utf16_column(lines[line - 1], start),
             _utf16_column(lines[end_line - 1], end),
             literal,
+            repeated,
         )
 
     def _compile(self, path, config):
@@ -4676,11 +4686,7 @@ class _Sources:
             _simplefilter("ignore")
             generated = _rewritten_by(config, python, filename)
             tree = _parse(python, filename=filename)
-        asserts = {
-            (node.lineno, node.end_lineno, node.col_offset, node.end_col_offset): node
-            for node in _walk(tree)
-            if type(node) is _ASSERT
-        }
+        asserts = _asserts_of(tree)
         # each code object compiled by the name and first line it runs with, and how it is moved
         # to what runs, which is asked of the few that could be the one that failed
         codes = {}
@@ -4696,6 +4702,48 @@ class _Sources:
             lines = python.split(b"\n")
             by_lines = [line.rstrip(b"\r\n") for line in by.split(b"\n")]
         return asserts, codes, [line.rstrip(b"\r\n") for line in lines], by_span, by_lines
+
+
+def _asserts_of(tree):
+    """The assertions of the module `tree`, each by where it is, `(line, end_line, start, end)`,
+    with what it is in, as `_repeated` reads it: `None` for the module, and otherwise
+    `(<what>, <what that is in>)`, `<what>` being `_LOOPED` for the body of a `for`, `async for`
+    or `while` loop, and the node of a function for its body."""
+    found = {}
+    pending = [(tree, None)]
+    while pending:
+        node, enclosing = pending.pop()
+        if type(node) is _ASSERT:
+            span = (node.lineno, node.end_lineno, node.col_offset, node.end_col_offset)
+            found[span] = (node, enclosing)
+        if type(node) in _FUNCTIONS:
+            enclosing = (node, enclosing)
+        body = {id(each) for each in node.body} if type(node) in _LOOPS else ()
+        for child in _iter_child_nodes(node):
+            pending.append((child, (_LOOPED, enclosing) if id(child) in body else enclosing))
+    return found
+
+
+# what `_asserts_of` says the body of a loop is
+_LOOPED = object()
+
+
+def _repeated(enclosing, test):
+    """Whether an assertion in `enclosing`, as `_asserts_of` tells it, is repeated: in the body of
+    a loop between it and the function of the test, whose code as the module compiles it is
+    `test`, or the module where it is in none. A function, a class or a lambda between them is
+    counted in, as one defined in a loop runs each time the loop calls it, but the `else` of a
+    loop is not, as it runs once. `None` where the code of the test is not known."""
+    if test is None:
+        return None
+    while enclosing is not None:
+        what, enclosing = enclosing
+        if what is _LOOPED:
+            return True
+        first = min([what.lineno, *(each.lineno for each in what.decorator_list)])
+        if what.name == test.co_name and first == test.co_firstlineno:
+            return False
+    return False
 
 
 def _code_objects(code):
@@ -6428,7 +6476,7 @@ class _TeamCity:
                     comparison["actualLiteral"] = actual
                 written = self._comparisons.of(decided, item, "by_right_range")
                 if written is not None:
-                    path, line, end_line, start, end, literal = written
+                    path, line, end_line, start, end, literal, repeated = written
                     comparison["rightRange"] = {
                         "file": located(path, line)["file"],
                         "line": line,
@@ -6438,6 +6486,8 @@ class _TeamCity:
                     }
                     if literal is not None:
                         comparison["rightRange"]["literal"] = literal
+                    if repeated is not None:
+                        comparison["rightRange"]["repeated"] = repeated
                 exception = {**exception, "comparison": comparison}
             exception = _with_frames(exception, frame)
         data = {

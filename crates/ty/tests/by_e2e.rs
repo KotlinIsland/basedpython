@@ -7678,7 +7678,7 @@ def test_failed_teardown(cleanup):
             if columns {
                 comparison["rightRange"] = serde_json::json!({
                     "file": file, "line": line, "endLine": line, "start": start, "end": end,
-                    "literal": literal,
+                    "literal": literal, "repeated": false,
                 });
             }
             comparison
@@ -8094,6 +8094,7 @@ def test_not_equal():
                             serde_json::json!({
                                 "file": file, "line": line, "endLine": end_line,
                                 "start": start, "end": end, "literal": literal,
+                                "repeated": false,
                             })
                         });
                 assert_eq!(
@@ -8111,6 +8112,170 @@ def test_not_equal():
                     None,
                     "{args:?}: {id}: {report}"
                 );
+            }
+        }
+    }
+}
+
+/// `rightRange` says whether the assertion is repeated: in the body of a `for`, `async for` or
+/// `while` loop between it and the test's function, or the module for an assertion outside the
+/// test's function, through what is between them, a class, a function defined in the loop and the
+/// block of a `.by` trailing lambda, `once` or not, among it. an `else` of a loop runs once, and a
+/// loop around the test's function is not counted. of a `.by` test it is told of the python the
+/// `.by` is transpiled to
+#[test]
+fn run_in_place_pytest_reports_whether_a_failed_comparison_is_repeated_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let columns = reports_columns(&python);
+    let body = r#"import asyncio
+
+
+def test_for():
+    for x in [1]:
+        assert x == 2
+
+
+def test_while():
+    x = 1
+    while True:
+        assert x == 2
+
+
+def test_async_for():
+    async def items():
+        yield 1
+
+    async def run():
+        async for x in items():
+            assert x == 2
+
+    asyncio.run(run())
+
+
+def test_inside_a_statement_in_a_loop():
+    for x in [1]:
+        if x:
+            try:
+                assert x == 2
+            finally:
+                pass
+
+
+def test_class_in_a_loop():
+    for x in [1]:
+        class C:
+            assert 1 == 2
+
+
+def test_for_else():
+    for _ in []:
+        pass
+    else:
+        assert 1 == 2
+
+
+def test_while_else():
+    while False:
+        pass
+    else:
+        assert 1 == 2
+
+
+def test_else_in_a_loop():
+    for _ in [1]:
+        for _ in []:
+            pass
+        else:
+            assert 1 == 2
+
+
+def test_function_in_a_loop():
+    for _ in [1]:
+        def check():
+            assert 1 == 2
+
+        check()
+
+
+def test_once():
+    x = 1
+    assert x == 2
+
+
+for _ in [1]:
+    def test_in_a_loop_of_the_module():
+        assert 1 == 2
+
+    def check_in_a_loop_of_the_module():
+        assert 1 == 2
+
+
+def test_helper_in_a_loop_of_the_module():
+    check_in_a_loop_of_the_module()
+"#;
+    let by_test = format!(
+        "{}\n\ndef test_while_expression():\n    a = while True:\n        assert 1 == 2\n        break 1\n    else:\n        0\n    print(a)\n\n\ndef run(f: () -> None):\n    f()\n\n\ndef test_trailing_lambda_in_a_loop():\n    for _ in [1]:\n        run:\n            assert 1 == 2\n\n\n\
+         def run_once(once f: () -> None):\n    f()\n\n\ndef test_once_block_in_a_loop():\n    for _ in [1]:\n        run_once():\n            assert 1 == 2\n",
+        body.replace("    x = 1", "    let x = 1")
+    );
+    let files = [
+        ("tests/test_loops.py", body.to_owned()),
+        ("tests/test_loops_by.by", by_test),
+    ];
+    for (name, text) in &files {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let common = [
+        ("test_for", true),
+        ("test_while", true),
+        ("test_async_for", true),
+        ("test_inside_a_statement_in_a_loop", true),
+        ("test_class_in_a_loop", true),
+        ("test_for_else", false),
+        ("test_while_else", false),
+        ("test_else_in_a_loop", true),
+        ("test_function_in_a_loop", true),
+        ("test_once", false),
+        ("test_in_a_loop_of_the_module", false),
+        ("test_helper_in_a_loop_of_the_module", true),
+    ];
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+
+    for args in reported_runs(&python, &names) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (file, _) in &files {
+            let mut tests = common.to_vec();
+            if *file == "tests/test_loops_by.by" {
+                tests.extend([
+                    ("test_while_expression", true),
+                    ("test_trailing_lambda_in_a_loop", true),
+                    ("test_once_block_in_a_loop", true),
+                ]);
+            }
+            for (test, repeated) in tests {
+                let id = format!("{file}::{test}");
+                let report = test_report(&messages, &id, &stdout);
+                let written = &report["exception"]["comparison"].get("rightRange");
+                assert_eq!(written.is_some(), columns, "{args:?}: {id}: {report}");
+                if let Some(written) = written {
+                    assert_eq!(
+                        written.get("repeated"),
+                        Some(&serde_json::Value::Bool(repeated)),
+                        "{args:?}: {id}: {report}"
+                    );
+                }
             }
         }
     }
@@ -9174,7 +9339,7 @@ fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_
                 .then(|| {
                     serde_json::json!({
                         "file": "tests/test_decided.py", "line": 22, "endLine": 22,
-                        "start": 16, "end": 17, "literal": true,
+                        "start": 16, "end": 17, "literal": true, "repeated": false,
                     })
                 })
                 .as_ref(),
@@ -9279,7 +9444,7 @@ def test_after():
                     .then(|| {
                         serde_json::json!({
                             "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
-                            "literal": true,
+                            "literal": true, "repeated": false,
                         })
                     })
                     .as_ref(),
