@@ -7209,6 +7209,19 @@ fn test_report(messages: &[ServiceMessage], id: &str, stdout: &str) -> serde_jso
     serde_json::from_str(data).unwrap_or_else(|error| panic!("{error}: {data}"))
 }
 
+/// whether `python` says which columns of a line each instruction of its code is at, as python
+/// 3.11 and later do: where the right side of a failed `==` is written is told by them, and not
+/// below 3.11
+fn reports_columns(python: &str) -> bool {
+    Command::new(python)
+        .args([
+            "-c",
+            "import sys; sys.exit(not hasattr(compile('0', '', 'eval'), 'co_positions'))",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// each finished test is sent a `byTestReport` before its `testFinished`, the json an IDE builds
 /// its card of the test's failure by: what it came to and in which phase, its parameters, the
 /// exception it failed with, what pytest explained of it and the two sides of the `==` it failed,
@@ -7221,6 +7234,7 @@ fn run_in_place_pytest_sends_a_report_of_each_test_in_teamcity_messages() {
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
+    let columns = reports_columns(&python);
     fs::write(
         dir.path().join("tests/test_report.py"),
         r#"import json
@@ -7372,17 +7386,19 @@ def test_failed_teardown(cleanup):
         } else {
             ("{'a': 1, 'b': 2}", "{'a': 1, 'b': 3}")
         };
-        let right_range = |line: u32, start: u32, end: u32| {
-            serde_json::json!({
-                "file": file, "line": line, "endLine": line, "start": start, "end": end,
-            })
+        // the comparison, with where its right side is written where python says it
+        let compared = |left: &str, right: &str, line: u32, start: u32, end: u32| {
+            let mut comparison = serde_json::json!({"op": "==", "left": left, "right": right});
+            if columns {
+                comparison["rightRange"] = serde_json::json!({
+                    "file": file, "line": line, "endLine": line, "start": start, "end": end,
+                });
+            }
+            comparison
         };
         assert_eq!(
             dict["exception"]["comparison"],
-            serde_json::json!({
-                "op": "==", "left": sides.0, "right": sides.1,
-                "rightRange": right_range(33, 31, 47),
-            }),
+            compared(sides.0, sides.1, 33, 31, 47),
             "{args:?}: {dict}"
         );
         // a comparison is sent of a failed test where its standard message carries one
@@ -7403,10 +7419,7 @@ def test_failed_teardown(cleanup):
         let text = report(&test("test_text"));
         assert_eq!(
             text["exception"]["comparison"],
-            serde_json::json!({
-                "op": "==", "left": "one\ntwo\nthree", "right": "one\n2\nthree",
-                "rightRange": right_range(37, 32, 47),
-            }),
+            compared("one\ntwo\nthree", "one\n2\nthree", 37, 32, 47),
             "{args:?}: {text}"
         );
 
@@ -7426,10 +7439,7 @@ def test_failed_teardown(cleanup):
                 "type": "AssertionError",
                 "message": "assert (3 * 3) == 10",
                 "explanation": ["assert (3 * 3) == 10"],
-                "comparison": {
-                    "op": "==", "left": "9", "right": "10",
-                    "rightRange": right_range(42, 20, 22),
-                },
+                "comparison": compared("9", "10", 42, 20, 22),
             }),
             "{args:?}: {square}"
         );
@@ -7641,7 +7651,8 @@ def test_failed_teardown(cleanup):
 /// IDE to write the actual value over: in the test's own file, the `.by` of a `.by` test, its
 /// 1-based lines and the utf-16 columns it starts at and ends before, whatever the right side is.
 /// it is left out where that cannot be told exactly: of an assertion in another file, of a file
-/// saved since it was imported, and of a `.by` assertion whose right side the transpile wrote
+/// saved since it was imported, of a `.by` assertion whose right side the transpile wrote, and on
+/// a python before 3.11, which says no instruction's columns
 #[test]
 fn run_in_place_pytest_reports_where_the_right_side_of_a_failed_comparison_is_in_teamcity_messages()
 {
@@ -7650,6 +7661,7 @@ fn run_in_place_pytest_reports_where_the_right_side_of_a_failed_comparison_is_in
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
+    let columns = reports_columns(&python);
     fs::write(
         dir.path().join("tests/conftest.by"),
         "import pytest\n\npytest.register_assert_rewrite(\"helpers\")\n\n\n@pytest.fixture\ndef base() -> int:\n    return 1\n",
@@ -7772,13 +7784,23 @@ def test_not_equal():
                 let id = format!("{file}::{test}");
                 let report = test_report(&messages, &id, &stdout);
                 let comparison = &report["exception"]["comparison"];
+                if !columns && !comparison.is_object() {
+                    // python before 3.11 can give the line of an assertion over several lines as
+                    // another than the one it raised at, and the comparison is then sent in
+                    // neither message
+                    let failed = message_of(&messages, "testFailed", &id);
+                    assert_eq!(failed.get("type"), None, "{args:?}: {id}: {stdout}");
+                    continue;
+                }
                 assert!(comparison.is_object(), "{args:?}: {id}: {report}");
-                let written = place.map(|(line, end_line, start, end)| {
-                    serde_json::json!({
-                        "file": file, "line": line, "endLine": end_line,
-                        "start": start, "end": end,
-                    })
-                });
+                let written = place
+                    .filter(|_| columns)
+                    .map(|(line, end_line, start, end)| {
+                        serde_json::json!({
+                            "file": file, "line": line, "endLine": end_line,
+                            "start": start, "end": end,
+                        })
+                    });
                 assert_eq!(
                     comparison.get("rightRange"),
                     written.as_ref(),
@@ -7812,6 +7834,7 @@ fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
+    let columns = reports_columns(&python);
     let inner = "def test_inner_left():\n    assert str(1 == 2) == \"False\" < \"A\"\n\n\ndef test_inner_right():\n    assert \"False\" == str(1 == 2) < \"A\"\n";
     fs::write(
         dir.path().join("tests/test_decided.py"),
@@ -7872,10 +7895,15 @@ fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_
         );
         let report = test_report(&messages, id, &stdout);
         assert_eq!(
-            report["exception"]["comparison"]["rightRange"],
-            serde_json::json!({
-                "file": "tests/test_decided.py", "line": 22, "endLine": 22, "start": 16, "end": 17,
-            }),
+            report["exception"]["comparison"].get("rightRange"),
+            columns
+                .then(|| {
+                    serde_json::json!({
+                        "file": "tests/test_decided.py", "line": 22, "endLine": 22,
+                        "start": 16, "end": 17,
+                    })
+                })
+                .as_ref(),
             "{args:?}: {report}"
         );
     }
@@ -7891,6 +7919,7 @@ fn run_in_place_pytest_reports_a_test_that_patches_open_in_teamcity_messages() {
     let Some(python) = in_place_pytest_project(dir.path()) else {
         return;
     };
+    let columns = reports_columns(&python);
     fs::write(
         dir.path().join("tests/test_patched.py"),
         r#"import builtins
@@ -7971,10 +8000,14 @@ def test_after():
             );
             let report = test_report(&messages, &id, &stdout);
             assert_eq!(
-                report["exception"]["comparison"]["rightRange"],
-                serde_json::json!({
-                    "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
-                }),
+                report["exception"]["comparison"].get("rightRange"),
+                columns
+                    .then(|| {
+                        serde_json::json!({
+                            "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
+                        })
+                    })
+                    .as_ref(),
                 "{args:?}: {id}: {report}"
             );
         }
