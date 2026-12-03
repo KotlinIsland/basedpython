@@ -5151,6 +5151,8 @@ class _TeamCity:
         self._logging = None
         self._live_when = None
         self._live_shown = False
+        # how many records of the live log were sent
+        self._live_sent = 0
         # which files are of no project, once a test is reported
         self._library = None
 
@@ -5198,7 +5200,8 @@ class _TeamCity:
 
     def _send_the_live_log(self, logging):
         # pytest's live log writes each record as it is logged, while the test runs: of a test this
-        # process runs, it is sent with the test, under pytest's title of each phase it logs in
+        # process runs, it is sent with the test as it is logged, under pytest's title of each
+        # phase it logs in
         self._logging = logging
         handler = logging.log_cli_handler
         set_when, emit = handler.set_when, handler.emit
@@ -5220,12 +5223,14 @@ class _TeamCity:
                 self._live_shown = True
                 text = f"----- live log {self._live_when} -----\n" + text
             test["live"][id(record)] = record
+            self._live_sent += 1
             self._message(
                 "testStdErr", **test["names"], out=text, **_section_of("live log", self._live_when)
             )
             return None
 
         handler.set_when, handler.emit = logging_in, write
+        self._config.pluginmanager.register(_LivePhases(self), "_by_live_phases")
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
@@ -5931,6 +5936,31 @@ class _Library:
             "args": frame["args"],
             "locals": frame["locals"],
         }
+
+
+class _LivePhases:
+    """Keeps the phase a test's live log is logging in while the report of a subtest of it is
+    reported: pytest's logging plugin logs what is logged after a report it is given under
+    `logreport`, as it is given each phase's report as the phase ends, but the test a subtest is
+    of goes on in its phase."""
+
+    def __init__(self, teamcity):
+        self._teamcity = teamcity
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_logreport(self, report):
+        teamcity = self._teamcity
+        test = teamcity._held
+        if test is None or not _is_subtest(report):
+            return (yield)
+        when, shown, sent = teamcity._live_when, teamcity._live_shown, teamcity._live_sent
+        try:
+            return (yield)
+        finally:
+            if teamcity._held is test and teamcity._live_when != when:
+                # the phase's title is written again after a record logged under another
+                teamcity._live_when = when
+                teamcity._live_shown = shown and teamcity._live_sent == sent
 
 
 def _subtest_name(report):

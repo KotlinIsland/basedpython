@@ -1794,8 +1794,13 @@ does. what it writes:
     `----- warnings -----`, each as pytest writes it. each section is sent once, when a
     plugin runs the test again too. with `log_cli`, the live log of a test that runs in
     the pytest `by run` starts is sent with it as each record is logged, under
-    `----- live log call -----` and pytest's title of each other phase, and the captured
-    log of a phase is left out when the live log sent every record of it. a warning of a
+    `----- live log call -----` and pytest's title of each other phase, and the test's
+    captured log of a phase is left out when the live log sent every record of it. a record
+    logged in a subtest is the test's live log too, sent with the test as it is logged, in
+    the phase the test is in, and so is one the test logs after a subtest: pytest's title of
+    the phase is not followed by one of pytest's reporting of the subtest. a subtest's
+    captured log is always sent with the subtest, as it is all that tells which records were
+    logged in it, so with `log_cli` each of them is sent twice. a warning of a
     test the run stopped in is left to the warnings summary. a section is never sent in the
     message of what the test wrote to its standard error, which can hold a line like its
     heading: each is a `testStdErr` of its own, starting with its heading, and carries

@@ -9501,6 +9501,193 @@ fn run_in_place_pytest_sends_the_live_log_with_its_test() {
     }
 }
 
+/// with `log_cli`, a record logged in a subtest is sent with its test as it is logged, as any other
+/// of the test's, and the subtest keeps its captured log, which is all that tells its records apart.
+/// a record the test logs after a subtest was reported is in the phase the test is in, as one
+/// logged in a subtest of a unittest test is. a record is sent as it is logged, so one logged before
+/// the process dies in a subtest is sent, and so is each of subtests that end out of the order they
+/// started in, as `asyncio.gather` ends them
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_sends_the_live_log_of_a_subtest_with_its_test_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // pytest's own, from pytest 9, or pytest-subtests'
+    if !imports(&python, "_pytest.subtests") && !imports(&python, "pytest_subtests") {
+        eprintln!("skipping: {python} has no subtests");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_live_sub.py"),
+        r#"import asyncio
+import logging
+import unittest
+
+log = logging.getLogger("app")
+
+
+def test_sub(subtests):
+    log.warning("before")
+    for i in range(2):
+        with subtests.test(i=i):
+            log.warning(f"in {i}")
+    log.warning("after")
+
+
+def test_gather(subtests):
+    async def job(name, first, second):
+        with subtests.test(job=name):
+            await asyncio.sleep(first)
+            log.warning(f"job {name}")
+            await asyncio.sleep(second)
+
+    async def main():
+        await asyncio.gather(job("a", 0.05, 0.05), job("b", 0.0, 0.2))
+
+    asyncio.run(main())
+    log.warning("after gather")
+
+
+class TestUnit(unittest.TestCase):
+    def test_unit(self):
+        with self.subTest(i=0):
+            log.warning("unit in")
+        log.warning("unit after")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_live_exit.py"),
+        "import logging\nimport os\nimport sys\n\n\n\
+         def test_exit(subtests):\n    logging.getLogger(\"app\").warning(\"exit before\")\n    \
+         with subtests.test(k=1):\n        logging.getLogger(\"app\").warning(\"exit in\")\n        \
+         sys.stdout.flush()\n        os._exit(3)\n",
+    )
+    .unwrap();
+    let record =
+        |file: &str, line: u32, message: &str| format!("WARNING  app:{file}:{line} {message}\n");
+    let sub = |line: u32, message: &str| record("test_live_sub.py", line, message);
+    let file = "tests/test_live_sub.py";
+    let heading = "----- live log call -----\n";
+
+    for mut args in reported_runs(&python, &[file]) {
+        args.extend(["-o", "log_cli=true"]);
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(0), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        // what was sent of each test and subtest after its `testStarted`: each section, its
+        // `bySection` and `phase`
+        let sent = |id: &str| -> Vec<(String, Option<String>, Option<String>)> {
+            messages
+                .iter()
+                .filter(|message| message.kind == "testStdErr" && message.get("nodeId") == Some(id))
+                .map(|message| {
+                    (
+                        message.get("out").unwrap_or_default().to_owned(),
+                        message.get("bySection").map(str::to_owned),
+                        message.get("phase").map(str::to_owned),
+                    )
+                })
+                .collect()
+        };
+        let live = |text: String| (text, Some("live log".to_owned()), Some("call".to_owned()));
+        let captured = |records: &str| {
+            (
+                format!("----- Captured log call -----\n{records}"),
+                Some("log".to_owned()),
+                Some("call".to_owned()),
+            )
+        };
+        let test = format!("{file}::test_sub");
+        // each subtest keeps its captured log, with the live log or without it
+        for (index, line) in [(1, "in 0"), (2, "in 1")] {
+            assert_eq!(
+                sent(&format!("{test}[sub]{index}")),
+                [captured(&sub(12, line))],
+                "{args:?}: {stdout}"
+            );
+        }
+        if args.contains(&"-n") {
+            // a pytest-xdist worker writes no live log
+            continue;
+        }
+        assert_eq!(
+            sent(&test),
+            [
+                live(format!("{heading}{}", sub(9, "before"))),
+                live(sub(12, "in 0")),
+                live(sub(12, "in 1")),
+                live(sub(13, "after")),
+            ],
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(
+            sent(&format!("{file}::test_gather"))
+                .into_iter()
+                .filter(|(_, section, _)| section.as_deref() == Some("live log"))
+                .collect::<Vec<_>>(),
+            [
+                live(format!("{heading}{}", sub(20, "job b"))),
+                live(sub(20, "job a")),
+                live(sub(27, "after gather")),
+            ],
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(
+            sent(&format!("{file}::TestUnit::test_unit")),
+            [
+                live(format!("{heading}{}", sub(33, "unit in"))),
+                live(sub(34, "unit after")),
+            ],
+            "{args:?}: {stdout}"
+        );
+    }
+
+    // a process that dies in a subtest has sent what the subtest logged before it died
+    for verbose in [&[][..], &["-v"]] {
+        let mut args = vec!["-p", "no:cacheprovider", "-o", "log_cli=true"];
+        args.extend(verbose);
+        args.push("tests/test_live_exit.py");
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(3), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let logged: Vec<&str> = messages
+            .iter()
+            .filter(|message| {
+                message.kind == "testStdErr"
+                    && message.get("nodeId") == Some("tests/test_live_exit.py::test_exit")
+            })
+            .filter_map(|message| message.get("out"))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                format!("{heading}{}", record("test_live_exit.py", 7, "exit before")),
+                record("test_live_exit.py", 9, "exit in"),
+            ],
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
 /// a run is reported by the pytest it was asked of, and a run a test starts is not asked to be: what
 /// that writes is the test's output. a pytest-xdist worker's test is no different, and a program that
 /// runs pytest twice is reported both times
