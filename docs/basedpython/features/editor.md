@@ -1967,7 +1967,29 @@ there as they would anywhere else in pytest:
     and pytest's own where it called `pytest.skip()` itself, as of a `unittest.SkipTest`
     raised in a test that is not unittest's, and the first line of the test's own `def`, at
     its first decorator, for a skip of a mark, `pytestmark` among them, of unittest, and of a
-    fixture as it is set up, which pytest puts at the test that asked for it
+    fixture as it is set up, which pytest puts at the test that asked for it. it has the
+    `function` that place is of, named as a frame's is, where that is told exactly: the test's
+    own function, where pytest put the skip at its `def`, and the function of the frame the
+    skip was raised from, where pytest put it there. it has none where that frame is the code
+    of a module or of the body of a class, or pytest's own code, as `skipRaisedAt` is left out
+    of, nor where a plugin moved the place
+- `skipRaisedAt`, of a skipped test: the frame its skip was raised from, as a frame of `frames`
+    is told, its `file`, `line`, `function`, `library` and `test`, without `args` or `locals`.
+    it is where pytest says the exception was raised, the deepest frame of its traceback
+    `__tracebackhide__` does not hide, so of `pytest.importorskip()` the line that called it.
+    where pytest puts the skip at the frame it was raised from it is where `skippedAt` is, as of
+    a skip in the test, in a helper it called or in a fixture's teardown, and where pytest puts
+    it at the test's `def` it is where it was raised, as of a fixture as it is set up or a
+    class's `setup_class`. pytest 9 skips a test that raised an exception group of skips alone,
+    as an `asyncio.TaskGroup` raises a skip of one of its tasks: its `skipRaisedAt` and
+    `skippedAt`'s `function` are of the frame the group was raised from, where pytest puts the
+    skip there, and the group has neither where pytest puts it at the test's `def`, as it has
+    no one frame it was raised from. `skipRaisedAt` is left out where pytest raised the skip
+    itself, its frame in pytest's own code, as of a `skip` or `skipif` mark, whose place is
+    `skippedAt`, of a `unittest.SkipTest`, which pytest raises a skip of its own for, and of a
+    group of skips two fixtures raised tearing down. it is left out too where pytest was
+    answered of a frame what is no `bool`, `int` or `None`, or answered it both ways, as a
+    `__tracebackhide__` that is a function can, which is not asked again
 - `exception`: what the deciding phase raised, of a test that failed, errored or failed as
     expected, `null` otherwise: its `type`, as python names it, and what pytest's line of its
     failure says, its `message`, after the name of its type, and `explanation`, its lines,

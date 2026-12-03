@@ -3223,6 +3223,7 @@ import _pytest.assertion.util
 import _pytest.config
 import _pytest.nodes
 import _pytest.python
+import _pytest.unittest
 
 import _by_runner
 import _by_teamcity
@@ -3282,9 +3283,7 @@ def _in_pytest_or_by_s(entry):
     # whether `entry` is a frame pytest cuts a collector's report after, of a file in its own
     # directory, as `Traceback.cut` tells them, or is by's own
     path = entry.frame.code.path
-    in_pytest = isinstance(path, pathlib.Path) and str(_pytest.nodes.tracebackcutdir) in (
-        str(parent) for parent in path.parents
-    )
+    in_pytest = isinstance(path, pathlib.Path) and _pytest_s_own(str(path))
     return in_pytest or _is_by_s(entry)
 
 
@@ -3726,6 +3725,7 @@ def pytest_configure(config):
     config.pluginmanager.register(_PrettyPrinted(comparisons), "_by_pretty_printed")
     config.pluginmanager.register(_Reasons(), "_by_reasons")
     _read_the_frames_pytest_reports()
+    _read_what_pytest_hides()
     _read_pytest_s_cuts()
     if _GROUP is not None:
         _read_what_python_s_text_shows()
@@ -5085,13 +5085,24 @@ def _literal_within_bounds(value):
 class _Reasons:
     """Puts on the report of a test that passed where `xfail(strict=True)` expected it to fail the
     reason it was expected to, which pytest writes into the failure it reports in its place, as
-    `by_strict_xpass`, and on the report of a phase pytest skipped, or that `xfail` expected to
+    `by_strict_xpass`, on the report of a phase pytest skipped, or that `xfail` expected to
     fail, what pytest was given of its reason where pytest wrote more, as `by_reason` (see
-    `_given_reason`)."""
+    `_given_reason`), and on the report of a phase pytest skipped where its skip was raised, as
+    `_SKIP` (see `_skip_raised`)."""
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_makereport(self, item, call):
-        report = yield
+        # what pytest answers of each frame it asks whether `__tracebackhide__` hides, while it
+        # makes the report of a phase that raised (see `_read_what_pytest_hides`)
+        answers = None
+        if call.excinfo is not None or _caught_by_unittest(item):
+            answers = []
+            _HIDING.append(answers)
+        try:
+            report = yield
+        finally:
+            if answers is not None:
+                del _HIDING[_index_of(_HIDING, answers)]
         if report is None:
             return report
         # pytest's own `pytest_runtest_makereport` of `xfail`, where it fails such a test
@@ -5112,8 +5123,31 @@ class _Reasons:
                 given = _given_reason(report, call, xfailed)
                 if given is not None:
                     report.by_reason = given
+            if not _xfailed(report):
+                with _Untold():
+                    raised = _skip_raised(item, call, report, answers or ())
+                    # a report that holds the key already is a plugin's own
+                    if raised is not None and _SKIP not in report.__dict__:
+                        setattr(report, _SKIP, raised)
         return report
 
+
+def _caught_by_unittest(item):
+    # whether unittest caught what a phase of `item` raised, which pytest's unittest plugin hands
+    # the phase only as its report is made, as it tells it
+    return (
+        _TEST_CASE_FUNCTION is not None
+        and isinstance(item, _TEST_CASE_FUNCTION)
+        and bool(getattr(item, "_excinfo", None))
+    )
+
+
+# pytest's item of a unittest test
+_TEST_CASE_FUNCTION = getattr(_pytest.unittest, "TestCaseFunction", None)
+
+# the key of a report `_Reasons` puts where its skip was raised under, which is no name of an
+# attribute a plugin of its own can have, as `_UNSENDABLE` is not
+_SKIP = "by:skip"
 
 # what pytest's `pytest.skip()` and `pytest.xfail()` raise
 _SKIPPED, _XFAILED = pytest.skip.Exception, pytest.xfail.Exception
@@ -5178,6 +5212,105 @@ def _reason(report):
     return (_plain(written) if isinstance(written, str) and written else None), at
 
 
+def _skip_raised(item, call, report, answers):
+    """Where the skip of `report`, the report of a phase pytest skipped, was raised, `None` where
+    the phase raised no `pytest.skip.Exception`, nor an exception group of nothing else.
+
+    `raisedAt` is the frame the skip was raised from, as `_frame_of` tells it. It is the frame
+    pytest says the exception was raised from, the deepest `__tracebackhide__` does not hide, as
+    `answers` says pytest found it (see `_raised_from`). It is `None` where that cannot be told,
+    and where the frame is pytest's own code, as of a `skip` or `skipif` mark.
+
+    `function` is the name of the function whose place `skippedAt`, the place the report holds,
+    is, and `None` where that is not told exactly. pytest puts a skip at the first line of the
+    test's own function, as of a mark or a fixture, or at the frame it was raised from. That frame
+    names a function where it is not the code of a module or of the body of a class, nor pytest's
+    own code. Each names the function only where the report holds its place, and where both do,
+    only where they name one.
+
+    pytest puts an exception group of skips at the test's own function, or at the frame the group
+    was raised from. Only the second is told, where the report holds that frame's place: the
+    skip of a group has no one frame it was raised from otherwise."""
+    excinfo = call.excinfo
+    longrepr = report.longrepr
+    if excinfo is None or not (isinstance(longrepr, tuple) and len(longrepr) == 3):
+        return None
+    error = excinfo.value
+    if isinstance(error, _SKIPPED):
+        group = False
+    elif _of_skips(error):
+        group = True
+    else:
+        return None
+    path, line, _ = longrepr
+
+    def holds(file, at):
+        # whether the report holds the place of the 1-based line `at` of a file python names `file`
+        return isinstance(path, str) and line == at and _abspath(path) == _abspath(file)
+
+    test = _test_code(item)
+    entry = _raised_from(excinfo, answers)
+    raised, named = None, set()
+    if entry is not None:
+        frame = _frame_of(entry, test)
+        placed = holds(frame["file"], frame["line"])
+        if group and not placed:
+            return None
+        code = entry.frame.code.raw
+        if not _pytest_s_own(code.co_filename):
+            raised = frame
+            if placed and code.co_flags & _CO_NEWLOCALS:
+                named.add(entry.name)
+    elif group:
+        return None
+    if not group and test is not None and holds(test.co_filename, test.co_firstlineno):
+        named.add(test.co_name)
+    return {"raisedAt": raised, "function": named.pop() if len(named) == 1 else None}
+
+
+def _of_skips(error):
+    """Whether `error` is an exception group of skips alone, at any depth, which pytest 9 reports
+    as skipped. Its members are read as python holds them, and a group whose class gives them
+    otherwise is none."""
+    if not _is_group(error):
+        return False
+    members = _members(error)
+    return bool(members) and all(
+        isinstance(member, _SKIPPED) or _of_skips(member) for member in members
+    )
+
+
+def _raised_from(excinfo, answers):
+    """The entry of the traceback of `excinfo` pytest says its exception was raised from, as
+    pytest's `ExceptionInfo._getreprcrash` finds it: the deepest it was told `__tracebackhide__`
+    does not hide, each deeper than it hidden. `answers` is what pytest was told of each entry it
+    asked of while it made the report (see `_read_what_pytest_hides`). An entry it was told
+    nothing of, or both of, leaves it untold, `None`: `__tracebackhide__` can be a callable, which
+    is never asked again."""
+    for entry in reversed(excinfo.traceback):
+        told = {hidden for asked, of, hidden in answers if asked is entry and of is excinfo}
+        if told != {True}:
+            return entry if told == {False} else None
+    return None
+
+
+# the directory of pytest's own code, where it cuts a traceback, as python names it and with its
+# links resolved
+_PYTEST_OWN = tuple(
+    {
+        os.path.join(resolve(str(_pytest.nodes.tracebackcutdir)), "")
+        for resolve in (os.path.abspath, os.path.realpath)
+    }
+)
+
+
+def _pytest_s_own(path):
+    # whether python's name of a file is of pytest's own code
+    return _isabs(path) and any(
+        found.startswith(_PYTEST_OWN) for found in (_abspath(path), _realpath(path))
+    )
+
+
 # what the reporter uses of the standard library, bound as the plugin is loaded: a test can patch
 # what a module holds while it runs, as `monkeypatch.setattr(json, "dumps", ...)` does
 _dumps = json.dumps
@@ -5189,6 +5322,8 @@ _FROZEN = importlib.machinery.FrozenImporter
 _getframe, _get_paths = sys._getframe, sysconfig.get_paths
 _getsitepackages, _getusersitepackages = site.getsitepackages, site.getusersitepackages
 _ENABLE_USER_SITE = site.ENABLE_USER_SITE
+# the flag of the code of a function, which the code of a module or of the body of a class is not
+_CO_NEWLOCALS = inspect.CO_NEWLOCALS
 
 # pytest's formatter of a failure, which pytest 9 renamed
 _FORMATTER = getattr(_pytest._code.code, "ExceptionInfoFormatter", None) or getattr(
@@ -5197,6 +5332,39 @@ _FORMATTER = getattr(_pytest._code.code, "ExceptionInfoFormatter", None) or geta
 
 # while a report is being made, what pytest's formatter writes into it (see `_Read`)
 _RECORDING = []
+
+# while the report of a phase that raised is being made, what pytest is told of each frame it asks
+# whether `__tracebackhide__` hides (see `_read_what_pytest_hides`)
+_HIDING = []
+# what `__tracebackhide__` can be, the truth of which runs no code of a test's
+_PLAIN_TRUTHS = (bool, int, type(None))
+
+
+def _read_what_pytest_hides():
+    """Has pytest say, while the report of a phase that raised is being made, what it is told of
+    each frame of a traceback it asks whether `__tracebackhide__` hides, as it asks of the frames
+    to find where the exception was raised from: `(entry, excinfo, hidden)`, `hidden` `None` where
+    the answer is no plain truth. A callable `__tracebackhide__` is a test's own code, which is
+    never asked again."""
+    own = _pytest._code.code.TracebackEntry.ishidden
+    if getattr(own, "_by_reads", False):
+        return
+
+    def ishidden(self, excinfo, *args, **kwargs):
+        hidden = own(self, excinfo, *args, **kwargs)
+        if _HIDING:
+            told = bool(hidden) if type(hidden) in _PLAIN_TRUTHS else None
+            _HIDING[-1].append((self, excinfo, told))
+        return hidden
+
+    ishidden._by_reads = True
+    _pytest._code.code.TracebackEntry.ishidden = ishidden
+
+
+def _index_of(items, item):
+    # the place of `item` itself among `items`, which `list.index` tells by equality
+    return next(at for at, each in enumerate(items) if each is item)
+
 
 # what a report is given when what its `byTestReport` says of it could not be told: its test is
 # sent none
@@ -5836,21 +6004,32 @@ def _frames(reprtraceback, read, test):
         if known is None or known[0] is not written or written.style == "value":
             continue
         entry = known[1]
-        code = entry.frame.code.raw
         args = getattr(written, "reprfuncargs", None)
         local = getattr(written, "reprlocals", None)
-        frame = {
-            "file": code.co_filename,
-            "line": entry.lineno + 1,
-            "function": entry.name,
-            "test": test is not None and code is test,
-            "args": {} if args is None else {name: shown for name, shown in args.args},
-            "locals": {} if local is None else _locals(local.lines),
-        }
-        if entry.frame.f_globals.get("__loader__") is _FROZEN:
-            frame["frozen"] = True
-        frames.append(frame)
+        frames.append(
+            {
+                **_frame_of(entry, test),
+                "args": {} if args is None else {name: shown for name, shown in args.args},
+                "locals": {} if local is None else _locals(local.lines),
+            }
+        )
     return frames
+
+
+def _frame_of(entry, test):
+    """Where the traceback entry `entry` of pytest's is: its file as python names it, its
+    1-based line and its function, whether it is the frame of the test's own function, whose code
+    is `test`, and `frozen` for code python holds rather than reads."""
+    code = entry.frame.code.raw
+    frame = {
+        "file": code.co_filename,
+        "line": entry.lineno + 1,
+        "function": entry.name,
+        "test": test is not None and code is test,
+    }
+    if entry.frame.f_globals.get("__loader__") is _FROZEN:
+        frame["frozen"] = True
+    return frame
 
 
 def _locals(lines):
@@ -6589,6 +6768,7 @@ class _TeamCity:
                 "by_details",
                 "by_log",
                 "by_reason",
+                _SKIP,
                 "by_strict_xpass",
                 "by_test",
                 "by_tests",
@@ -6699,9 +6879,17 @@ class _TeamCity:
         if reason is not None:
             data["reason"] = reason
         if at is not None:
-            # where pytest says a skip came from, which a plugin's own skip can say otherwise
+            # where pytest says a skip came from, which a plugin's own skip can say otherwise, with
+            # the function that is, and the frame the skip was raised from
+            function, raised = _skip_of(decided)
             with _Untold():
-                data["skippedAt"] = located(*at)
+                skipped_at = located(*at)
+                if function is not None:
+                    skipped_at = {**skipped_at, "function": function}
+                data["skippedAt"] = skipped_at
+            if raised is not None:
+                with _Untold():
+                    data["skipRaisedAt"] = self._library.place(raised)
         data.update(
             {
                 "exception": exception,
@@ -6832,6 +7020,27 @@ class _TeamCity:
                 self._finish(running)
         for suite in reversed(list(self._open)):
             self._close_suite(suite)
+
+
+def _skip_of(report):
+    """What `_skip_raised` put on `report` of where its skip was raised, the `function` of
+    `skippedAt` and the frame it was raised from, each `None` where it is not told or is not what
+    `_skip_raised` puts there, as a worker sends it."""
+    told = getattr(report, "__dict__", {}).get(_SKIP)
+    if type(told) is not dict:
+        return None, None
+    function, raised = told.get("function"), told.get("raisedAt")
+    if type(function) is not str:
+        function = None
+    kinds = {"file": str, "line": int, "function": str, "test": bool}
+    if not (
+        type(raised) is dict
+        and all(type(raised.get(key)) is kind for key, kind in kinds.items())
+        and raised.keys() <= {*kinds, "frozen"}
+        and raised.get("frozen", True) is True
+    ):
+        raised = None
+    return function, raised
 
 
 def _session(config):
@@ -7003,10 +7212,11 @@ class _Library:
             self._held[path] = held
         return held
 
-    def frame(self, frame):
-        """A frame `_Details` sent, its file named as the project names it, and whether it is of
-        no part of the project: in a file of none, or code python holds rather than reads, as it
-        holds modules of its standard library."""
+    def place(self, frame):
+        """Where a frame `_Details` or `_Reasons` sent is: its file named as the project names
+        it, its function, whether it is of no part of the project, in a file of none or code python
+        holds rather than reads, as it holds modules of its standard library, and whether it is
+        the test's own."""
         path = frame["file"]
         library = self._holds(path) if _isabs(path) else frame.get("frozen", False)
         return {
@@ -7014,9 +7224,11 @@ class _Library:
             "function": frame["function"],
             "library": library,
             "test": frame["test"],
-            "args": frame["args"],
-            "locals": frame["locals"],
         }
+
+    def frame(self, frame):
+        # a frame `_Details` sent, where it is and the arguments and locals pytest wrote of it
+        return {**self.place(frame), "args": frame["args"], "locals": frame["locals"]}
 
 
 class _LivePhases:

@@ -10090,11 +10090,15 @@ def pytest_runtest_makereport(item, call):
             let id = format!("{file}::{name}");
             let report = test_report(&messages, &id, &stdout);
             let skipped_at = line.map(|line| serde_json::json!({"file": file, "line": line}));
+            // the function there, which the next test tells
+            let place = report
+                .get("skippedAt")
+                .map(|at| serde_json::json!({"file": at["file"], "line": at["line"]}));
             assert_eq!(
                 (
                     report["outcome"].as_str(),
                     report.get("reason").and_then(serde_json::Value::as_str),
-                    report.get("skippedAt")
+                    place.as_ref()
                 ),
                 (Some(outcome), *reason, skipped_at.as_ref()),
                 "{args:?} {id}: {report}"
@@ -10107,6 +10111,569 @@ def pytest_runtest_makereport(item, call):
                     reason.map_or("Skipped".to_owned(), |reason| format!("Skipped: {reason}"));
                 assert_eq!(ignored, Some(&*written), "{args:?} {id}: {stdout}");
             }
+        }
+    }
+}
+
+/// the `byTestReport` of a skipped test carries the function `skippedAt` is the place of, the
+/// test's own for a skip pytest puts at the test, and none for the code of a module, and the frame
+/// the skip was raised from as `skipRaisedAt`, of a fixture, a helper, `pytest.importorskip()`
+/// and a class's `setup_class`, but of a mark, which pytest raises itself
+#[test]
+fn run_in_place_pytest_sends_where_a_skip_was_raised_in_teamcity_messages() {
+    // where pytest says a skip came from and the function that is, and the frame a skip was raised
+    // from: its file, line, function and whether it is the test's own
+    type SkippedAt<'a> = (&'a str, u64, Option<&'a str>);
+    type RaisedAt<'a> = (&'a str, u64, &'a str, bool);
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_raised.py"),
+        r#"import pytest
+
+
+@pytest.fixture
+def unready():
+    pytest.skip("not ready")
+
+
+def test_fixture(unready):
+    pass
+
+
+def helper():
+    pytest.skip("in a helper")
+
+
+def test_helper():
+    helper()
+
+
+def test_importorskip():
+    pytest.importorskip("a_module_there_is_none_of")
+
+
+class TestSetUp:
+    @classmethod
+    def setup_class(cls):
+        pytest.skip("class set up")
+
+    def test_method(self):
+        pass
+
+
+@pytest.mark.skip(reason="marked")
+def test_marked():
+    pass
+
+
+@pytest.mark.skipif(True, reason="never")
+def test_skipif():
+    pass
+
+
+def test_in_body():
+    pytest.skip("in the body")
+
+
+def test_module_level():
+    import needs_module
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/needs_module.py"),
+        "import pytest\n\npytest.importorskip(\"a_module_there_is_none_of\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_by_raised.by"),
+        "import pytest\n\n\ndef helper() -> None:\n    let reason = \"in a .by helper\"\n    pytest.skip(reason)\n\n\n\
+         def test_by_helper():\n    helper()\n\n\n\
+         @pytest.mark.skip(reason=\"marked in a .by\")\ndef test_by_marked():\n    pass\n",
+    )
+    .unwrap();
+    let py = "tests/test_raised.py";
+    let by = "tests/test_by_raised.by";
+    let module = "tests/needs_module.py";
+    // each test, where its skip came from, and where it was raised
+    let expected: [(&str, &str, SkippedAt, Option<RaisedAt>); 10] = [
+        (
+            py,
+            "test_fixture",
+            (py, 9, Some("test_fixture")),
+            Some((py, 6, "unready", false)),
+        ),
+        (
+            py,
+            "test_helper",
+            (py, 14, Some("helper")),
+            Some((py, 14, "helper", false)),
+        ),
+        (
+            py,
+            "test_importorskip",
+            (py, 22, Some("test_importorskip")),
+            Some((py, 22, "test_importorskip", true)),
+        ),
+        (
+            py,
+            "TestSetUp::test_method",
+            (py, 30, Some("test_method")),
+            Some((py, 28, "setup_class", false)),
+        ),
+        (py, "test_marked", (py, 34, Some("test_marked")), None),
+        (py, "test_skipif", (py, 39, Some("test_skipif")), None),
+        (
+            py,
+            "test_in_body",
+            (py, 45, Some("test_in_body")),
+            Some((py, 45, "test_in_body", true)),
+        ),
+        (
+            py,
+            "test_module_level",
+            (module, 3, None),
+            Some((module, 3, "<module>", false)),
+        ),
+        (
+            by,
+            "test_by_helper",
+            (by, 6, Some("helper")),
+            Some((by, 6, "helper", false)),
+        ),
+        (by, "test_by_marked", (by, 13, Some("test_by_marked")), None),
+    ];
+
+    for args in reported_runs(&python, &[py, by, "tests/test_calc.by"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (file, name, (at_file, at_line, function), raised) in expected {
+            let id = format!("{file}::{name}");
+            let report = test_report(&messages, &id, &stdout);
+            let mut skipped_at = serde_json::json!({"file": at_file, "line": at_line});
+            if let Some(function) = function {
+                skipped_at["function"] = function.into();
+            }
+            let raised = raised.map(|(file, line, function, test)| {
+                serde_json::json!({
+                    "file": file,
+                    "line": line,
+                    "function": function,
+                    "library": false,
+                    "test": test,
+                })
+            });
+            assert_eq!(
+                (
+                    report["outcome"].as_str(),
+                    report.get("skippedAt"),
+                    report.get("skipRaisedAt")
+                ),
+                (Some("skipped"), Some(&skipped_at), raised.as_ref()),
+                "{args:?} {id}: {report}"
+            );
+        }
+        // a test that ran was not skipped
+        let report = test_report(&messages, "tests/test_calc.by::test_add", &stdout);
+        assert_eq!(
+            (report.get("skippedAt"), report.get("skipRaisedAt")),
+            (None, None),
+            "{args:?}: {report}"
+        );
+    }
+}
+
+/// where a skip was raised is told only as pytest found it: of a skip a session fixture raised
+/// that a second test asks for, a skip tearing down, a `__tracebackhide__` helper, and a callable
+/// `__tracebackhide__`, which is asked once, as pytest asks it. a fixture of a `conftest` and an
+/// autouse one are told as any other. unittest's skips, which pytest raises itself, have none,
+/// and a `skippedAt` a plugin moved has no `function`. a plugin's own attribute is left as it is,
+/// and what a plugin puts under the reporter's key is sent only as the reporter puts it. a skip
+/// of an exception group pytest 9 puts where the group was raised is told there, and one of two
+/// skips tearing down, which pytest raises itself, is not
+#[test]
+fn run_in_place_pytest_tells_where_a_skip_was_raised_as_pytest_found_it_in_teamcity_messages() {
+    type SkippedAt<'a> = (u64, Option<&'a str>);
+    type RaisedAt<'a> = (&'a str, u64, &'a str, bool);
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::create_dir_all(dir.path().join("tests/more")).unwrap();
+    fs::write(
+        dir.path().join("tests/more/test_more.py"),
+        r#"import unittest
+
+import pytest
+
+
+@pytest.fixture(scope="session")
+def shared():
+    pytest.skip("shared")
+
+
+def test_shared_first(shared):
+    pass
+
+
+def test_shared_second(shared):
+    pass
+
+
+@pytest.fixture
+def leaving():
+    yield
+    pytest.skip("on the way out")
+
+
+def test_teardown(leaving):
+    pass
+
+
+def hidden_helper():
+    __tracebackhide__ = True
+    pytest.skip("hidden")
+
+
+def test_hidden():
+    hidden_helper()
+
+
+calls = []
+
+
+def counting(excinfo):
+    calls.append(1)
+    return len(calls) % 2 == 1
+
+
+def flip():
+    __tracebackhide__ = counting
+    pytest.skip("flip")
+
+
+def test_flip():
+    flip()
+
+
+def test_calls():
+    pytest.skip(f"calls={len(calls)}")
+
+
+def test_conftest_fixture(skipping_in_conftest):
+    pass
+
+
+def test_autouse():
+    pass
+
+
+def test_moved():
+    pytest.skip("moved")
+
+
+def test_garbage():
+    pytest.skip("garbage")
+
+
+class TestSetUpClass(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest("set up class")
+
+    def test_set_up(self):
+        pass
+
+
+class TestUnit(unittest.TestCase):
+    def test_skip_test(self):
+        self.skipTest("skip test")
+
+    def test_pytest_skip(self):
+        pytest.skip("pytest skip")
+
+
+def test_unittest_skip_test():
+    raise unittest.SkipTest("plain")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/more/conftest.py"),
+        r#"import pytest
+
+
+@pytest.fixture
+def skipping_in_conftest():
+    pytest.skip("in a conftest")
+
+
+@pytest.fixture(autouse=True)
+def skipping_autouse(request):
+    if request.node.name == "test_autouse":
+        pytest.skip("autouse")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    # an attribute of the plugin's own, named as the reporter once named its own
+    report.by_skip = "the plugin's"
+    if report.skipped and isinstance(report.longrepr, tuple) and item.name == "test_moved":
+        path, line, message = report.longrepr
+        report.longrepr = (path, line + 1, message)
+    if item.name == "test_garbage":
+        garbage = {"file": "/x/y.py", "line": 3, "function": 12345, "test": "nope"}
+        report.__dict__["by:skip"] = {"raisedAt": garbage, "function": 7}
+
+
+def pytest_terminal_summary(terminalreporter):
+    for report in terminalreporter.stats.get("skipped", []):
+        held = getattr(report, "by_skip", None)
+        terminalreporter.write_line(f"plugin's own {report.nodeid} {held!r}")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/more/test_groups.py"),
+        r#"import sys
+
+import pytest
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="no group")
+def test_group():
+    raise BaseExceptionGroup("g", [pytest.skip.Exception("grouped")])
+
+
+@pytest.fixture
+def one():
+    yield
+    pytest.skip("teardown one")
+
+
+@pytest.fixture
+def two():
+    yield
+    pytest.skip("teardown two")
+
+
+def test_two_teardowns(one, two):
+    pass
+
+
+async def task():
+    pytest.skip("in a task")
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="no task group")
+def test_task_group():
+    import asyncio
+
+    async def main():
+        async with asyncio.TaskGroup() as group:
+            group.create_task(task())
+
+    asyncio.run(main())
+"#,
+    )
+    .unwrap();
+    let says = |code: &str| {
+        let output = Command::new(&python)
+            .args(["-c", code])
+            .output()
+            .expect("python runs");
+        output_text(&output.stdout).trim() == "True"
+    };
+    // pytest 9 skips a test that raised an exception group of skips, which python 3.11 has
+    let grouped = says("import sys; print(sys.version_info >= (3, 11))")
+        && says("import pytest; print(int(pytest.__version__.split('.')[0]) >= 9)");
+    let more = "tests/more/test_more.py";
+    let conftest = "tests/more/conftest.py";
+    // each test, where its skip came from and the function that is, and where it was raised. a
+    // test whose `skippedAt` is `None` here has no `function` there and no `skipRaisedAt`, as
+    // pytest's own skip of unittest, which pytest 9.0 reports as an error
+    let expected: [(&str, Option<SkippedAt>, Option<RaisedAt>); 14] = [
+        (
+            "test_shared_first",
+            Some((11, Some("test_shared_first"))),
+            Some((more, 8, "shared", false)),
+        ),
+        (
+            "test_shared_second",
+            Some((15, Some("test_shared_second"))),
+            Some((more, 8, "shared", false)),
+        ),
+        (
+            "test_teardown",
+            Some((22, Some("leaving"))),
+            Some((more, 22, "leaving", false)),
+        ),
+        (
+            "test_hidden",
+            Some((35, Some("test_hidden"))),
+            Some((more, 35, "test_hidden", true)),
+        ),
+        // pytest is told the frame of `flip` is hidden
+        (
+            "test_flip",
+            Some((52, Some("test_flip"))),
+            Some((more, 52, "test_flip", true)),
+        ),
+        (
+            "test_conftest_fixture",
+            Some((59, Some("test_conftest_fixture"))),
+            Some((conftest, 6, "skipping_in_conftest", false)),
+        ),
+        (
+            "test_autouse",
+            Some((63, Some("test_autouse"))),
+            Some((conftest, 12, "skipping_autouse", false)),
+        ),
+        // the plugin moved it a line on
+        (
+            "test_moved",
+            Some((69, None)),
+            Some((more, 68, "test_moved", true)),
+        ),
+        // what the plugin put under the reporter's key is no frame
+        ("test_garbage", Some((72, None)), None),
+        ("TestSetUpClass::test_set_up", None, None),
+        (
+            "TestUnit::test_skip_test",
+            Some((85, Some("test_skip_test"))),
+            None,
+        ),
+        (
+            "TestUnit::test_pytest_skip",
+            Some((89, Some("test_pytest_skip"))),
+            Some((more, 89, "test_pytest_skip", true)),
+        ),
+        ("test_unittest_skip_test", None, None),
+        (
+            "test_calls",
+            Some((56, Some("test_calls"))),
+            Some((more, 56, "test_calls", true)),
+        ),
+    ];
+
+    for args in reported_runs(&python, &["tests/more"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert!(matches!(code, Some(0 | 1)), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (name, skipped_at, raised) in expected {
+            let id = format!("{more}::{name}");
+            let report = test_report(&messages, &id, &stdout);
+            let raised = raised.map(|(file, line, function, test)| {
+                serde_json::json!({
+                    "file": file,
+                    "line": line,
+                    "function": function,
+                    "library": false,
+                    "test": test,
+                })
+            });
+            assert_eq!(
+                report.get("skipRaisedAt"),
+                raised.as_ref(),
+                "{args:?} {id}: {report}"
+            );
+            match skipped_at {
+                Some((line, function)) => {
+                    let mut at = serde_json::json!({"file": more, "line": line});
+                    if let Some(function) = function {
+                        at["function"] = function.into();
+                    }
+                    assert_eq!(
+                        (report["outcome"].as_str(), report.get("skippedAt")),
+                        (Some("skipped"), Some(&at)),
+                        "{args:?} {id}: {report}"
+                    );
+                }
+                None => assert_eq!(
+                    report.get("skippedAt").and_then(|at| at.get("function")),
+                    None,
+                    "{args:?} {id}: {report}"
+                ),
+            }
+            // the plugin's own attribute is its own
+            if report["outcome"] == "skipped" {
+                assert!(
+                    stdout.contains(&format!("plugin's own {id} \"the plugin's\"")),
+                    "{args:?} {id}: {stdout}"
+                );
+            }
+        }
+        // a callable `__tracebackhide__` is asked once, as pytest asks it, where the test that
+        // tells it runs where `test_flip` ran
+        if !args.contains(&"-n") {
+            let report = test_report(&messages, &format!("{more}::test_calls"), &stdout);
+            assert_eq!(report["reason"], "calls=1", "{args:?}: {report}");
+        }
+
+        let groups = "tests/more/test_groups.py";
+        let report = test_report(&messages, &format!("{groups}::test_group"), &stdout);
+        if grouped {
+            assert_eq!(
+                (report.get("skippedAt"), report.get("skipRaisedAt")),
+                (
+                    Some(&serde_json::json!({"file": groups, "line": 8, "function": "test_group"})),
+                    Some(&serde_json::json!({
+                        "file": groups,
+                        "line": 8,
+                        "function": "test_group",
+                        "library": false,
+                        "test": true,
+                    }))
+                ),
+                "{args:?}: {report}"
+            );
+        } else {
+            assert_eq!(report.get("skipRaisedAt"), None, "{args:?}: {report}");
+        }
+        // pytest raises the group of two skips tearing down itself
+        let report = test_report(&messages, &format!("{groups}::test_two_teardowns"), &stdout);
+        assert_eq!(
+            (
+                report.get("skippedAt").and_then(|at| at.get("function")),
+                report.get("skipRaisedAt")
+            ),
+            (None, None),
+            "{args:?}: {report}"
+        );
+        // a task group raises the skip of its task where python's `asyncio` raises the group
+        let report = test_report(&messages, &format!("{groups}::test_task_group"), &stdout);
+        if grouped {
+            let at = &report["skippedAt"];
+            let raised = &report["skipRaisedAt"];
+            assert!(
+                raised["library"] == true
+                    && raised["test"] == false
+                    && [&at["file"], &at["line"], &at["function"]]
+                        == [&raised["file"], &raised["line"], &raised["function"]],
+                "{args:?}: {report}"
+            );
+        } else {
+            assert_eq!(report.get("skipRaisedAt"), None, "{args:?}: {report}");
         }
     }
 }
