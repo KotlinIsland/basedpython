@@ -8739,6 +8739,554 @@ def test_hidden():
     }
 }
 
+/// what a member of a group was raised from, while handling and at is read as python holds it: a
+/// member whose class gives them by properties of its own has them called as often as pytest calls
+/// them unreported, and what its class gives itself is left out, as python's text was made of what
+/// the class gave: the frames of its traceback, and the exception it was raised from or while
+/// handling
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reads_no_more_of_a_group_s_members_than_pytest_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let has_groups = Command::new(&python)
+        .args(["-c", "BaseExceptionGroup"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !has_groups {
+        eprintln!("skipping: {python} has no exception groups");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_read.py"),
+        r#"import os
+
+
+def read(what):
+    with open(os.environ["READ_LOG"], "a") as log:
+        log.write(what + "\n")
+
+
+class Read(Exception):
+    @property
+    def __traceback__(self):
+        read("traceback")
+        return BaseException.__dict__["__traceback__"].__get__(self)
+
+    @property
+    def __cause__(self):
+        read("cause")
+        return BaseException.__dict__["__cause__"].__get__(self)
+
+    @property
+    def __context__(self):
+        read("context")
+        return BaseException.__dict__["__context__"].__get__(self)
+
+
+class OwnCause(Exception):
+    @property
+    def __cause__(self):
+        return BaseException.__dict__["__cause__"].__get__(self)
+
+
+class OwnTraceback(Exception):
+    @property
+    def __traceback__(self):
+        return BaseException.__dict__["__traceback__"].__get__(self)
+
+
+def caught(error, cause=None):
+    try:
+        raise error from cause
+    except Exception as raised:
+        return raised
+
+
+def test_read():
+    raise ExceptionGroup(
+        "read",
+        [
+            caught(Read("member")),
+            caught(OwnCause("own cause"), ValueError("why")),
+            caught(ValueError("plain"), KeyError("k")),
+            caught(OwnTraceback("own traceback")),
+        ],
+    )
+"#,
+    )
+    .unwrap();
+    let log = dir.path().join("read.log");
+    let log_text = log.display().to_string();
+    let mut reads = vec![];
+    for reporter in [None, Some("teamcity")] {
+        let _ = fs::remove_file(&log);
+        let mut env = vec![("READ_LOG", log_text.as_str())];
+        env.extend(reporter.map(|reporter| (EnvVars::BY_TEST_REPORTER, reporter)));
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &env,
+            &["-p", "no:cacheprovider", "tests/test_read.py"],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        if reporter.is_some() {
+            let messages = service_messages(&stdout);
+            let report = test_report(&messages, "tests/test_read.py::test_read", &stdout);
+            // what a class gives itself is left out: the frames of its own traceback, and the
+            // exception of its own `__cause__`
+            let members: Vec<(&str, bool, Vec<&str>)> = report["exception"]["members"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|member| {
+                    (
+                        member["message"].as_str().unwrap_or_default(),
+                        member["frames"]
+                            .as_array()
+                            .is_some_and(|frames| !frames.is_empty()),
+                        member["causes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|cause| cause["message"].as_str())
+                            .collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                members,
+                [
+                    ("member", false, vec![]),
+                    ("own cause", true, vec![]),
+                    ("plain", true, vec!["'k'"]),
+                    ("own traceback", false, vec![]),
+                ],
+                "{report}"
+            );
+        }
+        let mut read: Vec<String> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        read.sort();
+        reads.push(read);
+    }
+    assert_eq!(reads[0], reads[1]);
+}
+
+/// pytest writes an exception group as python writes it, and its frames, its members and what is
+/// chained to it are sent as that text shows them: each member with its type, message and frames,
+/// a nested group's with its own members, and the exceptions chained to each. pytest 9.2 stops its
+/// chain at a group, which python's text of it writes the rest of, and leaves out of the text the
+/// frames it leaves out of a report; an older pytest writes each exception chained to a group too.
+/// a python that has no exception groups, before 3.11, runs and reports its tests as it did
+#[test]
+fn run_in_place_pytest_reports_the_frames_and_members_of_an_exception_group_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let has_groups = Command::new(&python)
+        .args(["-c", "BaseExceptionGroup"])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !has_groups {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &["-p", "no:cacheprovider", "tests/test_calc.by"],
+        );
+        assert_eq!(code, Some(1), "{stdout}");
+        let messages = service_messages(&stdout);
+        let report = test_report(&messages, "tests/test_calc.by::test_sum", &stdout);
+        assert_eq!(report["exception"]["comparison"]["right"], "4", "{report}");
+        return;
+    }
+    let stops_at_a_group = Command::new(&python)
+        .args([
+            "-c",
+            "import sys, pytest; sys.exit(pytest.version_tuple < (9, 2))",
+        ])
+        .status()
+        .is_ok_and(|status| status.success());
+    fs::write(
+        dir.path().join("tests/test_groups.py"),
+        r#"def fail(n):
+    raise ValueError(f"bad {n}")
+
+
+def gather():
+    errors = []
+    for n in (1, 2):
+        try:
+            fail(n)
+        except ValueError as error:
+            errors.append(error)
+    raise ExceptionGroup("many", errors)
+
+
+def test_group():
+    gather()
+
+
+def test_nested():
+    try:
+        gather()
+    except ExceptionGroup as inner:
+        raise ExceptionGroup("outer", [inner, KeyError("k")])
+
+
+def test_group_cause():
+    try:
+        gather()
+    except ExceptionGroup as group:
+        raise RuntimeError("wrapped") from group
+
+
+def test_member_cause():
+    try:
+        fail(3)
+    except ValueError as error:
+        try:
+            raise TypeError("member") from error
+        except TypeError as member:
+            raise ExceptionGroup("one", [member])
+
+
+def caught(error):
+    try:
+        raise error
+    except Exception as raised:
+        return raised
+
+
+def test_wide():
+    raise ExceptionGroup("wide", [caught(ValueError(n)) for n in range(17)])
+
+
+def recurse(n):
+    if n == 0:
+        raise KeyError("deep")
+    recurse(n - 1)
+
+
+def hide():
+    __tracebackhide__ = True
+    fail(4)
+
+
+def test_cuts():
+    errors = []
+    for call in (lambda: recurse(5), hide):
+        try:
+            call()
+        except Exception as error:
+            errors.append(error)
+    raise ExceptionGroup("cut", errors)
+
+
+def test_noted():
+    error = caught(ValueError("noted"))
+    error.add_note("a note")
+    raise ExceptionGroup("notes", [error])
+
+
+def test_never_raised():
+    raise RuntimeError("outer") from ExceptionGroup("never", [ValueError("x")])
+
+
+def nest(depth):
+    error = ValueError("leaf")
+    for level in range(depth):
+        error = ExceptionGroup(f"level {level}", [error])
+    return error
+
+
+def test_deep():
+    raise nest(12)
+
+
+class Overriding(ExceptionGroup):
+    @property
+    def exceptions(self):
+        return super().exceptions
+
+
+def test_overriding():
+    raise Overriding("overriding", [caught(ValueError("a"))])
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_by_group.by"),
+        "def caught(n: int) -> ValueError:\n    try:\n        raise ValueError(f\"bad {n}\")\n    except ValueError as error:\n        return error\n\n\ndef test_by_group():\n    raise ExceptionGroup(\"by\", [caught(1)])\n",
+    )
+    .unwrap();
+    // a plugin that has pytest write each failure again, as python writes it, as the report is
+    // made: what is sent is what pytest wrote into the report, and not that
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import pytest\n\n\n@pytest.hookimpl(hookwrapper=True)\n\
+         def pytest_runtest_makereport(item, call):\n    yield\n    \
+         if call.excinfo is not None:\n        str(call.excinfo.getrepr(style=\"native\"))\n",
+    )
+    .unwrap();
+    let file = "tests/test_groups.py";
+    let test = |name: &str| format!("{file}::{name}");
+    let frame = |line: u32, function: &str| {
+        serde_json::json!({
+            "file": file, "line": line, "function": function, "library": false,
+            "test": function.starts_with("test_"), "args": {}, "locals": {},
+        })
+    };
+    let failed = |n: u32| {
+        serde_json::json!({
+            "type": "ValueError", "message": format!("bad {n}"),
+            "frames": [frame(9, "gather"), frame(2, "fail")], "causes": [],
+        })
+    };
+    let gathered = serde_json::json!({
+        "members": [failed(1), failed(2)], "omittedMembers": 0,
+    });
+
+    for args in reported_runs(&python, &[file, "tests/test_by_group.by"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let report = |name: &str| test_report(&messages, &test(name), &stdout);
+
+        let group = report("test_group");
+        assert_eq!(
+            (&group["exception"], &group["causes"], &group["frames"]),
+            (
+                &serde_json::json!({
+                    "type": "ExceptionGroup", "message": "many (2 sub-exceptions)",
+                    "explanation": ["ExceptionGroup: many (2 sub-exceptions)"],
+                    "members": [failed(1), failed(2)], "omittedMembers": 0,
+                }),
+                &serde_json::json!([]),
+                &serde_json::json!([frame(16, "test_group"), frame(12, "gather")]),
+            ),
+            "{args:?}: {group}"
+        );
+
+        // a nested group has its own members, and the group it was raised while handling is
+        // sent as a cause
+        let nested = report("test_nested");
+        let inner = serde_json::json!({
+            "type": "ExceptionGroup", "message": "many (2 sub-exceptions)",
+            "frames": [frame(21, "test_nested"), frame(12, "gather")],
+            "members": gathered["members"], "omittedMembers": 0,
+        });
+        let mut member = inner.clone();
+        member["causes"] = serde_json::json!([]);
+        let mut handled_group = inner;
+        handled_group["relation"] = "context".into();
+        assert_eq!(
+            (
+                &nested["exception"]["members"],
+                &nested["frames"],
+                &nested["causes"]
+            ),
+            (
+                &serde_json::json!([
+                    member,
+                    {"type": "KeyError", "message": "'k'", "frames": [], "causes": []},
+                ]),
+                &serde_json::json!([frame(23, "test_nested")]),
+                &serde_json::json!([handled_group]),
+            ),
+            "{args:?}: {nested}"
+        );
+
+        let cause = report("test_group_cause");
+        assert_eq!(
+            (&cause["exception"]["type"], &cause["frames"]),
+            (
+                &"RuntimeError".into(),
+                &serde_json::json!([frame(30, "test_group_cause")])
+            ),
+            "{args:?}: {cause}"
+        );
+        assert_eq!(
+            cause["causes"],
+            serde_json::json!([{
+                "type": "ExceptionGroup", "message": "many (2 sub-exceptions)",
+                "relation": "cause",
+                "frames": [frame(28, "test_group_cause"), frame(12, "gather")],
+                "members": gathered["members"], "omittedMembers": 0,
+            }]),
+            "{args:?}: {cause}"
+        );
+
+        // a member's chain is sent with it. pytest 9.2 writes the group's chain as python does,
+        // which writes the exception the member was raised from with the member alone, and an
+        // older pytest writes each exception chained to the group as it writes a chain, with the
+        // arguments of the frame it raised in
+        let member_cause = report("test_member_cause");
+        let raised_from = serde_json::json!({
+            "type": "ValueError", "message": "bad 3", "relation": "cause",
+            "frames": [frame(35, "test_member_cause"), frame(2, "fail")],
+        });
+        let handled = serde_json::json!({
+            "type": "TypeError", "message": "member", "relation": "context",
+            "frames": [frame(38, "test_member_cause")],
+        });
+        assert_eq!(
+            (
+                &member_cause["exception"]["members"],
+                &member_cause["frames"],
+                &member_cause["causes"]
+            ),
+            (
+                &serde_json::json!([{
+                    "type": "TypeError", "message": "member",
+                    "frames": [frame(38, "test_member_cause")], "causes": [raised_from],
+                }]),
+                &serde_json::json!([frame(40, "test_member_cause")]),
+                &if stops_at_a_group {
+                    serde_json::json!([handled])
+                } else {
+                    let mut written = raised_from;
+                    written["frames"][1]["args"] = serde_json::json!({"n": "3"});
+                    serde_json::json!([written, handled])
+                },
+            ),
+            "{args:?}: {member_cause}"
+        );
+
+        // python writes the first 15 members of a group
+        let wide = report("test_wide");
+        let members = wide["exception"]["members"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            (members.len(), &wide["exception"]["omittedMembers"]),
+            (15, &serde_json::json!(2)),
+            "{args:?}: {wide}"
+        );
+        assert_eq!(
+            members.last(),
+            Some(&serde_json::json!({
+                "type": "ValueError", "message": "14", "frames": [frame(45, "caught")],
+                "causes": [],
+            })),
+            "{args:?}: {wide}"
+        );
+
+        // python cuts a recursion after three frames, and pytest 9.2 leaves out the frame of a
+        // function that hides itself from a report
+        let cuts = report("test_cuts");
+        let hidden = if stops_at_a_group {
+            serde_json::json!([frame(69, "test_cuts"), frame(2, "fail")])
+        } else {
+            serde_json::json!([frame(69, "test_cuts"), frame(62, "hide"), frame(2, "fail")])
+        };
+        assert_eq!(
+            cuts["exception"]["members"],
+            serde_json::json!([
+                {
+                    "type": "KeyError", "message": "'deep'", "causes": [],
+                    "frames": [
+                        frame(69, "test_cuts"), frame(67, "<lambda>"), frame(57, "recurse"),
+                        frame(57, "recurse"), frame(57, "recurse"), frame(56, "recurse"),
+                    ],
+                },
+                {"type": "ValueError", "message": "bad 4", "causes": [], "frames": hidden},
+            ]),
+            "{args:?}: {cuts}"
+        );
+
+        let noted = report("test_noted");
+        assert_eq!(
+            noted["exception"]["members"][0]["message"], "noted\na note",
+            "{args:?}: {noted}"
+        );
+
+        // a group whose members cannot be told, as of one nested deeper than python writes and
+        // one whose class overrides `exceptions`, is sent without them
+        for (name, line) in [("test_deep", 93), ("test_overriding", 103)] {
+            let reported = report(name);
+            assert_eq!(
+                (
+                    &reported["outcome"],
+                    reported["exception"].get("members"),
+                    reported["exception"].get("omittedMembers"),
+                    &reported["frames"],
+                ),
+                (
+                    &"failed".into(),
+                    None,
+                    None,
+                    &serde_json::json!([frame(line, name)])
+                ),
+                "{args:?}: {reported}"
+            );
+        }
+
+        // a group that was never raised has no frames, and no line pytest wrote of it
+        let never = report("test_never_raised");
+        assert_eq!(
+            never["causes"],
+            serde_json::json!([{
+                "type": "ExceptionGroup", "message": null, "relation": "cause", "frames": [],
+                "members": [{"type": "ValueError", "message": "x", "frames": [], "causes": []}],
+                "omittedMembers": 0,
+            }]),
+            "{args:?}: {never}"
+        );
+
+        // the frames of a member of a `.by` test module are at its lines
+        let by = test_report(&messages, "tests/test_by_group.by::test_by_group", &stdout);
+        assert_eq!(
+            by["exception"]["members"],
+            serde_json::json!([{
+                "type": "ValueError", "message": "bad 1", "causes": [],
+                "frames": [{
+                    "file": "tests/test_by_group.by", "line": 3, "function": "caught",
+                    "library": false, "test": false, "args": {}, "locals": {},
+                }],
+            }]),
+            "{args:?}: {by}"
+        );
+    }
+
+    // with `--tb=native` pytest's report holds python's text alone, of which no member is sent
+    let (_, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &["-p", "no:cacheprovider", "--tb=native", &test("test_group")],
+    );
+    let messages = service_messages(&stdout);
+    let native = test_report(&messages, &test("test_group"), &stdout);
+    assert_eq!(
+        (native["exception"].get("members"), &native["frames"]),
+        (None, &serde_json::json!([])),
+        "{native}"
+    );
+}
+
 /// a warning of a test the run stopped in, which is not sent, is left to pytest's warnings summary
 #[test]
 fn run_in_place_pytest_leaves_the_warnings_of_a_stopped_test_to_pytest_s_report() {

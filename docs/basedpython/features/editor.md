@@ -1918,12 +1918,36 @@ there as they would anywhere else in pytest:
     `.by` that starts with a byte order mark or ends a line with a `\r` alone. a file saved
     since it was imported keeps it where its code is what ran, as when only a comment
     changed, and it is then where the right side is in the file as it is now
+- `members`, in `exception` and in each entry of `causes`, of an exception group: pytest
+    writes a group as python writes it, and these are the members python's text of it
+    writes, in its order, each with its `type`, its `message`, what the text's line of it
+    says after the name of its type, its notes with it, its `frames`, as python's text
+    writes them, and `causes`, the exceptions the text writes chained to it, the innermost
+    first, each as an entry of `causes` below. a member that is a group has its own
+    `members`. `omittedMembers` beside `members` is how many members python left out after
+    the first 15, as it writes `and 2 more exceptions`, and `0` otherwise.
+    with `--tb=native` there are none, and neither are there before python 3.11, whose
+    exception groups are the `exceptiongroup` package's. a group with a member python's text
+    writes deeper than 10 groups in, which it cuts there, or whose class or a member's class
+    overrides `exceptions`, has no `members` or `omittedMembers`, its `type`, `message` and
+    `frames` sent as of any other group. members and frames are read off the very text pytest
+    wrote into its report, never off another pytest wrote of the exception as the report was
+    made, as for a plugin, and a group whose text in the report is none python was seen
+    writing has neither. python's text reads what an exception was raised at, from and while
+    handling as its class gives them, which a class can give by its own `__traceback__`,
+    `__cause__` or `__context__`: of an exception whose class gives itself `__traceback__`,
+    no frames are sent, and one it gives itself `__cause__` or `__context__` is sent with
+    nothing chained to it by that
 - `causes`: the exceptions chained to it as pytest reports them, in pytest's order, the
     innermost first: each with its `type`, `message` and `frames`, and `relation`, how the
     entry links to the next exception outward, the next entry, or `exception` for the last:
     `cause` where it is that exception's `__cause__`, raised `from` it, and `context` where
     it is that exception's `__context__`, the one it was raised while handling. a context
-    `raise ... from None` hides is left out, as pytest leaves it out
+    `raise ... from None` hides is left out, as pytest leaves it out. pytest 9.2 writes the
+    chain of a group as python writes it, and stops its own there: the causes of the group
+    are then those python's text writes, each with what its line says as its `message`.
+    python writes each exception once, so one that is also chained to a member is written
+    with the member alone
 - `frames`: the frames of the exception pytest's report holds, the deepest last, chosen as
     pytest chooses them, by its filter of a test's frames, `--full-trace` and its cut of a
     recursion: `file`, relative to the project when it is in it and the `.by` of a `.by`
@@ -1935,10 +1959,28 @@ there as they would anywhere else in pytest:
     with `--showlocals`, and `{}` otherwise. each value is as pytest wrote it, cut where it
     cut it. with `--tb=native`, of which pytest's report holds python's text alone, there
     are none, and of a failure pytest reports no frame of, as `pytest.fail(pytrace=False)`
-    asks, a doctest, or an item of a plugin's own that writes its failure itself, none either
+    asks, a doctest, or an item of a plugin's own that writes its failure itself, none either.
+    of an exception group, and of a member, they are the frames python's text of it writes,
+    with no `args` or `locals`, as python writes none: those of its traceback, but those
+    pytest 9.2 leaves out of the text as it leaves them out of a test's report, and an older
+    pytest those before the first it shows of the test's, and of a recursion the first three
+    of each line it repeats, as python cuts it
 - `sections`: `log`, each record pytest's logging captured of the test, and `warnings`,
     each warning it raised. what the test wrote is its `testStdOut` and `testStdErr`. a
     subtest's `log` is empty, its log being sent as text
+
+the `exception` of a test that raised a group of a `ValueError` and a `KeyError` it never
+raised:
+
+```json
+{"type": "ExceptionGroup", "message": "many (2 sub-exceptions)",
+ "explanation": ["ExceptionGroup: many (2 sub-exceptions)"],
+ "members": [{"type": "ValueError", "message": "bad 1", "causes": [],
+              "frames": [{"file": "tests/test_jobs.py", "line": 9, "function": "gather",
+                          "library": false, "test": false, "args": {}, "locals": {}}]},
+             {"type": "KeyError", "message": "'k'", "frames": [], "causes": []}],
+ "omittedMembers": 0}
+```
 
 `enteredTheMatrix` and `testCount` aside, each message has a `nodeId`, the id of the one
 suite or test it is about, and the message that starts a suite or a test has a
