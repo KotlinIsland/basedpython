@@ -7386,19 +7386,24 @@ def test_failed_teardown(cleanup):
         } else {
             ("{'a': 1, 'b': 2}", "{'a': 1, 'b': 3}")
         };
-        // the comparison, with where its right side is written where python says it
-        let compared = |left: &str, right: &str, line: u32, start: u32, end: u32| {
-            let mut comparison = serde_json::json!({"op": "==", "left": left, "right": right});
+        // the comparison, with its left side as a python literal, and where its right side is
+        // written where python says it, and whether that is a literal
+        let compared = |left: &str, right: &str, actual: &str, place: (u32, u32, u32, bool)| {
+            let mut comparison = serde_json::json!({
+                "op": "==", "left": left, "right": right, "actualLiteral": actual,
+            });
+            let (line, start, end, literal) = place;
             if columns {
                 comparison["rightRange"] = serde_json::json!({
                     "file": file, "line": line, "endLine": line, "start": start, "end": end,
+                    "literal": literal,
                 });
             }
             comparison
         };
         assert_eq!(
             dict["exception"]["comparison"],
-            compared(sides.0, sides.1, 33, 31, 47),
+            compared(sides.0, sides.1, "{'a': 1, 'b': 2}", (33, 31, 47, true)),
             "{args:?}: {dict}"
         );
         // a comparison is sent of a failed test where its standard message carries one
@@ -7419,7 +7424,12 @@ def test_failed_teardown(cleanup):
         let text = report(&test("test_text"));
         assert_eq!(
             text["exception"]["comparison"],
-            compared("one\ntwo\nthree", "one\n2\nthree", 37, 32, 47),
+            compared(
+                "one\ntwo\nthree",
+                "one\n2\nthree",
+                r"'one\ntwo\nthree'",
+                (37, 32, 47, true)
+            ),
             "{args:?}: {text}"
         );
 
@@ -7439,7 +7449,7 @@ def test_failed_teardown(cleanup):
                 "type": "AssertionError",
                 "message": "assert (3 * 3) == 10",
                 "explanation": ["assert (3 * 3) == 10"],
-                "comparison": compared("9", "10", 42, 20, 22),
+                "comparison": compared("9", "10", "9", (42, 20, 22, false)),
             }),
             "{args:?}: {square}"
         );
@@ -7649,7 +7659,8 @@ def test_failed_teardown(cleanup):
 
 /// the `comparison` of a failed `==` has where its right side is written, `rightRange`, for an
 /// IDE to write the actual value over: in the test's own file, the `.by` of a `.by` test, its
-/// 1-based lines and the utf-16 columns it starts at and ends before, whatever the right side is.
+/// 1-based lines and the utf-16 columns it starts at and ends before, whatever the right side is,
+/// and whether it is a literal.
 /// it is left out where that cannot be told exactly: of an assertion in another file, of a file
 /// saved since it was imported, of a `.by` assertion whose right side the transpile wrote, and on
 /// a python before 3.11, which says no instruction's columns
@@ -7734,16 +7745,17 @@ def test_not_equal():
         ("tests/test_edited.py", edited),
         ("tests/test_edited_by.by", edited),
     ];
-    // the place of each test's right side, `None` for a comparison with none, by the test
+    // the place of each test's right side, and whether it is a literal, `None` for a comparison
+    // with none, by the test
     let common = [
-        ("test_int", Some((10, 10, 20, 21))),
-        ("test_text", Some((14, 14, 20, 25))),
-        ("test_dict", Some((18, 20, 23, 5))),
-        ("test_name", Some((25, 25, 20, 28))),
-        ("test_call", Some((29, 29, 20, 28))),
-        ("test_unicode", Some((33, 33, 26, 32))),
-        ("test_helper", Some((5, 5, 20, 21))),
-        ("test_chain", Some((41, 41, 21, 22))),
+        ("test_int", Some((10, 10, 20, 21, true))),
+        ("test_text", Some((14, 14, 20, 25, true))),
+        ("test_dict", Some((18, 20, 23, 5, true))),
+        ("test_name", Some((25, 25, 20, 28, false))),
+        ("test_call", Some((29, 29, 20, 28, false))),
+        ("test_unicode", Some((33, 33, 26, 32, true))),
+        ("test_helper", Some((5, 5, 20, 21, true))),
+        ("test_chain", Some((41, 41, 21, 22, true))),
     ];
     let expected = [
         (
@@ -7753,7 +7765,7 @@ def test_not_equal():
         (
             "tests/test_right_by.by",
             &[
-                ("test_left_written", Some((50, 50, 23, 24))),
+                ("test_left_written", Some((50, 50, 23, 24, true))),
                 ("test_right_written", None),
             ][..],
         ),
@@ -7793,14 +7805,15 @@ def test_not_equal():
                     continue;
                 }
                 assert!(comparison.is_object(), "{args:?}: {id}: {report}");
-                let written = place
-                    .filter(|_| columns)
-                    .map(|(line, end_line, start, end)| {
-                        serde_json::json!({
-                            "file": file, "line": line, "endLine": end_line,
-                            "start": start, "end": end,
-                        })
-                    });
+                let written =
+                    place
+                        .filter(|_| columns)
+                        .map(|(line, end_line, start, end, literal)| {
+                            serde_json::json!({
+                                "file": file, "line": line, "endLine": end_line,
+                                "start": start, "end": end, "literal": literal,
+                            })
+                        });
                 assert_eq!(
                     comparison.get("rightRange"),
                     written.as_ref(),
@@ -7817,6 +7830,435 @@ def test_not_equal():
                     "{args:?}: {id}: {report}"
                 );
             }
+        }
+    }
+}
+
+/// the `comparison` of a failed `==` has its left side, the actual value, as a python literal that
+/// reads back as exactly that value, `actualLiteral`, for an IDE to write over its right side: of
+/// a value made of the exact builtin types of a literal alone, within bounds, whose `repr` reads
+/// back as the same types holding the same, as pytest explained it, with no call in it. its
+/// `rightRange` says whether the right side is a literal, holding no name or call, but of a pair
+/// before a chain's last, and of a `.by` test only where the `.by` writes it as its python does.
+/// telling it changes nothing a test sees
+#[test]
+fn run_in_place_pytest_reports_the_actual_value_as_a_literal_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let columns = reports_columns(&python);
+    fs::write(
+        dir.path().join("tests/test_actual.py"),
+        r#"import math
+import sys
+
+import pytest
+
+
+class Int(int):
+    pass
+
+
+class Str(str):
+    pass
+
+
+class Dict(dict):
+    pass
+
+
+def nested(depth):
+    value = []
+    for _ in range(depth - 1):
+        value = [value]
+    return value
+
+
+@pytest.fixture
+def any_digits():
+    # python writes an int of any number of digits until the test is torn down
+    limit = getattr(sys, "get_int_max_str_digits", None)
+    if limit is None:
+        yield
+        return
+    before = limit()
+    sys.set_int_max_str_digits(0)
+    yield
+    sys.set_int_max_str_digits(before)
+
+
+def test_int():
+    assert 9 == "9"
+
+
+def test_str():
+    assert "9" == 9
+
+
+def test_dict():
+    assert {"a": [1, 2], "b": None} == {"a": [1, 3]}
+
+
+def test_list():
+    assert [1, "x", 2.5] == []
+
+
+def test_nested_tuples():
+    assert ((1, (2, (3,))), ()) == ()
+
+
+def test_types():
+    assert [1, 1.0, True] == [True, True, 2]
+
+
+def test_nan():
+    assert math.nan == 1
+
+
+def test_negative_zero():
+    assert [-0.0] == [1]
+
+
+def test_complex():
+    assert 1 + 2j == 0
+
+
+def test_negative_zero_imaginary():
+    assert complex(1, -0.0) == 0
+
+
+def test_recursive():
+    items = [1]
+    items.append(items)
+    assert items == []
+
+
+def test_int_subclass():
+    assert Int(1) == 2
+
+
+def test_str_subclass():
+    assert Str("a") == "b"
+
+
+def test_dict_subclass():
+    assert Dict(a=1) == {}
+
+
+def test_frozenset():
+    assert frozenset({1}) == set()
+
+
+def test_set():
+    assert {1, 2} == {3}
+
+
+def test_empty_set():
+    assert set() == {1}
+
+
+def test_bytes():
+    assert b"\x00'\"" == b""
+
+
+def test_surrogate():
+    assert "\udc80" == ""
+
+
+def test_backslash():
+    assert "\\udc80" == ""
+
+
+def test_values():
+    assert list(range(9_999)) == []
+
+
+def test_too_many_values():
+    assert list(range(10_000)) == []
+
+
+def test_depth():
+    assert nested(100) == []
+
+
+def test_too_deep():
+    assert nested(101) == []
+
+
+def test_length():
+    assert "x" * 99_998 == ""
+
+
+def test_too_long():
+    assert "x" * 99_999 == ""
+
+
+def test_digits():
+    assert 10**4299 == 0
+
+
+def test_too_many_digits(any_digits):
+    assert 10**4300 == 0
+
+
+def test_finally():
+    items = [1]
+    try:
+        assert items == [2]
+    finally:
+        items.clear()
+
+
+def test_negative():
+    assert 1 == -1
+
+
+def test_tuple():
+    assert 1 == (1,)
+
+
+def test_display():
+    assert 1 == {"a": [1, 2]}
+
+
+def test_name():
+    expected = 5
+    assert 1 == expected
+
+
+def test_call():
+    assert 1 == int("5")
+
+
+def test_chain_middle():
+    a, b = 2, 1
+    assert a == 1 == b
+
+
+def test_chain_middle_type():
+    assert "a" == 5 < 10
+
+
+def test_chain_last():
+    assert 1 == 1 == 2
+
+
+def test_set_order():
+    items = set()
+    items.add(5)
+    items.add(13)
+    assert items == {1}
+
+
+def test_set_order_changed():
+    items = set()
+    items.add(5)
+    items.add(13)
+    try:
+        assert items == {1}
+    finally:
+        items.clear()
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_double(n):
+    assert n * 2 == 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_shadow.py"),
+        "def set():\n    return [1, 2]\n\n\ndef test_shadowed_set():\n    assert [1, 2, 3] == set()\n",
+    )
+    .unwrap();
+    // what telling the actual value of a comparison takes changes nothing a test can see: the
+    // warnings python has shown from a place, and `ast.parse`, which it never calls
+    fs::write(
+        dir.path().join("tests/test_untouched.py"),
+        r#"import warnings
+from unittest import mock
+
+import pytest
+
+
+def warn():
+    warnings.warn("once per place", UserWarning)
+
+
+def test_warns_once():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        warn()
+        with pytest.raises(AssertionError):
+            assert [1] == [2]
+        warn()
+    assert len(caught) == 1
+
+
+def test_parse_not_called():
+    with mock.patch("ast.parse") as parse:
+        with pytest.raises(AssertionError):
+            assert [1] == [2]
+    parse.assert_not_called()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_actual_by.by"),
+        "enum class Color:\n    case Red, Green\n\n\ndef paint(colour: Color) -> str:\n    return colour.name\n\n\ndef test_list():\n    assert [1, \"x\"] == [2]\n\n\ndef test_name():\n    let expected = 5\n    assert 1 == expected\n\n\ndef test_qualified():\n    assert \"\" == paint(Red)\n\n\ndef test_chain_middle():\n    assert 2 == 1 == 1\n",
+    )
+    .unwrap();
+    let values = format!(
+        "[{}]",
+        (0..9_999)
+            .map(|value: u32| value.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let depth = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    let length = format!("'{}'", "x".repeat(99_998));
+    let digits = format!("1{}", "0".repeat(4299));
+    // python 3.14 subtracts a complex from a real as c99 does, so `1 - 0j` keeps the sign of its
+    // imaginary part
+    let signed_subtraction = Command::new(&python)
+        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 14))"])
+        .status()
+        .is_ok_and(|status| status.success());
+    // each test's `actualLiteral`, and its right side's `literal`
+    let python_tests: Vec<(&str, Option<&str>, Option<bool>)> = vec![
+        ("test_int", Some("9"), Some(true)),
+        ("test_str", Some("'9'"), Some(true)),
+        ("test_dict", Some("{'a': [1, 2], 'b': None}"), Some(true)),
+        ("test_list", Some("[1, 'x', 2.5]"), Some(true)),
+        (
+            "test_nested_tuples",
+            Some("((1, (2, (3,))), ())"),
+            Some(true),
+        ),
+        ("test_types", Some("[1, 1.0, True]"), Some(true)),
+        ("test_nan", None, Some(true)),
+        ("test_negative_zero", Some("[-0.0]"), Some(true)),
+        ("test_complex", Some("(1+2j)"), Some(true)),
+        // `(1-0j)` reads back as `1 - 0j`, whose imaginary part is `0.0` below python 3.14
+        (
+            "test_negative_zero_imaginary",
+            signed_subtraction.then_some("(1-0j)"),
+            Some(true),
+        ),
+        ("test_recursive", None, Some(true)),
+        ("test_int_subclass", None, Some(true)),
+        ("test_str_subclass", None, Some(true)),
+        ("test_dict_subclass", None, Some(true)),
+        // `set()` is a call, of whatever `set` names
+        ("test_frozenset", None, Some(false)),
+        ("test_set", Some("{1, 2}"), Some(true)),
+        ("test_empty_set", None, Some(true)),
+        ("test_bytes", Some(r#"b'\x00\'"'"#), Some(true)),
+        ("test_surrogate", Some(r"'\udc80'"), Some(true)),
+        ("test_backslash", Some(r"'\\udc80'"), Some(true)),
+        ("test_values", Some(values.as_str()), Some(true)),
+        ("test_too_many_values", None, Some(true)),
+        ("test_depth", Some(depth.as_str()), Some(true)),
+        ("test_too_deep", None, Some(true)),
+        ("test_length", Some(length.as_str()), Some(true)),
+        ("test_too_long", None, Some(true)),
+        ("test_digits", Some(digits.as_str()), Some(true)),
+        ("test_too_many_digits", None, Some(true)),
+        // the value as it was compared, not as the `finally` left it
+        ("test_finally", Some("[1]"), Some(true)),
+        ("test_negative", Some("1"), Some(true)),
+        ("test_tuple", Some("1"), Some(true)),
+        ("test_display", Some("1"), Some(true)),
+        ("test_name", Some("1"), Some(false)),
+        ("test_call", Some("1"), Some(false)),
+        // the right side of a pair before a chain's last is the next pair's left side too
+        ("test_chain_middle", Some("2"), None),
+        ("test_chain_middle_type", Some("'a'"), None),
+        ("test_chain_last", Some("1"), Some(true)),
+        // a set read back in another order is compared with the value itself, which a
+        // `finally` can have changed since
+        ("test_set_order", Some("{13, 5}"), Some(true)),
+        ("test_set_order_changed", None, Some(true)),
+        // each case has its own value, and one right side
+        ("test_double[1]", Some("2"), Some(true)),
+        ("test_double[2]", Some("4"), Some(true)),
+    ];
+    let by_tests: Vec<(&str, Option<&str>, Option<bool>)> = vec![
+        ("test_list", Some("[1, 'x']"), Some(true)),
+        ("test_name", Some("1"), Some(false)),
+        // the transpile wrote `Color.` in front of `Red`, and the `.by` does not write the right
+        // side as its python does
+        ("test_qualified", Some("''"), None),
+        ("test_chain_middle", Some("2"), None),
+    ];
+    let shadow_tests: Vec<(&str, Option<&str>, Option<bool>)> =
+        vec![("test_shadowed_set", Some("[1, 2, 3]"), Some(false))];
+    let expected = [
+        ("tests/test_actual.py", python_tests),
+        ("tests/test_actual_by.by", by_tests),
+        ("tests/test_shadow.py", shadow_tests),
+    ];
+    let files = [
+        "tests/test_actual.py",
+        "tests/test_actual_by.by",
+        "tests/test_shadow.py",
+        "tests/test_untouched.py",
+    ];
+
+    for args in reported_runs(&python, &files) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        for (file, tests) in &expected {
+            for (test, actual, literal) in tests {
+                let id = format!("{file}::{test}");
+                let report = test_report(&messages, &id, &stdout);
+                let comparison = &report["exception"]["comparison"];
+                assert_eq!(
+                    comparison
+                        .get("actualLiteral")
+                        .and_then(serde_json::Value::as_str),
+                    *actual,
+                    "{args:?}: {id}: {report}"
+                );
+                let written = comparison.get("rightRange");
+                assert_eq!(written.is_some(), columns, "{args:?}: {id}: {report}");
+                if let Some(written) = written {
+                    assert_eq!(
+                        written.get("literal").and_then(serde_json::Value::as_bool),
+                        *literal,
+                        "{args:?}: {id}: {report}"
+                    );
+                }
+            }
+        }
+        for test in ["test_warns_once", "test_parse_not_called"] {
+            let id = format!("tests/test_untouched.py::{test}");
+            let report = test_report(&messages, &id, &stdout);
+            assert_eq!(report["outcome"], "passed", "{args:?}: {id}: {report}");
+        }
+        let doubled = |n: u32| {
+            let id = format!("tests/test_actual.py::test_double[{n}]");
+            test_report(&messages, &id, &stdout)["exception"]["comparison"]["rightRange"].clone()
+        };
+        assert_eq!(doubled(1), doubled(2), "{args:?}: {stdout}");
+        // a str holding half a surrogate pair and one holding its escape are the same text as
+        // the standard messages write them, and two literals
+        for test in ["test_surrogate", "test_backslash"] {
+            let id = format!("tests/test_actual.py::{test}");
+            let report = test_report(&messages, &id, &stdout);
+            assert_eq!(
+                report["exception"]["comparison"]["left"], r"\udc80",
+                "{args:?}: {id}: {report}"
+            );
         }
     }
 }
@@ -7900,7 +8342,7 @@ fn run_in_place_pytest_reports_only_the_comparison_that_decided_an_assertion_in_
                 .then(|| {
                     serde_json::json!({
                         "file": "tests/test_decided.py", "line": 22, "endLine": 22,
-                        "start": 16, "end": 17,
+                        "start": 16, "end": 17, "literal": true,
                     })
                 })
                 .as_ref(),
@@ -8005,6 +8447,7 @@ def test_after():
                     .then(|| {
                         serde_json::json!({
                             "file": file, "line": line, "endLine": line, "start": 16, "end": 17,
+                            "literal": true,
                         })
                     })
                     .as_ref(),

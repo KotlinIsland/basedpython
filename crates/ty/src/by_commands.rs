@@ -3135,6 +3135,7 @@ import importlib.util
 import inspect
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
@@ -3914,8 +3915,9 @@ def _plain(name):
 class _Comparisons:
     """Puts on the report of a phase that failed in an `==` what the two sides were: as the standard
     messages write them, `by_comparison`, and, where pytest's full diff wrote them, one item a
-    line, as it wrote them, `by_compared` (see `_PrettyPrinted`), and where the right side is
-    written, `by_right_range` (see `_Sources`)."""
+    line, as it wrote them, `by_compared` (see `_PrettyPrinted`), the left side as a python
+    literal, `by_actual_literal` (see `_literal_text`), and where the right side is written,
+    `by_right_range` (see `_Sources`)."""
 
     def __init__(self):
         # each comparison an assertion failing in the phase running explained, of any operator,
@@ -3942,16 +3944,26 @@ class _Comparisons:
             frame = frame.f_back
         if frame is None:
             return None
-        # with what pytest's full diff wrote of each side, which `_PrettyPrinted` fills in, which
-        # pair of a chained comparison the two sides are, and its operator
-        record = (frame, frame.f_lineno, frame.f_lasti, left, right, {}, pair, op)
+        record = _Compared(
+            frame=frame,
+            line=frame.f_lineno,
+            lasti=frame.f_lasti,
+            left=left,
+            right=right,
+            printed={},
+            pair=pair,
+            op=op,
+            # the text of the left side of an `==` as pytest explains it, before a `finally` of
+            # the test can change it, which is read back only of the comparison reported
+            actual=_literal_text(left) if op == "==" else None,
+        )
         # an assertion explains each comparison it failed in, one call each; a
         # comparison it has explained already is the assertion failing again
         if (
             self._compared
-            and self._compared[-1][0] is frame
-            and self._compared[-1][1] == frame.f_lineno
-            and all(previous[2] != frame.f_lasti for previous in self._compared)
+            and self._compared[-1].frame is frame
+            and self._compared[-1].line == frame.f_lineno
+            and all(previous.lasti != frame.f_lasti for previous in self._compared)
         ):
             self._compared.append(record)
         else:
@@ -4008,20 +4020,33 @@ class _Comparisons:
         if (
             tb is not None
             and len(compared) == 1
-            and compared[0][0] is tb.tb_frame
-            and compared[0][1] == tb.tb_lineno
-            and compared[0][7] == "=="
+            and compared[0].frame is tb.tb_frame
+            and compared[0].line == tb.tb_lineno
+            and compared[0].op == "=="
         ):
-            frame, _, lasti, left, right, printed, pair, _ = compared[0]
+            record = compared[0]
+            printed = record.printed
             full = None
             if "left" in printed and "right" in printed:
                 full = _by_teamcity.shown(printed["left"], printed["right"])
             return {
-                "by_comparison": _by_teamcity.shown(left, right),
+                "by_comparison": _by_teamcity.shown(record.left, record.right),
                 "by_compared": full,
-                "by_right_range": self._sources.right_range(item, frame, lasti, pair),
+                "by_actual_literal": _actual_literal(record.left, record.actual),
+                "by_right_range": self._sources.right_range(
+                    item, record.frame, record.lasti, record.pair
+                ),
             }
         return None
+
+
+# what `_Comparisons` records of a comparison an assertion explained: the assertion's frame, the
+# line and instruction it was explained at, its two sides, what pytest's full diff wrote of each,
+# which `_PrettyPrinted` fills in, which pair of a chained comparison the two sides are, its
+# operator, and the text of the left side of an `==` as a literal (see `_literal_text`)
+_Compared = collections.namedtuple(
+    "_Compared", ("frame", "line", "lasti", "left", "right", "printed", "pair", "op", "actual")
+)
 
 
 class _PrettyPrinted:
@@ -4067,8 +4092,8 @@ class _PrettyPrinted:
             for name, own in owns.items():
                 setattr(PrettyPrinter, name, own)
             compared = self._comparisons._compared
-            if compared and compared[-1][3] is left and compared[-1][4] is right:
-                compared[-1][5].update(printed)
+            if compared and compared[-1].left is left and compared[-1].right is right:
+                compared[-1].printed.update(printed)
 
 
 # what reporting a test lets through of what it raises, which stops the run as it would anywhere
@@ -4134,8 +4159,9 @@ _SOURCES_KEPT = 8
 class _Sources:
     """Where the right side of the `==` an assertion failed in is written, for an IDE to write the
     actual value over: in the file the assertion is in, the `.by` of a `.by` module, as `(path,
-    line, end_line, start, end)`, its 1-based first and last lines and the utf-16 columns it starts
-    at on the first and ends before on the last, from 0.
+    line, end_line, start, end, literal)`, its 1-based first and last lines, the utf-16 columns it
+    starts at on the first and ends before on the last, from 0, and whether it is a literal (see
+    `_literal_node`), `None` where that is not told, as of a pair before a chain's last.
 
     It is told only where it can be told exactly, of an assertion `assert <left> == <right>`, or of
     a chained comparison whose pair pytest explains is an `==`, in the file of the test's own
@@ -4197,6 +4223,9 @@ class _Sources:
         if any(type(node) is _NAMED for node in _walk(right)):
             return None
         span = (right.lineno, right.end_lineno, right.col_offset, right.end_col_offset)
+        # the right side of a pair before a chain's last is the left side of the next pair too,
+        # which writing over it would change as well: whether it is a literal is not told
+        literal = _literal_node(right) if index == len(ops) - 1 else None
         if by_span is not None:
             # from the end of the left side to the end of the assertion's last line, the text is
             # the author's, one run of the `.by` to the end of a line of it, but for where a name
@@ -4207,10 +4236,15 @@ class _Sources:
             after = by_span(left.end_lineno, last, left.end_col_offset, len(lines[last - 1]))
             if after is None or after[3] != len(by_lines[after[1] - 1]):
                 return None
-            span = by_span(*span)
-            if span is None:
+            by = by_span(*span)
+            if by is None:
                 return None
-            lines = by_lines
+            # the right side is the literal its node is in the `.by` where the `.by` writes it as
+            # the transpile does, which it does not where the transpile wrote a qualifier in front
+            # of a name of it
+            if _span_bytes(lines, *span) != _span_bytes(by_lines, *by):
+                literal = None
+            span, lines = by, by_lines
         line, end_line, start, end = span
         return (
             path,
@@ -4218,6 +4252,7 @@ class _Sources:
             end_line,
             _utf16_column(lines[line - 1], start),
             _utf16_column(lines[end_line - 1], end),
+            literal,
         )
 
     def _compile(self, path, config):
@@ -4308,6 +4343,216 @@ def _code_objects(code):
 def _utf16_column(line, column):
     # the column in utf-16 code units of the byte `column` of the utf-8 `line`
     return len(line[:column].decode("utf-8").encode("utf-16-le")) // 2
+
+
+def _span_bytes(lines, line, end_line, start, end):
+    # the bytes of `lines` from the byte `start` of the 1-based `line` to before the byte `end` of
+    # `end_line`, each line ended by a `\n`
+    if line == end_line:
+        return lines[line - 1][start:end]
+    inner = lines[line : end_line - 1]
+    return b"\n".join([lines[line - 1][start:], *inner, lines[end_line - 1][:end]])
+
+
+# what a literal is read with, bound as the plugin is loaded, as the test's patches are in place
+# while it is read, and the text of one is parsed by `_compile_source`, never `ast.parse`. the
+# types a value `_literal_text` writes is made of are these, each exactly, not a subclass, which
+# can write and compare itself its own way: their `repr` calls no code of the test's, and neither
+# does telling them by `is`, where `in` would ask a metaclass's `__eq__`. a frozenset is none of
+# them, as `ast.literal_eval` reads no text of one
+_repr, _type, _len, _zip = repr, type, len, zip
+_literal_eval, _copysign = ast.literal_eval, math.copysign
+_ONLY_AST, _CALL, _NAME = ast.PyCF_ONLY_AST, ast.Call, ast.Name
+_INT, _FLOAT, _COMPLEX, _STR, _BYTES = int, float, complex, str, bytes
+_BOOL, _NONE = bool, type(None)
+_TUPLE, _LIST, _DICT, _SET = tuple, list, dict, set
+
+
+def _literal_node(node):
+    """Whether the node `node` is literal text: one holding no call or name, which
+    `ast.literal_eval` takes, reading it calling no code of the test's. `False` where it holds one,
+    as `set()` does, which `ast.literal_eval` takes whatever `set` names, and where
+    `ast.literal_eval` refuses it, with the `ValueError` or `TypeError` it refuses one with, as
+    `{[]}`, and `None` where reading it raised anything else but what `_STOPPING` names."""
+    for each in _walk(node):
+        if _type(each) is _CALL or _type(each) is _NAME:
+            return False
+    try:
+        _literal_eval(node)
+    except _STOPPING:
+        raise
+    except (ValueError, TypeError):
+        return False
+    except BaseException:
+        return None
+    return True
+
+
+# how far `_literal_text` reads a value: how deeply its containers nest, how many values they
+# hold in all, and how many characters its text has, past which it writes none
+_LITERAL_DEPTH = 100
+_LITERAL_VALUES = 10_000
+_LITERAL_LENGTH = 100_000
+# the most digits of an int `_literal_text` writes, as many as python writes of one by default,
+# which a python before 3.11 writes in a time that grows as the square of them, and the bits of
+# the largest int that has no more: one below a power of ten's, which no power of two is
+_LITERAL_DIGITS = 4300
+_LITERAL_INT_BITS = (10**_LITERAL_DIGITS).bit_length() - 1
+
+
+def _literal_text(value):
+    """The text of `value` as a python literal on one line, as `_actual_literal` reads it back, or
+    `None`. It is told of a value made of `int`, `float`, `complex`, `str`, `bytes`, `bool` and
+    `None` alone, and tuples, lists, dicts and sets of them, each of that very type, within the
+    bounds of `_LITERAL_DEPTH`, `_LITERAL_VALUES`, `_LITERAL_DIGITS` and `_LITERAL_LENGTH`: its
+    `repr`. It is `None` of any other, as of a list that holds itself and of a subclass of `int`,
+    and where telling it raised anything but what `_STOPPING` names. Only the walk of the value and
+    its `repr` are taken here, as pytest explains each comparison it fails, those a test catches
+    too."""
+    try:
+        if not _literal_within_bounds(value):
+            return None
+        text = _repr(value)
+        if _len(text) > _LITERAL_LENGTH or text.splitlines() != [text]:
+            return None
+        return text
+    except _STOPPING:
+        raise
+    except BaseException:
+        return None
+
+
+def _actual_literal(value, text):
+    """The text `_literal_text` wrote of `value` as pytest explained it, `text`, where
+    `ast.literal_eval` reads it back as the very value it was written of, for an IDE to write the
+    actual value of a failed `==` over its right side, and `None` otherwise, as of `nan`, of
+    `(1-0j)`, which reads back as `1 - 0j`, whose imaginary part is `0.0`, of a value holding an
+    empty set, whose text `set()` is a call, and where telling it raised anything but what
+    `_STOPPING` names. It is told once, of the comparison reported, as `ast.literal_eval` takes
+    time that `_literal_text` does not.
+
+    The value read back is the one written where it is of the types `_literal_text` writes alone,
+    and `repr` writes it as `text`: of those types `repr` writes no two values as one text, but
+    the same set in two orders. A `float` is written as the shortest text `float` reads back as
+    it, its sign with it, `-0.0` of the negative zero; a `complex` as its two parts are, each as a
+    `float` but `1` of `1.0`, the real part left out only where it is the positive zero, which
+    `complex` reads back part by part; a `nan` or an infinity as a name, which `ast.literal_eval`
+    refuses, so that neither is in a value it reads back. An `int`, a `str` and a `bytes` is
+    written as the literal of it, a `bool` and `None` as their names, and a container with the
+    text of each item between delimiters, which the text of no item holds outside its quotes and
+    brackets, and the text of each is the text of its own type alone: `True` not `1`, `1.0` not
+    `1`, `(1+2j)` not `(1, 2j)`.
+
+    A set read back can iterate in another order than the one written, and is then compared with
+    `value` itself, type by type and item by item (see `_same_literal`), where `value` still
+    writes as `text`, which a value a `finally` of the test changed since does not.
+
+    The text is parsed by `compile` held from before the run, so a test that patches `ast.parse`
+    or `compile` is told as one that does not, and parsing the `repr` of these types warns of
+    nothing."""
+    if text is None:
+        return None
+    try:
+        tree = _compile_source(text, "<actual>", "eval", _ONLY_AST, dont_inherit=True)
+        # `set()`, the text of an empty set, calls whatever `set` names where it is written
+        for each in _walk(tree):
+            if _type(each) is _CALL or _type(each) is _NAME:
+                return None
+        read = _literal_eval(tree)
+        if not _literal_within_bounds(read):
+            return None
+        if _repr(read) == text:
+            return text
+        if _literal_text(value) == text and _same_literal(value, read):
+            return text
+        return None
+    except _STOPPING:
+        raise
+    except BaseException:
+        return None
+
+
+def _same_literal(value, read):
+    # whether `read`, what `ast.literal_eval` read back of the text of `value`, is `value`: of the
+    # same types throughout, holding the same, which `==` does not tell alone, as `1 == 1.0 ==
+    # True` and `0.0 == -0.0`
+    pending = [(value, read)]
+    while pending:
+        written, back = pending.pop()
+        kind = _type(written)
+        if _type(back) is not kind:
+            return False
+        if kind is _FLOAT:
+            if not _same_float(written, back):
+                return False
+        elif kind is _COMPLEX:
+            if not (_same_float(written.real, back.real) and _same_float(written.imag, back.imag)):
+                return False
+        elif kind is _TUPLE or kind is _LIST:
+            if _len(written) != _len(back):
+                return False
+            pending.extend(_zip(written, back))
+        elif kind is _DICT:
+            # `ast.literal_eval` makes a dict in the order its text writes it, that of `value`
+            if _len(written) != _len(back):
+                return False
+            for (key, item), (back_key, back_item) in _zip(written.items(), back.items()):
+                pending.append((key, back_key))
+                pending.append((item, back_item))
+        elif kind is _SET:
+            # a set holds one of the values equal to each other, in any order
+            if _len(written) != _len(back):
+                return False
+            held = {each: each for each in back}
+            for each in written:
+                if each not in held:
+                    return False
+                pending.append((each, held[each]))
+        elif written != back:
+            return False
+    return True
+
+
+def _same_float(written, back):
+    # `nan` is equal to none, and `-0.0` is equal to `0.0`
+    return written == back and _copysign(1.0, written) == _copysign(1.0, back)
+
+
+def _literal_within_bounds(value):
+    # whether `value` is made of the types `_literal_text` writes alone, within its bounds, read
+    # without recursing: a container that holds itself is past them. each value is counted as the
+    # container holding it is read, and the length of each as it is read, no more than the
+    # characters its text has
+    values, length = 1, 0
+    pending = [(value, 1)]
+    while pending:
+        each, depth = pending.pop()
+        kind = _type(each)
+        if kind is _STR or kind is _BYTES:
+            length += _len(each)
+        elif kind is _INT:
+            bits = each.bit_length()
+            if bits > _LITERAL_INT_BITS:
+                return False
+            length += bits // 4
+        elif kind is _FLOAT or kind is _COMPLEX or kind is _BOOL or kind is _NONE:
+            length += 1
+        elif kind is _TUPLE or kind is _LIST or kind is _SET or kind is _DICT:
+            length += 2
+            values += _len(each) * (2 if kind is _DICT else 1)
+            if depth > _LITERAL_DEPTH or values > _LITERAL_VALUES:
+                return False
+            if kind is _DICT:
+                for key, item in each.items():
+                    pending.append((key, depth + 1))
+                    pending.append((item, depth + 1))
+            else:
+                pending.extend((item, depth + 1) for item in each)
+        else:
+            return False
+        if length > _LITERAL_LENGTH:
+            return False
+    return True
 
 
 class _StrictXPasses:
@@ -5636,9 +5881,12 @@ class _TeamCity:
             if standard is not None:
                 left, right = self._comparisons.of(decided, item, "by_compared") or standard
                 comparison = {"op": "==", "left": left, "right": right}
+                actual = self._comparisons.of(decided, item, "by_actual_literal")
+                if actual is not None:
+                    comparison["actualLiteral"] = actual
                 written = self._comparisons.of(decided, item, "by_right_range")
                 if written is not None:
-                    path, line, end_line, start, end = written
+                    path, line, end_line, start, end, literal = written
                     comparison["rightRange"] = {
                         "file": located(path, line)["file"],
                         "line": line,
@@ -5646,6 +5894,8 @@ class _TeamCity:
                         "start": start,
                         "end": end,
                     }
+                    if literal is not None:
+                        comparison["rightRange"]["literal"] = literal
                 exception = {**exception, "comparison": comparison}
             exception = _with_frames(exception, frame)
         data = {
@@ -9238,8 +9488,9 @@ def file_signature(path):
 
 
 def is_transpile(path):
-    """Whether `path` is the transpile of a `.by` module, which python runs as a module of its own
-    out of a staged tree rather than at the `.by`."""
+    """Whether `path` is the transpile of a `.by` module, at which python runs the module when it
+    is compiled where it is rather than at the `.by`, as one whose `.by` changed since it was
+    transpiled is."""
     return _realpath(path) in _BY_MAP
 
 

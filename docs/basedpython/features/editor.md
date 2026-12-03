@@ -1860,9 +1860,10 @@ there as they would anywhere else in pytest:
  "paramReprs": {"n": "3", "sq": "10"},
  "exception": {"type": "AssertionError", "message": "assert (3 * 3) == 10",
                "explanation": ["assert (3 * 3) == 10"],
-               "comparison": {"op": "==", "left": "9", "right": "10",
+               "comparison": {"op": "==", "left": "9", "right": "10", "actualLiteral": "9",
                               "rightRange": {"file": "tests/test_square.py", "line": 7,
-                                             "endLine": 7, "start": 20, "end": 22}}},
+                                             "endLine": 7, "start": 20, "end": 22,
+                                             "literal": false}}},
  "causes": [],
  "frames": [{"file": "tests/test_square.py", "line": 7, "function": "test_square",
              "library": false, "test": true, "args": {"n": "3", "sq": "10"}, "locals": {}}],
@@ -1907,22 +1908,46 @@ there as they would anywhere else in pytest:
     expected where its `testFailed` would have: the two sides of the `==`
     as pytest's full diff wrote them, one item a line, so a line diff of them is a diff of
     their items, where pytest wrote one, with `-v` or on CI, and otherwise as `actual` and
-    `expected` are. `rightRange` is where the right side of that `==` is written, for an IDE
-    to write the actual value over it: `file`, named as a frame's is, the `.by` of a `.by`
-    test, `line` and `endLine`, the 1-based lines it starts and ends on, and `start` and
-    `end`, the columns it starts at on `line` and ends before on `endLine`, counted from 0 in
-    utf-16 code units, as an editor counts them. it is whatever the right side is, a literal,
-    a name or a call, and of a chained comparison it is the right side of the pair that
-    failed, `2` of `assert 1 == 1 == 2`. it is there only where it can be told exactly, and
-    left out otherwise: of an assertion that is not `assert <left> == <right>` in the file of
-    the test's own function, as one in a helper of another module, of a right side holding a
-    `:=`, whose name writing over it would leave unbound, of a file whose code has changed
+    `expected` are. they are text, not python: `9` is the int and the str alike, and a str
+    holding half a surrogate pair, `"\udc80"`, is written with the escape `\udc80` in its
+    place, as a str holding that backslash is. `actualLiteral` is the left side, the actual
+    value, exactly: a python literal on one line that reads back as that very value, for an
+    IDE to write over `rightRange`, `9` of the int and `'9'` of the str, and `'\udc80'` of
+    the one str and `'\\udc80'` of the other. it is the value as pytest explained the failure,
+    before a `finally` of the test could change it. it is sent only of a value made of `int`,
+    `float`, `complex`, `str`, `bytes`, `bool` and `None`, and tuples, lists, dicts and sets of
+    them, each of that very type rather than a subclass, whose `repr` `ast.literal_eval` reads
+    back as a value of the same types holding the same, as it reads `-0.0`, `(1+2j)` and
+    `{1, 2}`. it is left out otherwise: of `nan` and `inf`, of a list holding itself, of a
+    frozenset, of an empty set, whose text `set()` is a call of whatever `set` names where it
+    is written, of a subclass, as of `int`, `str` or `dict`, which can write and compare itself
+    its own way, of a value whose containers nest more than 100 deep, or that is made of more
+    than 10,000 values, each container, key and item counted, of an int of more than 4300
+    digits, and of a value whose literal is longer than 100,000 characters.
+    `rightRange` is where the right side of that `==` is written, for an IDE to write the
+    actual value over it: `file`, named as a frame's is, the `.by` of a `.by` test, `line` and
+    `endLine`, the 1-based lines it starts and ends on, and `start` and `end`, the columns it
+    starts at on `line` and ends before on `endLine`, counted from 0 in utf-16 code units, as
+    an editor counts them, and `literal`, whether the right side is a literal, text holding no
+    name or call that `ast.literal_eval` reads, as `5`, `-1`, `(1,)`, `"a"` and
+    `{"a": [1, 2]}` are, and a name or a call, as `expected`, `int("5")` and `set()`, is not.
+    it is whatever the right side is, a literal, a name or a call, and of a chained comparison
+    it is the right side of the pair that failed, `2` of `assert 1 == 1 == 2`. `literal` is
+    left out of a pair before the chain's last, whose right side is the next pair's left side
+    too, which writing over it would change as well: `1` of `assert a == 1 == b` failing at
+    `a == 1`. it is there only where it can be told exactly,
+    and left out otherwise: of an assertion that is not `assert <left> == <right>` in the file
+    of the test's own function, as one in a helper of another module, of a right side holding
+    a `:=`, whose name writing over it would leave unbound, of a file whose code has changed
     since it was imported, and of a `.by` assertion any of the text of which, from the end of
     the left side to the end of the assertion's last line, the transpile wrote rather than
     copied from the `.by`, as `(x ?? 1)` on the right of `assert 1 == (x ?? 1)`, or in a
     `.by` that starts with a byte order mark or ends a line with a `\r` alone. a file saved
     since it was imported keeps it where its code is what ran, as when only a comment
-    changed, and it is then where the right side is in the file as it is now
+    changed, and it is then where the right side is in the file as it is now. of a `.by`
+    test, `literal` is told of the python the right side was transpiled to, and is left out
+    where the `.by` writes it otherwise, as where the transpile wrote the type of an enum in
+    front of a member the `.by` names alone, `Color.Red` of `Red` in `paint(Red)`
 - `members`, in `exception` and in each entry of `causes`, of an exception group: pytest
     writes a group as python writes it, and these are the members python's text of it
     writes, in its order, each with its `type`, its `message`, what the text's line of it
