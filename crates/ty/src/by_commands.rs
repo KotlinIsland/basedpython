@@ -2985,6 +2985,7 @@ import codecs
 import collections
 import os
 import pprint
+import re
 
 import _by_runner
 
@@ -3040,17 +3041,27 @@ class Ids:
 
 
 def message(kind, **attributes):
-    """The line of a service message, without the attributes that are `None`. What its output has
-    no character for is written as a service message writes it by the `by_teamcity` error handler."""
+    """The line of a service message, without the attributes that are `None`. Each attribute is
+    escaped as `_escape` escapes it, so the line holds no control character but a tab, and no half
+    of a surrogate pair, and it is written as `written` writes it."""
     text = "".join(
         f" {key}='{_escape(value)}'" for key, value in attributes.items() if value is not None
     )
     return f"##teamcity[{kind}{text}]\n"
 
 
+# what is escaped as teamcity's `|0xNNNN` of a utf-16 code unit: every control character below
+# 0x20 but three, a tab, which the reader's parser takes as it is, and which no reader ends a line
+# at, and a line feed and a carriage return, which teamcity escapes its own way. python's
+# `splitlines` ends a line at 0x0b, 0x0c and 0x1c to 0x1e, and a nul ends a c string. and every
+# surrogate, which no encoding of unicode has a character for, so that it is sent the one way
+# whatever the output's encoding and error handler are
+_UNITS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]")
+
+
 def _escape(value):
     # https://www.jetbrains.com/help/teamcity/service-messages.html#Escaped+Values
-    return (
+    value = (
         value.replace("|", "||")
         .replace("'", "|'")
         .replace("\n", "|n")
@@ -3061,6 +3072,41 @@ def _escape(value):
         .replace("\u2028", "|l")
         .replace("\u2029", "|p")
     )
+    return _UNITS.sub(_unit, value) if _holds_units(value) else value
+
+
+# the bytes of the control characters `_UNITS` escapes, which utf-8 writes of them alone
+_CONTROL_BYTES = bytes([*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20)])
+
+
+def _holds_units(value):
+    # whether `value` holds what `_UNITS` escapes, which few values do, told several times faster
+    # than a search by `_UNITS` tells it, on the text of a test's output that runs to megabytes
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        # a surrogate
+        return True
+    return len(encoded.translate(None, _CONTROL_BYTES)) != len(encoded)
+
+
+def _unit(match):
+    return f"|0x{ord(match.group()):04x}"
+
+
+def written(text, stream):
+    """`text`, a line `message` made, as it is written to `stream`: as it is where the stream
+    encodes it as utf-8, or writes text rather than bytes, and otherwise in ascii, with every
+    other character as teamcity's `|0x` escape of its utf-16, which a reader reads back in any
+    encoding that writes ascii as ascii, as latin-1 and cp1252 do, and no other, as utf-16."""
+    encoding = getattr(stream, "encoding", None)
+    if not isinstance(encoding, str):
+        return text
+    try:
+        utf8 = codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        utf8 = False
+    return text if utf8 else text.encode("ascii", "by_teamcity").decode("ascii")
 
 
 def shown(left, right, pformat=pprint.pformat):
@@ -3069,12 +3115,8 @@ def shown(left, right, pformat=pprint.pformat):
     try:
         if not (isinstance(left, str) and isinstance(right, str)):
             left, right = pformat(left), pformat(right)
-        # a subclass of `str` writes itself its own way, and no more than half a surrogate pair
-        # can be sent by a pytest-xdist worker
-        return tuple(
-            str.__str__(side).encode("utf-8", "backslashreplace").decode()
-            for side in (left, right)
-        )
+        # a subclass of `str` writes itself its own way
+        return tuple(str.__str__(side) for side in (left, right))
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:
@@ -5676,26 +5718,145 @@ class _Described:
     @pytest.hookimpl(wrapper=True)
     def pytest_report_to_serializable(self, config, report):
         # pytest's explanation of a comparison writes each side's text as it is, half a surrogate
-        # pair among it, and a pytest-xdist worker cannot send that
-        return _sendable((yield))
+        # pair among it, and a pytest-xdist worker cannot send that: it is sent with backslashes
+        # in its place, as what reads the report as it is sent reads it, and as it was beside it,
+        # which the pytest that started the worker reads back
+        unsendable = []
+        data = _sendable((yield), None, unsendable)
+        # a report that has an attribute of that name, which `setattr` alone can give it, is sent
+        # with backslashes alone
+        if unsendable and isinstance(data, dict) and _UNSENDABLE not in data:
+            data[_UNSENDABLE] = unsendable
+        return data
 
 
-def _sendable(value):
-    """`value`, a report as a pytest-xdist worker sends it, with every string utf-8 cannot encode
-    written with backslashes where it cannot."""
+# the key of a report a pytest-xdist worker sends under which are the strings it could not send as
+# they were, as `_sendable` puts them: no attribute a report is given by its name is called so
+_UNSENDABLE = "by:unsendable"
+
+
+def _sendable(value, at, unsendable):
+    """`value`, of a report as a pytest-xdist worker sends it, with every string utf-8 cannot encode
+    written with backslashes where it cannot. `at` is where `value` is in the report, `None` for the
+    report and otherwise `(<where its container is>, <step>)`, and each string written so is put in
+    `unsendable` as `[<steps>, <its utf-8 read as latin-1>]`, a lone surrogate as python's
+    `surrogatepass` encodes it, which `_sent_back` reads back. A step is `[0, <index or key>]` into
+    an item of a list or a tuple or into the value of a key, and `[1, <key as sent>]` into a key."""
     if isinstance(value, str):
         try:
             value.encode("utf-8")
         except UnicodeEncodeError:
+            original = value.encode("utf-8", "surrogatepass").decode("latin-1")
+            unsendable.append([_steps(at), original])
             return value.encode("utf-8", "backslashreplace").decode()
         return value
     if isinstance(value, dict):
-        return {_sendable(key): _sendable(item) for key, item in value.items()}
+        sent = {}
+        for key, item in value.items():
+            in_key = []
+            key_sent = _sendable(key, None, in_key)
+            unsendable.extend(
+                [[*_steps(at), [1, key_sent], *steps], original] for steps, original in in_key
+            )
+            sent[key_sent] = _sendable(item, (at, [0, key_sent]), unsendable)
+        return sent
     if isinstance(value, list):
-        return [_sendable(item) for item in value]
+        return [_sendable(item, (at, [0, index]), unsendable) for index, item in enumerate(value)]
     if isinstance(value, tuple):
-        return tuple(_sendable(item) for item in value)
+        return tuple(
+            _sendable(item, (at, [0, index]), unsendable) for index, item in enumerate(value)
+        )
     return value
+
+
+def _steps(at):
+    # the steps to where `at` is, as `_sendable` writes them
+    steps = []
+    while at is not None:
+        at, step = at
+        steps.append(step)
+    return steps[::-1]
+
+
+def _sent_back(value, unsendable):
+    """`value`, a report a pytest-xdist worker sent, with each string `_sendable` wrote with
+    backslashes as it was, `unsendable` saying which, or `None` where `unsendable` is not what
+    `_sendable` writes of `value`: a list of `[<steps>, <original>]`, as `_sendable` writes them,
+    each at a place of its own, which holds the original, a string utf-8 cannot encode, written
+    with backslashes."""
+    if type(unsendable) is not list:
+        return None
+    changes = {}
+    for entry in unsendable:
+        if type(entry) is not list or len(entry) != 2:
+            return None
+        steps, original = entry
+        if type(steps) is not list or not steps or type(original) is not str:
+            return None
+        try:
+            original = original.encode("latin-1").decode("utf-8", "surrogatepass")
+        except UnicodeError:
+            return None
+        if _encodes(original):
+            return None
+        node = changes
+        for at, step in enumerate(steps):
+            if type(step) is not list or len(step) != 2 or step[0] not in (0, 1):
+                return None
+            if type(step[0]) is not int or type(node) is not dict:
+                return None
+            try:
+                step = (step[0], step[1])
+                if at < len(steps) - 1:
+                    node = node.setdefault(step, {})
+                elif step in node:
+                    return None
+                else:
+                    node[step] = original
+            except TypeError:
+                # a key no dict can have
+                return None
+    put_back = []
+    try:
+        value = _changed_back(value, changes, put_back)
+    except ValueError:
+        return None
+    return value if len(put_back) == len(unsendable) else None
+
+
+def _encodes(text):
+    # whether utf-8 can encode `text`
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _changed_back(value, changes, put_back):
+    # `value` with what `changes` says of it and what it holds read back, each string put back in
+    # `put_back`, and a `ValueError` where a place does not hold what `_sendable` wrote there
+    if changes is None:
+        return value
+    if isinstance(changes, str):
+        if type(value) is not str or value != changes.encode("utf-8", "backslashreplace").decode():
+            raise ValueError(value)
+        put_back.append(changes)
+        return changes
+    if type(value) is dict:
+        return {
+            _changed_back(key, changes.get((1, key)), put_back): _changed_back(
+                item, changes.get((0, key)), put_back
+            )
+            for key, item in value.items()
+        }
+    if type(value) is list or type(value) is tuple:
+        items = [
+            _changed_back(item, changes.get((0, index)), put_back)
+            for index, item in enumerate(value)
+        ]
+        return items if type(value) is list else tuple(items)
+    raise ValueError(value)
 
 
 class _TeamCity:
@@ -5785,10 +5946,29 @@ class _TeamCity:
                 terminal.line()
                 terminal.flush()
         try:
-            sys.stdout.write(text)
+            sys.stdout.write(_by_teamcity.written(text, sys.stdout))
         except UnicodeEncodeError:
+            # a stream that encodes as it does not say it does
             sys.stdout.write(text.encode("ascii", "by_teamcity").decode("ascii"))
         sys.stdout.flush()
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_report_from_serializable(self, config, data):
+        # a report of a pytest-xdist worker holds each string as the test made it, as it would
+        # without workers
+        if isinstance(data, dict) and _UNSENDABLE in data:
+            sent = {key: value for key, value in data.items() if key != _UNSENDABLE}
+            try:
+                sent_back = _sent_back(sent, data[_UNSENDABLE])
+            except _STOPPING:
+                raise
+            except BaseException:
+                sent_back = None
+            # what is not the record `_sendable` writes is left as it was sent, the key among it
+            if isinstance(sent_back, dict):
+                data.clear()
+                data.update(sent_back)
+        return (yield)
 
     def pytest_sessionstart(self, session):
         self._taken = _by_teamcity.taken()

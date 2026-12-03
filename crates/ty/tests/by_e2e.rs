@@ -6798,6 +6798,288 @@ fn run_in_place_pytest_reports_teamcity_messages() {
     );
 }
 
+/// a python str literal holding what a teamcity attribute escapes, every half of a surrogate pair
+/// and the control characters among it
+const ESCAPED_TEXT: &str = r#""nul\x00 tab\t lf\n cr\r lo\udc80 hi\ud800 top\udcff astral\U0001F600 bar| q' [o] nel\x85 ls\u2028 ps\u2029 nbsp\xa0 vt\x0b esc\x1b del\x7f e\xe9""#;
+
+/// checks the messages a run of `tests/test_text.py` wrote to its standard input, and what its
+/// tests printed where its first argument is `captured`, `S` being
+/// `ESCAPED_TEXT` and `L` the halves of a surrogate pair in it that python's `surrogateescape`
+/// writes as a byte, alone: that each is utf-8 holding no control character but a tab, and that what the
+/// tests sent reads back as it was, each attribute read as the teamcity parser of the IDE reads it,
+/// into utf-16 code units, as a java string holds it
+const TEAMCITY_READER: &str = r###"
+import ast, json, sys
+
+S = TEXT
+T = "".join(c for c in S if not 0xD800 <= ord(c) < 0xE000)
+L = "".join(c for c in S if 0xDC80 <= ord(c) < 0xDD00)
+BIG = T * 20_000
+CAPTURED = sys.argv[1] == "captured"
+ESCAPED = {"n": "\n", "r": "\r", "x": "\x85", "l": "\u2028", "p": "\u2029"}
+
+
+def units(text):
+    return text.encode("utf-16-le", "surrogatepass")
+
+
+def read(line):
+    kind, _, rest = line[len("##teamcity["):-1].partition(" ")
+    attributes = {}
+    at = rest.find("='")
+    while at >= 0:
+        name, at = rest[:at].split()[-1], at + 2
+        value = bytearray()
+        while rest[at] != "'":
+            if rest[at] == "|":
+                escaped = rest[at + 1]
+                if escaped == "0" and rest[at + 2] == "x":
+                    value += int(rest[at + 3 : at + 7], 16).to_bytes(2, "little")
+                    at += 7
+                    continue
+                value += units(ESCAPED.get(escaped, escaped))
+                at += 2
+                continue
+            value += units(rest[at])
+            at += 1
+        attributes[name] = bytes(value).decode("utf-16-le", "surrogatepass")
+        rest = rest[at + 1 :]
+        at = rest.find("='")
+    return kind, attributes
+
+
+failures, messages = [], []
+for line in sys.stdin.buffer.read().split(b"\n"):
+    if not line.startswith(b"##teamcity["):
+        continue
+    controls = sorted({byte for byte in line if byte < 0x20 and byte != 0x09 and byte != 0x0d})
+    if controls or line.rstrip(b"\r").count(b"\r"):
+        failures.append(f"control characters {controls}: {line!r}")
+    try:
+        messages.append(read(line.rstrip(b"\r").decode("utf-8")))
+    except UnicodeDecodeError as error:
+        failures.append(f"{error}: {line!r}")
+
+
+def of(kind, test):
+    for each, attributes in messages:
+        if each == kind and attributes.get("nodeId") == "tests/test_text.py::" + test:
+            return attributes
+    failures.append(f"no {kind} of {test}")
+    return {}
+
+
+def report(test):
+    return json.loads(of("byTestReport", test).get("data", "null")) or {}
+
+
+for name, sent, expected in [
+    ("raised", of("testFailed", "test_raise").get("message"), "ValueError: " + S),
+    ("raised in json", report("test_raise").get("exception", {}).get("message"), S),
+    ("low halves", of("testFailed", "test_low").get("message"), "ValueError: " + L),
+    ("actual", of("testFailed", "test_equal").get("actual"), S),
+    ("expected", of("testFailed", "test_equal").get("expected"), "x"),
+    ("left", report("test_equal").get("exception", {}).get("comparison", {}).get("left"), S),
+    ("actual literal", ast.literal_eval(report("test_equal").get("exception", {}).get("comparison", {}).get("actualLiteral", "None")), S),
+    *(
+        [
+            ("printed", of("testStdOut", "test_print").get("out"), T + "\n"),
+            ("printed at length", of("testStdOut", "test_large").get("out"), BIG + "\n"),
+        ]
+        if CAPTURED
+        else []
+    ),
+]:
+    if sent != expected:
+        failures.append(f"{name}: {sent!r} is not {expected!r}")
+print("\n".join(failures))
+sys.exit(bool(failures))
+"###;
+
+/// every teamcity message is utf-8 whatever python's output encodes as, and whatever its error
+/// handler, and holds no control character but a tab: each half of a surrogate pair and each other
+/// control character below 0x20 is teamcity's `|0x` escape of it, an output that is not utf-8 is
+/// written in ascii, every other character escaped so, and a pytest-xdist worker sends the text a
+/// test made as it was, so each attribute reads back as that very text
+#[test]
+fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("tests/test_text.py"),
+        format!(
+            "S = {ESCAPED_TEXT}\nT = \"\".join(c for c in S if not 0xD800 <= ord(c) < 0xE000)\n\
+             L = \"\".join(c for c in S if 0xDC80 <= ord(c) < 0xDD00)\n\n\n\
+             def test_raise():\n    raise ValueError(S)\n\n\n\
+             def test_low():\n    raise ValueError(L)\n\n\n\
+             def test_equal():\n    assert S == \"x\"\n\n\n\
+             def test_print():\n    print(T)\n    assert False\n\n\n\
+             def test_large():\n    print(T * 20_000)\n    assert False\n"
+        ),
+    )
+    .unwrap();
+    let reader = TEAMCITY_READER.replace("TEXT", ESCAPED_TEXT);
+
+    // python's output in a c locale is utf-8, its error handler `surrogateescape`
+    for (variable, value) in [
+        ("LANG", "C"),
+        ("PYTHONIOENCODING", "utf-8"),
+        ("PYTHONIOENCODING", "latin-1"),
+    ] {
+        let mut runs = reported_runs(&python, &["tests/test_text.py"]);
+        // what a test writes with `-s` is the run's, and is in no message
+        runs.push(vec!["-p", "no:cacheprovider", "-s", "tests/test_text.py"]);
+        for args in runs {
+            let output = in_place(dir.path(), cache.path())
+                .env_remove("LC_ALL")
+                .env_remove("LC_CTYPE")
+                .env_remove("LANG")
+                .env_remove("PYTHONIOENCODING")
+                .env_remove("PYTHONUTF8")
+                .env(EnvVars::BY_TEST_REPORTER, "teamcity")
+                .env(variable, value)
+                .args(["--python", &python, "pytest"])
+                .args(&args)
+                .output()
+                .expect("failed to spawn by");
+            let stdout = output_text(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{variable}={value} {args:?}: {stdout}"
+            );
+            let captured = if args.contains(&"-s") {
+                "uncaptured"
+            } else {
+                "captured"
+            };
+            let mut read = Command::new(&python)
+                .args(["-c", &reader, captured])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("python runs");
+            read.stdin
+                .take()
+                .expect("stdin")
+                .write_all(&output.stdout)
+                .unwrap();
+            let checked = read.wait_with_output().expect("python runs");
+            assert!(
+                checked.status.success(),
+                "{variable}={value} {args:?}: {}{}\n{stdout}",
+                output_text(&checked.stdout),
+                output_text(&checked.stderr)
+            );
+        }
+    }
+}
+
+/// what a pytest-xdist worker sends with a report to put back the strings it could not send as
+/// they were is in no attribute of the report, and a report's own attribute, whatever it holds,
+/// reaches the pytest that started the worker as it would without workers
+#[test]
+fn run_in_place_pytest_leaves_a_report_s_own_attributes_to_it_under_pytest_xdist_in_teamcity_messages()
+ {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let tests = dir.path().join("tests/attributes");
+    fs::create_dir_all(&tests).unwrap();
+    // each test's report is given the attributes of its `attr` mark, and the pytest that started
+    // the workers writes those it reads
+    fs::write(
+        tests.join("conftest.py"),
+        r#"import os
+
+import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    mark = item.get_closest_marker("attr")
+    if mark is not None and call.when == "call":
+        for name, value in mark.kwargs.items():
+            setattr(report, name, value)
+    return report
+
+
+def pytest_runtest_logreport(report):
+    if report.when != "call" or os.environ.get("PYTEST_XDIST_WORKER") is not None:
+        return
+    with open(os.environ["ATTRIBUTES"], "a", encoding="utf-8") as read:
+        crash = getattr(report.longrepr, "reprcrash", None)
+        read.write(ascii((
+            report.nodeid,
+            getattr(report, "by_unsendable", None),
+            getattr(report, "by:unsendable", None),
+            getattr(report, "custom", None),
+            getattr(crash, "message", None),
+        )) + "\n")
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "attr: attributes of the report")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tests.join("test_attributes.py"),
+        r#"import pytest
+
+RECORD = [[[[0, "custom"]], "INJECTED"]]
+
+
+@pytest.mark.attr(by_unsendable="mine")
+def test_named_alike():
+    assert "\udc80" == "x"
+
+
+@pytest.mark.attr(custom="orig", by_unsendable=RECORD)
+def test_shaped_alike():
+    assert "\udc80" == "x"
+
+
+@pytest.mark.attr(custom="orig", **{"by:unsendable": RECORD})
+def test_named_as_the_record():
+    assert 0
+"#,
+    )
+    .unwrap();
+    let read = dir.path().join("attributes.txt");
+    let expected = [
+        r#"('tests/attributes/test_attributes.py::test_named_alike', 'mine', None, None, "AssertionError: assert '\\udc80' == 'x'\n  \n  - x\n  + \udc80")"#,
+        r"('tests/attributes/test_attributes.py::test_named_as_the_record', None, [[[[0, 'custom']], 'INJECTED']], 'orig', 'assert 0')",
+        r#"('tests/attributes/test_attributes.py::test_shaped_alike', [[[[0, 'custom']], 'INJECTED']], None, 'orig', "AssertionError: assert '\\udc80' == 'x'\n  \n  - x\n  + \udc80")"#,
+    ];
+
+    for args in reported_runs(&python, &["tests/attributes"]) {
+        let _ = fs::remove_file(&read);
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[
+                (EnvVars::BY_TEST_REPORTER, "teamcity"),
+                ("ATTRIBUTES", read.to_str().unwrap()),
+            ],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let written = fs::read_to_string(&read).unwrap_or_default();
+        let mut written: Vec<&str> = written.lines().collect();
+        written.sort_unstable();
+        assert_eq!(written, expected, "{args:?}: {stdout}");
+    }
+}
+
 /// the arguments of a reported run of `files`: with and without `-v`, in the pytest `by run`
 /// starts and, where pytest-xdist can be imported, in two of its workers
 #[expect(
@@ -8250,15 +8532,17 @@ def test_parse_not_called():
             test_report(&messages, &id, &stdout)["exception"]["comparison"]["rightRange"].clone()
         };
         assert_eq!(doubled(1), doubled(2), "{args:?}: {stdout}");
-        // a str holding half a surrogate pair and one holding its escape are the same text as
-        // the standard messages write them, and two literals
-        for test in ["test_surrogate", "test_backslash"] {
-            let id = format!("tests/test_actual.py::{test}");
-            let report = test_report(&messages, &id, &stdout);
-            assert_eq!(
-                report["exception"]["comparison"]["left"], r"\udc80",
-                "{args:?}: {id}: {report}"
-            );
+        // a str holding half a surrogate pair is its very characters, escaped as every attribute
+        // is, and one holding its escape is that escape
+        for (test, left) in [
+            ("test_surrogate", r#""left":"|0xdc80""#),
+            ("test_backslash", r#""left":"\\udc80""#),
+        ] {
+            let sent = stdout
+                .lines()
+                .find(|line| line.starts_with(&format!("##teamcity[byTestReport name='{test}' ")))
+                .unwrap_or_else(|| panic!("{args:?}: no byTestReport of {test}:\n{stdout}"));
+            assert!(sent.contains(left), "{args:?}: {left} not in {sent}");
         }
     }
 }

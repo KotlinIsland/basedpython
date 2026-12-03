@@ -1838,6 +1838,25 @@ does. what it writes:
     `xfail` expected it to fail, `outcome='xpassed'` and the reason it was expected to as
     `message`
 
+every attribute is written with teamcity's escapes, `|n` of a line feed and `|r` of a carriage
+return among them, and every other control character below 0x20 but a tab, and every half of a
+surrogate pair a str can hold, as teamcity's `|0x` escape of it: `|0x0000` of a nul, `|0x001b`
+of an escape, `|0xdc80` of `"\udc80"`. no message holds a control character but a tab, and an
+output python encodes as utf-8 is utf-8 whatever its error handler, as the `surrogateescape`
+python takes in a c locale, which writes `"\udc80"` as the byte 0x80 itself. an output python
+does not encode as utf-8, as with `PYTHONIOENCODING=latin-1`, is written in ascii, every other
+character as teamcity's `|0x` escape of its utf-16, `|0x00e9` of `é` and `|0xd83d|0xde00`
+of `😀`. so the messages read back as they were in any encoding that writes ascii as
+ascii, as utf-8, latin-1 and cp1252 do, and in no other: an output in utf-16, utf-32 or an ebcdic
+code page has no message an IDE reads. with `utf-8-sig`, python writes a byte order mark before
+the first message. teamcity's escapes are of utf-16, so a str holding the two halves of a pair,
+`"\ud83d\ude00"`, reads back as the character they make, `😀`.
+
+under pytest-xdist, a test is reported with the text it made, as without workers, half a
+surrogate pair among it, but for what pytest-xdist sends its own way: a warning holding half a
+surrogate pair, `warnings.warn("\udc80")`, stops the worker that raised it, as it does in a
+run with no reporter, and the tests left to that worker are not run
+
 each subtest, of pytest's `subtests` fixture, of unittest's `subTest` or of
 pytest-subtests, is a test of its own in its test: `testStarted` with `subtest='true'`,
 named by its own part of pytest's heading of its report, what it was given,
@@ -1852,10 +1871,12 @@ pytest's `subTest` of a unittest test pass it. a strict xpass's `testFailed` has
 
 `byTestReport` is sent of each test and each subtest, with its `name` and `nodeId`, as the
 message right before its `testFinished`. its `data` is a json object, for an IDE's card of the
-test's failure. it is read off the report pytest made of the test: what it says of a value is
-what pytest wrote of it, and no `__repr__`, `__str__` or comparison of the test's is called that
-pytest did not call reporting it, but the `__repr__` of the values a failed test is
-parametrized with. what reading it takes of python's library, `open` and `compile` among it, is
+test's failure. the json escapes `"`, `\` and each control character below 0x20 itself, as `\n`
+and `\u0000`, and holds every other character as it is, half a surrogate pair among them, which
+the attribute then escapes as every attribute is: `"\udc80"` is `|0xdc80` in it. it is read off
+the report pytest made of the test: what it says of a value is what pytest wrote of it, and no
+`__repr__`, `__str__` or comparison of the test's is called that pytest did not call reporting
+it, but the `__repr__` of the values a failed test is parametrized with. what reading it takes of python's library, `open` and `compile` among it, is
 held from before the run, so a test that patches `open` is reported as one that does not. a test
 whose report could not be read, as one whose `__repr__` raised, `pytest.fail()` among what it
 can raise, is sent none, and the run goes on, but for ctrl-c and `sys.exit()`, which stop it
@@ -1927,13 +1948,13 @@ there as they would anywhere else in pytest:
     expected where its `testFailed` would have: the two sides of the `==`
     as pytest's full diff wrote them, one item a line, so a line diff of them is a diff of
     their items, where pytest wrote one, with `-v` or on CI, each as pytest explained the
-    failure, and otherwise as `actual` and `expected` are. they are text, not python: `9` is the int and the str alike, and a str
-    holding half a surrogate pair, `"\udc80"`, is written with the escape `\udc80` in its
-    place, as a str holding that backslash is. `actualLiteral` is the left side, the actual
-    value, exactly: a python literal on one line that reads back as that very value, for an
-    IDE to write over `rightRange`, `9` of the int and `'9'` of the str, and `'\udc80'` of
-    the one str and `'\\udc80'` of the other. it is the value as pytest explained the failure,
-    before a `finally` of the test could change it. it is sent only of a value made of `int`,
+    failure, and otherwise as `actual` and `expected` are. they are text, not python: `9` is
+    the int and the str alike, and a str is its very characters, half a surrogate pair among
+    them, escaped as every attribute is. `actualLiteral` is the left side, the actual value,
+    exactly: a python literal on one line that reads back as that very value, for an IDE to
+    write over `rightRange`, `9` of the int and `'9'` of the str, and `'\udc80'` of a str
+    holding half a surrogate pair and `'\\udc80'` of one holding its escape. it is the value
+    as pytest explained the failure, before a `finally` of the test could change it. it is sent only of a value made of `int`,
     `float`, `complex`, `str`, `bytes`, `bool` and `None`, and tuples, lists, dicts and sets of
     them, each of that very type rather than a subclass, whose `repr` `ast.literal_eval` reads
     back as a value of the same types holding the same, as it reads `-0.0`, `(1+2j)` and
@@ -2076,7 +2097,8 @@ refuse it, and what cannot be reported is left out. what it writes:
     `testCount` once the tests are loaded
 - each message on a line of its own, which starts after a line break of the message's
     where something else can have left the stream inside a line, and in ascii, with every
-    other character as teamcity's `|0x` escape of its utf-16
+    other character as teamcity's `|0x` escape of its utf-16, and every control character
+    below 0x20 but a tab escaped so too, as pytest's are
 - every other message with a `nodeId` and a `parentNodeId`, `0` for a file's, which
     is how the tree is built: django orders the tests by the kind of their class, and
     a parallel run reports a class at a time, so one file's tests are not together.
