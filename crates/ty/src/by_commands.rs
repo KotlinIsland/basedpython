@@ -4686,34 +4686,19 @@ def _read_what_python_s_text_shows():
     frames it leaves out of a report, each exception in it in a call of its own. An older pytest,
     and pytest 9.2 for an exception that has no traceback, writes it with python's
     `format_exception`, which is called here as python defines it, of a `TracebackException` read
-    as it writes, so that what it calls of the exception's own code it calls once."""
+    as it writes, so that what it calls of the exception's own code it calls once. pytest 8.4 and
+    later call the `format_exception` they import, and pytest 8.0 to 8.3 call it through python's
+    `traceback` module, which they import: it is read there through a module standing for
+    python's, in pytest's module alone, and python's own module is left as it is. A pytest that
+    calls it neither way has none of its texts read."""
     code = _pytest._code.code
-    own_format = code.format_exception
-    if not getattr(own_format, "_by_reads", False):
-
-        def format_exception(*args, **kwargs):
-            __tracebackhide__ = True
-            # pytest calls it with the exception's type, the exception and the traceback to start
-            # at, and `chain=False` where it writes the chain itself
-            if not (
-                _RECORDING
-                and len(args) == 3
-                and set(kwargs) <= {"chain"}
-                and isinstance(args[1], BaseException)
-                and args[0] is type(args[1])
-            ):
-                return own_format(*args, **kwargs)
-            _, value, tb = args
-            chain = kwargs.get("chain", True)
-            text = _TRACEBACK_EXCEPTION(type(value), value, tb, compact=True)
-            with _Untold():
-                shown = _Shown(text, value, tb, chain)
-                shown.watch()
-                _RECORDING[-1].texts.append(shown)
-            return list(text.format(chain=chain))
-
-        format_exception._by_reads = True
-        code.format_exception = format_exception
+    held = vars(code)
+    if "format_exception" in held:
+        own_format = held["format_exception"]
+        if not getattr(own_format, "_by_reads", False):
+            code.format_exception = _reading_texts(own_format)
+    elif held.get("traceback") is traceback:
+        code.traceback = _TracebackReading(traceback, _reading_texts(traceback.format_exception))
     own_filter = getattr(code, "_filter_tracebackexception", None)
     if own_filter is not None and not getattr(own_filter, "_by_reads", False):
 
@@ -4739,6 +4724,48 @@ def _read_what_python_s_text_shows():
 
         _filter_tracebackexception._by_reads = True
         code._filter_tracebackexception = _filter_tracebackexception
+
+
+class _TracebackReading(types.ModuleType):
+    """python's `traceback` module as pytest 8.0 to 8.3 read it, by the name they import it as:
+    `format_exception` is `format_exception`, and each other name is the module's own."""
+
+    def __init__(self, module, format_exception):
+        super().__init__(module.__name__, module.__doc__)
+        self._by_module = module
+        self.format_exception = format_exception
+
+    def __getattr__(self, name):
+        return getattr(self._by_module, name)
+
+
+def _reading_texts(own_format):
+    """pytest's `format_exception`, `own_format`, saying what python's text of an exception it
+    writes into a report shows (see `_read_what_python_s_text_shows`)."""
+
+    def format_exception(*args, **kwargs):
+        __tracebackhide__ = True
+        # pytest calls it with the exception's type, the exception and the traceback to start
+        # at, and `chain=False` where it writes the chain itself
+        if not (
+            _RECORDING
+            and len(args) == 3
+            and set(kwargs) <= {"chain"}
+            and isinstance(args[1], BaseException)
+            and args[0] is type(args[1])
+        ):
+            return own_format(*args, **kwargs)
+        _, value, tb = args
+        chain = kwargs.get("chain", True)
+        text = _TRACEBACK_EXCEPTION(type(value), value, tb, compact=True)
+        with _Untold():
+            shown = _Shown(text, value, tb, chain)
+            shown.watch()
+            _RECORDING[-1].texts.append(shown)
+        return list(text.format(chain=chain))
+
+    format_exception._by_reads = True
+    return format_exception
 
 
 class _CannotTell(Exception):

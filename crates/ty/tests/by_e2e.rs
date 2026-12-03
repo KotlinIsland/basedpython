@@ -9425,6 +9425,13 @@ fn run_in_place_pytest_reports_the_frames_and_members_of_an_exception_group_in_t
         ])
         .status()
         .is_ok_and(|status| status.success());
+    let writes_pytest_s_frames = Command::new(&python)
+        .args([
+            "-c",
+            "import sys, pytest; sys.exit(pytest.version_tuple >= (8, 4))",
+        ])
+        .status()
+        .is_ok_and(|status| status.success());
     fs::write(
         dir.path().join("tests/test_groups.py"),
         r#"def fail(n):
@@ -9575,7 +9582,29 @@ def test_overriding():
         );
         assert_eq!(code, Some(1), "{args:?}: {stdout}");
         let messages = service_messages(&stdout);
-        let report = |name: &str| test_report(&messages, &test(name), &stdout);
+        // pytest before 8.4 writes a group the test raised from the first frame of its traceback,
+        // pytest's and pluggy's own among them, which are sent as it writes them, each a frame of
+        // a library: they are checked here, and the frames after them as of a later pytest
+        let report = |name: &str| {
+            let mut reported = test_report(&messages, &test(name), &stdout);
+            if writes_pytest_s_frames {
+                let frames = reported["frames"].as_array().cloned().unwrap_or_default();
+                let own = frames
+                    .iter()
+                    .take_while(|frame| {
+                        frame["file"]
+                            .as_str()
+                            .is_some_and(|file| file.contains("_pytest") || file.contains("pluggy"))
+                    })
+                    .count();
+                assert!(
+                    frames[..own].iter().all(|frame| frame["library"] == true),
+                    "{args:?}: {reported}"
+                );
+                reported["frames"] = serde_json::Value::Array(frames[own..].to_vec());
+            }
+            reported
+        };
 
         let group = report("test_group");
         assert_eq!(
