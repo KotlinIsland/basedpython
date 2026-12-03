@@ -6931,7 +6931,11 @@ fn run_in_place_pytest_reports_each_outcome_in_teamcity_messages() {
             "{args:?}: {stdout}"
         );
         let xpass = message_of(&messages, "testFinished", &test("test_xpass"));
-        assert_eq!(xpass.get("outcome"), Some("xpassed"), "{args:?}: {stdout}");
+        assert_eq!(
+            (xpass.get("outcome"), xpass.get("message")),
+            (Some("xpassed"), Some("flaky")),
+            "{args:?}: {stdout}"
+        );
         for kind in ["testFailed", "testIgnored", "testStdOut"] {
             assert!(
                 !ids(&messages, kind).contains(&&*test("test_xpass")),
@@ -6943,9 +6947,10 @@ fn run_in_place_pytest_reports_each_outcome_in_teamcity_messages() {
             (
                 strict.get("message"),
                 strict.get("error"),
-                strict.get("outcome")
+                strict.get("outcome"),
+                strict.get("details")
             ),
-            (Some("XPASS(strict) fixed"), None, Some("xpassed")),
+            (Some("XPASS(strict) fixed"), None, Some("xpassed"), None),
             "{args:?}: {stdout}"
         );
     }
@@ -7077,6 +7082,11 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
         "import unittest\n\n\nclass TestUnit(unittest.TestCase):\n    def test_sub(self):\n        for i in range(2):\n            with self.subTest(i=i):\n                self.assertNotEqual(i, 1)\n",
     )
     .unwrap();
+    fs::write(
+        dir.path().join("tests/test_bare_sub.py"),
+        "def test_bare(subtests):\n    with subtests.test():\n        pass\n",
+    )
+    .unwrap();
     let parent = "tests/test_sub.py::test_sub";
     let unit = "tests/test_unit_sub.py::TestUnit::test_sub";
     let subtests_of = |messages: &[ServiceMessage], parent: &str| -> Vec<String> {
@@ -7089,7 +7099,12 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
             .collect()
     };
 
-    for args in reported_runs(&python, &["tests/test_sub.py", "tests/test_unit_sub.py"]) {
+    let files = [
+        "tests/test_sub.py",
+        "tests/test_unit_sub.py",
+        "tests/test_bare_sub.py",
+    ];
+    for args in reported_runs(&python, &files) {
         let (code, stdout) = in_place_pytest(
             dir.path(),
             cache.path(),
@@ -7121,8 +7136,7 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
             let name = subtest.get("name").unwrap_or_default();
             // a pytest-xdist worker sends what a subtest is given written as python writes it
             assert!(
-                name == format!("test_sub [item] (i={index})")
-                    || name == format!("test_sub [item] (i='{index}')"),
+                name == format!("[item] (i={index})") || name == format!("[item] (i='{index}')"),
                 "{args:?}: {name}"
             );
             let id = subtest.get("nodeId").unwrap_or_default();
@@ -7144,11 +7158,24 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
             Some("assert 1 != 1"),
             "{args:?}: {stdout}"
         );
+        // a subtest given nothing
+        let bare = subtests_of(&messages, "tests/test_bare_sub.py::test_bare");
+        assert_eq!(bare.len(), 1, "{args:?}: {stdout}");
+        assert_eq!(
+            message_of(&messages, "testStarted", &bare[0]).get("name"),
+            Some("<subtest>"),
+            "{args:?}: {stdout}"
+        );
         let unit_subtests = subtests_of(&messages, unit);
         assert_eq!(unit_subtests.len(), 2, "{args:?}: {stdout}");
         for (index, id) in unit_subtests.iter().enumerate() {
             let started = message_of(&messages, "testStarted", id);
             assert_eq!(started.get("subtest"), Some("true"), "{args:?}: {stdout}");
+            let name = started.get("name").unwrap_or_default();
+            assert!(
+                name == format!("(i={index})") || name == format!("(i='{index}')"),
+                "{args:?}: {name}"
+            );
             assert_eq!(
                 ids(&messages, "testFailed").contains(&id.as_str()),
                 index == 1,
@@ -7159,10 +7186,7 @@ fn run_in_place_pytest_reports_subtests_in_their_test_in_teamcity_messages() {
             let failed = message_of(&messages, "testFailed", test);
             assert_eq!(
                 (failed.get("message"), failed.get("details")),
-                (
-                    Some("contains 1 failed subtest"),
-                    Some("contains 1 failed subtest")
-                ),
+                (Some("contains 1 failed subtest"), None),
                 "{args:?}: {stdout}"
             );
         }

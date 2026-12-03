@@ -1819,17 +1819,21 @@ does. what it writes:
 - `testIgnored` for a test skipped, with the reason, or failing as expected, with
     `expected failure:` and the reason, and `outcome='xfailed'`
 - `byTestReport`, the test's report as json in `data`, described below
-- `testFinished` with its `duration` in milliseconds, and `outcome='xpassed'` for a
-    test that passed where `xfail` expected it to fail
+- `testFinished` with its `duration` in milliseconds, and, for a test that passed where
+    `xfail` expected it to fail, `outcome='xpassed'` and the reason it was expected to as
+    `message`
 
 each subtest, of pytest's `subtests` fixture, of unittest's `subTest` or of
 pytest-subtests, is a test of its own in its test: `testStarted` with `subtest='true'`,
-named as pytest heads its report, `test_sub [item] (i=1)`, with its test as
-`parentNodeId` and its test's `locationHint`, and no `metainfo`, as it is run by running
-its test. its output, its result and its `testFinished` follow as a test's do. a test a
-subtest of which failed has failed, with `testFailed` and `contains 1 failed subtest` as
-its `message`, as pytest 9 fails one of its `subtests` fixture: by fails it whichever runs
-its subtests, though pytest-subtests and pytest's `subTest` of a unittest test pass it
+named by its own part of pytest's heading of its report, what it was given,
+`[item] (i=1)`, `(i=1)` or `[item]`, and `<subtest>` for one given nothing, with its test
+as `parentNodeId` and its test's `locationHint`, and no `metainfo`, as it is run by
+running its test. its output, its result and its `testFinished` follow as a test's do. a
+test a subtest of which failed has failed, with `testFailed` and
+`contains 1 failed subtest` as its `message` and no `details`, as pytest 9 fails one of
+its `subtests` fixture: by fails it whichever runs its subtests, though pytest-subtests and
+pytest's `subTest` of a unittest test pass it. a strict xpass's `testFailed` has no
+`details` either, as its `message` says what pytest's report of it does
 
 `byTestReport` is sent of each test and each subtest, with its `name` and `nodeId`, as the
 message right before its `testFinished`. its `data` is a json object, for an IDE's card of the
@@ -1918,7 +1922,8 @@ suite or test it is about, and the message that starts a suite or a test has a
 `parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test for a
 subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
 suite or test of the run had that id, as the second of two tests named alike has. a
-subtest's id is its test's, followed by `[sub]` and its place among its test's subtests
+subtest's id is its test's, followed by `[sub]` and its place among its test's subtests,
+counted from 1: `tests/test_sub.py::test_sub[sub]1` is the first
 
 a test that a plugin runs again before pytest moves on to the next, as
 pytest-rerunfailures does, is reported once. a suite is finished once every test collected

@@ -4797,12 +4797,12 @@ class _TeamCity:
             count = len(failed_subtests)
             s = "s" if count > 1 else ""
             message = f"contains {count} failed subtest{s}"
-            self._message("testFailed", **names, message=message, details=message)
+            self._message("testFailed", **names, message=message)
             outcome, phase = "failed", failed_subtests[0].when
         else:
             xpassed = [report for report in own if _xfailed(report)]
             if xpassed:
-                finished = _XPASSED
+                finished = _xpassed(xpassed[-1])
             last = _ran_last(own)
             calls = [report for report in last if report.when == "call"]
             decided = (xpassed or calls or last)[-1]
@@ -4950,7 +4950,10 @@ class _TeamCity:
         elif first.when in _ERRING:
             message = f"error at {first.when}: {message}"
             outcome = _ERROR
-        details = [str(first.longrepr)]
+        # a report that says no more than the message is left out: pytest's of a strict xpass, and
+        # pytest 9's of a test a subtest of which failed, which is its message
+        written = str(first.longrepr)
+        details = [] if strict is not None or written == message else [written]
         for report in failed[1:]:
             if report.when in _ERRING:
                 details.append(f"_____ ERROR at {report.when} of {_head_line(report)} _____")
@@ -4959,7 +4962,7 @@ class _TeamCity:
             "testFailed",
             **names,
             message=message,
-            details="\n\n".join(details),
+            details="\n\n".join(details) if details else None,
             **compared,
             **outcome,
         )
@@ -4973,7 +4976,7 @@ class _TeamCity:
         test["subtests"] += 1
         parent = test["names"]["nodeId"]
         names = {
-            "name": _plain(_head_line(report)),
+            "name": _plain(_subtest_name(report)),
             "nodeId": self._ids.of(f"{parent}[sub]{test['subtests']}"),
         }
         self._message(
@@ -4988,7 +4991,7 @@ class _TeamCity:
             self._failed(names, [report], None)
         elif report.skipped:
             self._ignored(names, report)
-        finished = _XPASSED if report.passed and _xfailed(report) else {}
+        finished = _xpassed(report) if report.passed and _xfailed(report) else {}
         # the records pytest logged in a subtest are known as the text of its log alone
         self._report(
             names,
@@ -5032,6 +5035,12 @@ _XPASSED = {"outcome": "xpassed"}
 def _xfailed(report):
     # pytest's own mark of a report of a test that was expected to fail
     return hasattr(report, "wasxfail")
+
+
+def _xpassed(report):
+    # the attributes of the `testFinished` of a test that passed where `xfail` expected it to
+    # fail: the outcome, and the reason it was expected to
+    return {**_XPASSED, "message": _plain(report.wasxfail)}
 
 
 def _outcome(report):
@@ -5140,6 +5149,19 @@ class _Library:
             "args": frame["args"],
             "locals": frame["locals"],
         }
+
+
+def _subtest_name(report):
+    """What a subtest is named by in its test: its own part of pytest's head line of its report,
+    `[item] (i=0)`, of what it was given, and `<subtest>` for one given nothing."""
+    context = getattr(report, "context", None)
+    if context is not None and context.msg is None and not context.kwargs:
+        return "<subtest>"
+    # pytest 9's, and pytest-subtests'
+    describe = getattr(report, "_sub_test_description", None) or getattr(
+        report, "sub_test_description"
+    )
+    return describe()
 
 
 def _head_line(report):
