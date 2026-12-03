@@ -1965,6 +1965,12 @@ there as they would anywhere else in pytest:
     pytest 9.2 leaves out of the text as it leaves them out of a test's report, and an older
     pytest those before the first it shows of the test's, and of a recursion the first three
     of each line it repeats, as python cuts it
+- `teardown`, of a test whose call or setup failed and whose teardown then failed too, which
+    is the failure of the earlier phase: what the teardown raised, its `testFailed`'s
+    `details` after `_____ ERROR at teardown of test_x _____`, with its `type`, `message`,
+    `explanation`, `frames` and `causes`, each as above, and of a group its `members`. it is
+    left out of any other test, and where what the teardown raised could not be told, which
+    leaves the rest of the report as it is
 - `sections`: `log`, each record pytest's logging captured of the test, and `warnings`,
     each warning it raised. what the test wrote is its `testStdOut` and `testStdErr`. a
     subtest's `log` is empty, its log being sent as text

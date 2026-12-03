@@ -7313,6 +7313,10 @@ def test_xpass():
 @pytest.mark.skip(reason="not here")
 def test_skip():
     pass
+
+
+def test_failed_teardown(cleanup):
+    assert 1 == 2
 "#,
     )
     .unwrap();
@@ -7551,7 +7555,31 @@ def test_skip():
                 ),
                 "{args:?}: {errored}"
             );
+            assert_eq!(errored.get("teardown"), None, "{args:?}: {errored}");
         }
+
+        // a teardown that failed after the call failed is sent beside the call's failure
+        let torn = report(&test("test_failed_teardown"));
+        assert_eq!(
+            (
+                &torn["outcome"],
+                &torn["phase"],
+                &torn["exception"]["type"],
+                &torn["teardown"]
+            ),
+            (
+                &"failed".into(),
+                &"call".into(),
+                &"AssertionError".into(),
+                &serde_json::json!({
+                    "type": "OSError", "message": "cleanup failed",
+                    "explanation": ["OSError: cleanup failed"],
+                    "frames": [frame(29, "cleanup", false, serde_json::json!({}))],
+                    "causes": [],
+                })
+            ),
+            "{args:?}: {torn}"
+        );
         for (name, outcome, phase, exception) in [
             ("test_xfail", "xfailed", "call", Some("AssertionError")),
             ("test_xpass", "xpassed", "call", None),
@@ -9285,6 +9313,91 @@ def test_overriding():
         (None, &serde_json::json!([])),
         "{native}"
     );
+}
+
+/// whether `python` has exception groups of its own, as python 3.11 and later do
+fn has_exception_groups(python: &str) -> bool {
+    Command::new(python)
+        .args(["-c", "BaseExceptionGroup"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// a test whose call failed and whose teardown then raised what cannot be told, as a group whose
+/// text `sys.tracebacklimit` cut, is sent its report of the call's failure, without `teardown`.
+/// pytest 9.2 leaves the frame python's text keeps of it out, as it is pytest's own, and the
+/// teardown is told, with none
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_in_place_pytest_reports_a_test_whose_teardown_cannot_be_told_in_teamcity_messages() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    if !has_exception_groups(&python) {
+        eprintln!("skipping: {python} has no exception groups");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_cut_teardown.py"),
+        "import sys\n\nimport pytest\n\n\n\
+         def gather():\n    raise ExceptionGroup(\"many\", [ValueError(\"bad\")])\n\n\n\
+         @pytest.fixture\ndef cut():\n    yield\n    sys.tracebacklimit = 1\n    gather()\n\n\n\
+         def test_cut(cut):\n    assert 1 == 2\n",
+    )
+    .unwrap();
+    let id = "tests/test_cut_teardown.py::test_cut";
+    let filters_the_text = Command::new(&python)
+        .args([
+            "-c",
+            "import sys, pytest; sys.exit(pytest.version_tuple < (9, 2))",
+        ])
+        .status()
+        .is_ok_and(|status| status.success());
+    let teardown = filters_the_text.then(|| {
+        serde_json::json!({
+            "type": "ExceptionGroup",
+            "message": "ValueError('bad') [single exception in ExceptionGroup]",
+            "explanation": ["ValueError('bad') [single exception in ExceptionGroup]"],
+            "frames": [], "causes": [],
+            "members": [{"type": "ValueError", "message": "bad", "frames": [], "causes": []}],
+            "omittedMembers": 0,
+        })
+    });
+    for verbose in [&[][..], &["-v"]] {
+        let mut args = vec!["-p", "no:cacheprovider"];
+        args.extend(verbose);
+        args.push("tests/test_cut_teardown.py");
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let report = test_report(&messages, id, &stdout);
+        assert_eq!(
+            (
+                &report["outcome"],
+                &report["exception"]["type"],
+                &report["exception"]["comparison"]["right"],
+                report.get("teardown"),
+            ),
+            (
+                &"failed".into(),
+                &"AssertionError".into(),
+                &"2".into(),
+                teardown.as_ref()
+            ),
+            "{args:?}: {report}"
+        );
+    }
 }
 
 /// a warning of a test the run stopped in, which is not sent, is left to pytest's warnings summary

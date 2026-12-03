@@ -5510,9 +5510,12 @@ class _TeamCity:
         # the report the test came to what it did by, and what it came to and in which phase where
         # no report says
         decided, outcome, phase = None, None, None
+        # the teardown that failed after the phase that decided it
+        teardown = None
         if failed:
             self._failed(names, failed, test["item"])
             decided = failed[0]
+            teardown = _teardown_after(own, decided)
         elif test["died"]:
             self._message("testFailed", **names, message="the worker running it died", details="")
             outcome = "failed"
@@ -5546,6 +5549,7 @@ class _TeamCity:
             decided,
             test["item"],
             {"log": _ran_last(own), "warnings": test["warning_records"]},
+            teardown,
         )
         self._message("testFinished", **names, duration=str(int(duration * 1000)), **finished)
         for report in phases:
@@ -5595,13 +5599,13 @@ class _TeamCity:
                     "testStdErr", **names, out=_section(title, content), **_captured(title)
                 )
 
-    def _report(self, names, result, decided, item, sections):
+    def _report(self, names, result, decided, item, sections, teardown=None):
         """Sends the `byTestReport` of a test: what it came to, `result`, the exception of the
-        report `decided` it, and the log records and warnings of it, `sections`, each file named
-        as the project names it. A test none can be told of is sent none: the reporter never
-        breaks a run."""
+        report `decided` it, the exception of the report of its `teardown` that failed after
+        that, and the log records and warnings of it, `sections`, each file named as the project
+        names it. A test none can be told of is sent none: the reporter never breaks a run."""
         try:
-            data = self._data(result, decided, item, sections)
+            data = self._data(result, decided, item, sections, teardown)
         except _STOPPING:
             raise
         except BaseException:
@@ -5609,11 +5613,13 @@ class _TeamCity:
         if data is not None:
             self._message("byTestReport", **names, data=data)
 
-    def _data(self, result, decided, item, sections):
+    def _data(self, result, decided, item, sections, teardown):
         details = getattr(decided, "by_details", None)
         if details == _UNTOLD:
             return None
         details = details or {}
+        # what the teardown raised, which is left out where it could not be told
+        torn = getattr(teardown, "by_details", None) or None
         if self._library is None:
             self._library = _Library()
         frame, located = self._library.frame, self._library.located
@@ -5650,6 +5656,14 @@ class _TeamCity:
                 "exception": exception,
                 "causes": [_with_frames(cause, frame) for cause in details.get("causes", ())],
                 "frames": [frame(each) for each in details.get("frames", ())],
+            }
+        )
+        if torn is not None:
+            data["teardown"] = _with_frames(
+                {**torn["exception"], "frames": torn["frames"], "causes": torn["causes"]}, frame
+            )
+        data.update(
+            {
                 "sections": {
                     "log": [
                         {
@@ -5772,6 +5786,20 @@ class _TeamCity:
 _ERRING = ("setup", "teardown")
 _ERROR = {"error": "true", "outcome": "error"}
 _XPASSED = {"outcome": "xpassed"}
+
+
+def _teardown_after(reports, decided):
+    # the report of the teardown that failed after the phase of the report `decided` failed, in
+    # the same run of the test, each run starting with its setup
+    after = False
+    for report in reports:
+        if report is decided:
+            after = True
+        elif after and report.when == "setup":
+            return None
+        elif after and report.when == "teardown" and report.failed:
+            return report
+    return None
 
 
 def _with_frames(exception, frame):
