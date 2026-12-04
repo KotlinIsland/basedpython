@@ -18,7 +18,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern};
 use ruff_python_ast::{Expr, Pattern, PatternMatchAs, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::columns::Columns;
+use crate::columns::Runs;
 use crate::source_map::Replacement;
 use crate::type_info::TypeInfo;
 
@@ -65,7 +65,7 @@ pub(crate) fn qualify<'a>(
     source: &'a str,
     suite: &[Stmt],
     types: &dyn TypeInfo,
-) -> (Cow<'a, str>, Option<Columns>) {
+) -> (Cow<'a, str>, Option<Runs>) {
     let mut visitor = Qualify {
         types,
         edits: Vec::new(),

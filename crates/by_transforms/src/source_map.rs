@@ -24,6 +24,10 @@ pub(crate) enum Origin {
     /// where the name lives — the `_by_lazy.` a lazily imported name is read through — which
     /// reads the same object the name did
     Qualifier(usize),
+    /// the name of a function a lowering wrote or renamed, or the `lambda` of one it wrote,
+    /// standing for the construct at `anchor` as generated text does. `function` is the index,
+    /// in the transpile's record, of what the function stands for (see [`crate::functions`])
+    Function { anchor: usize, function: u32 },
 }
 
 /// The replacement text of one edit, remembered as the runs it was assembled
@@ -76,6 +80,20 @@ impl Replacement {
         self.text.push_str(text);
     }
 
+    /// appends the name of a function a lowering wrote or renamed, or the `lambda` of one it
+    /// wrote, standing for the construct at `anchor`, which the transpile's record holds at
+    /// index `function`
+    pub(crate) fn push_function(&mut self, text: &str, anchor: usize, function: u32) {
+        if text.is_empty() {
+            return;
+        }
+        let origin = Origin::Function { anchor, function };
+        if self.runs.last().is_none_or(|&(_, last)| last != origin) {
+            self.runs.push((self.text.len(), origin));
+        }
+        self.text.push_str(text);
+    }
+
     /// Append `source[start..end]` verbatim.
     pub(crate) fn push_source(&mut self, source: &str, start: usize, end: usize) {
         if start >= end {
@@ -101,6 +119,9 @@ impl Replacement {
             match origin {
                 Origin::Generated(anchor) => self.push_generated(text, anchor),
                 Origin::Qualifier(anchor) => self.push_qualifier(text, anchor),
+                Origin::Function { anchor, function } => {
+                    self.push_function(text, anchor, function);
+                }
                 Origin::Copied(start) => self.push_copied(text, start),
             }
         }
@@ -137,6 +158,9 @@ impl Replacement {
             match origin {
                 Origin::Generated(anchor) => self.push_generated(part, anchor),
                 Origin::Qualifier(anchor) => self.push_qualifier(part, anchor),
+                Origin::Function { anchor, function } => {
+                    self.push_function(part, anchor, function);
+                }
                 Origin::Copied(from) => self.push_copied(part, from + (start - run.start)),
             }
         }
@@ -279,7 +303,9 @@ pub(crate) fn line_table(source: &str, edits: &[(usize, usize, Replacement)]) ->
         for (text, origin) in replacement.runs() {
             match origin {
                 Origin::Copied(from) => table.push(text, starts.line_of(from), true),
-                Origin::Generated(anchor) | Origin::Qualifier(anchor) => {
+                Origin::Generated(anchor)
+                | Origin::Qualifier(anchor)
+                | Origin::Function { anchor, .. } => {
                     table.push(text, starts.line_of(anchor), false);
                 }
             }

@@ -286,10 +286,11 @@ fn stale_build(server: &TestServer, build: &SystemPath) -> Result<SystemPathBuf>
             format!("    \"{generated}\": (\"{source}\", \"-\"),\n"),
             format!("    \"{generated}\": {{\"by\": \"sha256:00\", \"py\": \"sha256:00\"}},\n"),
             format!("    \"{generated}\": \";\",\n"),
+            format!("    \"{generated}\": \"\",\n"),
         )
     };
-    let (main_map, main_digests, main_columns) = entry("main");
-    let (other_map, other_digests, other_columns) = entry("other");
+    let (main_map, main_digests, main_columns, main_functions) = entry("main");
+    let (other_map, other_digests, other_columns, other_functions) = entry("other");
     // the map names the build that wrote it, which is the one the record names, as a build
     // writes it
     let identity = serde_json::to_value(&record)?["byBuild"].clone();
@@ -297,7 +298,8 @@ fn stale_build(server: &TestServer, build: &SystemPath) -> Result<SystemPathBuf>
         build.join("_by_sourcemap.py").as_std_path(),
         format!(
             "SOURCEMAP = {{\n{main_map}{other_map}}}\n\nDIGESTS = {{\n{main_digests}{other_digests}}}\n\n\
-             COLUMNS = {{\n{main_columns}{other_columns}}}\n\nBY_BUILD = {identity}\n"
+             COLUMNS = {{\n{main_columns}{other_columns}}}\n\n\
+             FUNCTIONS = {{\n{main_functions}{other_functions}}}\n\nBY_BUILD = {identity}\n"
         ),
     )?;
     Ok(build)

@@ -57,6 +57,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass, render_stmt};
 use super::repeated_underscore::WrittenNames;
 use super::source_util::{line_indent, line_start};
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 /// The source range of each single-expression accessor's value, keyed by the
@@ -694,8 +695,10 @@ impl PropertiesPass<'_> {
                 String::new()
             };
             frags.push(Fragment::Lit(format!(
-                "{abstract_helper}@{decorator}\n{indent}{accessor_decorators}def {emitted}({receiver})"
+                "{abstract_helper}@{decorator}\n{indent}{accessor_decorators}def "
             )));
+            frags.push(Fragment::Function(emitted.clone(), accessor_record(getter)));
+            frags.push(Fragment::Lit(format!("({receiver})")));
             if let Some(returns) = &getter.returns {
                 frags.push(Fragment::Lit(" -> ".to_owned()));
                 frags.push(Fragment::Src(returns.range()));
@@ -721,8 +724,10 @@ impl PropertiesPass<'_> {
             // setter
             if let Some(setter) = setter {
                 frags.push(Fragment::Lit(format!(
-                    "\n{indent}@{emitted}.setter\n{indent}{accessor_decorators}def {emitted}(self"
+                    "\n{indent}@{emitted}.setter\n{indent}{accessor_decorators}def "
                 )));
+                frags.push(Fragment::Function(emitted, accessor_record(setter)));
+                frags.push(Fragment::Lit("(self".to_owned()));
                 // the value parameter follows the synthetic `self`
                 if let Some(value_param) = setter.parameters.args.get(1) {
                     frags.push(Fragment::Lit(format!(", {}", value_param.parameter.name)));
@@ -754,9 +759,11 @@ impl PropertiesPass<'_> {
                 // replacement — the driver absorbs a separate insertion here
                 InitPlacement::Synthesize => {
                     let body_indent = format!("{indent}    ");
-                    let mut head = vec![Fragment::Lit(format!(
-                        "def __init__(self) -> None:\n{body_indent}"
-                    ))];
+                    let mut head = vec![
+                        Fragment::Lit("def ".to_owned()),
+                        Fragment::Function("__init__".to_owned(), FunctionRecord::Helper),
+                        Fragment::Lit(format!("(self) -> None:\n{body_indent}")),
+                    ];
                     join_assignments(&mut head, moved, &body_indent);
                     head.push(Fragment::Lit(format!("\n{indent}")));
                     head.append(frags);
@@ -777,6 +784,18 @@ impl PropertiesPass<'_> {
             }
         }
         ctx.template_edits.extend(pending);
+    }
+}
+
+/// what the function an accessor of a property is written as stands for: the block the author
+/// wrote for it, which belongs to the property, or, for one the parser synthesized, which has no
+/// body of the author's, a function of the transpiler's own
+pub(super) fn accessor_record(accessor: &StmtFunctionDef) -> FunctionRecord {
+    match accessor.body.first() {
+        Some(first) if !first.range().is_empty() => FunctionRecord::Block {
+            of: accessor.name.range(),
+        },
+        _ => FunctionRecord::Helper,
     }
 }
 

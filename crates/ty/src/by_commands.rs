@@ -9307,7 +9307,7 @@ from _by_project import (
     BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, LEFT_OUT, MODULES, PACKAGES, ROOT,
     ROOTS, RUNTIME_PACKAGES, TOP_LEVEL,
 )
-from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, SOURCEMAP
+from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, FUNCTIONS, SOURCEMAP
 
 # what looking a module up and reading the files the map describes use, bound as the runner is
 # loaded: a test reporter reads them while a test's patches are in place, as
@@ -9359,6 +9359,29 @@ def _line_table(key):
     if lines is None:
         lines = _LINE_TABLES[key] = _unpack_lines(SOURCEMAP[key][1])
     return lines
+
+
+# each entry's functions the transpiler wrote or renamed, by its key, unpacked the first time a
+# frame of its module is asked what its function stands for
+_FUNCTION_TABLES = {}
+
+
+def generated_functions(path):
+    """Each function the transpile of the `.by` module of the program at `path` defines that the
+    transpiler wrote or renamed, as the map's `FUNCTIONS` tells it (see `_unpack_functions`), by
+    the zero-based line and byte column of the transpile its `def`, `async` or `lambda` keyword
+    is at. `None` for a path that is no `.by` module, and for a module the map tells none of,
+    as of one transpiled again since the run started."""
+    key = transpile_of(path)
+    if key is None:
+        return None
+    functions = _FUNCTION_TABLES.get(key)
+    if functions is None:
+        packed = FUNCTIONS.get(key)
+        if packed is None:
+            return None
+        functions = _FUNCTION_TABLES[key] = _unpack_functions(packed, len(_line_table(key)))
+    return functions
 
 
 # the line of `_by_runtime.py`, as `by` writes it, each of the runtime's definitions starts
@@ -11296,6 +11319,9 @@ def _ask_by(asked, paths):
             SOURCEMAP[new] = (answer["byPath"], answer["lines"])
             DIGESTS[new] = answer["digests"]
             COLUMNS[new] = answer["columns"]
+            # the answer tells no functions, so none an earlier transpile told are told of this
+            FUNCTIONS.pop(new, None)
+            _FUNCTION_TABLES.pop(new, None)
             _BY_MAP[os.path.realpath(new)] = (new, SOURCEMAP[new])
             _BY_SOURCES[_by_key(answer["byPath"])] = new
             _BY_PACKAGES.update(map(_by_key, answer["packages"]))

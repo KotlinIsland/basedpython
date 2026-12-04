@@ -285,7 +285,7 @@ impl<'src> GenericPolyfill<'src> {
         for (index, (template, fragments)) in templates {
             let mut written = String::new();
             let unwritable = fragments.iter().any(|fragment| match fragment {
-                Fragment::Lit(text) | Fragment::Code(text) => {
+                Fragment::Lit(text) | Fragment::Code(text) | Fragment::Function(text, _) => {
                     written.push_str(text);
                     false
                 }

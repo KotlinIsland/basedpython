@@ -1,5 +1,6 @@
 pub mod columns;
 pub mod config;
+pub mod functions;
 mod reverse_transforms;
 pub mod runtime;
 mod semantic_syntax;
@@ -23,7 +24,7 @@ pub mod entry_point {
     };
 }
 
-use columns::Columns;
+use columns::{Columns, Runs};
 use source_map::Replacement;
 use transforms::quotes::WrittenQuotes;
 use transforms::repeated_underscore::{CodeNames, PrivateNames, SynthesizedClasses};
@@ -130,7 +131,7 @@ fn run_context_sensitive_phase<'a>(
     source: &'a str,
     db: &dyn ty_python_semantic::Db,
     file: File,
-) -> (std::borrow::Cow<'a, str>, Option<Columns>) {
+) -> (std::borrow::Cow<'a, str>, Option<Runs>) {
     let parsed = ruff_db::parsed::parsed_module(db, db.program_file(file).python_file(db)).load(db);
     if !parsed.errors().is_empty() {
         return (std::borrow::Cow::Borrowed(source), None);
@@ -153,7 +154,7 @@ fn run_erased_union_phase<'a>(
     db: &dyn ty_python_semantic::Db,
     file: File,
     config: &Config,
-) -> (std::borrow::Cow<'a, str>, Option<Columns>) {
+) -> (std::borrow::Cow<'a, str>, Option<Runs>) {
     // the reified parameter carries a call's specialization into the body, and a
     // stub has no body to carry it to. its declaration keeps the union written
     if config.is_stub {
@@ -226,7 +227,7 @@ fn transpile_with_report(
 
     // --- Erased-union reification: give a `list[int] | list[str]` parameter a
     // reified type parameter, while the source is still the one ty checks ---
-    let (reified, _) = run_erased_union_phase(source, &local_db, local_file, config);
+    let (reified, reified_columns) = run_erased_union_phase(source, &local_db, local_file, config);
     let reified_changed = matches!(reified, std::borrow::Cow::Owned(_));
     let source = reified.as_ref();
 
@@ -241,7 +242,8 @@ fn transpile_with_report(
     // --- Context-sensitive resolution: qualify names resolved against their
     // expected type (`a: Color = Red` → `Color.Red`) while the source is still
     // the one ty checks ---
-    let (qualified, _) = run_context_sensitive_phase(source, qualify_db, qualify_file);
+    let (qualified, qualified_columns) =
+        run_context_sensitive_phase(source, qualify_db, qualify_file);
     let qualified_changed = matches!(qualified, std::borrow::Cow::Owned(_));
     let source = qualified.as_ref();
 
@@ -252,6 +254,7 @@ fn transpile_with_report(
         return Err(first.clone());
     }
     let source = enum_lowered.output.as_ref();
+    let working_source = source;
     let private_names = PrivateNames::decide(
         ty_python_semantic::private_symbols(&local_db, local_file)
             .iter()
@@ -270,7 +273,13 @@ fn transpile_with_report(
         && !qualified_changed
         && matches!(enum_lowered.output, std::borrow::Cow::Borrowed(_));
     let told = std::cell::RefCell::new(std::collections::BTreeMap::new());
-    let (source, ast_errors, _phase0_map, _) = transforms::ast_driver::run_against_source(
+    let transforms::ast_driver::PhaseZero {
+        output: source,
+        errors: ast_errors,
+        columns: phase0_columns,
+        functions: phase0_functions,
+        ..
+    } = transforms::ast_driver::run_against_source(
         source,
         written_names,
         &quotes,
@@ -303,28 +312,55 @@ fn transpile_with_report(
     if let Some(err) = module.errors().iter().find(|e| e.is_basedpython_only()) {
         return Err(err.to_string());
     }
-    let LoweringResult { output, errors, .. } = run_lowering_phase(src, module.suite(), config);
+    let LoweringResult {
+        output,
+        errors,
+        columns: lowering_columns,
+    } = run_lowering_phase(src, module.suite(), config);
     if let Some(first) = errors.first() {
         return Err(first.clone());
     }
 
     // --- Phase 2: import-redirect, surface-syntax cleanup, lazy-import marking ---
-    let (final_output, _, mut requirements) = run_import_redirect_phase(output, config);
+    let (final_output, redirect_columns, mut requirements) =
+        run_import_redirect_phase(output, config);
     requirements.told = told.into_inner();
-    let (final_output, _) =
+    let (final_output, cleanup_columns) =
         run_anon_named_tuple_cleanup(final_output, written_names, &quotes, config)?;
-    let (final_output, _) = run_lazy_import_phase(
+    let (final_output, lazy_columns) = run_lazy_import_phase(
         final_output,
         config,
         &model.eagerly_imported_modules(),
         &model.eagerly_imported_names(),
         &quotes.texts(),
     )?;
-    let (final_output, _) = run_version_polyfill_phase(final_output, config);
+    let (final_output, polyfill_columns) = run_version_polyfill_phase(final_output, config);
 
     // --- Phase 3: syntax verification ---
     verify_syntax(&final_output, &author).map_err(|e| e.message)?;
     verify_target_syntax(&final_output, config).map_err(|e| e.message)?;
+    let described = Described {
+        original: as_written,
+        working: working_source,
+        before_phase0: [
+            enum_lowered.columns.as_ref(),
+            qualified_columns.as_ref(),
+            reified_columns.as_ref(),
+        ],
+        after_phase0: [
+            &lowering_columns,
+            &redirect_columns,
+            &cleanup_columns,
+            &lazy_columns,
+            &polyfill_columns,
+        ],
+    };
+    functions::resolve(
+        &final_output,
+        &described.output_columns(phase0_columns, &final_output),
+        &described.function_kinds(&phase0_functions),
+    )
+    .map_err(|e| e.message)?;
 
     Ok((final_output, requirements))
 }
@@ -363,7 +399,7 @@ pub(crate) fn transpile_typed_with_map(
     rebuild: Option<RebuildProject<'_>>,
 ) -> Result<(String, Vec<Option<u32>>), TranspileError> {
     transpile_typed_with_report(db, file, config, rebuild)
-        .map(|(output, line_map, _, _)| (output, line_map))
+        .map(|report| (report.python, report.line_map))
 }
 
 /// What the emitted python needs at run time that the standard library does not
@@ -419,10 +455,20 @@ impl RuntimeRequirements {
     }
 }
 
-/// the python a transpile wrote; for each of its lines the `.by` line it came from; for each of
-/// its lines which columns are the `.by`'s text, and where in the `.by` that text is; and what the
-/// python needs installed to run
-pub type TranspileReport = (String, Vec<Option<u32>>, Columns, RuntimeRequirements);
+/// what a transpile answers of the python it wrote
+#[derive(Debug)]
+pub struct TranspileReport {
+    /// the python
+    pub python: String,
+    /// for each of its lines the `.by` line it came from
+    pub line_map: Vec<Option<u32>>,
+    /// for each of its lines which columns are the `.by`'s text, and where in the `.by` that text is
+    pub columns: Columns,
+    /// what the python needs installed to run
+    pub requirements: RuntimeRequirements,
+    /// each function it defines that the transpiler wrote or renamed, and what it stands for
+    pub functions: functions::Functions,
+}
 
 /// the class of python's exception a syntax error of a module's source is raised as
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,12 +591,13 @@ pub fn transpile_typed_with_report(
     let original_source = source_ref.as_str();
     if config.is_python {
         let out = original_source.to_owned();
-        return Ok((
-            out,
-            source_map::line_table(original_source, &[]),
-            columns::identity(original_source),
-            RuntimeRequirements::default(),
-        ));
+        return Ok(TranspileReport {
+            python: out,
+            line_map: source_map::line_table(original_source, &[]),
+            columns: columns::answered(columns::identity(original_source)),
+            requirements: RuntimeRequirements::default(),
+            functions: Vec::new(),
+        });
     }
     if let Some(error) = source_syntax_error(db, file) {
         return Err(error);
@@ -650,15 +697,20 @@ pub fn transpile_typed_with_report(
     let eager_imports = eager_model.eagerly_imported_modules();
     let eager_names = eager_model.eagerly_imported_names();
     let told = std::cell::RefCell::new(std::collections::BTreeMap::new());
-    let (spliced, ast_errors, phase0_map, phase0_columns) =
-        transforms::ast_driver::run_against_source(
-            working_source,
-            written_names,
-            &quotes,
-            config,
-            project,
-            &told,
-        );
+    let transforms::ast_driver::PhaseZero {
+        output: spliced,
+        errors: ast_errors,
+        line_map: phase0_map,
+        columns: phase0_columns,
+        functions: phase0_functions,
+    } = transforms::ast_driver::run_against_source(
+        working_source,
+        written_names,
+        &quotes,
+        config,
+        project,
+        &told,
+    );
     if let Some(first) = ast_errors.first() {
         return Err(first.clone().into());
     }
@@ -723,31 +775,23 @@ pub fn transpile_typed_with_report(
     )?;
     let (final_output, polyfill_columns) = run_version_polyfill_phase(final_output, config);
 
-    // the output's columns against the `.by`: each step's against its input, composed from the
-    // last step back to the first, then checked against the `.by` itself
-    let working_columns = [
-        enum_lowered.columns.as_ref(),
-        qualified_columns.as_ref(),
-        reified_columns.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(phase0_columns, |columns, inner| {
-        columns::compose(&columns, inner)
-    });
-    let output_columns = [
-        &polyfill_columns,
-        &lazy_columns,
-        &cleanup_columns,
-        &redirect_columns,
-        &lowering_columns,
-    ]
-    .into_iter()
-    .rev()
-    .fold(working_columns, |inner, outer| {
-        columns::compose(outer, &inner)
-    });
-    let output_columns = columns::verified(output_columns, &final_output, original_source);
+    let described = Described {
+        original: original_source,
+        working: working_source,
+        before_phase0: [
+            enum_lowered.columns.as_ref(),
+            qualified_columns.as_ref(),
+            reified_columns.as_ref(),
+        ],
+        after_phase0: [
+            &lowering_columns,
+            &redirect_columns,
+            &cleanup_columns,
+            &lazy_columns,
+            &polyfill_columns,
+        ],
+    };
+    let output_columns = described.output_columns(phase0_columns, &final_output);
 
     // phases 1-2c only prepend preambles at the top and edit within lines, so
     // the spliced body keeps its line correspondence: prepend one `None` per
@@ -787,25 +831,88 @@ pub fn transpile_typed_with_report(
 
     // verify last: on failure, map the generated span back to a `.by` range
     let verified = verify_syntax(&final_output, &author)
-        .and_then(|()| verify_target_syntax(&final_output, config));
-    if let Err(mut err) = verified {
-        // a range already set is one in the `.by` source to begin with — the
-        // helper-name clash points at where the author bound the name
-        err.by_range = err.by_range.or_else(|| {
-            err.output_range.and_then(|r| {
-                output_range_to_by_range(
-                    &line_map,
-                    &output_columns,
-                    &final_output,
-                    original_source,
-                    r,
-                )
-            })
+        .and_then(|()| verify_target_syntax(&final_output, config))
+        .and_then(|()| {
+            functions::resolve(
+                &final_output,
+                &output_columns,
+                &described.function_kinds(&phase0_functions),
+            )
         });
-        return Err(err);
+    let functions = match verified {
+        Ok(functions) => functions,
+        Err(mut err) => {
+            // a range already set is one in the `.by` source to begin with — the
+            // helper-name clash points at where the author bound the name
+            err.by_range = err.by_range.or_else(|| {
+                err.output_range.and_then(|r| {
+                    output_range_to_by_range(
+                        &line_map,
+                        &output_columns,
+                        &final_output,
+                        original_source,
+                        r,
+                    )
+                })
+            });
+            return Err(err);
+        }
+    };
+
+    Ok(TranspileReport {
+        python: final_output,
+        line_map,
+        columns: columns::answered(output_columns),
+        requirements,
+        functions,
+    })
+}
+
+/// how each step of a transpile described its output against its input, from the `.by` the
+/// transpile read to the python it wrote
+struct Described<'a> {
+    /// the `.by`
+    original: &'a str,
+    /// the source phase 0 read, which the functions it records name ranges of
+    working: &'a str,
+    /// the columns of each step before phase 0 that changed what it was given, against that,
+    /// the last step first
+    before_phase0: [Option<&'a Runs>; 3],
+    /// the columns of each step after phase 0, against what it was given, the first step first
+    after_phase0: [&'a Runs; 5],
+}
+
+impl Described<'_> {
+    /// the columns of `output`, which phase 0's `phase0` columns and the steps after it describe,
+    /// against the `.by`: each step's composed from the last back to the first, then checked
+    /// against the `.by` itself
+    fn output_columns(&self, phase0: Runs, output: &str) -> Runs {
+        let working = self.working_columns(phase0);
+        let composed = self
+            .after_phase0
+            .iter()
+            .fold(working, |inner, outer| columns::compose(outer, &inner));
+        columns::verified(composed, output, self.original)
     }
 
-    Ok((final_output, line_map, output_columns, requirements))
+    /// `columns`, of a text against the source phase 0 read, composed onto the `.by`
+    fn working_columns(&self, columns: Runs) -> Runs {
+        self.before_phase0
+            .into_iter()
+            .flatten()
+            .fold(columns, |columns, inner| columns::compose(&columns, inner))
+    }
+
+    /// what each function phase 0 recorded stands for, the ranges of its source it named placed
+    /// in the `.by`
+    fn function_kinds(
+        &self,
+        records: &[functions::FunctionRecord],
+    ) -> Vec<functions::FunctionKind> {
+        let working = self.working_columns(columns::identity(self.working));
+        let working = columns::verified(working, self.working, self.original);
+        functions::kinds(records, self.working, &working)
+    }
 }
 
 fn newline_count(s: &str) -> usize {
@@ -830,7 +937,7 @@ fn run_anon_named_tuple_cleanup(
     written: WrittenNames,
     quotes: &WrittenQuotes,
     config: &Config,
-) -> Result<(String, Columns), String> {
+) -> Result<(String, Runs), String> {
     let mut described = columns::identity(&source);
     for _ in 0..4 {
         match run_cleanup_round(&source, written, quotes, config)? {
@@ -854,7 +961,7 @@ enum CleanupRound {
     Unchanged,
     /// the output with what was left lowered, which the next round reads again, and its
     /// columns against the round's input
-    Lowered(String, Columns),
+    Lowered(String, Runs),
 }
 
 /// one round of [`run_anon_named_tuple_cleanup`] over `source`
@@ -1047,7 +1154,7 @@ impl SurfaceSyntax {
 fn run_import_redirect_phase(
     source: String,
     config: &Config,
-) -> (String, Columns, RuntimeRequirements) {
+) -> (String, Runs, RuntimeRequirements) {
     let (db, file) = make_in_memory_db(&source);
     let source_ref = ruff_db::source::source_text(&db, file);
     let src = source_ref.as_str();
@@ -1111,7 +1218,7 @@ fn run_lazy_import_phase(
     eager: &[String],
     eager_names: &[String],
     quotes: &[String],
-) -> Result<(String, Columns), String> {
+) -> Result<(String, Runs), String> {
     if !config.lazy_imports {
         let columns = columns::identity(&source);
         return Ok((source, columns));
@@ -1240,7 +1347,7 @@ fn run_lazy_import_phase(
     } else {
         let preamble = runtime_preamble(config, &helpers, &body, written);
         if !preamble.is_empty() {
-            let (spliced, columns) = splice_preamble_described(&body, &preamble);
+            let (spliced, columns) = splice_helpers_described(&body, &preamble);
             described = columns::compose(&columns, &described);
             body = spliced;
         }
@@ -1263,7 +1370,7 @@ fn run_lazy_import_phase(
 /// `text` inserted on the line after the top-level statement of `module` that binds `name`,
 /// a runtime helper the preamble provides. a module that does not bind it was not given it,
 /// and the lines that need it have nowhere to go
-fn insert_after_binding(module: &str, name: &str, text: &str) -> Result<(String, Columns), String> {
+fn insert_after_binding(module: &str, name: &str, text: &str) -> Result<(String, Runs), String> {
     let parsed =
         ruff_python_parser::parse_unchecked_source(module, ruff_python_ast::PySourceType::Python);
     let Some(statement) = parsed
@@ -1353,7 +1460,7 @@ fn runtime_entries(
 /// headers in place and pad them back to their original height, so the only
 /// lines they add are the runtime preamble's, at the top, where the line map
 /// already accounts for generated leading lines.
-fn run_version_polyfill_phase(source: String, config: &Config) -> (String, Columns) {
+fn run_version_polyfill_phase(source: String, config: &Config) -> (String, Runs) {
     // the polyfills rewrite headers in place and keep every line where it was, so a line they
     // did not touch is the line it was. the match polyfill's imports and the runtime's
     // definitions its tests call are spliced above them
@@ -1361,7 +1468,7 @@ fn run_version_polyfill_phase(source: String, config: &Config) -> (String, Colum
         Some(lowered) => {
             let described = columns::equal_lines(&source, &lowered.body);
             let (body, imports) = splice_preamble_described(&lowered.body, &lowered.imports);
-            let (body, runtime) = splice_preamble_described(&body, &lowered.runtime);
+            let (body, runtime) = splice_helpers_described(&body, &lowered.runtime);
             let described = columns::compose(&runtime, &columns::compose(&imports, &described));
             (body, described)
         }
@@ -1456,9 +1563,19 @@ fn verify_destructuring_target(source: &str, config: &Config) -> Result<(), Tran
 /// Splice `preamble` into `body` where generated lines belong: after the module
 /// docstring and any `from __future__ import`, each of which is only valid
 /// where it already is. the columns are the result's against `body`
-fn splice_preamble_described(body: &str, preamble: &str) -> (String, Columns) {
+fn splice_preamble_described(body: &str, preamble: &str) -> (String, Runs) {
     let at = transforms::source_util::preamble_offset(body);
     columns::edited(body, &[(at, at, Replacement::generated(preamble, at))])
+}
+
+/// [`splice_preamble_described`], for a preamble of definitions the transpiler writes for
+/// itself, each function of which is a helper of its own
+fn splice_helpers_described(body: &str, preamble: &str) -> (String, Runs) {
+    let at = transforms::source_util::preamble_offset(body);
+    columns::edited(
+        body,
+        &[(at, at, functions::helper_definitions(preamble, at))],
+    )
 }
 
 /// the columns of `output`, what [`apply_transforms_once`] made of `source` with the `applied`
@@ -1473,7 +1590,7 @@ fn applied_columns(
     output: &str,
     applied: &[Edit],
     qualifiers: &HashSet<Edit>,
-) -> Columns {
+) -> Runs {
     let edits: Vec<(usize, usize, Replacement)> = applied
         .iter()
         .map(|edit| {
@@ -1972,7 +2089,7 @@ fn verify_runtime_helpers(suite: &[Stmt], written: &HashSet<String>) -> Result<(
 /// for, so such a range maps to the whole of that line
 fn output_range_to_by_range(
     line_map: &[Option<u32>],
-    columns: &Columns,
+    columns: &Runs,
     final_output: &str,
     by_source: &str,
     output_range: TextRange,
@@ -1985,7 +2102,7 @@ fn output_range_to_by_range(
 /// the `.by` text a range of the generated python covers, when it starts in a run the author
 /// wrote. it is cut short where that run ends, past which the bytes are the transpiler's
 fn copied_by_range(
-    columns: &Columns,
+    columns: &Runs,
     final_output: &str,
     by_source: &str,
     output_range: TextRange,
@@ -1999,7 +2116,7 @@ fn copied_by_range(
         segment.start <= column
             && (column < segment.end || (output_range.is_empty() && column == segment.end))
     })?;
-    let columns::ColumnOrigin::Copied {
+    let columns::RunOrigin::Copied {
         line,
         column: copied_from,
     } = segment.origin
@@ -2064,7 +2181,7 @@ fn line_start_after_newlines(by_source: &str, line: usize) -> Option<usize> {
 /// Result of phase 1 (basedpython lowering)
 struct LoweringResult {
     /// the output's columns against the source the phase was given
-    columns: Columns,
+    columns: Runs,
     /// The full transformed source: preamble + body
     output: String,
     /// Hard transpile errors collected from individual transforms — abort the
@@ -2783,7 +2900,7 @@ mod python_parse_errors {
 
 #[cfg(test)]
 mod transpile_error {
-    use super::columns::{ColumnOrigin, Segment};
+    use super::columns::{Run, RunOrigin};
     use super::*;
     use ruff_python_ast::PySourceType;
     use ruff_python_parser::UnsupportedSyntaxErrorKind as Kind;
@@ -3027,10 +3144,10 @@ mod transpile_error {
         let by_source = "if True:\n    print(a)\n";
         let final_output = "import x\nif True:\n    _wrap(print(a))\n";
         let line_map = [None, Some(0), Some(1)];
-        let copied = |start, end, line, column| Segment {
+        let copied = |start, end, line, column| Run {
             start,
             end,
-            origin: ColumnOrigin::Copied { line, column },
+            origin: RunOrigin::Copied { line, column },
         };
         let columns = vec![
             vec![],
@@ -4605,7 +4722,7 @@ mod leftover_surface_syntax {
 
 #[cfg(test)]
 mod version_polyfill_columns {
-    use super::columns::{ColumnOrigin, Segment};
+    use super::columns::{Run, RunOrigin};
     use super::{Config, PythonVersion, run_version_polyfill_phase};
 
     /// a `match` lowered for a target that predates it pastes the runtime its tests call above
@@ -4637,10 +4754,10 @@ mod version_polyfill_columns {
                 .unwrap_or_else(|| panic!("no line `{text}` in:\n{output}"))
         };
         let copied = |end: usize, line: u32| {
-            vec![Segment {
+            vec![Run {
                 start: 0,
                 end: u32::try_from(end).unwrap(),
-                origin: ColumnOrigin::Copied { line, column: 0 },
+                origin: RunOrigin::Copied { line, column: 0 },
             }]
         };
         for (by_line, text) in [
@@ -4658,7 +4775,7 @@ mod version_polyfill_columns {
         for line in &columns[..line_of("def first(x):")] {
             assert!(
                 line.iter()
-                    .all(|segment| !matches!(segment.origin, ColumnOrigin::Copied { .. })),
+                    .all(|segment| !matches!(segment.origin, RunOrigin::Copied { .. })),
                 "{output}"
             );
         }

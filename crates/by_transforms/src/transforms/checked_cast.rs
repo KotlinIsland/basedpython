@@ -54,6 +54,7 @@ use super::operand::Operand;
 use super::parametric_is::{Place, PredicateRuntime, ProbeStrictness, build_predicate};
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
+use crate::functions::FunctionRecord;
 use crate::type_info::{CastCheck, SoundnessCheck, TypeInfo};
 
 /// the lambda parameter a predicate-form cast binds its value to, so the value
@@ -169,7 +170,10 @@ impl<'a> CastLower<'a> {
         );
         if !needs.all_plain && !needs.erased {
             self.runtimes.extend(PredicateRuntime::used(&needs));
-            let mut fragments = vec![Fragment::Lit(format!("lambda {CAST_VALUE_PARAM}: "))];
+            let mut fragments = vec![
+                Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
+                Fragment::Lit(format!(" {CAST_VALUE_PARAM}: ")),
+            ];
             fragments.extend(predicate);
             return (helper.as_predicate(), fragments);
         }
@@ -186,7 +190,8 @@ impl<'a> CastLower<'a> {
             Some(CastCheck::Members(members)) => (
                 helper.as_predicate(),
                 vec![
-                    Fragment::Lit(format!("lambda {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ")),
+                    Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
+                    Fragment::Lit(format!(" {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ")),
                     Fragment::Code(format!(
                         "({}{})",
                         members.join(", "),

@@ -40,22 +40,28 @@ use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_pat
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{PassContext, TypeAwarePass};
+use super::ast_driver::{PassContext, TextFunction, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
 use super::source_util::header_end;
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 pub(crate) struct VisibilityRenamePass {
     /// the rewrite of each name a visibility keyword renames, [`collect`]ed ahead of every pass
-    pub(crate) rewrites: Vec<(TextRange, String)>,
+    pub(crate) rewrites: Rewrites,
+}
+
+/// what a visibility keyword renames, [`collect`]ed ahead of every pass
+pub(crate) struct Rewrites {
+    /// what each name a visibility keyword renames is written as, where it stands
+    pub(crate) names: Vec<(TextRange, String)>,
+    /// the rewrites of `names` that rename a function the author wrote without the keyword,
+    /// which shares its name with a module-level `private` symbol
+    functions: Vec<TextFunction>,
 }
 
 /// what each name a visibility keyword renames is written as, where it stands
-pub(crate) fn collect(
-    stmts: &[Stmt],
-    types: &dyn TypeInfo,
-    written: WrittenNames,
-) -> Vec<(TextRange, String)> {
+pub(crate) fn collect(stmts: &[Stmt], types: &dyn TypeInfo, written: WrittenNames) -> Rewrites {
     let module_private: HashSet<String> = types.private_module_symbols().into_iter().collect();
     let mut declarations = RenamedDeclarations::default();
     declarations.visit_body(stmts);
@@ -63,6 +69,7 @@ pub(crate) fn collect(
         types,
         written,
         edits: Vec::new(),
+        functions: Vec::new(),
         header_end: TextSize::new(0),
         module_private,
         declarations: declarations.targets,
@@ -72,7 +79,10 @@ pub(crate) fn collect(
     for stmt in stmts {
         renamer.visit_stmt(stmt);
     }
-    renamer.edits
+    Rewrites {
+        names: renamer.edits,
+        functions: renamer.functions,
+    }
 }
 
 impl TypeAwarePass for VisibilityRenamePass {
@@ -87,7 +97,9 @@ impl TypeAwarePass for VisibilityRenamePass {
     }
 
     fn run(&self, _stmts: &[Stmt], _types: &dyn TypeInfo, ctx: &mut PassContext) {
-        ctx.text_edits.extend(self.rewrites.iter().cloned());
+        ctx.text_edits.extend(self.rewrites.names.iter().cloned());
+        ctx.text_functions
+            .extend(self.rewrites.functions.iter().cloned());
     }
 }
 
@@ -187,6 +199,8 @@ struct Renamer<'a> {
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
     edits: Vec<(ruff_text_size::TextRange, String)>,
+    /// the edits of `edits` that rename a function
+    functions: Vec<TextFunction>,
     /// the offset past the enclosing `def`'s header, or zero outside one
     header_end: TextSize,
     /// the module-level names this file declares `private`
@@ -270,6 +284,25 @@ impl Renamer<'_> {
             self.edits
                 .push((name.range, self.written.module_private(name.as_str())));
         }
+    }
+
+    /// renames the name of a function that binds a module-level private symbol, which then runs
+    /// under that symbol's name. a name the rename leaves as it is stays the author's own text
+    fn rename_function(&mut self, name: &ast::Identifier) {
+        if !self.binds_module(name.as_str()) {
+            return;
+        }
+        let renamed = self.written.module_private(name.as_str());
+        if renamed == name.as_str() {
+            return;
+        }
+        self.functions.push(TextFunction {
+            range: name.range,
+            name: 0..renamed.len(),
+            text: renamed.clone(),
+            record: FunctionRecord::Renamed { name: name.range },
+        });
+        self.edits.push((name.range, renamed));
     }
 
     /// an import that rebinds a module-level private symbol binds its
@@ -357,7 +390,7 @@ impl<'ast> Visitor<'ast> for Renamer<'_> {
         match stmt {
             Stmt::FunctionDef(function) => {
                 if !has_visibility_modifier(&function.decorator_list) {
-                    self.rename_binding(&function.name);
+                    self.rename_function(&function.name);
                 }
                 let enclosing = (
                     std::mem::replace(&mut self.header_end, header_end(function)),

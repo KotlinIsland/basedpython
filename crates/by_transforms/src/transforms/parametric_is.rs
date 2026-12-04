@@ -66,6 +66,7 @@ use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{predicate_types, predicate_types_in};
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 /// render a variance-code list as the python tuple literal `_parametric_is`
@@ -629,7 +630,12 @@ impl ParametricIs<'_, '_> {
             result.push(Fragment::Lit("not ".to_owned()));
         }
         if via_lambda {
-            result.push(Fragment::Lit(format!("(lambda {UNION_VALUE_PARAM}: ")));
+            result.push(Fragment::Lit("(".to_owned()));
+            result.push(Fragment::Function(
+                "lambda".to_owned(),
+                FunctionRecord::Helper,
+            ));
+            result.push(Fragment::Lit(format!(" {UNION_VALUE_PARAM}: ")));
             result.extend(frags);
             result.push(Fragment::Lit(")(".to_owned()));
             result.push(Place::Argument.operand(lhs));

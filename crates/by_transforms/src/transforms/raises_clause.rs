@@ -24,8 +24,9 @@ use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{ModModule, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{AstPass, PassContext};
+use super::ast_driver::{AstPass, PassContext, TextFunction};
 use super::repeated_underscore::WrittenNames;
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 /// Deletes every `raises` clause.
@@ -131,7 +132,17 @@ impl super::ast_driver::TypeAwarePass for RaisesGuardPass<'_> {
         }
 
         ctx.runtime.insert(crate::runtime::RAISES);
-        ctx.text_edits.extend(guards);
+        for (range, text, lambda) in guards {
+            if let Some(at) = lambda {
+                ctx.text_functions.push(TextFunction {
+                    range,
+                    text: text.clone(),
+                    name: at..at + "lambda".len(),
+                    record: FunctionRecord::Helper,
+                });
+            }
+            ctx.text_edits.push((range, text));
+        }
     }
 }
 
@@ -144,7 +155,7 @@ struct GuardCollector<'a> {
     source: &'a str,
     written: WrittenNames<'a>,
     types: &'a dyn TypeInfo,
-    guards: &'a mut Vec<(TextRange, String)>,
+    guards: &'a mut Vec<(TextRange, String, Option<usize>)>,
 }
 
 impl<'ast> Visitor<'ast> for GuardCollector<'_> {
@@ -159,20 +170,22 @@ impl<'ast> Visitor<'ast> for GuardCollector<'_> {
     }
 }
 
-/// The decorator insertion guarding `function`, when its clause has a runtime test.
+/// the decorator insertion guarding `function`, when its clause has a runtime test, with
+/// where in it the `lambda` building the test from the function's type parameters is, which is
+/// a function of the transpiler's own
 ///
-/// It goes directly in front of the `def` keyword, below any decorator the
-/// function is written with, so that it wraps the function itself. That position
+/// it goes directly in front of the `def` keyword, below any decorator the
+/// function is written with, so that it wraps the function itself. that position
 /// is also where a statement another lowering puts before the function lands
 /// — the `TypeVar` definitions the pep 695 polyfill writes, the guard a mutable
 /// default moves into an enclosing body — and those lead any insertion made
-/// there, so they stay above the decorator rather than between it and its `def`.
+/// there, so they stay above the decorator rather than between it and its `def`
 fn guard_for(
     source: &str,
     written: WrittenNames,
     function: &StmtFunctionDef,
     types: &dyn TypeInfo,
-) -> Option<(TextRange, String)> {
+) -> Option<(TextRange, String, Option<usize>)> {
     function.raises.as_ref()?;
     if is_stub_body(function) {
         return None;
@@ -183,6 +196,7 @@ fn guard_for(
     let name = function.name.as_str();
     let ceiling = written.spelled(&target.ceiling);
 
+    let mut lambda_at = None;
     let arguments = match &target.resolved {
         Some(resolved) => {
             let parameters: Vec<&str> = resolved
@@ -197,8 +211,10 @@ fn guard_for(
             } else {
                 format!("lambda {}: {expression}", parameters.join(", "))
             };
+            let before = format!("{ceiling}, \"{name}\", ");
+            lambda_at = Some("@_by_raises(".len() + before.len());
             format!(
-                "{ceiling}, \"{name}\", {lambda}, {}, {}",
+                "{before}{lambda}, {}, {}",
                 python_names(&resolved.own),
                 python_names(&resolved.receiver),
             )
@@ -209,6 +225,7 @@ fn guard_for(
     Some((
         TextRange::empty(offset),
         format!("@_by_raises({arguments})\n{indent}"),
+        lambda_at,
     ))
 }
 

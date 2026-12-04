@@ -2094,7 +2094,9 @@ mod tests {
                 fragments
                     .iter()
                     .map(|fragment| match fragment {
-                        Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                        Fragment::Lit(text)
+                        | Fragment::Code(text)
+                        | Fragment::Function(text, _) => text.clone(),
                         Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
                         Fragment::Src(range) => source[*range].to_string(),
                         Fragment::Operand(operand) => source[operand.span()].to_string(),
@@ -2150,7 +2152,9 @@ mod tests {
                 fragments
                     .iter()
                     .map(|fragment| match fragment {
-                        Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                        Fragment::Lit(text)
+                        | Fragment::Code(text)
+                        | Fragment::Function(text, _) => text.clone(),
                         Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
                         Fragment::Src(range) => source[*range].to_string(),
                         Fragment::Operand(operand) => source[operand.span()].to_string(),
@@ -2208,7 +2212,9 @@ mod tests {
                 fragments
                     .iter()
                     .map(|fragment| match fragment {
-                        Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                        Fragment::Lit(text)
+                        | Fragment::Code(text)
+                        | Fragment::Function(text, _) => text.clone(),
                         Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
                         Fragment::Src(range) => source[*range].to_string(),
                         Fragment::Operand(operand) => source[operand.span()].to_string(),

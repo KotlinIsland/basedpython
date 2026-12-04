@@ -37,15 +37,17 @@ a correct sourcemap is the single primitive all of these share
     1 applies no body edits and later phases only prepend). consumed by `by run`
     to rewrite tracebacks and by `by transpile` to map a transpiler-invalid-output
     span back to its `.by` line for a source-annotated diagnostic
-- `_by_sourcemap.py` carries three tables keyed by the generated `.py` path:
+- `_by_sourcemap.py` carries four tables keyed by the generated `.py` path:
     `SOURCEMAP`, the `.by` path and its line table, `DIGESTS`, the sha-256 of
-    both files that entry describes, and `COLUMNS`, which columns of each
-    generated line are the `.by`'s text (see [columns](#columns)). `by build` writes it into `build/` beside the
+    both files that entry describes, `COLUMNS`, which columns of each
+    generated line are the `.by`'s text (see [columns](#columns)), and
+    `FUNCTIONS`, what each function the transpiler wrote or renamed stands for
+    (see [functions](#functions)). `by build` writes it into `build/` beside the
     python it describes, and `by run` into its run directory in the run cache, its
     keys the cached transpiles rather than files beside it (see
     [running a program in place](how-transpilation-works.md#running-a-program-in-place)).
     a module of it saved while the program runs is transpiled again by
-    `by retranspile`, whose answer is one more entry of the three tables. the
+    `by retranspile`, whose answer is one more entry of the first three tables. the
     program adds it to the map it holds, and `by retranspile` writes it into the
     run directory beside the transpile, as `retranspiled/ab/cdef….json` beside
     `retranspiled/ab/cdef….py`, for a debugger reading the run directory to add
@@ -217,13 +219,61 @@ traceback marks and a debugger names a step-into target by — is:
 
 python 3.10 and older have no columns, and every location spans its whole line
 
+## functions
+
+built, unlike the rest of this document
+
+python names a function after the code it compiles, so a function the transpiler
+wrote runs under the transpiler's name: the block of `run:` is `_trailing_lambda_0`,
+`init(...)` is `__init__`, `private def helper` in a class body is `__helper`. nothing renames the
+code, which would change what the program does (pickling by qualified name, a
+`private` method's mangling), so the map says instead what each such function
+stands for, as a fourth table keyed as the others are:
+
+```python
+FUNCTIONS = {
+    "/home/me/.cache/ty/basedpython-run/demo-1f2e…/objects/9c/41d2….py": "9 0 r 13:8:14 -;26 4 b 17:4:7 16:4:8;31 20 h - 16:4:8;",
+}
+```
+
+each function, in the order of where it is, is `line column kind stands_for by_function` ended by `;`. `line column` is where its `def`, `async` or `lambda`
+keyword is in the generated file, zero-based, which is where python 3.11 and later
+say the function is made. `kind` is `b` for a block the `.by` wrote that the
+transpiler wraps in a function (a trailing lambda's block, a property's `get` or
+`set`), `r` for a function the `.by` wrote that the transpiler writes again, under
+the name the `.by` gave it or another (`init`, a `private` or `protected` method, a
+function that shares its name with a module-level `private` one, an extension's
+member, a `decorator def`'s overloads and dispatcher), and `h` for one of the
+transpiler's own (a pasted runtime helper, the lambda a checked cast or a loop's
+binding is written with).
+`stands_for` is where the `.by` writes the call or construct a block belongs to, or
+the name a renamed function was given, and `by_function` where it writes the name
+of the nearest function around it whose name it wrote. a place is
+`by_line:start:end`, bytes `start` to `end` of a zero-based `.by` line, or `-`
+where the `.by` spells no text of it. a `def` not in the table is the `.by`'s own,
+under the name it wrote. a lambda not in the table is one the transpiler did not mark,
+which is mostly the `.by`'s own but can be one the transpiler wrote, as the once-bound
+check of `--soundness` in a statement written whole again
+
+each transform that writes or renames a function records what it stands for as it
+writes its name, or the `lambda` of a lambda, and the mark rides that text's columns
+through every later step. once the python is written, a `def` whose name is neither
+text copied from the `.by` nor marked is a transpile error, so a transform that
+writes a function and does not say what it stands for fails every transpile that
+writes it. a lambda is told by its mark alone: one with none is the `.by`'s, as the
+lowerings of type expressions write an author's lambda back as text of their own
+
+`by run` unpacks a module's entry the first time a frame of the module is asked what
+its function stands for. `by retranspile`'s answer carries no entry, so a module saved
+since the run started tells nothing of its functions
+
 ## code by writes for itself
 
 built, unlike the rest of this document
 
 a debugger looks for `_by_sourcemap.py` beside the program's runner, so the map also
 says which python of the run directory, or of a build's tree, is `by`'s rather than
-the program's. it says it after the two tables, as names a reader that predates them
+the program's. it says it after the tables, as names a reader that predates them
 never reads:
 
 ```python

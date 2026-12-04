@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use by_transforms::columns::{ColumnOrigin, Columns};
+use by_transforms::functions::{ByPlace, FunctionKind, Functions};
 
 use crate::emit::Transpiled;
 use crate::project::resolved_directory;
@@ -46,6 +47,9 @@ pub struct TracebackEntry {
     /// for each generated line, the runs of it that are the author's text, with where in the
     /// `.by` each starts, and the qualifiers the transpiler wrote in front of the author's names
     pub columns: Columns,
+    /// each function the generated python defines that the transpiler wrote or renamed, and
+    /// what it stands for in the `.by`
+    pub functions: Functions,
     /// the `.by` text the transpile ran on, kept so nothing downstream has to
     /// read the file a second time and risk reading a different one
     pub by_source: String,
@@ -87,6 +91,7 @@ pub(crate) fn describe_module(emitted: &Transpiled<'_>) -> TracebackEntry {
         by_path: resolved_directory(emitted.by_path),
         line_map: emitted.line_map.to_vec(),
         columns: emitted.columns.to_vec(),
+        functions: emitted.functions.to_vec(),
         by_source: emitted.by_source.to_owned(),
         by_digest: content_digest(emitted.by_source.as_bytes()),
         py_digest: content_digest(emitted.python.as_bytes()),
@@ -197,6 +202,26 @@ pub(crate) fn render_sourcemap_module(
     }
     map_src.push_str("}\n");
 
+    // a fourth, read only where a frame's function is asked what it stands for
+    map_src.push_str(
+        "\n# for each generated module, each function it defines that the transpiler wrote or\n\
+         # renamed, as one string: each ended by `;`, as `line column kind stands_for by_function`.\n\
+         # `line column` is where its `def`, `async` or `lambda` keyword is, zero-based, which is\n\
+         # where python says the function is made. `kind` is `b` for a block the .by wrote that the\n\
+         # transpiler wraps in a function, `r` for a function the .by wrote that the transpiler\n\
+         # writes again, under the name the .by gave it or another, and `h` for one of the\n\
+         # transpiler's own. `stands_for` is the place of the call or\n\
+         # construct a block belongs to, or of the name a renamed function was written with, and\n\
+         # `by_function` that of the name of the nearest function around it whose name the .by\n\
+         # wrote. a place is `by_line:start:end`, the bytes start..end of a zero-based line of the\n\
+         # .by, or `-` for none. every other `def`'s name is the .by's text\n\
+         FUNCTIONS = {\n",
+    );
+    for e in entries {
+        map_src.push_str(&functions_line(e));
+    }
+    map_src.push_str("}\n");
+
     // after the tables rather than before them: a re-stage finds an entry by the lines
     // above `DIGESTS`, and rewrites the ones that start with its key, which no line below
     // does. a path is spelled as the tables spell theirs
@@ -265,6 +290,45 @@ fn columns_line(entry: &TracebackEntry) -> String {
     )
 }
 
+/// one entry's line in the `FUNCTIONS` table, newline included
+fn functions_line(entry: &TracebackEntry) -> String {
+    format!(
+        "    {}: \"{}\",\n",
+        py_str_literal(&entry.py_path.to_string_lossy()),
+        pack_functions(&entry.functions)
+    )
+}
+
+/// functions as `FUNCTIONS` packs them: each ended by `;`, as `line column kind stands_for
+/// by_function`, in the order of where they are, a place `by_line:start:end` or `-`
+///
+/// nothing it writes needs escaping in a string literal
+pub(crate) fn pack_functions(functions: &Functions) -> String {
+    let mut ordered: Vec<_> = functions.iter().collect();
+    ordered.sort_by_key(|function| (function.line, function.column));
+    let place = |place: Option<ByPlace>| match place {
+        Some(ByPlace { line, start, end }) => format!("{line}:{start}:{end}"),
+        None => "-".to_owned(),
+    };
+    let mut packed = String::new();
+    for function in ordered {
+        let (kind, stands_for) = match function.kind {
+            FunctionKind::Block { of } => ("b", of),
+            FunctionKind::Renamed { name } => ("r", name),
+            FunctionKind::Helper => ("h", None),
+        };
+        let _ = write!(
+            packed,
+            "{} {} {kind} {} {};",
+            function.line,
+            function.column,
+            place(stands_for),
+            place(function.by_function)
+        );
+    }
+    packed
+}
+
 /// a line table as `SOURCEMAP` packs it: the zero-based `.by` line of each generated line, or
 /// `-` for one the transpiler wrote, joined by `,`. every element is written, so a table of no
 /// lines is the one packed as the empty string
@@ -308,13 +372,17 @@ pub(crate) fn pack_columns(columns: &Columns) -> String {
     packed
 }
 
-/// the python that unpacks a module's line table and columns from the strings `SOURCEMAP` and
-/// `COLUMNS` pack them into, which a reader of the map runs on a module's entry the first time
-/// it is asked about that module
+/// the python that unpacks a module's line table, columns and functions from the strings
+/// `SOURCEMAP`, `COLUMNS` and `FUNCTIONS` pack them into, which a reader of the map runs on a
+/// module's entry the first time it is asked about that module
 ///
 /// `_unpack_lines` answers a list holding each generated line's zero-based `.by` line or
-/// `None`, and `_unpack_columns` a list holding each generated line's runs as tuples
-/// `(start, end, by_line, by_column)`, `by_line` and `by_column` `None` for a qualifier
+/// `None`, `_unpack_columns` a list holding each generated line's runs as tuples
+/// `(start, end, by_line, by_column)`, `by_line` and `by_column` `None` for a qualifier, and
+/// `_unpack_functions` a dict of each function the transpiler wrote or renamed, by the zero-based
+/// line and column of its keyword, as a tuple `(kind, stands_for, by_function)`: `kind` one of
+/// `"block"`, `"renamed"` and `"helper"`, and each place a tuple `(by_line, start, end)` or
+/// `None`
 ///
 /// it reads exactly what `by` writes and refuses the rest with a `ValueError`, as the debugger
 /// does: a number with a sign, padding, an underscore, a leading zero or a non-ascii digit,
@@ -364,6 +432,46 @@ def _unpack_columns(packed, line_count):
         raise ValueError(
             f"columns of {len(unpacked)} lines, where the line table has {line_count}: {packed!r}"
         )
+    return unpacked
+
+
+_FUNCTION_KINDS = {"b": "block", "r": "renamed", "h": "helper"}
+
+
+def _packed_place(text):
+    # a place as `by` writes it: `-`, or `by_line:start:end` with start before end
+    if text == "-":
+        return None
+    numbers = text.split(":")
+    if len(numbers) != 3:
+        raise ValueError(f"{text!r} is no place `by` writes")
+    line, start, end = map(_packed_number, numbers)
+    if start >= end:
+        raise ValueError(f"a place {text!r} covering nothing")
+    return line, start, end
+
+
+def _unpack_functions(packed, line_count):
+    if packed and not packed.endswith(";"):
+        raise ValueError(f"not functions `by` packs: {packed!r}")
+    unpacked = {}
+    previous = None
+    for function in packed.split(";")[:-1]:
+        fields = function.split(" ")
+        if len(fields) != 5 or fields[2] not in _FUNCTION_KINDS:
+            raise ValueError(f"not functions `by` packs: {packed!r}")
+        try:
+            line, column = _packed_number(fields[0]), _packed_number(fields[1])
+            stands_for, by_function = _packed_place(fields[3]), _packed_place(fields[4])
+        except ValueError:
+            raise ValueError(f"not functions `by` packs: {packed!r}") from None
+        if line >= line_count or (previous is not None and (line, column) <= previous):
+            raise ValueError(f"a function `{function}` out of order or past the end: {packed!r}")
+        kind = _FUNCTION_KINDS[fields[2]]
+        if kind == "helper" and stands_for is not None:
+            raise ValueError(f"a helper `{function}` standing for a place: {packed!r}")
+        previous = (line, column)
+        unpacked[previous] = (kind, stands_for, by_function)
     return unpacked
 "#;
 
@@ -463,7 +571,7 @@ pub enum RewriteRefusal {
 /// of the operation rather than a hope about the renderer.
 ///
 /// The entry is matched on its key — the generated path, spelled exactly as the
-/// build spelled it — in each of the three tables. A key missing from any of them
+/// build spelled it — in each of the four tables. A key missing from any of them
 /// is [`RewriteRefusal::NotInTheMap`] just as a key missing from all is: a map
 /// with a line table and no digests beside it describes a pair of files nothing
 /// can verify, and one without its columns would leave a module's code to be
@@ -475,16 +583,21 @@ pub(crate) fn rewrite_sourcemap_entry(
     let key = py_str_literal(&entry.py_path.to_string_lossy());
     let prefix = format!("    {key}: ");
 
-    let mut replaced = [false; 3];
+    let mut replaced = [false; 4];
     let mut out = String::with_capacity(existing.len());
     // the tables are told apart by which header was last seen, because the key
     // is the same in each and a line matched without knowing its table would
     // write a line table where the digests belong
     let mut table = None;
     for line in existing.split_inclusive('\n') {
-        if let Some(header) = ["SOURCEMAP = {", "DIGESTS = {", "COLUMNS = {"]
-            .iter()
-            .position(|header| line.starts_with(header))
+        if let Some(header) = [
+            "SOURCEMAP = {",
+            "DIGESTS = {",
+            "COLUMNS = {",
+            "FUNCTIONS = {",
+        ]
+        .iter()
+        .position(|header| line.starts_with(header))
         {
             table = Some(header);
         } else if !line.starts_with("    ") {
@@ -496,7 +609,8 @@ pub(crate) fn rewrite_sourcemap_entry(
             out.push_str(&match index {
                 0 => sourcemap_line(entry),
                 1 => digests_line(entry),
-                _ => columns_line(entry),
+                2 => columns_line(entry),
+                _ => functions_line(entry),
             });
             replaced[index] = true;
             continue;
@@ -532,11 +646,12 @@ pub(crate) fn py_str_literal(s: &str) -> String {
 mod tests {
     use super::{
         BY_SOURCEMAP_FILENAME, OwnCode, RewriteRefusal, TracebackEntry, UNPACK_SRC, content_digest,
-        describe_module, pack_columns, pack_line_map, py_str_literal, render_sourcemap_module,
-        rewrite_sourcemap_entry, write_sourcemap_module,
+        describe_module, pack_columns, pack_functions, pack_line_map, py_str_literal,
+        render_sourcemap_module, rewrite_sourcemap_entry, write_sourcemap_module,
     };
     use crate::emit::Transpiled;
     use by_transforms::columns::{ColumnOrigin, Columns, Segment};
+    use by_transforms::functions::{ByPlace, FunctionKind, Functions, GeneratedFunction};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -552,6 +667,7 @@ mod tests {
             by_path: PathBuf::from(by),
             line_map: vec![None, Some(0)],
             columns: vec![Vec::new(), Vec::new()],
+            functions: Vec::new(),
             by_source: source.to_owned(),
             by_digest: content_digest(source.as_bytes()),
             py_digest: content_digest(python.as_bytes()),
@@ -585,6 +701,7 @@ mod tests {
             python: "x = 1\n",
             line_map: &[Some(0)],
             columns: &[Vec::new()],
+            functions: &[],
         });
 
         assert_eq!(described.by_path, dunce::simplified(&resolved));
@@ -657,6 +774,18 @@ mod tests {
             Vec::new(),
             Vec::new(),
         ];
+        edited.functions = vec![GeneratedFunction {
+            line: 2,
+            column: 4,
+            kind: FunctionKind::Block {
+                of: Some(ByPlace {
+                    line: 4,
+                    start: 4,
+                    end: 7,
+                }),
+            },
+            by_function: None,
+        }];
         let rewritten = rewrite_sourcemap_entry(&existing, &edited).expect("b is in the map");
 
         // what the whole-file renderer would have produced for the same set, so
@@ -687,6 +816,10 @@ mod tests {
         assert!(
             rewritten.contains(r#"    "/build/b.py": "0 9,9 14 3 4;;;","#),
             "the columns move with the entry:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"    "/build/b.py": "2 4 b 4:4:7 -;","#),
+            "the functions move with the entry:\n{rewritten}"
         );
         assert!(
             rewritten.contains(&format!(
@@ -871,6 +1004,35 @@ mod tests {
             rewrite_sourcemap_entry(&half, &a),
             Err(RewriteRefusal::NotInTheMap)
         );
+    }
+
+    /// a map whose functions table lacks the entry would leave the entry's frames told by the
+    /// functions of the module it was before, so it is refused as a missing table is
+    #[test]
+    fn an_entry_missing_from_the_functions_table_is_refused() {
+        let existing = render_sourcemap_module(
+            &[entry("/build/a.py", "/src/a.by", "a", "A")],
+            Path::new("/build"),
+            &OwnCode::default(),
+            "a-build",
+        );
+        let mut table = None;
+        let without: String = existing
+            .split_inclusive('\n')
+            .filter(|line| {
+                if line.ends_with("= {\n") {
+                    table = Some(*line);
+                }
+                !(table == Some("FUNCTIONS = {\n") && line.starts_with("    "))
+            })
+            .collect();
+        assert_ne!(without, existing);
+        let a = entry("/build/a.py", "/src/a.by", "a2", "A2");
+        assert_eq!(
+            rewrite_sourcemap_entry(&without, &a),
+            Err(RewriteRefusal::NotInTheMap)
+        );
+        assert!(rewrite_sourcemap_entry(&existing, &a).is_ok());
     }
 
     fn copied(start: u32, end: u32, line: u32, column: u32) -> Segment {
@@ -1059,6 +1221,134 @@ mod tests {
                  accepted.append(packed)\n\
              print(json.dumps(accepted))\n",
             &serde_json::json!([lines, columns]),
+        );
+        assert_eq!(accepted, serde_json::json!([]));
+    }
+
+    fn place(line: u32, start: u32, end: u32) -> ByPlace {
+        ByPlace { line, start, end }
+    }
+
+    /// one function of each kind, and one with no place where the `.by` spells no text, out of
+    /// the order a table holds them in
+    fn functions_of_each_kind() -> Functions {
+        vec![
+            GeneratedFunction {
+                line: 7,
+                column: 4,
+                kind: FunctionKind::Block {
+                    of: Some(place(5, 4, 7)),
+                },
+                by_function: Some(place(4, 4, 8)),
+            },
+            GeneratedFunction {
+                line: 2,
+                column: 0,
+                kind: FunctionKind::Helper,
+                by_function: None,
+            },
+            GeneratedFunction {
+                line: 7,
+                column: 0,
+                kind: FunctionKind::Renamed {
+                    name: Some(place(u32::MAX, 0, u32::MAX)),
+                },
+                by_function: None,
+            },
+            GeneratedFunction {
+                line: 9,
+                column: 12,
+                kind: FunctionKind::Renamed { name: None },
+                by_function: Some(place(4, 4, 8)),
+            },
+        ]
+    }
+
+    /// the packing is pinned as well as round tripped, since the debugger reads it with a parser
+    /// of its own
+    #[test]
+    fn functions_are_packed_as_the_map_s_comments_describe() {
+        assert_eq!(pack_functions(&Vec::new()), "");
+        assert_eq!(
+            pack_functions(&functions_of_each_kind()),
+            "2 0 h - -;7 0 r 4294967295:0:4294967295 -;7 4 b 5:4:7 4:4:8;9 12 r - 4:4:8;"
+        );
+    }
+
+    /// what a module's entry says of its functions is what the runner reads back out of it
+    #[test]
+    fn packed_functions_unpack_to_the_functions_they_were_packed_from() {
+        let functions = functions_of_each_kind();
+        let unpacked = run_unpacking(
+            "packed = json.loads(sys.argv[1])\n\
+             print(json.dumps(sorted([list(at), list(told)] \
+             for at, told in _unpack_functions(packed, 10).items())))\n",
+            &serde_json::json!(pack_functions(&functions)),
+        );
+        let as_json = |place: Option<ByPlace>| {
+            place.map_or(serde_json::Value::Null, |place| {
+                serde_json::json!([place.line, place.start, place.end])
+            })
+        };
+        let mut expected: Vec<serde_json::Value> = functions
+            .iter()
+            .map(|function| {
+                let (kind, stands_for) = match function.kind {
+                    FunctionKind::Block { of } => ("block", of),
+                    FunctionKind::Renamed { name } => ("renamed", name),
+                    FunctionKind::Helper => ("helper", None),
+                };
+                serde_json::json!([
+                    [function.line, function.column],
+                    [kind, as_json(stands_for), as_json(function.by_function)]
+                ])
+            })
+            .collect();
+        expected.sort_by_key(|function| (function[0][0].as_u64(), function[0][1].as_u64()));
+        assert_eq!(unpacked, serde_json::json!(expected));
+        assert_eq!(
+            run_unpacking(
+                "print(json.dumps(_unpack_functions(json.loads(sys.argv[1]), 0)))\n",
+                &serde_json::json!(""),
+            ),
+            serde_json::json!({})
+        );
+    }
+
+    /// a string `by` could not have written is refused by the reader rather than read as other
+    /// functions, as the other tables' are
+    #[test]
+    fn functions_the_packing_cannot_write_are_refused_by_the_unpacking() {
+        // each against a module of three lines
+        let functions = [
+            "0 0 h - -",
+            "0 0 h - -;;",
+            "0 0 x - -;",
+            "0 0 h -;",
+            "0 0 h - - -;",
+            "0 0 h 1:0:2 -;",
+            "0 0 b 1:2 -;",
+            "0 0 b 1:2:2 -;",
+            "0 0 b 1:3:2 -;",
+            "0 0 b 1:0:2:3 -;",
+            "0 0 r -1:0:2 -;",
+            "0 0 r 1:0:02 -;",
+            "0 0 r - 1:+0:2;",
+            "0  0 h - -;",
+            "-1 0 h - -;",
+            "0 ٤ h - -;",
+            "3 0 h - -;",
+            "1 0 h - -;0 4 h - -;",
+            "1 4 h - -;1 4 h - -;",
+            "4294967296 0 h - -;",
+        ];
+        let accepted = run_unpacking(
+            "accepted = []\n\
+             for packed in json.loads(sys.argv[1]):\n    \
+                 try:\n        _unpack_functions(packed, 3)\n    except ValueError:\n        continue\n    \
+                 accepted.append(packed)\n\
+             print(json.dumps(accepted))\n",
+            &serde_json::json!(functions),
         );
         assert_eq!(accepted, serde_json::json!([]));
     }

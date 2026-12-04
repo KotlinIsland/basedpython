@@ -42,8 +42,9 @@ use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use std::collections::HashMap;
 use ty_python_semantic::types::ide_support::SealedListing;
 
-use super::ast_driver::{AstPass, EpilogueLine, Fragment, PassContext};
+use super::ast_driver::{AstPass, EpilogueLine, Fragment, PassContext, TextFunction};
 use super::repeated_underscore::WrittenNames;
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 use crate::{Config, PythonVersion};
 
@@ -130,6 +131,8 @@ pub(crate) struct Modifiers<'src> {
     source: &'src str,
     written: WrittenNames<'src>,
     edits: Vec<Fix>,
+    /// the edits of `edits` that write a function's name under the one its visibility gives it
+    functions: Vec<TextFunction>,
     /// Needs `from typing import final` (decorator for classes/methods)
     needs_final: bool,
     /// Needs `from typing import Final` (type annotation for constants)
@@ -191,6 +194,7 @@ impl<'src> Modifiers<'src> {
             source,
             written,
             edits: Vec::new(),
+            functions: Vec::new(),
             needs_final: false,
             needs_final_annotation: false,
             needs_abstractmethod: false,
@@ -320,11 +324,20 @@ impl<'src> Modifiers<'src> {
             self.needs_dataclass_field = true;
             // two insertions rather than a replacement, so the lowerings written
             // inside the default still apply to it where it now sits
+            // the factory is a lambda of the transpiler's own
+            let opening = format!(
+                "{}(default_factory=",
+                self.written.imported("dataclasses", "field")
+            );
+            let text = format!("{opening}lambda: ");
+            self.functions.push(TextFunction {
+                range: TextRange::empty(default.range().start()),
+                name: opening.len()..opening.len() + "lambda".len(),
+                text: text.clone(),
+                record: FunctionRecord::Helper,
+            });
             self.edits.push(Fix::safe_edit(Edit::insertion(
-                format!(
-                    "{}(default_factory=lambda: ",
-                    self.written.imported("dataclasses", "field")
-                ),
+                text,
                 default.range().start(),
             )));
             self.edits.push(Fix::safe_edit(Edit::insertion(
@@ -544,7 +557,9 @@ impl<'src> Modifiers<'src> {
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
                     if self.at_module_level() {
                         self.private_renames.push(func.name.as_str().to_owned());
-                        self.rename_with_underscore(func.name.range());
+                        if let Some(renamed) = self.rename_with_underscore(func.name.range()) {
+                            self.record_renamed(func.name.range(), renamed);
+                        }
                     } else if self.class_body {
                         // a `private` method is name-mangled to `__name`, a
                         // `protected` one renamed to `_name`. a dunder is left
@@ -553,7 +568,10 @@ impl<'src> Modifiers<'src> {
                         // reach it. the one dunder where the keyword says
                         // something, `__init__`, is checked by ty at the
                         // construction site instead
-                        self.rename_with_visibility(&func.name, visibility_of(name));
+                        let renamed = self.rename_with_visibility(&func.name, visibility_of(name));
+                        if let Some(renamed) = renamed {
+                            self.record_renamed(func.name.range(), renamed);
+                        }
                     }
                 }
                 _ => {}
@@ -561,30 +579,50 @@ impl<'src> Modifiers<'src> {
         }
     }
 
-    /// Replace the identifier at `range` with its module-private spelling.
-    fn rename_with_underscore(&mut self, range: TextRange) {
-        let original = self.src(range).to_owned();
+    /// replaces the identifier at `range` with its module-private spelling, which is
+    /// answered. `None` for a name already spelled so, which is left as the author wrote it
+    fn rename_with_underscore(&mut self, range: TextRange) -> Option<String> {
+        let original = self.src(range);
+        let renamed = self.written.module_private(original);
+        if renamed == original {
+            return None;
+        }
         self.edits.push(Fix::safe_edit(Edit::range_replacement(
-            self.written.module_private(&original),
+            renamed.clone(),
             range,
         )));
+        Some(renamed)
     }
 
-    /// Replace `name` with the spelling `visibility` gives it. A no-op for a name
-    /// the rename would not hide — see [`visibility_rename`].
+    /// that the edit writing `renamed` over the name of a function at `range` writes the name
+    /// the function runs under, for the one the author wrote there
+    fn record_renamed(&mut self, range: TextRange, renamed: String) {
+        self.functions.push(TextFunction {
+            range,
+            name: 0..renamed.len(),
+            text: renamed,
+            record: FunctionRecord::Renamed { name: range },
+        });
+    }
+
+    /// replaces `name` with the spelling `visibility` gives it, which is answered. `None`, and
+    /// no edit, for a name the rename would not hide — see [`visibility_rename`]
     ///
-    /// The decision is made on the name the definition *has*, not on the source
+    /// the decision is made on the name the definition *has*, not on the source
     /// the range covers: an `init(…)` shorthand is named `__init__` while its
     /// range covers the `init` keyword, and renaming that would leave the class
-    /// with no constructor.
-    fn rename_with_visibility(&mut self, name: &ast::Identifier, visibility: MemberVisibility) {
-        let Some(renamed) = visibility_rename(name.as_str(), visibility.name_prefix()) else {
-            return;
-        };
+    /// with no constructor
+    fn rename_with_visibility(
+        &mut self,
+        name: &ast::Identifier,
+        visibility: MemberVisibility,
+    ) -> Option<String> {
+        let renamed = visibility_rename(name.as_str(), visibility.name_prefix())?;
         self.edits.push(Fix::safe_edit(Edit::range_replacement(
-            renamed,
+            renamed.clone(),
             name.range(),
         )));
+        Some(renamed)
     }
 
     /// Returns the source text for a range.
@@ -1067,6 +1105,7 @@ impl AstPass for ModifiersPass<'_> {
                 ctx.text_edits.push((range, repl));
             }
         }
+        ctx.text_functions.extend(inner.functions);
 
         // the references to a renamed module-level symbol are rewritten by
         // `visibility_rename`, which asks ty which binding each one resolves to —

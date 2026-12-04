@@ -1868,11 +1868,11 @@ impl AgreeingProject {
             let file =
                 system_path_to_file(&db, format!("/{name}.by")).expect("the module is there");
             let rebuild = || Some(Box::new(database()) as Box<dyn ty_python_semantic::Db>);
-            let (transpiled, _, _, requirements) =
+            let report =
                 by_transforms::transpile_typed_with_report(&db, file, &config, Some(&rebuild))
                     .expect("the module transpiles");
-            interpreted.push((name, transpiled));
-            program.merge(requirements);
+            interpreted.push((name, report.python));
+            program.merge(report.requirements);
 
             let program_file = db.program_file(file);
             let parsed = parsed_module(&db, program_file.python_file(&db)).load(&db);

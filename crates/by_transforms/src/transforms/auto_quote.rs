@@ -56,6 +56,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::quotes::WrittenQuotes;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_one_type_expr};
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 pub(crate) struct AutoQuote<'src> {
@@ -271,8 +272,9 @@ impl DeferredReads<'_> {
 
 impl DeferredReads<'_> {
     /// what reads each forward reference in `slice`, where it is a name of a function no module
-    /// has, once the function has bound it: `, F=lambda: F`
-    fn readers_of_forward_references(&self, slice: &Expr) -> String {
+    /// has, once the function has bound it: `, F=lambda: F`, each lambda a helper of the
+    /// transpiler's own
+    fn readers_of_forward_references(&self, slice: &Expr) -> Vec<Fragment> {
         struct Names<'a> {
             types: &'a dyn TypeInfo,
             names: std::collections::BTreeSet<String>,
@@ -292,12 +294,14 @@ impl DeferredReads<'_> {
             names: std::collections::BTreeSet::new(),
         };
         names.visit_expr(slice);
-        let mut readers = String::new();
+        let mut readers = Vec::new();
         for name in &names.names {
-            readers.push_str(", ");
-            readers.push_str(name);
-            readers.push_str("=lambda: ");
-            readers.push_str(name);
+            readers.push(Fragment::Lit(format!(", {name}=")));
+            readers.push(Fragment::Function(
+                "lambda".to_owned(),
+                FunctionRecord::Helper,
+            ));
+            readers.push(Fragment::Lit(format!(": {name}")));
         }
         readers
     }
@@ -356,16 +360,16 @@ impl<'a> Visitor<'a> for DeferredReads<'_> {
                     let readers = if self.in_function {
                         self.readers_of_forward_references(&subscript.slice)
                     } else {
-                        String::new()
+                        Vec::new()
                     };
-                    self.told.push((
-                        expr.range(),
-                        vec![
-                            Fragment::Lit(format!("{}(", crate::runtime::FORWARD.name())),
-                            Fragment::Src(expr.range()),
-                            Fragment::Lit(format!(", __name__{readers})")),
-                        ],
-                    ));
+                    let mut told = vec![
+                        Fragment::Lit(format!("{}(", crate::runtime::FORWARD.name())),
+                        Fragment::Src(expr.range()),
+                        Fragment::Lit(", __name__".to_owned()),
+                    ];
+                    told.extend(readers);
+                    told.push(Fragment::Lit(")".to_owned()));
+                    self.told.push((expr.range(), told));
                 }
             }
             Expr::Call(call) => {

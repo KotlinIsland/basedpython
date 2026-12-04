@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use by_transforms::columns::{Columns, LineColumns};
 use by_transforms::config::Config;
+use by_transforms::functions::{Functions, GeneratedFunction};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
@@ -66,6 +67,9 @@ pub struct Transpiled<'a> {
     /// for each generated line, which of its columns are the author's text and where in the
     /// `.by` that text is
     pub columns: &'a [LineColumns],
+    /// each function the generated python defines that the transpiler wrote or renamed, and
+    /// what it stands for in the `.by`
+    pub functions: &'a [GeneratedFunction],
 }
 
 /// What a run of [`check_and_transpile`] found.
@@ -117,6 +121,7 @@ enum Outcome {
         python: String,
         line_map: Vec<Option<u32>>,
         columns: Columns,
+        functions: Functions,
         requirements: by_transforms::RuntimeRequirements,
     },
     /// the transpiler declined to emit the module, for whatever reason it gave
@@ -200,11 +205,12 @@ pub fn check_and_transpile(
             }),
         );
         match transpiled {
-            Ok(Ok((python, line_map, columns, requirements))) => Outcome::Transpiled {
-                python,
-                line_map,
-                columns,
-                requirements,
+            Ok(Ok(report)) => Outcome::Transpiled {
+                python: report.python,
+                line_map: report.line_map,
+                columns: report.columns,
+                functions: report.functions,
+                requirements: report.requirements,
             },
             Ok(Err(error)) => Outcome::Failed(error),
             Err(panic) => Outcome::Panicked(panic),
@@ -235,6 +241,7 @@ pub fn check_and_transpile(
                 python,
                 line_map,
                 columns,
+                functions,
                 requirements: needed,
             } => {
                 requirements.merge(needed);
@@ -251,6 +258,7 @@ pub fn check_and_transpile(
                     python: &python,
                     line_map: &line_map,
                     columns: &columns,
+                    functions: &functions,
                 })?;
                 continue;
             }
@@ -606,6 +614,7 @@ mod tests {
             python: String::new(),
             line_map: Vec::new(),
             columns: Vec::new(),
+            functions: Vec::new(),
             requirements: by_transforms::RuntimeRequirements::default(),
         }
     }

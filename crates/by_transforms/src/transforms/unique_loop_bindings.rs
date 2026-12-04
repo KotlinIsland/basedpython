@@ -52,6 +52,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::source_util::{line_indent, line_start};
+use crate::functions::FunctionRecord;
 use crate::type_info::{CaptureKind, TypeInfo};
 
 /// which of a loop's bindings a lowering can bind by value
@@ -285,7 +286,9 @@ impl<'a, 'ast> UniqueLoopBindings<'a, 'ast> {
         self.wraps.push((
             expr.range(),
             vec![
-                Fragment::Lit(format!("(lambda {arguments}: {open}")),
+                Fragment::Lit("(".to_owned()),
+                Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
+                Fragment::Lit(format!(" {arguments}: {open}")),
                 Fragment::Src(expr.range()),
                 Fragment::Lit(format!("{close})({arguments})")),
             ],

@@ -46,6 +46,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::ast_driver::{AstPass, Fragment, PassContext};
 use super::generics::some_hole;
 use super::repeated_underscore::WrittenNames;
+use crate::functions::FunctionRecord;
 use crate::type_info::{SynthesizedType, TypeInfo};
 
 /// The return type of each `decorator def` that wrote no return annotation, by the
@@ -347,8 +348,15 @@ impl State<'_> {
             .type_params
             .as_deref()
             .filter(|type_params| type_params.iter().any(|param| some_hole(param).is_none()));
+        // each of the three is the function the author wrote, declared under its name
         let named = |header: &mut Vec<Fragment>, text: String, rest: String| {
             header.push(Fragment::Lit(text));
+            header.push(Fragment::Function(
+                fn_name.to_string(),
+                FunctionRecord::Renamed {
+                    name: func.name.range(),
+                },
+            ));
             header.extend(type_params.map(|type_params| Fragment::Src(type_params.range())));
             header.push(Fragment::Lit(rest));
         };
@@ -357,7 +365,7 @@ impl State<'_> {
         let mut header: Vec<Fragment> = Vec::new();
         named(
             &mut header,
-            format!("@{overload}\n{base_indent}def {fn_name}"),
+            format!("@{overload}\n{base_indent}def "),
             format!("({decorated}: "),
         );
         decorated_type(&mut header);
@@ -373,7 +381,7 @@ impl State<'_> {
         // function
         named(
             &mut header,
-            format!(": ...\n{base_indent}@{overload}\n{base_indent}def {fn_name}"),
+            format!(": ...\n{base_indent}@{overload}\n{base_indent}def "),
             "(".to_owned(),
         );
         if !options.is_empty() {
@@ -390,7 +398,7 @@ impl State<'_> {
 
         named(
             &mut header,
-            format!("\n{base_indent}def {fn_name}"),
+            format!("\n{base_indent}def "),
             format!("({decorated}=None"),
         );
         if !options.is_empty() {
@@ -441,10 +449,17 @@ impl State<'_> {
             format!("{self_name}({decorated}, {recursive_kw_args})")
         };
 
+        // the function it hands back, which takes the decorated function, is its own
         let dispatch = |prefix: &str| {
-            format!(
-                "{prefix}if {decorated} is None:\n{body_indent}    def {inner_name}({decorated}):\n{body_indent}        return {recursive_call}\n{body_indent}    return {inner_name}\n{body_indent}"
-            )
+            vec![
+                Fragment::Lit(format!(
+                    "{prefix}if {decorated} is None:\n{body_indent}    def "
+                )),
+                Fragment::Function(inner_name.clone(), FunctionRecord::Helper),
+                Fragment::Lit(format!(
+                    "({decorated}):\n{body_indent}        return {recursive_call}\n{body_indent}    return {inner_name}\n{body_indent}"
+                )),
+            ]
         };
         // the name is bound after the declaration, where the dispatcher exists; a lowering
         // inside it only reads the name when it runs
@@ -455,10 +470,8 @@ impl State<'_> {
         // `def` does. the source carries no colon and no body statement to anchor
         // edits on, so the whole declaration is replaced in one go
         let Some(first_stmt) = func.body.first() else {
-            header.push(Fragment::Lit(format!(
-                "{body}...{bind_self}",
-                body = dispatch(&format!("\n{body_indent}"))
-            )));
+            header.extend(dispatch(&format!("\n{body_indent}")));
+            header.push(Fragment::Lit(format!("...{bind_self}")));
             self.template(
                 TextRange::new(deco.range().start(), func.range().end()),
                 header,
@@ -507,7 +520,7 @@ impl State<'_> {
 
         self.template(
             TextRange::new(body_first_pos, body_first_pos),
-            vec![Fragment::Lit(dispatch(&prefix))],
+            dispatch(&prefix),
         );
         let end = func.range().end();
         self.template(TextRange::new(end, end), vec![Fragment::Lit(bind_self)]);

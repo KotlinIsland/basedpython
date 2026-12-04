@@ -52,6 +52,35 @@ pub type LineColumns = Vec<Segment>;
 /// the runs of every line of a text, one entry per line
 pub type Columns = Vec<LineColumns>;
 
+/// where a run of a generated line's bytes came from, as the steps of a transpile describe their
+/// text to each other: a [`ColumnOrigin`], or a function's mark
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunOrigin {
+    Copied {
+        line: u32,
+        column: u32,
+    },
+    Qualifier,
+    /// the name of a function the transpiler wrote or renamed, or the `lambda` of one it wrote,
+    /// which the transpile's record of such functions holds at this index. the columns a
+    /// transpile answers have none, as the record is answered beside them (see
+    /// [`crate::functions`])
+    Function(u32),
+}
+
+/// a [`Segment`] as the steps of a transpile describe it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) origin: RunOrigin,
+}
+
+pub(crate) type LineRuns = Vec<Run>;
+
+/// [`Columns`] as the steps of a transpile describe them
+pub(crate) type Runs = Vec<LineRuns>;
+
 /// the lines of `text` as python numbers them: split on `\n`, a final line counted whether or
 /// not anything terminates it, and no line after a final `\n`
 fn lines(text: &str) -> Vec<&str> {
@@ -67,7 +96,7 @@ fn to_u32(value: usize) -> u32 {
 }
 
 /// `text` described against itself: every byte copied from where it is
-pub(crate) fn identity(text: &str) -> Columns {
+pub(crate) fn identity(text: &str) -> Runs {
     lines(text)
         .iter()
         .enumerate()
@@ -75,14 +104,14 @@ pub(crate) fn identity(text: &str) -> Columns {
         .collect()
 }
 
-fn copied_line(index: usize, line: &str) -> LineColumns {
+fn copied_line(index: usize, line: &str) -> LineRuns {
     if line.is_empty() {
         return Vec::new();
     }
-    vec![Segment {
+    vec![Run {
         start: 0,
         end: to_u32(line.len()),
-        origin: ColumnOrigin::Copied {
+        origin: RunOrigin::Copied {
             line: to_u32(index),
             column: 0,
         },
@@ -96,7 +125,7 @@ fn copied_line(index: usize, line: &str) -> LineColumns {
 ///
 /// for a step that rewrites text without saying where the result came from, which keeps the
 /// lines it did not touch
-pub(crate) fn equal_lines(input: &str, text: &str) -> Columns {
+pub(crate) fn equal_lines(input: &str, text: &str) -> Runs {
     let before = lines(input);
     let after = lines(text);
     if before.len() != after.len() {
@@ -134,8 +163,8 @@ fn line_starts(text: &str) -> Vec<usize> {
 struct Builder<'a> {
     input_starts: Vec<usize>,
     input: &'a str,
-    columns: Columns,
-    line: LineColumns,
+    columns: Runs,
+    line: LineRuns,
     column: u32,
 }
 
@@ -150,7 +179,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn push_segment(&mut self, length: usize, origin: Option<ColumnOrigin>) {
+    fn push_segment(&mut self, length: usize, origin: Option<RunOrigin>) {
         let start = self.column;
         self.column += to_u32(length);
         let Some(origin) = origin else {
@@ -166,13 +195,14 @@ impl<'a> Builder<'a> {
         {
             let continues = match (last.origin, origin) {
                 (
-                    ColumnOrigin::Copied { line, column },
-                    ColumnOrigin::Copied {
+                    RunOrigin::Copied { line, column },
+                    RunOrigin::Copied {
                         line: next_line,
                         column: next_column,
                     },
                 ) => line == next_line && column + (last.end - last.start) == next_column,
-                (ColumnOrigin::Qualifier, ColumnOrigin::Qualifier) => true,
+                (RunOrigin::Qualifier, RunOrigin::Qualifier) => true,
+                (RunOrigin::Function(last), RunOrigin::Function(next)) => last == next,
                 _ => false,
             };
             if continues {
@@ -180,7 +210,7 @@ impl<'a> Builder<'a> {
                 return;
             }
         }
-        self.line.push(Segment {
+        self.line.push(Run {
             start,
             end: self.column,
             origin,
@@ -201,19 +231,19 @@ impl<'a> Builder<'a> {
                 offset += 1;
             }
             let (line, column) = position(&self.input_starts, offset);
-            self.push_segment(piece.len(), Some(ColumnOrigin::Copied { line, column }));
+            self.push_segment(piece.len(), Some(RunOrigin::Copied { line, column }));
             offset += piece.len();
         }
         debug_assert!(offset <= self.input.len());
     }
 
-    /// `text`, written by the transpiler, as a qualifier or not
-    fn written(&mut self, text: &str, qualifier: bool) {
+    /// `text`, written by the transpiler, described as `origin` or as the transpiler's alone
+    fn written(&mut self, text: &str, origin: Option<RunOrigin>) {
         for (index, piece) in text.split('\n').enumerate() {
             if index > 0 {
                 self.newline();
             }
-            self.push_segment(piece.len(), qualifier.then_some(ColumnOrigin::Qualifier));
+            self.push_segment(piece.len(), origin);
         }
     }
 
@@ -221,13 +251,16 @@ impl<'a> Builder<'a> {
         for (text, origin) in replacement.runs() {
             match origin {
                 Origin::Copied(from) => self.copied(text, from),
-                Origin::Generated(_) => self.written(text, false),
-                Origin::Qualifier(_) => self.written(text, true),
+                Origin::Generated(_) => self.written(text, None),
+                Origin::Qualifier(_) => self.written(text, Some(RunOrigin::Qualifier)),
+                Origin::Function { function, .. } => {
+                    self.written(text, Some(RunOrigin::Function(function)));
+                }
             }
         }
     }
 
-    fn finish(mut self, text: &str) -> Columns {
+    fn finish(mut self, text: &str) -> Runs {
         // the last line, unless a final `\n` closed it and nothing followed
         if !text.is_empty() && !text.ends_with('\n') {
             self.columns.push(self.line);
@@ -240,7 +273,7 @@ impl<'a> Builder<'a> {
 ///
 /// `edits` are ascending by start and do not overlap, in `input`'s byte offsets, as
 /// [`crate::source_map::line_table`] takes them; insertions at one offset keep their order
-pub(crate) fn edited(input: &str, edits: &[(usize, usize, Replacement)]) -> (String, Columns) {
+pub(crate) fn edited(input: &str, edits: &[(usize, usize, Replacement)]) -> (String, Runs) {
     let mut text = String::with_capacity(input.len());
     let mut builder = Builder::new(input);
     let mut cursor = 0usize;
@@ -260,15 +293,15 @@ pub(crate) fn edited(input: &str, edits: &[(usize, usize, Replacement)]) -> (Str
 /// `outer`, the columns of a text against an intermediate one, composed with `inner`, the
 /// intermediate text's against an input: the text's columns against the input. a byte the
 /// intermediate text's transpiler wrote stays the transpiler's
-pub(crate) fn compose(outer: &[LineColumns], inner: &[LineColumns]) -> Columns {
+pub(crate) fn compose(outer: &[LineRuns], inner: &[LineRuns]) -> Runs {
     outer
         .iter()
         .map(|line| {
-            let mut composed: LineColumns = Vec::new();
+            let mut composed: LineRuns = Vec::new();
             for segment in line {
                 match segment.origin {
-                    ColumnOrigin::Qualifier => composed.push(*segment),
-                    ColumnOrigin::Copied { line, column } => {
+                    RunOrigin::Qualifier | RunOrigin::Function(_) => composed.push(*segment),
+                    RunOrigin::Copied { line, column } => {
                         let Some(through) = inner.get(line as usize) else {
                             continue;
                         };
@@ -280,15 +313,14 @@ pub(crate) fn compose(outer: &[LineColumns], inner: &[LineColumns]) -> Columns {
                                 continue;
                             }
                             let origin = match piece.origin {
-                                ColumnOrigin::Qualifier => ColumnOrigin::Qualifier,
-                                ColumnOrigin::Copied { line, column: from } => {
-                                    ColumnOrigin::Copied {
-                                        line,
-                                        column: from + (start - piece.start),
-                                    }
-                                }
+                                RunOrigin::Qualifier => RunOrigin::Qualifier,
+                                RunOrigin::Function(function) => RunOrigin::Function(function),
+                                RunOrigin::Copied { line, column: from } => RunOrigin::Copied {
+                                    line,
+                                    column: from + (start - piece.start),
+                                },
                             };
-                            composed.push(Segment {
+                            composed.push(Run {
                                 start: segment.start + (start - column),
                                 end: segment.start + (end - column),
                                 origin,
@@ -304,7 +336,7 @@ pub(crate) fn compose(outer: &[LineColumns], inner: &[LineColumns]) -> Columns {
 
 /// `columns`, the columns of `text` against `source`, with every copied run that is not the
 /// bytes of `source` it claims to be left the transpiler's
-pub(crate) fn verified(columns: Columns, text: &str, source: &str) -> Columns {
+pub(crate) fn verified(columns: Runs, text: &str, source: &str) -> Runs {
     let text_lines = lines(text);
     let source_lines = lines(source);
     columns
@@ -316,10 +348,10 @@ pub(crate) fn verified(columns: Columns, text: &str, source: &str) -> Columns {
             };
             line.into_iter()
                 .filter(|segment| match segment.origin {
-                    ColumnOrigin::Qualifier => written
+                    RunOrigin::Qualifier | RunOrigin::Function(_) => written
                         .get(segment.start as usize..segment.end as usize)
                         .is_some(),
-                    ColumnOrigin::Copied { line, column } => {
+                    RunOrigin::Copied { line, column } => {
                         let claimed = written.get(segment.start as usize..segment.end as usize);
                         let length = (segment.end - segment.start) as usize;
                         let actual = source_lines.get(line as usize).and_then(|source| {
@@ -333,21 +365,106 @@ pub(crate) fn verified(columns: Columns, text: &str, source: &str) -> Columns {
         .collect()
 }
 
-/// `columns` with `count` lines the transpiler wrote inserted before line `at`
-pub(crate) fn insert_written_lines(columns: &mut Columns, at: usize, count: usize) {
-    let at = at.min(columns.len());
-    columns.splice(at..at, std::iter::repeat_n(Vec::new(), count));
+/// the columns `runs` describe, the runs that mark a function's name left out, each byte of
+/// them the transpiler's
+pub(crate) fn answered(runs: Runs) -> Columns {
+    runs.into_iter()
+        .map(|line| {
+            line.into_iter()
+                .filter_map(|run| {
+                    let origin = match run.origin {
+                        RunOrigin::Copied { line, column } => ColumnOrigin::Copied { line, column },
+                        RunOrigin::Qualifier => ColumnOrigin::Qualifier,
+                        RunOrigin::Function(_) => return None,
+                    };
+                    Some(Segment {
+                        start: run.start,
+                        end: run.end,
+                        origin,
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// the places in the `.by` of ranges of a text, whose columns against the `.by` are `columns`
+pub(crate) struct CopiedPlaces<'a> {
+    columns: &'a [LineRuns],
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> CopiedPlaces<'a> {
+    pub(crate) fn new(columns: &'a [LineRuns], text: &'a str) -> Self {
+        Self {
+            columns,
+            text,
+            starts: line_starts(text),
+        }
+    }
+
+    /// the `.by` place, a zero-based line and the byte columns `start..end` of it, of `range`
+    /// of the text, when it is on one line and every byte of it is copied from one run of one
+    /// line of the `.by`: what it copies is then the `.by`'s text there
+    pub(crate) fn place(&self, range: std::ops::Range<usize>) -> Option<(u32, u32, u32)> {
+        if range.start >= range.end || self.text.get(range.clone())?.contains('\n') {
+            return None;
+        }
+        let (line, from) = position(&self.starts, range.start);
+        copied_run_place(self.columns.get(line as usize)?, from, to_u32(range.len()))
+    }
+}
+
+/// the `.by` place of the `length` bytes at column `from` of a line whose runs are `runs`, when
+/// every byte of them is copied from one run of one line of the `.by`
+fn copied_run_place(runs: &[Run], from: u32, length: u32) -> Option<(u32, u32, u32)> {
+    let to = from + length;
+    let mut at = from;
+    let mut place: Option<(u32, u32, u32)> = None;
+    for segment in runs {
+        if at >= to {
+            break;
+        }
+        if segment.end <= at {
+            continue;
+        }
+        let RunOrigin::Copied {
+            line: by_line,
+            column,
+        } = segment.origin
+        else {
+            return None;
+        };
+        if segment.start > at {
+            return None;
+        }
+        let by_column = column + (at - segment.start);
+        let covered = segment.end.min(to);
+        place = match place {
+            None => Some((by_line, by_column, by_column + (covered - at))),
+            Some((place_line, start, end)) if place_line == by_line && end == by_column => {
+                Some((place_line, start, end + (covered - at)))
+            }
+            Some(_) => return None,
+        };
+        at = covered;
+    }
+    if at < to {
+        return None;
+    }
+    place
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn copied(start: u32, end: u32, line: u32, column: u32) -> Segment {
-        Segment {
+    fn copied(start: u32, end: u32, line: u32, column: u32) -> Run {
+        Run {
             start,
             end,
-            origin: ColumnOrigin::Copied { line, column },
+            origin: RunOrigin::Copied { line, column },
         }
     }
 
@@ -375,10 +492,10 @@ mod tests {
             columns,
             vec![vec![
                 copied(0, 4, 0, 0),
-                Segment {
+                Run {
                     start: 4,
                     end: 13,
-                    origin: ColumnOrigin::Qualifier
+                    origin: RunOrigin::Qualifier
                 },
                 copied(13, 28, 0, 4),
             ]]

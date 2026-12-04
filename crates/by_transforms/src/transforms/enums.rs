@@ -36,7 +36,7 @@ use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use super::repeated_underscore::{CodeNames, WrittenNames};
 use super::source_util::{is_synthetic_decorator, line_indent, line_start};
 use crate::Config;
-use crate::columns::Columns;
+use crate::columns::Runs;
 use crate::source_map::Replacement;
 
 /// Result of the enum-lowering phase: the rewritten source and an output-line →
@@ -45,7 +45,7 @@ pub(crate) struct EnumLowering<'a> {
     pub(crate) output: Cow<'a, str>,
     pub(crate) line_map: Vec<Option<u32>>,
     /// the output's columns against the source, when the output is not the source
-    pub(crate) columns: Option<Columns>,
+    pub(crate) columns: Option<Runs>,
     pub(crate) errors: Vec<String>,
 }
 
@@ -505,17 +505,18 @@ fn emit_variant_class(
             // member), matched as `case A.Baz:`. `__repr__` is the bare name
             out.push_gen(&format!("class {mangled}({enum_name}):\n"));
             out.push_gen("    __slots__ = ()\n");
-            out.push_gen(&format!(
-                "    def __repr__(self): return {:?}\n",
-                variant.name
-            ));
+            out.push_gen("    def ");
+            out.push_helper_name("__repr__");
+            out.push_gen(&format!("(self): return {:?}\n", variant.name));
             // the singleton is reachable only as `Enum.Variant`, and its class is
             // not — so `copy`/`pickle` would rebuild it as a second instance (or
             // fail outright) unless it reduces to that path. a `__reduce__`
             // returning a name makes both return the original object, which is
             // what the idiomatic `Enum` lowering of an all-unit enum already does
+            out.push_gen("    def ");
+            out.push_helper_name("__reduce__");
             out.push_gen(&format!(
-                "    def __reduce__(self): return {}(self).__qualname__\n",
+                "(self): return {}(self).__qualname__\n",
                 imports.builtin("type")
             ));
             if !config.is_stub {
@@ -651,6 +652,12 @@ impl Out {
         }
         // anything left open by generated text is generated too
         self.open_origin = None;
+    }
+
+    /// appends the name of a function the lowering writes for itself, on a line it began
+    fn push_helper_name(&mut self, name: &str) {
+        self.runs.push_function(name, 0, crate::functions::HELPER);
+        self.text.push_str(name);
     }
 
     /// Drop a single trailing newline (and its map entry) if present.

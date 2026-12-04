@@ -24,7 +24,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::str::Quote;
 use ruff_python_ast::visitor::transformer::Transformer;
@@ -57,7 +57,8 @@ use super::{
     use_site_variance, visibility_rename,
 };
 use crate::Config;
-use crate::columns::Columns;
+use crate::columns::Runs;
+use crate::functions::FunctionRecord;
 use crate::source_map::Replacement;
 use crate::type_info::TypeInfo;
 
@@ -105,6 +106,9 @@ pub(crate) enum Fragment {
     /// python text the lowering writes, each string literal in which is a value of its own,
     /// spelled as a [`Fragment::Str`] is
     Code(String),
+    /// the name of a function the lowering writes or renames, or the `lambda` of a lambda it
+    /// writes, with what the function stands for (see [`crate::functions`])
+    Function(String, FunctionRecord),
 }
 
 impl Fragment {
@@ -115,7 +119,9 @@ impl Fragment {
         fragments
             .iter()
             .map(|fragment| match fragment {
-                Fragment::Lit(text) | Fragment::Code(text) => text.clone(),
+                Fragment::Lit(text) | Fragment::Code(text) | Fragment::Function(text, _) => {
+                    text.clone()
+                }
                 Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
                 Fragment::Src(_) | Fragment::Operand(_) | Fragment::Quote(_) => String::new(),
             })
@@ -133,7 +139,9 @@ impl Fragment {
     /// the source span this fragment passes through, quoted or not
     pub(crate) fn passthrough(&self) -> Option<TextRange> {
         match self {
-            Fragment::Lit(_) | Fragment::Str(_) | Fragment::Code(_) => None,
+            Fragment::Lit(_) | Fragment::Str(_) | Fragment::Code(_) | Fragment::Function(..) => {
+                None
+            }
             Fragment::Src(span) => Some(*span),
             Fragment::Operand(operand) => Some(operand.span()),
             Fragment::Quote(quoted) => Some(quoted.range()),
@@ -209,7 +217,11 @@ fn spell_strings<'t>(
                     helpers.extend(read);
                     spelled
                 }
-                Fragment::Lit(_) | Fragment::Src(_) | Fragment::Operand(_) | Fragment::Quote(_) => {
+                Fragment::Lit(_)
+                | Fragment::Src(_)
+                | Fragment::Operand(_)
+                | Fragment::Quote(_)
+                | Fragment::Function(..) => {
                     continue;
                 }
             };
@@ -236,6 +248,9 @@ struct SpliceEnv<'a> {
     /// whether a forward reference was written as a [`text_call`], whose helper the module has
     /// to be given
     reads_text: std::cell::Cell<bool>,
+    /// what each function the splice writes the name of stands for, by the index its name is
+    /// marked with
+    functions: RefCell<Vec<FunctionRecord>>,
 }
 
 impl<'a> SpliceEnv<'a> {
@@ -245,6 +260,53 @@ impl<'a> SpliceEnv<'a> {
             fields,
             errors: RefCell::new(Vec::new()),
             reads_text: std::cell::Cell::new(false),
+            // a helper is marked by every step of the transpile with the one index
+            functions: RefCell::new(vec![FunctionRecord::Helper]),
+        }
+    }
+
+    /// `name`, written by an edit at `anchor`, marked with the index of `record` among the
+    /// functions written. a transpile writing more functions than an index can count fails
+    fn push_function(
+        &self,
+        out: &mut Replacement,
+        name: &str,
+        anchor: usize,
+        record: &FunctionRecord,
+    ) {
+        if *record == FunctionRecord::Helper {
+            out.push_function(name, anchor, crate::functions::HELPER);
+            return;
+        }
+        let mut functions = self.functions.borrow_mut();
+        let Ok(index) = u32::try_from(functions.len()) else {
+            self.errors.borrow_mut().push(format!(
+                "the transpile writes more functions than its record of them can count, at \
+                 `{name}`"
+            ));
+            out.push_generated(name, anchor);
+            return;
+        };
+        functions.push(record.clone());
+        out.push_function(name, anchor, index);
+    }
+
+    /// `text`, written by an edit at `anchor`, with the part of it `function` says is a
+    /// function's name marked with what that function stands for
+    fn push_text(
+        &self,
+        out: &mut Replacement,
+        text: &str,
+        function: Option<&TextFunction>,
+        anchor: usize,
+    ) {
+        match function {
+            Some(function) if text.get(function.name.clone()).is_some() => {
+                out.push_generated(&text[..function.name.start], anchor);
+                self.push_function(out, &text[function.name.clone()], anchor, &function.record);
+                out.push_generated(&text[function.name.end..], anchor);
+            }
+            _ => out.push_generated(text, anchor),
         }
     }
 }
@@ -294,6 +356,20 @@ impl EpilogueLine {
     }
 }
 
+/// a text edit that writes the name of a function a lowering writes or renames — see
+/// [`PassContext::text_functions`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TextFunction {
+    /// where the edit is
+    pub(crate) range: TextRange,
+    /// what the edit writes
+    pub(crate) text: String,
+    /// the bytes of `text` that are the function's name
+    pub(crate) name: std::ops::Range<usize>,
+    /// what the function stands for
+    pub(crate) record: FunctionRecord,
+}
+
 /// Mutable state shared across every pass during a single transpile.
 #[derive(Default)]
 pub(crate) struct PassContext {
@@ -322,6 +398,10 @@ pub(crate) struct PassContext {
     /// surrounding context contains basedpython markers a sibling pass
     /// hasn't lowered yet
     pub(crate) text_edits: Vec<(TextRange, String)>,
+    /// the [`text_edits`](Self::text_edits) that write the name of a function, each with the
+    /// part of its text that is the name and what the function stands for (see
+    /// [`crate::functions`]). an edit is found by its range and its text
+    pub(crate) text_functions: Vec<TextFunction>,
     /// Indices into [`text_edits`](Self::text_edits) of the edits a later pass withdrew,
     /// because a replacement of its own re-renders what they wrote. They stay in the list,
     /// whose order is how the driver knows which pass wrote each edit, and are left out
@@ -605,7 +685,8 @@ pub(crate) fn render_expr(expr: &Expr) -> String {
 /// A sub-statement edit's replacement: plain text, or a template whose `Src`
 /// passthrough spans compose with nested edits.
 enum SubPatch {
-    Text(String),
+    /// plain text, with the part of it that is the name of a function it writes, if any
+    Text(String, Option<TextFunction>),
     Template(Vec<Fragment>),
     /// a template anchored at a statement boundary — see
     /// [`PassContext::statement_inserts`]. Materializes exactly like
@@ -697,7 +778,7 @@ fn rewrites_covered_source(range: TextRange, frags: &[Fragment], source: &str) -
     let mut rest = covered;
     for frag in frags {
         let piece = match frag {
-            Fragment::Lit(text) => text.as_str(),
+            Fragment::Lit(text) | Fragment::Function(text, _) => text.as_str(),
             // a quote writes delimiters no source has there, and a string is the lowering's
             Fragment::Quote(_) | Fragment::Str(_) | Fragment::Code(_) => return true,
             Fragment::Src(span) => {
@@ -741,6 +822,7 @@ fn materialize_fragments(
     for (i, frag) in frags.iter().enumerate() {
         match frag {
             Fragment::Lit(s) => out.push_generated(s, anchor),
+            Fragment::Function(name, record) => env.push_function(out, name, anchor, record),
             // every one is spelled before the splice ([`spell_strings`]), where the helper a
             // spelling may read can still be given
             Fragment::Str(value) => match str_value(env.fields, offset_range(anchor), value) {
@@ -892,7 +974,7 @@ fn apply_within(
         out.push_source(source, cursor, s);
         emitted[idx] = true;
         match &all[idx].2 {
-            SubPatch::Text(t) => out.push_generated(t, s),
+            SubPatch::Text(t, function) => env.push_text(out, t, function.as_ref(), s),
             SubPatch::Template(frags)
             | SubPatch::Statement(frags)
             | SubPatch::Relocating(frags)
@@ -957,7 +1039,7 @@ fn splice(
     tagged.sort_by(|(a, _), (b, _)| {
         let priority = |e: &(usize, usize, SubPatch)| {
             let rewrites = i64::from(match &e.2 {
-                SubPatch::Text(_) => false,
+                SubPatch::Text(..) => false,
                 SubPatch::Template(frags)
                 | SubPatch::Statement(frags)
                 | SubPatch::Relocating(frags)
@@ -1050,7 +1132,9 @@ fn splice(
                 if !claimed[j] {
                     emitted[j] = true;
                     match &sub_edits[j].2 {
-                        SubPatch::Text(t) => combined.push_generated(t, start),
+                        SubPatch::Text(t, function) => {
+                            env.push_text(&mut combined, t, function.as_ref(), start);
+                        }
                         SubPatch::Template(frags)
                         | SubPatch::Statement(frags)
                         | SubPatch::Relocating(frags)
@@ -1078,7 +1162,11 @@ fn splice(
         emitted[i] = true;
         let repl = match &sub_edits[i].2 {
             // a plain-text replacement wins over anything inside it
-            SubPatch::Text(t) => Replacement::generated(t, start),
+            SubPatch::Text(t, function) => {
+                let mut out = Replacement::default();
+                env.push_text(&mut out, t, function.as_ref(), start);
+                out
+            }
             SubPatch::Template(frags)
             | SubPatch::Statement(frags)
             | SubPatch::Relocating(frags)
@@ -1185,7 +1273,7 @@ fn lost_edits(
             )
         });
         let passes_through = |other: usize| match &sub_edits[other].2 {
-            SubPatch::Text(_) => false,
+            SubPatch::Text(..) => false,
             SubPatch::Template(frags)
             | SubPatch::Statement(frags)
             | SubPatch::Relocating(frags)
@@ -1196,7 +1284,7 @@ fn lost_edits(
         };
         let accounts = |other: usize| {
             let patch = &sub_edits[other].2;
-            let deletes = matches!(patch, SubPatch::Text(text) if text.is_empty());
+            let deletes = matches!(patch, SubPatch::Text(text, _) if text.is_empty());
             let same = (sub_edits[other].0, sub_edits[other].1) == (start, end)
                 && writes_the_same(patch, &sub_edits[index].2);
             let winner = match origins[other].as_slice() {
@@ -1271,7 +1359,9 @@ fn lost_edits(
 /// whether `a` and `b`, two edits of one span, put the same thing there
 fn writes_the_same(a: &SubPatch, b: &SubPatch) -> bool {
     match (a, b) {
-        (SubPatch::Text(a), SubPatch::Text(b)) => a == b,
+        (SubPatch::Text(a, a_function), SubPatch::Text(b, b_function)) => {
+            a == b && a_function == b_function
+        }
         (
             SubPatch::Template(a) | SubPatch::Statement(a) | SubPatch::Relocating(a),
             SubPatch::Template(b) | SubPatch::Statement(b) | SubPatch::Relocating(b),
@@ -1550,9 +1640,20 @@ fn merge_from_imports(lines: Vec<String>) -> (Vec<String>, Vec<String>) {
     (from_lines, other)
 }
 
+/// what phase 0 made of a source: the text, a borrowed `Cow` when nothing changed, the errors
+/// its passes raised, for each line of the text the source line it came from, the text's columns
+/// against the source, and what each function it marks the name of stands for, by the index of
+/// its mark
+pub(crate) struct PhaseZero<'a> {
+    pub(crate) output: Cow<'a, str>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) line_map: Vec<Option<u32>>,
+    pub(crate) columns: Runs,
+    pub(crate) functions: Vec<FunctionRecord>,
+}
+
 /// Run every registered AST pass against `source` and splice the rewritten
-/// statements back into the source text. Returns a borrowed `Cow` when
-/// nothing changed.
+/// statements back into the source text.
 ///
 /// `project`, when [`SemanticSource::Project`], supplies the real project db + file so
 /// type-aware passes resolve cross-module imports (e.g. an imported generic function for
@@ -1566,7 +1667,7 @@ pub(crate) fn run_against_source<'a>(
     config: &Config,
     project: SemanticSource<'_>,
     told: &RefCell<BTreeMap<String, String>>,
-) -> (Cow<'a, str>, Vec<String>, Vec<Option<u32>>, Columns) {
+) -> PhaseZero<'a> {
     let spelling_helpers = RefCell::new(BTreeSet::new());
     let told_classes = RefCell::new(BTreeMap::new());
     let spelling_modules = RefCell::new(BTreeSet::new());
@@ -1610,13 +1711,25 @@ pub(crate) fn run_against_source<'a>(
     if !parsed_handle.errors().is_empty() {
         let (cow, columns) = stripped_with_columns(&blanked, source);
         let table = crate::source_map::line_table(cow.as_ref(), &[]);
-        return (cow, Vec::new(), table, columns);
+        return PhaseZero {
+            output: cow,
+            errors: Vec::new(),
+            line_map: table,
+            columns,
+            functions: vec![FunctionRecord::Helper],
+        };
     }
     let parsed = parse_unchecked_source(source_ref, PySourceType::BasedPython);
     if !parsed.errors().is_empty() {
         let (cow, columns) = stripped_with_columns(&blanked, source);
         let table = crate::source_map::line_table(cow.as_ref(), &[]);
-        return (cow, Vec::new(), table, columns);
+        return PhaseZero {
+            output: cow,
+            errors: Vec::new(),
+            line_map: table,
+            columns,
+            functions: vec![FunctionRecord::Helper],
+        };
     }
     semantic_model.infer_in_check_order();
     // the parentheses grouping an expression are visible in the tokens and
@@ -1681,14 +1794,14 @@ pub(crate) fn run_against_source<'a>(
         &semantic_model,
         parsed_handle.suite(),
         config,
-        &visibility_rewrites,
+        &visibility_rewrites.names,
     ));
     let name_rewrites = name_rewrites::NameRewrites::collect(
         parsed_handle.suite(),
         &semantic_model,
         source_ref,
         &polyfilled,
-        &visibility_rewrites,
+        &visibility_rewrites.names,
         written,
     );
     let written = written.with_rewrites(&name_rewrites);
@@ -2519,7 +2632,13 @@ pub(crate) fn run_against_source<'a>(
     {
         let (cow, columns) = stripped_with_columns(&blanked, source);
         let table = crate::source_map::line_table(cow.as_ref(), &[]);
-        return (cow, ctx.errors, table, columns);
+        return PhaseZero {
+            output: cow,
+            errors: ctx.errors,
+            line_map: table,
+            columns,
+            functions: vec![FunctionRecord::Helper],
+        };
     }
 
     // splice changed statements back into the source string. process highest
@@ -2659,16 +2778,27 @@ pub(crate) fn run_against_source<'a>(
     .map(|(list, index)| authorship.author_of(list, index).into_iter().collect())
     .chain(rerendered_by)
     .collect();
+    let mut text_functions: HashMap<TextRange, Vec<TextFunction>> = HashMap::new();
+    for function in std::mem::take(&mut ctx.text_functions) {
+        text_functions
+            .entry(function.range)
+            .or_default()
+            .push(function);
+    }
     let sub_edits: Vec<(usize, usize, SubPatch)> = ctx
         .text_edits
         .into_iter()
         .enumerate()
         .filter(|(index, _)| !withdrawn.contains(index))
         .map(|(_, (r, s))| {
+            let function = text_functions
+                .get(&r)
+                .and_then(|functions| functions.iter().find(|function| function.text == s))
+                .cloned();
             (
                 usize::from(r.start()),
                 usize::from(r.end()),
-                SubPatch::Text(s),
+                SubPatch::Text(s, function),
             )
         })
         .chain(
@@ -2788,6 +2918,7 @@ pub(crate) fn run_against_source<'a>(
     // lines of `out` the preamble is spliced *after*, which therefore keep their
     // own source mapping ahead of the preamble's `None`s
     let mut kept_before_preamble = 0usize;
+    let mut columns = body_columns;
     if !ctx.required_imports.is_empty() {
         let mut prefix = String::new();
         for imp in &ctx.required_imports {
@@ -2801,16 +2932,23 @@ pub(crate) fn run_against_source<'a>(
         // anywhere else. so splice required imports in after all three
         let at = preamble_offset(&out);
         kept_before_preamble = crate::newline_count(&out[..at]);
-        out.insert_str(at, &prefix);
         preamble_end = at + prefix.len();
+        // the preamble is the transpiler's own, the imports the lowering reads and what it
+        // declares ahead of the module for itself — the runtime's definitions, the classes a type
+        // expression is written as — so each function it defines is a helper. it goes in past a
+        // BOM, partway into the first line
+        let (inserted, preamble_columns) = crate::columns::edited(
+            &out,
+            &[(at, at, crate::functions::helper_definitions(&prefix, at))],
+        );
+        columns = crate::columns::compose(&preamble_columns, &columns);
+        out = inserted;
     }
     let mut table: Vec<Option<u32>> = Vec::with_capacity(prefix_lines + body_table.len());
     let kept = kept_before_preamble.min(body_table.len());
     table.extend(body_table[..kept].iter().copied());
     table.extend(std::iter::repeat_n(None, prefix_lines));
     table.extend(body_table[kept..].iter().copied());
-    let mut columns = body_columns;
-    crate::columns::insert_written_lines(&mut columns, kept, prefix_lines);
     if !ctx.epilogue.is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
@@ -2854,7 +2992,13 @@ pub(crate) fn run_against_source<'a>(
         &ctx.extension_backing_functions,
     );
     let (table, columns) = lines.into_iter().unzip();
-    (Cow::Owned(out), ctx.errors, table, columns)
+    PhaseZero {
+        output: Cow::Owned(out),
+        errors: ctx.errors,
+        line_map: table,
+        columns,
+        functions: splice_env.functions.into_inner(),
+    }
 }
 
 /// `original` with its type markers collapsed away, as [`use_site_variance::Blanked::stripped`]
@@ -2862,7 +3006,7 @@ pub(crate) fn run_against_source<'a>(
 fn stripped_with_columns<'s>(
     blanked: &use_site_variance::Blanked<'_>,
     original: &'s str,
-) -> (Cow<'s, str>, Columns) {
+) -> (Cow<'s, str>, Runs) {
     if blanked.ranges.is_empty() {
         return (Cow::Borrowed(original), crate::columns::identity(original));
     }
@@ -2922,7 +3066,7 @@ mod driver_tests {
         sub_edits.push((
             usize::from(edit.0.start()),
             usize::from(edit.0.end()),
-            SubPatch::Text(edit.1.to_owned()),
+            SubPatch::Text(edit.1.to_owned(), None),
         ));
         let origins = vec![Vec::new(); sub_edits.len()];
         splice(
@@ -3027,7 +3171,7 @@ mod driver_tests {
                 11,
                 SubPatch::Template(vec![Fragment::Lit("a, b)".to_owned())]),
             ),
-            (10, 10, SubPatch::Text(", /".to_owned())),
+            (10, 10, SubPatch::Text(", /".to_owned(), None)),
         ];
         assert_eq!(&source[parameters.to_std_range()], "a, b)");
         splice(
@@ -3092,7 +3236,7 @@ mod driver_tests {
                     Fragment::Src(TextRange::new(TextSize::new(4), TextSize::new(6))),
                 ]),
             ),
-            (1, 5, SubPatch::Text("X".to_owned())),
+            (1, 5, SubPatch::Text("X".to_owned(), None)),
         ];
         let errors = splice(
             source,
@@ -3118,9 +3262,9 @@ mod driver_tests {
         let source = "abcdef";
         let lost = |inner_subsumes: &'static [Lowering]| {
             let sub_edits = vec![
-                (0, 6, SubPatch::Text("x".to_owned())),
-                (1, 5, SubPatch::Text("Name".to_owned())),
-                (2, 4, SubPatch::Text("Y".to_owned())),
+                (0, 6, SubPatch::Text("x".to_owned(), None)),
+                (1, 5, SubPatch::Text("Name".to_owned(), None)),
+                (2, 4, SubPatch::Text("Y".to_owned(), None)),
             ];
             let authors = [
                 author(None, &[Lowering::AnonNamedTuple, Lowering::ClassSubscript]),
@@ -3155,9 +3299,9 @@ mod driver_tests {
             Fragment::Lit(")".to_owned()),
         ]);
         let sub_edits = vec![
-            (0, 6, SubPatch::Text("x".to_owned())),
+            (0, 6, SubPatch::Text("x".to_owned(), None)),
             (1, 5, wrapper),
-            (2, 4, SubPatch::Text("Y".to_owned())),
+            (2, 4, SubPatch::Text("Y".to_owned(), None)),
         ];
         let authors = [
             author(None, &[Lowering::KwSubscript]),
@@ -3180,9 +3324,9 @@ mod driver_tests {
     fn a_lost_edit_that_accounts_for_another_is_still_refused() {
         let source = "abcdef";
         let sub_edits = vec![
-            (0, 6, SubPatch::Text("x".to_owned())),
-            (1, 5, SubPatch::Text(String::new())),
-            (2, 4, SubPatch::Text("Y".to_owned())),
+            (0, 6, SubPatch::Text("x".to_owned(), None)),
+            (1, 5, SubPatch::Text(String::new(), None)),
+            (2, 4, SubPatch::Text("Y".to_owned(), None)),
         ];
         let authors = [
             author(None, &[Lowering::ClassSubscript]),
@@ -3226,7 +3370,7 @@ mod driver_tests {
                     Fragment::Lit(")".to_owned()),
                 ]),
             ),
-            (2, 4, SubPatch::Text("Y".to_owned())),
+            (2, 4, SubPatch::Text("Y".to_owned(), None)),
         ];
         let authors = [
             author(None, &[Lowering::RepeatedUnderscore]),
@@ -3248,8 +3392,8 @@ mod driver_tests {
     fn a_deletion_takes_the_edits_inside_it() {
         let source = "x: int? = 1\n";
         let sub_edits = vec![
-            (1, 7, SubPatch::Text(String::new())),
-            (6, 7, SubPatch::Text(" | None".to_owned())),
+            (1, 7, SubPatch::Text(String::new(), None)),
+            (6, 7, SubPatch::Text(" | None".to_owned(), None)),
         ];
         let authors = [author(None, &[]), author(Some(Lowering::OptionalType), &[])];
         let errors = splice(
@@ -3266,14 +3410,15 @@ mod driver_tests {
     #[test]
     fn double_coalesce_spliced() {
         let src = "x = None\na = x ?? x ?? \"fallback\"\n";
-        let (out, _, _, _) = run_against_source(
+        let out = run_against_source(
             src,
             repeated_underscore::WrittenNames::new(src),
             &WrittenQuotes::default(),
             &Config::test_default(),
             SemanticSource::Fresh(ruff_python_ast::PythonVersion::latest_ty()),
             &RefCell::new(BTreeMap::new()),
-        );
+        )
+        .output;
         assert!(!out.contains("??"), "still has ??: {out}");
     }
 
@@ -3307,7 +3452,7 @@ mod driver_tests {
     fn end_boundary_insertion_emitted_before_literal() {
         use ruff_text_size::TextSize;
         let source = "[1]";
-        let all = vec![(3usize, 3usize, SubPatch::Text(")".to_owned()))];
+        let all = vec![(3usize, 3usize, SubPatch::Text(")".to_owned(), None))];
         let frags = vec![
             Fragment::Src(TextRange::new(TextSize::from(0u32), TextSize::from(3u32))),
             Fragment::Lit("Y".to_owned()),
@@ -3332,7 +3477,7 @@ mod driver_tests {
     fn shared_boundary_insertion_emitted_once() {
         use ruff_text_size::TextSize;
         let source = "[1]W";
-        let all = vec![(3usize, 3usize, SubPatch::Text(")".to_owned()))];
+        let all = vec![(3usize, 3usize, SubPatch::Text(")".to_owned(), None))];
         let frags = vec![
             Fragment::Src(TextRange::new(TextSize::from(0u32), TextSize::from(3u32))),
             Fragment::Src(TextRange::new(TextSize::from(3u32), TextSize::from(4u32))),

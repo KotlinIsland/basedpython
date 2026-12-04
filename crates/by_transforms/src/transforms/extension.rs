@@ -41,6 +41,7 @@ use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::properties::AccessorBodies;
 use super::repeated_underscore::{WrittenNames, positional_only_count};
 use super::source_util::{is_synthetic_decorator, line_start, parenthesized_value_range};
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 /// the marker-comment prefix that ties a backing function to its extension
@@ -303,7 +304,17 @@ impl<'a> ExtensionBlockPass<'a> {
             let name = types
                 .extension_backing_function(class, func.name.as_str())
                 .unwrap_or_else(|| backing_name(target, ordinal, func.name.as_str()));
-            fragments.push(Fragment::Lit(format!("def {name}(")));
+            // a property's `get` or `set` is a block of the property, as it is in a class
+            let record = if func.property_construct_range().is_some() {
+                super::properties::accessor_record(func)
+            } else {
+                FunctionRecord::Renamed {
+                    name: func.name.range(),
+                }
+            };
+            fragments.push(Fragment::Lit("def ".to_owned()));
+            fragments.push(Fragment::Function(name.clone(), record));
+            fragments.push(Fragment::Lit("(".to_owned()));
             ctx.extension_backing_functions.insert(name);
             parameter_fragments(&func.parameters, self.written, &mut fragments);
             fragments.push(Fragment::Lit(")".to_owned()));

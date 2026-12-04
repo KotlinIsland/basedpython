@@ -195,12 +195,13 @@ impl Twin {
             })?,
             Project::Rebuilt(_) | Project::Unknown => transpile(),
         };
-        let (python, lines, columns, _) = transpiled.map_err(|error| Untranspiled {
+        let report = transpiled.map_err(|error| Untranspiled {
             message: error.message,
             range: error
                 .by_range
                 .map(|range| (range.start().to_u32(), range.end().to_u32())),
         })?;
+        let (python, lines, columns) = (report.python, report.line_map, report.columns);
         if alone.get() && imports_beyond_the_standard_library(model, suite) {
             return Err(Untranspiled {
                 message: "the module is rewritten before its types are read, and the project it \

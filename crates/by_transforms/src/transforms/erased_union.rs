@@ -58,7 +58,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use ty_python_semantic::RuntimeSpelling;
 
-use crate::columns::Columns;
+use crate::columns::Runs;
 use crate::source_map::Replacement;
 use crate::type_info::TypeInfo;
 
@@ -224,7 +224,7 @@ pub(crate) fn reify<'a>(
     suite: &[Stmt],
     types: &dyn TypeInfo,
     min_version: PythonVersion,
-) -> (Cow<'a, str>, Option<Columns>) {
+) -> (Cow<'a, str>, Option<Runs>) {
     if min_version < PythonVersion::PY312 {
         return (Cow::Borrowed(source), None);
     }

@@ -47,6 +47,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::source_util::line_indent;
+use crate::functions::FunctionRecord;
 use crate::type_info::{CaptureKind, TypeInfo};
 use ty_python_semantic::ImplicitReceiverReference;
 
@@ -341,9 +342,14 @@ impl TrailingLambdaLower<'_, '_> {
         // a block whose body awaits is a coroutine function; the callee it is
         // handed to awaits the call, the way it would any other async callback
         let async_prefix = if function.is_async { "async " } else { "" };
-        fragments.push(Fragment::Lit(format!(
-            "{async_prefix}def {name}({parameters}):"
-        )));
+        fragments.push(Fragment::Lit(format!("{async_prefix}def ")));
+        fragments.push(Fragment::Function(
+            name,
+            FunctionRecord::Block {
+                of: signature_callee.range(),
+            },
+        ));
+        fragments.push(Fragment::Lit(format!("({parameters}):")));
         // write-through declarations so block assignments update enclosing
         // bindings; spliced ahead of the suite so they precede every use
         if let Some(declarations) = declarations {

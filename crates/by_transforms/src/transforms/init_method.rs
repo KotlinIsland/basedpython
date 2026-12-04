@@ -28,7 +28,7 @@ use ruff_python_ast::{Expr, Parameter, Stmt, StmtFunctionDef};
 use ruff_python_stdlib::basedpython::visibility_rename;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::ast_driver::{Fragment, PassContext, TextFunction, TypeAwarePass};
 use super::callable::lower_type_expr_full;
 use super::mutable_defaults::{
     DefaultMarkers, define_markers, parameter_guards, undeclarable_error,
@@ -40,6 +40,7 @@ use super::source_util::{
 };
 use super::type_expr_walker::RootKind;
 use crate::config::Config;
+use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
 pub(crate) struct InitMethod<'src> {
@@ -78,6 +79,7 @@ impl TypeAwarePass for InitMethod<'_> {
             type_substitutions: ctx.type_substitutions.clone(),
             config: &self.config,
             edits: RefCell::new(Vec::new()),
+            functions: RefCell::new(Vec::new()),
             templates: RefCell::new(Vec::new()),
             relocating: RefCell::new(Vec::new()),
             errors: RefCell::new(Vec::new()),
@@ -89,6 +91,7 @@ impl TypeAwarePass for InitMethod<'_> {
         }
         define_markers(self.written, state.definitions.into_inner(), ctx);
         ctx.text_edits.extend(state.edits.into_inner());
+        ctx.text_functions.extend(state.functions.into_inner());
         ctx.template_edits.extend(state.templates.into_inner());
         ctx.relocating_edits.extend(state.relocating.into_inner());
         ctx.errors.extend(state.errors.into_inner());
@@ -146,6 +149,8 @@ struct State<'src> {
     type_substitutions: Vec<(TextRange, String)>,
     config: &'src Config,
     edits: RefCell<Vec<(TextRange, String)>>,
+    /// the edits of `edits` that write the name of the `__init__` an `init(...)` is
+    functions: RefCell<Vec<TextFunction>>,
     templates: RefCell<Vec<(TextRange, Vec<Fragment>)>>,
     /// the `_MISSING` substitutions, whose defaults the guards re-evaluate
     relocating: RefCell<Vec<(TextRange, Vec<Fragment>)>>,
@@ -230,7 +235,14 @@ impl State<'_> {
         };
 
         // 1. rewrite `init` keyword to `def __init__`
-        self.push(dec.range(), "def __init__".to_owned());
+        let header = "def __init__".to_owned();
+        self.functions.borrow_mut().push(TextFunction {
+            range: dec.range(),
+            name: "def ".len()..header.len(),
+            text: header.clone(),
+            record: FunctionRecord::Renamed { name: dec.range() },
+        });
+        self.push(dec.range(), header);
 
         // `init(...)` implies `self` as the first parameter. when the author
         // omitted it, the parser injected a zero-width synthetic `self` into the
