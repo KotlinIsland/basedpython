@@ -10294,6 +10294,452 @@ def test_module_level():
     }
 }
 
+/// a frame of a function the transpiler wrote or renamed says what the function stands for in the
+/// `.by`, with `function` python's name of it: a trailing lambda's block, `once` or not, and a
+/// property's accessor are the `block` of what the `.by` writes them in, `init`, a `private def`,
+/// an extension's member and a decorator's dispatcher are `renamed` from the name the `.by` gave
+/// them, and the function a decorator hands back is a `helper`, each with the function around it
+/// whose name the `.by` wrote. a frame of a function whose name, or `lambda`, the `.by` wrote says
+/// none of it, and nor does the frame of a lambda a loop's binding is passed to. `skipRaisedAt`
+/// says it of a skip raised in a block
+#[test]
+fn run_in_place_pytest_tells_what_a_function_the_transpiler_wrote_stands_for_in_teamcity_messages()
+{
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // a module pytest does not rewrite, which python's own loader compiles
+    fs::write(
+        dir.path().join("tests/helpers.by"),
+        "extension list:\n    def second(self) -> object:\n        return self[1]\n\n\n\
+         def second_of(items: list[int]) -> object:\n    return items.second()\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_generated.by"),
+        r#"import pytest
+from helpers import second_of
+
+
+def run(f: () -> None):
+    f()
+
+
+def once_run(once f: () -> None):
+    f()
+
+
+class Point:
+    init(let x: int):
+        assert x > 0
+
+    private def check(self):
+        assert self.x < 10
+
+    def checked(self):
+        self.check()
+
+
+class Aged:
+    var age: int = 0
+        get():
+            assert field > 0
+            return field
+
+
+decorator def tag(fn: (...) -> object, fail: bool = False) -> int:
+    assert not fail
+    return 1
+
+
+def test_block():
+    run:
+        assert 1 == 2
+
+
+def test_once_block():
+    once_run:
+        assert 1 == 3
+
+
+def test_init():
+    let _point = Point(0)
+
+
+def test_private():
+    Point(20).checked()
+
+
+def test_extension():
+    let _second = second_of([1])
+
+
+def test_accessor():
+    Aged().age
+
+
+def test_helper():
+    @tag(fail=True)
+    def f():
+        pass
+
+
+def test_loop_binding():
+    let fns: list[() -> int] = []
+    for i in range(2):
+        fns.append(lambda: 1 // (i - 1))
+    for f in fns:
+        assert f() < 0
+
+
+def test_skip_in_block():
+    run:
+        pytest.skip("in a block")
+"#,
+    )
+    .unwrap();
+    // a frame as python names its function, with what it stands for where the transpiler wrote or
+    // renamed it
+    let told = |function: &str, generated: &[(&str, &str)]| {
+        let mut frame = serde_json::json!({"function": function});
+        for (key, value) in generated {
+            frame[*key] = (*value).into();
+        }
+        frame
+    };
+    let projected = |frame: &serde_json::Value| {
+        let mut kept = serde_json::json!({"function": frame["function"]});
+        for key in ["generated", "byName", "byBlockOf", "byFunction"] {
+            if let Some(value) = frame.get(key) {
+                kept[key] = value.clone();
+            }
+        }
+        kept
+    };
+    let expected = [
+        (
+            "test_block",
+            vec![
+                told("test_block", &[]),
+                told("run", &[]),
+                told(
+                    "_trailing_lambda_0",
+                    &[
+                        ("generated", "block"),
+                        ("byBlockOf", "run"),
+                        ("byFunction", "test_block"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "test_once_block",
+            vec![
+                told("test_once_block", &[]),
+                told("once_run", &[]),
+                told(
+                    "_trailing_lambda_1",
+                    &[
+                        ("generated", "block"),
+                        ("byBlockOf", "once_run"),
+                        ("byFunction", "test_once_block"),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "test_init",
+            vec![
+                told("test_init", &[]),
+                told("__init__", &[("generated", "renamed"), ("byName", "init")]),
+            ],
+        ),
+        (
+            "test_private",
+            vec![
+                told("test_private", &[]),
+                told("checked", &[]),
+                told("__check", &[("generated", "renamed"), ("byName", "check")]),
+            ],
+        ),
+        (
+            "test_extension",
+            vec![
+                told("test_extension", &[]),
+                told("second_of", &[]),
+                told(
+                    "_by_ext__list__second",
+                    &[("generated", "renamed"), ("byName", "second")],
+                ),
+            ],
+        ),
+        (
+            "test_accessor",
+            vec![
+                told("test_accessor", &[]),
+                told("age", &[("generated", "block"), ("byBlockOf", "age")]),
+            ],
+        ),
+        (
+            "test_helper",
+            vec![
+                told("test_helper", &[]),
+                told("inner", &[("generated", "helper"), ("byFunction", "tag")]),
+                told("tag", &[("generated", "renamed"), ("byName", "tag")]),
+            ],
+        ),
+        (
+            "test_loop_binding",
+            vec![told("test_loop_binding", &[]), told("<lambda>", &[])],
+        ),
+    ];
+
+    for args in reported_runs(&python, &["tests/test_generated.by"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let report = |name: &str| {
+            test_report(
+                &messages,
+                &format!("tests/test_generated.by::{name}"),
+                &stdout,
+            )
+        };
+        for (name, frames) in &expected {
+            let reported = report(name);
+            let sent: Vec<serde_json::Value> = reported["frames"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{args:?}: no frames of {name}: {reported}"))
+                .iter()
+                .map(projected)
+                .collect();
+            assert_eq!(&sent, frames, "{args:?} {name}: {reported}");
+        }
+        let skipped = report("test_skip_in_block");
+        assert_eq!(
+            skipped.get("skipRaisedAt").map(projected),
+            Some(told(
+                "_trailing_lambda_2",
+                &[
+                    ("generated", "block"),
+                    ("byBlockOf", "run"),
+                    ("byFunction", "test_skip_in_block"),
+                ],
+            )),
+            "{args:?}: {skipped}"
+        );
+    }
+}
+
+/// a lambda the transpiler wrote is told as a `helper` on every python where its frame can be told
+/// from the `.by`'s own: alone on its line, as a data class's factory of a default is, it is told on
+/// every python, and on a line with a lambda of the author's, as a loop's binding is, only where
+/// python says the column a function is made at, 3.11 and later. a block in a function the
+/// transpiler renamed is in the function the `.by` names, as the `.by` spells it
+#[test]
+fn run_in_place_pytest_tells_a_helper_lambda_and_a_block_of_a_renamed_function_in_teamcity_messages()
+ {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let positioned = interpreter_version(Path::new(&python)) >= (3, 11);
+    fs::write(
+        dir.path().join("tests/test_lambdas.by"),
+        r#"def boom() -> int:
+    raise ValueError("boom")
+
+
+def run(f: () -> None):
+    f()
+
+
+data class Box:
+    items: list[int] = [boom()]
+
+
+class Point:
+    init(let x: int):
+        run:
+            assert x > 0
+
+    private def check(self):
+        run:
+            assert self.x < 0
+
+    def checked(self):
+        self.check()
+
+
+def test_factory():
+    let _box = Box()
+
+
+def test_loop_binding():
+    let fns: list[() -> int] = []
+    for i in range(2):
+        fns.append(lambda x = boom(): i + x)
+
+
+def test_block_in_init():
+    let _point = Point(0)
+
+
+def test_block_in_private():
+    Point(1).checked()
+"#,
+    )
+    .unwrap();
+    // what a frame says the function of `function` stands for, of the frames of a report
+    let generated = |report: &serde_json::Value, function: &str| {
+        let frames = report["frames"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no frames: {report}"));
+        let frame = frames
+            .iter()
+            .find(|frame| frame["function"] == function)
+            .unwrap_or_else(|| panic!("no frame of {function}: {report}"));
+        let mut kept = serde_json::Map::new();
+        for key in ["generated", "byName", "byBlockOf", "byFunction"] {
+            if let Some(value) = frame.get(key) {
+                kept.insert(key.to_owned(), value.clone());
+            }
+        }
+        serde_json::Value::Object(kept)
+    };
+    for args in reported_runs(&python, &["tests/test_lambdas.by"]) {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+            &args,
+        );
+        assert_eq!(code, Some(1), "{args:?}: {stdout}");
+        let messages = service_messages(&stdout);
+        let report = |name: &str| {
+            test_report(
+                &messages,
+                &format!("tests/test_lambdas.by::{name}"),
+                &stdout,
+            )
+        };
+        assert_eq!(
+            generated(&report("test_factory"), "<lambda>"),
+            serde_json::json!({"generated": "helper"}),
+            "{args:?}"
+        );
+        let loop_binding = if positioned {
+            serde_json::json!({"generated": "helper", "byFunction": "test_loop_binding"})
+        } else {
+            serde_json::json!({})
+        };
+        assert_eq!(
+            generated(&report("test_loop_binding"), "<lambda>"),
+            loop_binding,
+            "{args:?}"
+        );
+        assert_eq!(
+            generated(&report("test_block_in_init"), "_trailing_lambda_0"),
+            serde_json::json!({"generated": "block", "byBlockOf": "run", "byFunction": "init"}),
+            "{args:?}"
+        );
+        assert_eq!(
+            generated(&report("test_block_in_private"), "_trailing_lambda_1"),
+            serde_json::json!({"generated": "block", "byBlockOf": "run", "byFunction": "check"}),
+            "{args:?}"
+        );
+    }
+}
+
+/// a module is compiled again to tell what its functions stand for once for the run, however many
+/// frames of it are told and however many other modules a traceback goes through
+#[test]
+fn run_in_place_pytest_compiles_each_module_once_to_tell_what_its_functions_stand_for() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    let modules = 12;
+    for module in 0..modules {
+        let next = if module + 1 == modules {
+            "    assert n < 0\n    return n\n".to_owned()
+        } else {
+            format!("    return m{}.step{}(n)\n", module + 1, module + 1)
+        };
+        let import = if module + 1 == modules {
+            String::new()
+        } else {
+            format!("import m{}\n\n\n", module + 1)
+        };
+        fs::write(
+            dir.path().join(format!("tests/m{module}.by")),
+            format!(
+                "{import}private def hidden{module}(n: int) -> int:\n{next}\n\n\
+                 def step{module}(n: int) -> int:\n    return hidden{module}(n)\n"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("tests/test_chain.by"),
+        "import m0\n\n\ndef test_a():\n    let _ = m0.step0(1)\n\n\ndef test_b():\n    \
+         let _ = m0.step0(2)\n\n\ndef test_c():\n    let _ = m0.step0(3)\n",
+    )
+    .unwrap();
+    // what the reporter compiled, read as the session ends, beside the project's fixture
+    fs::write(
+        dir.path().join("tests/conftest.by"),
+        "import json\nimport pathlib\nimport sys\n\nimport pytest\n\n\n\
+         @pytest.fixture\ndef base() -> int:\n    return 1\n\n\n\
+         def pytest_sessionfinish(session: object, exitstatus: object):\n    \
+         let compiled = sys.modules[\"_by_pytest\"]._GENERATED.compiled\n    \
+         let named = {pathlib.Path(path).name: count for path, count in compiled.items()}\n    \
+         (pathlib.Path(__file__).parent / \"compiled.json\").write_text(json.dumps(named))\n",
+    )
+    .unwrap();
+    let (code, stdout) = in_place_pytest(
+        dir.path(),
+        cache.path(),
+        &python,
+        &[(EnvVars::BY_TEST_REPORTER, "teamcity")],
+        &["-p", "no:cacheprovider", "tests/test_chain.by"],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    let messages = service_messages(&stdout);
+    for test in ["test_a", "test_b", "test_c"] {
+        let report = test_report(&messages, &format!("tests/test_chain.by::{test}"), &stdout);
+        let renamed: Vec<String> = report["frames"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no frames: {report}"))
+            .iter()
+            .filter_map(|frame| frame.get("byName")?.as_str().map(str::to_owned))
+            .collect();
+        let expected: Vec<String> = (0..modules)
+            .map(|module| format!("hidden{module}"))
+            .collect();
+        assert_eq!(renamed, expected, "{test}: {report}");
+    }
+    let compiled: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(dir.path().join("tests/compiled.json")).expect("the conftest wrote"),
+    )
+    .unwrap();
+    let once: serde_json::Map<String, serde_json::Value> = (0..modules)
+        .map(|module| (format!("m{module}.by"), 1.into()))
+        .collect();
+    assert_eq!(compiled, serde_json::Value::Object(once), "{stdout}");
+}
+
 /// where a skip was raised is told only as pytest found it: of a skip a session fixture raised
 /// that a second test asks for, a skip tearing down, a `__tracebackhide__` helper, and a callable
 /// `__tracebackhide__`, which is asked once, as pytest asks it. a fixture of a `conftest` and an

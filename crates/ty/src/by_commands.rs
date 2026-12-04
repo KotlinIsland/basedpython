@@ -3173,6 +3173,7 @@ import collections
 import contextlib
 import contextvars
 import copy
+import dis
 import importlib.machinery
 import importlib.util
 import inspect
@@ -4520,8 +4521,13 @@ _BOM = codecs.BOM_UTF8
 _ASSERT, _COMPARE, _EQ, _NAMED = ast.Assert, ast.Compare, ast.Eq, ast.NamedExpr
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_LAMBDA = ast.Lambda
 _CODE_TYPE = types.CodeType
 _POSITIONED = hasattr(_CODE_TYPE, "co_positions")
+# python 3.9 has `co_lnotab` alone, and python 3.10 and older no exception table
+_LINE_TABLE = "co_linetable" if hasattr(_CODE_TYPE, "co_linetable") else "co_lnotab"
+_EXCEPTION_TABLED = hasattr(_CODE_TYPE, "co_exceptiontable")
+_get_instructions = dis.get_instructions
 # python 3.14 and later key a slice among the constants of a code object by what it holds
 _SLICE_KEYED = sys.version_info >= (3, 14)
 
@@ -4537,6 +4543,10 @@ _RightRange = collections.namedtuple(
 
 # how many files `_Sources` keeps what it compiled of
 _SOURCES_KEPT = 8
+
+# what `_fingerprint` digests with, bound as the plugin is loaded, as the place of a right side is
+# told while the test's patches are in place
+_sha256 = _by_runner._SHA256
 
 
 class _Sources:
@@ -4779,7 +4789,8 @@ def _same_code(code, other, compared=None):
     exception table, comparing each pair of code objects nested in their constants once, with
     `compared` what each pair compared so far came to. `==` compares a nested pair twice, once
     by its key among the constants and once as a constant, which doubles what it costs with each
-    level of nesting."""
+    level of nesting. On older pythons, which have no exception table, it compares the line table
+    they have."""
     if code is other:
         return True
     compared = {} if compared is None else compared
@@ -4805,8 +4816,8 @@ def _same_code(code, other, compared=None):
             and code.co_varnames == other.co_varnames
             and code.co_cellvars == other.co_cellvars
             and code.co_freevars == other.co_freevars
-            and code.co_linetable == other.co_linetable
-            and code.co_exceptiontable == other.co_exceptiontable
+            and getattr(code, _LINE_TABLE) == getattr(other, _LINE_TABLE)
+            and (not _EXCEPTION_TABLED or code.co_exceptiontable == other.co_exceptiontable)
         )
     return known
 
@@ -4865,6 +4876,261 @@ def _code_objects(code):
         if type(inner) is _CODE_TYPE:
             found.extend(_code_objects(inner))
     return found
+
+
+# what `_Generated` tells of the function of a frame, each a string, as a frame carries them
+_GENERATED_KEYS = ("generated", "byName", "byBlockOf", "byFunction")
+
+
+class _Generated:
+    """What the function of a frame of a `.by` module stands for, where the transpiler wrote or
+    renamed it, as the map's `FUNCTIONS` tells it (see `_by_runner.generated_functions`), each key
+    of `_GENERATED_KEYS` it tells: `generated`, `"block"` for a block of the `.by`'s that the
+    transpiler wraps in a function, `"renamed"` for a function of the `.by`'s that the transpiler
+    writes again, under the name the `.by` gave it or another, `"helper"` for one of the
+    transpiler's own, `byName`, the name a renamed function was written with, `byBlockOf`, the call
+    or construct a block belongs to, and `byFunction`, the name of the nearest function around it
+    whose name the `.by` wrote, each the `.by`'s text.
+
+    The frame's code is matched to the function it was made from by compiling the transpile the run
+    holds again, as the run compiled the module (see `_by_runner.compiled_with`), and finding the
+    code object that compiles to it, by what `_same_code` compares of the two (see `_fingerprint`),
+    which calls no code of the test's. The function is where its `def`, `async` or `lambda` is in
+    the transpile: on python 3.11 and later where python says the code is made into a function, and
+    on older pythons where the transpile has a function of the code's name at its first line, which
+    of a lambda that shares its line with another is told only where every lambda of the line
+    stands for the same.
+
+    Nothing is told of a function whose name, or `lambda`, is the `.by`'s, nor where any of it
+    cannot be told. A module is compiled again only once a frame of it is asked of, and once for
+    the run, or once more for each time what the run holds of it changes: what its functions stand
+    for is kept by the fingerprint of each one's code, and what it compiled to is not. It is never
+    compiled where the transpiler wrote and renamed none of its functions."""
+
+    def __init__(self):
+        # what each module's functions were found to stand for, by its path: what the run held of
+        # it and what compiled it as the run did when they were found, and how each function told
+        # is told, by the fingerprint of its code
+        self._modules = {}
+        # the fingerprint of each code object of a frame asked of (see `_fingerprint`)
+        self._fingerprints = {}
+        # how many times each module was compiled to find what its functions stand for, by its
+        # path, which a test of the reporter reads
+        self.compiled = {}
+
+    def told(self, code):
+        """What the function of `code`, the code of a frame of a test, stands for, as
+        `_GENERATED_KEYS` names it, `{}` where nothing is told."""
+        try:
+            return self._told(code)
+        except _STOPPING:
+            raise
+        except BaseException:
+            return {}
+
+    def _told(self, code):
+        path = code.co_filename
+        if not _isabs(path) or not _by_runner.is_by_module(path):
+            return {}
+        functions = _by_runner.generated_functions(path)
+        if not functions:
+            return {}
+        transpile = _by_runner.held_transpile(path)
+        compile_source = _by_runner.compiled_with(path)
+        if transpile is None or compile_source is None:
+            return {}
+        filename, python, by, moved, _, _ = transpile
+        held = (filename, python, by, compile_source)
+        known = self._modules.get(path)
+        if known is None or known[0] != held:
+            self.compiled[path] = self.compiled.get(path, 0) + 1
+            try:
+                found = _functions_told(compile_source, python, filename, by, moved, functions)
+            except _STOPPING:
+                raise
+            except BaseException:
+                found = {}
+            known = self._modules[path] = (held, found)
+        fingerprint = _fingerprint(code, self._fingerprints)
+        told = None if fingerprint is None else known[1].get(fingerprint)
+        return {} if told is None else dict(told)
+
+
+def _functions_told(compile_source, python, filename, by, moved, functions):
+    """How `_Generated` tells each function of the transpile `python` that `functions`, its
+    module's `FUNCTIONS` unpacked, tells of, by the fingerprint of its code as `compile_source`
+    compiles it and `moved` moves it to the `.by` `by`, as the module runs it. A fingerprint two of
+    its code objects share is left out, as which of them a frame runs is not known."""
+    with _catch_warnings():
+        # what compiling it warns of was warned of as python imported it
+        _simplefilter("ignore")
+        module = compile_source(python, filename)
+    places = _made_at(module) if _POSITIONED else _defined_at(python, filename)
+    by_lines = by.split(b"\n")
+
+    def text(place):
+        line, start, end = place
+        return by_lines[line][start:end].decode("utf-8")
+
+    told, seen, shared, memo = {}, set(), set(), {}
+    pending = [(module, moved(module))]
+    while pending:
+        code, moved_code = pending.pop()
+        pending.extend(
+            zip(
+                [inner for inner in code.co_consts if type(inner) is _CODE_TYPE],
+                [inner for inner in moved_code.co_consts if type(inner) is _CODE_TYPE],
+            )
+        )
+        fingerprint = _fingerprint(moved_code, memo)
+        if fingerprint is None:
+            continue
+        if fingerprint in seen:
+            shared.add(fingerprint)
+            continue
+        seen.add(fingerprint)
+        stands = {functions.get(at) for at in places(code)}
+        if len(stands) != 1:
+            continue
+        stands = stands.pop()
+        if stands is None:
+            continue
+        kind, place, around = stands
+        description = [("generated", kind)]
+        if place is not None:
+            description.append(("byName" if kind == "renamed" else "byBlockOf", text(place)))
+        if around is not None:
+            description.append(("byFunction", text(around)))
+        told[fingerprint] = tuple(description)
+    for fingerprint in shared:
+        told.pop(fingerprint, None)
+    return told
+
+
+def _made_at(module):
+    """Where, on python 3.11 and later, each code object `module` holds is made into a function, as
+    a function of a code object answering the zero-based line and column of the transpile at which
+    its parent loads it, in a list, empty where it is loaded at none or at more than one. Each code
+    object that holds another is disassembled once."""
+    made = {}
+    pending = [module]
+    while pending:
+        code = pending.pop()
+        inner = [each for each in code.co_consts if type(each) is _CODE_TYPE]
+        if not inner:
+            continue
+        pending.extend(inner)
+        for instruction in _get_instructions(code):
+            if instruction.opname == "LOAD_CONST" and type(instruction.argval) is _CODE_TYPE:
+                positions = instruction.positions
+                made.setdefault(id(instruction.argval), set()).add(
+                    (positions.lineno, positions.col_offset)
+                )
+
+    def places(code):
+        at = made.get(id(code), ())
+        if len(at) != 1:
+            return []
+        line, column = next(iter(at))
+        if line is None or column is None:
+            return []
+        return [(line - 1, column)]
+
+    return places
+
+
+def _defined_at(python, filename):
+    """Where, on python 3.10 and older, which say no column of where a function is made, each
+    function of the transpile `python` could be, as a function of a code object answering the
+    zero-based lines and columns of the transpile of its `def`, by its name and first line, or of
+    each lambda of the line of a lambda."""
+    functions_at, lambdas_at = {}, {}
+    for node in _walk(_parse(python, filename=filename)):
+        if type(node) is _LAMBDA:
+            lambdas_at.setdefault(node.lineno, []).append((node.lineno - 1, node.col_offset))
+        elif type(node) in _FUNCTIONS:
+            first = min([node.lineno, *(each.lineno for each in node.decorator_list)])
+            functions_at[(node.name, first)] = (node.lineno - 1, node.col_offset)
+
+    def places(code):
+        if code.co_name == "<lambda>":
+            return lambdas_at.get(code.co_firstlineno, [])
+        at = functions_at.get((code.co_name, code.co_firstlineno))
+        return [] if at is None else [at]
+
+    return places
+
+
+def _fingerprint(code, memo):
+    """A digest of what `_same_code` compares of `code`, which two code objects it tells equal
+    share, and `None` for one holding a constant no other is equal to as `_same_code` tells it: one
+    whose key `_constant_key` takes from its identity, or a NaN, which is equal to nothing.
+    `memo` holds what each code object asked of came to, by its id, with the code object, which
+    keeps the id its own."""
+    known = memo.get(id(code))
+    if known is not None:
+        return known[1]
+    constants = []
+    for constant in code.co_consts:
+        part = _constant_part(constant, memo)
+        if part is None:
+            memo[id(code)] = (code, None)
+            return None
+        constants.append(part)
+    compared = (
+        code.co_name,
+        code.co_argcount,
+        code.co_posonlyargcount,
+        code.co_kwonlyargcount,
+        code.co_flags,
+        code.co_firstlineno,
+        code.co_code,
+        tuple(constants),
+        code.co_names,
+        code.co_varnames,
+        code.co_cellvars,
+        code.co_freevars,
+        getattr(code, _LINE_TABLE),
+        code.co_exceptiontable if _EXCEPTION_TABLED else None,
+    )
+    digest = _sha256(repr(compared).encode("utf-8", "surrogatepass")).digest()
+    memo[id(code)] = (code, digest)
+    return digest
+
+
+def _constant_part(constant, memo):
+    # what `_fingerprint` holds of a constant of a code object, which tells it apart as
+    # `_same_constant` does, `None` where no other is equal to it
+    kind = type(constant)
+    if kind is _CODE_TYPE:
+        digest = _fingerprint(constant, memo)
+        return None if digest is None else ("code", digest)
+    if constant is None or constant is Ellipsis:
+        return repr(constant)
+    if kind in (str, bytes):
+        return (kind.__name__, constant)
+    if kind in (int, bool):
+        return (kind.__name__, hex(constant))
+    if kind is float:
+        return None if constant != constant else ("float", constant.hex())
+    if kind is complex:
+        if constant != constant:
+            return None
+        return ("complex", constant.real.hex(), constant.imag.hex())
+    if kind in (tuple, frozenset) or (kind is slice and _SLICE_KEYED):
+        items = (
+            (constant.start, constant.stop, constant.step) if kind is slice else tuple(constant)
+        )
+        parts = [_constant_part(each, memo) for each in items]
+        if any(part is None for part in parts):
+            return None
+        if kind is frozenset:
+            parts = sorted(map(repr, parts))
+        return (kind.__name__, tuple(parts))
+    return None
+
+
+_GENERATED = _Generated()
 
 
 def _utf16_column(line, column):
@@ -5248,11 +5514,12 @@ def _skip_raised(item, call, report, answers):
         # whether the report holds the place of the 1-based line `at` of a file python names `file`
         return isinstance(path, str) and line == at and _abspath(path) == _abspath(file)
 
-    test = _test_code(item)
+    framed = _Framed(item)
+    test = framed.test
     entry = _raised_from(excinfo, answers)
     raised, named = None, set()
     if entry is not None:
-        frame = _frame_of(entry, test)
+        frame = _frame_of(entry, framed)
         placed = holds(frame["file"], frame["line"])
         if group and not placed:
             return None
@@ -5666,7 +5933,7 @@ class _Shown:
                 return chained
             chained.append((self.nodes[id(text)], relation))
 
-    def frames(self, node, test):
+    def frames(self, node, framed):
         """The frames the text writes of the exception of `node`, deepest last."""
         text = node["text"]
         if node["line"] is None:
@@ -5680,10 +5947,10 @@ class _Shown:
             known = node["entries"].get(id(summary))
             if known is None or known[0] is not summary:
                 raise _CannotTell
-            frames.append(_native_frame(known[1], test))
+            frames.append(_native_frame(known[1], framed))
         return frames
 
-    def members(self, node, test):
+    def members(self, node, framed):
         """The members the text writes of the group of `node`, each as `exception_of` tells it,
         and how many it leaves out, as python leaves out those past its `max_group_width`."""
         text = node["text"]
@@ -5694,14 +5961,14 @@ class _Shown:
             of = self.nodes[id(member)]
             if of["line"] is None:
                 break
-            written.append(self.exception_of(of, test))
+            written.append(self.exception_of(of, framed))
         # python writes the first of the members alone, and a group nested deeper than its
         # `max_group_depth` as a line of its own, which is told of none
         if len(written) != min(len(text.exceptions), text.max_group_width):
             raise _CannotTell
         return {"members": written, "omittedMembers": len(text.exceptions) - len(written)}
 
-    def described(self, node, test, relation=None, outermost=False):
+    def described(self, node, framed, relation=None, outermost=False):
         """The exception of `node` as the text writes it: its type, what its line says after the
         name of its type, its frames and, of a group, its members. The members of a group that is
         no member itself, `outermost`, are left out where any of them cannot be told, and a member
@@ -5712,34 +5979,34 @@ class _Shown:
         described = {
             "type": _type_name(error_type),
             "message": _message(node["line"].rstrip(), error_type),
-            "frames": self.frames(node, test),
+            "frames": self.frames(node, framed),
         }
         if relation is not None:
             described["relation"] = relation
         if node["text"].exceptions is not None:
             if outermost:
-                described.update(_members_of(self, node, test))
+                described.update(_members_of(self, node, framed))
             else:
-                described.update(self.members(node, test))
+                described.update(self.members(node, framed))
         return described
 
-    def exception_of(self, node, test):
+    def exception_of(self, node, framed):
         """A member, as `described`, with the exceptions the text writes chained to it as
         `causes`, the innermost first."""
-        exception = self.described(node, test)
+        exception = self.described(node, framed)
         exception["causes"] = [
-            self.described(chained, test, relation)
+            self.described(chained, framed, relation)
             for chained, relation in reversed(self.chained(node))
         ]
         return exception
 
 
-def _members_of(shown, node, test):
+def _members_of(shown, node, framed):
     """The members `shown` tells of the group of `node`, and none where it cannot tell them, as of a
     group python writes deeper than its `max_group_depth` in, and one whose class overrides its
     `exceptions`."""
     try:
-        return shown.members(node, test)
+        return shown.members(node, framed)
     except _CannotTell:
         return {}
 
@@ -5797,7 +6064,7 @@ def _watch(node):
     stack.format_frame_summary, stack.format = format_frame_summary, format
 
 
-def _native_frame(entry, test):
+def _native_frame(entry, framed):
     # a frame python's text writes, of the traceback entry `entry`, as `_frames` tells one, of
     # which the text writes no arguments or locals
     code = entry.tb_frame.f_code
@@ -5805,12 +6072,13 @@ def _native_frame(entry, test):
         "file": code.co_filename,
         "line": entry.tb_lineno,
         "function": code.co_name,
-        "test": test is not None and code is test,
+        "test": framed.test is not None and code is framed.test,
         "args": {},
         "locals": {},
     }
     if entry.tb_frame.f_globals.get("__loader__") is _FROZEN:
         frame["frozen"] = True
+    frame.update(_GENERATED.told(code))
     return frame
 
 
@@ -5911,7 +6179,7 @@ def _failure(item, excinfo, report, read):
     # where it shows no chain: of a fixture it could not find, under `--tb=native`, and of an item
     # of a plugin's own that writes its failure itself
     written = getattr(report.longrepr, "chain", None)
-    test = _test_code(item)
+    framed = _Framed(item)
     # the exceptions python's text of a group writes chained to it, where pytest's chain stops at
     # the group, as pytest 9.2's does, the innermost first
     inside = []
@@ -5926,7 +6194,7 @@ def _failure(item, excinfo, report, read):
             chain = chain[: len(written)]
             shown, node = found
             inside = [
-                shown.described(chained, test, relation, outermost=True)
+                shown.described(chained, framed, relation, outermost=True)
                 for chained, relation in reversed(shown.chained(node))
             ]
     if written is None:
@@ -5942,14 +6210,14 @@ def _failure(item, excinfo, report, read):
             "message": None if text is None else _message(text, type(error)),
             "explanation": [] if text is None else text.split("\n"),
             "relation": relation,
-            "frames": _frames(reprtraceback, read, test),
+            "frames": _frames(reprtraceback, read, framed),
         }
         # pytest writes a group as python writes it
         found = _text_of(read, reprtraceback, error) if _is_group(error) else None
         if found is not None:
             of, node = found
-            exception["frames"] = of.frames(node, test)
-            exception.update(_members_of(of, node, test))
+            exception["frames"] = of.frames(node, framed)
+            exception.update(_members_of(of, node, framed))
         shown.append(exception)
     *causes, outermost = shown
     exception = {key: said for key, said in outermost.items() if key not in ("relation", "frames")}
@@ -5992,7 +6260,7 @@ def _message(text, error_type):
     return "" if text == name else text
 
 
-def _frames(reprtraceback, read, test):
+def _frames(reprtraceback, read, framed):
     """The frames of the entries of `reprtraceback`, pytest's report of the traceback of one
     exception, deepest last: those `read` says it wrote of a frame, but one written as the
     exception's value alone, as `pytest.fail(pytrace=False)` asks. Each has its file as python
@@ -6008,7 +6276,7 @@ def _frames(reprtraceback, read, test):
         local = getattr(written, "reprlocals", None)
         frames.append(
             {
-                **_frame_of(entry, test),
+                **_frame_of(entry, framed),
                 "args": {} if args is None else {name: shown for name, shown in args.args},
                 "locals": {} if local is None else _locals(local.lines),
             }
@@ -6016,20 +6284,32 @@ def _frames(reprtraceback, read, test):
     return frames
 
 
-def _frame_of(entry, test):
-    """Where the traceback entry `entry` of pytest's is: its file as python names it, its
-    1-based line and its function, whether it is the frame of the test's own function, whose code
-    is `test`, and `frozen` for code python holds rather than reads."""
+def _frame_of(entry, framed):
+    """Where the traceback entry `entry` of pytest's is, in a test `framed` tells of: its file as
+    python names it, its 1-based line and its function, whether it is the frame of the test's own
+    function, `frozen` for code python holds rather than reads, and what its function stands for
+    where the transpiler wrote or renamed it (see `_Generated`)."""
     code = entry.frame.code.raw
     frame = {
         "file": code.co_filename,
         "line": entry.lineno + 1,
         "function": entry.name,
-        "test": test is not None and code is test,
+        "test": framed.test is not None and code is framed.test,
     }
     if entry.frame.f_globals.get("__loader__") is _FROZEN:
         frame["frozen"] = True
+    frame.update(_GENERATED.told(code))
     return frame
+
+
+class _Framed:
+    """The test whose frames are told: the code of its own function, whose frame is the test's,
+    `None` where it is not known"""
+
+    __slots__ = ("test",)
+
+    def __init__(self, item):
+        self.test = _test_code(item)
 
 
 def _locals(lines):
@@ -7039,8 +7319,10 @@ def _skip_of(report):
     if not (
         type(raised) is dict
         and all(type(raised.get(key)) is kind for key, kind in kinds.items())
-        and raised.keys() <= {*kinds, "frozen"}
+        and raised.keys() <= {*kinds, "frozen", *_GENERATED_KEYS}
         and raised.get("frozen", True) is True
+        and all(type(raised[key]) is str for key in _GENERATED_KEYS if key in raised)
+        and raised.get("generated", "helper") in ("block", "renamed", "helper")
     ):
         raised = None
     return function, raised
@@ -7230,16 +7512,19 @@ class _Library:
     def place(self, frame):
         """Where a frame `_Details` or `_Reasons` sent is: its file named as the project names
         it, its function, whether it is of no part of the project, in a file of none or code python
-        holds rather than reads, as it holds modules of its standard library, and whether it is
-        the test's own."""
+        holds rather than reads, as it holds modules of its standard library, whether it is the
+        test's own, and what its function stands for where the transpiler wrote or renamed it (see
+        `_Generated`)."""
         path = frame["file"]
         library = self._holds(path) if _isabs(path) else frame.get("frozen", False)
-        return {
+        placed = {
             **self.located(path, frame["line"]),
             "function": frame["function"],
             "library": library,
             "test": frame["test"],
         }
+        placed.update({key: frame[key] for key in _GENERATED_KEYS if key in frame})
+        return placed
 
     def frame(self, frame):
         # a frame `_Details` sent, where it is and the arguments and locals pytest wrote of it
@@ -10537,6 +10822,7 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
         try:
             code = _by_code(key, compile_source, self.path)
             if code is not None:
+                _COMPILED_WITH[_by_key(self.path)] = compile_source
                 return code
             # a `.by` saved over since it was transpiled, which `by` could not transpile again, as
             # `_retranspiled` has said: what was transpiled runs, at the lines of its python
@@ -10578,6 +10864,17 @@ def _in_place_compiler(fullname, by_path):
 def is_by_module(path):
     """Whether `path` is a `.by` module of the program."""
     return _by_key(path) in _BY_SOURCES
+
+
+# what compiled each `.by` module of the program the last time it was loaded, by its key
+_COMPILED_WITH = {}
+
+
+def compiled_with(path):
+    """What compiled the transpile of the `.by` module of the program at `path` the last time it
+    was loaded, at the `.by`: `_compiled`, or as the loader `compile_like` names compiles it, as
+    `compile_source(source, filename)` answers. `None` for a module not loaded so."""
+    return _COMPILED_WITH.get(_by_key(path))
 
 
 def is_project_module(path):

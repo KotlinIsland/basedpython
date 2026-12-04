@@ -1973,9 +1973,12 @@ there as they would anywhere else in pytest:
     own function, where pytest put the skip at its `def`, and the function of the frame the
     skip was raised from, where pytest put it there. it has none where that frame is the code
     of a module or of the body of a class, or pytest's own code, as `skipRaisedAt` is left out
-    of, nor where a plugin moved the place
+    of, nor where a plugin moved the place. that `function` is python's name of it, which for a
+    function the transpiler wrote or renamed is the transpiler's, as `_trailing_lambda_0`:
+    `skipRaisedAt` says what it stands for
 - `skipRaisedAt`, of a skipped test: the frame its skip was raised from, as a frame of `frames`
-    is told, its `file`, `line`, `function`, `library` and `test`, without `args` or `locals`.
+    is told, its `file`, `line`, `function`, `library` and `test`, and what its function stands
+    for where the transpiler wrote or renamed it, without `args` or `locals`.
     it is where pytest says the exception was raised, the deepest frame of its traceback
     `__tracebackhide__` does not hide, so of `pytest.importorskip()` the line that called it.
     where pytest puts the skip at the frame it was raised from it is where `skippedAt` is, as of
@@ -2124,7 +2127,22 @@ there as they would anywhere else in pytest:
     with no `args` or `locals`, as python writes none: those of its traceback, but those
     pytest 9.2 leaves out of the text as it leaves them out of a test's report, and an older
     pytest those before the first it shows of the test's, and of a recursion the first three
-    of each line it repeats, as python cuts it
+    of each line it repeats, as python cuts it.
+    a frame of a function the transpiler wrote or renamed, in a `.by` module, keeps python's
+    name of it as its `function`, and says what it stands for in the `.by`: `generated`,
+    `"block"` for a block the `.by` wrote that runs as a function of its own, the block of a
+    trailing lambda or a property's `get` or `set`, `"renamed"` for a function the `.by` wrote
+    that the transpiler writes again, under the name the `.by` gave it or another, `init`, a
+    `private` or `protected` method, an extension's member or a `decorator def`, and
+    `"helper"` for one of the transpiler's own, as the function a `decorator def` hands back;
+    `byBlockOf`, of a block, the `.by`'s text of the call or construct it belongs to, `run` of
+    the block of `run:`; `byName`, of a renamed function, the name the `.by` gave it, `init` of
+    `__init__`; and `byFunction`, the name of the nearest function around it whose name the
+    `.by` wrote, as the `.by` spells it. each is left out where the `.by` writes no text of it,
+    and `byFunction` where no such function is around it. a frame of a function whose name, or
+    `lambda`, the `.by` wrote has none of them. they are all left out of a frame of a module
+    saved since the run started, and on python 3.10 and older of a lambda that shares its line
+    with another standing for something else
 - `teardown`, of a test whose call or setup failed and whose teardown then failed too, which
     is the failure of the earlier phase: what the teardown raised, its `testFailed`'s
     `details` after `_____ ERROR at teardown of test_x _____`, with its `type`, `message`,
