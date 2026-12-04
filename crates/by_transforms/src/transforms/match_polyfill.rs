@@ -81,19 +81,29 @@ const LOWERING_VERSION: PythonVersion = PythonVersion::PY38;
 /// the sentinel a helper returns for "this sub-pattern did not match"
 const MISS: &str = crate::runtime::MATCH_MISS.name();
 
-/// Rewrite every `match` statement in `source` for a target that predates them.
-pub(crate) fn lower(source: String, config: &Config) -> String {
+/// a module with its `match` statements lowered: the module with each rewritten in place, the
+/// imports of the builtins the tests read under names of their own, and the runtime's
+/// definitions the tests call, each to be spliced where generated lines belong, in that order
+pub(crate) struct Lowered {
+    pub(crate) body: String,
+    pub(crate) imports: String,
+    pub(crate) runtime: String,
+}
+
+/// every `match` statement in `source` rewritten for a target that predates them, `None` for a
+/// module with none to rewrite
+pub(crate) fn lowered(source: &str, config: &Config) -> Option<Lowered> {
     if !(LOWERING_VERSION..MATCH_VERSION).contains(&config.min_version) {
-        return source;
+        return None;
     }
 
-    let parsed = ruff_python_parser::parse_unchecked_source(&source, PySourceType::Python);
+    let parsed = ruff_python_parser::parse_unchecked_source(source, PySourceType::Python);
     // the builtins the tests call are read under names of their own where the module binds
     // theirs, as every lowering's are ([`WrittenNames::builtin`])
     let code = CodeNames::of(parsed.suite());
-    let written = WrittenNames::new(&source).with_code(&code);
+    let written = WrittenNames::new(source).with_code(&code);
     let mut lower = Lower {
-        source: &source,
+        source,
         written,
         edits: Vec::new(),
         counter: 0,
@@ -105,14 +115,14 @@ pub(crate) fn lower(source: String, config: &Config) -> String {
 
     let (edits, needs) = (lower.edits, lower.needs);
     if edits.is_empty() {
-        return source;
+        return None;
     }
 
     // a file whose every pattern is a plain value test names no sentinel
     let sentinel = edits
         .iter()
         .any(|(_, replacement)| replacement.contains(MISS));
-    let body = apply(&source, edits);
+    let body = apply(source, edits);
     let mut imports = String::new();
     for import in written.builtin_imports(&body, config.min_version.minor) {
         imports.push_str(&import);
@@ -122,10 +132,14 @@ pub(crate) fn lower(source: String, config: &Config) -> String {
     // imports in it, so a builtin they read is read under the same name, and spliced after
     // them
     let at = preamble_offset(&body);
-    let body = format!("{}{imports}{}", &body[..at], &body[at..]);
-    let runtime = crate::runtime_preamble(config, &helpers(&needs, sentinel), &body, written);
-    let at = preamble_offset(&body);
-    format!("{}{runtime}{}", &body[..at], &body[at..])
+    let with_imports = format!("{}{imports}{}", &body[..at], &body[at..]);
+    let runtime =
+        crate::runtime_preamble(config, &helpers(&needs, sentinel), &with_imports, written);
+    Some(Lowered {
+        body,
+        imports,
+        runtime,
+    })
 }
 
 /// Apply disjoint replacements, ascending by start.

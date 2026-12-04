@@ -1354,13 +1354,28 @@ fn runtime_entries(
 /// lines they add are the runtime preamble's, at the top, where the line map
 /// already accounts for generated leading lines.
 fn run_version_polyfill_phase(source: String, config: &Config) -> (String, Columns) {
-    let before = source.clone();
-    let source = transforms::match_polyfill::lower(source, config);
-    let output = transforms::except_polyfill::lower(source, config);
     // the polyfills rewrite headers in place and keep every line where it was, so a line they
-    // did not touch is the line it was
-    let columns = columns::equal_lines(&before, &output);
-    (output, columns)
+    // did not touch is the line it was. the match polyfill's imports and the runtime's
+    // definitions its tests call are spliced above them
+    let (source, mut described) = match transforms::match_polyfill::lowered(&source, config) {
+        Some(lowered) => {
+            let described = columns::equal_lines(&source, &lowered.body);
+            let (body, imports) = splice_preamble_described(&lowered.body, &lowered.imports);
+            let (body, runtime) = splice_preamble_described(&body, &lowered.runtime);
+            let described = columns::compose(&runtime, &columns::compose(&imports, &described));
+            (body, described)
+        }
+        None => {
+            let described = columns::identity(&source);
+            (source, described)
+        }
+    };
+    let before = source.clone();
+    let output = transforms::except_polyfill::lower(source, config);
+    if output != before {
+        described = columns::compose(&columns::equal_lines(&before, &output), &described);
+    }
+    (output, described)
 }
 
 /// Re-parse the transpiled output *as the target python version* and report any
@@ -4585,5 +4600,67 @@ mod leftover_surface_syntax {
              `run_cleanup_round` can no longer pass over an output that spells none without \
              asking the checker: {spelling:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod version_polyfill_columns {
+    use super::columns::{ColumnOrigin, Segment};
+    use super::{Config, PythonVersion, run_version_polyfill_phase};
+
+    /// a `match` lowered for a target that predates it pastes the runtime its tests call above
+    /// the module, so the module grows, yet each line the lowering did not rewrite is still
+    /// copied from where it was, and the lines it pasted are its own
+    #[test]
+    fn a_polyfilled_match_keeps_the_columns_of_the_lines_it_left() {
+        let source = concat!(
+            "def first(x):\n",
+            "    match x:\n",
+            "        case [a, *_]:\n",
+            "            return a\n",
+            "        case _:\n",
+            "            return None\n",
+        );
+        let config = Config {
+            min_version: PythonVersion::PY39,
+            ..Config::test_default()
+        };
+        let (output, columns) = run_version_polyfill_phase(source.to_owned(), &config);
+        let lines: Vec<&str> = output.lines().collect();
+        assert!(lines.len() > source.lines().count(), "{output}");
+        assert_eq!(columns.len(), lines.len(), "{output}");
+
+        let line_of = |text: &str| {
+            lines
+                .iter()
+                .position(|line| *line == text)
+                .unwrap_or_else(|| panic!("no line `{text}` in:\n{output}"))
+        };
+        let copied = |end: usize, line: u32| {
+            vec![Segment {
+                start: 0,
+                end: u32::try_from(end).unwrap(),
+                origin: ColumnOrigin::Copied { line, column: 0 },
+            }]
+        };
+        for (by_line, text) in [
+            (0, "def first(x):"),
+            (3, "            return a"),
+            (5, "            return None"),
+        ] {
+            assert_eq!(
+                columns[line_of(text)],
+                copied(text.len(), by_line),
+                "{output}"
+            );
+        }
+        // the pasted runtime is above the module's first line, and none of it is copied
+        for line in &columns[..line_of("def first(x):")] {
+            assert!(
+                line.iter()
+                    .all(|segment| !matches!(segment.origin, ColumnOrigin::Copied { .. })),
+                "{output}"
+            );
+        }
     }
 }
