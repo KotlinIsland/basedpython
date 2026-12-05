@@ -6394,6 +6394,8 @@ pub(in crate::types) enum QuerysetMethodKind {
     FieldNames,
     /// `**kwargs` are field assignments `update()` makes in the database
     Update,
+    /// the `fields` argument lists the fields `bulk_update()` writes
+    BulkUpdate,
     /// positional `*args` are relation paths `select_related` follows
     SelectRelated,
     /// positional `*args` are attribute paths, or `Prefetch` objects, `prefetch_related` follows
@@ -6406,6 +6408,7 @@ pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMetho
         | "aget_or_create" | "aupdate_or_create" => Some(QuerysetMethodKind::Lookup),
         "create" | "acreate" => Some(QuerysetMethodKind::Create),
         "update" | "aupdate" => Some(QuerysetMethodKind::Update),
+        "bulk_update" | "abulk_update" => Some(QuerysetMethodKind::BulkUpdate),
         "order_by" | "only" | "defer" | "values" | "values_list" | "earliest" | "latest"
         | "aearliest" | "alatest" | "distinct" => Some(QuerysetMethodKind::FieldNames),
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
@@ -7241,6 +7244,83 @@ pub(in crate::types) fn resolve_update_kwarg<'db>(
             }),
         },
     }
+}
+
+/// a method of django's `Model` that takes a list of the model's field names
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum ModelFieldListMethod {
+    /// `save(update_fields=...)`: names of concrete fields, as `update()` takes
+    Save,
+    /// `refresh_from_db(fields=...)`: names `only()` takes, or of prefetched relations
+    RefreshFromDb,
+}
+
+impl ModelFieldListMethod {
+    /// the method `function` is, where it is django's own `Model` method
+    pub(in crate::types) fn of(db: &dyn Db, function: FunctionType<'_>) -> Option<Self> {
+        let method = match function.name(db).as_str() {
+            "save" | "asave" => Self::Save,
+            "refresh_from_db" | "arefresh_from_db" => Self::RefreshFromDb,
+            _ => return None,
+        };
+        file_to_module(db, function.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db) == "django.db.models.base")
+            .then_some(method)
+    }
+
+    /// the parameter the field names are given to, by name and position
+    pub(in crate::types) fn parameter(self) -> (&'static str, Option<usize>) {
+        match self {
+            Self::Save => ("update_fields", None),
+            Self::RefreshFromDb => ("fields", Some(1)),
+        }
+    }
+}
+
+/// the string literals of a list, tuple or set display of field names, each of which django
+/// checks on its own
+pub(in crate::types) fn literal_field_names(value: &ast::Expr) -> Vec<(&str, TextRange)> {
+    let elements = match value {
+        ast::Expr::Set(set) => &set.elts[..],
+        _ => list_or_tuple_elements(value).unwrap_or_default(),
+    };
+    literal_strings(elements).collect()
+}
+
+/// why django refuses a name `refresh_from_db(fields=...)` is given
+pub(in crate::types) enum RefreshFieldFailure {
+    /// nothing of the model's is named so
+    Unknown { model: Box<str> },
+    /// a `__` path, which django refuses before reading any name
+    Path,
+}
+
+/// resolve a name `refresh_from_db(fields=...)` is given against `model`
+///
+/// django drops a name of a relation the instance has prefetched, refuses a `__` path, and hands
+/// the rest to `only()`, which reads each with `Options.get_field`. a prefetched relation is an
+/// attribute of the model, so only a name of no attribute and no field is certainly refused
+pub(in crate::types) fn resolve_refresh_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<RefreshFieldFailure> {
+    if name.contains("__") {
+        return Some(RefreshFieldFailure::Path);
+    }
+    if !matches!(
+        LookupField::resolve(db, env, model, name),
+        LookupField::Unknown
+    ) {
+        return None;
+    }
+    let instance = Type::instance(db, env, model.default_specialization(db));
+    matches!(instance.member(db, env, name).place, Place::Undefined).then(|| {
+        RefreshFieldFailure::Unknown {
+            model: model.name(db).as_str().into(),
+        }
+    })
 }
 
 /// validate a positional field-name string (`order_by("name")`); a leading

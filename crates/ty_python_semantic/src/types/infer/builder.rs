@@ -13530,6 +13530,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+            django::QuerysetMethodKind::BulkUpdate => {
+                let Some(fields) = call_expression.arguments.find_argument_value("fields", 1)
+                else {
+                    return;
+                };
+                self.check_django_concrete_field_names(&models, fields, method_name.as_str());
+            }
             django::QuerysetMethodKind::SelectRelated => {
                 for arg in &call_expression.arguments.args {
                     let Some(literal) = arg.as_string_literal_expr() else {
@@ -13610,6 +13617,103 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         builder.into_diagnostic(format_args!(
                             "Model `{model}` has no attribute `{segment}` (in `{method_name}`)"
                         ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Validate the field names a list display gives `bulk_update()` or `save(update_fields=...)`:
+    /// django reads each with `Options.get_field`, as `update()` reads its keywords, and refuses
+    /// one that isn't concrete.
+    fn check_django_concrete_field_names(
+        &self,
+        models: &[StaticClassLiteral<'db>],
+        fields: &ast::Expr,
+        method: &str,
+    ) {
+        let env = self.program_environment();
+        let db = self.db();
+        for (name, range) in django::literal_field_names(fields) {
+            let message = models.iter().find_map(|model| {
+                match django::resolve_update_kwarg(db, env, *model, name) {
+                    django::UpdateTarget::NotConcrete { model, segment } => Some(format!(
+                        "`{segment}` of model `{model}` is not a concrete field, which `{method}` \
+                         can't set"
+                    )),
+                    django::UpdateTarget::Field(django::FieldResolution::Unknown {
+                        model,
+                        segment,
+                    }) => Some(format!(
+                        "Model `{model}` has no field `{segment}` (in `{method}`)"
+                    )),
+                    django::UpdateTarget::Field(django::FieldResolution::Resolved { .. }) => None,
+                }
+            });
+            if let Some(message) = message
+                && let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range)
+            {
+                builder.into_diagnostic(message);
+            }
+        }
+    }
+
+    /// Validate the field names given to django's own `Model.save(update_fields=...)` and
+    /// `Model.refresh_from_db(fields=...)`. A model overriding the method may read its arguments
+    /// otherwise, so only a call that reaches django's is checked.
+    fn check_django_model_method_call(
+        &self,
+        bound_method: crate::types::BoundMethodType<'db>,
+        call_expression: &ast::ExprCall,
+    ) {
+        let env = self.program_environment();
+        let db = self.db();
+        let Some(function) = bound_method.function(db) else {
+            return;
+        };
+        let Some(method) = django::ModelFieldListMethod::of(db, function) else {
+            return;
+        };
+        let Some(model) = bound_method
+            .self_instance(db)
+            .erase_restriction(db)
+            .nominal_class(db, env)
+            .and_then(|class| class.class_literal(db).as_static())
+            .filter(|class| django::is_model(db, *class))
+        else {
+            return;
+        };
+        let (keyword, position) = method.parameter();
+        let fields = match position {
+            Some(position) => call_expression
+                .arguments
+                .find_argument_value(keyword, position),
+            None => call_expression
+                .arguments
+                .find_keyword(keyword)
+                .map(|k| &k.value),
+        };
+        let Some(fields) = fields else {
+            return;
+        };
+        let method_name = function.name(db);
+        match method {
+            django::ModelFieldListMethod::Save => {
+                self.check_django_concrete_field_names(&[model], fields, method_name.as_str());
+            }
+            django::ModelFieldListMethod::RefreshFromDb => {
+                for (name, range) in django::literal_field_names(fields) {
+                    let message = match django::resolve_refresh_field(db, env, model, name) {
+                        None => continue,
+                        Some(django::RefreshFieldFailure::Unknown { model }) => {
+                            format!("Model `{model}` has no field `{name}` (in `{method_name}`)")
+                        }
+                        Some(django::RefreshFieldFailure::Path) => {
+                            format!("`{method_name}` takes field names, not the path `{name}`")
+                        }
+                    };
+                    if let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) {
+                        builder.into_diagnostic(message);
                     }
                 }
             }
@@ -14484,6 +14588,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                     Type::BoundMethod(bound_method) => {
                         self.check_django_queryset_call(bound_method, call_expression);
+                        self.check_django_model_method_call(bound_method, call_expression);
                         self.check_regex_method_call(bound_method, overload, call_expression);
                     }
                     Type::Never => {

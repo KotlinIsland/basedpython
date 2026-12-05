@@ -2845,6 +2845,186 @@ Post.objects.update(comment=None)
 Post.objects.update(title=[])
 ```
 
+## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
+
+`bulk_update(objs, fields)` and `save(update_fields=...)` take names of concrete fields, read as
+`update()` reads its keywords. `refresh_from_db(fields=...)` drops a name of a prefetched relation,
+refuses a `__` path, and hands the rest to `only()`, so a name of nothing the model has is refused.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+from django.db.models.manager import Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def save(self, *, update_fields: Any = None) -> None: ...
+    def refresh_from_db(self, using: str | None = None, fields: Any = None) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+from django.db.models.fields import Field, _ST, _GT
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class RelatedField(Field[_ST, _GT]): ...
+
+class ForeignKey(RelatedField[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(RelatedField[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T")
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def bulk_update(self, objs: object, fields: object, batch_size: int | None = None) -> int: ...
+
+class Manager(BaseManager[_T]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_Model = TypeVar("_Model")
+_Row = TypeVar("_Row")
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_Model, _Row]: ...
+    def bulk_update(self, objs: object, fields: object, batch_size: int | None = None) -> int: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Tag(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+    tags = models.ManyToManyField(Tag)
+
+class Comment(models.Model):
+    post = models.ForeignKey(Post)
+
+post = Post()
+Post.objects.bulk_update([post], ["title", "author", "author_id"])  # ok
+post.save(update_fields={"title", "author_id"})  # ok
+post.refresh_from_db(fields=["title", "pk", "tags", "comment", "comment_set"])  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `bulk_update`)"
+Post.objects.bulk_update([post], fields=["titel"])
+
+# error: [invalid-field-lookup] "`tags` of model `Post` is not a concrete field, which `save` can't set"
+post.save(update_fields=["title", "tags"])
+
+# error: [invalid-field-lookup] "Model `Post` has no field `pk` (in `save`)"
+post.save(update_fields=["pk"])
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `refresh_from_db`)"
+post.refresh_from_db(None, ["titel"])
+
+# error: [invalid-field-lookup] "`refresh_from_db` takes field names, not the path `author__name`"
+post.refresh_from_db(fields=["author__name"])
+
+# a model's own `save` may read its arguments otherwise
+class Stamped(models.Model):
+    title = models.CharField()
+
+    def save(self, *, update_fields: list[str] | None = None) -> None: ...
+
+Stamped().save(update_fields=["modified"])  # ok
+```
+
 ## Managers made from a queryset
 
 `BaseManager.from_queryset(SomeQuerySet)` makes a new manager class at runtime, a subclass of the

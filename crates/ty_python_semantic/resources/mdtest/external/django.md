@@ -1822,6 +1822,55 @@ Book.objects.update(readers=None)
 Author.objects.update(book=None)
 ```
 
+## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
+
+`bulk_update()` reads each of its field names with `Options.get_field` and raises for one that
+isn't concrete, and `save(update_fields=...)` raises a `ValueError` for any name but a concrete,
+non-primary-key field's name or attname. `refresh_from_db(fields=...)` drops a name of a prefetched
+relation, refuses a `__` path, and hands the rest to `only()`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    readers = models.ManyToManyField(Author, related_name="read")
+
+book = Book.objects.get(pk=1)
+Book.objects.bulk_update([book], ["title", "author_id"])  # ok
+book.save(update_fields=["title", "author"])  # ok
+book.refresh_from_db(fields=["title", "readers"])  # ok
+
+# error: [invalid-field-lookup] "`readers` of model `Book` is not a concrete field, which `bulk_update` can't set"
+Book.objects.bulk_update([book], fields=["readers"])
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `save`)"
+book.save(update_fields=["titel"])
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `refresh_from_db`)"
+book.refresh_from_db(fields=["titel"])
+```
+
 ## Relation paths of `select_related` and `prefetch_related`
 
 `select_related()` follows forward foreign keys and one-to-one fields and the one-to-one relations
