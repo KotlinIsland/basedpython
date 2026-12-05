@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use lsp_types::{
-    ExecuteCommandParams, ExecuteCommandRequest, LogMessageNotification,
-    PublishDiagnosticsNotification, WorkDoneProgressParams,
-};
+use lsp_types::{ExecuteCommandParams, ExecuteCommandRequest, WorkDoneProgressParams};
+#[cfg(unix)]
+use lsp_types::{LogMessageNotification, PublishDiagnosticsNotification};
 use ruff_db::system::SystemPath;
+#[cfg(unix)]
 use std::time::Duration;
 
 use crate::{TestServer, TestServerBuilder};

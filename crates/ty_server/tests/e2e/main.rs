@@ -913,6 +913,7 @@ impl TestServer {
     }
 
     /// Every message received from the server so far, in the order it arrived
+    #[cfg(unix)]
     pub(crate) fn arrivals(&self) -> &[Arrival] {
         &self.arrivals
     }
@@ -2069,6 +2070,7 @@ impl TestServerBuilder {
     }
 
     /// Start the server as the `by` at `executable`, which it runs a project's program through.
+    #[cfg(unix)]
     pub(crate) fn with_by_executable(mut self, executable: &SystemPath) -> Self {
         self.by.executable = Some(executable.as_std_path().to_path_buf());
         self

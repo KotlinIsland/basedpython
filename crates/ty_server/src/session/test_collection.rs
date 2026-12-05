@@ -1277,9 +1277,9 @@ mod tests {
     use ruff_db::system::{SystemPath, SystemPathBuf};
     use ty_project::watch::{ChangeEvent, ChangedKind, CreatedKind, DeletedKind};
 
-    use super::{
-        Collected, Found, Place, TestCollections, Written, collected_paths, is_python_source,
-    };
+    #[cfg(unix)]
+    use super::Place;
+    use super::{Collected, Found, TestCollections, Written, collected_paths, is_python_source};
     use crate::server::{Action, Event};
 
     /// a project in a directory of its own, whose last collection collected `tests/test_a.py` and

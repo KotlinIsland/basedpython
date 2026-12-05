@@ -30,6 +30,7 @@ const LIB_INT: &str = "def make() -> int:\n    return 1\n";
 const LIB_STR: &str = "def make() -> str:\n    return ''\n";
 const USER: &str = "from lib import make\n\nx: bytes = make()\n";
 const IMPORTS_OTHER: &str = "from other import make\n\nx: bytes = make()\n";
+#[cfg(unix)]
 const IMPORTS_DEP: &str = "from dep import make\n\nx: bytes = make()\n";
 
 /// The messages of the diagnostics the server has for `path` now.
