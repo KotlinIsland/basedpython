@@ -13430,7 +13430,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Validate a django `Manager`/`QuerySet` method call against the bound
     /// model's fields: lookup kwargs (`filter`, `get`, …), `create()` kwargs,
     /// and literal field-name arguments (`order_by`, `only`, …). No-op for any
-    /// call that isn't a recognized queryset method on a resolved model.
+    /// call that isn't a recognized queryset method on a resolved model, and for
+    /// one that runs a method a class of the project's overrides django's with.
     fn check_django_queryset_call(
         &self,
         bound_method: crate::types::BoundMethodType<'db>,
@@ -13438,10 +13439,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) {
         let env = self.program_environment();
         let db = self.db();
-        let Some(method_name) = bound_method.function(db).map(|function| function.name(db)) else {
-            return;
-        };
-        let Some(kind) = django::queryset_method_kind(method_name.as_str()) else {
+        let Some((method_name, kind)) = django::django_queryset_method(db, env, bound_method)
+        else {
             return;
         };
         let models =

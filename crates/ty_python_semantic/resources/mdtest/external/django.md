@@ -1934,6 +1934,114 @@ Book.objects.prefetch_related("tgs")
 Book().tags.prefetch_related("nope")  # ok
 ```
 
+## A queryset method the project overrides
+
+The names given to a queryset method are checked only where the method called is django's own. A
+queryset class may override `order_by()` and read its arguments in any way, so a call of that method
+is left alone, through the queryset and through each manager that hands the queryset out.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from typing import Any, Self
+
+from django.db import models
+
+class PostQuerySet(models.QuerySet["Post"]):
+    def order_by(self, *aliases: Any) -> Self:
+        return super().order_by(*[{"newest": "-title"}.get(alias, alias) for alias in aliases])
+
+    def titled(self) -> Self:
+        return self.exclude(title="")
+
+class PostManager(models.Manager["Post"]):
+    def get_queryset(self) -> PostQuerySet:
+        return PostQuerySet(self.model, using=self._db)
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    objects = PostManager()
+    made_from_queryset = models.Manager.from_queryset(PostQuerySet)()
+    made_as_manager = PostQuerySet.as_manager()
+    plain = models.Manager()
+
+class Comment(models.Model):
+    post = models.ForeignKey(Post, on_delete=models.CASCADE)
+```
+
+`PostQuerySet` overrides `order_by()` and inherits `filter()`:
+
+`queryset.py`:
+
+```py
+from main import Post, PostQuerySet
+
+PostQuerySet(Post).order_by("newest")  # ok
+PostQuerySet(Post).titled().order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+PostQuerySet(Post).filter(titel="x")
+```
+
+A manager's method calls the method of that name on what its `get_queryset()` returns. A manager
+made by `from_queryset()` or `as_manager()` returns the queryset class it was made from:
+
+`manager.py`:
+
+```py
+from main import Post
+
+Post.objects.order_by("newest")  # ok
+Post.made_from_queryset.order_by("newest")  # ok
+Post.made_as_manager.order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Post.objects.filter(titel="x")
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Post.made_from_queryset.filter(titel="x")
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Post.made_as_manager.filter(titel="x")
+
+# error: [invalid-field-lookup] "Model `Post` has no field `newest`"
+Post.plain.order_by("newest")
+```
+
+Django makes the class of a related manager from the class of the related model's default manager,
+one of the managers the model declares, and django's own `Manager` where it declares none:
+
+`related_manager.py`:
+
+```py
+from main import Author, Post
+
+Author().post_set.order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Author().post_set.filter(titel="x")
+
+# error: [invalid-field-lookup] "Model `Comment` has no field `newest`"
+Post().comment_set.order_by("newest")
+```
+
 ## The field names of a `ModelAdmin`'s options
 
 django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model it

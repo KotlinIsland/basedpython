@@ -59,10 +59,10 @@ use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
-    BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericAlias,
-    GenericContext, IntersectionType, KnownClass, KnownInstanceType, PropertyInstanceType,
-    SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type, TypeVarBoundOrConstraints,
-    TypeVarKind, UnionType, binding_type, definition_expression_type,
+    BindingContext, BoundMethodType, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType,
+    GenericAlias, GenericContext, IntersectionType, KnownClass, KnownInstanceType,
+    PropertyInstanceType, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type,
+    TypeVarBoundOrConstraints, TypeVarKind, UnionType, binding_type, definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -6406,7 +6406,7 @@ pub(in crate::types) enum QuerysetMethodKind {
     PrefetchRelated,
 }
 
-pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
+fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
     match name {
         "filter" | "get" | "exclude" | "get_or_create" | "update_or_create" | "aget"
         | "aget_or_create" | "aupdate_or_create" => Some(QuerysetMethodKind::Lookup),
@@ -6419,6 +6419,190 @@ pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMetho
         "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
         _ => None,
     }
+}
+
+/// the modules django's queryset and manager classes are declared in
+const QUERY_MODULE: &str = "django.db.models.query";
+const MANAGER_MODULE: &str = "django.db.models.manager";
+
+/// whether `function` is one django's queryset or manager module defines, rather than one a
+/// class of the project's overrides it with
+fn is_django_queryset_function(db: &dyn Db, function: FunctionType<'_>) -> bool {
+    file_to_module(db, function.program_file(db).resolver_file(db))
+        .is_some_and(|module| matches!(module.name(db).as_str(), QUERY_MODULE | MANAGER_MODULE))
+}
+
+/// how django's own queryset method reads the arguments of a call of `bound_method`, `None`
+/// where what the call runs isn't django's, or isn't a method whose arguments are read here
+///
+/// a queryset class may override `filter` or `order_by` and read its arguments in any way, so
+/// a call is read as django reads it only where the function it calls is django's. a manager's
+/// method calls the method of that name on what its `get_queryset()` returns, so that method
+/// must be django's too, and a related manager is of the class of the related model's default
+/// manager
+pub(in crate::types) fn django_queryset_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+) -> Option<(&'db Name, QuerysetMethodKind)> {
+    let function = bound_method.function(db)?;
+    let name = function.name(db);
+    let kind = queryset_method_kind(name.as_str())?;
+    runs_django_queryset_method(db, env, bound_method).then_some((name, kind))
+}
+
+/// whether a call of `bound_method` runs a method django's queryset or manager module defines
+pub(in crate::types) fn runs_django_queryset_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+) -> bool {
+    bound_method.function(db).is_some_and(|function| {
+        is_django_queryset_function(db, function)
+            && manager_runs_django_method(
+                db,
+                env,
+                bound_method.self_instance(db),
+                function.name(db).as_str(),
+            )
+    })
+}
+
+/// whether a call of the method `name` on `receiver` runs django's own, where `receiver` is a
+/// manager instance. a receiver that isn't one runs the function the call names
+fn manager_runs_django_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+    name: &str,
+) -> bool {
+    if is_manager(db, env, receiver) != Some(true) {
+        return true;
+    }
+    if !is_related_manager(db, env, receiver) {
+        return manager_queryset_runs_django_method(db, env, receiver, name);
+    }
+    // django makes the class of a related manager from the class of the related model's
+    // default manager, which is one of the managers the model declares or inherits, and
+    // django's own `Manager` where there is none
+    let Some(model) = queryset_or_manager_model(db, env, receiver) else {
+        return true;
+    };
+    declared_managers(db, env, model).is_some_and(|managers| {
+        managers
+            .iter()
+            .all(|manager| manager_queryset_runs_django_method(db, env, *manager, name))
+    })
+}
+
+/// whether the method `name` of every queryset the `get_queryset()` of the manager instance
+/// `manager` returns is django's own
+fn manager_queryset_runs_django_method<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+    name: &str,
+) -> bool {
+    let Some(queryset) = manager_queryset(db, env, manager) else {
+        // a manager class with no `get_queryset` has only the methods it declares
+        return true;
+    };
+    let runs_django_method = |queryset: Type<'db>| {
+        matches!(
+            queryset.member(db, env, name).place.ignore_possibly_undefined(),
+            Some(Type::BoundMethod(method))
+                if method.function(db).is_some_and(|function| is_django_queryset_function(db, function))
+        )
+    };
+    match queryset {
+        Type::Union(union) => union.elements(db).iter().copied().all(runs_django_method),
+        queryset => runs_django_method(queryset),
+    }
+}
+
+/// what the `get_queryset()` of the manager instance `manager` returns, `None` where its class
+/// has no such method
+///
+/// an override written without a return type that can't be read from its body returns what
+/// the method it overrides does
+fn manager_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+) -> Option<Type<'db>> {
+    let returned = |instance: Type<'db>| {
+        let get_queryset = instance
+            .member(db, env, "get_queryset")
+            .place
+            .ignore_possibly_undefined()?;
+        Some(
+            get_queryset
+                .try_call(db, env, &CallArguments::none())
+                .map_or_else(
+                    |_| Type::unknown(),
+                    |bindings| bindings.return_type(db, env),
+                ),
+        )
+    };
+    let queryset = returned(manager)?;
+    if !queryset.is_dynamic() {
+        return Some(queryset);
+    }
+    let overridden = nominal_class(db, env, manager).and_then(|class| {
+        class
+            .iter_mro(db)
+            .skip(1)
+            .filter_map(ClassBase::into_class)
+            .filter_map(|base| returned(Type::instance(db, env, base)))
+            .find(|queryset| !queryset.is_dynamic())
+    });
+    Some(overridden.unwrap_or(queryset))
+}
+
+/// whether `manager` is an instance of one of the classes the stubs declare for the managers
+/// django makes for the far side of a relation
+fn is_related_manager<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+) -> bool {
+    nominal_class(db, env, manager).is_some_and(|class| {
+        class
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .any(|base| {
+                is_class_named(db, base, RELATED_DESCRIPTORS_MODULE, "RelatedManager")
+                    || is_class_named(db, base, RELATED_DESCRIPTORS_MODULE, "ManyRelatedManager")
+            })
+    })
+}
+
+const RELATED_DESCRIPTORS_MODULE: &str = "django.db.models.fields.related_descriptors";
+
+/// the managers the bodies of `model` and of the models it inherits from bind, `None` where
+/// a binding may be a manager that can't be read
+fn declared_managers<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Option<Vec<Type<'db>>> {
+    let mut managers = Vec::new();
+    for class in std::iter::once(Some(model)).chain(mro_after(db, model)) {
+        let class = class?;
+        if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+            continue;
+        }
+        let scope = class.body_scope(db);
+        for (_, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
+            let Place::Defined(defined) = place_from_bindings(db, env, bindings).place else {
+                continue;
+            };
+            if is_manager(db, env, defined.ty)? {
+                managers.push(defined.ty);
+            }
+        }
+    }
+    Some(managers)
 }
 
 /// whether `key` is a keyword the method `method` declares itself, rather than
@@ -7056,16 +7240,12 @@ pub(crate) fn lookup_call_models<'db>(
     let Type::BoundMethod(bound_method) = callee else {
         return Vec::new();
     };
-    let Some(function) = bound_method.function(db) else {
-        return Vec::new();
-    };
-    let name = function.name(db);
-    if queryset_method_kind(name.as_str()) != Some(QuerysetMethodKind::Lookup)
-        || !accepts_lookup_expressions(name.as_str())
-    {
-        return Vec::new();
+    match django_queryset_method(db, env, bound_method) {
+        Some((name, QuerysetMethodKind::Lookup)) if accepts_lookup_expressions(name.as_str()) => {
+            queryset_or_manager_lookup_models(db, env, bound_method.self_instance(db))
+        }
+        _ => Vec::new(),
     }
-    queryset_or_manager_lookup_models(db, env, bound_method.self_instance(db))
 }
 
 /// the keyword a lookup expression lowers to, as source ranges — the whole

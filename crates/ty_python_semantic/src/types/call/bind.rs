@@ -2310,11 +2310,13 @@ impl<'db> Bindings<'db> {
                         if let Some(function) = bound_method.function(db)
                             && matches!(function.name(db).as_str(), "values" | "values_list") =>
                     {
-                        if let Some(model) = django::queryset_or_manager_model(
-                            db,
-                            env,
-                            bound_method.self_instance(db),
-                        ) {
+                        if django::runs_django_queryset_method(db, env, bound_method)
+                            && let Some(model) = django::queryset_or_manager_model(
+                                db,
+                                env,
+                                bound_method.self_instance(db),
+                            )
+                        {
                             let mut fields: Vec<&str> = Vec::new();
                             let mut all_literal = true;
                             let mut flat = false;

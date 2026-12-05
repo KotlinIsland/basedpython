@@ -4530,6 +4530,215 @@ class SubOwnQuerySet(OwnQuerySet):
         return self.filter(width__gt=2)  # ok
 ```
 
+## A queryset method the project overrides
+
+A lookup or a field name is read as django reads it only where the method called is django's own. A
+queryset class may override `filter()` or `order_by()` and read its arguments in any way, so a call
+of such a method is left alone:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class Model:
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related_descriptors.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+from django.db.models.manager import Manager
+
+_To = TypeVar("_To")
+
+class RelatedManager(Manager[_To], Generic[_To]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", covariant=True)
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+
+class Manager(BaseManager[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def order_by(self, *field_names: str) -> QuerySet[_T, _T]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Generic
+from typing_extensions import Self, TypeVar
+
+_Model = TypeVar("_Model", covariant=True)
+_Row = TypeVar("_Row", covariant=True, default=_Model)
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def order_by(self, *field_names: str) -> Self: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class PostQuerySet(models.QuerySet["Post", "Post"]):
+    def order_by(self, *aliases: str) -> "PostQuerySet":
+        return super().order_by(*[{"newest": "-title"}.get(alias, alias) for alias in aliases])
+
+class PostManager(models.Manager["Post"]):
+    def get_queryset(self) -> PostQuerySet:
+        return PostQuerySet()
+
+class DraftManager(models.Manager["Post"]):
+    def get_queryset(self):
+        return super().get_queryset().filter(title="draft")
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+
+    objects = PostManager()
+    drafts = DraftManager()
+
+class Comment(models.Model):
+    post = models.ForeignKey(Post)
+    body = models.CharField()
+```
+
+`PostQuerySet` overrides `order_by()` and inherits `filter()`:
+
+`queryset.py`:
+
+```py
+from main import PostQuerySet
+
+PostQuerySet().order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+PostQuerySet().filter(titel="x")
+```
+
+A manager's method calls the method of that name on what its `get_queryset()` returns, so that is
+the method read:
+
+`manager.py`:
+
+```py
+from main import Post
+
+Post.objects.order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Post.objects.filter(titel="x")
+
+# error: [invalid-field-lookup] "Model `Post` has no field `newest`"
+Post.drafts.order_by("newest")
+```
+
+Django makes the class of a related manager from the class of the related model's default manager,
+one of the managers the model declares, and django's own `Manager` where it declares none:
+
+`related_manager.py`:
+
+```py
+from main import Author, Post
+
+Author().post_set.order_by("newest")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Author().post_set.filter(titel="x")
+
+# error: [invalid-field-lookup] "Model `Comment` has no field `newest`"
+Post().comment_set.order_by("newest")
+```
+
 ## Many-to-many reverse accessors
 
 The reverse of a `ManyToManyField` is a `ManyRelatedManager` on the target model, honoring
