@@ -6392,6 +6392,8 @@ pub(in crate::types) enum QuerysetMethodKind {
     Create,
     /// positional `*args` are literal field-name strings (`order_by("name")`)
     FieldNames,
+    /// `**kwargs` are field assignments `update()` makes in the database
+    Update,
     /// positional `*args` are relation paths `select_related` follows
     SelectRelated,
     /// positional `*args` are attribute paths, or `Prefetch` objects, `prefetch_related` follows
@@ -6403,6 +6405,7 @@ pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMetho
         "filter" | "get" | "exclude" | "get_or_create" | "update_or_create" | "aget"
         | "aget_or_create" | "aupdate_or_create" => Some(QuerysetMethodKind::Lookup),
         "create" | "acreate" => Some(QuerysetMethodKind::Create),
+        "update" | "aupdate" => Some(QuerysetMethodKind::Update),
         "order_by" | "only" | "defer" | "values" | "values_list" | "earliest" | "latest"
         | "aearliest" | "alatest" => Some(QuerysetMethodKind::FieldNames),
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
@@ -7186,6 +7189,56 @@ pub(in crate::types) fn resolve_create_kwarg<'db>(
         None => FieldResolution::Unknown {
             model: model.name(db).as_str().into(),
             segment: key.into(),
+        },
+    }
+}
+
+/// what an `update()` keyword sets on a model
+pub(in crate::types) enum UpdateTarget<'db> {
+    /// a field, an attname, or a name that can't be told, resolved as a `create()` keyword is
+    Field(FieldResolution<'db>),
+    /// a many-to-many field or a reverse relation, which django refuses to update as not concrete
+    NotConcrete { model: Box<str>, segment: Box<str> },
+}
+
+/// resolve an `update()` keyword against `model`
+///
+/// django reads the keyword with `Options.get_field`, which knows no `pk`, and refuses a field
+/// that isn't concrete
+pub(in crate::types) fn resolve_update_kwarg<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    key: &str,
+) -> UpdateTarget<'db> {
+    let not_concrete = || UpdateTarget::NotConcrete {
+        model: model.name(db).as_str().into(),
+        segment: key.into(),
+    };
+    if key == "pk" {
+        return UpdateTarget::Field(FieldResolution::Unknown {
+            model: model.name(db).as_str().into(),
+            segment: key.into(),
+        });
+    }
+    match field_ref(db, env, model, key) {
+        Some(field)
+            if field
+                .declared_type
+                .is_some_and(|ty| is_many_to_many_instance(db, env, ty)) =>
+        {
+            not_concrete()
+        }
+        Some(_) => UpdateTarget::Field(resolve_create_kwarg(db, env, model, key)),
+        None => match reverse_relation(db, env, model, key) {
+            ReverseRelation::Known(_) => not_concrete(),
+            ReverseRelation::Undetermined => {
+                UpdateTarget::Field(FieldResolution::Resolved { operand: None })
+            }
+            ReverseRelation::None => UpdateTarget::Field(FieldResolution::Unknown {
+                model: model.name(db).as_str().into(),
+                segment: key.into(),
+            }),
         },
     }
 }

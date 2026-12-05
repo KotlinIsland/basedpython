@@ -1767,6 +1767,55 @@ Author.objects.order_by("bogus")
 Book.objects.filter(author__nonfield="x")
 ```
 
+## `update()` keywords
+
+`update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a
+`FieldError` for a field that isn't concrete: a many-to-many field or a reverse relation. Its
+values are checked as `create()`'s are, and a query expression is a value every field takes.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models import F, Value
+from django.db.models.functions import Concat, Now
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    published = models.DateTimeField(null=True)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    readers = models.ManyToManyField(Author, related_name="read")
+
+Book.objects.update(title=Concat(F("title"), Value("!")), published=Now(), author_id=1)  # ok
+Book.objects.filter(title="x").update(published=None)  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.update(titel="x")
+
+# error: [invalid-field-lookup] "`readers` of model `Book` is not a concrete field, which `update` can't set"
+Book.objects.update(readers=None)
+
+# error: [invalid-field-lookup] "`book` of model `Author` is not a concrete field, which `update` can't set"
+Author.objects.update(book=None)
+```
+
 ## Relation paths of `select_related` and `prefetch_related`
 
 `select_related()` follows forward foreign keys and one-to-one fields and the one-to-one relations

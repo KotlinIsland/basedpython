@@ -13490,6 +13490,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+            django::QuerysetMethodKind::Update => {
+                for keyword in &call_expression.arguments.keywords {
+                    let Some(arg) = &keyword.arg else {
+                        continue; // `**kwargs` unpacking — can't check statically
+                    };
+                    let key = arg.as_str();
+                    let not_concrete = models.iter().find_map(|model| {
+                        match django::resolve_update_kwarg(db, env, *model, key) {
+                            django::UpdateTarget::NotConcrete { model, segment } => {
+                                Some((model, segment))
+                            }
+                            django::UpdateTarget::Field(_) => None,
+                        }
+                    });
+                    if let Some((model, segment)) = not_concrete {
+                        if let Some(builder) = self
+                            .context
+                            .report_lint(&INVALID_FIELD_LOOKUP, keyword.range())
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "`{segment}` of model `{model}` is not a concrete field, \
+                                 which `{method_name}` can't set"
+                            ));
+                        }
+                        continue;
+                    }
+                    let resolve = |model| match django::resolve_update_kwarg(db, env, model, key) {
+                        django::UpdateTarget::Field(resolution) => resolution,
+                        django::UpdateTarget::NotConcrete { .. } => {
+                            django::FieldResolution::Resolved { operand: None }
+                        }
+                    };
+                    let value_ty = self.expression_type(&keyword.value);
+                    if let Some(failure) =
+                        django::lookup_failure(db, env, &models, resolve, Some(value_ty), false)
+                    {
+                        report(keyword.range(), key, failure);
+                    }
+                }
+            }
             django::QuerysetMethodKind::SelectRelated => {
                 for arg in &call_expression.arguments.args {
                     let Some(literal) = arg.as_string_literal_expr() else {
