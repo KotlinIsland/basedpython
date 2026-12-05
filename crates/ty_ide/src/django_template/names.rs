@@ -922,6 +922,16 @@ mod tests {
     }
 
     fn project_with(settings: &str, views: &str, more: &[(&str, &str)]) -> TemplateTest {
+        project_installing(settings, views, more, &[])
+    }
+
+    /// a project with the packages `installed` beside django
+    fn project_installing(
+        settings: &str,
+        views: &str,
+        more: &[(&str, &str)],
+        installed: &[(&str, &str)],
+    ) -> TemplateTest {
         let mut sources = vec![
             ("manage.py", MANAGE),
             ("project/__init__.py", ""),
@@ -932,8 +942,9 @@ mod tests {
         ];
         sources.extend_from_slice(more);
         sources.push(("blog/views.py", views));
+        let installed: Vec<_> = DJANGO.iter().chain(installed).copied().collect();
 
-        TemplateTest::with_site_packages(&sources, DJANGO)
+        TemplateTest::with_site_packages(&sources, &installed)
     }
 
     fn check(settings: &str, views: &str) -> Vec<String> {
@@ -1609,7 +1620,17 @@ class ShopConfig(AppConfig):
 
     /// a project whose root url configuration is `urls`, with `views` as the module under test
     fn routed(urls: &str, views: &str, more: &[(&str, &str)]) -> TemplateTest {
-        let settings = routed_settings();
+        routed_installing(&routed_settings(), urls, views, more, &[])
+    }
+
+    /// [`routed`] under `settings`, with the packages `installed` beside django
+    fn routed_installing(
+        settings: &str,
+        urls: &str,
+        views: &str,
+        more: &[(&str, &str)],
+        installed: &[(&str, &str)],
+    ) -> TemplateTest {
         let mut sources = vec![
             ("project/urls.py", urls),
             (
@@ -1650,7 +1671,7 @@ class ShopConfig(AppConfig):
         ];
         sources.extend_from_slice(more);
 
-        project_with(&settings, views, &sources)
+        project_installing(settings, views, &sources, installed)
     }
 
     /// [`SETTINGS`] naming `project.urls` as the root url configuration
@@ -2221,6 +2242,241 @@ class ShopConfig(AppConfig):
             test.python_diagnostics("blog/views.py"),
             Vec::<String>::new()
         );
+    }
+
+    // ---- the url configuration a middleware gives a request --------------------
+
+    /// packages beside django: middleware that give a request a url
+    /// configuration, each in a way of its own, and ones that give it none
+    const MIDDLEWARE_PACKAGES: &[(&str, &str)] = &[
+        ("tenants/__init__.py", ""),
+        (
+            "tenants/by_request.py",
+            "
+            class TenantMiddleware:
+                def __init__(self, get_response):
+                    self.get_response = get_response
+
+                def __call__(self, request):
+                    request.urlconf = request.tenant.urlconf
+                    return self.get_response(request)
+            ",
+        ),
+        (
+            "tenants/by_call.py",
+            "
+            from django.urls import set_urlconf
+
+
+            def activating(get_response):
+                def middleware(request):
+                    set_urlconf(request.tenant.urlconf)
+                    return get_response(request)
+
+                return middleware
+            ",
+        ),
+        (
+            "tenants/delegating.py",
+            "
+            class Middleware:
+                def __init__(self, get_response):
+                    self.get_response = get_response
+
+                def __call__(self, request):
+                    from .routing import route
+
+                    route(request)
+                    return self.get_response(request)
+            ",
+        ),
+        (
+            "tenants/routing.py",
+            "
+            def route(request):
+                request.urlconf = request.tenant.urlconf
+            ",
+        ),
+        ("headers/__init__.py", ""),
+        (
+            "headers/middleware.py",
+            "
+            import re
+
+            from . import values
+
+
+            class HeaderMiddleware:
+                def __init__(self, get_response):
+                    self.get_response = get_response
+
+                def __call__(self, request):
+                    return values.added(self.get_response(request))
+            ",
+        ),
+        (
+            "headers/values.py",
+            "
+            def added(response):
+                return response
+            ",
+        ),
+        ("broken/__init__.py", ""),
+        (
+            "broken/middleware.py",
+            "
+            import notinstalled
+
+
+            class Middleware: ...
+            ",
+        ),
+    ];
+
+    /// what [`ROUTE_TYPO`] is reported with under `settings`, added to the
+    /// settings module, in a project that holds `more`
+    fn typo_under(settings: &str, more: &[(&str, &str)]) -> Vec<String> {
+        let settings = format!("{}\n{}", routed_settings(), dedent(settings));
+
+        routed_installing(&settings, URLS, ROUTE_TYPO, more, MIDDLEWARE_PACKAGES)
+            .python_diagnostics("blog/views.py")
+    }
+
+    #[test]
+    fn a_route_is_reported_under_middleware_that_give_a_request_no_url_configuration() {
+        // what `startproject` writes, a middleware of another package and one of
+        // the project's own
+        assert_eq!(
+            typo_under(
+                "
+                MIDDLEWARE = [
+                    'django.middleware.security.SecurityMiddleware',
+                    'django.contrib.sessions.middleware.SessionMiddleware',
+                    'django.middleware.common.CommonMiddleware',
+                    'django.middleware.csrf.CsrfViewMiddleware',
+                    'django.contrib.auth.middleware.AuthenticationMiddleware',
+                    'django.contrib.messages.middleware.MessageMiddleware',
+                    'django.middleware.clickjacking.XFrameOptionsMiddleware',
+                    'headers.middleware.HeaderMiddleware',
+                ]
+                MIDDLEWARE += ['blog.middleware.Timing']
+                ",
+                &[(
+                    "blog/middleware.py",
+                    "
+                    from headers.middleware import HeaderMiddleware
+
+
+                    class Timing(HeaderMiddleware): ...
+                    ",
+                )],
+            ),
+            ROUTE_REPORTED
+        );
+    }
+
+    #[test]
+    fn nothing_is_reported_where_a_middleware_may_give_the_request_a_url_configuration() {
+        let inheriting: &[(&str, &str)] = &[
+            (
+                "blog/middleware.py",
+                "
+                from .tenancy import Base
+
+
+                class Middleware(Base): ...
+                ",
+            ),
+            (
+                "blog/tenancy.py",
+                "
+                from tenants.by_request import TenantMiddleware
+
+
+                class Base(TenantMiddleware): ...
+                ",
+            ),
+        ];
+        let overriding: &[(&str, &str)] = &[(
+            "blog/tests.py",
+            "
+            from django.test import override_settings
+
+
+            @override_settings(MIDDLEWARE=['headers.middleware.HeaderMiddleware'])
+            class Test: ...
+            ",
+        )];
+        let other_settings: &[(&str, &str)] = &[(
+            "project/tenant_settings.py",
+            "
+            from .settings import *
+
+            MIDDLEWARE = ['tenants.by_request.TenantMiddleware']
+            ",
+        )];
+
+        let reported: Vec<_> = [
+            (
+                "a middleware of another package gives the request one",
+                "MIDDLEWARE = ['tenants.by_request.TenantMiddleware']",
+                &[][..],
+            ),
+            (
+                "a middleware of another package calls set_urlconf()",
+                "MIDDLEWARE = ['tenants.by_call.activating']",
+                &[],
+            ),
+            (
+                "a middleware gives it one through a module it imports",
+                "MIDDLEWARE = ['tenants.delegating.Middleware']",
+                &[],
+            ),
+            (
+                "a middleware of the project inherits one that does",
+                "MIDDLEWARE = ['blog.middleware.Middleware']",
+                inheriting,
+            ),
+            (
+                "a middleware is added to the list",
+                "
+                MIDDLEWARE = ['headers.middleware.HeaderMiddleware']
+                MIDDLEWARE.append('tenants.by_request.TenantMiddleware')
+                ",
+                &[],
+            ),
+            (
+                "the middleware are computed",
+                "MIDDLEWARE = sorted(['headers.middleware.HeaderMiddleware'])",
+                &[],
+            ),
+            (
+                "a middleware can't be found",
+                "MIDDLEWARE = ['missing.middleware.Middleware']",
+                &[],
+            ),
+            (
+                "a middleware imports a module that can't be found",
+                "MIDDLEWARE = ['broken.middleware.Middleware']",
+                &[],
+            ),
+            (
+                "a test runs under middleware of its own",
+                "MIDDLEWARE = []",
+                overriding,
+            ),
+            (
+                "another settings module lists a middleware that gives one",
+                "MIDDLEWARE = []",
+                other_settings,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, settings, more)| !typo_under(settings, more).is_empty())
+        .map(|(why, ..)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
     }
 
     // ---- patterns another module adds to a url configuration -------------------

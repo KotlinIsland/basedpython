@@ -24,6 +24,7 @@ mod hover;
 mod index;
 mod inlay_hints;
 mod lexer;
+mod middleware;
 mod names;
 mod project;
 mod python;

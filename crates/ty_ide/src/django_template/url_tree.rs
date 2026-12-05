@@ -29,6 +29,7 @@ use ty_python_semantic::types::ide_support::{
 };
 
 use super::bindings::{Binding, ModuleBindings, Read, Reads, bindings_of, module_bindings};
+use super::middleware;
 use super::names::AS_VIEW;
 use super::project::{self, defined, defined_as};
 use super::settings::{
@@ -598,6 +599,11 @@ impl Scope {
         }
     }
 
+    /// whether no name can be told missing from it
+    fn tells_nothing(&self) -> bool {
+        self.open && self.namespaces_open
+    }
+
     /// take in what an include without a namespace brings: its routes and its
     /// namespaces become this scope's own
     fn merge(&mut self, other: Self) {
@@ -679,14 +685,9 @@ pub(super) fn routes_named(roots: &[Scope], name: &str) -> Option<Vec<Takes>> {
 /// missing only where it is missing under every one of them
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 pub(super) fn url_roots(db: &dyn Db, project: Project) -> Option<Box<[Scope]>> {
-    let overrides = overrides(db, project);
-    if overrides.urlconf_unknown {
-        return None;
-    }
-
     let named = settings_files(db, project)?;
     let mut reader = Settings::new(db);
-    let mut modules = overrides.urlconfs.to_vec();
+    let mut modules = Vec::new();
     for settings in &named {
         modules.extend(reader.named_strings(*settings, ROOT_URLCONF_SETTING)?);
     }
@@ -696,18 +697,40 @@ pub(super) fn url_roots(db: &dyn Db, project: Project) -> Option<Box<[Scope]>> {
     let importing = *named.first()?;
     let mut builder = Builder {
         db,
+        project,
+        named: &named,
         reading: Vec::new(),
         including: Vec::new(),
-        admin_is_named: admin_is_named(db, &named, overrides),
+        admin_is_named: None,
     };
+    let mut roots = builder.roots(importing, modules)?;
 
-    modules
+    // every file of the project is read for what it overrides, under this one query
+    // that every check of a route name waits on. a root that tells nothing leaves
+    // every name unknown whatever a test adds, so the files are not read for it
+    if roots.iter().any(|(_, root)| root.tells_nothing()) {
+        return None;
+    }
+
+    let overrides = overrides(db, project);
+    if overrides.urlconf_unknown {
+        return None;
+    }
+    // a middleware may give a request a url configuration as a test does
+    let given = middleware::urlconfs(db, project, &named, overrides)?;
+    let mut added: Vec<_> = overrides
+        .urlconfs
         .iter()
-        .map(|module| {
-            let file = real_module(db, importing, module)?;
-            Some(builder.module(file))
-        })
-        .collect()
+        .chain(&given)
+        .filter(|module| roots.iter().all(|(root, _)| root != *module))
+        .cloned()
+        .collect();
+    added.sort_unstable();
+    added.dedup();
+    roots.extend(builder.roots(importing, added)?);
+    roots.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+
+    Some(roots.into_iter().map(|(_, root)| root).collect())
 }
 
 /// whether the admin site django makes is the one it ships, whose urls are
@@ -785,14 +808,39 @@ enum AppName {
 
 struct Builder<'db> {
     db: &'db dyn Db,
+    project: Project,
+    /// the settings modules the project is run under
+    named: &'db [File],
     /// the lists being read, so that `urlpatterns = urlpatterns + […]` reads `urlpatterns` once
     reading: Vec<(File, CompactString)>,
     /// the modules being included, innermost last
     including: Vec<File>,
-    admin_is_named: bool,
+    /// read when the first admin site is met, as it takes every file of the project
+    admin_is_named: Option<bool>,
 }
 
 impl Builder<'_> {
+    /// the scope of each of `modules`, or `None` where one of them can't be found
+    fn roots(
+        &mut self,
+        importing: File,
+        modules: Vec<CompactString>,
+    ) -> Option<Vec<(CompactString, Scope)>> {
+        modules
+            .into_iter()
+            .map(|module| {
+                let file = real_module(self.db, importing, &module)?;
+                Some((module, self.module(file)))
+            })
+            .collect()
+    }
+
+    fn admin_is_named(&mut self) -> bool {
+        *self.admin_is_named.get_or_insert_with(|| {
+            admin_is_named(self.db, self.named, overrides(self.db, self.project))
+        })
+    }
+
     /// what the `urlpatterns` of a module hold
     fn module(&mut self, file: File) -> Scope {
         // a module that includes itself, which django would never finish loading
@@ -866,7 +914,7 @@ impl Builder<'_> {
                     .map(|name| (name.clone(), route.takes.clone())),
             ),
             Url::Include(include) => self.include(file, include, scope),
-            Url::Admin if self.admin_is_named => scope.namespaces.push(Namespaced {
+            Url::Admin if self.admin_is_named() => scope.namespaces.push(Namespaced {
                 instance: ADMIN_NAMESPACE.to_compact_string(),
                 app: ADMIN_NAMESPACE.to_compact_string(),
                 prefix: Captures::Unknown,

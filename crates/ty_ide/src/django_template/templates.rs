@@ -44,11 +44,6 @@ const APP_CONFIG: (&str, &str) = ("django.apps.config", "AppConfig");
 /// names, and every other module of the project that writes engines of its own
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<Box<[SystemPathBuf]>> {
-    let overrides = overrides(db, project);
-    if overrides.templates {
-        return None;
-    }
-
     let named = settings_files(db, project)?;
     let mut directories = Vec::new();
 
@@ -59,6 +54,14 @@ pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<Box<
             return None;
         };
         directories.extend(found);
+    }
+
+    // every file of the project is read for what it overrides, under this one query
+    // that every check of a template name waits on. so it is asked for last, where
+    // the settings' own engines have not already left every name unknown
+    let overrides = overrides(db, project);
+    if overrides.templates {
+        return None;
     }
     for settings in &overrides.settings_modules {
         if !named.contains(settings)

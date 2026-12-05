@@ -32,10 +32,11 @@ use super::project::{self, defined, defined_as, mentions};
 pub(super) const TEMPLATES_SETTING: &str = "TEMPLATES";
 pub(super) const INSTALLED_APPS_SETTING: &str = "INSTALLED_APPS";
 pub(super) const ROOT_URLCONF_SETTING: &str = "ROOT_URLCONF";
+pub(super) const MIDDLEWARE_SETTING: &str = "MIDDLEWARE";
 
 /// the request attribute and the function that give one request a url configuration of its own
 const URLCONF_ATTRIBUTE: &str = "urlconf";
-const SET_URLCONF: (&str, &str) = ("django.urls.base", "set_urlconf");
+pub(super) const SET_URLCONF: (&str, &str) = ("django.urls.base", "set_urlconf");
 
 /// the attribute of `django.contrib.admin` that holds the site django makes
 const ADMIN_SITE_ATTRIBUTE: &str = "site";
@@ -531,12 +532,15 @@ pub(super) fn settings_files(db: &dyn Db, project: Project) -> Option<Vec<File>>
 /// `settings.configure(…)`: under each of them django runs with a value the
 /// settings module doesn't hold
 #[derive(Debug, Clone, Default, PartialEq, Eq, get_size2::GetSize)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per setting")]
 pub(super) struct Overrides {
     /// whether `TEMPLATES` or `INSTALLED_APPS` is given a value anywhere
     pub(super) templates: bool,
-    /// the modules that have a name `TEMPLATES` or `INSTALLED_APPS` of their own,
-    /// each of which may be a settings module django is run under
+    /// the modules that have a name `TEMPLATES`, `INSTALLED_APPS` or `MIDDLEWARE` of
+    /// their own, each of which may be a settings module django is run under
     pub(super) settings_modules: Box<[File]>,
+    /// whether `MIDDLEWARE` is given a value anywhere but by a statement of a settings module
+    pub(super) middleware: bool,
     /// the modules `ROOT_URLCONF` is set to anywhere, a settings module's own
     /// assignment among them, sorted
     pub(super) urlconfs: Box<[CompactString]>,
@@ -556,6 +560,7 @@ pub(super) fn overrides(db: &dyn Db, project: Project) -> Overrides {
     for file in &project.files(db) {
         let found = overrides_in_file(db, file);
         merged.templates |= found.templates;
+        merged.middleware |= found.middleware;
         merged.urlconf_unknown |= found.urlconf_unknown;
         merged.admin_site_replaced |= found.admin_site_replaced;
         settings_modules.extend(found.settings_modules.iter().copied());
@@ -569,8 +574,10 @@ pub(super) fn overrides(db: &dyn Db, project: Project) -> Overrides {
     merged
 }
 
+/// the overrides one file makes, which may be a file of another package: the
+/// code of a middleware is read for the url configuration it gives a request
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
-fn overrides_in_file(db: &dyn Db, file: File) -> Overrides {
+pub(super) fn overrides_in_file(db: &dyn Db, file: File) -> Overrides {
     if !mentions(
         db,
         file,
@@ -578,6 +585,7 @@ fn overrides_in_file(db: &dyn Db, file: File) -> Overrides {
             TEMPLATES_SETTING,
             INSTALLED_APPS_SETTING,
             ROOT_URLCONF_SETTING,
+            MIDDLEWARE_SETTING,
             URLCONF_ATTRIBUTE,
             PYTEST_URLS_MARKER,
             ADMIN_SITE_ATTRIBUTE,
@@ -617,6 +625,7 @@ impl OverrideVisitor<'_> {
         match name {
             TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
             ROOT_URLCONF_SETTING => self.urlconf(value),
+            MIDDLEWARE_SETTING => self.found.middleware = true,
             _ => {}
         }
     }
@@ -626,6 +635,7 @@ impl OverrideVisitor<'_> {
         match name {
             TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
             ROOT_URLCONF_SETTING => self.found.urlconf_unknown = true,
+            MIDDLEWARE_SETTING => self.found.middleware = true,
             _ => {}
         }
     }
@@ -744,19 +754,21 @@ impl<'ast> Visitor<'ast> for OverrideVisitor<'_> {
                 if stored && matches!(name, TEMPLATES_SETTING | INSTALLED_APPS_SETTING) {
                     self.found.templates = true;
                 }
+                if stored && name == MIDDLEWARE_SETTING {
+                    self.found.middleware = true;
+                }
                 if stored && name == ADMIN_SITE_ATTRIBUTE {
                     let model = SemanticModel::new(self.db, self.db.program_file(self.file));
                     self.found.admin_site_replaced |=
                         module_value_file(&model, &attribute.value).is_some();
                 }
                 // `settings.INSTALLED_APPS.append(…)`
-                if let Expr::Attribute(receiver) = &*attribute.value
-                    && matches!(
-                        receiver.attr.as_str(),
-                        TEMPLATES_SETTING | INSTALLED_APPS_SETTING
-                    )
-                {
-                    self.found.templates = true;
+                if let Expr::Attribute(receiver) = &*attribute.value {
+                    match receiver.attr.as_str() {
+                        TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
+                        MIDDLEWARE_SETTING => self.found.middleware = true,
+                        _ => {}
+                    }
                 }
             }
             Expr::Name(name) => {
@@ -765,19 +777,21 @@ impl<'ast> Visitor<'ast> for OverrideVisitor<'_> {
                 if stored && name.id == ROOT_URLCONF_SETTING && !self.read.contains(&name.range()) {
                     self.found.urlconf_unknown = true;
                 }
-                if matches!(name.id.as_str(), TEMPLATES_SETTING | INSTALLED_APPS_SETTING) {
+                if matches!(
+                    name.id.as_str(),
+                    TEMPLATES_SETTING | INSTALLED_APPS_SETTING | MIDDLEWARE_SETTING
+                ) {
                     self.found.settings_modules = Box::new([self.file]);
                 }
             }
             // `settings.TEMPLATES[0]["DIRS"] = […]`
             Expr::Subscript(subscript) => {
-                if let Expr::Attribute(receiver) = &*subscript.value
-                    && matches!(
-                        receiver.attr.as_str(),
-                        TEMPLATES_SETTING | INSTALLED_APPS_SETTING
-                    )
-                {
-                    self.found.templates = true;
+                if let Expr::Attribute(receiver) = &*subscript.value {
+                    match receiver.attr.as_str() {
+                        TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
+                        MIDDLEWARE_SETTING => self.found.middleware = true,
+                        _ => {}
+                    }
                 }
             }
             _ => {}
