@@ -2,6 +2,69 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.5
+
+```sh
+uv add --dev "basedpython>=0.0.5"
+```
+
+### pytest
+
+- under `BY_TEST_REPORTER=teamcity`, an
+    [IDE's test runner](https://kotlinisland.github.io/basedpython/features/editor/#running-tests-in-an-ide)
+    is sent each finished test and subtest as a `byTestReport`: its outcome, phase, duration and
+    parameters, the exception it failed with, every exception chained to it and an exception
+    group's members, the frames pytest shows of each, which are a library's and which the test's,
+    with their arguments and, under `--showlocals`, locals, pytest's explanation of the assertion,
+    what was captured of it, what its teardown raised after it failed, and why a test was
+    skipped, xfailed or xpassed and where its skip was raised. each test's report is in its own
+    messages, and pytest's terminal output keeps only what is of no test
+- a failed `==` says where its right side is written in the test's own file, the `.by` of a
+    `.by` test, with the actual value as a python literal that reads back as exactly that value,
+    so an IDE can write the actual value over the expected one. it says too whether the right side
+    is a literal, and whether the assertion is in the test itself and inside a loop, where it may
+    have failed with another value. the standard `actual` and `expected` of a `==` of builtin
+    values are written as the assertion failed, before a `finally` of the test can change them
+- a frame of a function the transpiler wrote or renamed says what it stands for in the `.by`, the
+    block of a trailing lambda or a property accessor, `init`, a `private` method or a helper of
+    the transpiler's own, with the `.by`'s name of it and of the function around it, and
+    `_by_sourcemap.py` records the same for a debugger
+- the session is sent before the first test, its python, pytest, plugins, rootdir, configfile and
+    arguments, and under pytest-xdist how many workers it starts and how many `-n` asked for
+- the messages reach the IDE intact under a c locale and through an output python does not encode
+    as utf-8, a non-strict xpass's reason is its message, a subtest is named by its own part of
+    pytest's heading, and a record `log_cli` writes after a subtest was reported keeps its phase
+
+### django
+
+- `Model.pk` is a property: read through the class it is a `property`, read through an instance
+    it is the type of the primary key field, a custom key such as a `UUIDField` among them, and an
+    assignment to it accepts what the key field accepts
+
+### editor
+
+- the [inferred variance hint](https://kotlinisland.github.io/basedpython/features/variance/#inlay-hints)
+    is shown in a `.py` file too, without the edit that writes it, as python has no variance keyword
+
+### types
+
+- a collection display as a default of a parameter whose annotation names a type variable
+    [initialises it](https://kotlinisland.github.io/basedpython/features/parameter-defaults/) as
+    any other default does: `[1]` against `list[T]` is a `list[int]`, which a call solving `T` to
+    `int` falls back on and a call solving it otherwise is reported for, where the default itself
+    was reported as a `list[T | int]`
+
+### transpiling
+
+- a module whose `match` is polyfilled for a target below python 3.10 keeps the columns its
+    sourcemap maps back to the `.by`, where it lost every one
+
+### other changes
+
+- the variance keywords, `in`, `out` and `in out`, are rejected in a `.py` file, and `out` is read
+    as one only before a name, so a type parameter can be named `out`
+- includes upstream ruff and ty as of astral-sh/ruff 093cb1419f82
+
 ## 0.0.4
 
 ```sh
