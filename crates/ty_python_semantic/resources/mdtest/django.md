@@ -3025,6 +3025,435 @@ class Stamped(models.Model):
 Stamped().save(update_fields=["modified"])  # ok
 ```
 
+## The field names of a `ModelAdmin`'s options
+
+django's admin checks resolve the names in a `ModelAdmin`'s options against the model the admin is
+registered for: `@admin.register(Post)` on the class, or `admin.site.register(Post, PostAdmin)`.
+`list_display` and `readonly_fields` may also name an attribute of the model or of the admin, and
+`list_filter`, `date_hierarchy` and `search_fields` take a path through relations. an admin no
+registration in its own module names is left unchecked.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.admin", "main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+from django.db.models.fields import Field, _ST, _GT
+
+class RelatedField(Field[_ST, _GT]): ...
+
+class ForeignKey(RelatedField[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/apps/__init__.pyi`:
+
+```pyi
+from django.apps.config import AppConfig as AppConfig
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/apps/config.pyi`:
+
+```pyi
+class AppConfig:
+    name: str
+```
+
+the admin app's config and its site are read from django's source:
+
+`/.venv/<path-to-site-packages>/django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/contrib/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/contrib/admin/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/contrib/admin/apps.py`:
+
+```py
+from django.apps import AppConfig
+
+class SimpleAdminConfig(AppConfig):
+    name = "django.contrib.admin"
+    default_site = "django.contrib.admin.sites.AdminSite"
+
+class AdminConfig(SimpleAdminConfig):
+    default = True
+```
+
+`/.venv/<path-to-site-packages>/django/contrib/admin/sites.py`:
+
+```py
+class AdminSite:
+    def register(self, model_or_iterable, admin_class=None, **options):
+        pass
+
+site = AdminSite()
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/__init__.pyi`:
+
+```pyi
+from django.contrib.admin.decorators import register as register
+from django.contrib.admin.options import ModelAdmin as ModelAdmin
+from django.contrib.admin.sites import AdminSite as AdminSite, site as site
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/apps.pyi`:
+
+```pyi
+from django.apps import AppConfig
+
+class SimpleAdminConfig(AppConfig):
+    default_site: str
+
+class AdminConfig(SimpleAdminConfig): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/decorators.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+def register(*models: Any, site: Any = None) -> Callable[[Any], Any]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/options.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelAdmin:
+    checks_class: Any
+    list_display: Any
+    list_filter: Any
+    search_fields: Any
+    readonly_fields: Any
+    ordering: Any
+    def check(self, **kwargs: Any) -> list[Any]: ...
+    def get_search_fields(self, request: Any) -> Any: ...
+    def get_search_results(self, request: Any, queryset: Any, search_term: str) -> Any: ...
+    def get_list_select_related(self, request: Any) -> Any: ...
+    def get_changelist(self, request: Any, **kwargs: Any) -> Any: ...
+    def delete_view(self, request: Any, object_id: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/sites.pyi`:
+
+```pyi
+from typing import Any
+
+class AdminSite:
+    def __init__(self, name: str = "admin") -> None: ...
+    def register(self, model_or_iterable: Any, admin_class: Any = None, **options: Any) -> None: ...
+
+site: AdminSite
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+
+    def shout(self) -> str:
+        return self.title.upper()
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Post
+
+@admin.register(Post)
+class PostAdmin(admin.ModelAdmin):
+    list_display = ["title", "author", "author__name", "shout", "upper", "delete_view", str]  # ok
+    list_filter = ["title", "author__name", ("author", object)]  # ok
+    search_fields = ["^title", "=author__name"]  # ok
+    readonly_fields = ["title", "shout", "upper"]  # ok
+    ordering = ["-title", "pk", "?", "author__nme"]  # ok
+    list_select_related = ["author"]  # ok
+
+    def upper(self, obj: Post) -> str:
+        return obj.title.upper()
+
+@admin.register(Post)
+class TypoAdmin(admin.ModelAdmin):
+    # error: [invalid-field-lookup] "`titel` is not a field of model `Post`, nor an attribute of it or of admin `TypoAdmin` (in `list_display`)"
+    list_display = ["title", "titel"]
+    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in `list_filter`)"
+    list_filter = ["author__nme"]
+    # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `search_fields`)"
+    search_fields = ["^titel"]
+    # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `ordering`)"
+    ordering = ["-titel"]
+    # error: [invalid-field-lookup] "Model `Post` has no field `athor` (in `raw_id_fields`)"
+    raw_id_fields = ["athor"]
+    # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `prepopulated_fields`)"
+    prepopulated_fields = {"title": ("titel",)}
+    # error: [invalid-field-lookup] "`title` of model `Post` is not a foreign key or a one-to-one field (in `list_select_related`)"
+    list_select_related = ["title"]
+
+class SiteAdmin(admin.ModelAdmin):
+    # error: [invalid-field-lookup] "Model `Post` has no field `creatd` (in `date_hierarchy`)"
+    date_hierarchy = "creatd"
+
+admin.site.register(Post, SiteAdmin)
+
+custom = admin.AdminSite()
+
+class CustomSiteAdmin(admin.ModelAdmin):
+    # error: [invalid-field-lookup] "Model `Post` has no field `athor` (in `autocomplete_fields`)"
+    autocomplete_fields = ["athor"]
+
+custom.register(Post, CustomSiteAdmin)
+
+# no registration in this module names it
+class UnregisteredAdmin(admin.ModelAdmin):
+    list_display = ["titel"]  # ok
+
+# a registration that may not run
+if input():
+    class MaybeAdmin(admin.ModelAdmin):
+        list_display = ["titel"]  # ok
+
+    admin.site.register(Post, MaybeAdmin)
+
+# an admin that sets attributes as it is made may have any
+@admin.register(Post)
+class InitAdmin(admin.ModelAdmin):
+    list_display = ["computed"]  # ok
+
+    def __init__(self, *args: object) -> None:
+        self.computed = 1
+
+# an admin searching its own way may read `search_fields` otherwise
+@admin.register(Post)
+class OwnSearchAdmin(admin.ModelAdmin):
+    search_fields = ["titel"]  # ok
+
+    def get_search_results(self, request: object, queryset: object, search_term: str) -> object:
+        return queryset
+```
+
+## A `ModelAdmin` of a project that doesn't install the admin
+
+the admin's checks are registered by its app config, so where the project doesn't install the admin
+app, no registration has its admin checked.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import CharField as CharField
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any
+
+class CharField:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> str: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/__init__.pyi`:
+
+```pyi
+from django.contrib.admin.options import ModelAdmin as ModelAdmin
+from django.contrib.admin.sites import AdminSite as AdminSite
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/options.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelAdmin:
+    checks_class: Any
+    def check(self, **kwargs: Any) -> list[Any]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/contrib/admin/sites.pyi`:
+
+```pyi
+from typing import Any
+
+class AdminSite:
+    def register(self, model_or_iterable: Any, admin_class: Any = None, **options: Any) -> None: ...
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Post(models.Model):
+    title = models.CharField()
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Post
+
+custom = admin.AdminSite()
+
+class PostAdmin(admin.ModelAdmin):
+    list_display = ["titel"]  # ok
+
+custom.register(Post, PostAdmin)
+```
+
 ## Managers made from a queryset
 
 `BaseManager.from_queryset(SomeQuerySet)` makes a new manager class at runtime, a subclass of the

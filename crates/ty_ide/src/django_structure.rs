@@ -66,16 +66,13 @@ use ty_python_semantic::django_registry::facts::{
 use ty_python_semantic::django_registry::settings::{self, Value};
 use ty_python_semantic::django_registry::{
     AdminRef, App, InstalledApps, Model, ModelIndex, ModelRef, Settings, Setup, is_djangos_own,
-    is_stub, module_name_of, qualified_name, resolve_module_named, resolve_real,
+    is_stub, module_name_of, qualified_name, resolve_real,
 };
 
 /// the setting naming the urlconf module django starts its url tree at
 const ROOT_URLCONF: &str = "ROOT_URLCONF";
 /// the setting holding the database connections
 const DATABASES: &str = "DATABASES";
-/// the label of the app whose config names the class of `admin.site`, in `default_site`
-const ADMIN_LABEL: &str = "admin";
-const DEFAULT_SITE_ATTRIBUTE: &str = "default_site";
 
 /// the calls a view renders a template with, with where they take its name
 const TEMPLATE_RENDERERS: [(&str, &str, usize); 3] = [
@@ -675,26 +672,6 @@ impl<'db> Structure<'_, 'db> {
         })
     }
 
-    /// the class `admin.site` is an instance of: the one the admin app's config names in
-    /// `default_site`, as django's `DefaultAdminSite` makes it
-    fn default_site_class(&self) -> Option<Definition<'db>> {
-        let db = self.db;
-        let config = self
-            .apps
-            .iter()
-            .find(|app| app.label == ADMIN_LABEL)?
-            .config?;
-        let ClassAttributeValue::String(path) =
-            class_attribute_value(db, config, DEFAULT_SITE_ATTRIBUTE)
-        else {
-            return None;
-        };
-        let (module, class) = path.rsplit_once('.')?;
-        let module = resolve_module_named(db, self.importing, module)?;
-        let class = module_global_definition(db, db.program_file(module.file(db)?), class)?;
-        matches!(class.kind(db), DefinitionKind::Class(_)).then_some(class)
-    }
-
     /// what the registrations with `admin.site` that run as django is set up add up to
     fn registry(&self, setup: &Setup) -> Registry {
         let db = self.db;
@@ -716,7 +693,7 @@ impl<'db> Structure<'_, 'db> {
             let method = match &registration.method {
                 Method::OfDefaultSite(attribute) => {
                     let method = default_site
-                        .get_or_init(|| self.default_site_class())
+                        .get_or_init(|| self.installed().default_site_class())
                         .and_then(|class| class_attribute_function(db, class, attribute))
                         .and_then(|function| qualified_name(db, function));
                     match method.as_deref() {

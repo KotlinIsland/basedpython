@@ -4812,6 +4812,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let scope = self.scope().file_scope_id(db);
         let name = name.id.as_str();
 
+        if let Some(option) = django::AdminOption::from_name(name)
+            && let Some(admin) = self.class_of_body_scope(scope)
+            && django::is_checked_model_admin(db, admin)
+        {
+            self.check_django_admin_option(admin, option, name, value);
+            return;
+        }
+
         // `fields` / `exclude` / `ordering` all sit in a nested `Meta`; the
         // drf view attributes sit in the view's own body
         let meta = self
@@ -4865,6 +4873,56 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 builder.into_diagnostic(format_args!(
                     "Model `{model}` has no field `{segment}` (in `{name}`)"
                 ));
+            }
+        }
+    }
+
+    /// Validate the names of a `ModelAdmin` option against each model the admin's own module
+    /// registers it for, as django's admin checks do.
+    fn check_django_admin_option(
+        &self,
+        admin: StaticClassLiteral<'db>,
+        option: django::AdminOption,
+        option_name: &str,
+        value: &ast::Expr,
+    ) {
+        let entries = option.entries(value);
+        if entries.is_empty() {
+            return;
+        }
+        let env = self.program_environment();
+        let db = self.db();
+        let models = django::admin_registered_models(db, admin);
+        for (name, range) in entries {
+            let Some((model, miss)) = models
+                .iter()
+                .find_map(|model| Some((*model, option.miss(db, env, admin, *model, name)?)))
+            else {
+                continue;
+            };
+            let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) else {
+                continue;
+            };
+            match miss {
+                django::AdminMiss::Field { model, segment } => {
+                    builder.into_diagnostic(format_args!(
+                        "Model `{model}` has no field `{segment}` (in `{option_name}`)"
+                    ));
+                }
+                django::AdminMiss::NotFollowable { model, segment } => {
+                    builder.into_diagnostic(format_args!(
+                        "`{segment}` of model `{model}` is not a foreign key or a one-to-one \
+                         field (in `{option_name}`)"
+                    ));
+                }
+                django::AdminMiss::Attribute => {
+                    builder.into_diagnostic(format_args!(
+                        "`{name}` is not a field of model `{}`, nor an attribute of it or of \
+                         admin `{}` (in `{option_name}`)",
+                        model.name(db),
+                        admin.name(db)
+                    ));
+                }
             }
         }
     }

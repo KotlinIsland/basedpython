@@ -47,6 +47,8 @@ const BASE_SERIALIZER: &str = "rest_framework.serializers.BaseSerializer";
 
 /// the functions and methods django registers with, by their qualified names
 pub const SITE_REGISTER: &str = "django.contrib.admin.sites.AdminSite.register";
+/// the name of the method of an admin site that registers models with it
+pub(crate) const SITE_REGISTER_METHOD: &str = "register";
 pub const SITE_UNREGISTER: &str = "django.contrib.admin.sites.AdminSite.unregister";
 const REGISTER_DECORATOR: &str = "django.contrib.admin.decorators.register";
 const RECEIVER_DECORATOR: &str = "django.dispatch.dispatcher.receiver";

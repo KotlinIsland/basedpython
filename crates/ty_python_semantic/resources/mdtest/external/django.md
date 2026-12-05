@@ -1934,6 +1934,84 @@ Book.objects.prefetch_related("tgs")
 Book().tags.prefetch_related("nope")  # ok
 ```
 
+## The field names of a `ModelAdmin`'s options
+
+django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model
+it is registered for, and report one naming nothing as `admin.E108`, `admin.E116`, `admin.E033` and
+the like. the changelist's search raises a `FieldError` for a `search_fields` path naming no field.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    slug = models.SlugField()
+    published = models.DateField()
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Book
+
+@admin.register(Book)
+class BookAdmin(admin.ModelAdmin[Book]):
+    list_display = ["title", "author__name", "loud_title", "__str__"]  # ok
+    list_filter = ["author__name", "published"]  # ok
+    search_fields = ["^title", "=author__name"]  # ok
+    prepopulated_fields = {"slug": ("title",)}  # ok
+    date_hierarchy = "published"  # ok
+
+    def loud_title(self, book: Book) -> str:
+        return book.title.upper()
+
+class TypoAdmin(admin.ModelAdmin[Book]):
+    # error: [invalid-field-lookup] "`titel` is not a field of model `Book`, nor an attribute of it or of admin `TypoAdmin` (in `list_display`)"
+    list_display = ["titel"]
+    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in `list_filter`)"
+    list_filter = ["author__nme"]
+    # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `search_fields`)"
+    search_fields = ["titel"]
+    # error: [invalid-field-lookup] "Model `Book` has no field `athor` (in `raw_id_fields`)"
+    raw_id_fields = ["athor"]
+    # error: [invalid-field-lookup] "Model `Book` has no field `athor` (in `list_select_related`)"
+    list_select_related = ["athor"]
+
+admin.site.register(Book, TypoAdmin)
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own

@@ -27,9 +27,13 @@ use ty_python_core::{
     semantic_index, use_def_map,
 };
 
+use crate::django_registry::facts::{
+    AdminArgument, Event, Method, Runs, SITE_REGISTER_METHOD, Site, file_facts,
+};
 use crate::django_registry::settings::Value as SettingValue;
 use crate::django_registry::{
-    InstalledAppLabels, MODELS_MODULE, Settings, installed_app_labels, project_registry,
+    InstalledAppLabels, MODELS_MODULE, Settings, admin_setup, installed_app_labels,
+    project_registry,
 };
 use crate::place::{
     ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
@@ -7818,6 +7822,299 @@ pub(in crate::types) fn resolve_local_field<'db>(
         }
         Some(_) => LocalField::Found,
     }
+}
+
+/// a `ModelAdmin` option whose names django's admin checks resolve against the model the admin
+/// is registered for
+#[derive(Clone, Copy)]
+pub(in crate::types) enum AdminOption {
+    ListDisplay,
+    ListFilter,
+    SearchFields,
+    ReadonlyFields,
+    ListEditable,
+    ListSelectRelated,
+    Ordering,
+    DateHierarchy,
+    RawIdFields,
+    AutocompleteFields,
+    FilterHorizontal,
+    FilterVertical,
+    RadioFields,
+    PrepopulatedFields,
+}
+
+impl AdminOption {
+    pub(in crate::types) fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "list_display" => Self::ListDisplay,
+            "list_filter" => Self::ListFilter,
+            "search_fields" => Self::SearchFields,
+            "readonly_fields" => Self::ReadonlyFields,
+            "list_editable" => Self::ListEditable,
+            "list_select_related" => Self::ListSelectRelated,
+            "ordering" => Self::Ordering,
+            "date_hierarchy" => Self::DateHierarchy,
+            "raw_id_fields" => Self::RawIdFields,
+            "autocomplete_fields" => Self::AutocompleteFields,
+            "filter_horizontal" => Self::FilterHorizontal,
+            "filter_vertical" => Self::FilterVertical,
+            "radio_fields" => Self::RadioFields,
+            "prepopulated_fields" => Self::PrepopulatedFields,
+            _ => return None,
+        })
+    }
+
+    /// the names `value` gives the option, with their ranges. an entry that isn't a string
+    /// literal, such as a callable in `list_display` or a `(field, filter)` pair in `list_filter`,
+    /// is left out: django checks each entry on its own
+    pub(in crate::types) fn entries(self, value: &ast::Expr) -> Vec<(&str, TextRange)> {
+        match self {
+            Self::DateHierarchy => literal_strings(std::slice::from_ref(value)).collect(),
+            // `{"author": admin.VERTICAL}`: the keys are the fields
+            Self::RadioFields => match value {
+                ast::Expr::Dict(dict) => dict
+                    .items
+                    .iter()
+                    .filter_map(|item| {
+                        let literal = item.key.as_ref()?.as_string_literal_expr()?;
+                        Some((literal.value.to_str(), literal.range))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            // `{"slug": ("title",)}`: the keys and the fields each is filled from
+            Self::PrepopulatedFields => match value {
+                ast::Expr::Dict(dict) => dict
+                    .items
+                    .iter()
+                    .flat_map(|item| {
+                        let key = item.key.as_ref().and_then(|key| {
+                            let literal = key.as_string_literal_expr()?;
+                            Some((literal.value.to_str(), literal.range))
+                        });
+                        let sources = list_or_tuple_elements(&item.value)
+                            .map(|elements| literal_strings(elements).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        key.into_iter().chain(sources)
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => list_or_tuple_elements(value)
+                .map(|elements| literal_strings(elements).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// why django's admin checks refuse `name`, an entry of this option of `admin`, on `model`,
+    /// the model `admin` is registered for. `None` where they find it
+    pub(in crate::types) fn miss<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        admin: StaticClassLiteral<'db>,
+        model: StaticClassLiteral<'db>,
+        name: &str,
+    ) -> Option<AdminMiss> {
+        // `Options.get_field`, which reads forward fields, their attnames and reverse query names
+        let get_field = |name: &str| {
+            matches!(
+                LookupField::resolve(db, env, model, name),
+                LookupField::Unknown
+            )
+            .then(|| AdminMiss::Field {
+                model: model.name(db).as_str().into(),
+                segment: name.into(),
+            })
+        };
+        // `get_fields_from_path`, which follows relations to a field
+        let path = |name: &str| match resolve_lookup(db, env, model, name) {
+            FieldResolution::Unknown { model, segment } => {
+                Some(AdminMiss::Field { model, segment })
+            }
+            FieldResolution::Resolved { .. } => None,
+        };
+        let attribute = |name: &str| {
+            admin_instance_has_attribute(db, admin, name)
+                || !matches!(
+                    Type::instance(db, env, model.default_specialization(db))
+                        .member(db, env, name)
+                        .place,
+                    Place::Undefined
+                )
+        };
+        match self {
+            // `admin.E108`: an attribute of the admin's or the model's, a field, or a path to one
+            Self::ListDisplay => {
+                (!attribute(name) && get_field(name).is_some() && path(name).is_some())
+                    .then_some(AdminMiss::Attribute)
+            }
+            // `admin.E035`
+            Self::ReadonlyFields => {
+                (!attribute(name) && get_field(name).is_some()).then_some(AdminMiss::Attribute)
+            }
+            // `admin.E116` and `admin.E127`
+            Self::ListFilter | Self::DateHierarchy => path(name),
+            // no check reads these: the changelist's search filters on each, and raises a
+            // `FieldError` for a path naming no field. a leading `^`, `=` or `@` picks the
+            // lookup. an admin searching its own way may read them otherwise
+            Self::SearchFields => {
+                if !member_definer_is_djangos(db, admin, "get_search_results")
+                    || !member_definer_is_djangos(db, admin, "get_search_fields")
+                {
+                    return None;
+                }
+                let name = name.strip_prefix(['^', '=', '@']).unwrap_or(name);
+                if name.is_empty() { None } else { path(name) }
+            }
+            // no check reads these: the changelist hands them to `select_related()`, which raises
+            // a `FieldError` for one it can't follow. `True` and `False` give no names
+            Self::ListSelectRelated => {
+                if !member_definer_is_djangos(db, admin, "get_list_select_related")
+                    || !member_definer_is_djangos(db, admin, "get_changelist")
+                {
+                    return None;
+                }
+                match resolve_select_related(db, env, model, name)? {
+                    RelationPathFailure::Unknown { model, segment } => {
+                        Some(AdminMiss::Field { model, segment })
+                    }
+                    RelationPathFailure::NotFollowable { model, segment } => {
+                        Some(AdminMiss::NotFollowable { model, segment })
+                    }
+                }
+            }
+            // `admin.E033`: `?` orders at random, and a `__` path and `pk` are left unchecked
+            Self::Ordering => {
+                if name == "?" || name.contains("__") {
+                    return None;
+                }
+                let name = name.strip_prefix('-').unwrap_or(name);
+                if name == "pk" { None } else { get_field(name) }
+            }
+            // `admin.E121`, `E002`, `E037`, `E019`, `E022`, `E027` and `E030`
+            Self::ListEditable
+            | Self::RawIdFields
+            | Self::AutocompleteFields
+            | Self::FilterHorizontal
+            | Self::FilterVertical
+            | Self::RadioFields
+            | Self::PrepopulatedFields => get_field(name),
+        }
+    }
+}
+
+/// why django's admin checks refuse an entry of a `ModelAdmin` option
+pub(in crate::types) enum AdminMiss {
+    /// a segment of the entry's path names no field of `model`
+    Field { model: Box<str>, segment: Box<str> },
+    /// a segment of the entry's path is a field of `model` that `select_related()` can't follow
+    NotFollowable { model: Box<str>, segment: Box<str> },
+    /// the entry names no field, and no attribute of the model's or the admin's
+    Attribute,
+}
+
+/// whether `hasattr(admin_instance, name)` may hold for an instance of `admin`, read out of the
+/// place tables since `admin`'s body is the scope this runs from. a class of the project's that
+/// sets attributes as the admin is made, or answers any attribute, may give it any name
+fn admin_instance_has_attribute<'db>(
+    db: &'db dyn Db,
+    admin: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    for base in admin.iter_mro(db, None) {
+        let class = match base {
+            ClassBase::Class(class) => class.class_literal(db).as_static(),
+            // `typing.Generic` and `Protocol` give an instance no attribute
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => None,
+        };
+        let Some(class) = class else {
+            return true;
+        };
+        if class.is_known(db, KnownClass::Object) {
+            continue;
+        }
+        let table = place_table(db, class.body_scope(db));
+        if table.symbol_id(name).is_some() {
+            return true;
+        }
+        let is_djangos = file_to_module(db, class.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db).as_str().starts_with("django."));
+        if !is_djangos
+            && ["__init__", "__new__", "__getattr__", "__getattribute__"]
+                .iter()
+                .any(|hook| table.symbol_id(hook).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `class` is a `ModelAdmin` whose registration runs django's own admin checks on it
+pub(in crate::types) fn is_checked_model_admin(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    has_base_named(db, class, "django.contrib.admin.options", "ModelAdmin")
+        && member_definer_is_djangos(db, class, "checks_class")
+        && member_definer_is_djangos(db, class, "check")
+}
+
+/// the models `admin` is registered for by the module declaring it, as each registration there
+/// that certainly runs names them: `@admin.register(Post)` on the class, or
+/// `admin.site.register(Post, PostAdmin)`. a registration elsewhere isn't read, so an admin
+/// registered only so is left unchecked
+pub(in crate::types) fn admin_registered_models<'db>(
+    db: &'db dyn Db,
+    admin: StaticClassLiteral<'db>,
+) -> Vec<StaticClassLiteral<'db>> {
+    let program_file = admin.program_file(db);
+    let file = program_file.file(db);
+    let name_range = admin.focus_range(db);
+    let importing = ImportingFile::File(file, program_file.resolver_environment(db));
+    // the admin's app config registers its checks, and `admin.site` is the site that config
+    // names, so whether its `register` adds to the registry the checks read is known once the
+    // project's apps are. a project naming no settings module has django's own
+    let (admin_installed, default_site_registers) =
+        db.django_settings_file().map_or((true, true), |settings| {
+            let setup = admin_setup(db, settings);
+            (setup.installed, setup.default_site_registers)
+        });
+    if !admin_installed {
+        return Vec::new();
+    }
+    let mut models = Vec::new();
+    for (event, runs) in &file_facts(db, file).events {
+        let Event::Registration(registration) = event else {
+            continue;
+        };
+        let registers = match (&registration.method, registration.site) {
+            (Method::Register, Site::Other) => true,
+            (Method::Register, Site::Default) => default_site_registers,
+            (Method::OfDefaultSite(method), Site::Default) => {
+                method.as_str() == SITE_REGISTER_METHOD && default_site_registers
+            }
+            _ => false,
+        };
+        let names_admin = matches!(
+            &registration.admin,
+            AdminArgument::Class(named) if named.file == file && named.name_range == name_range
+        );
+        if !registers || !names_admin || *runs != Runs::Certainly {
+            continue;
+        }
+        let Some(registered) = &registration.models else {
+            continue;
+        };
+        models.extend(
+            registered
+                .iter()
+                .filter_map(|model| model.definition(db, importing))
+                .filter_map(|model| original_class_type(db, model)?.as_static())
+                .filter(|model| is_model(db, *model)),
+        );
+    }
+    models
 }
 
 impl<'db> FieldListKind<'db> {

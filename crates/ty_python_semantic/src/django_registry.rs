@@ -48,6 +48,11 @@ const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
 pub(crate) const MODEL: &str = "django.db.models.base.Model";
 const APP_CONFIG: &str = "django.apps.config.AppConfig";
 const ADMIN_CONFIG: &str = "django.contrib.admin.apps.AdminConfig";
+/// the config of the admin app whose `ready` registers the admin's checks
+const SIMPLE_ADMIN_CONFIG: &str = "django.contrib.admin.apps.SimpleAdminConfig";
+/// the label of the app whose config names the class of `admin.site`, in `default_site`
+const ADMIN_LABEL: &str = "admin";
+const DEFAULT_SITE_ATTRIBUTE: &str = "default_site";
 pub(crate) const MODEL_ADMIN: &str = "django.contrib.admin.options.ModelAdmin";
 
 /// the method of an app config django calls once every app is registered
@@ -385,6 +390,26 @@ impl<'db> InstalledApps<'_, 'db> {
         Some(format!("{}.{}", self.model_label(model)?, model.name))
     }
 
+    /// the class `admin.site` is an instance of: the one the admin app's config names in
+    /// `default_site`, as django's `DefaultAdminSite` makes it
+    pub fn default_site_class(&self) -> Option<Definition<'db>> {
+        let db = self.db;
+        let config = self
+            .apps
+            .iter()
+            .find(|app| app.label == ADMIN_LABEL)?
+            .config?;
+        let ClassAttributeValue::String(path) =
+            class_attribute_value(db, config, DEFAULT_SITE_ATTRIBUTE)
+        else {
+            return None;
+        };
+        let (module, class) = path.rsplit_once('.')?;
+        let module = resolve_module_named(db, self.importing, module)?;
+        let class = module_global_definition(db, db.program_file(module.file(db)?), class)?;
+        matches!(class.kind(db), DefinitionKind::Class(_)).then_some(class)
+    }
+
     /// what python runs as django sets the project up, in the order it runs it: the settings
     /// module, each installed app's entry module and its `apps` module, then each app's `models`
     /// module, then what each app config's `ready` runs, the admin's autodiscovery among it, and
@@ -565,7 +590,7 @@ impl Walk<'_, '_, '_> {
 
 /// the module python imports for `name` from `importing`: its source rather than a stub, since
 /// it is what python runs that registers an app, a model or a command
-pub fn resolve_module_named<'db>(
+fn resolve_module_named<'db>(
     db: &'db dyn Db,
     importing: ImportingFile<'db>,
     name: &str,
@@ -653,6 +678,17 @@ impl ModelRef {
 
     pub fn key(&self) -> CompactString {
         compact_str::format_compact!("{}.{}", self.module, self.name)
+    }
+
+    /// the class statement making the model, as its module binds it
+    pub(crate) fn definition<'db>(
+        &self,
+        db: &'db dyn Db,
+        importing: ImportingFile<'db>,
+    ) -> Option<Definition<'db>> {
+        let module = resolve_module_named(db, importing, &self.module)?;
+        let class = module_global_definition(db, db.program_file(module.file(db)?), &self.name)?;
+        matches!(class.kind(db), DefinitionKind::Class(_)).then_some(class)
     }
 }
 
@@ -815,4 +851,48 @@ pub(crate) fn installed_app_labels(db: &dyn Db, settings: File) -> InstalledAppL
         .iter()
         .any(|name| name == INSTALLED_APPS);
     InstalledAppLabels { complete, apps }
+}
+
+/// what django's admin does with the registrations it is given, for the project whose settings
+/// module is `settings`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct AdminSetup {
+    /// whether the admin app is installed, whose config registers the admin's checks
+    pub(crate) installed: bool,
+    /// whether `admin.site.register` is django's own `AdminSite.register`, which adds what it is
+    /// given to the registry the admin's checks read
+    pub(crate) default_site_registers: bool,
+}
+
+/// [`AdminSetup`] of the project whose settings module is `settings`, read from its installed
+/// apps alone
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| AdminSetup {
+        installed: false,
+        default_site_registers: false,
+    },
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(crate) fn admin_setup(db: &dyn Db, settings: File) -> AdminSetup {
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let apps = Settings::new(db, importing, settings).apps();
+    let installed = InstalledApps {
+        db,
+        settings,
+        importing,
+        apps: &apps,
+    };
+    AdminSetup {
+        installed: apps.iter().any(|app| {
+            app.config
+                .is_some_and(|config| is_class_of(db, config, SIMPLE_ADMIN_CONFIG))
+        }),
+        default_site_registers: installed
+            .default_site_class()
+            .and_then(|class| class_attribute_function(db, class, facts::SITE_REGISTER_METHOD))
+            .and_then(|register| qualified_name(db, register))
+            .is_some_and(|register| register == facts::SITE_REGISTER),
+    }
 }
