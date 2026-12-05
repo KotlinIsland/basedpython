@@ -13448,6 +13448,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if models.is_empty() {
             return;
         }
+        // a name the queryset's chain added resolves before the model's fields do
+        let names = django::added_names(db, env, bound_method.self_instance(db));
+        let read = django::added_names_read(kind, method_name.as_str());
+        let is_added =
+            |path: &str| django::resolves_added_name(db, env, names, read, &models, path);
 
         let report = |range: TextRange, key: &str, failure: django::LookupFailure<'db>| {
             let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) else {
@@ -13485,7 +13490,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         continue; // `**kwargs` unpacking — can't check statically
                     };
                     let key = arg.as_str();
-                    if django::is_method_own_keyword(method_name.as_str(), key) {
+                    if django::is_method_own_keyword(method_name.as_str(), key) || is_added(key) {
                         continue;
                     }
                     let resolve = |model| {
@@ -13519,6 +13524,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         &models,
                         &call_expression.arguments,
                     ) {
+                        if is_added(&lookup.key) {
+                            continue;
+                        }
                         let resolve = |model| django::resolve_lookup(db, env, model, &lookup.key);
                         let value_ty = self.expression_type(lookup.value);
                         if let Some(failure) =
@@ -13535,6 +13543,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         continue; // only literal field names are checkable
                     };
                     let name = literal.value.to_str();
+                    if is_added(name.strip_prefix('-').unwrap_or(name)) {
+                        continue;
+                    }
                     let resolve = |model| django::resolve_field_name(db, env, model, name);
                     if let Some(django::LookupFailure::Unknown { model, segment }) =
                         django::lookup_failure(db, env, &models, resolve, None, false)
@@ -13600,6 +13611,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         continue;
                     };
                     let path = literal.value.to_str();
+                    if is_added(path) {
+                        continue;
+                    }
                     let Some(failure) = models
                         .iter()
                         .find_map(|model| django::resolve_select_related(db, env, *model, path))

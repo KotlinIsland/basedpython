@@ -10,7 +10,7 @@ import sys
 import types
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, ClassVar, Protocol, _SpecialForm
+from typing import Any, ClassVar, Generic, Protocol, TypeVar, _SpecialForm
 
 from typing_extensions import LiteralString, Self, TypeForm
 
@@ -281,6 +281,21 @@ class _by_static_property[T]:
 
     def __init__(self, fget: Callable[..., T], /) -> None: ...
     def __get__(self, instance: object, owner: type | None = None, /) -> T: ...
+
+_AnnotationNames_co = TypeVar("_AnnotationNames_co", bound=str, covariant=True)
+_RelationNames_co = TypeVar("_RelationNames_co", bound=str, covariant=True)
+
+# Declared with legacy type variables to state the variance: no member reads either parameter, so
+# inferred variance would make both bivariant.
+class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co]):  # ruff: ignore[non-pep695-generic-class]
+    """The names the chain of a django queryset added beside its model's fields.
+
+    A queryset that `annotate()`, `alias()` or `values()` gave a name is the intersection of its
+    own type with this one. The first argument holds the names of the expressions the chain
+    added, and the second the names of its `FilteredRelation`s: `Never` where it added none, the
+    names where each call wrote them out, and `str` where a call added one that isn't written
+    there, as `annotate(Count("tags"))` and `annotate(**names)` do.
+    """
 
 class GenericContext:
     """

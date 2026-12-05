@@ -4739,6 +4739,314 @@ Author().post_set.filter(titel="x")
 Post().comment_set.order_by("newest")
 ```
 
+## Names a queryset's chain adds
+
+`annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, which the
+methods called on it afterwards resolve as django does. Such a queryset is the intersection of its
+own type with `DjangoQueryNames`, which holds the names of the expressions the chain added and the
+names of its filtered relations.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.aggregates import Count as Count
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey
+from django.db.models.manager import BaseManager as BaseManager, Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+from django.db.models.query_utils import FilteredRelation as FilteredRelation, Q as Q
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/aggregates.pyi`:
+
+```pyi
+class Count:
+    def __init__(self, expression: str) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query_utils.pyi`:
+
+```pyi
+from typing import Any
+
+class Q:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+
+class FilteredRelation:
+    def __init__(self, relation_name: str, *, condition: Q = ...) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class Model:
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T", covariant=True)
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+
+class Manager(BaseManager[_T]):
+    def all(self) -> QuerySet[_T, _T]: ...
+    def annotate(self, *args: Any, **kwargs: Any) -> QuerySet[_T, _T]: ...
+    def alias(self, *args: Any, **kwargs: Any) -> QuerySet[_T, _T]: ...
+    def values(self, *fields: str, **expressions: Any) -> QuerySet[_T, dict[str, Any]]: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from collections.abc import Iterator
+from typing import Any, Generic
+from typing_extensions import Self, TypeVar
+
+_Model = TypeVar("_Model", covariant=True)
+_Row = TypeVar("_Row", covariant=True, default=_Model)
+
+class QuerySet(Generic[_Model, _Row]):
+    def __iter__(self) -> Iterator[_Row]: ...
+    def annotate(self, *args: Any, **kwargs: Any) -> Self: ...
+    def alias(self, *args: Any, **kwargs: Any) -> Self: ...
+    def values(self, *fields: str, **expressions: Any) -> QuerySet[_Model, dict[str, Any]]: ...
+    def filter(self, *args: object, **kwargs: object) -> Self: ...
+    def order_by(self, *field_names: str) -> Self: ...
+    def only(self, *fields: str) -> Self: ...
+    def select_related(self, *fields: str) -> Self: ...
+    def update(self, **kwargs: Any) -> int: ...
+```
+
+`main.py`:
+
+```py
+from typing_extensions import Self
+
+from django.db import models
+from django.db.models import Count
+
+class PostQuerySet(models.QuerySet["Post", "Post"]):
+    def titled(self) -> Self:
+        return self.filter(title="x")
+
+    def counted(self):
+        return self.annotate(n=Count("id"))
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+```
+
+A lookup, an ordering and a `values()` column resolve a name `annotate()` added before the model's
+fields. The names are closed where each call wrote them out: another name is still one the model
+must have. `only()` and `update()` read the model's fields alone, so django refuses an added name
+there.
+
+`annotate.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+counted = Post.objects.annotate(n=Count("id"))
+reveal_type(counted)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+
+counted.order_by("n", "-n", "title")  # ok
+counted.filter(n__gt=1)  # ok
+counted.values("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+counted.order_by("titel")
+# error: [invalid-field-lookup] "Model `Post` has no field `m`"
+counted.filter(m=1)
+# error: [invalid-field-lookup] "Model `Post` has no field `n`"
+counted.only("n")
+# error: [invalid-field-lookup] "Model `Post` has no field `n`"
+counted.update(n=1)
+```
+
+Each call adds to the names the chain has, and a row keeps the types of its model's attributes:
+
+`rows.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+counted = Post.objects.annotate(n=Count("id"))
+twice = counted.filter(title="x").annotate(m=Count("id"))
+reveal_type(twice)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never]
+twice.filter(n=1, m=2)  # ok
+
+for post in counted:
+    reveal_type(post.title)  # revealed: str
+```
+
+`alias()` and the keywords of `values()` add names as `annotate()` does, and `annotate()` adds them
+to a queryset of `values()` rows:
+
+`alias_and_values.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+Post.objects.alias(n=Count("id")).order_by("-n")  # ok
+Post.objects.values(lowered=Count("id")).order_by("lowered")  # ok
+Post.objects.values("author").annotate(c=Count("id")).order_by("c")  # ok
+Post.objects.annotate(n=Count("id")).values("title").order_by("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `nn`"
+Post.objects.values("author").annotate(c=Count("id")).order_by("nn")
+```
+
+A `FilteredRelation` is a relation under another name: a path continues through it, and
+`select_related()` follows it, which it does no other added name.
+
+`filtered_relation.py`:
+
+```py
+from django.db.models import Count, FilteredRelation, Q
+from main import Post
+
+by_a = Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a")))
+reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"]]
+
+by_a.filter(fa__name="x")  # ok
+by_a.order_by("fa__name")  # ok
+by_a.select_related("fa")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `fb` (in `select_related`)"
+by_a.select_related("fb")
+# error: [invalid-field-lookup] "Model `Post` has no field `n` (in `select_related`)"
+Post.objects.annotate(n=Count("id")).select_related("n")
+```
+
+The name of a positional expression comes from the expression, and the names of a `**` argument from
+a mapping. A queryset given either has names that aren't known, so a name the model doesn't have
+isn't reported where the method reads added names, and a path through one of the model's fields
+still is:
+
+`unknown_names.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+named_by_expression = Post.objects.annotate(Count("id"))
+reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+named_by_expression.order_by("id__count")  # ok
+
+def f(names: dict[str, Count]):
+    named_by_mapping = Post.objects.annotate(**names)
+    reveal_type(named_by_mapping)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str]
+    named_by_mapping.filter(n=1)  # ok
+    named_by_mapping.select_related("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+named_by_expression.order_by("author__nme")
+# error: [invalid-field-lookup] "Model `Post` has no field `total`"
+named_by_expression.only("total")
+```
+
+The names follow a queryset through the methods of its own class, and out of a method that adds them
+where its return type is inferred:
+
+`queryset_class.py`:
+
+```py
+from django.db.models import Count
+from main import Post, PostQuerySet
+
+counted = PostQuerySet().annotate(n=Count("id")).titled()
+reveal_type(counted)  # revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never]
+counted.order_by("n")  # ok
+
+PostQuerySet().counted().order_by("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `nn`"
+PostQuerySet().counted().order_by("nn")
+```
+
 ## Many-to-many reverse accessors
 
 The reverse of a `ManyToManyField` is a `ManyRelatedManager` on the target model, honoring

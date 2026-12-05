@@ -50,6 +50,8 @@ basedpython supports django models. the type checker understands django's unanno
 - the field names a list display gives `bulk_update(objs, fields)` and `save(update_fields=...)` are read as `update()` keywords are, so a name of no field, `pk`, a many-to-many field and a reverse relation are reported. `refresh_from_db(fields=...)` refuses a `__` path, and a name of nothing the model has, field or attribute, since a prefetched relation's name is dropped before the rest go to `only()`. a model that overrides `save` or `refresh_from_db` may read the names otherwise, so its calls are left alone
 - `select_related("author__profile")`: each segment must be a foreign key or one-to-one field of the model reached so far, as django's compiler requires, so a name of no field, a concrete field, an attname, `pk` and a many-to-many field are reported. a reverse relation is followed only when it is one-to-one, which isn't read, so a path stops being checked at one
 - `prefetch_related("tags")` and `Prefetch("tags")` on a manager: a single attribute the model doesn't have is reported, as django raises `AttributeError` for it once a row is fetched. a lookup of several attributes, a lookup on a queryset, which may carry an earlier call's `to_attr`, and a name an earlier `to_attr` of the same call stores are left alone
+- the names a queryset's chain adds: `Post.objects.annotate(n=Count("tags"))` is a queryset of `Post` that also has the name `n`, so `order_by("n")`, `filter(n__gt=1)` and `values("n")` resolve it, `order_by("title")` is still reported, and so is `only("n")`, since `only()`, `update()` and `create()` read the model's fields alone. `alias()` and the keywords of `values()` add names the same way. a `FilteredRelation` is a relation under another name, which a path continues through and `select_related()` follows. where a call doesn't write the names it adds, `annotate(Count("tags"))` or `annotate(**names)`, a name the model doesn't have isn't reported, and a path through one of the model's fields still is. the queryset's type shows the names: `QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]`
+- a queryset method a class of yours overrides is left alone: `class PostQuerySet(models.QuerySet[Post])` may define `order_by(self, *aliases)` and read its arguments in any way, so only a call that runs django's own method has its names checked. that holds through a manager, which calls the method of what its `get_queryset()` returns, and through a related manager, which is made from the model's default manager
 - managers made from a queryset: `objects = ItemQuerySet.as_manager()` and `models.Manager.from_queryset(ItemQuerySet)()` are the class django makes. the queryset's methods that are public or marked `queryset_only = False`, and not marked `queryset_only = True`, are the manager's, and `filter()`, `all()` and every other method that reaches the queryset return the queryset class, so `Item.objects.filter(price=1).cheap()` is checked. a class that inherits from `from_queryset(...)` keeps its own methods, and so does the manager `from_queryset` is called on
 - a model's own manager is not checked against the `objects` manager that django-stubs before 6.1 declare on `Model`
 - a manager is of the model it is read through: `Shelf.stock`, where `stock = models.Manager()`, is `Manager[Shelf]`, and so is a manager the model inherits, from an abstract model or a registered one, read through it. this holds for a manager class generic over its model, `class ShelfManager(models.Manager[M])` included
@@ -281,7 +283,31 @@ a `TypedDict` is closed, so every one of these turns correct code into an error.
 
 ### querysets from `values()` and `annotate()`
 
-the return types of `values()`, `values_list()`, and `annotate()` aren't fully precise — they check at the generic level but don't know the specific fields returned.
+```by
+counted = Post.objects.annotate(n=Count("tags"))
+counted.order_by("n")  # fine
+for post in counted:
+    post.n  # error: `Post` has no attribute `n`
+```
+
+a queryset knows the names `annotate()`, `alias()` and `values()` added to it, and a row doesn't: a row of an annotated queryset is the model, so `post.n` is reported. read it with `getattr(post, "n")`, or select it with `values("n")`
+
+the names are part of the type the call returns, so an annotation that names the queryset without them loses them:
+
+```by
+def newest(posts: models.QuerySet[Post]):
+    posts.order_by("n")  # error, whatever queryset is passed
+
+class PostQuerySet(models.QuerySet[Post]):
+    def counted(self) -> Self:  # leave the return type out and the names are kept
+        return self.annotate(n=Count("tags"))
+```
+
+`django_stubs_ext.WithAnnotations[Post]` reads as `Post`, so `QuerySet[WithAnnotations[Post]]` doesn't bring them back. the names are also lost by a slice (`counted[:5]`), by a variable that holds an annotated queryset on one path and a plain one on another, and by a `@final` queryset class
+
+`extra()` returns a queryset of no known model, so nothing called after it is checked
+
+a `values()` row is a `dict[str, Any]` once it has a name the chain added, and the row of `values_list()` is `Any` unless every column is a field
 
 ## incompatible patterns
 

@@ -2042,6 +2042,203 @@ Author().post_set.filter(titel="x")
 Post().comment_set.order_by("newest")
 ```
 
+## Names a queryset's chain adds
+
+`annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, which the
+methods called on it afterwards resolve as django does. Such a queryset is the intersection of its
+own type with `DjangoQueryNames`, which holds the names of the expressions the chain added and the
+names of its filtered relations.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from typing import Self
+
+from django.db import models
+from django.db.models import Count
+
+class PostQuerySet(models.QuerySet["Post"]):
+    def titled(self) -> Self:
+        return self.exclude(title="")
+
+    def counted(self):
+        return self.annotate(n=Count("tags"))
+
+class Tag(models.Model):
+    name = models.CharField(max_length=100)
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    tags = models.ManyToManyField(Tag)
+
+    objects = models.Manager()
+    posts = PostQuerySet.as_manager()
+```
+
+A lookup, an ordering and a `values()` column resolve a name `annotate()` added before the model's
+fields. The names are closed where each call wrote them out: another name is still one the model
+must have. `only()`, `update()` and `create()` read the model's fields alone, so django refuses an
+added name there.
+
+`annotate.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+counted = Post.objects.annotate(n=Count("tags"))
+reveal_type(counted)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+
+counted.order_by("n", "-n", "title")  # ok
+counted.filter(n__gt=1)  # ok
+counted.values("n")  # ok
+counted.values_list("n", flat=True)  # ok
+counted.latest("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+counted.order_by("titel")
+# error: [invalid-field-lookup] "Model `Post` has no field `m`"
+counted.filter(m=1)
+# error: [invalid-field-lookup] "Model `Post` has no field `n`"
+counted.only("n")
+# error: [invalid-field-lookup] "Model `Post` has no field `n`"
+counted.update(n=1)
+# error: [invalid-field-lookup] "Model `Post` has no field `n`"
+counted.create(n=1)
+```
+
+Each call adds to the names the chain has. A row keeps the types of its model's attributes, and
+`values()` the types of the columns it names:
+
+`rows.py`:
+
+```py
+from django.db.models import Count, F
+from main import Post
+
+counted = Post.objects.annotate(n=Count("tags"))
+twice = counted.filter(title="x").annotate(m=F("title"))
+reveal_type(twice)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never]
+twice.filter(n=1, m="x")  # ok
+
+for post in counted:
+    reveal_type(post.title)  # revealed: str
+
+# revealed: QuerySet[Post, dict[str, str]] & DjangoQueryNames[Literal["n"], Never]
+reveal_type(counted.values("title"))
+
+(counted | Post.objects.all()).order_by("n")  # ok
+counted.bulk_create([Post(title="x")])  # ok
+```
+
+`alias()` and the keywords of `values()` add names as `annotate()` does, and `annotate()` adds them
+to a queryset of `values()` rows:
+
+`alias_and_values.py`:
+
+```py
+from django.db.models import Count
+from django.db.models.functions import Lower
+from main import Post
+
+Post.objects.alias(n=Count("tags")).order_by("-n")  # ok
+Post.objects.values(lowered=Lower("title")).order_by("lowered")  # ok
+Post.objects.values("author").annotate(c=Count("id")).order_by("c")  # ok
+Post.objects.annotate(n=Count("tags")).values("title").order_by("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `nn`"
+Post.objects.values("author").annotate(c=Count("id")).order_by("nn")
+```
+
+A `FilteredRelation` is a relation under another name: a path continues through it, and
+`select_related()` follows it, which it does no other added name.
+
+`filtered_relation.py`:
+
+```py
+from django.db.models import Count, FilteredRelation, Q
+from main import Post
+
+by_a = Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a")))
+reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"]]
+
+by_a.filter(fa__name="x")  # ok
+by_a.order_by("fa__name")  # ok
+by_a.select_related("fa")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `fb` (in `select_related`)"
+by_a.select_related("fb")
+# error: [invalid-field-lookup] "Model `Post` has no field `n` (in `select_related`)"
+Post.objects.annotate(n=Count("tags")).select_related("n")
+```
+
+The name of a positional expression comes from the expression, and the names of a `**` argument from
+a mapping. A queryset given either has names that aren't known, so a name the model doesn't have
+isn't reported where the method reads added names, and a path through one of the model's fields
+still is:
+
+`unknown_names.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+named_by_expression = Post.objects.annotate(Count("tags"))
+reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+named_by_expression.order_by("tags__count")  # ok
+
+def f(names: dict[str, Count]):
+    named_by_mapping = Post.objects.annotate(**names)
+    reveal_type(named_by_mapping)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str]
+    named_by_mapping.filter(n=1)  # ok
+    named_by_mapping.select_related("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+named_by_expression.order_by("author__nme")
+# error: [invalid-field-lookup] "Model `Post` has no field `total`"
+named_by_expression.only("total")
+```
+
+The names follow a queryset through the methods of its own class, out of a method that adds them
+where its return type is inferred, and through a related manager:
+
+`queryset_class.py`:
+
+```py
+from django.db.models import Count
+from main import Author, Post
+
+counted = Post.posts.annotate(n=Count("tags")).titled()
+reveal_type(counted)  # revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never]
+counted.order_by("n")  # ok
+
+Post.posts.counted().order_by("n")  # ok
+Author().post_set.annotate(n=Count("tags")).order_by("n")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `nn`"
+Post.posts.counted().order_by("nn")
+# error: [invalid-field-lookup] "Model `Post` has no field `nn`"
+Author().post_set.annotate(n=Count("tags")).order_by("nn")
+```
+
 ## The field names of a `ModelAdmin`'s options
 
 django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model it
@@ -5774,6 +5971,45 @@ Book.objects.update(titel="x")
 
 # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `bulk_update`)"
 Book.objects.bulk_update([], ["titel"])
+```
+
+## Names a queryset's chain adds in a `.by` file
+
+The names `annotate()` adds to a queryset are resolved in a `.by` file as in a `.py` one.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+from django.db.models import Count
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+Book.objects.annotate(n=Count("author")).order_by("n")  # ok
+Book.objects.annotate(n=Count("author")).filter(n__gt=1)  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(n=Count("author")).order_by("titel")
+
+# error: [invalid-field-lookup] "Model `Book` has no field `n`"
+Book.objects.annotate(n=Count("author")).only("n")
 ```
 
 ## Lookups written as expressions

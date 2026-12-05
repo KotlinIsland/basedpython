@@ -2305,17 +2305,19 @@ impl<'db> Bindings<'db> {
 
                     // django `values()` / `values_list()`: refine the stub's
                     // `QuerySet[Model, dict[str, Any]]` / `QuerySet[Model, Any]`
-                    // row type from the literal field arguments
+                    // row type from the literal field arguments. these and the
+                    // other methods that add names to a queryset return one
+                    // that carries them
                     Type::BoundMethod(bound_method)
                         if let Some(function) = bound_method.function(db)
-                            && matches!(function.name(db).as_str(), "values" | "values_list") =>
+                            && django::adds_queryset_names(function.name(db).as_str())
+                            && django::runs_django_queryset_method(db, env, bound_method) =>
                     {
-                        if django::runs_django_queryset_method(db, env, bound_method)
-                            && let Some(model) = django::queryset_or_manager_model(
-                                db,
-                                env,
-                                bound_method.self_instance(db),
-                            )
+                        let method = function.name(db).as_str();
+                        let receiver = bound_method.self_instance(db);
+                        if matches!(method, "values" | "values_list")
+                            && let Some(model) =
+                                django::queryset_or_manager_model(db, env, receiver)
                         {
                             let mut fields: Vec<&str> = Vec::new();
                             let mut all_literal = true;
@@ -2360,6 +2362,16 @@ impl<'db> Bindings<'db> {
                             {
                                 overload.set_return_type(refined);
                             }
+                        }
+                        if let Some(refined) = django::with_added_names(
+                            db,
+                            env,
+                            method,
+                            receiver,
+                            call_arguments,
+                            overload.return_ty,
+                        ) {
+                            overload.set_return_type(refined);
                         }
                     }
 

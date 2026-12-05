@@ -60,9 +60,10 @@ use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType,
-    GenericAlias, GenericContext, IntersectionType, KnownClass, KnownInstanceType,
-    PropertyInstanceType, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType, Type,
-    TypeVarBoundOrConstraints, TypeVarKind, UnionType, binding_type, definition_expression_type,
+    GenericAlias, GenericContext, IntersectionBuilder, IntersectionType, KnownClass,
+    KnownInstanceType, PropertyInstanceType, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType,
+    Type, TypeVarBoundOrConstraints, TypeVarKind, UnionType, binding_type,
+    definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -6297,6 +6298,7 @@ fn queryset_or_manager_model_type<'db>(
     env: &ProgramEnvironment<'db>,
     self_instance: Type<'db>,
 ) -> Option<Type<'db>> {
+    let (self_instance, _) = split_added_names(db, env, self_instance);
     let class = nominal_class(db, env, self_instance)?;
     let base = class
         .iter_mro(db)
@@ -6603,6 +6605,358 @@ fn declared_managers<'db>(
         }
     }
     Some(managers)
+}
+
+// ---------------------------------------------------------------------------
+// the names a queryset's chain adds
+//
+// `annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, and
+// the methods called on it afterwards resolve them as they do a field's. a queryset the chain
+// gave names is the intersection of its own type with `DjangoQueryNames[A, R]`, a class of
+// `ty_extensions._internal` that is covariant in both arguments: `A` holds the names of the
+// expressions added and `R` those of the `FilteredRelation`s, a relation alias a path continues
+// through. each is `Never` for none, the literal names where every call wrote them out, and
+// `str` where a call added one it doesn't write (`annotate(Count("tags"))`, whose name comes
+// from the expression, and `annotate(**names)`). a queryset typed without the class has none
+// ---------------------------------------------------------------------------
+
+const QUERY_NAMES_MODULE: &str = "ty_extensions._internal";
+const QUERY_NAMES_CLASS: &str = "DjangoQueryNames";
+const QUERY_UTILS_MODULE: &str = "django.db.models.query_utils";
+
+/// the names a queryset's chain added, as the two arguments of its `DjangoQueryNames`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) struct AddedNames<'db> {
+    annotations: Type<'db>,
+    relations: Type<'db>,
+}
+
+/// which of the names a chain added a queryset method resolves
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum AddedNamesRead {
+    /// none: the method reads the model's own fields alone
+    None,
+    /// the filtered relations
+    Relations,
+    /// the expressions and the filtered relations
+    All,
+}
+
+impl<'db> AddedNames<'db> {
+    const NONE: Self = Self {
+        annotations: Type::Never,
+        relations: Type::Never,
+    };
+
+    /// whether `name` is one of the names `read`, `None` where those aren't all known and it
+    /// isn't among the ones that are
+    fn has(self, db: &'db dyn Db, read: AddedNamesRead, name: &str) -> Option<bool> {
+        let sets: &[Type<'db>] = match read {
+            AddedNamesRead::None => &[],
+            AddedNamesRead::Relations => &[self.relations],
+            AddedNamesRead::All => &[self.annotations, self.relations],
+        };
+        let mut all_known = true;
+        for set in sets {
+            match name_set_has(db, *set, name) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => all_known = false,
+            }
+        }
+        all_known.then_some(false)
+    }
+
+    fn union(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, other: Self) -> Self {
+        Self {
+            annotations: UnionType::from_two_elements(db, env, self.annotations, other.annotations),
+            relations: UnionType::from_two_elements(db, env, self.relations, other.relations),
+        }
+    }
+}
+
+/// whether the set of names `set` holds `name`, `None` where it may hold a name it doesn't
+/// spell and doesn't spell `name`
+fn name_set_has<'db>(db: &'db dyn Db, set: Type<'db>, name: &str) -> Option<bool> {
+    let spells = |element: Type<'db>| {
+        element
+            .as_string_literal()
+            .map(|literal| literal.value(db) == name)
+    };
+    match set {
+        Type::Never => Some(false),
+        Type::Union(union) => {
+            let mut all_known = true;
+            for element in union.elements(db) {
+                match spells(*element) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => all_known = false,
+                }
+            }
+            all_known.then_some(false)
+        }
+        set => spells(set),
+    }
+}
+
+/// the names a `DjangoQueryNames[A, R]` instance holds, `None` for any other type
+fn query_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> Option<AddedNames<'db>> {
+    let class = nominal_class(db, env, ty)?;
+    let ClassType::Generic(alias) = class else {
+        return None;
+    };
+    if !is_class_named(db, class, QUERY_NAMES_MODULE, QUERY_NAMES_CLASS) {
+        return None;
+    }
+    let [annotations, relations] = alias.specialization(db).types(db) else {
+        return None;
+    };
+    Some(AddedNames {
+        annotations: *annotations,
+        relations: *relations,
+    })
+}
+
+/// the `DjangoQueryNames[A, R]` instance that holds `names`
+fn query_names_instance<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    names: AddedNames<'db>,
+) -> Option<Type<'db>> {
+    let class = known_module_symbol(
+        db,
+        env,
+        KnownModule::TyExtensionsInternal,
+        QUERY_NAMES_CLASS,
+    )
+    .place
+    .ignore_possibly_undefined()?
+    .as_class_literal()?
+    .as_static()?;
+    let generic_context = class.generic_context(db)?;
+    if generic_context.len(db) != 2 {
+        return None;
+    }
+    let class_type = class.apply_specialization(db, |generic_context| {
+        generic_context.specialize(db, Cow::Owned(vec![names.annotations, names.relations]))
+    });
+    Some(Type::instance(db, env, class_type))
+}
+
+/// a queryset type split into the queryset's own type and the names its chain added
+fn split_added_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    queryset: Type<'db>,
+) -> (Type<'db>, AddedNames<'db>) {
+    let Type::Intersection(intersection) = queryset else {
+        return (queryset, AddedNames::NONE);
+    };
+    let mut names = None;
+    let mut own = Vec::new();
+    for element in intersection.iter_positive(db) {
+        match query_names(db, env, element) {
+            Some(added) => {
+                names =
+                    Some(names.map_or(added, |names: AddedNames<'db>| names.union(db, env, added)));
+            }
+            None => own.push(element),
+        }
+    }
+    match (names, own.as_slice()) {
+        (Some(names), [own]) => (*own, names),
+        _ => (queryset, AddedNames::NONE),
+    }
+}
+
+/// the names the chain of the queryset `receiver` added
+pub(in crate::types) fn added_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+) -> AddedNames<'db> {
+    split_added_names(db, env, receiver).1
+}
+
+/// which of the names a chain added django's queryset method `method` resolves
+///
+/// a lookup, an ordering and a `values()` column resolve an annotation and a filtered relation
+/// before the model's fields (`Query.solve_lookup_type`, `add_ordering`, `set_values`).
+/// `select_related()` and `defer()` follow a filtered relation, and `only()`, a row that is
+/// written and `prefetch_related()` read the model alone
+pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str) -> AddedNamesRead {
+    match kind {
+        QuerysetMethodKind::Lookup => AddedNamesRead::All,
+        QuerysetMethodKind::FieldNames => match method {
+            "only" => AddedNamesRead::None,
+            "defer" => AddedNamesRead::Relations,
+            _ => AddedNamesRead::All,
+        },
+        QuerysetMethodKind::SelectRelated => AddedNamesRead::Relations,
+        QuerysetMethodKind::Create
+        | QuerysetMethodKind::Update
+        | QuerysetMethodKind::BulkUpdate
+        | QuerysetMethodKind::PrefetchRelated => AddedNamesRead::None,
+    }
+}
+
+/// whether a queryset method resolves the first name of `path` to one the chain added, rather
+/// than against the model: one of the `names` it `read`s, or, where those aren't all known, a
+/// name none of `models` has
+pub(in crate::types) fn resolves_added_name<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    names: AddedNames<'db>,
+    read: AddedNamesRead,
+    models: &[StaticClassLiteral<'db>],
+    path: &str,
+) -> bool {
+    let root = path.split_once("__").map_or(path, |(root, _)| root);
+    names.has(db, read, root).unwrap_or_else(|| {
+        models.iter().all(|model| {
+            matches!(
+                resolve_lookup(db, env, *model, root),
+                FieldResolution::Unknown { .. }
+            )
+        })
+    })
+}
+
+/// whether django's queryset method `method` returns a queryset with names its arguments
+/// add, or one the stubs type by its class rather than as `Self`, which loses the names the
+/// receiver's chain added
+pub(in crate::types) fn adds_queryset_names(method: &str) -> bool {
+    matches!(
+        method,
+        "annotate" | "alias" | "values" | "values_list" | "dates" | "datetimes"
+    )
+}
+
+/// whether a value of type `ty` is a `FilteredRelation`, `None` where it may be
+fn is_filtered_relation<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> Option<bool> {
+    match ty {
+        Type::Union(union) => {
+            let mut elements = union
+                .elements(db)
+                .iter()
+                .map(|element| is_filtered_relation(db, env, *element));
+            let first = elements.next()??;
+            elements
+                .all(|element| element == Some(first))
+                .then_some(first)
+        }
+        ty if ty.is_dynamic() => None,
+        ty => instance_static_class(db, env, ty)
+            .map(|class| has_base_named(db, class, QUERY_UTILS_MODULE, "FilteredRelation")),
+    }
+}
+
+/// the type a call of django's queryset method `method` returns, with the names the receiver's
+/// chain added and the ones the call adds: `None` where that is the type it returns already,
+/// or isn't a queryset
+///
+/// `annotate()`, `alias()` and `values()` add each keyword's name, as a filtered relation where
+/// its value is a `FilteredRelation`. the name of a positional expression comes from the
+/// expression, and the names of a `**` argument from a mapping, so either leaves the names
+/// unknown. `dates()` and `datetimes()` annotate with names of django's own
+pub(in crate::types) fn with_added_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    method: &str,
+    receiver: Type<'db>,
+    arguments: &CallArguments<'_, 'db>,
+    return_ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let any_name = KnownClass::Str.to_instance(db, env);
+    let mut names = added_names(db, env, receiver);
+    let add = |set: &mut Type<'db>, name: Type<'db>| {
+        *set = UnionType::from_two_elements(db, env, *set, name);
+    };
+    // `values()` reads a positional argument as a field name, and `values_list()` does unless
+    // it is an expression, which it then names itself
+    let names_field =
+        |ty: Option<Type<'db>>| ty.is_some_and(|ty| ty.is_assignable_to(db, env, any_name));
+    match method {
+        "dates" | "datetimes" => names.annotations = any_name,
+        _ => {
+            for argument in arguments.iter() {
+                let ty = argument.source_types().get_default();
+                match argument.kind() {
+                    Argument::Synthetic => {}
+                    // `flat` and `named`, its only keywords
+                    Argument::Keyword(_) | Argument::Keywords if method == "values_list" => {}
+                    Argument::Keyword(name) => {
+                        let name = Type::string_literal(db, name);
+                        let relation = ty.and_then(|ty| is_filtered_relation(db, env, ty));
+                        if relation != Some(true) {
+                            add(&mut names.annotations, name);
+                        }
+                        if relation != Some(false) {
+                            add(&mut names.relations, name);
+                        }
+                    }
+                    Argument::Keywords => {
+                        names.annotations = any_name;
+                        names.relations = any_name;
+                    }
+                    Argument::Positional if matches!(method, "values" | "values_list") => {
+                        if !names_field(ty) {
+                            names.annotations = any_name;
+                        }
+                    }
+                    Argument::Variadic if matches!(method, "values" | "values_list") => {
+                        let element =
+                            ty.map(|ty| ty.iterate(db, env).homogeneous_element_type(db, env));
+                        if !names_field(element) {
+                            names.annotations = any_name;
+                        }
+                    }
+                    Argument::Positional | Argument::Variadic => names.annotations = any_name,
+                }
+            }
+        }
+    }
+
+    let (returned, returned_names) = split_added_names(db, env, return_ty);
+    if names == returned_names {
+        return None;
+    }
+    let is_queryset = nominal_class(db, env, returned).is_some_and(|class| {
+        class
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .any(|base| base.is_known(db, KnownClass::DjangoQuerySet))
+    });
+    if !is_queryset {
+        return None;
+    }
+    let names = query_names_instance(db, env, names)?;
+    let refined = match return_ty {
+        Type::Intersection(intersection) => {
+            let mut builder = IntersectionBuilder::new(db, env);
+            for element in intersection.iter_positive(db) {
+                if query_names(db, env, element).is_none() {
+                    builder.add_positive_in_place(element);
+                }
+            }
+            for element in intersection.iter_negative(db) {
+                builder.add_negative_in_place(element);
+            }
+            builder.add_positive(names).build()
+        }
+        return_ty => IntersectionType::from_two_elements(db, env, return_ty, names),
+    };
+    // a `@final` queryset class has no instance that is also a `DjangoQueryNames`
+    (!refined.is_never()).then_some(refined)
 }
 
 /// whether `key` is a keyword the method `method` declares itself, rather than
