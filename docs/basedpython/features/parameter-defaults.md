@@ -40,6 +40,17 @@ def _(names: list[str]):
     name = first(names)  # error: `list[T]` makes `T` a `str`, and `0` isn't one
 ```
 
+a display that doesn't fit the annotation is typed on its own, so `[1]` against `list[T]` is a
+`list[int]`, which only `T = int` fits
+
+```by
+def first_or[T](value: T, fallback: list[T] = [1]) -> list[T]:
+    return fallback
+
+first_or(2)  # `list[int]`
+first_or("a")  # error: `"a"` makes `T` a `str`, and `[1]` isn't a `list[str]`
+```
+
 ## unpacked arguments
 
 an unpacked argument that may be too short to reach the parameter may or may not supply it, so the
@@ -159,8 +170,6 @@ def bounded[T: str](t: T = 1): ...  # error: `1` is never a `str`
 
 def outer[T](value: T):
     def inner(t: T = 1): ...  # error: `T` is fixed by `outer`
-
-def first_or[T](value: T, fallback: list[T] = [1]): ...  # error: `[1]` is a `list[T | int]`
 ```
 
 an [inherited default](inherited-defaults.md) that fits no specialization of the override's
@@ -171,5 +180,18 @@ the `...` that a stub, an `@overload`, an `@abstractmethod`, a protocol member o
 
 ## limitations
 
-assigning such a function to a declared callable type, `c: Callable[[], str] = g`, doesn't take the
-default into account yet, so that assignment is accepted
+a function given where a callable type is declared doesn't have its default checked against that
+type yet, whether it is assigned, `c: Callable[[], str] = g`, or passed to a parameter. so a call
+that solves the type parameter to something the default isn't is accepted
+
+```by
+from collections.abc import Callable
+
+def wrap[T](value: T, values: list[T] = [1]) -> list[T]:
+    return values
+
+def call(f: Callable[[str], list[str]]) -> list[str]:
+    return f("a")
+
+call(wrap)  # accepted, though it returns `[1]`
+```
