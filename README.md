@@ -41,7 +41,7 @@ def main():
 ## installation
 
 ```sh
-uv add --dev "basedpython>=0.0.5"
+uv add --dev basedpython
 echo 'print("hello")' > main.by
 uv run by run main
 ```
@@ -52,5 +52,6 @@ uv run by run main
 
 ## acknowledgements
 
-basedpython is built on top of [astral-sh/ruff](https://github.com/astral-sh/ruff). none of this would
-exist without the work of the astral team and the wider ruff community
+basedpython is built on Astral's [Ruff](https://github.com/astral-sh/ruff) and
+[ty](https://github.com/astral-sh/ty). none of this would exist without the work
+of the Astral team and the wider ruff and ty community

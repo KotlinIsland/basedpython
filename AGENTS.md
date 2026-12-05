@@ -221,7 +221,7 @@ To inspect one evaluation task, run `cargo run --package ty_completion_eval -- s
 
 ### Ad hoc reproductions
 
-When running ty against a temporary Python reproduction file, create it outside the Ruff checkout (for example, under `/tmp`). A file inside the checkout discovers Ruff's root `pyproject.toml`, whose `requires-python = ">=3.7"` causes ty to infer Python 3.7 as the default Python version.
+When running ty against a temporary Python reproduction file, create it outside the Ruff checkout (for example, under `/tmp`). A file inside the checkout discovers Ruff's root `pyproject.toml`, whose `requires-python = ">=3.9"` causes ty to infer Python 3.9 as the default Python version.
 
 ### The `db` parameter
 

@@ -5,28 +5,27 @@ build-backend = "maturin"
 [project]
 name = "basedpython"
 version = "0.0.5"
-description = "a transpiler for both Python and basedpython"
-authors = [{ name = "Astral Software Inc.", email = "hey@astral.sh" }]
+description = "a python type checker and a python-like language that transpiles to pure python"
+authors = [{ name = "KotlinIsland" }]
 readme = "README.md"
-requires-python = ">=3.7"
+requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = [
-    "automation",
-    "flake8",
-    "pycodestyle",
-    "pyflakes",
-    "pylint",
-    "clippy",
+    "basedpython",
+    "type checker",
+    "transpiler",
+    "compiler",
+    "language server",
+    "linter",
+    "formatter",
 ]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python",
-    "Programming Language :: Python :: 3.7",
-    "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -37,7 +36,6 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
     "Topic :: Software Development",
-    "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Build Tools",
