@@ -2415,7 +2415,9 @@ class ManyToManyField(Field[Any, Any], Generic[_To, _Through]):
 from typing import Any, Sequence
 
 class Index:
-    def __init__(self, *expressions: Any, fields: Sequence[str] = ..., name: str | None = None, include: Sequence[str] | None = None) -> None: ...
+    def __init__(
+        self, *expressions: Any, fields: Sequence[str] = ..., name: str | None = None, include: Sequence[str] | None = None
+    ) -> None: ...
 ```
 
 `/.venv/<path-to-site-packages>/django-stubs/db/models/constraints.pyi`:
@@ -2427,7 +2429,9 @@ class BaseConstraint:
     def __init__(self, *, name: str) -> None: ...
 
 class UniqueConstraint(BaseConstraint):
-    def __init__(self, *expressions: Any, fields: Sequence[str] = (), name: str | None = None, include: Sequence[str] | None = None) -> None: ...
+    def __init__(
+        self, *expressions: Any, fields: Sequence[str] = (), name: str | None = None, include: Sequence[str] | None = None
+    ) -> None: ...
 ```
 
 `main.py`:
@@ -2495,8 +2499,8 @@ class Note(models.Model):
 
 `select_related()` follows foreign keys and one-to-one fields, `__` by `__`, and refuses with a
 `FieldError` a name of no field, a concrete field, an attname, `pk` or a many-to-many field.
-`prefetch_related()` follows attributes of the model's class, and refuses one the model doesn't
-have once the queryset fetches a row.
+`prefetch_related()` follows attributes of the model's class, and refuses one the model doesn't have
+once the queryset fetches a row.
 
 ```toml
 [environment]

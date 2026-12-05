@@ -1776,8 +1776,8 @@ Book.objects.distinct("titel")
 ## `update()` keywords
 
 `update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a
-`FieldError` for a field that isn't concrete: a many-to-many field or a reverse relation. Its
-values are checked as `create()`'s are, and a query expression is a value every field takes.
+`FieldError` for a field that isn't concrete: a many-to-many field or a reverse relation. Its values
+are checked as `create()`'s are, and a query expression is a value every field takes.
 
 `manage.py`:
 
@@ -1824,8 +1824,8 @@ Author.objects.update(book=None)
 
 ## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
 
-`bulk_update()` reads each of its field names with `Options.get_field` and raises for one that
-isn't concrete, and `save(update_fields=...)` raises a `ValueError` for any name but a concrete,
+`bulk_update()` reads each of its field names with `Options.get_field` and raises for one that isn't
+concrete, and `save(update_fields=...)` raises a `ValueError` for any name but a concrete,
 non-primary-key field's name or attname. `refresh_from_db(fields=...)` drops a name of a prefetched
 relation, refuses a `__` path, and hands the rest to `only()`.
 
@@ -1875,8 +1875,8 @@ book.refresh_from_db(fields=["titel"])
 
 `select_related()` follows forward foreign keys and one-to-one fields and the one-to-one relations
 declared to the model, and raises a `FieldError` for any other name once the queryset runs.
-`prefetch_related()` follows attributes of the model's class, and raises an `AttributeError` for
-one the model doesn't have once the queryset fetches a row.
+`prefetch_related()` follows attributes of the model's class, and raises an `AttributeError` for one
+the model doesn't have once the queryset fetches a row.
 
 `manage.py`:
 
@@ -1936,9 +1936,9 @@ Book().tags.prefetch_related("nope")  # ok
 
 ## The field names of a `ModelAdmin`'s options
 
-django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model
-it is registered for, and report one naming nothing as `admin.E108`, `admin.E116`, `admin.E033` and
-the like. the changelist's search raises a `FieldError` for a `search_fields` path naming no field.
+django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model it
+is registered for, and report one naming nothing as `admin.E108`, `admin.E116`, `admin.E033` and the
+like. the changelist's search raises a `FieldError` for a `search_fields` path naming no field.
 
 `manage.py`:
 
