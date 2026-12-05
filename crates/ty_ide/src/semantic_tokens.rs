@@ -898,6 +898,7 @@ impl<'db> SemanticTokenVisitor<'db> {
         &mut self,
         literal: &ast::InterpolatedStringLiteralElement,
         language: SpecLanguage,
+        flags: AnyStringFlags,
     ) -> bool {
         let range = literal.range();
         let Some(text) = self
@@ -922,14 +923,22 @@ impl<'db> SemanticTokenVisitor<'db> {
                     .collect()
             }
         };
+        let offset = |at: usize| range.start() + TextSize::try_from(at).unwrap_or_default();
+        let mut written = 0;
         for (span, token_type) in &spans {
-            let start = range.start() + TextSize::try_from(span.start).unwrap_or_default();
-            let end = range.start() + TextSize::try_from(span.end).unwrap_or_default();
+            // a strftime spec's text between directives is string text, escapes included
+            if language == SpecLanguage::Strftime && written < span.start {
+                self.highlight_string(TextRange::new(offset(written), offset(span.start)), flags);
+            }
             self.add_token(
-                TextRange::new(start, end),
+                TextRange::new(offset(span.start), offset(span.end)),
                 *token_type,
                 SemanticTokenModifier::empty(),
             );
+            written = span.end;
+        }
+        if language == SpecLanguage::Strftime && !spans.is_empty() && written < text.len() {
+            self.highlight_string(TextRange::new(offset(written), range.end()), flags);
         }
         !spans.is_empty()
     }
@@ -985,7 +994,7 @@ impl<'db> SemanticTokenVisitor<'db> {
                     // inside a format spec the literal text is a language of its
                     // own, worth more than one flat `String` token
                     if let Some(language) = self.in_format_spec
-                        && self.add_format_spec_tokens(literal, language)
+                        && self.add_format_spec_tokens(literal, language, flags)
                     {
                         continue;
                     }
@@ -6357,10 +6366,38 @@ f"{datetime.date.today():%Y-%m-%d %H:%M}"
         "date" @ 29..33: Class
         "today" @ 34..39: Method
         "%Y" @ 42..44: Keyword
+        "-" @ 44..45: String
         "%m" @ 45..47: Keyword
+        "-" @ 47..48: String
         "%d" @ 48..50: Keyword
+        " " @ 50..51: String
         "%H" @ 51..53: Keyword
+        ":" @ 53..54: String
         "%M" @ 54..56: Keyword
+        "#);
+    }
+
+    /// the text between directives is string text, escapes included
+    #[test]
+    fn fstring_strftime_text_between_directives() {
+        let test = SemanticTokenTest::new(
+            r#"
+import datetime
+f"{datetime.date.today():%Y\t%m h}"
+"#,
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "datetime" @ 8..16: Namespace
+        "datetime" @ 20..28: Namespace
+        "date" @ 29..33: Class
+        "today" @ 34..39: Method
+        "%Y" @ 42..44: Keyword
+        "\\t" @ 44..46: String [escapeSequence]
+        "%m" @ 46..48: Keyword
+        " h" @ 48..50: String
         "#);
     }
 
