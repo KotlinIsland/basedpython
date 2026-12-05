@@ -66,7 +66,7 @@ pub(super) fn asked_names<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Opt
         db,
         index,
         file,
-        parameter: index.expect_single_definition(&parameter.parameter),
+        parameter: index.expect_single_definition(db, &parameter.parameter),
         names: Vec::new(),
         any: false,
     };

@@ -126,7 +126,7 @@ pub(super) fn lost_comment(
     replaced: &[TextRange],
     kept: &[TextRange],
 ) -> Option<u32> {
-    let comment = context.parsed.tokens().iter().find(|token| {
+    let comment = context.parsed.tokens(context.db).iter().find(|token| {
         token.kind() == TokenKind::Comment
             && replaced
                 .iter()
@@ -303,7 +303,7 @@ impl Written {
         let Some(parent) = parent else {
             return format!("({})", self.text);
         };
-        if parenthesized_range(node, parent, context.parsed.tokens()).is_some() {
+        if parenthesized_range(node, parent, context.parsed.tokens(context.db)).is_some() {
             return self.text;
         }
         let multiline = self.text.contains(['\n', '\r']);

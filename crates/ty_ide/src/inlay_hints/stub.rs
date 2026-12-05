@@ -654,9 +654,11 @@ impl<'db> InlayHintVisitor<'_, 'db> {
         let index = ty_python_core::semantic_index(self.db, self.model.program_file());
         match node {
             ruff_python_ast::AnyNodeRef::StmtFunctionDef(function) => {
-                index.try_definition(function)
+                index.try_definition(self.db, function)
             }
-            ruff_python_ast::AnyNodeRef::StmtClassDef(class) => index.try_definition(class),
+            ruff_python_ast::AnyNodeRef::StmtClassDef(class) => {
+                index.try_definition(self.db, class)
+            }
             _ => None,
         }
     }

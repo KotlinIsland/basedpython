@@ -570,7 +570,8 @@ fn any_over_interpolated_string_element(
     }
 }
 
-fn any_over_stmt<F>(stmt: &Stmt, mut func: F) -> bool
+/// Return `true` if `func` returns `true` for any expression in `stmt`, including in nested statements.
+pub fn any_over_stmt<F>(stmt: &Stmt, mut func: F) -> bool
 where
     F: FnMut(&Expr) -> bool,
 {
@@ -2056,6 +2057,7 @@ pub fn untyped_declaration_context(expr: &Expr) -> Option<&Expr> {
 /// `__variance_out__`, `__variance_in__`, `__variance_inout__`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
+#[cfg_attr(feature = "salsa", derive(salsa::SalsaValue))]
 pub enum UseSiteVariance {
     /// `out X` — covariant: read-only view of `X`
     Out,

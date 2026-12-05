@@ -308,7 +308,7 @@ impl<'db> Context<'db> {
         }
         let parsed = parsed_module(db, file.python_file(db)).load(db);
         let source = source_text(db, file.file(db));
-        let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str()).into_owned();
+        let stylist = Stylist::from_tokens(parsed.tokens(db), source.as_str()).into_owned();
         Some(Self {
             db,
             model: SemanticModel::new(db, file),

@@ -124,7 +124,7 @@ pub(crate) fn observable_kind<'db>(
 ) -> Option<ObservableKind> {
     let (class, specialization) = underlying(db, ty)
         .nominal_class(db, env)
-        .and_then(|class| class.static_class_literal(db))?;
+        .and_then(|class| class.static_class_literal_and_specialization(db))?;
     class
         .iter_mro(db, specialization)
         .filter_map(ClassBase::into_class)
@@ -324,7 +324,7 @@ Derived as Derived, Ambient as Ambient, composable as composable
             .rev()
             .find_map(ast::Stmt::as_function_def_stmt)
             .expect("source should define a function");
-        let definition = index.expect_single_definition(function_node);
+        let definition = index.expect_single_definition(db, function_node);
         infer_definition_types(db, definition)
             .function_type(definition)
             .expect("a `@composable` function should keep its function-literal type")
@@ -361,7 +361,6 @@ Derived as Derived, Ambient as Ambient, composable as composable
             let class = ty
                 .nominal_class(&db, &env)
                 .and_then(|class| class.static_class_literal(&db))
-                .map(|(class, _)| class)
                 .expect("an observable should infer a nominal instance");
             assert!(class.is_known(&db, known), "`{name}` should be `{known:?}`");
             assert!(
@@ -406,7 +405,6 @@ Derived as Derived, Ambient as Ambient, composable as composable
         let class = ty
             .nominal_class(&db, &env)
             .and_then(|class| class.static_class_literal(&db))
-            .map(|(class, _)| class)
             .expect("`State(1)` should infer a nominal instance");
         assert!(class.is_known(&db, KnownClass::BasedpythonUiState));
         assert!(is_observable_instance(&db, &env, ty));

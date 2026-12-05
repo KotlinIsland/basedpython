@@ -9,7 +9,7 @@ use std::fmt::{self, Display, Formatter, Write};
 use std::rc::Rc;
 
 use ruff_db::files::FilePath;
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast as ast;
 use ruff_python_ast::str::{Quote, TripleQuotes};
@@ -46,10 +46,9 @@ use crate::types::{
     TypeAliasType, TypeGuardLike, TypedDictType, TypingModule, UnionType, WrapperDescriptorKind,
     template::TemplatePart, visitor,
 };
-use ty_python_core::ProgramFile;
 use ty_python_core::definition::Definition;
-use ty_python_core::scope::{FileScopeId, ScopeKind};
-use ty_python_core::semantic_index;
+use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId};
+use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
 
 /// Bound display expansion even when recursive specialization keeps changing the signature.
 const MAX_SIGNATURE_DISPLAY_DEPTH: usize = 4;
@@ -1537,21 +1536,20 @@ fn public_module_name<'db>(db: &'db dyn Db, module: &Module<'db>) -> &'db str {
     }
 }
 
-/// Returns the qualified name components for a scope, excluding the item itself.
+/// Returns the path from the module to the scope enclosing an item, excluding the item itself.
 ///
 /// This is the shared logic used by both [`QualifiedClassName`](super::class::QualifiedClassName)
 /// and [`QualifiedTypeAliasName`] to compute the path
 /// components (module, enclosing classes, functions) leading to an item.
 ///
-/// # Returns
-/// A vector of path components in order (e.g., `["module", "OuterClass", "InnerClass"]`)
+/// For an item `D` defined in class `C` in module `a.b`, pass the scope of `C` to get
+/// `["a.b", "C"]`. The path includes the module name when it can be resolved.
 pub(super) fn qualified_name_components_from_scope(
     db: &dyn Db,
-    file: ProgramFile<'_>,
-    file_scope_id: FileScopeId,
-    skip_count: usize,
+    enclosing_scope: ScopeId<'_>,
 ) -> Vec<String> {
-    let mut name_parts = scope_name_components(db, file, file_scope_id, skip_count);
+    let mut name_parts = name_components_within_file(db, enclosing_scope);
+    let file = enclosing_scope.program_file(db);
     if let Some(module) = file_to_module(db, file.resolver_file(db)) {
         name_parts.insert(0, public_module_name(db, &module).to_string());
     }
@@ -1559,41 +1557,43 @@ pub(super) fn qualified_name_components_from_scope(
 }
 
 /// basedpython: the components of a name inside its own file, outermost first: each class and
-/// function it is nested in, without the module the file is
-pub(super) fn scope_name_components(
+/// function enclosing it, without the module the file is
+pub(super) fn name_components_within_file(
     db: &dyn Db,
-    file: ProgramFile<'_>,
-    file_scope_id: FileScopeId,
-    skip_count: usize,
+    enclosing_scope: ScopeId<'_>,
 ) -> Vec<String> {
+    let file = enclosing_scope.program_file(db);
     let module_ast = parsed_module(db, file.python_file(db)).load(db);
     let index = semantic_index(db, file);
 
-    let mut name_parts = vec![];
-
-    for (_, ancestor_scope) in index.ancestor_scopes(file_scope_id).skip(skip_count) {
-        let node = ancestor_scope.node();
-
-        match ancestor_scope.kind() {
-            ScopeKind::Class => {
-                if let Some(class_def) = node.as_class() {
-                    name_parts.push(class_def.node(&module_ast).name.as_str().to_string());
-                }
-            }
-            ScopeKind::Function => {
-                if let Some(function_def) = node.as_function() {
-                    name_parts.push(format!(
-                        "<locals of function '{}'>",
-                        function_def.node(&module_ast).name.as_str()
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
+    let mut name_parts: Vec<_> =
+        scope_name_components(&module_ast, index, enclosing_scope.file_scope_id(db))
+            .map(Cow::into_owned)
+            .collect();
 
     name_parts.reverse();
     name_parts
+}
+
+/// Yields class names and function labels such as `<locals of function 'f'>`,
+/// starting at `enclosing_scope` and walking outwards towards the module.
+pub(super) fn scope_name_components<'ast>(
+    module: &'ast ParsedModuleRef,
+    index: &SemanticIndex<'_>,
+    enclosing_scope: FileScopeId,
+) -> impl Iterator<Item = Cow<'ast, str>> {
+    index
+        .ancestor_scopes(enclosing_scope)
+        .filter_map(move |(_, scope)| match scope.node() {
+            NodeWithScopeKind::Class(class) => {
+                Some(Cow::Borrowed(class.node(module).name.as_str()))
+            }
+            NodeWithScopeKind::Function(function) => Some(Cow::Owned(format!(
+                "<locals of function '{}'>",
+                function.node(module).name.as_str()
+            ))),
+            _ => None,
+        })
 }
 
 impl<'db> ClassLiteral<'db> {
@@ -5483,7 +5483,9 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
             KnownInstanceType::ConstraintSet(interned_set) => {
                 f.with_type(ty).write_str("ConstraintSet")?;
                 let constraints = ConstraintSetBuilder::new();
-                let set = constraints.load(db, self.env, interned_set.constraints(db));
+                let set = constraints
+                    .unlimited()
+                    .load(db, self.env, interned_set.constraints(db));
                 if interned_set.detailed_display(db) {
                     write!(f, "[{}]", set.display(db, self.env))
                 } else if set.is_always_satisfied(db, self.env, TypeVarSet::All) {

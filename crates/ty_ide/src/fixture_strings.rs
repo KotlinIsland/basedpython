@@ -52,7 +52,7 @@ pub(crate) fn fixture_string_at<'db>(
     // string has no need of
     let module = parsed_module(db, file.python_file(db)).load(db);
     if !module
-        .tokens()
+        .tokens(db)
         .at_offset(offset)
         .any(|token| token.kind() == TokenKind::String)
     {

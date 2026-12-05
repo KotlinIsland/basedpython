@@ -21,13 +21,13 @@ use ruff_db::diagnostic::{AddedImport, FixImport};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 
 use crate::types::Type;
-use crate::{Db, SemanticModel};
+use crate::types::list_members::MemberNames;
+use crate::{Db, SemanticModel, stylist};
 use ruff_db::source::{SourceText, source_text};
 use ruff_diagnostics::Edit;
 use ruff_python_ast as ast;
 use ruff_python_ast::helpers::format_import_from;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::token::Tokens;
 use ruff_python_codegen::Stylist;
 use ruff_python_importer::{ImportOrdering, Insertion, SortedImport};
 use ruff_source_file::LineRanges;
@@ -46,8 +46,6 @@ pub struct Importer<'a> {
     file: ProgramFile<'a>,
     /// The parsed module ref.
     parsed: &'a ParsedModuleRef,
-    /// The tokens representing the Python AST.
-    tokens: &'a Tokens,
     /// The source code for `file`.
     source: SourceText,
     /// The cached source style for formatting inserted code.
@@ -75,7 +73,6 @@ impl<'a> Importer<'a> {
             db,
             file,
             parsed,
-            tokens: parsed.tokens(),
             source: source_text(db, file.file(db)),
             stylist: stylist(db, file.python_file(db)),
             imports,
@@ -128,7 +125,7 @@ impl<'a> Importer<'a> {
         node: ast::AnyNodeRef<'_>,
         at: TextSize,
     ) -> MembersInScope<'a> {
-        MembersInScope::new(self.db, self.file, self.parsed, node, at)
+        MembersInScope::new(self.db, self.file, self.parsed, node, at, MemberNames::All)
     }
 
     /// Builds a best-effort import action for this module, usually for an IDE completion.
@@ -162,10 +159,7 @@ impl<'a> Importer<'a> {
     /// might be an alias, or the corresponding module might already be
     /// imported in a qualified way.
     pub fn import(&self, request: ImportRequest<'_>, members: &MembersInScope) -> ImportAction {
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         let request = request.avoid_conflicts(self.db, importing_file, members);
         let mut symbol_text: Box<str> = request.symbol_text().into();
         let Some(response) = self.find(importing_file, &request, members.at) else {
@@ -236,9 +230,10 @@ impl<'a> Importer<'a> {
                     .pop()
                     .unwrap_or_else(|| {
                         let imported = request.imported_member();
-                        if let Some(insertion) =
-                            Insertion::existing_import(response.import.stmt, self.tokens)
-                        {
+                        if let Some(insertion) = Insertion::existing_import(
+                            response.import.stmt,
+                            self.parsed.tokens(self.db),
+                        ) {
                             insertion.into_edit(&imported)
                         } else {
                             Insertion::end_of_statement(
@@ -378,10 +373,7 @@ impl<'a> Importer<'a> {
         at: TextSize,
     ) -> Option<ImportAction> {
         let index = semantic_index(self.db, self.file);
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         for request in [
             request,
             ImportRequest {
@@ -413,7 +405,7 @@ impl<'a> Importer<'a> {
                 // Ignore the implicit initial unbound state, but retain deletions so a deleted
                 // import cannot be reused.
                 let mut bindings = index
-                    .use_def_map(scope)
+                    .use_def_map(self.db, scope)
                     .end_of_scope_symbol_bindings(symbol_id)
                     .map(|binding| binding.binding)
                     .filter(|binding| !matches!(binding, DefinitionState::Undefined));
@@ -555,7 +547,9 @@ impl<'a> Importer<'a> {
                 .collect::<Vec<_>>()
                 .join(", ");
             edits.push(
-                if let Some(insertion) = Insertion::existing_import(stmt.stmt, self.tokens) {
+                if let Some(insertion) =
+                    Insertion::existing_import(stmt.stmt, self.parsed.tokens(self.db))
+                {
                     insertion.into_edit(&imported)
                 } else {
                     let from = match stmt.kind {
@@ -968,7 +962,8 @@ impl<'a> Importer<'a> {
                 .imports()
                 .find(|candidate| candidate.stmt.start() == from.start())?;
             edits.push(
-                Insertion::existing_import(stmt.stmt, self.tokens)?.into_edit(&appended.join(", ")),
+                Insertion::existing_import(stmt.stmt, self.parsed.tokens(self.db))?
+                    .into_edit(&appended.join(", ")),
             );
         }
 
@@ -1184,14 +1179,6 @@ fn sorted_import<'a>(stmt: &'a ast::Stmt, order: &impl ImportOrdering) -> Option
     }
 }
 
-/// Detects source style once per file revision, shared by diagnostics and IDE features.
-#[salsa::tracked(returns(ref), no_eq)]
-fn stylist(db: &dyn Db, file: PythonFile<'_>) -> Stylist<'static> {
-    let parsed = parsed_module(db, file).load(db);
-    let source = source_text(db, file.file(db));
-    Stylist::from_tokens(parsed.tokens(), &source).into_owned()
-}
-
 #[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
 fn top_level_imports(db: &dyn Db, file: PythonFile<'_>) -> Box<[AstNodeRef<ast::Stmt>]> {
     let parsed = parsed_module(db, file).load(db);
@@ -1251,10 +1238,11 @@ impl<'ast> MembersInScope<'ast> {
         parsed: &'ast ParsedModuleRef,
         node: ast::AnyNodeRef<'_>,
         at: TextSize,
+        names: MemberNames<'_>,
     ) -> MembersInScope<'ast> {
         let model = SemanticModel::new(db, file);
         let map = model
-            .members_in_scope_at(node)
+            .members_in_scope_at(node, names)
             .into_iter()
             .map(|(name, memberdef)| {
                 let def = memberdef.first_reachable_definition;

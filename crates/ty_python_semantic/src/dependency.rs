@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use char_str::CharStr;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_module_resolver::{
-    ImportingFile, Module, ModuleName, editable_search_paths, file_to_module,
-    resolve_real_shadowable_module,
+    Module, ModuleName, editable_search_paths, file_to_module, resolve_real_shadowable_module,
 };
 use ty_python_core::ProgramFile;
 
@@ -152,10 +151,7 @@ pub(crate) fn runtime_module<'db>(
 ) -> Option<Module<'db>> {
     resolve_real_shadowable_module(
         db,
-        ImportingFile::File(
-            importing_file.file(db),
-            importing_file.resolver_environment(db),
-        ),
+        importing_file.as_importing_file(db),
         imported_module.name(db),
     )
 }

@@ -27,11 +27,12 @@ use crate::types::diagnostic::{
 };
 use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::infer::builder::binary_expressions::BinaryInferenceState;
-use crate::types::infer::legacy_type_alias::non_alias_assignment;
+use crate::types::infer::legacy_type_alias::{
+    TypeExpressionAssignment, non_alias_assignment, type_expression_assignment,
+};
 use crate::types::infer::{
     CyclicTypeAliasError, InferenceFlags, LegacyTypeAliasInference, TypeExpressionFlags,
-    infer_legacy_type_alias, legacy_type_alias_definition, legacy_type_alias_parameters,
-    non_alias_type_expression_diagnostics,
+    infer_legacy_type_alias, legacy_type_alias_parameters, non_alias_type_expression_diagnostics,
 };
 use crate::types::match_type::type_alias_application;
 use crate::types::repeated_underscore::{
@@ -87,13 +88,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     fn legacy_type_alias_reference(
         &mut self,
         value_ty: Type<'db>,
-        definition: Option<Definition<'db>>,
+        assignment: Option<TypeExpressionAssignment<'db>>,
         reference: &ast::Expr,
     ) -> LegacyTypeAliasReference<'db> {
         let db = self.db();
-        let Some(alias_definition) =
-            definition.and_then(|definition| legacy_type_alias_definition(db, definition))
-        else {
+        let Some(alias_definition) = assignment.and_then(|assignment| assignment.alias) else {
             return LegacyTypeAliasReference::ValueFallback;
         };
         let definition = alias_definition.definition;
@@ -397,7 +396,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ) -> Type<'db> {
         let db = self.db();
         let env = self.program_environment();
-        match self.legacy_type_alias_reference(ty, definition, annotation) {
+        let assignment =
+            definition.and_then(|definition| type_expression_assignment(db, definition));
+        match self.legacy_type_alias_reference(ty, assignment, annotation) {
             LegacyTypeAliasReference::Alias(alias, parameters) => {
                 let specialization =
                     parameters.map(|params| params.default_specialization(db, None));
@@ -438,6 +439,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             self.typevar_binding_context,
             self.inference_flags(),
         );
+        let definition = assignment.map(|assignment| assignment.definition);
         // Do not add alias diagnostics when value-to-type conversion is still incomplete.
         if result.as_ref().is_ok_and(|result| !result.is_todo())
             && self.reject_non_alias_reference(ty, definition, annotation)
@@ -712,6 +714,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
             diagnostic.sub(sub);
         }
+    }
+
+    /// Can we replace a collection literal with a subscription like `list[int]`?
+    fn can_fix_collection_literal(&self, expression: &ast::Expr, builtin: &str) -> bool {
+        let db = self.db();
+        // Alias explanations discard fixes, so skip loading tokens for the edit.
+        !self.context.is_type_expression_explanation()
+            && !self.in_string_annotation()
+            && self.program_environment().python_version(db) >= PythonVersion::PY39
+            && !source_text(db, self.file()).contains_line_break(expression.range())
+            && SemanticModel::new(db, self.program_file())
+                .definitely_has_builtin_binding(builtin, expression.into())
     }
 
     fn should_check_runtime_errors(&self, expression: impl Ranged) -> bool {
@@ -1337,12 +1351,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         ));
                     }
 
-                    if !self.in_string_annotation()
-                        && env.python_version(db) >= PythonVersion::PY39
-                        && !single_element.is_starred_expr()
-                        && !source_text(db, self.file()).contains_line_break(list.range())
-                        && SemanticModel::new(db, self.program_file())
-                            .definitely_has_builtin_binding("list", expression.into())
+                    if !single_element.is_starred_expr()
+                        && self.can_fix_collection_literal(expression, "list")
                     {
                         diagnostic.help("Replace with `list[...]`");
                         diagnostic.set_fix(Fix::unsafe_edit(Edit::insertion(
@@ -1415,29 +1425,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                             ));
                         }
 
-                        if !self.in_string_annotation()
-                            && !source_text(db, self.file()).contains_line_break(tuple.range())
-                            && env.python_version(db) >= PythonVersion::PY39
-                            && !tuple.elts.iter().any(ast::Expr::is_starred_expr)
-                            && SemanticModel::new(db, self.program_file())
-                                .definitely_has_builtin_binding("tuple", tuple.into())
+                        if !tuple.elts.iter().any(ast::Expr::is_starred_expr)
+                            && self.can_fix_collection_literal(expression, "tuple")
                         {
                             diagnostic.help("Replace with `tuple[...]`");
                             if let (Some(first_elt), Some(last_elt)) =
                                 (tuple.elts.first(), tuple.elts.last())
                             {
-                                let first_range = parenthesized_range(
-                                    first_elt.into(),
-                                    tuple.into(),
-                                    self.module().tokens(),
-                                )
-                                .unwrap_or(first_elt.range());
-                                let last_range = parenthesized_range(
-                                    last_elt.into(),
-                                    tuple.into(),
-                                    self.module().tokens(),
-                                )
-                                .unwrap_or(last_elt.range());
+                                let tokens = self.module().tokens(db);
+                                let first_range =
+                                    parenthesized_range(first_elt.into(), tuple.into(), tokens)
+                                        .unwrap_or(first_elt.range());
+                                let last_range =
+                                    parenthesized_range(last_elt.into(), tuple.into(), tokens)
+                                        .unwrap_or(last_elt.range());
                                 diagnostic.set_fix(Fix::unsafe_edits(
                                     Edit::range_replacement(
                                         "tuple[".to_string(),
@@ -1745,18 +1746,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                             hinted_type.display(db, env),
                         ));
                     }
-                    if !self.in_string_annotation()
-                        && env.python_version(db) >= PythonVersion::PY39
-                        && !source_text(db, self.file()).contains_line_break(dict.range())
-                        && SemanticModel::new(db, self.program_file())
-                            .definitely_has_builtin_binding("dict", dict.into())
-                    {
-                        let key_range =
-                            parenthesized_range(key.into(), dict.into(), self.module().tokens())
-                                .unwrap_or(key.range());
-                        let value_range =
-                            parenthesized_range(value.into(), dict.into(), self.module().tokens())
-                                .unwrap_or(value.range());
+                    if self.can_fix_collection_literal(expression, "dict") {
+                        let tokens = self.module().tokens(db);
+                        let key_range = parenthesized_range(key.into(), dict.into(), tokens)
+                            .unwrap_or(key.range());
+                        let value_range = parenthesized_range(value.into(), dict.into(), tokens)
+                            .unwrap_or(value.range());
                         diagnostic.help("Replace with `dict[...]`");
                         diagnostic.set_fix(Fix::unsafe_edits(
                             Edit::range_replacement(
@@ -1804,17 +1799,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         ));
                     }
 
-                    if !self.in_string_annotation()
-                        && env.python_version(db) >= PythonVersion::PY39
-                        && !single_element.is_starred_expr()
-                        && !source_text(db, self.file()).contains_line_break(set.range())
-                        && SemanticModel::new(db, self.program_file())
-                            .definitely_has_builtin_binding("set", set.into())
+                    if !single_element.is_starred_expr()
+                        && self.can_fix_collection_literal(expression, "set")
                     {
                         let element_range = parenthesized_range(
                             single_element.into(),
                             set.into(),
-                            self.module().tokens(),
+                            self.module().tokens(db),
                         )
                         .unwrap_or(single_element.range());
                         diagnostic.help("Replace with `set[...]`");
@@ -2187,15 +2178,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 Type::unknown()
             }
 
-            // =================================================================================
-            // Branches where we probably should emit diagnostics in some context, but don't yet
-            // =================================================================================
-            // TODO: When this case is implemented and the `todo!` usage
-            // is removed, consider adding `todo = "warn"` to the Clippy
-            // lint configuration in `Cargo.toml`. At time of writing,
-            // 2025-08-22, this was the only usage of `todo!` in ruff/ty.
-            // ---AG
-            ast::Expr::IpyEscapeCommand(_) => todo!("Implement Ipy escape command support"),
+            ast::Expr::IpyEscapeCommand(_) => {
+                self.report_invalid_type_expression(
+                    expression,
+                    format_args!(
+                        "IPython escape commands are not allowed in {}s",
+                        self.type_expression_context()
+                    ),
+                );
+                Type::unknown()
+            }
 
             ast::Expr::EllipsisLiteral(_) => {
                 self.report_invalid_type_expression(
@@ -3169,8 +3161,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             return self.infer_type_fn_application(subscript, slice, function);
         }
         let db = self.db();
+        let assignment =
+            definition.and_then(|definition| type_expression_assignment(db, definition));
         let alias_reference =
-            self.legacy_type_alias_reference(value_ty, definition, &subscript.value);
+            self.legacy_type_alias_reference(value_ty, assignment, &subscript.value);
         if let LegacyTypeAliasReference::Alias(alias, parameters) = alias_reference
             && (parameters.is_some() || !alias.is_dynamic())
         {
@@ -3185,6 +3179,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 },
             );
         }
+        let definition = assignment.map(|assignment| assignment.definition);
         if matches!(alias_reference, LegacyTypeAliasReference::Invalid)
             || self.reject_non_alias_reference(value_ty, definition, &subscript.value)
         {
@@ -3904,6 +3899,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 self.infer_type_expression(elt)
             });
         }
+        let mut report_invalid_type_form = |error: InvalidTypeExpression<'db>| {
+            if !self.in_string_annotation() {
+                self.infer_expression(slice, TypeContext::default());
+            }
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
+                builder.into_diagnostic(error.reason(db, env, self.inference_flags()));
+            }
+            Type::unknown()
+        };
 
         match value_ty {
             Type::Never => {
@@ -3922,100 +3926,28 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
             Type::KnownInstance(known_instance) => match known_instance {
                 KnownInstanceType::SubscriptedProtocol(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`typing.Protocol` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::Protocol)
                 }
                 KnownInstanceType::SubscriptedGeneric(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`typing.Generic` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::Generic)
                 }
                 KnownInstanceType::Deprecated(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`warnings.deprecated` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::Deprecated)
                 }
                 KnownInstanceType::Field(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`dataclasses.Field` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::Field)
                 }
                 KnownInstanceType::ConstraintSet(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`ty_extensions._internal.ConstraintSet` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::ConstraintSet)
                 }
                 KnownInstanceType::ConstraintSetSolution(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`ty_extensions._internal.ConstraintSetSolution` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::ConstraintSetSolution)
                 }
                 KnownInstanceType::GenericContext(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`ty_extensions._internal.GenericContext` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::GenericContext)
                 }
                 KnownInstanceType::Specialization(_) => {
-                    if !self.in_string_annotation() {
-                        self.infer_expression(slice, TypeContext::default());
-                    }
-                    if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                        builder.into_diagnostic(format_args!(
-                            "`ty_extensions._internal.Specialization` is not allowed in {}s",
-                            self.type_expression_context(),
-                        ));
-                    }
-                    Type::unknown()
+                    report_invalid_type_form(InvalidTypeExpression::Specialization)
                 }
                 KnownInstanceType::TypeAliasType(type_alias) => {
                     match type_alias.generic_context(self.db()) {
@@ -4439,6 +4371,38 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         result
     }
 
+    /// Return the single argument of a subscripted special form, e.g. `T` from `Not[T]`.
+    /// Report a diagnostic if the subscript does not contain exactly one argument.
+    fn expect_single_argument<'a>(
+        &mut self,
+        subscript: &'a ast::ExprSubscript,
+        special_form: SpecialFormType,
+    ) -> Option<&'a ast::Expr> {
+        let ast::Expr::Tuple(tuple) = &*subscript.slice else {
+            return Some(&subscript.slice);
+        };
+        if tuple.is_anon_named_tuple {
+            return Some(&subscript.slice);
+        }
+        if let [argument] = tuple.elts.as_slice() {
+            return Some(argument);
+        }
+
+        if !self.in_string_annotation() {
+            for argument in &tuple.elts {
+                self.infer_expression(argument, TypeContext::default());
+            }
+        }
+        report_invalid_argument_number_to_special_form(
+            &self.context,
+            subscript,
+            special_form,
+            tuple.elts.len(),
+            1,
+        );
+        None
+    }
+
     fn infer_parameterized_special_form_type_expression(
         &mut self,
         subscript: &ast::ExprSubscript,
@@ -4539,31 +4503,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
             // `ty_extensions` special forms
             SpecialFormType::Not => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
-                    && !tuple.is_anon_named_tuple
-                {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let num_arguments = arguments.len();
-                let negated_type = if num_arguments == 1 {
-                    self.infer_type_expression(&arguments[0]).negate(db, env)
-                } else {
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
-                    Type::unknown()
-                };
+                let negated_type = self
+                    .expect_single_argument(subscript, special_form)
+                    .map_or_else(Type::unknown, |argument| {
+                        self.infer_type_expression(argument).negate(db, env)
+                    });
                 if arguments_slice.is_tuple_expr() {
                     self.store_expression_type(arguments_slice, negated_type);
                 }
@@ -4638,119 +4582,38 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 overlapping
             }
             SpecialFormType::Top => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
-                    && !tuple.is_anon_named_tuple
-                {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let num_arguments = arguments.len();
-                let arg = if num_arguments == 1 {
-                    self.infer_type_expression(&arguments[0])
-                } else {
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
-                    Type::unknown()
-                };
+                let arg = self
+                    .expect_single_argument(subscript, special_form)
+                    .map_or_else(Type::unknown, |argument| {
+                        self.infer_type_expression(argument)
+                    });
                 arg.top_materialization(db, env)
             }
             SpecialFormType::Bottom => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
-                    && !tuple.is_anon_named_tuple
-                {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let num_arguments = arguments.len();
-                let arg = if num_arguments == 1 {
-                    self.infer_type_expression(&arguments[0])
-                } else {
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
-                    Type::unknown()
-                };
+                let arg = self
+                    .expect_single_argument(subscript, special_form)
+                    .map_or_else(Type::unknown, |argument| {
+                        self.infer_type_expression(argument)
+                    });
                 arg.bottom_materialization(db, env)
             }
             SpecialFormType::TypeOf => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
-                    && !tuple.is_anon_named_tuple
-                {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let num_arguments = arguments.len();
-                let type_of_type = if num_arguments == 1 {
-                    // N.B. This uses `infer_expression` rather than `infer_type_expression`
-                    self.infer_expression(&arguments[0], TypeContext::default())
-                } else {
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
-                    Type::unknown()
-                };
+                let type_of_type = self
+                    .expect_single_argument(subscript, special_form)
+                    .map_or_else(Type::unknown, |argument| {
+                        self.infer_expression(argument, TypeContext::default())
+                    });
                 if arguments_slice.is_tuple_expr() {
                     self.store_expression_type(arguments_slice, type_of_type);
                 }
                 type_of_type
             }
             SpecialFormType::TypeForm => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let type_argument = if let [argument] = arguments {
-                    self.infer_type_expression(argument)
-                } else {
-                    let num_arguments = arguments.len();
-
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
-
-                    Type::unknown()
-                };
+                let type_argument = self
+                    .expect_single_argument(subscript, special_form)
+                    .map_or_else(Type::unknown, |argument| {
+                        self.infer_type_expression(argument)
+                    });
                 if arguments_slice.is_tuple_expr() {
                     self.store_expression_type(arguments_slice, type_argument);
                 }
@@ -4758,35 +4621,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
 
             SpecialFormType::CallableTypeOf | SpecialFormType::RegularCallableTypeOf => {
-                let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
-                    && !tuple.is_anon_named_tuple
-                {
-                    &*tuple.elts
-                } else {
-                    std::slice::from_ref(arguments_slice)
-                };
-                let num_arguments = arguments.len();
-
-                if num_arguments != 1 {
-                    if !self.in_string_annotation() {
-                        for argument in arguments {
-                            self.infer_expression(argument, TypeContext::default());
-                        }
-                    }
-                    report_invalid_argument_number_to_special_form(
-                        &self.context,
-                        subscript,
-                        special_form,
-                        num_arguments,
-                        1,
-                    );
+                let Some(argument) = self.expect_single_argument(subscript, special_form) else {
                     if arguments_slice.is_tuple_expr() {
                         self.store_expression_type(arguments_slice, Type::unknown());
                     }
                     return Type::unknown();
-                }
+                };
 
-                let argument_type = self.infer_expression(&arguments[0], TypeContext::default());
+                let argument_type = self.infer_expression(argument, TypeContext::default());
                 let Some(callable_type) = argument_type
                     .try_upcast_to_callable_with_recursive_fallback(
                         db,

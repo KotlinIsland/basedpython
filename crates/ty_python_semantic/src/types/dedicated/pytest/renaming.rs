@@ -158,7 +158,7 @@ pub(super) fn parameter_function<'db>(
     };
     let index = semantic_index(db, parameter.program_file(db));
     let function = index.scope(parameter.file_scope(db)).node().as_function()?;
-    let definition = index.expect_single_definition(function);
+    let definition = index.expect_single_definition(db, function);
     let function = infer_definition_types(db, definition).function_type(definition)?;
     function_framework_role(db, function)
         .is_some_and(FunctionFrameworkRole::is_pytest)
@@ -305,7 +305,7 @@ pub fn fixture_rename_conflict_in_file<'db>(
         let Some(first) = parameter_named(old).or_else(|| parameter_named(new)) else {
             continue;
         };
-        let definition = index.expect_single_definition(node);
+        let definition = index.expect_single_definition(db, node);
         let Some(function) = infer_definition_types(db, definition).function_type(definition)
         else {
             continue;

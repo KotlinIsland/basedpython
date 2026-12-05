@@ -745,7 +745,7 @@ impl<'db> Reader<'_, 'db> {
             match base {
                 ClassBase::Class(base) if base.is_object(db) => {}
                 ClassBase::Class(base) => {
-                    hierarchy.push(base.static_class_literal(db)?.0.definition(db));
+                    hierarchy.push(base.static_class_literal(db)?.definition(db));
                 }
                 ClassBase::Generic => {}
                 ClassBase::Protocol
@@ -1903,7 +1903,7 @@ fn is_plain_enum<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
         let ClassBase::Class(base) = base else {
             return false;
         };
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some((base, _)) = base.static_class_literal_and_specialization(db) else {
             return false;
         };
         if base.is_known(db, KnownClass::Enum) {
@@ -1930,13 +1930,15 @@ fn keeps_name<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
         return false;
     };
     metaclass.iter_mro(db).all(|base| match base {
-        ClassBase::Class(base) => base.static_class_literal(db).is_some_and(|(base, _)| {
-            base.is_known(db, KnownClass::Type)
-                || base.is_known(db, KnownClass::Object)
-                || !place_table(db, base.body_scope(db))
-                    .symbol_by_name("__name__")
-                    .is_some_and(Symbol::is_bound)
-        }),
+        ClassBase::Class(base) => base
+            .static_class_literal_and_specialization(db)
+            .is_some_and(|(base, _)| {
+                base.is_known(db, KnownClass::Type)
+                    || base.is_known(db, KnownClass::Object)
+                    || !place_table(db, base.body_scope(db))
+                        .symbol_by_name("__name__")
+                        .is_some_and(Symbol::is_bound)
+            }),
         _ => false,
     })
 }
@@ -1950,12 +1952,14 @@ fn makes_exact_instance<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool 
     is_type
         && class.iter_mro(db).all(|base| match base {
             ClassBase::Class(base) if base.is_object(db) => true,
-            ClassBase::Class(base) => base.static_class_literal(db).is_some_and(|(base, _)| {
-                let table = place_table(db, base.body_scope(db));
-                ["__new__", "__getattr__", "__getattribute__", "__name__"]
-                    .iter()
-                    .all(|name| !table.symbol_by_name(name).is_some_and(Symbol::is_bound))
-            }),
+            ClassBase::Class(base) => base
+                .static_class_literal_and_specialization(db)
+                .is_some_and(|(base, _)| {
+                    let table = place_table(db, base.body_scope(db));
+                    ["__new__", "__getattr__", "__getattribute__", "__name__"]
+                        .iter()
+                        .all(|name| !table.symbol_by_name(name).is_some_and(Symbol::is_bound))
+                }),
             ClassBase::Generic => true,
             _ => false,
         })

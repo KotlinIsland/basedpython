@@ -36,7 +36,7 @@ pub(super) fn plan(
     if !module.range().contains_range(range) {
         return Err(Refusal::NotApplicable);
     }
-    let tokens = context.parsed.tokens();
+    let tokens = context.parsed.tokens(context.db);
     let covering = covering_node(module.into(), range);
     let ancestors: Vec<AnyNodeRef> = covering.ancestors().collect();
 
@@ -147,7 +147,7 @@ fn reindented(context: &RefactorContext<'_>, element: TextRange, indent: &str) -
     let old = line_text.len() - line_text.trim_start().len();
     let new = indent.len();
 
-    let tokens = context.parsed.tokens();
+    let tokens = context.parsed.tokens(context.db);
     let mut out = String::with_capacity(text.len());
     let mut start = element.start();
     for piece in text.split_inclusive('\n') {

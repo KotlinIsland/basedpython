@@ -348,7 +348,7 @@ pub(crate) fn body_state_read_effects<'db>(
         program_file,
         index,
         &module,
-        function_parameters(index, node),
+        function_parameters(db, index, node),
         overload.body_scope(db).file_scope_id(db),
     );
     collector.visit_body(&node.body);
@@ -412,7 +412,7 @@ pub(crate) fn lambda_state_reads<'db>(
             _ => None,
         })
         .map_or_else(FxHashMap::default, |function| {
-            function_parameters(index, function)
+            function_parameters(db, index, function)
         });
     let mut collector =
         ReadsCollector::new(db, env, program_file, index, module, parameters, scope);
@@ -481,10 +481,11 @@ pub(super) struct ParameterInfo {
 
 /// The parameters of `function`, by their definitions.
 pub(super) fn function_parameters<'db>(
+    db: &'db dyn Db,
     index: &SemanticIndex<'db>,
     function: &ast::StmtFunctionDef,
 ) -> FxHashMap<Definition<'db>, ParameterInfo> {
-    parameter_definitions(index, function)
+    parameter_definitions(db, index, function)
         .map(|(position, parameter, definition)| {
             (
                 definition,
@@ -502,6 +503,7 @@ pub(super) fn function_parameters<'db>(
 /// positional parameters (`None` for a keyword-only one), its node and its
 /// definition.
 pub(super) fn parameter_definitions<'a, 'db>(
+    db: &'db dyn Db,
     index: &'a SemanticIndex<'db>,
     function: &'a ast::StmtFunctionDef,
 ) -> impl Iterator<Item = (Option<usize>, &'a ast::Parameter, Definition<'db>)> + 'a {
@@ -519,7 +521,7 @@ pub(super) fn parameter_definitions<'a, 'db>(
     positional
         .chain(keyword_only)
         .filter_map(move |(position, parameter)| {
-            Some((position, parameter, index.try_definition(parameter)?))
+            Some((position, parameter, index.try_definition(db, parameter)?))
         })
 }
 
@@ -1065,7 +1067,7 @@ fn root_definition<'db>(
     let first_binding = |scope: FileScopeId| {
         let symbol_id = index.place_table(scope).symbol_id(name)?;
         index
-            .use_def_map(scope)
+            .use_def_map(db, scope)
             .reachable_symbol_bindings(symbol_id)
             .filter_map(|binding| binding.binding.definition())
             .min_by_key(|definition| definition.focus_range(db, module).range().start())

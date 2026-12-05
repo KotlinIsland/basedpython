@@ -1389,7 +1389,7 @@ pub(super) fn implements_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, nam
             ClassBase::Dynamic(_) => true,
             base => base
                 .into_class()
-                .and_then(|base| base.static_class_literal(db))
+                .and_then(|base| base.static_class_literal_and_specialization(db))
                 .is_some_and(|(base, _)| binds_hook(db, base.body_scope(db), name)),
         }),
     }
@@ -1763,7 +1763,7 @@ pub(super) fn specnamed_hooks<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> S
             // as a hook, whatever its marker says (`PytestPluginManager.parse_hookimpl_opts`)
             ast::Stmt::FunctionDef(function) if function.name.starts_with("pytest_") => {
                 let Some(definition) = index
-                    .try_definitions(ast::AnyNodeRef::from(statement))
+                    .try_definitions(db, ast::AnyNodeRef::from(statement))
                     .and_then(|definitions| definitions.first().copied())
                 else {
                     continue;

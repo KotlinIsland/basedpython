@@ -71,7 +71,7 @@ pub fn unreachable_ranges(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Unreachabl
     let mut module = None;
     for scope_id in index.scope_ids() {
         let file_scope_id = scope_id.file_scope_id(db);
-        let use_def = index.use_def_map(file_scope_id);
+        let use_def = index.use_def_map(db, file_scope_id);
 
         for predicate in use_def.predicates().iter() {
             // a statement's own call is the last thing it evaluates, so only a call inside a
@@ -101,7 +101,7 @@ pub fn unreachable_ranges(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Unreachabl
                 continue;
             };
             unreachable.extend(
-                ranges_evaluated_after(statement, call_range, source.as_str(), module.tokens())
+                ranges_evaluated_after(statement, call_range, source.as_str(), module.tokens(db))
                     .into_iter()
                     .map(|range| UnreachableRange {
                         range,

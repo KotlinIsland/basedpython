@@ -474,14 +474,14 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
         let (db, env) = (self.db, self.env);
         let file = self.model.program_file();
         let index = semantic_index(db, file);
-        let definition = index.expect_single_definition(function);
+        let definition = index.expect_single_definition(db, function);
         let Type::FunctionLiteral(sub) = binding_type(db, definition) else {
             return;
         };
         let Some(class_node) = index.scope(definition.file_scope(db)).node().as_class() else {
             return;
         };
-        let Some(class) = original_class_type(db, index.expect_single_definition(class_node))
+        let Some(class) = original_class_type(db, index.expect_single_definition(db, class_node))
         else {
             return;
         };
@@ -741,7 +741,7 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                     None => {
                         let file = self.model.program_file();
                         let Some(definition) =
-                            semantic_index(self.db, file).try_definition(function)
+                            semantic_index(self.db, file).try_definition(self.db, function)
                         else {
                             return;
                         };
@@ -989,7 +989,7 @@ fn tested_type_params<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[Name]> 
         NodeWithScopeKind::Function(function) => {
             let function = function.node(&module);
             (
-                index.expect_single_definition(function),
+                index.expect_single_definition(db, function),
                 &function.body,
                 function.type_params.as_deref(),
             )
@@ -997,7 +997,7 @@ fn tested_type_params<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[Name]> 
         NodeWithScopeKind::Class(class) => {
             let class = class.node(&module);
             (
-                index.expect_single_definition(class),
+                index.expect_single_definition(db, class),
                 &class.body,
                 class.type_params.as_deref(),
             )
@@ -1255,7 +1255,7 @@ fn classmethod_type_argument_reads<'db>(
     let function = function.node(&module);
     let file = scope.program_file(db);
     let index = semantic_index(db, file);
-    let definition = index.expect_single_definition(function);
+    let definition = index.expect_single_definition(db, function);
     let Some(class_node) = index.scope(definition.file_scope(db)).node().as_class() else {
         return Box::default();
     };
@@ -1263,7 +1263,7 @@ fn classmethod_type_argument_reads<'db>(
     let Some(receiver) = method_receiver(function) else {
         return Box::default();
     };
-    let class_definition = index.expect_single_definition(class_node);
+    let class_definition = index.expect_single_definition(db, class_node);
     let Some(context) =
         original_class_type(db, class_definition).and_then(|class| class.generic_context(db))
     else {

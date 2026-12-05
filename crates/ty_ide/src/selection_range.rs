@@ -25,18 +25,32 @@ use crate::comma_list::{comma_list, tokens_within};
 /// a range that does not contain the one before it is left out, so that the chain only ever
 /// grows: the lines of a `def`'s body run on past the `def`'s own range, to the newline after its
 /// last line, and the next range up is the `def` as whole lines
-pub fn selection_range(db: &dyn Db, file: PythonFile<'_>, offset: TextSize) -> Vec<TextRange> {
+///
+/// For notebook cells, pass the content range of the cell containing `offset`
+/// as the outermost selection.
+pub fn selection_range(
+    db: &dyn Db,
+    file: PythonFile<'_>,
+    offset: TextSize,
+    cell_range: Option<TextRange>,
+) -> Vec<TextRange> {
     let parsed = parsed_module(db, file).load(db);
     let source = source_text(db, file.file(db));
     let source = source.as_str();
-    let tokens = parsed.tokens();
+    let tokens = parsed.tokens(db);
 
     let covering = covering_node(parsed.syntax().into(), TextRange::empty(offset));
 
     let mut candidates = Vec::new();
     for node in covering.ancestors() {
         if should_include_in_selection(node) {
-            candidates.push(node.range());
+            candidates.push(match node {
+                // The parser combines the bodies of all notebook cells into one module.
+                ruff_python_ast::AnyNodeRef::ModModule(module) => {
+                    cell_range.unwrap_or(module.range)
+                }
+                _ => node.range(),
+            });
             if let Some(literal_range) = literal_content_range(node, offset) {
                 candidates.push(literal_range);
             }
@@ -66,6 +80,11 @@ pub fn selection_range(db: &dyn Db, file: PythonFile<'_>, offset: TextSize) -> V
                 candidates.extend(whole_lines(first.range().cover(last.range()), source));
             }
         }
+    }
+
+    // a notebook's cells share one module, so nothing outside the cell is a selection
+    if let Some(cell_range) = cell_range {
+        candidates.retain(|range| cell_range.contains_range(*range));
     }
 
     // smallest first, keeping each range that contains the one kept before it
@@ -715,7 +734,7 @@ if ready: sta<CURSOR>rt()
         fn selection_texts(&self) -> String {
             let python_file = self.program_file(self.cursor.file).python_file(&self.db);
             let source = ruff_db::source::source_text(&self.db, self.cursor.file);
-            selection_range(&self.db, python_file, self.cursor.offset)
+            selection_range(&self.db, python_file, self.cursor.offset, None)
                 .iter()
                 .rev()
                 .map(|&range| format!("|{}|", source.as_str()[range].replace('\n', "⏎")))
@@ -728,6 +747,7 @@ if ready: sta<CURSOR>rt()
                 &self.db,
                 self.program_file(self.cursor.file).python_file(&self.db),
                 self.cursor.offset,
+                None,
             );
 
             if ranges.is_empty() {

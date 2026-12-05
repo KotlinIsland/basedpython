@@ -647,6 +647,25 @@ def consume_explicit(value: E | F) -> None: ...
 reveal_type(infer_from_consumers(consume_first, consume_second, consume_explicit))  # revealed: Unknown
 ```
 
+## Independent bounds after inference exhausts its budget
+
+Matching each string against both `T` and `Sequence[T]` can exhaust the construction budget. The
+callback still violates the upper bound on `U` in either argument order.
+
+```py
+from collections.abc import Callable, Sequence
+from typing import Literal
+
+type Words = Literal[
+    "abcdefghijklmnop", "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii", "jj", "kk", "ll", "mm", "nn", "oo", "pp"
+]
+
+def consume[T, U: int](value: T | Sequence[T], other: Callable[[], U]) -> None: ...
+def check(value: Words, other: Callable[[], str]) -> None:
+    consume(value=value, other=other)  # error: [invalid-argument-type] "does not satisfy upper bound `int`"
+    consume(other=other, value=value)  # error: [invalid-argument-type] "does not satisfy upper bound `int`"
+```
+
 ## Narrowing negated intersection aliases
 
 The negation of an aliased intersection acts as a union of negations. Intersecting three such upper
@@ -1332,7 +1351,7 @@ def wrap_sum[T](fn: Callable[[T], int]) -> Callable[[T], int]:
 stage: Callable[[list[int]], int] = wrap_sum(sum)  # ok
 ```
 
-## Inference from a bounded callable type variable
+## Inferring a callback's return type
 
 The upper bound of a bounded type variable is used to infer the signature of a callable type:
 
@@ -1385,6 +1404,23 @@ class ClassClone:
 def _[F: ClassClone](callback: F) -> F:
     reveal_type(apply(callback))  # revealed: F@_
     return apply(callback)
+```
+
+When a `NewType` wraps `Clone`, a generic callback protocol also preserves the receiver type:
+
+```py
+from typing import NewType, Protocol
+
+NewClone = NewType("NewClone", Clone)
+
+class Callback[T](Protocol):
+    def __call__(self, value: int) -> T: ...
+
+def invoke[T](callback: Callback[T]) -> T:
+    return callback(1)
+
+def _(clone: NewClone):
+    reveal_type(invoke(clone))  # revealed: NewClone
 ```
 
 ## Explicit receivers in callable bounds
@@ -1920,6 +1956,22 @@ def accept_str(value: Required[str]) -> None: ...
 
 accept_int(Implementation())  # no diagnostic
 accept_str(Implementation())  # error: [invalid-argument-type]
+```
+
+## An invariant parameter shared with the return type
+
+The return requires `T` to include `str`. The parameter must then accept `list[int | str]`.
+
+```pyi
+from typing import Callable
+from typing_extensions import assert_type
+
+def infer[T](f: Callable[[list[int | T]], list[int | T]]) -> T: ...
+def append[S: (int | str, bytes)](xs: list[S]) -> list[S | str]: ...
+def only_ints[I: int](xs: list[I]) -> list[I | str]: ...
+
+assert_type(infer(append), str)
+infer(only_ints)  # error: [invalid-argument-type]
 ```
 
 ## Returned callables with recursive parameter aliases

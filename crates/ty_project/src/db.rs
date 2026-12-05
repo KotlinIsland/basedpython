@@ -1,6 +1,7 @@
 use std::fmt::Formatter;
 use std::panic::RefUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{cmp, fmt};
 
 pub use self::changes::ChangeResult;
@@ -119,6 +120,8 @@ pub struct ProjectDatabase {
     // Structural reloads must update the existing `Project` in place via salsa
     // setters instead of swapping in a freshly constructed handle.
     project: Option<Project>,
+    /// Shared across snapshots and full walks because the database can reuse cached checks.
+    has_completed_full_check: Arc<AtomicBool>,
     files: Files,
     uv_environments: UvEnvironments,
 
@@ -195,6 +198,7 @@ impl ProjectDatabase {
             uv_environments: UvEnvironments::default(),
             system: Arc::new(system),
             checker: self.checker.clone(),
+            has_completed_full_check: Arc::new(AtomicBool::new(false)),
         };
         let metadata = project.metadata(self).clone();
         metadata.try_add_project_root(&db);
@@ -207,7 +211,7 @@ impl ProjectDatabase {
         );
         db.project = Some(copy);
         copy.copy_check_inputs(&mut db, project.check_inputs(self));
-        ruff_db::disable_lru(&mut db);
+        ruff_db::disable_eviction(&mut db);
         db.freeze_open_files();
         db.freeze();
         Some(db)
@@ -250,6 +254,7 @@ impl ProjectDatabase {
     {
         let mut db = Self {
             project: None,
+            has_completed_full_check: Arc::new(AtomicBool::new(false)),
             storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
                 Some(Box::new({
                     move |event: Event| {
@@ -330,6 +335,14 @@ impl ProjectDatabase {
     /// [`set_check_mode`]: ProjectDatabase::set_check_mode
     pub fn check_with_reporter(&self, reporter: &mut dyn ProgressReporter) {
         self.project().check(self, reporter);
+    }
+
+    pub(super) fn has_completed_full_check(&self) -> bool {
+        self.has_completed_full_check.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn mark_full_check_completed(&self) {
+        self.has_completed_full_check.store(true, Ordering::Relaxed);
     }
 
     /// Checks `file` using its current settings and available environment.
@@ -788,11 +801,6 @@ impl SemanticDb for ProjectDatabase {
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
     fn should_check_file(&self, file: File) -> bool {
-        // Avoid creating a dependency on the `should_check_file` query for vendored files.
-        if file.path(self).is_vendored_path() {
-            return false;
-        }
-
         self.project
             .is_some_and(|_| crate::should_check_file(self, file))
     }

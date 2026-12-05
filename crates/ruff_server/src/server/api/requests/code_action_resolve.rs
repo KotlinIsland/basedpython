@@ -52,6 +52,11 @@ impl super::BackgroundRequestHandler for CodeActionResolve {
 
         let query = snapshot.query();
 
+        if query.settings().is_err() {
+            action.edit = None;
+            return Ok(action);
+        }
+
         let code_actions = SupportedCodeAction::from_kind(
             action
                 .kind
@@ -144,7 +149,10 @@ pub(super) fn fix_all_edit(
     query: &DocumentQuery,
     encoding: PositionEncoding,
 ) -> crate::Result<Fixes> {
-    crate::fix::fix_all(query, &query.settings().linter, encoding)
+    let Ok(settings) = query.settings() else {
+        return Ok(Fixes::default());
+    };
+    crate::fix::fix_all(query, &settings.linter, encoding)
 }
 
 pub(super) fn resolve_edit_for_organize_imports(
@@ -176,21 +184,24 @@ fn import_sorting_rules() -> impl Iterator<Item = Rule> {
     .into_iter()
 }
 
-/// Builds the settings for a fix pass that runs exactly `rules` and nothing else.
+/// Builds the settings for a fix pass that runs exactly `rules` and nothing else, or `None` when
+/// the document's script metadata is invalid.
 fn settings_for_rules(
     query: &DocumentQuery,
     rules: impl Iterator<Item = Rule>,
-) -> ruff_linter::settings::LinterSettings {
-    let mut linter_settings = query.settings().linter.clone();
+) -> Option<ruff_linter::settings::LinterSettings> {
+    let mut linter_settings = query.settings().ok()?.linter.clone();
     linter_settings.rules = rules.collect();
-    linter_settings
+    Some(linter_settings)
 }
 
 pub(super) fn organize_imports_edit(
     query: &DocumentQuery,
     encoding: PositionEncoding,
 ) -> crate::Result<Fixes> {
-    let linter_settings = settings_for_rules(query, import_sorting_rules());
+    let Some(linter_settings) = settings_for_rules(query, import_sorting_rules()) else {
+        return Ok(Fixes::default());
+    };
     crate::fix::fix_all(query, &linter_settings, encoding)
 }
 
@@ -207,7 +218,9 @@ pub(super) fn optimize_imports_edit(
     query: &DocumentQuery,
     encoding: PositionEncoding,
 ) -> crate::Result<Fixes> {
-    let linter_settings = optimize_imports_settings(query);
+    let Some(linter_settings) = optimize_imports_settings(query) else {
+        return Ok(Fixes::default());
+    };
     crate::fix::fix_all(query, &linter_settings, encoding)
 }
 
@@ -248,7 +261,9 @@ pub(super) fn resolve_edit_for_format_and_organize_imports(
     Ok(tracker.into_workspace_edit())
 }
 
-fn optimize_imports_settings(query: &DocumentQuery) -> ruff_linter::settings::LinterSettings {
+fn optimize_imports_settings(
+    query: &DocumentQuery,
+) -> Option<ruff_linter::settings::LinterSettings> {
     settings_for_rules(
         query,
         import_sorting_rules().chain(std::iter::once(Rule::UnusedImport)), // F401
@@ -262,7 +277,9 @@ fn optimize_imports_settings(query: &DocumentQuery) -> ruff_linter::settings::Li
 pub(super) fn format_and_optimize_imports_edit(
     snapshot: &DocumentSnapshot,
 ) -> crate::Result<Fixes> {
-    let settings = optimize_imports_settings(snapshot.query());
+    let Some(settings) = optimize_imports_settings(snapshot.query()) else {
+        return Ok(Fixes::default());
+    };
     format_and_imports_edit(snapshot, &settings)
 }
 
@@ -272,7 +289,9 @@ pub(super) fn format_and_optimize_imports_edit(
 /// to delete anything from it, so *Reformat Code* sorts imports without pruning them. Dropping the
 /// unused ones is what *Optimize Imports* is for, and the user asks for that separately.
 fn format_and_organize_imports_edit(snapshot: &DocumentSnapshot) -> crate::Result<Fixes> {
-    let settings = settings_for_rules(snapshot.query(), import_sorting_rules());
+    let Some(settings) = settings_for_rules(snapshot.query(), import_sorting_rules()) else {
+        return Ok(Fixes::default());
+    };
     format_and_imports_edit(snapshot, &settings)
 }
 
@@ -306,16 +325,19 @@ fn format_and_imports_edit(
     let sorted = crate::fix::fix_all_text(query, import_settings)?;
     let sorted = sorted.as_deref().unwrap_or(source);
 
-    let settings = query.settings();
+    let project_settings = query.project_settings();
     let file_path = query.virtual_file_path();
     let formatted = if is_document_excluded_for_formatting(
         &file_path,
-        &settings.file_resolver,
-        &settings.formatter,
+        &project_settings.file_resolver,
+        &project_settings.formatter,
         document.language_id(),
     ) {
         None
     } else {
+        let Ok(settings) = query.settings() else {
+            return Ok(Fixes::default());
+        };
         // The formatter reads a whole document, so the fixed source is handed to it as one. The
         // version is irrelevant here: this document never leaves this function, and the edit is
         // stamped with the real document's version by the caller.

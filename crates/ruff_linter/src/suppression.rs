@@ -22,9 +22,10 @@ use crate::fix::edits::delete_comment;
 use crate::preview::{is_human_readable_names_enabled, is_redirected_suppression_code_enabled};
 use crate::rule_redirects::{get_redirect, get_redirect_target};
 use crate::rules::ruff::rules::{
-    InvalidRuleCode, InvalidRuleCodeKind, InvalidSuppressionComment, InvalidSuppressionCommentKind,
-    RenamedRuleInSuppressionComment, RuleCodesInSuppressionComments, UnmatchedSuppressionComment,
-    UnusedCodes, UnusedNOQAKind, UnusedSuppressionComment, code_is_valid,
+    InvalidSuppressionComment, InvalidSuppressionCommentKind, RenamedRuleInSuppressionComment,
+    RuleCodesInSuppressionComments, UnknownRuleCommentKind, UnknownRuleInSuppressionComment,
+    UnmatchedSuppressionComment, UnusedRules, UnusedSuppressionComment, UnusedSuppressionKind,
+    code_is_valid,
 };
 use crate::settings::LinterSettings;
 use crate::settings::types::PreviewMode;
@@ -471,7 +472,12 @@ impl Suppressions {
         }
     }
 
-    pub(crate) fn check_suppressions(&self, context: &LintContext, locator: &Locator) {
+    pub(crate) fn check_suppressions(
+        &self,
+        context: &LintContext,
+        locator: &Locator,
+        check_unused: bool,
+    ) {
         fn process_pending_diagnostics(
             key: Option<TextRange>,
             grouped_diagnostic: Option<&(TextRange, SuppressionDiagnostic)>,
@@ -493,9 +499,9 @@ impl Suppressions {
                     group.suppression,
                     &group.invalid_codes,
                     true,
-                    InvalidRuleCode {
-                        rule_code: group.invalid_codes.iter().join(", "),
-                        kind: InvalidRuleCodeKind::Suppression,
+                    UnknownRuleInSuppressionComment {
+                        rule: group.invalid_codes.iter().join(", "),
+                        kind: UnknownRuleCommentKind::Suppression,
                         whole_comment: group.suppression.codes().len() == group.invalid_codes.len(),
                     },
                 ) {
@@ -515,12 +521,12 @@ impl Suppressions {
                     &codes,
                     false,
                     UnusedSuppressionComment {
-                        codes: Some(UnusedCodes {
+                        rules: Some(UnusedRules {
                             disabled: &group.disabled_codes,
                             duplicated: &group.duplicated_codes,
                             unmatched: &group.unused_codes,
                         }),
-                        kind: UnusedNOQAKind::Suppression,
+                        kind: UnusedSuppressionKind::Suppression,
                     },
                 );
             }
@@ -548,13 +554,16 @@ impl Suppressions {
             let name_is_valid = is_human_readable_names_enabled(self.preview) && name_is_known;
 
             if !code_is_valid && !name_is_valid {
-                // InvalidRuleCode
+                // UnknownRuleInSuppressionComment
                 let (_key, group) = grouped_diagnostic
                     .get_or_insert_with(|| (key, SuppressionDiagnostic::new(suppression)));
                 group.invalid_codes.push(code_str);
                 group.has_stable_rule_name |= name_is_known;
             } else if !suppression.used.get() {
                 // UnusedSuppressionComment
+                if !check_unused {
+                    continue;
+                }
                 let Some(rule) = suppression.rule(self.preview) else {
                     continue; // "external" lint code, don't treat it as unused
                 };

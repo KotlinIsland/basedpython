@@ -1366,11 +1366,8 @@ def configure(factory: Factory, layers: list[int]):
     build = partial(build, bias=False)
     for units in layers:
         build = partial(build, units=units)
-    # TODO: should be `bytes | str | bytearray | int | Divergent`, and no cycle marker should reach
-    # a display at all. the loop's `build` keeps each factory twice, the partial bound before the
-    # loop and the one the loop wraps again, which display alike, and their cycle-recovery copies
-    # carry two distinct `Divergent` markers
-    reveal_type(build())  # revealed: bytes | str | bytearray | int | Divergent | Divergent
+    # TODO: no cycle marker should reach a display at all
+    reveal_type(build())  # revealed: bytes | str | bytearray | int | Divergent
 ```
 
 ### Repeated partial application at module scope

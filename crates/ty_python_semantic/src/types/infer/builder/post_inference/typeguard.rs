@@ -300,7 +300,7 @@ fn check_assertion_established<'db>(
     let index = semantic_index(db, program_file);
     let body_scope = overload.body_scope(db);
     let file_scope_id = body_scope.file_scope_id(db);
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
     let place_table = index.place_table(file_scope_id);
 
     let is_parameter = signature

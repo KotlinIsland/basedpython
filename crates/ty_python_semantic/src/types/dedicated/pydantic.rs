@@ -26,6 +26,7 @@ use crate::types::infer::{
 use crate::types::known_instance::FieldInstance;
 use crate::types::member::class_member;
 use crate::types::special_form::SpecialFormType;
+use crate::types::type_alias::PEP695TypeAliasType;
 use crate::types::{
     ClassBase, ClassLiteral, ClassType, DataclassTransformerParams, FunctionType, KnownClass,
     KnownFunction, KnownInstanceType, KnownUnion, MemberLookupPolicy, Parameter, Parameters,
@@ -437,7 +438,8 @@ fn field_expression_type<'db>(
 }
 
 #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
-fn type_alias_strictness<'db>(db: &'db dyn Db, definition: Definition<'db>) -> ConfigBoolean {
+fn type_alias_strictness<'db>(db: &'db dyn Db, alias: PEP695TypeAliasType<'db>) -> ConfigBoolean {
+    let definition = TypeAliasType::PEP695(alias).definition(db);
     let mut metadata = FieldMetadata::default();
     metadata.collect_from_annotation(db, definition, None);
     metadata.strict
@@ -457,9 +459,10 @@ pub(in crate::types) fn field_metadata<'db>(
     }
     metadata.collect_from_rhs_type(db, rhs_type);
     if metadata.strict.is_unspecified()
-        && let Type::TypeAlias(alias @ TypeAliasType::PEP695(_)) = declared_ty
+        && let Type::TypeAlias(TypeAliasType::PEP695(alias)) = declared_ty
     {
-        metadata.strict = type_alias_strictness(db, alias.definition(db));
+        // Strictness comes from the declaration and is shared by every specialization.
+        metadata.strict = type_alias_strictness(db, alias.unspecialized(db));
     }
     metadata
 }
@@ -638,7 +641,7 @@ pub(in crate::types) fn setattr_behavior(
     ty: Type<'_>,
     attribute: &str,
 ) -> Option<SetAttrBehavior> {
-    let (class, _) = ty
+    let class = ty
         .nominal_class(db, env)
         .and_then(|class| class.static_class_literal(db))?;
     let field_policy = CodeGeneratorKind::from_class(db, class.into())?;
@@ -680,7 +683,7 @@ pub(in crate::types) fn uses_base_model_setattr<'db>(
             continue;
         }
         let base_class = base.into_class()?;
-        let (base, _) = base_class.static_class_literal(db)?;
+        let base = base_class.static_class_literal(db)?;
         if base.is_known(db, KnownClass::PydanticBaseModel) {
             return Some(true);
         }
@@ -754,7 +757,6 @@ pub(in crate::types) fn extend_settings_constructor_parameters<'db>(
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.static_class_literal(db))
-        .map(|(base, _)| base)
         .find(|base| base.is_known(db, KnownClass::PydanticBaseSettings))
     else {
         return;
@@ -827,7 +829,7 @@ fn model_config<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> ModelCo
 
 fn inherited_model_config(db: &dyn Db, class: StaticClassLiteral<'_>) -> Option<ModelConfig> {
     for base in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some(base) = base.static_class_literal(db) else {
             return Some(ModelConfig::unknown());
         };
         if let Some(config) = own_model_config(db, base) {
@@ -1074,7 +1076,7 @@ pub(in crate::types) fn fields_with_raw_input_validators<'db>(
         if base.is_known(db, KnownClass::PydanticBaseModel) {
             break;
         }
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some(base) = base.static_class_literal(db) else {
             continue;
         };
         let body_scope = base.body_scope(db);
@@ -1352,7 +1354,7 @@ fn root_model_input_type<'db>(
 ) -> Option<Type<'db>> {
     let (class, specialization) = field_type
         .nominal_class(db, env)?
-        .static_class_literal(db)?;
+        .static_class_literal_and_specialization(db)?;
     if !is_root_model(db, class) {
         return None;
     }
@@ -1394,7 +1396,7 @@ fn model_input_type<'db>(
     env: &ProgramEnvironment<'db>,
     field_type: Type<'db>,
 ) -> Option<Type<'db>> {
-    let (class, _) = field_type
+    let class = field_type
         .nominal_class(db, env)?
         .static_class_literal(db)?;
     if !is_model(db, class) || is_root_model(db, class) {
@@ -1429,7 +1431,7 @@ fn instance_symbol<'db>(
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> Option<(KnownModule, &'db str, StaticClassLiteral<'db>)> {
-    let class = ty.nominal_class(db, env)?.class_literal(db).as_static()?;
+    let class = ty.nominal_class(db, env)?.static_class_literal(db)?;
     let module = file_to_module(db, class.program_file(db).resolver_file(db))?.known(db)?;
     Some((module, class.name(db).as_str(), class))
 }
@@ -1468,7 +1470,6 @@ fn model_init_behavior(db: &dyn Db, class: StaticClassLiteral<'_>) -> ModelInitB
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.static_class_literal(db))
-        .map(|(base, _)| base)
     {
         if base.is_known(db, KnownClass::PydanticBaseModel) {
             return ModelInitBehavior::BaseModel;
@@ -1555,7 +1556,7 @@ pub(in crate::types) fn report_discarded_extra_arguments<'db>(
     }
 
     let db = context.db();
-    let Some((class, _)) = class.static_class_literal(db) else {
+    let Some(class) = class.static_class_literal(db) else {
         return;
     };
     let Some(metadata) = CodeGeneratorKind::from_class(db, class.into())

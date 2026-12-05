@@ -24,7 +24,7 @@ pub fn symbol_detail(
 ) -> Option<String> {
     let module = parsed_module(db, file.python_file(db)).load(db);
     let source = source_text(db, file.file(db));
-    let stylist = Stylist::from_tokens(module.tokens(), source.as_str());
+    let stylist = Stylist::from_tokens(module.tokens(db), source.as_str());
     let mode = if file.file(db).source_type(db).is_basedpython() {
         Mode::BasedPython
     } else {

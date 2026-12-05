@@ -26,6 +26,7 @@ use crate::types::signatures::CallableSignature;
 use crate::types::visitor::any_over_type;
 use crate::types::{ClassLiteral, ClassType, FunctionType, KnownClass, Type};
 use ty_module_resolver::{KnownModule, file_to_module};
+use ty_python_core::semantic_index;
 
 /// The second argument of a shallow `isinstance` soundness check.
 ///
@@ -535,7 +536,8 @@ fn class_target<'db>(
     literal: ClassLiteral<'db>,
 ) -> Option<CheckTarget> {
     let name = literal.name(db);
-    match explicit_global_symbol(db, env.program_file_of(db, file), name).place {
+    match explicit_global_symbol(db, semantic_index(db, env.program_file_of(db, file)), name).place
+    {
         Place::Defined(defined) if defined.ty == Type::ClassLiteral(literal) => {
             Some(CheckTarget::Class(RuntimeSpelling::global(db, file, name)))
         }
@@ -559,7 +561,8 @@ fn builtin_target<'db>(
     file: File,
     name: &str,
 ) -> Option<CheckTarget> {
-    match explicit_global_symbol(db, env.program_file_of(db, file), name).place {
+    match explicit_global_symbol(db, semantic_index(db, env.program_file_of(db, file)), name).place
+    {
         Place::Undefined => Some(CheckTarget::Class(RuntimeSpelling::text(name))),
         Place::Defined(_) => None,
     }

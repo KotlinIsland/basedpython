@@ -14,7 +14,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{LazyCell, RefCell};
 
-use super::implicit_attributes::implicit_attribute_names;
+use super::implicit_attributes::{ClassMemberSources, implicit_attribute_names};
 use super::inferred_base::inferred_base_specialization;
 use crate::{
     Db, FxIndexMap, FxIndexSet, TypeQualifiers,
@@ -274,6 +274,14 @@ struct OwnClassFields<'db> {
     class_variables: Box<[Name]>,
 }
 
+/// Class-wide inputs shared by lookups of different names and specializations.
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct ClassNamespace<'db> {
+    sources: ClassMemberSources<'db>,
+    generator: Option<CodeGeneratorKind<'db>>,
+    may_have_slot_descriptors: bool,
+}
+
 #[salsa::tracked]
 impl<'db> StaticClassLiteral<'db> {
     pub(crate) fn known(self, db: &'db dyn Db) -> Option<KnownClass> {
@@ -386,13 +394,8 @@ impl<'db> StaticClassLiteral<'db> {
 
     /// Returns `true` if any class in this class's MRO (excluding `object`) defines an ordering
     /// method (`__lt__`, `__le__`, `__gt__`, `__ge__`). Used by `@total_ordering` validation.
-    pub(crate) fn has_ordering_method_in_mro(
-        self,
-        db: &'db dyn Db,
-        specialization: Option<Specialization<'db>>,
-    ) -> bool {
-        self.total_ordering_root_method(db, specialization)
-            .is_some()
+    pub(crate) fn has_ordering_method_in_mro(self, db: &'db dyn Db) -> bool {
+        self.total_ordering_root_method(db, None).is_some()
     }
 
     /// Returns the type of the ordering method used by `@total_ordering`, if any.
@@ -420,10 +423,7 @@ impl<'db> StaticClassLiteral<'db> {
                         }
                         let member = class_member(db, base_literal.body_scope(db), name);
                         if let Some(ty) = member.ignore_possibly_undefined() {
-                            let base_specialization = base_class
-                                .static_class_literal(db)
-                                .and_then(|(_, spec)| spec);
-                            return Some(ty.apply_optional_specialization(db, base_specialization));
+                            return Some(base_class.specialize_type(db, ty));
                         }
                     }
                     ClassLiteral::Dynamic(dynamic) => {
@@ -511,7 +511,7 @@ impl<'db> StaticClassLiteral<'db> {
         let class_def_node = scope.node(db).expect_class().node(&parsed);
         if let Some(type_params) = class_def_node.type_params.as_ref() {
             let index = semantic_index(db, program_file);
-            let definition = index.expect_single_definition(class_def_node);
+            let definition = index.expect_single_definition(db, class_def_node);
             return GenericContext::from_type_params(db, index, definition, type_params);
         }
         // a based-enum variant has no type params of its own but is conceptually
@@ -527,7 +527,7 @@ impl<'db> StaticClassLiteral<'db> {
                 .skip(1)
                 .find_map(|(_, ancestor_scope)| {
                     let class = ancestor_scope.node().as_class()?;
-                    let definition = index.expect_single_definition(class);
+                    let definition = index.expect_single_definition(db, class);
                     original_class_type(db, definition)?.as_static()
                 })
                 .and_then(|enum_literal| enum_literal.pep695_generic_context(db));
@@ -727,7 +727,7 @@ impl<'db> StaticClassLiteral<'db> {
     pub(crate) fn definition(self, db: &'db dyn Db) -> Definition<'db> {
         let body_scope = self.body_scope(db);
         let index = semantic_index(db, body_scope.program_file(db));
-        index.expect_single_definition(body_scope.node(db).expect_class())
+        index.expect_single_definition(db, body_scope.node(db).expect_class())
     }
 
     /// basedpython: the members this class's own body declares with a visibility
@@ -916,7 +916,7 @@ impl<'db> StaticClassLiteral<'db> {
             let class_stmt = class.node(db, &module);
 
             let class_definition =
-                semantic_index(db, program_file).expect_single_definition(class_stmt);
+                semantic_index(db, program_file).expect_single_definition(db, class_stmt);
             let mut bases = written_bases(db, class, class_stmt, class_definition);
 
             // django-stubs' mypy plugin reads a queryset or manager class whose generic base
@@ -955,7 +955,7 @@ impl<'db> StaticClassLiteral<'db> {
                     .skip(1)
                     .find_map(|(_, ancestor_scope)| {
                         let class = ancestor_scope.node().as_class()?;
-                        let definition = index.expect_single_definition(class);
+                        let definition = index.expect_single_definition(db, class);
                         original_class_type(db, definition)?.as_static()
                     })
                 {
@@ -1096,7 +1096,7 @@ impl<'db> StaticClassLiteral<'db> {
         }
 
         let class_definition =
-            semantic_index(db, self.program_file(db)).expect_single_definition(class_stmt);
+            semantic_index(db, self.program_file(db)).expect_single_definition(db, class_stmt);
 
         class_stmt
             .decorator_list
@@ -1133,7 +1133,7 @@ impl<'db> StaticClassLiteral<'db> {
         let module = parsed_module(db, python_file).load(db);
         let class_stmt = self.node(db, &module);
         let class_definition =
-            semantic_index(db, program_file).expect_single_definition(class_stmt);
+            semantic_index(db, program_file).expect_single_definition(db, class_stmt);
 
         class_stmt.decorator_list.iter().position(|decorator| {
             let decorator_callable = decorator
@@ -1208,6 +1208,33 @@ impl<'db> StaticClassLiteral<'db> {
         .map_err(Box::as_ref)
     }
 
+    /// Whether every generic ancestor takes a prefix of this class's type arguments
+    /// or a single fixed `Any`.
+    ///
+    /// Checking each direct base recursively suffices even in a diamond. C3 compares
+    /// class identities and keeps the leftmost path's specialization, so changing the
+    /// arguments cannot change which path supplies an ancestor.
+    #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false)]
+    pub(super) fn can_specialize_mro_by_prefix(self, db: &'db dyn Db) -> bool {
+        let Some(context) = self.generic_context(db) else {
+            return false;
+        };
+        self.explicit_bases(db).iter().all(|base| match *base {
+            Type::KnownInstance(
+                KnownInstanceType::SubscriptedGeneric(_)
+                | KnownInstanceType::SubscriptedProtocol(_),
+            ) => true,
+            Type::GenericAlias(base) => {
+                base.has_prefix_or_any_arguments(db, context)
+                    && base
+                        .origin(db)
+                        .as_static()
+                        .is_some_and(|origin| origin.can_specialize_mro_by_prefix(db))
+            }
+            _ => false,
+        })
+    }
+
     /// Resolve ancestors in MRO order without specializing a synthetic tuple base with its fields.
     fn try_class_metadata_ancestors(
         self,
@@ -1248,7 +1275,7 @@ impl<'db> StaticClassLiteral<'db> {
             .try_class_metadata_ancestors(db)
             .unwrap_or_else(StaticMroError::fallback_ancestors);
         let params = ancestors.iter().find_map(|base| {
-            let (literal, _) = base.into_class()?.static_class_literal(db)?;
+            let literal = base.into_class()?.static_class_literal(db)?;
             literal.dataclass_transformer_params(db)
         })?;
 
@@ -1297,16 +1324,10 @@ impl<'db> StaticClassLiteral<'db> {
     }
 
     /// Return `true` if `other` is present in this class's MRO.
-    pub(super) fn is_subclass_of(
-        self,
-        db: &'db dyn Db,
-        specialization: Option<Specialization<'db>>,
-        other: ClassType<'db>,
-    ) -> bool {
+    pub(super) fn is_subclass_of(self, db: &'db dyn Db, other: ClassType<'db>) -> bool {
         // `is_subclass_of` is checking the subtype relation, in which gradual types do not
         // participate, so we should not return `True` if we find `Any/Unknown` in the MRO.
-        self.iter_mro(db, specialization)
-            .contains(&ClassBase::Class(other))
+        self.iter_mro(db, None).contains(&ClassBase::Class(other))
     }
 
     /// Return whether this class defines its own non-default `__getattribute__`.
@@ -1344,7 +1365,7 @@ impl<'db> StaticClassLiteral<'db> {
 
         metaclass.iter_mro(db).any(|base| match base {
             ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => true,
-            ClassBase::Class(base) => base.static_class_literal(db).is_none_or(|(base, _)| {
+            ClassBase::Class(base) => base.static_class_literal(db).is_none_or(|base| {
                 implicit_attribute_names(db, base.body_scope(db))
                     .binary_search(&Name::new_static("__getattribute__"))
                     .is_ok()
@@ -1355,6 +1376,24 @@ impl<'db> StaticClassLiteral<'db> {
 
     /// Return the properties shared by all instances of this class.
     pub(super) fn instance_flags(self, db: &'db dyn Db) -> ClassInstanceFlags {
+        let header = self.header(db);
+        let mut flags = self.classification_flags(db, header);
+        if header.known.is_some() || !header.has_explicit_bases {
+            flags.set(
+                ClassInstanceFlags::HAS_CUSTOM_GETATTRIBUTE,
+                self.has_own_custom_getattribute(db),
+            );
+        }
+        flags
+    }
+
+    /// Look up `TypedDict` and explicit `Any` ancestry together. For a known class or a
+    /// class without bases, neither property requires resolving its own `__getattribute__`.
+    pub(in crate::types) fn classification_flags(
+        self,
+        db: &'db dyn Db,
+        header: StaticClassHeader<'db>,
+    ) -> ClassInstanceFlags {
         #[salsa::tracked(
             returns(copy),
             cycle_initial=|_, _, _, _| ClassInstanceFlags::empty(),
@@ -1378,7 +1417,7 @@ impl<'db> StaticClassLiteral<'db> {
                     ClassBase::Class(class)
                         if class
                             .static_class_literal(db)
-                            .is_none_or(|(class, _)| class.has_own_custom_getattribute(db)) =>
+                            .is_none_or(|class| class.has_own_custom_getattribute(db)) =>
                     {
                         flags.insert(ClassInstanceFlags::HAS_CUSTOM_GETATTRIBUTE);
                     }
@@ -1388,23 +1427,11 @@ impl<'db> StaticClassLiteral<'db> {
             flags
         }
 
-        let mut flags = if let Some(known) = self.known(db) {
-            if known.is_typed_dict_subclass() {
-                ClassInstanceFlags::TYPED_DICT
-            } else {
-                ClassInstanceFlags::empty()
-            }
-        } else if self.has_explicit_bases(db) {
-            return instance_flags_inner(db, self);
-        } else {
-            ClassInstanceFlags::empty()
-        };
-
-        flags.set(
-            ClassInstanceFlags::HAS_CUSTOM_GETATTRIBUTE,
-            self.has_own_custom_getattribute(db),
-        );
-        flags
+        match header.known {
+            Some(known) if known.is_typed_dict_subclass() => ClassInstanceFlags::TYPED_DICT,
+            None if header.has_explicit_bases => instance_flags_inner(db, self),
+            _ => ClassInstanceFlags::empty(),
+        }
     }
 
     /// Return the module defining the `TypedDict` base of this class.
@@ -1417,14 +1444,8 @@ impl<'db> StaticClassLiteral<'db> {
     /// Return `true` if this class constitutes a typed dict specification (inherits from
     /// `typing.TypedDict` or `typing_extensions.TypedDict`, either directly or indirectly).
     pub fn is_typed_dict(self, db: &'db dyn Db) -> bool {
-        if let Some(known) = self.known(db) {
-            return known.is_typed_dict_subclass();
-        }
-
-        self.has_explicit_bases(db)
-            && self
-                .instance_flags(db)
-                .contains(ClassInstanceFlags::TYPED_DICT)
+        self.classification_flags(db, self.header(db))
+            .contains(ClassInstanceFlags::TYPED_DICT)
     }
 
     /// Return `true` if this class is, or inherits from, a `NamedTuple` (inherits from
@@ -1570,7 +1591,7 @@ impl<'db> StaticClassLiteral<'db> {
                 base.into_class().and_then(|class| {
                     class
                         .static_class_literal(db)
-                        .and_then(|(lit, _)| lit.dataclass_transformer_params(db))
+                        .and_then(|lit| lit.dataclass_transformer_params(db))
                 })
             })
         })
@@ -1773,7 +1794,7 @@ impl<'db> StaticClassLiteral<'db> {
 
             let transform_info = candidate
                 .metaclass
-                .static_class_literal(db)
+                .static_class_literal_and_specialization(db)
                 .and_then(|(metaclass_literal, specialization)| {
                     metaclass_literal.inherited_dataclass_transformer_params(db, specialization)
                 })
@@ -1927,6 +1948,45 @@ impl<'db> StaticClassLiteral<'db> {
         member
     }
 
+    /// Collects the namespace and generated-member sources for a class lookup.
+    #[salsa::tracked(
+        returns(ref),
+        cycle_initial=|db, _, _, class: StaticClassLiteral<'db>| ClassNamespace {
+            sources: class.member_sources(db).clone(),
+            generator: None,
+            may_have_slot_descriptors: true,
+        },
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn class_namespace(self, db: &'db dyn Db) -> ClassNamespace<'db> {
+        let generator = CodeGeneratorKind::from_static_class(db, self);
+        // Both explicit and generated slot names can depend on members of this class.
+        // Defer resolving them until we check for a descriptor.
+        let may_have_slot_descriptors = generator.is_some() || self.has_explicit_slots(db);
+        ClassNamespace {
+            sources: self.member_sources(db).clone(),
+            generator,
+            may_have_slot_descriptors,
+        }
+    }
+
+    /// Whether `FactoryMetaClass` removes this nested class before creating the factory.
+    /// Assignments in methods can still introduce attributes with the same name.
+    fn is_factory_configuration_class(
+        self,
+        db: &'db dyn Db,
+        name: &str,
+        qualifiers: TypeQualifiers,
+    ) -> bool {
+        qualifiers.contains(TypeQualifiers::NESTED_CLASS)
+            && matches!(name, "Meta" | "Params")
+            && self.metaclass(db).to_class_type(db).is_some_and(|meta| {
+                meta.iter_mro(db)
+                    .filter_map(ClassBase::into_class)
+                    .any(|base| base.is_known(db, KnownClass::FactoryMetaClass))
+            })
+    }
+
     /// Returns the inferred type of the class member named `name`. Only bound members
     /// or those marked as `ClassVars` are considered.
     ///
@@ -1963,7 +2023,15 @@ impl<'db> StaticClassLiteral<'db> {
             }
         }
 
-        let code_generator = CodeGeneratorKind::from_static_class(db, self);
+        let namespace = self.class_namespace(db);
+        let code_generator = namespace.generator;
+        if name == "__attrs_attrs__"
+            && let Some(ty) = attrs::field_metadata_type(db, env, self)
+        {
+            return Member {
+                inner: Place::declared(ty).with_qualifiers(TypeQualifiers::CLASS_VAR),
+            };
+        }
         if code_generator.is_some_and(CodeGeneratorKind::is_dataclass_like) {
             if name == "__dataclass_fields__" {
                 // Make this class look like a subclass of the `DataClassInstance` protocol
@@ -2003,7 +2071,7 @@ impl<'db> StaticClassLiteral<'db> {
             }
         }
 
-        let sources = self.member_sources(db);
+        let sources = &namespace.sources;
         let symbol = sources.table.symbol_id(name);
         let member = class_member_with_symbol(db, sources.scope, symbol).map_type(|ty| {
             let ty = ty.freshen_member_for_owner_specialization(db, env, specialization);
@@ -2037,7 +2105,7 @@ impl<'db> StaticClassLiteral<'db> {
             }
         });
 
-        if self.has_own_slot_descriptor(db, name) {
+        if namespace.may_have_slot_descriptors && self.has_own_slot_descriptor(db, name) {
             return Member::definitely_declared(self.own_slot_descriptor(
                 db,
                 env,
@@ -2083,6 +2151,10 @@ impl<'db> StaticClassLiteral<'db> {
                     .inner
                     .or_fall_back_to(db, env, || Place::declared(hash).into()),
             };
+        }
+
+        if self.is_factory_configuration_class(db, name, member.qualifiers()) {
+            return sources.implicit_attribute(db, name, MethodDecorator::ClassMethod);
         }
 
         // For dataclass-like classes, `KW_ONLY` sentinel fields are not real
@@ -2218,13 +2290,34 @@ impl<'db> StaticClassLiteral<'db> {
         inherited_generic_context: Option<GenericContext<'db>>,
         name: &str,
     ) -> Option<Type<'db>> {
-        self.own_generated_member(
+        self.own_synthesized_member_with_generator(
             db,
             env,
             specialization,
             inherited_generic_context,
             name,
             || CodeGeneratorKind::from_static_class(db, self),
+        )
+    }
+
+    /// Look up synthesized members while allowing the caller to reuse the generator
+    /// classification when it checks many names on this class.
+    fn own_synthesized_member_with_generator(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        specialization: Option<Specialization<'db>>,
+        inherited_generic_context: Option<GenericContext<'db>>,
+        name: &str,
+        code_generator: impl FnOnce() -> Option<CodeGeneratorKind<'db>>,
+    ) -> Option<Type<'db>> {
+        self.own_generated_member(
+            db,
+            env,
+            specialization,
+            inherited_generic_context,
+            name,
+            code_generator,
         )
         .or_else(|| {
             self.implicit_hash(db, env, name)?
@@ -2280,13 +2373,12 @@ impl<'db> StaticClassLiteral<'db> {
                 .iter_mro(db, specialization)
                 .filter_map(ClassBase::into_class)
                 .filter_map(|class| class.static_class_literal(db))
-                .filter(|(class, _)| !class.is_known(db, KnownClass::Object))
-                .any(|(class, _)| {
+                .filter(|class| !class.is_known(db, KnownClass::Object))
+                .any(|class| {
                     class_member(db, class.body_scope(db), name)
                         .ignore_possibly_undefined()
                         .is_some()
                 })
-            && self.has_ordering_method_in_mro(db, specialization)
             && let Some(root_method_ty) = self.total_ordering_root_method(db, specialization)
             && let Some(callables) = root_method_ty.try_upcast_to_callable(db, env)
         {
@@ -2361,7 +2453,7 @@ impl<'db> StaticClassLiteral<'db> {
                 pydantic::fields_with_raw_input_validators(db, self, names)
             });
             for (field_name, field) in fields {
-                let (init, mut default_ty, kw_only, alias, converter, strict) = match &field.kind {
+                let (init, mut default_ty, kw_only, alias, input_ty, strict) = match &field.kind {
                     FieldKind::NamedTuple { default_ty } => (
                         true,
                         *default_ty,
@@ -2375,14 +2467,14 @@ impl<'db> StaticClassLiteral<'db> {
                         default_ty,
                         kw_only,
                         alias,
-                        converter,
+                        converter_input_ty,
                         ..
                     } => (
                         *init,
                         *default_ty,
                         *kw_only,
                         alias.as_ref(),
-                        *converter,
+                        *converter_input_ty,
                         pydantic::ConfigBoolean::Unspecified,
                     ),
                     FieldKind::Pydantic {
@@ -2440,8 +2532,8 @@ impl<'db> StaticClassLiteral<'db> {
                     // possible attributes, they also have a (callable) `__set__` method. The
                     // problem is that we can't determine the type of the value parameter this way.
                     // Instead, we want to use the dynamic type itself in this case, so we skip the
-                    // special descriptor handling.
-                    if !dunder_set.is_dynamic() {
+                    // special descriptor handling. The same reasoning applies to `Never` as well.
+                    if !dunder_set.is_dynamic() && !dunder_set.is_never() {
                         // This type of this attribute is a data descriptor. Instead of overwriting the
                         // descriptor attribute, data-classes will (implicitly) call the `__set__` method
                         // of the descriptor. This means that the synthesized `__init__` parameter for
@@ -2482,7 +2574,7 @@ impl<'db> StaticClassLiteral<'db> {
                     }
                 }
 
-                if let Some((converter_input_ty, _)) = converter {
+                if let Some(converter_input_ty) = input_ty {
                     field_ty = converter_input_ty;
                 }
 
@@ -2649,6 +2741,14 @@ impl<'db> StaticClassLiteral<'db> {
                 .any(|base| matches!(base, ClassBase::Any | ClassBase::Dynamic(_)))
         };
 
+        let init_signature = || {
+            // The receiver must not consume keyword arguments for fields named `self`.
+            let self_parameter = Parameter::positional_only(Some(Name::new_static("self")))
+                // TODO: could be `Self`.
+                .with_annotated_type(*instance_ty);
+            signature_from_fields(vec![self_parameter], Type::none(db, env))
+        };
+
         match (field_policy, name) {
             (field_policy, "__init__")
                 if field_policy.synthesizes_constructor_signature_from_fields(db, self) =>
@@ -2668,11 +2768,13 @@ impl<'db> StaticClassLiteral<'db> {
                     return None;
                 }
 
-                // The receiver must not consume keyword arguments for fields named `self`.
-                let self_parameter = Parameter::positional_only(Some(Name::new_static("self")))
-                    // TODO: could be `Self`.
-                    .with_annotated_type(*instance_ty);
-                signature_from_fields(vec![self_parameter], Type::none(db, env))
+                init_signature()
+            }
+            (CodeGeneratorKind::DataclassLike(_), "__attrs_init__")
+                if attrs::is_attrs_class(db, self)
+                    && !self.has_dataclass_param(db, field_policy, DataclassFlags::INIT) =>
+            {
+                init_signature()
             }
             (CodeGeneratorKind::Django, name) => {
                 // dunder lookups happen while inferring the very definitions the
@@ -2973,7 +3075,7 @@ impl<'db> StaticClassLiteral<'db> {
         self.iter_mro(db, specialization)
             .skip(1)
             .filter_map(ClassBase::into_class)
-            .filter_map(|class| class.static_class_literal(db))
+            .filter_map(|class| class.static_class_literal_and_specialization(db))
             .find_map(|(class, _)| {
                 if class_member(db, class.body_scope(db), "__setattr__")
                     .ignore_possibly_undefined()
@@ -3099,7 +3201,7 @@ impl<'db> StaticClassLiteral<'db> {
         ancestors.iter().any(|base| match base {
             ClassBase::Class(class) => class
                 .static_class_literal(db)
-                .is_some_and(|(literal, _)| literal.is_frozen_dataclass(db) == Some(true)),
+                .is_some_and(|literal| literal.is_frozen_dataclass(db) == Some(true)),
             ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => true,
             ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => false,
         })
@@ -3123,7 +3225,8 @@ impl<'db> StaticClassLiteral<'db> {
             let Some(base_class_type) = base.into_class() else {
                 break;
             };
-            let Some((base_class, base_specialization)) = base_class_type.static_class_literal(db)
+            let Some((base_class, base_specialization)) =
+                base_class_type.static_class_literal_and_specialization(db)
             else {
                 break;
             };
@@ -3255,7 +3358,9 @@ impl<'db> StaticClassLiteral<'db> {
             .filter_map(|superclass| {
                 let class = superclass.into_class()?;
 
-                if let Some((class_literal, specialization)) = class.static_class_literal(db) {
+                if let Some((class_literal, specialization)) =
+                    class.static_class_literal_and_specialization(db)
+                {
                     // Pydantic collects annotated attributes from every class in the model's MRO,
                     // including ordinary classes that are not themselves Pydantic models.
                     // SQLAlchemy does the same for its declarative mixins — ordinary classes
@@ -3481,6 +3586,7 @@ impl<'db> StaticClassLiteral<'db> {
         let is_attrs = attrs::is_attrs_class(db, self);
         let mut kw_only_sentinel_field_seen = false;
         let mut field_declarations = Vec::new();
+        let mut field_decorators = attrs::FieldDecorators::default();
 
         for (symbol_id, declarations) in use_def.all_end_of_scope_symbol_declarations() {
             // Here, we exclude all declarations that are not annotated assignments. We need this because
@@ -3491,6 +3597,9 @@ impl<'db> StaticClassLiteral<'db> {
             // query, or to the `symbol_from_declarations` call below. Doing so would potentially require
             // us to generate a union of `__init__` methods.
             if !declarations.clone().contains_only_annotated_assignments(db) {
+                if is_attrs {
+                    field_decorators.collect(db, declarations);
+                }
                 continue;
             }
 
@@ -3556,7 +3665,7 @@ impl<'db> StaticClassLiteral<'db> {
                 let mut init = true;
                 let mut kw_only = None;
                 let mut alias = None;
-                let mut converter = None;
+                let mut converter_input_ty = None;
                 let mut strict = pydantic::ConfigBoolean::Unspecified;
                 let mut frozen = false;
                 if field_policy.is_pydantic() {
@@ -3590,13 +3699,25 @@ impl<'db> StaticClassLiteral<'db> {
                         init = field.init(db);
                         kw_only = field.kw_only(db);
                         alias.clone_from(field.alias(db));
-                        converter = field.converter(db);
+                        converter_input_ty = field.converter(db).map(|(input, _)| input);
                         strict = field.strict(db);
                         frozen = field.frozen(db).is_enabled();
                         // an `Annotated`-only specifier carries the default the
                         // assignment position would otherwise supply
                         if default_ty.is_none() {
                             default_ty = field.default_type(db);
+                        }
+                        if field.kind(db).is_attrs() {
+                            let place = symbol_id.into();
+                            if field_decorators.has_default(place) {
+                                default_ty.get_or_insert(Type::unknown());
+                            }
+                            // An explicit `converter=` runs before any decorated converters.
+                            converter_input_ty = converter_input_ty.or_else(|| {
+                                field_decorators
+                                    .converter_input_type(db, place)
+                                    .map(|ty| ty.apply_optional_specialization(db, specialization))
+                            });
                         }
                     } else if field_policy.is_dataclass_like()
                         && result.is_qualifier_only()
@@ -3627,7 +3748,7 @@ impl<'db> StaticClassLiteral<'db> {
                         init,
                         kw_only,
                         alias,
-                        converter,
+                        converter_input_ty,
                     },
                     CodeGeneratorKind::Pydantic(_) => FieldKind::Pydantic {
                         default_ty,
@@ -4002,6 +4123,10 @@ impl<'db> StaticClassLiteral<'db> {
                         }),
                     qualifiers,
                 } => {
+                    if self.is_factory_configuration_class(db, name, qualifiers) {
+                        return sources.implicit_attribute(db, name, MethodDecorator::None);
+                    }
+
                     // For the purpose of finding instance attributes, ignore `ClassVar`
                     // declarations:
                     if qualifiers.contains(TypeQualifiers::CLASS_VAR) {
@@ -4193,8 +4318,9 @@ impl<'db> StaticClassLiteral<'db> {
         )
     }
 
-    /// Returns the converter's input type (i.e., the type of its first positional parameter) for a
-    /// dataclass field, if the field has a converter function specified.
+    /// Returns the converter's input type, i.e. the type of its value parameter (typically the
+    /// first positional parameter), for a dataclass field, if the field has a converter function
+    /// specified.
     pub(super) fn converter_input_type_for_field(
         self,
         db: &'db dyn Db,
@@ -4207,8 +4333,11 @@ impl<'db> StaticClassLiteral<'db> {
         };
         let fields = self.fields(db, None, field_policy);
         let field = fields.get(name)?;
-        if let FieldKind::Dataclass { converter, .. } = field.kind {
-            converter.map(|(input_ty, _)| input_ty)
+        if let FieldKind::Dataclass {
+            converter_input_ty, ..
+        } = field.kind
+        {
+            converter_input_ty
         } else {
             None
         }
@@ -4253,7 +4382,9 @@ impl<'db> StaticClassLiteral<'db> {
                         continue;
                     };
                     if !classes_on_stack.insert(explicit_base_class_literal) {
-                        return true;
+                        // Another base can still lead back to the starting class.
+                        result = true;
+                        continue;
                     }
 
                     if visited_classes.insert(explicit_base_class_literal) {
@@ -4623,7 +4754,7 @@ impl<'db> StaticClassLiteral<'db> {
         let init_name: &Name = &"__init__".into();
         let new_name: &Name = &"__new__".into();
 
-        let use_def_map = index.use_def_map(class_body_scope.file_scope_id(db));
+        let use_def_map = index.use_def_map(db, class_body_scope.file_scope_id(db));
         let table = place_table(db, class_body_scope);
         // A declaration in a stub also creates a binding with no qualifiers. Resolve
         // both together so `value: Final[T]` is not also treated as a mutable `T`.
@@ -4707,6 +4838,9 @@ impl<'db> StaticClassLiteral<'db> {
                         // We don't allow mutation of methods or properties
                         || ty.is_function_literal()
                         || ty.is_property_instance()
+                        // a `type` statement's alias takes only another `TypeAliasType`, whatever
+                        // the class's type arguments, so it is only ever read through them
+                        || matches!(ty, Type::KnownInstance(KnownInstanceType::TypeAliasType(_)))
                         // Underscore-prefixed attributes are assumed not to be externally mutated
                         // (this covers dunders too, which `is_private` deliberately does not)
                         || name.starts_with('_')
@@ -4836,7 +4970,7 @@ pub(crate) fn based_enum_variant_union<'db>(
                     )));
                 }
             } else {
-                let definition = index.expect_single_definition(variant);
+                let definition = index.expect_single_definition(db, variant);
                 // use the *identity* specialization (`W[T@Enum]`) rather than the
                 // default (`W[Unknown]`) so that subscripting the enum
                 // (`Enum[int]`) can substitute the type argument into the variant;
@@ -4876,7 +5010,7 @@ pub(crate) fn based_enum_of_variant<'db>(
         .skip(1)
         .find_map(|(_, ancestor_scope)| {
             let class = ancestor_scope.node().as_class()?;
-            let definition = index.expect_single_definition(class);
+            let definition = index.expect_single_definition(db, class);
             original_class_type(db, definition)?.as_static()
         })
 }
@@ -4964,7 +5098,7 @@ fn sealed_subclass_statements<'db>(
             continue;
         };
         let Some(ClassLiteral::Static(class)) =
-            original_class_type(db, index.expect_single_definition(class_stmt))
+            original_class_type(db, index.expect_single_definition(db, class_stmt))
         else {
             continue;
         };
@@ -5023,7 +5157,7 @@ pub(crate) fn based_enum_unit_variant_class<'db>(
         if !variant.has_synthetic_marker(VARIANT_UNIT_MARKER) || variant.name.id != name {
             return None;
         }
-        binding_type(db, index.expect_single_definition(variant)).as_class_literal()
+        binding_type(db, index.expect_single_definition(db, variant)).as_class_literal()
     })
 }
 

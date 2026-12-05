@@ -80,7 +80,7 @@ use ruff_db::{
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::name::Name;
 use ruff_python_edits::unwrapped_call_argument;
-use ty_module_resolver::{ImportingFile, ModuleName, resolve_module};
+use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::{
     Truthiness,
     definition::{Definition, DefinitionKind},
@@ -246,7 +246,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // a trailing lambda block's `it`, when its callback passes none — and
             // then has no definition to infer.
             for parameter in parameters {
-                if self.index.try_definition(parameter).is_some() {
+                if self.index.try_definition(db, parameter).is_some() {
                     self.infer_definition(parameter);
                 }
             }
@@ -323,7 +323,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             &self.context,
             function,
             self.scope(),
-            self.index.expect_single_definition(function),
+            self.index.expect_single_definition(db, function),
             |expr| self.try_expression_type(expr).unwrap_or_else(Type::unknown),
             |call| self.call_solution(call),
         );
@@ -333,7 +333,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if function.raises.is_some() && self.is_basedpython_file() {
             let db = self.db();
             let function_ty =
-                crate::types::binding_type(db, self.index.expect_single_definition(function));
+                crate::types::binding_type(db, self.index.expect_single_definition(db, function));
             if let Some(target) = crate::types::exceptions::declared_raises_runtime_target(
                 db,
                 self.program_environment(),
@@ -451,6 +451,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         );
 
         if let Some(returns_range) = inherited_return_range {
+            // An implicit return already satisfies a literal None annotation, regardless
+            // of whether control flow reaches the end of the function.
+            let accepts_implicit_return = function
+                .returns
+                .as_deref()
+                .is_some_and(ast::Expr::is_none_literal_expr);
+            if accepts_implicit_return
+                && self.return_types_and_ranges.is_empty()
+                && !scope.is_generator_function(self.index)
+            {
+                return;
+            }
+
             let has_empty_body = self.return_types_and_ranges.is_empty()
                 && function_body_kind(db, env, function, |expr| self.expression_type(expr))
                     == FunctionBodyKind::Stub;
@@ -518,14 +531,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // annotation already accepts the value, the parameter types are unnecessary.
             let accepts = |ty: Type<'db>, relation| {
                 let builder = ConstraintSetBuilder::new();
-                let check = |target| {
-                    ty.has_relation_to(db, env, target, &builder, TypeVarSet::None, relation)
-                };
+                let build = builder.unlimited();
+                let check =
+                    |target| ty.has_relation_to(db, env, target, build, TypeVarSet::None, relation);
                 let lexical = check(*lexical);
                 lexical.is_trivially_always_satisfied()
-                    || check(public)
-                        .or(db, &builder, || lexical)
-                        .is_always_satisfied(db, env, TypeVarSet::None)
+                    || check(public).or(db, build, || lexical).is_always_satisfied(
+                        db,
+                        env,
+                        TypeVarSet::None,
+                    )
             };
 
             let scope_id = self.index.node_scope(NodeWithScopeRef::Function(function));
@@ -596,8 +611,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         }
                     }
 
-                    if is_end_of_scope_reachable(db, self.scope())
-                        && !Type::none(db, env).is_assignable_to(db, env, expected_return_ty)
+                    // We already know the generator's return type. If it accepts None,
+                    // there's no need to analyze control flow to check for an implicit return.
+                    if !Type::none(db, env).is_assignable_to(db, env, expected_return_ty)
+                        && is_end_of_scope_reachable(db, self.scope())
                     {
                         let no_return = self.return_types_and_ranges.is_empty();
                         report_implicit_return_type(
@@ -708,7 +725,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             }
 
-            if is_end_of_scope_reachable(db, self.scope())
+            if !accepts_implicit_return
+                && is_end_of_scope_reachable(db, self.scope())
                 && !Type::none(db, env).is_assignable_to(db, env, public)
             {
                 let no_return = self.return_types_and_ranges.is_empty();
@@ -937,7 +955,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     scope_id.to_scope_id(db, self.program_file()),
                     function,
                     scope_id.is_generator_function(self.index),
-                    self.index.use_def_map(scope_id),
+                    self.index.use_def_map(db, scope_id),
                     |expr| self.expression_type(expr),
                 )
             });
@@ -1822,7 +1840,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     pub(super) fn infer_function_type_params(&mut self, function: &ast::StmtFunctionDef) {
-        let binding_context = self.index.expect_single_definition(function);
+        let binding_context = self.index.expect_single_definition(self.db(), function);
         let previous_typevar_binding_context =
             self.typevar_binding_context.replace(binding_context);
         self.infer_function_signature_annotations(function, binding_context);
@@ -2127,9 +2145,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// `self.infer_expression` or store any expression types here, we just query for the types of
     /// the expressions from their respective scopes.
     ///
-    /// It is safe (non-cycle-causing) to query the annotation type via `file_expression_type`
-    /// here, because an outer scope can't depend on a definition from an inner scope, so we
-    /// shouldn't be in-process of inferring the outer scope here.
+    /// Read annotations and defaults from the queries that infer the function signature.
+    /// Asking for the whole enclosing scope here can pull unrelated definitions into
+    /// the dependency graph, even when only one method of an imported class is used.
     pub(super) fn infer_parameter_definition(
         &mut self,
         parameter_with_default: &'ast ast::ParameterWithDefault,
@@ -2147,16 +2165,29 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // basedpython: a stub body records no binding for its parameters, but a default is still
         // checked against the declaration the index holds for it
         let parameter_definition =
-            definition.or_else(|| self.index.try_definition(parameter_with_default));
+            definition.or_else(|| self.index.try_definition(db, parameter_with_default));
 
+        let function = LazyCell::new(|| {
+            self.current_function_definition()
+                .expect("parameter in a function body scope")
+        });
+        let function_definition =
+            LazyCell::new(|| self.index.expect_single_definition(db, *function));
+        let default_type = |expr: &ast::Expr| {
+            infer_function_default_types(db, *function_definition).expression_type(expr)
+        };
         let default_expr = default.as_ref();
         if let Some(annotation) = parameter.annotation.as_ref() {
+            let declared_ty = if function.type_params.is_some() {
+                // PEP 695 annotations belong to the type parameter scope.
+                self.file_expression_type(annotation)
+            } else {
+                infer_deferred_types(db, *function_definition).expression_type(annotation)
+            }
             // `Overlapping[Key]` is a call-binder-only marker; inside the body the
             // parameter is seen as `Key`'s upper bound so it can never be written
             // back into `Key`-typed covariant storage
-            let declared_ty = self
-                .file_expression_type(annotation)
-                .erase_overlapping(db, env);
+            .erase_overlapping(db, env);
 
             // P.args and P.kwargs are only valid as annotations on *args and **kwargs,
             // not on regular parameters. basedpython has no source spelling for them at all,
@@ -2183,7 +2214,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             if let Some(default_expr) = default_expr {
                 let default_expr = default_expr.as_ref();
-                let default_ty = self.file_expression_type(default_expr);
+                let default_ty = default_type(default_expr);
 
                 report_bool_as_int(&self.context, default_expr, default_ty, declared_ty);
 
@@ -2265,7 +2296,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // rebuilt here so that the body and its call sites cannot disagree
             let hole = self.inferred_parameter_hole(parameter);
             let ty = if let Some(default_expr) = default_expr {
-                let default_ty = self.file_expression_type(default_expr);
+                let default_ty = default_type(default_expr);
                 if let Some(base) = inherited {
                     if default_ty.is_assignable_to(db, env, base) {
                         base
@@ -2653,39 +2684,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();
-        let file = self.program_file();
+        let scope = self.scope().file_scope_id(db);
+        let function = self.index.scope(scope).node().as_function()?;
+        let function_node = function.node(self.module());
 
-        let function_scope_id = self.scope();
-        let function_scope = function_scope_id.scope(db);
-        let function = function_scope.node().as_function()?;
-
-        let parent_file_scope_id = function_scope.parent()?;
-        let mut parent_scope_id = parent_file_scope_id.to_scope_id(db, file);
-
-        // Skip type parameter scopes, if the method itself is generic.
-        if parent_scope_id.is_annotation(db) {
-            let parent_scope = parent_scope_id.scope(db);
-            parent_scope_id = parent_scope.parent()?.to_scope_id(db, file);
-        }
-
-        // Return early if this is not a method inside a class.
-        let class = parent_scope_id.scope(db).node().as_class()?;
-
-        let method_definition = self.index.expect_single_definition(function);
-        let DefinitionKind::Function(function_definition) = method_definition.kind(db) else {
-            return None;
-        };
-
-        if function_definition
-            .node(self.module())
+        if function_node
             .parameters
-            .index(parameter.name())
-            .is_none_or(|index| index != 0)
+            .iter_non_variadic_params()
+            .next()
+            .is_none_or(|first| first.parameter.name() != parameter.name())
         {
             return None;
         }
 
-        let function_node = function_definition.node(self.module());
+        let class_definition = self.index.class_definition_of_method(db, scope)?;
+        let method_definition = self.index.expect_single_definition(db, function);
         let function_name = &function_node.name;
 
         let mut is_classmethod = is_implicit_classmethod(function_name);
@@ -2710,8 +2723,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 );
             }
         }
-
-        let class_definition = self.index.expect_single_definition(class);
         let class_literal = original_class_type(db, class_definition)?;
 
         // basedpython: an extension of something that is not a class extends nothing, and
@@ -3246,7 +3257,7 @@ impl KnownFunction {
                                 call_expression,
                                 value,
                                 covering.parent(),
-                                builder.module().tokens(),
+                                builder.module().tokens(db),
                                 &source,
                             );
                             diagnostic.help("Remove the redundant `cast`");
@@ -3587,11 +3598,9 @@ impl KnownFunction {
                 let Some(module_name) = ModuleName::new(module_name) else {
                     return;
                 };
-                let importing_file = ImportingFile::File(
-                    builder.file(),
-                    builder.program_environment().resolver_environment(db),
-                );
-                let Some(module) = resolve_module(db, importing_file, &module_name) else {
+                let Some(module) =
+                    resolve_module(db, builder.context.importing_file(), &module_name)
+                else {
                     return;
                 };
 

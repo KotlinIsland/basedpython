@@ -237,7 +237,7 @@ pub(crate) fn operand_exits<'db>(
     returns.visit_body(&node.body);
     let body_scope = implementation.body_scope(db);
     let file_scope_id = body_scope.file_scope_id(db);
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
     let inference = infer_scope_types(db, body_scope, TypeContext::default());
 
     // the value a `return` is written with, where it has one
@@ -433,7 +433,7 @@ pub(crate) fn is_protocol_member<'db>(
         return false;
     };
     let module = parsed_module(db, program_file.python_file(db)).load(db);
-    let class_definition = index.expect_single_definition(class.node(&module));
+    let class_definition = index.expect_single_definition(db, class.node(&module));
     matches!(
         binding_type(db, class_definition),
         Type::ClassLiteral(class) if class.is_protocol(db)

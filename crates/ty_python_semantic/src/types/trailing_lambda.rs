@@ -141,7 +141,7 @@ fn block_call_specialization<'db>(
             &[],
         ) {
         Ok(bindings) => bindings,
-        Err(error) => *error.into_bindings(),
+        Err(error) => error.into_bindings(),
     };
     let [binding] = bindings.single_element()?.overloads() else {
         return None;

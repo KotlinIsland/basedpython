@@ -386,7 +386,7 @@ mod tests {
             .rev()
             .find_map(|stmt| stmt.as_function_def_stmt())
             .expect("source should define a function");
-        let definition = index.expect_single_definition(function_node);
+        let definition = index.expect_single_definition(&db, function_node);
         let function = infer_definition_types(&db, definition)
             .function_type(definition)
             .expect("function definition should infer a function type");
@@ -416,7 +416,7 @@ mod tests {
             .rev()
             .find_map(|stmt| stmt.as_function_def_stmt())
             .expect("class should define a method");
-        let definition = index.expect_single_definition(method);
+        let definition = index.expect_single_definition(&db, method);
         let function = infer_definition_types(&db, definition)
             .function_type(definition)
             .expect("method definition should infer a function type");

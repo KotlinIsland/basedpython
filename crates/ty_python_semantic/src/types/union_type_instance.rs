@@ -414,7 +414,7 @@ impl<'db> UnionTypeInstance<'db> {
                     let to_class_literal = |ty: Type<'db>| {
                         ty.as_nominal_instance()
                             .and_then(|instance| instance.class(db, env).static_class_literal(db))
-                            .map(|(lit, _)| Type::ClassLiteral(lit.into()))
+                            .map(|lit| Type::ClassLiteral(lit.into()))
                             .unwrap_or_else(Type::unknown)
                     };
                     match ty {

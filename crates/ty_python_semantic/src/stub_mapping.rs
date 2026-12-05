@@ -312,7 +312,7 @@ impl<'db> Side<'db> {
         let mut members: FxIndexMap<Name, Vec<Definition<'db>>> = FxIndexMap::default();
         for &scope in scopes {
             let table = index.place_table(scope);
-            for (_, definition, _) in index.use_def_map(scope).definitions_with_usage() {
+            for (_, definition, _) in index.use_def_map(db, scope).definitions_with_usage() {
                 let ScopedPlaceId::Symbol(symbol) = definition.place(db) else {
                     continue;
                 };
@@ -327,7 +327,7 @@ impl<'db> Side<'db> {
                 for method_scope in attribute_scopes(db, scope.to_scope_id(db, self.file)) {
                     let table = index.place_table(method_scope);
                     for (_, definition, _) in
-                        index.use_def_map(method_scope).definitions_with_usage()
+                        index.use_def_map(db, method_scope).definitions_with_usage()
                     {
                         let ScopedPlaceId::Member(member) = definition.place(db) else {
                             continue;

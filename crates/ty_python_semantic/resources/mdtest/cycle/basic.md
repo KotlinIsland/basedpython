@@ -100,11 +100,33 @@ def alternate(flag: bool):
     reveal_type(value)  # revealed: tuple[Literal[1]] | tuple[Literal["a"], Literal["b"]]
 ```
 
+## Swapping two deeply nested types
+
+Swapping the values adds a second alternative to each variable's type. Neither alternative gets
+deeper, so their innermost element types stay distinct.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import assert_type
+
+type Nest[T] = list[list[list[list[list[T] | bytes] | bytes] | bytes] | bytes]
+
+def swap(ints: Nest[int], strs: Nest[str], again: bool):
+    x, y = ints, strs
+    while again:
+        x, y = y, x
+    assert_type(x, Nest[int] | Nest[str])
+    assert_type(y, Nest[int] | Nest[str])
+```
+
 ## Unpacking a value with a growing type argument
 
-Each time through the loop, the first unpacked value has another callable nested in its type.
-Inference falls back to `Unknown` for that value. The initial `Box[int]` also reaches the read after
-the loop.
+Each update wraps the boxed item in another callable. The first unpacked value remains a `Box`, and
+the second remains a `bool`. If the loop never runs, the box still contains the original integer.
 
 ```toml
 [environment]
@@ -115,13 +137,62 @@ python-version = "3.14"
 from collections.abc import Callable
 
 class Box[T]:
+    item: T
     next: tuple[Box[Callable[[], T]], bool]
 
 def read(more: bool):
     value = Box[int]()
     while more:
         value, more = value.next
-    reveal_type(value)  # revealed: Box[int] | Unknown
+        reveal_type(more)  # revealed: bool
+    value.missing  # error: [missing-attribute]
+    value.item()  # error: [not-callable] "Object of type `int` is not callable"
+```
+
+## Repeatedly specializing a type alias object
+
+The alias object retains its type arguments, so each specialization nests the previous one.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+type Alias[T] = tuple[T]
+
+def wrap(more: bool):
+    value = Alias[int]
+    while more:
+        value = Alias[value]
+    return value
+```
+
+## Looking up an inherited method through `super`
+
+Each update wraps the receiver's type argument in a tuple. The `super` object also stores the
+specialized class where method lookup starts. Widening preserves the `super` object.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import assert_never
+
+class Base[T]:
+    def grow(self) -> "Child[tuple[T]]":
+        raise NotImplementedError
+
+class Child[T](Base[T]): ...
+
+def wrap(more: bool):
+    value = super(Child, Child[int]())
+    while more:
+        value = super(Child, value.grow())
+    if not isinstance(value, super):
+        assert_never(value)
 ```
 
 ## Generic `NamedTuple` with recursive fields
@@ -509,6 +580,45 @@ from example import Example
 reveal_type(Example)  # revealed: <class 'Example'>
 Example("example")
 Example(123)  # error: [invalid-argument-type] "Expected `str`, found `Literal[123]`"
+```
+
+## Inherited annotations depend on the result of overload resolution
+
+Looking up `kind` to select a decorator overload requires resolving the bases, which refer back to
+the decorated class. Since `kind` is `int`, the second overload applies and `Child.Item` resolves to
+the type alias on `Result`.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```pyi
+from typing import NamedTuple, Protocol, overload
+
+class Result:
+    type Item = int
+
+class HasStrKind(Protocol):
+    kind: type[str] | None
+
+class Base:
+    kind: type["Child.Item"] | None
+
+class Record(NamedTuple):
+    item: "Child.Item"
+
+@overload
+def choose[T: HasStrKind](cls: type[T]) -> type[T]: ...
+@overload
+def choose(cls: type[Base]) -> type[Result]: ...
+
+@choose
+class Child(Base, Record):
+    kind = int
+    Item = kind
+
+reveal_type(Child)  # revealed: type[Result]
 ```
 
 ## Dataclass outside a decorator whose annotations depend on the class
@@ -1791,4 +1901,40 @@ def check(flag: bool):
         state = (frozenset((items,)).copy, items, state)
         size: Literal[1] = len(state[1])
         state[1].append(42)  # error: [missing-attribute]
+```
+
+## A decorator whose inferred return type changes during cycle recovery
+
+The decorator's overload depends on `Child.item`, whose inherited type depends in turn on the
+decorated `Child`. Even if we widen the public binding to include both overload results, the class
+body still needs the original class to infer `self`.
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+```py
+from typing import Any, Protocol, overload
+
+class HasItem(Protocol):
+    item: type[str]
+
+@overload
+def wrap[T: HasItem](cls: type[T]) -> type[T]: ...
+@overload
+def wrap(cls: type) -> type[Any]: ...
+def wrap(cls: type) -> type:
+    return cls
+
+class Base[T = "Child.Item"]:
+    item: type[T]
+
+@wrap
+class Child(Base):
+    item = str
+    Item = item
+
+    def read(self):
+        reveal_type(self)  # revealed: Self@read
 ```

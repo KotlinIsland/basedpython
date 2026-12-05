@@ -130,7 +130,7 @@ impl RefactorContext<'_> {
 
     /// The range of `expr` including any parentheses written around it.
     pub(crate) fn parenthesized_range(&self, expr: &Expr, parent: AnyNodeRef<'_>) -> TextRange {
-        parenthesized_range(ExprRef::from(expr), parent, self.parsed.tokens())
+        parenthesized_range(ExprRef::from(expr), parent, self.parsed.tokens(self.db))
             .unwrap_or_else(|| expr.range())
     }
 

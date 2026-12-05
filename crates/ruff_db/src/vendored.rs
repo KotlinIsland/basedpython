@@ -127,7 +127,7 @@ impl VendoredFileSystem {
     }
 
     /// Read the direct children of the directory
-    /// identified by `path`.
+    /// identified by `path`. An empty path lists the archive root.
     ///
     /// If `path` is not a directory, then this will
     /// return an empty iterator.
@@ -135,13 +135,13 @@ impl VendoredFileSystem {
         &self,
         dir: impl AsRef<VendoredPath>,
     ) -> impl Iterator<Item = DirectoryEntry> + '_ {
-        let normalized = NormalizedVendoredPath::from(dir.as_ref());
-        // the archive's root has no name of its own: every entry is under it
-        let directory_prefix = if normalized.as_bytes().is_empty() {
-            String::new()
+        let directory = NormalizedVendoredPath::from(dir.as_ref());
+        let directory_prefix = if directory.0.is_empty() {
+            directory
         } else {
-            normalized.with_trailing_slash().0.into_owned()
+            directory.with_trailing_slash()
         };
+        let directory_prefix = directory_prefix.0.into_owned();
 
         self.inner.0.file_names().filter_map(move |name| {
             let name = name.expect("vendored paths are valid UTF-8");
@@ -665,7 +665,7 @@ pub(crate) mod tests {
     fn read_directory_root() {
         let mock_typeshed = mock_typeshed();
 
-        for root in ["", ".", "./"] {
+        for root in ["", ".", "./", "stdlib/.."] {
             assert_eq!(
                 readdir_snapshot(&mock_typeshed, root),
                 "vendored://stdlib/",

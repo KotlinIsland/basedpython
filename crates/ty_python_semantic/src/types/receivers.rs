@@ -164,7 +164,7 @@ fn is_imported<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
         return false;
     };
     index
-        .use_def_map(file_scope)
+        .use_def_map(db, file_scope)
         .reachable_symbol_bindings(symbol)
         .filter_map(|binding| binding.binding.definition())
         .any(|definition| definition.kind(db).is_import())

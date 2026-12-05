@@ -828,7 +828,7 @@ pub(crate) fn function_declared_return_type<'db>(
     function: &ast::StmtFunctionDef,
 ) -> Option<Type<'db>> {
     let index = semantic_index(db, file);
-    let definition = index.expect_single_definition(function);
+    let definition = index.expect_single_definition(db, function);
     let Type::FunctionLiteral(literal) = crate::types::binding_type(db, definition) else {
         return None;
     };
@@ -920,7 +920,7 @@ pub(crate) fn call_parameter_types<'db>(
             &[],
         ) {
         Ok(bindings) => bindings,
-        Err(error) => *error.into_bindings(),
+        Err(error) => error.into_bindings(),
     };
     bindings.plain_callee_parameter_types(arguments.len())
 }

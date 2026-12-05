@@ -53,7 +53,7 @@ pub fn on_type_formatting(
         return None;
     }
     let parsed = parsed_module(db, file).load(db);
-    let tokens = parsed.tokens();
+    let tokens = parsed.tokens(db);
     let start = tokens.partition_point(|token| token.end() < offset);
     let colon = tokens[start..]
         .iter()

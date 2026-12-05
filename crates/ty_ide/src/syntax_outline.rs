@@ -157,11 +157,11 @@ pub fn syntax_outline(db: &dyn Db, file: PythonFile<'_>) -> SyntaxOutline {
     let source = source_text(db, file.file(db));
     let builder = OutlineBuilder {
         source: source.as_str(),
-        tokens: parsed.tokens(),
+        tokens: parsed.tokens(db),
     };
 
     let statements = builder.statements(parsed.suite(), false);
-    let lists = comma_lists(parsed.suite(), parsed.tokens())
+    let lists = comma_lists(parsed.suite(), parsed.tokens(db))
         .into_iter()
         .filter(|list| list.elements.len() >= 2)
         .map(|list| OutlineList {
@@ -201,7 +201,7 @@ pub(crate) fn keyword_family(
 ) -> Option<Vec<TextRange>> {
     let parsed = parsed_module(db, file).load(db);
     let source = source_text(db, file.file(db));
-    let tokens = parsed.tokens();
+    let tokens = parsed.tokens(db);
 
     let keyword = keyword_at(tokens, offset)?;
     let builder = OutlineBuilder {

@@ -99,11 +99,12 @@ pub(crate) fn string_completions<'a>(
 /// position that is plainly not a string, which is a cost the whole crate would
 /// pay for django, so the token stream settles that first.
 pub(super) fn name_at(
+    db: &dyn Db,
     parsed: &ParsedModuleRef,
     offset: TextSize,
 ) -> Option<(Names, CompactString, TextRange)> {
     if !parsed
-        .tokens()
+        .tokens(db)
         .at_offset(offset)
         .any(|token| token.kind() == TokenKind::String)
     {
@@ -124,7 +125,7 @@ pub(crate) fn string_definition(
     parsed: &ParsedModuleRef,
     offset: TextSize,
 ) -> Option<RangedValue<NavigationTargets>> {
-    let (names, value, range) = name_at(parsed, offset)?;
+    let (names, value, range) = name_at(db, parsed, offset)?;
     let value = value.as_str();
 
     let targets: NavigationTargets = match names {

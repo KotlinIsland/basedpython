@@ -139,7 +139,7 @@ fn signature_reading<'db>(
             .scope(definition.file_scope(db))
             .node()
             .as_class()
-            .map(|class| index.expect_single_definition(class)),
+            .map(|class| index.expect_single_definition(db, class)),
         _ => return None,
     };
 
@@ -611,7 +611,7 @@ mod tests {
                 .body;
         };
         let index = semantic_index(&db, program_file);
-        let definition = index.expect_single_definition(function);
+        let definition = index.expect_single_definition(&db, function);
         let function = infer_definition_types(&db, definition)
             .function_type(definition)
             .expect("a function type");

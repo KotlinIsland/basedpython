@@ -254,7 +254,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // so check that end before the upper end below
         if let Some(lower_bound) = lower_bound
             && lower_bound
-                .when_assignable_to(db, env, provided_type, &constraints, TypeVarSet::None)
+                .when_assignable_to(
+                    db,
+                    env,
+                    provided_type,
+                    constraints.unlimited(),
+                    TypeVarSet::None,
+                )
                 .is_never_satisfied(db, env, TypeVarSet::None)
         {
             if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, node) {
@@ -275,7 +281,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         match bound_or_constraints {
             Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
                 if provided_type
-                    .when_assignable_to(db, env, bound, &constraints, TypeVarSet::None)
+                    .when_assignable_to(db, env, bound, constraints.unlimited(), TypeVarSet::None)
                     .is_never_satisfied(db, env, TypeVarSet::None)
                 {
                     if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, node) {
@@ -305,7 +311,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         db,
                         env,
                         typevar_constraints.as_type(db, env),
-                        &constraints,
+                        constraints.unlimited(),
                         TypeVarSet::None,
                     )
                     .is_never_satisfied(db, env, TypeVarSet::None)
@@ -3102,7 +3108,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 .and_then(|instance| {
                                     instance.class(db, env).static_class_literal(db)
                                 })
-                                .and_then(|(class_literal, _)| {
+                                .and_then(|class_literal| {
                                     let file = class_literal.program_file(db);
                                     file_to_module(db, file.resolver_file(db))
                                 })

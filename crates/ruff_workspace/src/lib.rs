@@ -3,6 +3,7 @@ pub mod files;
 pub mod options;
 pub mod pyproject;
 pub mod resolver;
+pub mod script;
 
 mod settings;
 

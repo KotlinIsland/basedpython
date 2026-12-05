@@ -33,7 +33,7 @@ use crate::types::ide_support::{
     ImportAliasResolution, definition_for_name, type_params_named_from, type_params_named_in,
 };
 use crate::types::implicit_names::implicit_name;
-use crate::types::list_members::{all_members, all_reachable_members};
+use crate::types::list_members::{MemberNames, all_members, reachable_members};
 use crate::types::reified_infer::{
     ArgVariance, BareGenericCall, CallSpecialization, ForwardedTypeParams, WrittenTarget,
 };
@@ -153,7 +153,8 @@ impl<'db> SemanticModel<'db> {
         class: &ast::StmtClassDef,
     ) -> Option<Box<[ArgVariance]>> {
         let index = semantic_index(self.db, self.program_file());
-        let literal = crate::types::original_class_type(self.db, index.try_definition(class)?)?;
+        let literal =
+            crate::types::original_class_type(self.db, index.try_definition(self.db, class)?)?;
         crate::types::reified_infer::class_variances(self.db, literal)
     }
 
@@ -252,7 +253,8 @@ impl<'db> SemanticModel<'db> {
             .iter()
             .chain(&parameters.args)
             .nth(1)?;
-        let definition = semantic_index(self.db, self.program_file()).try_definition(function)?;
+        let definition =
+            semantic_index(self.db, self.program_file()).try_definition(self.db, function)?;
         let (_, in_check_order) = crate::types::check_order::infer_scope_in_check_order(
             self.db,
             definition.scope(self.db),
@@ -271,7 +273,8 @@ impl<'db> SemanticModel<'db> {
     /// basedpython: what python binds the first parameter of the method `function` to, which is
     /// none of its business if it is a `staticmethod`
     pub fn method_receiver(&self, function: &ast::StmtFunctionDef) -> Option<MethodReceiver> {
-        let definition = semantic_index(self.db, self.program_file()).try_definition(function)?;
+        let definition =
+            semantic_index(self.db, self.program_file()).try_definition(self.db, function)?;
         let inference = crate::types::infer_definition_types(self.db, definition);
         let function_type = inference
             .undecorated_type()
@@ -1088,7 +1091,8 @@ impl<'db> SemanticModel<'db> {
         match stmt {
             ast::Stmt::AnnAssign(assignment) => {
                 let value = assignment.value.as_deref()?;
-                let definition = semantic_index(db, self.file).expect_single_definition(assignment);
+                let definition =
+                    semantic_index(db, self.file).expect_single_definition(db, assignment);
                 let declared = crate::types::inferred_declaration(db, definition)
                     .declared()?
                     .inner_type()?;
@@ -1111,9 +1115,9 @@ impl<'db> SemanticModel<'db> {
                     // the binding was checked against, which is what reaches it here
                     [ast::Expr::Name(name)] => {
                         let index = semantic_index(db, self.file);
-                        let binding = index.try_definition(name)?;
+                        let binding = index.try_definition(db, name)?;
                         let declarations = index
-                            .use_def_map(binding.file_scope(db))
+                            .use_def_map(db, binding.file_scope(db))
                             .declarations_at_binding(binding);
                         let declared =
                             crate::place::place_from_declarations(db, &env, declarations)
@@ -1612,14 +1616,11 @@ impl<'db> SemanticModel<'db> {
             .is_some_and(|scope| Some(scope) == builtins_module_scope(self.db, &env))
     }
 
-    /// Returns a map from symbol name to that symbol's
-    /// type and definition site (if available).
-    ///
-    /// The symbols are the symbols in scope at the given
-    /// AST node.
+    /// Returns the type and definition site of each requested name visible at `node`.
     pub fn members_in_scope_at(
         &self,
         node: ast::AnyNodeRef<'_>,
+        names: MemberNames<'_>,
     ) -> FxHashMap<Name, MemberDefinition<'db>> {
         let db = self.db;
         let mut members = FxHashMap::default();
@@ -1634,9 +1635,8 @@ impl<'db> SemanticModel<'db> {
             .into_iter()
             .rev()
         {
-            for memberdef in
-                all_reachable_members(db, file_scope.to_scope_id(self.db, program_file))
-            {
+            let scope_id = file_scope.to_scope_id(db, program_file);
+            for memberdef in reachable_members(db, scope_id, names) {
                 members.insert(
                     memberdef.member.name,
                     MemberDefinition {
@@ -1657,10 +1657,7 @@ impl<'db> SemanticModel<'db> {
 
     /// Resolve the given import made in this file to a Module
     pub fn resolve_module(&self, module: Option<&str>, level: u32) -> Option<Module<'db>> {
-        let importing_file = ImportingFile::File(
-            self.file(),
-            self.program_environment().resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         let module_name =
             ModuleName::from_identifier_parts(self.db, importing_file, module, level).ok()?;
         resolve_module(self.db, importing_file, &module_name)
@@ -1689,10 +1686,7 @@ impl<'db> SemanticModel<'db> {
     pub fn from_import_completions(&self, import: &ast::StmtImportFrom) -> Vec<Completion<'db>> {
         let module_name = match ModuleName::from_import_statement(
             self.db,
-            ImportingFile::File(
-                self.file(),
-                self.program_environment().resolver_environment(self.db),
-            ),
+            self.file.as_importing_file(self.db),
             import,
         ) {
             Ok(module_name) => module_name,
@@ -1713,14 +1707,9 @@ impl<'db> SemanticModel<'db> {
         &self,
         module_name: &ModuleName,
     ) -> Vec<Completion<'db>> {
-        let Some(module) = resolve_module(
-            self.db,
-            ImportingFile::File(
-                self.file(),
-                self.program_environment().resolver_environment(self.db),
-            ),
-            module_name,
-        ) else {
+        let Some(module) =
+            resolve_module(self.db, self.file.as_importing_file(self.db), module_name)
+        else {
             tracing::debug!("Could not resolve module from `{module_name:?}`");
             return vec![];
         };
@@ -1729,14 +1718,7 @@ impl<'db> SemanticModel<'db> {
 
     /// Resolves `module_name` as if it were imported by this model's `File`.
     pub fn resolve_module_name(&self, module_name: &ModuleName) -> Option<Module<'db>> {
-        resolve_module(
-            self.db,
-            ImportingFile::File(
-                self.file(),
-                self.program_environment().resolver_environment(self.db),
-            ),
-            module_name,
-        )
+        resolve_module(self.db, self.file.as_importing_file(self.db), module_name)
     }
 
     /// Returns completions for symbols available in the given module as if
@@ -1903,16 +1885,15 @@ impl<'db> SemanticModel<'db> {
         };
         let mut completions = vec![];
         for (file_scope, _) in index.ancestor_scopes(file_scope) {
-            completions.extend(
-                all_reachable_members(db, file_scope.to_scope_id(self.db, program_file)).map(
-                    |memberdef| Completion {
-                        name: CompactString::new(memberdef.member.name),
-                        ty: Some(memberdef.member.ty),
-                        builtin: false,
-                        is_type_check_only: memberdef.member.is_type_check_only,
-                    },
-                ),
-            );
+            let scope_id = file_scope.to_scope_id(db, program_file);
+            completions.extend(reachable_members(db, scope_id, MemberNames::All).map(
+                |memberdef| Completion {
+                    name: CompactString::new(memberdef.member.name),
+                    ty: Some(memberdef.member.ty),
+                    builtin: false,
+                    is_type_check_only: memberdef.member.is_type_check_only,
+                },
+            ));
         }
 
         // Add implicit module globals (like `__file__`, `__name__`, etc.) with their
@@ -1930,8 +1911,7 @@ impl<'db> SemanticModel<'db> {
 
         // Project-level builtins take precedence over the standard builtins.
         let project_builtins = ModuleName::new_static("__builtins__").unwrap();
-        let importing_file =
-            ImportingFile::File(self.file(), self.file.resolver_environment(self.db));
+        let importing_file = self.file.as_importing_file(self.db);
         if resolve_module(self.db, importing_file, &project_builtins).is_some() {
             completions.extend(
                 self.module_completions(&project_builtins)
@@ -2049,7 +2029,7 @@ impl<'db> SemanticModel<'db> {
     /// bound in the same scope (i.e., the class definition is a re-assignment).
     pub fn is_class_name_reassigned(&self, class_def: &ast::StmtClassDef) -> bool {
         let index = semantic_index(self.db, self.program_file());
-        let definition = index.expect_single_definition(class_def);
+        let definition = index.expect_single_definition(self.db, class_def);
         let scope = definition.scope(self.db);
         let table = place_table(self.db, scope);
         let place = table.place(definition.place(self.db));
@@ -2264,7 +2244,7 @@ impl<'db> SemanticModel<'db> {
         let target_range = covering_node.node().range();
 
         for node in covering_node.ancestors() {
-            let Some(definitions) = index.try_definitions(node) else {
+            let Some(definitions) = index.try_definitions(self.db, node) else {
                 continue;
             };
 
@@ -2590,7 +2570,7 @@ impl<'db> SemanticModel<'db> {
         };
         DefinitionResolution::from_bindings(
             self.db,
-            index.use_def_map(scope).bindings_at_use(use_id),
+            index.use_def_map(self.db, scope).bindings_at_use(use_id),
         )
         .definitions()
         .to_vec()
@@ -2639,7 +2619,7 @@ impl<'db> SemanticModel<'db> {
         let resolution = DefinitionResolution::from_bindings(
             self.db,
             index
-                .use_def_map(FileScopeId::global())
+                .use_def_map(self.db, FileScopeId::global())
                 .end_of_scope_symbol_bindings(id),
         );
         definitions.extend_from_slice(resolution.definitions());
@@ -3179,7 +3159,10 @@ pub fn basedpython_class_type<'db>(
     class: &ast::StmtClassDef,
 ) -> Option<Type<'db>> {
     let index = semantic_index(model.db, model.program_file());
-    Some(binding_type(model.db, index.try_definition(class)?))
+    Some(binding_type(
+        model.db,
+        index.try_definition(model.db, class)?,
+    ))
 }
 
 /// basedpython: the type an augmented assignment to a name binds it to — the result of the
@@ -3194,7 +3177,10 @@ pub fn basedpython_augmented_assignment_type<'db>(
     assignment: &ast::StmtAugAssign,
 ) -> Option<Type<'db>> {
     let index = semantic_index(model.db, model.program_file());
-    Some(binding_type(model.db, index.try_definition(assignment)?))
+    Some(binding_type(
+        model.db,
+        index.try_definition(model.db, assignment)?,
+    ))
 }
 
 macro_rules! impl_binding_has_ty_def {
@@ -3203,7 +3189,7 @@ macro_rules! impl_binding_has_ty_def {
             #[inline]
             fn definition<'db>(&self, model: &SemanticModel<'db>) -> Definition<'db> {
                 let index = semantic_index(model.db, model.program_file());
-                index.expect_single_definition(self)
+                index.expect_single_definition(model.db, self)
             }
         }
 
@@ -3223,7 +3209,7 @@ macro_rules! impl_binding_has_ty_def {
             #[inline]
             fn definition<'db>(&self, model: &SemanticModel<'db>) -> Definition<'db> {
                 let index = semantic_index(model.db, model.file);
-                index.expect_single_definition(self)
+                index.expect_single_definition(model.db, self)
             }
         }
 
@@ -3231,7 +3217,10 @@ macro_rules! impl_binding_has_ty_def {
             #[inline]
             fn inferred_type<'db>(&self, model: &SemanticModel<'db>) -> Option<Type<'db>> {
                 let index = semantic_index(model.db, model.file);
-                Some(binding_type(model.db, index.try_definition(self)?))
+                Some(binding_type(
+                    model.db,
+                    index.try_definition(model.db, self)?,
+                ))
             }
         }
     };
@@ -3254,7 +3243,7 @@ impl HasType for ast::Alias {
         let index = semantic_index(model.db, model.program_file());
         Some(binding_type(
             model.db(),
-            index.expect_single_definition(self),
+            index.expect_single_definition(model.db, self),
         ))
     }
 }
@@ -3264,7 +3253,7 @@ impl HasOptionalDefinition for ast::ExceptHandlerExceptHandler {
         self.name.as_ref()?;
 
         let index = semantic_index(model.db, model.program_file());
-        Some(index.expect_single_definition(self))
+        Some(index.expect_single_definition(model.db, self))
     }
 }
 

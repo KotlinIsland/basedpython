@@ -411,7 +411,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
                         }
                     }
                 } else {
-                    let definition = index.expect_single_definition(function);
+                    let definition = index.expect_single_definition(db, function);
                     if let Some(composable) =
                         infer_definition_types(db, definition).function_type(definition)
                         && is_composable(db, composable)
@@ -1622,7 +1622,7 @@ where
         let env = self.env();
         let Some((class, _)) = object
             .nominal_class(db, env)
-            .and_then(|class| class.static_class_literal(db))
+            .and_then(|class| class.static_class_literal_and_specialization(db))
         else {
             return;
         };

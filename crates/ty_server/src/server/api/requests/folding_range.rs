@@ -6,7 +6,7 @@ use ty_ide::{django_template_folding_ranges, folding_ranges};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
 use crate::capabilities::ResolvedClientCapabilities;
-use crate::document::{ToRangeExt, cell_range};
+use crate::document::{RangeConverter, cell_content_range};
 use crate::server::api::traits::{
     BackgroundDocumentRequestHandler, RequestHandler, RetriableRequestHandler,
 };
@@ -46,7 +46,7 @@ impl BackgroundDocumentRequestHandler for FoldingRangeRequestHandler {
         // would produce invalid coordinates for every other cell. A cell without a range in the
         // notebook's Python source, such as one that uses a cell magic, has no folding ranges.
         let cell_range = if snapshot.document().is_cell() {
-            let Some(range) = cell_range(db, file, snapshot.document().uri()) else {
+            let Some(range) = cell_content_range(db, file, snapshot.document().uri()) else {
                 return Ok(None);
             };
             Some(range)
@@ -54,6 +54,7 @@ impl BackgroundDocumentRequestHandler for FoldingRangeRequestHandler {
             None
         };
 
+        let converter = RangeConverter::new(db, file, snapshot.encoding());
         let ranges = if snapshot.is_django_template() {
             django_template_folding_ranges(db, file)
         } else {
@@ -64,10 +65,7 @@ impl BackgroundDocumentRequestHandler for FoldingRangeRequestHandler {
         let results: Vec<_> = ranges
             .into_iter()
             .filter_map(|folding_range| {
-                let lsp_range = folding_range
-                    .range
-                    .to_lsp_range(db, file, snapshot.encoding())?;
-                let range = lsp_range.local_range();
+                let range = converter.to_local_range(folding_range.range)?;
 
                 // a range on one line folds part of that line, which a client that folds whole
                 // lines cannot do, and which a client that does not know what the range is (an

@@ -218,8 +218,8 @@ fn run_declarations(
     for declaration in declarations {
         let definition = match covering_node(module.syntax().into(), declaration.full_range).node()
         {
-            AnyNodeRef::StmtFunctionDef(function) => index.expect_single_definition(function),
-            AnyNodeRef::StmtClassDef(class) => index.expect_single_definition(class),
+            AnyNodeRef::StmtFunctionDef(function) => index.expect_single_definition(db, function),
+            AnyNodeRef::StmtClassDef(class) => index.expect_single_definition(db, class),
             _ => continue,
         };
         if is_autouse_fixture(db, definition) || is_pytest && is_collected_by_pytest(db, definition)

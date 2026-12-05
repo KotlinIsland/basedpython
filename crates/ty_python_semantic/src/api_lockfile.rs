@@ -601,7 +601,7 @@ fn lookup_instance_attribute<'db>(
         let Some(member) = attr_table.member_id_by_instance_attribute_name(name) else {
             continue;
         };
-        let use_def = index.use_def_map(function_scope_id);
+        let use_def = index.use_def_map(db, function_scope_id);
         let place_and_qualifiers =
             place_from_declarations(db, env, use_def.reachable_member_declarations(member))
                 .ignore_conflicting_declarations();
@@ -616,7 +616,7 @@ fn lookup_instance_attribute<'db>(
         let Some(member) = attr_table.member_id_by_instance_attribute_name(name) else {
             continue;
         };
-        let use_def = index.use_def_map(function_scope_id);
+        let use_def = index.use_def_map(db, function_scope_id);
         let binding = place_from_bindings(db, env, use_def.reachable_member_bindings(member));
         if let Some(ty) = binding.place.ignore_possibly_undefined() {
             return Some((ty, TypeQualifiers::empty()));

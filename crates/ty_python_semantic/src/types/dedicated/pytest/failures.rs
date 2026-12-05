@@ -861,7 +861,7 @@ fn marked_fixtures<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<(Failu
         if function.decorator_list.len() < 2 {
             continue;
         }
-        let definition = index.expect_single_definition(function);
+        let definition = index.expect_single_definition(db, function);
         if !may_exist_at_runtime(db, definition) {
             continue;
         }
@@ -1149,8 +1149,8 @@ fn refused_parameter_sets<'db>(
     let mut failures = Vec::new();
     for (definition_node, decorators, certain) in finder.found {
         let definition = match definition_node {
-            DecoratedNode::Function(function) => index.expect_single_definition(function),
-            DecoratedNode::Class(class) => index.expect_single_definition(class),
+            DecoratedNode::Function(function) => index.expect_single_definition(db, function),
+            DecoratedNode::Class(class) => index.expect_single_definition(db, class),
         };
         let certain = certain && may_exist_at_runtime(db, definition);
         let mut calls = Vec::new();

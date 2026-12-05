@@ -32,6 +32,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::SemanticModel;
 
 use ty_python_semantic::importer::ImportRequest;
+use ty_python_semantic::types::list_members::MemberNames;
 
 use crate::import_order;
 
@@ -115,7 +116,7 @@ pub fn copied_imports(
         // what each name meant where the code was copied from: the bindings of every scope
         // around that place, innermost first, so that a local shadows the global it names
         let scope = covering_node(parsed.syntax().into(), TextRange::empty(at)).node();
-        let members = model.members_in_scope_at(scope);
+        let members = model.members_in_scope_at(scope, MemberNames::All);
 
         for name in names.read {
             if names.bound.contains(&name) || !seen.insert(name.clone()) {

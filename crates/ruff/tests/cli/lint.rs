@@ -6,8 +6,10 @@ use std::process::{Command, Stdio};
 use std::str;
 
 use anyhow::Result;
+use indoc::indoc;
 
 use insta_cmd::{assert_cmd_snapshot, get_cargo_bin};
+use ruff_python_trivia::textwrap::dedent;
 
 use crate::CliTest;
 
@@ -1403,12 +1405,12 @@ fn renamed_rule_selector() -> Result<()> {
     success: false
     exit_code: 1
     ----- stdout -----
-    test.py:1:5: missing-return-type-public-function: Missing return type annotation for public function `f`
+    test.py:1:5: missing-return-annotation-for-public-function: Missing return type annotation for public function `f`
     Found 1 error.
     1 unsafe fix available with `--fix --unsafe-fixes`.
 
     ----- stderr -----
-    warning: `missing-return-type-undocumented-public-function` has been remapped to `missing-return-type-public-function`.
+    warning: `missing-return-type-undocumented-public-function` has been remapped to `missing-return-annotation-for-public-function`.
     ");
     Ok(())
 }
@@ -2685,6 +2687,164 @@ select = ["D100"]
 }
 
 #[test]
+fn add_noqa_skips_script_opening_marker() -> Result<()> {
+    let source = dedent(
+        r"
+            #!/usr/bin/env python3
+            # /// script
+            # dependencies = []
+            # ///
+            print(42)
+        ",
+    );
+    let source = source.trim_start();
+    let test = CliTest::with_file("script.py", source)?;
+
+    assert_cmd_snapshot!(test.check_command().args(["--select=D100", "--add-noqa", "script.py"]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    ");
+    assert_eq!(test.read_file("script.py")?, source);
+    Ok(())
+}
+
+#[test]
+fn add_noqa_in_multiline_script_metadata() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # requires-python = """>=3.11, \
+            # <4"""
+            # ///
+            print(42)
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(test.check_command().args([
+        "--select=E501",
+        "--line-length=30",
+        "--add-noqa",
+        "script.py",
+    ]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    Added 1 noqa directive.
+    ");
+    // FIXME: Appending a suppression after the continuation backslash invalidates the TOML.
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:3:35: invalid-script-metadata: invalid multi-line basic string, expected newline
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn add_ignore_reuses_directive_in_multiline_script_metadata() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # tool.example.text = """
+            # ruff: ignore[F541]
+            # """
+            # ///
+            print(f"hello")
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(test.check_command().args(["--select=T201,F541", "--add-ignore", "script.py"]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    Added 1 ignore comment.
+    ");
+    // FIXME: The apparent ignore suppresses F541 on the statement. Extending it to
+    // suppress T201 changes the TOML string.
+    insta::assert_snapshot!(test.read_file("script.py")?, @r#"
+
+    # /// script
+    # tool.example.text = """
+    # ruff: ignore[F541, T201]
+    # """
+    # ///
+    print(f"hello")
+    "#);
+    Ok(())
+}
+
+#[test]
+fn add_ignore_to_script_metadata() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # dependencies = ["numpy", "scipy", "matplotlib"]
+            # ///
+            print(42)
+        "#,
+    )?;
+    let args = ["--select=E501", "--line-length=40", "script.py"];
+
+    assert_cmd_snapshot!(test.check_command().args(args).arg("--add-ignore"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    Added 1 ignore comment.
+    ");
+    assert_cmd_snapshot!(test.check_command().args(args), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn add_ignore_skips_script_closing_marker() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r"
+            # /// script
+            # ///",
+    )?;
+    let source = test.read_file("script.py")?;
+
+    assert_cmd_snapshot!(test.check_command().args([
+        "--preview",
+        "--select=W292",
+        "--add-ignore",
+        "script.py",
+    ]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    ");
+    assert_eq!(test.read_file("script.py")?, source);
+    Ok(())
+}
+
+#[test]
 fn add_noqa_exclude() -> Result<()> {
     let fixture = CliTest::new()?;
     fixture.write_file(
@@ -2807,6 +2967,100 @@ fn add_noqa_with_newline_in_reason() -> Result<()> {
     ----- stderr -----
     ruff failed
       Cause: --add-noqa <reason> cannot contain newline characters
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn add_noqa_uses_inline_script_rules() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # tool.ruff.lint.select = ['T201']
+            # ///
+            print(42)
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--add-noqa", "script.py"]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    Added 1 noqa directive.
+    ");
+
+    insta::assert_snapshot!(test.read_file("script.py")?, @"
+
+    # /// script
+    # tool.ruff.lint.select = ['T201']
+    # ///
+    print(42)  # noqa: T201
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn add_noqa_invalid_script_metadata() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # requires-python = 42
+            # ///
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--add-noqa", "script.py"]), @"
+    success: false
+    exit_code: 2
+    ----- stdout -----
+
+    ----- stderr -----
+    ruff failed
+      Cause: invalid-script-metadata: invalid type: integer `42`, expected a string
+     --> script.py:3:21
+      |
+    2 | # /// script
+    3 | # requires-python = 42
+      |                     ^^
+    4 | # ///
+      |
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn add_ignore_invalid_script_metadata() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # requires-python = 42
+            # ///
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--add-ignore", "script.py"]), @"
+    success: false
+    exit_code: 2
+    ----- stdout -----
+
+    ----- stderr -----
+    ruff failed
+      Cause: invalid-script-metadata: invalid type: integer `42`, expected a string
+     --> script.py:3:21
+      |
+    2 | # /// script
+    3 | # requires-python = 42
+      |                     ^^
+    4 | # ///
+      |
     ");
 
     Ok(())
@@ -4121,6 +4375,572 @@ fn a005_module_shadowing_strict_default() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn script_without_tool_ruff_inherits_project_rules() -> Result<()> {
+    let test = CliTest::with_files([
+        ("ruff.toml", "lint.select = ['T201']"),
+        (
+            "script.py",
+            r"
+                # /// script
+                # [tool.other]
+                # ///
+                print(missing)
+            ",
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:5:1: print: `print` found
+    Found 1 error.
+    1 unsafe fix available with `--fix --unsafe-fixes`.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_with_empty_tool_ruff_uses_default_rules() -> Result<()> {
+    let test = CliTest::with_files([
+        ("config/ruff/ruff.toml", "lint.ignore = ['F821']"),
+        ("ruff.toml", "lint.select = ['T201']"),
+        (
+            "script.py",
+            r"
+                # /// script
+                # [tool.ruff]
+                # ///
+                print(missing)
+            ",
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command()
+        .env("HOME", test.root())
+        .env("XDG_CONFIG_HOME", test.root().join("config"))
+        .args(["--preview", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:5:7: undefined-name: Undefined name `missing`
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_with_tool_ruff_uses_inline_rules() -> Result<()> {
+    let test = CliTest::with_files([
+        ("ruff.toml", "lint.select = ['T201']"),
+        (
+            "script.py",
+            r"
+                # /// script
+                # [tool.ruff.lint]
+                # ignore = ['F821']
+                # ///
+                print(missing)
+            ",
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "script.py"]), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn inline_script_namespace_packages() -> Result<()> {
+    let test = CliTest::with_file(
+        "ruff.toml",
+        r#"
+            preview = true
+            namespace-packages = ['pkg']
+            lint.select = ['N999']
+        "#,
+    )?;
+    test.write_file(
+        "pkg/Invalid-Name.py",
+        r#"
+            # /// script
+            # tool.ruff.lint.select = ['N999']
+            # tool.ruff.namespace-packages = ['.']
+            # ///
+        "#,
+    )?;
+    test.write_file(
+        "pkg/Other-Name.py",
+        r"
+            # /// script
+            # tool.ruff.lint.select = ['N999']
+            # ///
+        ",
+    )?;
+    assert_cmd_snapshot!(test.check_command().arg("pkg"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    pkg/Invalid-Name.py:1:1: invalid-module-name: Invalid module name: 'Invalid-Name'
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn inline_script_nested_package_root() -> Result<()> {
+    let test = CliTest::with_files([
+        (
+            "ruff.toml",
+            r"
+                preview = true
+                namespace-packages = ['acme']
+                lint.select = ['INP001']
+            ",
+        ),
+        ("acme/__init__.py", ""),
+        (
+            "acme/plugins/pkg/__init__.py",
+            r"
+                # /// script
+                # tool.ruff.lint.select = ['INP001']
+                # ///
+            ",
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "acme"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    acme/plugins/pkg/__init__.py:1:1: implicit-namespace-package: File `acme/plugins/pkg/__init__.py` declares a package, but is nested under an implicit namespace package. Add an `__init__.py` to `acme/plugins`.
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn explicit_config_overrides_script_settings() -> Result<()> {
+    let test = CliTest::with_files([
+        (
+            "explicit.toml",
+            r#"
+                target-version = 'py310'
+                lint.select = ['UP045']
+            "#,
+        ),
+        (
+            "script.py",
+            r#"
+                # /// script
+                # requires-python = '>=3.9'
+                # tool.ruff.lint.ignore = ['UP045']
+                # ///
+                from typing import Optional
+
+                x: Optional[int]
+            "#,
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--config", "explicit.toml", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:8:4: non-pep604-annotation-optional: [*] Use `X | None` for type annotations
+    Found 1 error.
+    [*] 1 fixable with `--fix`.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn invalid_script_python_requirement() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        indoc! {r#"
+            #!/usr/bin/env python
+
+            # /// script
+            # requires-python = 'invalid'
+            # ///
+        "#},
+    )?;
+    assert_cmd_snapshot!(test.command().args(["check", "--preview", "--no-cache", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    invalid-script-metadata: Failed to parse version: Unexpected end of version specifier, expected operator:
+    invalid
+    ^^^^^^^
+     --> script.py:4:21
+      |
+    3 | # /// script
+    4 | # requires-python = 'invalid'
+      |                     ^^^^^^^^^
+    5 | # ///
+      |
+
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn fix_only_preserves_stdin_on_invalid_script_metadata() -> Result<()> {
+    let test = CliTest::new()?;
+    let source = indoc! {r#"
+        # /// script
+        # requires-python = "invalid"
+        # ///
+        print(42)
+    "#};
+    assert_cmd_snapshot!(test.check_command()
+        .args(["--preview", "--fix-only", "--stdin-filename=input.py", "-"])
+        .pass_stdin(source), @r#"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    # /// script
+    # requires-python = "invalid"
+    # ///
+    print(42)
+
+    ----- stderr -----
+    "#);
+    Ok(())
+}
+
+#[test]
+fn invalid_inline_script_configuration() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # tool.ruff.preview = true
+            # tool.ruff.extend = 'missing.toml'
+            # ///
+        "#,
+    )?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py: invalid-script-metadata: Failed to load configuration `[TMP]/missing.toml`: Failed to read [TMP]/missing.toml: No such file or directory (os error 2)
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_target_overrides_extended_per_file_targets() -> Result<()> {
+    let test = CliTest::with_files([
+        (
+            "common.toml",
+            r#"
+                lint.select = ["UP045"]
+                per-file-target-version = { "*.py" = "py312" }
+            "#,
+        ),
+        (
+            "inferred.py",
+            r#"
+                # /// script
+                # requires-python = ">=3.8"
+                # [tool.ruff]
+                # extend = "common.toml"
+                # ///
+                from typing import Optional
+                x: Optional[int]
+            "#,
+        ),
+        (
+            "explicit.py",
+            r#"
+                # /// script
+                # requires-python = ">=3.8"
+                # [tool.ruff]
+                # extend = "common.toml"
+                # target-version = "py38"
+                # ///
+                from typing import Optional
+                x: Optional[int]
+            "#,
+        ),
+        (
+            "own.py",
+            r#"
+                # /// script
+                # requires-python = ">=3.8"
+                # [tool.ruff]
+                # extend = "common.toml"
+                # target-version = "py38"
+                # per-file-target-version = { "own.py" = "py310" }
+                # ///
+                from typing import Optional
+                x: Optional[int]
+            "#,
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "inferred.py", "explicit.py", "own.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    own.py:10:4: non-pep604-annotation-optional: [*] Use `X | None` for type annotations
+    Found 1 error.
+    [*] 1 fixable with `--fix`.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_requires_python() -> Result<()> {
+    let test = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+                [project]
+                requires-python = ">=3.10"
+
+                [tool.ruff]
+                preview = true
+                per-file-target-version = { "old_*.py" = "py39" }
+
+                [tool.ruff.lint]
+                select = ["UP045"]
+            "#,
+        ),
+        (
+            "old_script.py",
+            r#"
+                # /// script
+                # requires-python = '>=3.10'
+                # ///
+                from typing import Optional
+                x: Optional[int]
+            "#,
+        ),
+        (
+            "old_fallback.py",
+            r#"
+                # /// script
+                # dependencies = []
+                # ///
+                from typing import Optional
+                x: Optional[int]
+            "#,
+        ),
+    ])?;
+    assert_cmd_snapshot!(test.check_command().arg("."), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    old_script.py:6:4: non-pep604-annotation-optional: [*] Use `X | None` for type annotations
+    Found 1 error.
+    [*] 1 fixable with `--fix`.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn cli_target_version_overrides_script_requirement() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r"
+            # /// script
+            # requires-python = '>=3.9'
+            # ///
+            from typing import Optional
+            x: Optional[int]
+        ",
+    )?;
+    test.write_file("ruff.toml", "target-version = 'py310'")?;
+    let args = [
+        "check",
+        "--quiet",
+        "--preview",
+        "--select=UP045",
+        "--output-format=concise",
+        "script.py",
+    ];
+    // Warm the cache. The explicit override changes the script target but not the project target.
+    assert_cmd_snapshot!(test.command().args(args), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+
+    ----- stderr -----
+    ");
+    assert_cmd_snapshot!(test.command().args(args).arg("--target-version=py310"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:6:4: non-pep604-annotation-optional: [*] Use `X | None` for type annotations
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn isolated_ignores_script_settings() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # requires-python = '>=3.9'
+            # tool.ruff.required-version = '>=99'
+            # tool.ruff.extend = 'missing.toml'
+            # ///
+            from typing import Optional
+            x: Optional[int]
+        "#,
+    )?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--isolated", "--select", "UP045", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:8:4: non-pep604-annotation-optional: [*] Use `X | None` for type annotations
+    Found 1 error.
+    [*] 1 fixable with `--fix`.
+
+    ----- stderr -----
+    ");
+
+    test.write_file(
+        "script.py",
+        r#"
+            # /// script
+            # invalid TOML
+            # ///
+        "#,
+    )?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--isolated", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:3:11: invalid-script-metadata: key with no value, expected `=`
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+
+    test.write_file("ruff.toml", "")?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--config", "ruff.toml", "script.py"]), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:3:11: invalid-script-metadata: key with no value, expected `=`
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_requires_python_stdin() -> Result<()> {
+    let test = CliTest::with_file(
+        "ruff.toml",
+        r#"
+            target-version = 'py39'
+            lint.select = ['UP045']
+        "#,
+    )?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "--fix", "-"]).pass_stdin(
+        indoc! {r#"
+            # /// script
+            # requires-python = '>=3.10'
+            # ///
+            from typing import Optional
+            x: Optional[int]
+        "#}
+    ), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    # /// script
+    # requires-python = '>=3.10'
+    # ///
+    from typing import Optional
+    x: int | None
+
+    ----- stderr -----
+    Found 1 error (1 fixed, 0 remaining).
+    ");
+    Ok(())
+}
+
+#[test]
+fn script_rule_selectors_from_stdin() -> Result<()> {
+    let test = CliTest::new()?;
+    assert_cmd_snapshot!(test.check_command().args(["--preview", "-"]).pass_stdin(indoc! {r#"
+        # /// script
+        # tool.ruff.lint.select = ["RUF999", "blank-line-before-function"]
+        # ///
+    "#}), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    warning: Unknown rule selector `RUF999` in `select` from `-`
+    ");
+    Ok(())
+}
+
+#[test]
+fn invalid_script_metadata_stdin() -> Result<()> {
+    let test = CliTest::new()?;
+    assert_cmd_snapshot!(test.command()
+        .args(["check", "--no-cache", "--preview", "--output-format", "full", "--stdin-filename", "script.py", "-"])
+        .pass_stdin(indoc! {r#"
+            # /// script
+            # requires-python = 'invalid'
+            # ///
+        "#}), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    invalid-script-metadata: Failed to parse version: Unexpected end of version specifier, expected operator:
+    invalid
+    ^^^^^^^
+     --> script.py:2:21
+      |
+    1 | # /// script
+    2 | # requires-python = 'invalid'
+      |                     ^^^^^^^^^
+    3 | # ///
+      |
+
+    Found 1 error.
+
+    ----- stderr -----
+    ");
+    Ok(())
+}
+
 /// Test that the linter respects per-file-target-version.
 #[test]
 fn per_file_target_version_linter() {
@@ -5082,13 +5902,13 @@ fn default_rules() -> Result<()> {
     	exec (S102),
     	try-except-pass (S110),
     	try-except-continue (S112),
-    	blind-except (BLE001),
+    	catch-exception-or-base-exception (BLE001),
     	unary-prefix-increment-decrement (B002),
     	assignment-to-os-environ (B003),
     	unreliable-callable-check (B004),
     	strip-with-duplicate-characters (B005),
-    	mutable-argument-default (B006),
-    	function-call-in-default-argument (B008),
+    	mutable-parameter-default (B006),
+    	function-call-in-parameter-default (B008),
     	getattr-with-constant (B009),
     	setattr-with-constant (B010),
     	jump-statement-in-finally (B012),
@@ -5096,7 +5916,7 @@ fn default_rules() -> Result<()> {
     	duplicate-handler-exception (B014),
     	useless-comparison (B015),
     	raise-literal (B016),
-    	assert-raises-exception (B017),
+    	assert-raises-exception-or-base-exception (B017),
     	useless-expression (B018),
     	cached-instance-method (B019),
     	loop-variable-overrides-iterator (B020),
@@ -5140,7 +5960,7 @@ fn default_rules() -> Result<()> {
     	future-rewritable-type-annotation (FA100),
     	future-required-type-annotation (FA102),
     	f-string-in-gettext-call (INT001),
-    	format-in-gettext-call (INT002),
+    	str-format-in-gettext-call (INT002),
     	printf-in-gettext-call (INT003),
     	implicit-string-concatenation-in-collection-literal (ISC004),
     	direct-logger-instantiation (LOG001),
@@ -5160,17 +5980,17 @@ fn default_rules() -> Result<()> {
     	reimplemented-container-builtin (PIE807),
     	unnecessary-range-start (PIE808),
     	multiple-starts-ends-with (PIE810),
-    	unprefixed-type-param (PYI001),
+    	public-type-var-in-stub (PYI001),
     	complex-if-statement-in-stub (PYI002),
-    	unrecognized-version-info-check (PYI003),
-    	patch-version-comparison (PYI004),
-    	wrong-tuple-length-version-comparison (PYI005),
+    	unrecognized-version-info-check-in-stub (PYI003),
+    	patch-version-comparison-in-stub (PYI004),
+    	wrong-tuple-length-version-comparison-in-stub (PYI005),
     	bad-version-info-comparison (PYI006),
-    	unrecognized-platform-check (PYI007),
-    	unrecognized-platform-name (PYI008),
+    	unrecognized-platform-check-in-stub (PYI007),
+    	unrecognized-platform-name-in-stub (PYI008),
     	pass-statement-stub-body (PYI009),
     	non-empty-stub-body (PYI010),
-    	pass-in-class-body (PYI012),
+    	pass-in-stub-class-body (PYI012),
     	ellipsis-in-non-empty-class-body (PYI013),
     	assignment-default-in-stub (PYI015),
     	duplicate-union-member (PYI016),
@@ -5211,7 +6031,7 @@ fn default_rules() -> Result<()> {
     	pytest-duplicate-parametrize-test-cases (PT014),
     	pytest-deprecated-yield-fixture (PT020),
     	pytest-erroneous-use-fixtures-on-fixture (PT025),
-    	pytest-use-fixtures-without-parameters (PT026),
+    	pytest-use-fixtures-without-arguments (PT026),
     	pytest-warns-with-multiple-statements (PT031),
     	unnecessary-return-none (RET501),
     	duplicate-isinstance-call (SIM101),
@@ -5256,20 +6076,20 @@ fn default_rules() -> Result<()> {
     	late-future-import (F404),
     	non-module-level-star-import (F406),
     	future-feature-not-defined (F407),
-    	percent-format-invalid-format (F501),
+    	percent-format-invalid-syntax (F501),
     	percent-format-expected-mapping (F502),
     	percent-format-expected-sequence (F503),
-    	percent-format-extra-named-arguments (F504),
+    	percent-format-unused-named-arguments (F504),
     	percent-format-missing-argument (F505),
     	percent-format-mixed-positional-and-named (F506),
     	percent-format-positional-count-mismatch (F507),
     	percent-format-star-requires-sequence (F508),
     	percent-format-unsupported-format-character (F509),
-    	string-dot-format-invalid-format (F521),
-    	string-dot-format-extra-named-arguments (F522),
-    	string-dot-format-extra-positional-arguments (F523),
-    	string-dot-format-missing-arguments (F524),
-    	string-dot-format-mixing-automatic (F525),
+    	str-format-invalid-syntax (F521),
+    	str-format-unused-keyword-arguments (F522),
+    	str-format-unused-positional-arguments (F523),
+    	str-format-missing-arguments (F524),
+    	str-format-mixed-placeholder-numbering (F525),
     	f-string-missing-placeholders (F541),
     	multi-value-repeated-key-literal (F601),
     	multi-value-repeated-key-variable (F602),
@@ -5318,8 +6138,8 @@ fn default_rules() -> Result<()> {
     	misplaced-bare-raise (PLE0704),
     	repeated-keyword-argument (PLE1132),
     	await-outside-async (PLE1142),
-    	logging-too-many-args (PLE1205),
-    	logging-too-few-args (PLE1206),
+    	logging-too-many-arguments (PLE1205),
+    	logging-too-few-arguments (PLE1206),
     	bad-string-format-character (PLE1300),
     	bad-string-format-type (PLE1307),
     	bad-str-strip-call (PLE1310),
@@ -5337,7 +6157,7 @@ fn default_rules() -> Result<()> {
     	comparison-of-constant (PLR0133),
     	property-with-parameters (PLR0206),
     	manual-from-import (PLR0402),
-    	redefined-argument-from-local (PLR1704),
+    	redefined-parameter-from-local (PLR1704),
     	raise-stop-iteration-in-generator (PLR1708),
     	useless-return (PLR1711),
     	boolean-chained-comparison (PLR1716),
@@ -5353,7 +6173,7 @@ fn default_rules() -> Result<()> {
     	named-expr-without-context (PLW0131),
     	useless-exception-statement (PLW0133),
     	nan-comparison (PLW0177),
-    	bad-staticmethod-argument (PLW0211),
+    	bad-staticmethod-parameter (PLW0211),
     	super-without-brackets (PLW0245),
     	import-self (PLW0406),
     	global-variable-not-assigned (PLW0602),
@@ -5372,10 +6192,10 @@ fn default_rules() -> Result<()> {
     	deprecated-unittest-alias (UP005),
     	non-pep585-annotation (UP006),
     	non-pep604-annotation-union (UP007),
-    	super-call-with-parameters (UP008),
+    	redundant-super-arguments (UP008),
     	utf8-encoding-declaration (UP009),
     	unnecessary-future-import (UP010),
-    	lru-cache-without-parameters (UP011),
+    	lru-cache-call-without-arguments (UP011),
     	unnecessary-encode-utf8 (UP012),
     	functional-named-tuple (UP014),
     	datetime-timezone-utc (UP017),
@@ -5401,7 +6221,7 @@ fn default_rules() -> Result<()> {
     	unnecessary-class-parentheses (UP039),
     	non-pep695-type-alias (UP040),
     	timeout-error-alias (UP041),
-    	unnecessary-default-type-args (UP043),
+    	unnecessary-default-type-arguments (UP043),
     	non-pep646-unpack (UP044),
     	non-pep604-annotation-optional (UP045),
     	non-pep695-generic-class (UP046),
@@ -5426,8 +6246,8 @@ fn default_rules() -> Result<()> {
     	slice-to-remove-prefix-or-suffix (FURB188),
     	sorted-min-max (FURB192),
     	zip-instead-of-pairwise (RUF007),
-    	mutable-dataclass-default (RUF008),
-    	function-call-in-dataclass-default-argument (RUF009),
+    	mutable-dataclass-field-default (RUF008),
+    	function-call-in-dataclass-field-default (RUF009),
     	explicit-f-string-type-conversion (RUF010),
     	mutable-class-default (RUF012),
     	implicit-optional (RUF013),
@@ -5446,7 +6266,7 @@ fn default_rules() -> Result<()> {
     	decimal-from-float-literal (RUF032),
     	post-init-default (RUF033),
     	if-expr-with-identical-branches (RUF034),
-    	invalid-assert-message-literal-argument (RUF040),
+    	non-string-literal-as-assert-message (RUF040),
     	unnecessary-nested-literal (RUF041),
     	unnecessary-cast-to-int (RUF046),
     	map-int-version-parsing (RUF048),
@@ -5710,6 +6530,63 @@ fn fix_redirected_selectors_with_rule_names() -> Result<()> {
 
     ----- stderr -----
     "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn script_rule_selectors() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # [tool.ruff.lint]
+            # extend-select = ["renamed-rule", "rule-codes-in-selectors"]
+            # select = ["TCH", "F401"]
+            # ///
+            print("hello")
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(
+        test.check_command()
+            .args(["--preview", "script.py"]),
+        @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:5:14: renamed-rule: [*] Rule selector `TCH` redirects to `TC` in `lint.select`
+    script.py:5:21: rule-codes-in-selectors: [*] Rule code used instead of name in `lint.select`
+    Found 2 errors.
+    [*] 2 fixable with `--fix`.
+
+    ----- stderr -----
+    "
+    );
+
+    assert_cmd_snapshot!(
+        test.check_command()
+            .args(["--preview", "--diff", "script.py"]),
+        @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    --- script.py
+    +++ script.py
+    @@ -2,6 +2,6 @@
+     # /// script
+     # [tool.ruff.lint]
+     # extend-select = ["renamed-rule", "rule-codes-in-selectors"]
+    -# select = ["TCH", "F401"]
+    +# select = ["TC", "unused-import"]
+     # ///
+     print("hello")
+
+    Would fix 2 errors.
+
+    ----- stderr -----
+    "#
     );
 
     Ok(())

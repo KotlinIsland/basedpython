@@ -203,6 +203,10 @@ impl Options {
     pub fn from_uv_mode(mode: Option<RangedValue<UseUv>>) -> Self {
         Self {
             project_manager: mode.map(|mode| ProjectManagerOptions {
+                project: Some(mode.clone().map_value(|mode| match mode {
+                    UseUv::On => ProjectManager::Uv,
+                    UseUv::Off | UseUv::Scripts => ProjectManager::None,
+                })),
                 script: Some(mode.map_value(|mode| match mode {
                     UseUv::On | UseUv::Scripts => ScriptProjectManager::Uv,
                     UseUv::Off => ScriptProjectManager::None,
@@ -210,6 +214,15 @@ impl Options {
             }),
             ..Self::default()
         }
+    }
+
+    /// Whether these options explicitly select uv for project discovery.
+    pub(crate) fn project_uses_uv(&self) -> Option<bool> {
+        self.project_manager
+            .as_ref()?
+            .project
+            .as_ref()
+            .map(|manager| **manager == ProjectManager::Uv)
     }
 
     pub(crate) fn script_project_manager(&self) -> Option<&RangedValue<ScriptProjectManager>> {
@@ -1192,7 +1205,29 @@ fn self_environment_search_paths(
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ProjectManagerOptions {
+    /// The project manager to use for discovering the project's workspace and Python environment.
+    ///
+    /// This setting is in preview and may change between ty releases.
+    ///
+    /// - With `"none"` (the default), ty discovers the project and Python environment itself.
+    /// - With `"uv"`, ty uses [uv](https://docs.astral.sh/uv/) to discover the workspace root,
+    ///   Python environment, and dependency metadata. The environment must already be synchronized;
+    ///   ty does not install project dependencies. uv may update the lockfile. This requires
+    ///   uv 0.12.3 or newer.
+    ///
+    /// An explicit `TY_UV` takes precedence over this setting. If your editor marks the workspace
+    /// as untrusted, ty discovers the project without running uv.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#""none""#,
+        value_type = r#""uv" | "none""#,
+        example = r#"project = "uv""#
+    )]
+    pub project: Option<RangedValue<ProjectManager>>,
+
     /// The project manager to use for scripts with PEP 723 inline metadata.
+    ///
+    /// This setting is in preview and may change between ty releases.
     ///
     /// - With `"none"` (the default), ty looks for imported packages in your Python environment.
     ///   Install any third-party packages the script needs in that environment.
@@ -1216,6 +1251,20 @@ pub struct ProjectManagerOptions {
         example = r#"script = "uv""#
     )]
     pub script: Option<RangedValue<ScriptProjectManager>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum ProjectManager {
+    /// Discover the project and Python environment without a project manager.
+    None,
+    /// Discover the workspace, environment, and dependency metadata with uv.
+    Uv,
+}
+
+impl Combine for ProjectManager {
+    fn combine_with(&mut self, _other: Self) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
@@ -1292,8 +1341,8 @@ pub struct EnvironmentOptions {
     /// to determine a value:
     /// 1. Check for the `project.requires-python` setting in a `pyproject.toml` file
     ///    and use the minimum version from the specified range
-    /// 2. Check for an activated or configured Python environment
-    ///    and attempt to infer the Python version of that environment
+    /// 2. Try to infer the version from the configured or automatically discovered Python environment.
+    ///    This will often be either a project-local `.venv` or a system interpreter on `PATH`.
     /// 3. Fall back to the default value (see below)
     ///
     /// A script uses its inline `environment.python-version` first, then `requires-python`.
@@ -1491,12 +1540,14 @@ pub struct SrcOptions {
     /// - `./src` matches both files and directories
     /// - `src` matches a file or directory named `src`
     /// - `*` matches any (possibly empty) sequence of characters (except `/`).
-    /// - `**` matches zero or more path components.
-    ///   This sequence **must** form a single path component, so both `**a` and `b**` are invalid and will result in an error.
-    ///   A sequence of more than two consecutive `*` characters is also invalid.
-    /// - `?` matches any single character except `/`
-    /// - `[abc]` matches any character inside the brackets. Character sequences can also specify ranges of characters, as ordered by Unicode,
-    ///   so e.g. `[0-9]` specifies any character between `0` and `9` inclusive. An unclosed bracket is invalid.
+    /// - `**` matches zero or more path components when it forms a whole component. For example,
+    ///   `src/**/test.py` matches both `src/test.py` and `src/unit/test.py`. In `b**`, the stars
+    ///   match only within one component. The `**` must end the component, so `**a` is invalid.
+    ///   More than two consecutive stars are also invalid.
+    /// - `?` matches one UTF-8 byte except `/`. For example, `?.py` matches `a.py`, and
+    ///   `??.py` matches `é.py` because `é` takes two bytes.
+    /// - A bracket expression matches one byte from a set or range. For example, `[abc]` matches
+    ///   `a`, `b`, or `c`, and `[0-9]` matches an ASCII digit. An unclosed bracket is invalid.
     ///
     /// All paths are anchored relative to the project root (`src` only
     /// matches `<project_root>/src` and not `<project_root>/test/src`).
@@ -1523,12 +1574,14 @@ pub struct SrcOptions {
     /// - `./src` matches both files and directories
     /// - `src` matches files or directories named `src`
     /// - `*` matches any (possibly empty) sequence of characters (except `/`).
-    /// - `**` matches zero or more path components.
-    ///   This sequence **must** form a single path component, so both `**a` and `b**` are invalid and will result in an error.
-    ///   A sequence of more than two consecutive `*` characters is also invalid.
-    /// - `?` matches any single character except `/`
-    /// - `[abc]` matches any character inside the brackets. Character sequences can also specify ranges of characters, as ordered by Unicode,
-    ///   so e.g. `[0-9]` specifies any character between `0` and `9` inclusive. An unclosed bracket is invalid.
+    /// - `**` matches zero or more path components when it forms a whole component. For example,
+    ///   `src/**/test.py` matches both `src/test.py` and `src/unit/test.py`. In `b**`, the stars
+    ///   match only within one component. The `**` must end the component, so `**a` is invalid.
+    ///   More than two consecutive stars are also invalid.
+    /// - `?` matches one UTF-8 byte except `/`. For example, `?.py` matches `a.py`, and
+    ///   `??.py` matches `é.py` because `é` takes two bytes.
+    /// - A bracket expression matches one byte from a set or range. For example, `[abc]` matches
+    ///   `a`, `b`, or `c`, and `[0-9]` matches an ASCII digit. An unclosed bracket is invalid.
     /// - `!pattern` negates a pattern (undoes the exclusion of files that would otherwise be excluded)
     ///
     /// All paths are anchored relative to the project root (`src` only
@@ -3738,7 +3791,7 @@ fn build_module_glob_set(
 /// include = ["tests/**", "**/test_*.py"]
 ///
 /// [tool.ty.overrides.rules]
-/// possibly-unresolved-reference = "warn"
+/// missing-attribute = "warn"
 /// ```
 ///
 /// Or, to ignore a rule in generated files but retain enforcement in an important file:
@@ -3749,7 +3802,7 @@ fn build_module_glob_set(
 /// exclude = ["generated/important.py"]
 ///
 /// [tool.ty.overrides.rules]
-/// possibly-unresolved-reference = "ignore"
+/// missing-attribute = "ignore"
 /// ```
 #[derive(
     Debug,

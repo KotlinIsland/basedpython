@@ -260,7 +260,7 @@ fn at_python(db: &dyn Db, file: File, offset: TextSize) -> Option<(Named, TextRa
     }
 
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
-    let (names, value, range) = super::python::name_at(&parsed, offset)?;
+    let (names, value, range) = super::python::name_at(db, &parsed, offset)?;
 
     Some(match names {
         super::python::Names::Template => (Named::Template(value), range),

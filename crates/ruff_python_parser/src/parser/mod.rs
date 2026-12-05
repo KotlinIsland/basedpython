@@ -180,6 +180,13 @@ impl<'src> Parser<'src> {
     ) -> Self {
         let tokens = TokenSource::from_source(source, options.mode, start_offset);
 
+        // Standalone expressions (such as quoted annotations) never contain statements
+        // and often don't need scratch storage for expression lists either.
+        let (expr_capacity, stmt_capacity) = match options.mode {
+            Mode::Module | Mode::Ipython => (16, 32),
+            Mode::Expression | Mode::ParenthesizedExpression => (0, 0),
+        };
+
         Parser {
             options,
             source,
@@ -202,10 +209,10 @@ impl<'src> Parser<'src> {
             pending_narrow_props: Vec::new(),
             expr_consumed_suite: false,
             destructure_binders: 0,
-            expr_scratch: ScratchBuffer::with_capacity(16),
+            expr_scratch: ScratchBuffer::with_capacity(expr_capacity),
             keyword_scratch: ScratchBuffer::new(),
             parameter_scratch: ScratchBuffer::new(),
-            stmt_scratch: ScratchBuffer::with_capacity(32),
+            stmt_scratch: ScratchBuffer::with_capacity(stmt_capacity),
             alias_scratch: ScratchBuffer::new(),
             elif_else_scratch: ScratchBuffer::new(),
         }
@@ -296,14 +303,14 @@ impl<'src> Parser<'src> {
         // There's no fast path for when there are no parse errors because a lex error
         // always results in a parse error.
         if lex_errors.is_empty() {
-            return Parsed {
+            return Parsed::new(
                 syntax,
-                tokens: Tokens::new(tokens),
-                errors: parse_errors,
+                Tokens::new(tokens),
+                parse_errors,
                 ran_out_of_input,
-                unsupported_syntax_errors: self.unsupported_syntax_errors,
-                generated_names: self.generated_names,
-            };
+                self.unsupported_syntax_errors,
+                self.generated_names,
+            );
         }
 
         let mut merged = Vec::with_capacity(parse_errors.len().saturating_add(lex_errors.len()));
@@ -330,14 +337,14 @@ impl<'src> Parser<'src> {
         merged.extend(parse_errors);
         merged.extend(lex_errors.map(ParseError::from));
 
-        Parsed {
+        Parsed::new(
             syntax,
-            tokens: Tokens::new(tokens),
-            errors: merged,
+            Tokens::new(tokens),
+            merged,
             ran_out_of_input,
-            unsupported_syntax_errors: self.unsupported_syntax_errors,
-            generated_names: self.generated_names,
-        }
+            self.unsupported_syntax_errors,
+            self.generated_names,
+        )
     }
 
     /// basedpython: records that this parse, rather than the author, wrote the

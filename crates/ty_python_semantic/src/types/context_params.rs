@@ -141,7 +141,7 @@ pub(crate) fn resolve_context_argument<'db>(
             reached_block_scope = true;
             collect_block_candidates(db, env, file, scope, &mut candidates);
         }
-        collect_candidates(index, ancestor.node(), &module, &mut candidates);
+        collect_candidates(db, index, ancestor.node(), &module, &mut candidates);
 
         // in the call's own scope only declarations lexically before the call
         // are visible; everywhere a declaration never feeds a call nested in
@@ -672,6 +672,7 @@ fn collect_block_candidates<'db>(
 /// one scope, in source order. nested scopes are not entered — their
 /// declarations belong to them
 fn collect_candidates<'db>(
+    db: &'db dyn Db,
     index: &ty_python_core::SemanticIndex<'db>,
     node: &NodeWithScopeKind,
     module: &ruff_db::parsed::ParsedModuleRef,
@@ -684,7 +685,7 @@ fn collect_candidates<'db>(
             .count();
         for parameter in parameters.iter().map(ast::AnyParameterRef::as_parameter) {
             if parameter.is_context
-                && let Some(definition) = index.try_definition(parameter)
+                && let Some(definition) = index.try_definition(db, parameter)
             {
                 out.push(Candidate {
                     name: parameter.name.id.clone(),
@@ -698,12 +699,12 @@ fn collect_candidates<'db>(
 
     match node {
         NodeWithScopeKind::Module => {
-            collect_declarations(index, module.suite(), out);
+            collect_declarations(db, index, module.suite(), out);
         }
         NodeWithScopeKind::Function(function) => {
             let function = function.node(module);
             push_params(&function.parameters);
-            collect_declarations(index, &function.body, out);
+            collect_declarations(db, index, &function.body, out);
         }
         NodeWithScopeKind::Lambda(lambda) => {
             if let Some(parameters) = lambda.node(module).parameters.as_deref() {
@@ -711,7 +712,7 @@ fn collect_candidates<'db>(
             }
         }
         NodeWithScopeKind::Class(class) => {
-            collect_declarations(index, &class.node(module).body, out);
+            collect_declarations(db, index, &class.node(module).body, out);
         }
         _ => {}
     }
@@ -720,6 +721,7 @@ fn collect_candidates<'db>(
 /// walk a statement suite for `context` declarations, descending into
 /// compound statements but not into nested scopes
 fn collect_declarations<'db>(
+    db: &'db dyn Db,
     index: &ty_python_core::SemanticIndex<'db>,
     suite: &[ast::Stmt],
     out: &mut Vec<Candidate<'db>>,
@@ -728,7 +730,7 @@ fn collect_declarations<'db>(
         match stmt {
             ast::Stmt::AnnAssign(decl) => {
                 if let Some(target) = context_declaration_target(decl)
-                    && let Some(definition) = index.try_definition(decl)
+                    && let Some(definition) = index.try_definition(db, decl)
                 {
                     out.push(Candidate {
                         name: target.id.clone(),
@@ -739,33 +741,33 @@ fn collect_declarations<'db>(
                 }
             }
             ast::Stmt::If(stmt) => {
-                collect_declarations(index, &stmt.body, out);
+                collect_declarations(db, index, &stmt.body, out);
                 for clause in &stmt.elif_else_clauses {
-                    collect_declarations(index, &clause.body, out);
+                    collect_declarations(db, index, &clause.body, out);
                 }
             }
             ast::Stmt::While(stmt) => {
-                collect_declarations(index, &stmt.body, out);
-                collect_declarations(index, &stmt.orelse, out);
+                collect_declarations(db, index, &stmt.body, out);
+                collect_declarations(db, index, &stmt.orelse, out);
             }
             ast::Stmt::For(stmt) => {
-                collect_declarations(index, &stmt.body, out);
-                collect_declarations(index, &stmt.orelse, out);
+                collect_declarations(db, index, &stmt.body, out);
+                collect_declarations(db, index, &stmt.orelse, out);
             }
             ast::Stmt::With(stmt) => {
-                collect_declarations(index, &stmt.body, out);
+                collect_declarations(db, index, &stmt.body, out);
             }
             ast::Stmt::Try(stmt) => {
-                collect_declarations(index, &stmt.body, out);
+                collect_declarations(db, index, &stmt.body, out);
                 for ast::ExceptHandler::ExceptHandler(handler) in &stmt.handlers {
-                    collect_declarations(index, &handler.body, out);
+                    collect_declarations(db, index, &handler.body, out);
                 }
-                collect_declarations(index, &stmt.orelse, out);
-                collect_declarations(index, &stmt.finalbody, out);
+                collect_declarations(db, index, &stmt.orelse, out);
+                collect_declarations(db, index, &stmt.finalbody, out);
             }
             ast::Stmt::Match(stmt) => {
                 for case in &stmt.cases {
-                    collect_declarations(index, &case.body, out);
+                    collect_declarations(db, index, &case.body, out);
                 }
             }
             _ => {}

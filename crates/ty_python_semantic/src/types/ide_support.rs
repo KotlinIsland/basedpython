@@ -119,15 +119,15 @@ pub(crate) fn type_params_named_in<'db>(
     let owner = match index.scope(scope).node() {
         NodeWithScopeKind::FunctionTypeParameters(function) => Some((
             NodeWithScopeRef::Function(function.node(&module)),
-            index.expect_single_definition(function),
+            index.expect_single_definition(db, function),
         )),
         NodeWithScopeKind::ClassTypeParameters(class) => Some((
             NodeWithScopeRef::Class(class.node(&module)),
-            index.expect_single_definition(class),
+            index.expect_single_definition(db, class),
         )),
         NodeWithScopeKind::TypeAliasTypeParameters(alias) => Some((
             NodeWithScopeRef::TypeAlias(alias.node(&module)),
-            index.expect_single_definition(alias),
+            index.expect_single_definition(db, alias),
         )),
         _ => None,
     };
@@ -842,7 +842,7 @@ impl<'a> ImplementationsFinder<'a> {
             .and_then(|property| property.accessor_role(db, function_definition));
         let class_node = containing_scope.node(db).as_class()?;
         let class_definition = semantic_index(db, containing_scope.program_file(db))
-            .expect_single_definition(class_node);
+            .expect_single_definition(db, class_node);
         let class_ty = binding_type(db, class_definition);
         let root = extract_class_literal(db, &env, class_ty)?;
 
@@ -959,7 +959,7 @@ fn class_implementations_for_file<'db>(
 ) -> Vec<ResolvedDefinition<'db>> {
     let mut definitions = Vec::new();
 
-    for candidate in reachable_class_literals_in_file(db, file) {
+    for &candidate in reachable_class_literals_in_file(db, file) {
         if roots.contains(&candidate) || !class_mro_intersects(db, candidate, roots) {
             continue;
         }
@@ -997,7 +997,7 @@ fn member_implementations_for_file<'db>(
 ) -> Vec<ResolvedDefinition<'db>> {
     let mut definitions = Vec::new();
 
-    for candidate in reachable_class_literals_in_file(db, file) {
+    for &candidate in reachable_class_literals_in_file(db, file) {
         // The implementations selected for the roots were collected during finder preparation.
         if roots.contains(&candidate) {
             continue;
@@ -1125,7 +1125,7 @@ fn own_member_definitions<'db>(
         else {
             continue;
         };
-        let use_def = index.use_def_map(function_scope_id);
+        let use_def = index.use_def_map(db, function_scope_id);
         instance_definitions.extend(
             use_def
                 .reachable_member_declarations(place_id)
@@ -2167,7 +2167,7 @@ fn extension_operator_definitions<'db>(
     // to, which is what the IDE is being asked for
     let bindings = match operator.resolution.ty.try_call(db, env, arguments) {
         Ok(bindings) => bindings,
-        Err(error) => *error.into_bindings(),
+        Err(error) => error.into_bindings(),
     };
     let callable_type = promote_for_self(db, env, bindings.callable_type());
     let definitions = bindings
@@ -2575,7 +2575,7 @@ fn direct_subtypes<'db>(
         // guard through class search and range collection, which can also load this file's AST.
         let _ast_guard =
             parsed_module(db, program_file.python_file(db)).load_then_clear_on_drop(db);
-        for class_ty in reachable_class_literals_in_file(db, program_file) {
+        for &class_ty in reachable_class_literals_in_file(db, program_file) {
             let bases = class_ty.explicit_bases(db);
             let is_subtype = if target_is_object
                 && bases.is_empty()
@@ -2764,10 +2764,11 @@ pub fn is_enum_class<'db>(
 }
 
 /// Enumerates the reachable class definitions in `file`.
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn reachable_class_literals_in_file<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-) -> Vec<ClassLiteral<'db>> {
+) -> Box<[ClassLiteral<'db>]> {
     let env = ProgramEnvironment::from_file(file);
     let index = semantic_index(db, file);
     let parsed = parsed_module(db, file.python_file(db)).load(db);
@@ -2780,7 +2781,7 @@ fn reachable_class_literals_in_file<'db>(
         };
 
         // Map AST class node to its definition in the semantic index.
-        let definition = index.expect_single_definition(class_node);
+        let definition = index.expect_single_definition(db, class_node);
         if !matches!(definition.kind(db), DefinitionKind::Class(_)) {
             continue;
         }
@@ -2797,7 +2798,7 @@ fn reachable_class_literals_in_file<'db>(
         }
     }
 
-    classes
+    classes.into_boxed_slice()
 }
 
 /// Extract a `ClassLiteral` from a `Type`, handling various type forms.
@@ -3567,7 +3568,7 @@ pub fn inherited_parameter_source(
 ) -> Option<ParameterTypeSource> {
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(parameter)?;
+    let definition = index.try_definition(db, parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
     let (overloads, implementation) = function.overloads_and_implementation(db);
     if !overloads.is_empty() && implementation.is_some() {
@@ -3648,7 +3649,7 @@ pub fn class_member_definitions<'db>(
         let table = index.place_table(file_scope);
         let mut seen = FxHashSet::default();
         for (symbol, declarations, bindings) in
-            index.use_def_map(file_scope).all_reachable_symbols()
+            index.use_def_map(db, file_scope).all_reachable_symbols()
         {
             let name = table.symbol(symbol).name();
             let definitions = declarations
@@ -3824,7 +3825,7 @@ fn written_member_definitions<'db>(
 fn declaring_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<ClassType<'db>> {
     let scope = definition.scope(db);
     let class_node = scope.node(db).as_class()?;
-    let class = semantic_index(db, scope.program_file(db)).try_definition(class_node)?;
+    let class = semantic_index(db, scope.program_file(db)).try_definition(db, class_node)?;
     Some(original_class_type(db, class)?.identity_specialization(db))
 }
 
@@ -3957,7 +3958,7 @@ pub fn overridable_members<'db>(
         .filter_map(ClassBase::into_class)
         .enumerate()
     {
-        let Some((literal, _)) = superclass.static_class_literal(db) else {
+        let Some((literal, _)) = superclass.static_class_literal_and_specialization(db) else {
             continue;
         };
         let inherited = depth > 0;
@@ -4305,7 +4306,7 @@ pub fn inherited_methods<'db>(
         .filter_map(ClassBase::into_class)
         .enumerate()
     {
-        let Some((literal, _)) = superclass.static_class_literal(db) else {
+        let Some((literal, _)) = superclass.static_class_literal_and_specialization(db) else {
             continue;
         };
         for member in all_end_of_scope_members(db, literal.body_scope(db)) {
@@ -4634,7 +4635,7 @@ pub fn inherited_parameter_annotation<'db>(
 ) -> Option<Type<'db>> {
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(parameter)?;
+    let definition = index.try_definition(db, parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
 
     let signature = function.last_definition_raw_signature(db, ReturnCallableTypeVarScope::Public);
@@ -4671,7 +4672,7 @@ pub fn pytest_fixture_parameter_type<'db>(
     }
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(parameter)?;
+    let definition = index.try_definition(db, parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
     let env = model.program_environment();
     let ty = crate::types::dedicated::pytest::injected_parameter_type(
@@ -4699,7 +4700,7 @@ pub fn stub_type_in_runtime_function<'db>(
     ty: Type<'db>,
 ) -> Option<Type<'db>> {
     let db = model.db();
-    let definition = semantic_index(db, model.program_file()).try_definition(function)?;
+    let definition = semantic_index(db, model.program_file()).try_definition(db, function)?;
     crate::types::stub_implementation::stub_type_for_function(db, definition, ty)
 }
 
@@ -4796,7 +4797,7 @@ pub fn inferred_base_type_arguments<'db>(
 ) -> Vec<(TextRange, Vec<BaseTypeArgument<'db>>)> {
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.expect_single_definition(class_def);
+    let definition = index.expect_single_definition(db, class_def);
     let Some(ClassLiteral::Static(class)) = original_class_type(db, definition) else {
         return Vec::new();
     };
@@ -4889,7 +4890,7 @@ fn inferred_parameter_hole<'db>(
 ) -> Option<BoundTypeVarInstance<'db>> {
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(parameter)?;
+    let definition = index.try_definition(db, parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
 
     let signature = function.last_definition_raw_signature(db, ReturnCallableTypeVarScope::Public);
@@ -4919,7 +4920,7 @@ pub fn inherited_parameter_default(
     }
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(&parameter.parameter)?;
+    let definition = index.try_definition(db, &parameter.parameter)?;
     let function = nearest_enclosing_function(db, index, definition.scope(db))?;
 
     let signature = function.last_definition_raw_signature(db, ReturnCallableTypeVarScope::Public);
@@ -4981,7 +4982,7 @@ pub fn repeated_underscore_lowering(
 ) -> Option<Result<UnderscoreLowering, UnderscoreRefusal>> {
     let db = model.db();
     let index = semantic_index(db, db.program_file(model.file()));
-    let definition = index.try_definition(function)?;
+    let definition = index.try_definition(db, function)?;
     infer_definition_types(db, definition)
         .function_type(definition)?
         .literal(db)
@@ -5055,7 +5056,7 @@ pub fn inferred_return_type<'db>(
     // a decorated function's *binding* type is whatever its decorators return — a property
     // getter's is the descriptor — while the undecorated function carries the signature the
     // source wrote
-    let definition = index.try_definition(function)?;
+    let definition = index.try_definition(db, function)?;
     let function = infer_definition_types(db, definition).function_type(definition)?;
 
     let return_ty = function
@@ -5089,7 +5090,7 @@ pub fn inferred_return_predicate<'db>(
 ) -> Option<InferredReturnPredicate<'db>> {
     let db = model.db();
     let index = semantic_index(db, model.program_file());
-    let definition = index.try_definition(function)?;
+    let definition = index.try_definition(db, function)?;
     let function = infer_definition_types(db, definition).function_type(definition)?;
     let signature = function.last_definition_raw_signature(db, ReturnCallableTypeVarScope::Public);
     let env = model.program_environment();
@@ -5122,7 +5123,7 @@ pub fn data_class_conversion_obstacle(
 ) -> Option<&'static str> {
     let db = model.db();
     let index = semantic_index(db, model.program_file());
-    let definition = index.try_definition(class)?;
+    let definition = index.try_definition(db, class)?;
     let literal = crate::types::infer::original_class_type(db, definition)?;
     let Some(static_class) = literal.as_static() else {
         return Some("the class is not one ty can read statically");
@@ -5159,7 +5160,7 @@ pub fn new_attribute_obstacle(
     let db = model.db();
     let index = semantic_index(db, model.program_file());
     let Some(literal) = index
-        .try_definition(class)
+        .try_definition(db, class)
         .and_then(|definition| crate::types::infer::original_class_type(db, definition))
     else {
         return Some("the class is not one ty can read");
@@ -5204,7 +5205,7 @@ pub fn class_instance_has_member(
     let env = model.program_environment();
     let index = semantic_index(db, model.program_file());
     let Some(literal) = index
-        .try_definition(class)
+        .try_definition(db, class)
         .and_then(|definition| crate::types::infer::original_class_type(db, definition))
     else {
         return true;
@@ -5224,7 +5225,8 @@ pub fn hintable_parameter_type<'db>(
     parameter: &ast::Parameter,
 ) -> Option<Type<'db>> {
     let db = model.db();
-    let definition = semantic_index(db, db.program_file(model.file())).try_definition(parameter)?;
+    let definition =
+        semantic_index(db, db.program_file(model.file())).try_definition(db, parameter)?;
 
     match binding_type(db, definition) {
         Type::TypeVar(bound_typevar) if bound_typevar.typevar(db).is_self(db) => None,
@@ -5355,7 +5357,7 @@ pub fn declared_assignment_type<'db>(
 ) -> Option<Type<'db>> {
     let db = model.db();
     let index = semantic_index(db, model.program_file());
-    let definition = index.try_definition(assignment)?;
+    let definition = index.try_definition(db, assignment)?;
     match infer_definition_types(db, definition).inferred_declaration(definition) {
         crate::types::infer::InferredDeclaration::Declared(declared) => declared.inner_type(),
         crate::types::infer::InferredDeclaration::Rejected => None,
@@ -5654,7 +5656,10 @@ pub fn own_class_member_names<'db>(
     let Type::NominalInstance(instance) = ty else {
         return FxIndexSet::default();
     };
-    let Some((class, _)) = instance.class(db, env).static_class_literal(db) else {
+    let Some((class, _)) = instance
+        .class(db, env)
+        .static_class_literal_and_specialization(db)
+    else {
         return FxIndexSet::default();
     };
 
@@ -5750,7 +5755,7 @@ pub fn sealed_classes_listing(
     let index = semantic_index(db, file);
     let mut listing = SealedListing::default();
     let Some(ClassLiteral::Static(class)) =
-        original_class_type(db, index.expect_single_definition(class_def))
+        original_class_type(db, index.expect_single_definition(db, class_def))
     else {
         return listing;
     };

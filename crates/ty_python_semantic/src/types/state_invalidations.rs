@@ -542,7 +542,8 @@ fn local_binding<'db>(
             if let NodeWithScopeKind::Function(function) = index.scope(scope).node() {
                 let function = function.node(module);
                 if !function.is_trailing_lambda
-                    && let Some(parameter) = function_parameters(index, function).get(&definition)
+                    && let Some(parameter) =
+                        function_parameters(db, index, function).get(&definition)
                 {
                     return LocalBinding::Parameter {
                         scope,
@@ -790,7 +791,7 @@ fn parameter_roots<'db>(
     let module = parsed_module(db, overload.python_file(db)).load(db);
     let index = semantic_index(db, overload.program_file(db));
     let node = overload.node(db, file, &module);
-    parameter_definitions(index, node)
+    parameter_definitions(db, index, node)
         .map(|(index, parameter, definition)| ParameterRoot {
             index,
             root: PlaceRoot {
@@ -964,7 +965,7 @@ fn file_compositions<'db>(
                     }
                     continue;
                 }
-                let Some(definition) = index.try_definition(node) else {
+                let Some(definition) = index.try_definition(db, node) else {
                     continue;
                 };
                 let Some(function) =
@@ -1013,7 +1014,7 @@ fn file_compositions<'db>(
         let kind = if known == KnownFunction::BasedpythonUiRemember {
             ComputationKind::Remember
         } else {
-            ComputationKind::Derived(derived_binding(index, &module, file_scope, lambda))
+            ComputationKind::Derived(derived_binding(db, index, &module, file_scope, lambda))
         };
         computations.push(Computation {
             lambda: scope,
@@ -1033,6 +1034,7 @@ fn file_compositions<'db>(
 /// `scope`) is bound to, when the call is the whole value of an assignment to
 /// one name in the enclosing scope.
 fn derived_binding<'db>(
+    db: &'db dyn Db,
     index: &SemanticIndex<'db>,
     module: &ParsedModuleRef,
     scope: FileScopeId,
@@ -1052,7 +1054,7 @@ fn derived_binding<'db>(
     finder.visit_body(body);
     let (target, definition) = finder.found?;
     Some(DerivedBinding {
-        definition: index.try_definition(definition)?,
+        definition: index.try_definition(db, definition)?,
         name: target.id.clone(),
         declaration: target.range(),
         global: parent.is_global(),
@@ -1247,7 +1249,7 @@ fn resolve_write<'db>(
         program_file,
         index,
         module,
-        enclosing_parameters(index, module, scope),
+        enclosing_parameters(db, index, module, scope),
         scope,
     );
     match expr {
@@ -1296,6 +1298,7 @@ fn resolve_write<'db>(
 /// enclosing `def` that is not a content block — which decide how a name the
 /// scope writes is seen: as that function's parameter, a local, or a global.
 fn enclosing_parameters<'db>(
+    db: &'db dyn Db,
     index: &SemanticIndex<'db>,
     module: &ParsedModuleRef,
     scope: FileScopeId,
@@ -1305,7 +1308,7 @@ fn enclosing_parameters<'db>(
             NodeWithScopeKind::Function(function) => {
                 let function = function.node(module);
                 if !function.is_trailing_lambda {
-                    return function_parameters(index, function);
+                    return function_parameters(db, index, function);
                 }
             }
             NodeWithScopeKind::Module | NodeWithScopeKind::Class(_) => break,

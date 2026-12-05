@@ -92,17 +92,19 @@ def outer[T](value: T) -> None:
     def inner(t: T = 1) -> None: ...
 ```
 
-## a default whose type names the type variable
+## a display as a default
 
-a default is typed as one value, made once when the function is defined and shared by every call.
-`[1]` inferred against `list[T]` is a `list[T | int]`, a type that names `T`, but no call can make
-the list that is actually there hold its own `T`: appending to it in one call would put that call's
-`T` into the list the next call sees. so such a default initialises nothing, and is reported.
+a display that does not fit the annotation is inferred on its own, so `[1]` against `list[T]` is a
+`list[int]`. it fits only `T = int`, and initialises `T` like any other default, so a call that
+solves `T` to something else can't fall back on it.
 
 ```py
-# error: [invalid-parameter-default] "Default value of type `list[T@first_or | int]` is not assignable to annotated parameter type `list[T@first_or]`"
 def first_or[T](value: T, fallback: list[T] = [1]) -> list[T]:
     return fallback
+
+reveal_type(first_or(2))  # revealed: list[int]
+# error: [invalid-argument-type] "Default value of parameter `fallback` of function `first_or` does not fit this call: Expected `list[Literal["a"] | int]`, found `list[int]`"
+first_or("a")
 ```
 
 a default that fits whatever `T` is, like `[]` against `list[T]`, is unaffected.

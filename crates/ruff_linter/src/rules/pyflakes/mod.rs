@@ -70,24 +70,24 @@ mod tests {
     #[test_case(Rule::PossiblyUndefinedNameWithStarImport, Path::new("F405.py"))]
     #[test_case(Rule::NonModuleLevelStarImport, Path::new("F406.py"))]
     #[test_case(Rule::FutureFeatureNotDefined, Path::new("F407.py"))]
-    #[test_case(Rule::PercentFormatInvalidFormat, Path::new("F50x.py"))]
+    #[test_case(Rule::PercentFormatInvalidSyntax, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatExpectedMapping, Path::new("F502.py"))]
     #[test_case(Rule::PercentFormatExpectedMapping, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatExpectedSequence, Path::new("F503.py"))]
     #[test_case(Rule::PercentFormatExpectedSequence, Path::new("F50x.py"))]
-    #[test_case(Rule::PercentFormatExtraNamedArguments, Path::new("F504.py"))]
-    #[test_case(Rule::PercentFormatExtraNamedArguments, Path::new("F50x.py"))]
+    #[test_case(Rule::PercentFormatUnusedNamedArguments, Path::new("F504.py"))]
+    #[test_case(Rule::PercentFormatUnusedNamedArguments, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatMissingArgument, Path::new("F504.py"))]
     #[test_case(Rule::PercentFormatMissingArgument, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatMixedPositionalAndNamed, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatPositionalCountMismatch, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatStarRequiresSequence, Path::new("F50x.py"))]
     #[test_case(Rule::PercentFormatUnsupportedFormatCharacter, Path::new("F50x.py"))]
-    #[test_case(Rule::StringDotFormatInvalidFormat, Path::new("F521.py"))]
-    #[test_case(Rule::StringDotFormatExtraNamedArguments, Path::new("F522.py"))]
-    #[test_case(Rule::StringDotFormatExtraPositionalArguments, Path::new("F523.py"))]
-    #[test_case(Rule::StringDotFormatMissingArguments, Path::new("F524.py"))]
-    #[test_case(Rule::StringDotFormatMixingAutomatic, Path::new("F525.py"))]
+    #[test_case(Rule::StrFormatInvalidSyntax, Path::new("F521.py"))]
+    #[test_case(Rule::StrFormatUnusedKeywordArguments, Path::new("F522.py"))]
+    #[test_case(Rule::StrFormatUnusedPositionalArguments, Path::new("F523.py"))]
+    #[test_case(Rule::StrFormatMissingArguments, Path::new("F524.py"))]
+    #[test_case(Rule::StrFormatMixedPlaceholderNumbering, Path::new("F525.py"))]
     #[test_case(Rule::FStringMissingPlaceholders, Path::new("F541.py"))]
     #[test_case(Rule::MultiValueRepeatedKeyLiteral, Path::new("F601.py"))]
     #[test_case(Rule::MultiValueRepeatedKeyVariable, Path::new("F602.py"))]
@@ -2641,6 +2641,75 @@ mod tests {
             pass
         ",
             &[Rule::ImportShadowedByLoopVar],
+        );
+    }
+
+    #[test]
+    fn shadowed_by_for_in_nested_branch() {
+        // Test that a for loop variable nested in a branch still shadows an
+        // import from an enclosing branch.
+        flakes(
+            r"
+        import fu
+        fu.bar()
+        if fu.baz:
+            for fu in ():
+                pass
+        ",
+            &[Rule::ImportShadowedByLoopVar],
+        );
+        flakes(
+            r"
+        import fu
+        fu.bar()
+        def f(xs, c):
+            if c:
+                for fu in xs:
+                    pass
+        ",
+            &[Rule::ImportShadowedByLoopVar],
+        );
+        flakes(
+            r"
+        import os
+        if os.name:
+            import fu
+            fu.bar()
+            if fu.baz:
+                for fu in ():
+                    pass
+        ",
+            &[Rule::ImportShadowedByLoopVar],
+        );
+        // The import can also be the more deeply nested of the two bindings.
+        flakes(
+            r"
+        import os
+        if os.name:
+            import fu
+            fu.bar()
+        for fu in ():
+            pass
+        ",
+            &[Rule::ImportShadowedByLoopVar],
+        );
+    }
+
+    #[test]
+    fn shadowed_by_for_in_different_branch() {
+        // Test that a for loop variable doesn't shadow an import in a
+        // different branch of the same `if` statement.
+        flakes(
+            r"
+        import os
+        if os.name:
+            import fu
+            fu.bar()
+        else:
+            for fu in ():
+                pass
+        ",
+            &[],
         );
     }
 

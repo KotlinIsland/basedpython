@@ -41,8 +41,8 @@ use crate::types::constraints::projection::{ProjectionTypeBudget, SolutionBudget
 use crate::types::constraints::resolution::SolutionType;
 use crate::types::constraints::{
     CandidateSolutions, CandidateTypeVarSolution, ConstraintFailureEvidence, ConstraintProvenance,
-    ConstraintSet, ConstraintSetBuilder, PathBoundSolution, ReportDiagnostics, SolutionPaths,
-    Solutions,
+    ConstraintSet, ConstraintSetBuilder, Construction, ConstructionBudget, OwnedConstraintSet,
+    PathBoundSolution, ReportDiagnostics, SolutionPaths, Solutions,
 };
 use crate::types::context::LintDiagnosticGuardBuilder;
 use crate::types::context_params::{
@@ -72,7 +72,7 @@ use crate::types::infer::{TypeContextKind, original_class_type};
 use crate::types::known_instance::{
     FieldInstance, InternedConstraintSetSolution, MethodWrapper, MethodWrapperKind,
 };
-use crate::types::relation::TypeVarEvaluation;
+use crate::types::protocol_class::has_all_protocol_members_defined;
 use crate::types::signatures::{
     CallableSignature, Parameter, ParameterDisplayName, ParameterKind, Parameters, ParametersKind,
     PartialApplication,
@@ -662,6 +662,54 @@ impl<'db> BindingsElement<'db> {
             .unwrap_or(CallErrorPriority::NotCallable)
     }
 
+    /// Report a single callable's errors or the highest-priority errors of a failing intersection.
+    fn report_diagnostics(
+        &self,
+        context: &CallDiagnosticContext<'_, '_, 'db, '_>,
+        node: ast::AnyNodeRef,
+        union: Option<&UnionDiagnosticContext<'db>>,
+    ) {
+        if let [item] = self.items.as_slice() {
+            if item.has_own_diagnostics() {
+                let variant = union.map(|union| CompoundDiagnostic::UnionVariant {
+                    variant: self.callable_type,
+                    union,
+                });
+                item.callable().report_diagnostics(
+                    context,
+                    node,
+                    variant.as_ref(),
+                    item.constructed_instance_type(),
+                );
+            }
+            return;
+        }
+
+        let db = context.db();
+        if self.as_result(db).is_ok() {
+            return;
+        }
+
+        let max_priority = self.error_priority(db);
+        for item in &self.items {
+            if item.error_priority(db) != max_priority || !item.has_own_diagnostics() {
+                continue;
+            }
+            let binding = item.callable();
+            let diagnostic = CompoundDiagnostic::IntersectionElement {
+                element: binding.callable_type,
+                intersection: self.callable_type,
+                union,
+            };
+            binding.report_diagnostics(
+                context,
+                node,
+                Some(&diagnostic),
+                item.constructed_instance_type(),
+            );
+        }
+    }
+
     /// Returns true if any binding in this element is callable.
     fn is_callable(&self) -> bool {
         self.items.iter().any(CallableItem::is_callable)
@@ -692,7 +740,7 @@ pub(crate) struct Bindings<'db> {
 
     /// The elements of this binding. For a union, each element is a union variant.
     /// Each element may contain multiple `CallableBinding`s if it came from an intersection.
-    elements: SmallVec<[BindingsElement<'db>; 1]>,
+    elements: Vec<BindingsElement<'db>>,
 
     /// The lexical scope used to detect recursive generic calls.
     call_site_scope: Option<ScopeId<'db>>,
@@ -920,7 +968,7 @@ impl<'db> Bindings<'db> {
             }
         }
         assert!(!inner_items_acc.is_empty());
-        let elements = smallvec![BindingsElement {
+        let elements = vec![BindingsElement {
             callable_type,
             items: inner_items_acc,
             combination,
@@ -1277,6 +1325,15 @@ impl<'db> Bindings<'db> {
                 }
             }
         });
+    }
+
+    /// Whether the solver retried without the declared type for any selected overload.
+    pub(crate) fn ignored_declared_constraints(&self) -> bool {
+        let mut ignored_declared_constraints = false;
+        self.visit_type_context_callables(&mut |callable| {
+            ignored_declared_constraints |= callable.ignored_declared_constraints();
+        });
+        ignored_declared_constraints
     }
 
     /// Returns `true` if every element of the union contains an intersection element with a matching
@@ -1930,21 +1987,10 @@ impl<'db> Bindings<'db> {
             return;
         }
 
-        if let Some(item) = self.single_item() {
-            if item.has_own_diagnostics() {
-                item.callable().report_diagnostics(
-                    context,
-                    node,
-                    None,
-                    item.constructed_instance_type(),
-                );
-            }
-        } else {
-            // Report diagnostics for each element (union variant).
-            // Each element may be a single binding or an intersection of bindings.
-            for element in &self.elements {
-                self.report_element_diagnostics(context, node, element);
-            }
+        let union =
+            (self.elements.len() > 1).then(|| UnionDiagnosticContext::new(self.callable_type()));
+        for element in &self.elements {
+            element.report_diagnostics(context, node, union.as_ref());
         }
 
         // Report deferred constructor diagnostics when the matched overload is instance-returning.
@@ -1965,85 +2011,6 @@ impl<'db> Bindings<'db> {
                 continue;
             }
             downstream_bindings.report_diagnostics_impl(context, node);
-        }
-    }
-
-    /// Report diagnostics for a single union element.
-    /// If the element is an intersection where all bindings failed, use priority hierarchy.
-    fn report_element_diagnostics(
-        &self,
-        context: &CallDiagnosticContext<'_, '_, 'db, '_>,
-        node: ast::AnyNodeRef,
-        element: &BindingsElement<'db>,
-    ) {
-        // If this element succeeded, no diagnostics to report
-        if element.as_result(context.db()).is_ok() {
-            return;
-        }
-
-        let is_union = self.elements.len() > 1;
-
-        // For intersection elements, use priority hierarchy
-        if element.is_intersection() {
-            // Find the highest priority error among bindings in this element
-            let max_priority = element.error_priority(context.db());
-
-            // Only report errors from bindings with the highest priority
-            for item in &element.items {
-                let binding = item.callable();
-                if item.error_priority(context.db()) == max_priority {
-                    if !item.has_own_diagnostics() {
-                        continue;
-                    }
-                    if is_union {
-                        // Use layered diagnostic for intersection inside a union
-                        let layered_diag = LayeredDiagnostic {
-                            union_callable_type: self.callable_type(),
-                            intersection_callable_type: element.callable_type,
-                            binding,
-                        };
-                        binding.report_diagnostics(
-                            context,
-                            node,
-                            Some(&layered_diag),
-                            item.constructed_instance_type(),
-                        );
-                    } else {
-                        // Just intersection, no union context needed
-                        let intersection_diag = IntersectionDiagnostic {
-                            callable_type: element.callable_type,
-                            binding,
-                        };
-                        binding.report_diagnostics(
-                            context,
-                            node,
-                            Some(&intersection_diag),
-                            item.constructed_instance_type(),
-                        );
-                    }
-                }
-            }
-        } else {
-            // Single binding in this element - report as a union variant
-            if let Some(item) = element.items.first() {
-                if !item.has_own_diagnostics() {
-                    return;
-                }
-                let binding = item.callable();
-                if element.as_result(context.db()).is_ok() {
-                    return;
-                }
-                let union_diag = UnionDiagnostic {
-                    callable_type: self.callable_type(),
-                    variant_type: element.callable_type,
-                };
-                binding.report_diagnostics(
-                    context,
-                    node,
-                    Some(&union_diag),
-                    item.constructed_instance_type(),
-                );
-            }
         }
     }
 
@@ -3270,8 +3237,9 @@ impl<'db> Bindings<'db> {
                             overload.set_return_type(Type::DataclassTransformer(params));
                         }
 
-                        Some(KnownFunction::Unpack) => {
-                            let [Some(format), Some(_buffer)] = overload.parameter_types() else {
+                        Some(KnownFunction::Unpack | KnownFunction::UnpackFrom) => {
+                            let [Some(format), Some(_buffer), ..] = overload.parameter_types()
+                            else {
                                 continue;
                             };
 
@@ -3402,7 +3370,7 @@ impl<'db> Bindings<'db> {
                         let result = constraints.into_owned(|constraints| {
                             let Some(lower) = normalize_constraint_bound(db, env, typevar, *lower)
                             else {
-                                return ConstraintSet::from_bool(constraints, false);
+                                return ConstraintSet::never(constraints.builder);
                             };
                             ConstraintSet::constrain_typevar_lower_bound(
                                 db,
@@ -3432,7 +3400,7 @@ impl<'db> Bindings<'db> {
                         let result = constraints.into_owned(|constraints| {
                             let Some(upper) = normalize_constraint_bound(db, env, typevar, *upper)
                             else {
-                                return ConstraintSet::from_bool(constraints, false);
+                                return ConstraintSet::never(constraints.builder);
                             };
                             ConstraintSet::constrain_typevar_upper_bound(
                                 db,
@@ -3462,7 +3430,7 @@ impl<'db> Bindings<'db> {
                         let result = constraints.into_owned(|constraints| {
                             let Some(value) = normalize_constraint_bound(db, env, typevar, *value)
                             else {
-                                return ConstraintSet::from_bool(constraints, false);
+                                return ConstraintSet::never(constraints.builder);
                             };
                             ConstraintSet::constrain_typevar_equivalence_bound(
                                 db,
@@ -3495,7 +3463,7 @@ impl<'db> Bindings<'db> {
                                 normalize_constraint_bound(db, env, typevar, *lower),
                                 normalize_constraint_bound(db, env, typevar, *upper),
                             ) else {
-                                return ConstraintSet::from_bool(constraints, false);
+                                return ConstraintSet::never(constraints.builder);
                             };
                             ConstraintSet::constrain_typevar(
                                 db,
@@ -3518,10 +3486,7 @@ impl<'db> Bindings<'db> {
                         if !overload.parameter_types().is_empty() {
                             return;
                         }
-                        let constraints = ConstraintSetBuilder::new();
-                        let result = constraints
-                            .into_owned(|constraints| ConstraintSet::from_bool(constraints, true));
-                        let tracked = InternedConstraintSet::new(db, result);
+                        let tracked = InternedConstraintSet::new(db, OwnedConstraintSet::always());
                         overload.set_return_type(Type::KnownInstance(
                             KnownInstanceType::ConstraintSet(tracked),
                         ));
@@ -3531,10 +3496,7 @@ impl<'db> Bindings<'db> {
                         if !overload.parameter_types().is_empty() {
                             return;
                         }
-                        let constraints = ConstraintSetBuilder::new();
-                        let result = constraints
-                            .into_owned(|constraints| ConstraintSet::from_bool(constraints, false));
-                        let tracked = InternedConstraintSet::new(db, result);
+                        let tracked = InternedConstraintSet::new(db, OwnedConstraintSet::default());
                         overload.set_return_type(Type::KnownInstance(
                             KnownInstanceType::ConstraintSet(tracked),
                         ));
@@ -3653,7 +3615,9 @@ impl<'db> Bindings<'db> {
                         };
 
                         let constraints = ConstraintSetBuilder::new();
-                        let set = constraints.load(db, env, tracked.constraints(db));
+                        let set = constraints
+                            .unlimited()
+                            .load(db, env, tracked.constraints(db));
                         let result = match set.solutions(db, env, inferable) {
                             Ok(Solutions::Constrained(paths)) => Type::heterogeneous_tuple(
                                 db,
@@ -3739,7 +3703,9 @@ impl<'db> Bindings<'db> {
                         };
 
                         let constraints = ConstraintSetBuilder::new();
-                        let set = constraints.load(db, env, tracked.constraints(db));
+                        let set = constraints
+                            .unlimited()
+                            .load(db, env, tracked.constraints(db));
                         let result = match set.solutions(db, env, inferable) {
                             Ok(Solutions::Constrained(paths)) => Type::heterogeneous_tuple(
                                 db,
@@ -3894,7 +3860,7 @@ impl<'db> From<CallableBinding<'db>> for Bindings<'db> {
     fn from(from: CallableBinding<'db>) -> Bindings<'db> {
         Bindings {
             callable_type: from.callable_type,
-            elements: smallvec_inline![BindingsElement {
+            elements: vec![BindingsElement {
                 callable_type: from.callable_type,
                 items: smallvec_inline![CallableItem::Regular(from)],
                 combination: ItemCombination::Intersection,
@@ -3923,7 +3889,7 @@ impl<'db> From<Binding<'db>> for Bindings<'db> {
         };
         Bindings {
             callable_type,
-            elements: smallvec_inline![BindingsElement {
+            elements: vec![BindingsElement {
                 callable_type,
                 items: smallvec_inline![CallableItem::Regular(callable_binding)],
                 combination: ItemCombination::Intersection,
@@ -4039,6 +4005,74 @@ struct OverloadFilterCandidate<'db> {
     slots: Box<[OverloadFilterSlot<'db>]>,
 }
 
+/// What we can prove about a union of parameter types without simplifying it.
+///
+/// For example, neither `bytes` nor `int` accepts a plain `object()`, so their
+/// union cannot cover an argument of type `Any`. Adding an arm of type `Any`
+/// makes the union accept every argument.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParameterCoverage {
+    ExcludesObject,
+    Unknown,
+    Universal,
+}
+
+impl ParameterCoverage {
+    /// Once an arm might accept a plain object, we only need to look for a
+    /// universal arm. A divergent cycle marker is provisional.
+    fn add<'db>(&mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) {
+        let mut add_arm = |arm: Type<'db>| {
+            if arm.is_object() || arm.is_non_divergent_dynamic() {
+                *self = Self::Universal;
+            } else if *self == Self::ExcludesObject {
+                let excludes = match arm {
+                    Type::ProtocolInstance(protocol) => !has_all_protocol_members_defined(
+                        db,
+                        env,
+                        Type::object(),
+                        Type::object(),
+                        protocol,
+                    ),
+                    _ => excludes_plain_object(arm),
+                };
+                if !excludes {
+                    *self = Self::Unknown;
+                }
+            }
+        };
+        match ty.resolve_type_alias(db) {
+            Type::Union(union) if union.has_aliases(db) => {
+                union.for_each_expanded_element(db, add_arm);
+            }
+            Type::Union(union) => union.elements(db).iter().copied().for_each(add_arm),
+            ty => add_arm(ty),
+        }
+    }
+}
+
+/// Each of these alternatives excludes a plain object even in a union. Leave
+/// intersections to the full check because complementary arms can cover it together.
+fn excludes_plain_object(ty: Type<'_>) -> bool {
+    match ty {
+        Type::LiteralValue(_)
+        | Type::ClassLiteral(_)
+        | Type::GenericAlias(_)
+        | Type::SubclassOf(_)
+        | Type::TypedDict(_) => true,
+        Type::NominalInstance(instance) => !instance.is_object(),
+        _ => false,
+    }
+}
+
+/// A purely negative intersection like `~None` still includes a plain object
+/// if none of the excluded types can contain one.
+fn requires_plain_object<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    ty.is_object()
+        || matches!(ty, Type::Intersection(intersection)
+        if intersection.positive(db).is_empty()
+            && intersection.iter_negative(db).all(excludes_plain_object))
+}
+
 /// The specialized argument and parameter types that affect step 5 of overload resolution.
 #[salsa::interned(heap_size=ruff_memory_usage::heap_size)]
 struct OverloadFilter<'db> {
@@ -4079,10 +4113,14 @@ impl<'db> OverloadFilter<'db> {
         let mut union_parameter_types = std::iter::repeat_with(|| UnionBuilder::new(db, env))
             .take(max_slot_count)
             .collect::<Vec<_>>();
+        // Inspect each position only as far as needed. A failure in the first
+        // position can spare us from expanding recursive aliases in the others.
+        let mut coverage = vec![(0, ParameterCoverage::ExcludesObject); max_slot_count];
 
         // Variadic contributions come from the entire candidate set. Only the ordinary
         // argument types can change between prefixes, through contextual inference.
         let mut prefix_len = 0;
+        let mut built = 0;
         for group in candidates[..candidates.len() - 1].chunk_by(|left, right| {
             left.slots
                 .iter()
@@ -4107,25 +4145,55 @@ impl<'db> OverloadFilter<'db> {
                 }
             }
 
-            let top_materialized_argument_type = Type::heterogeneous_tuple(
-                db,
-                env,
+            let argument_types = TupleSpec::heterogeneous(
                 union_argument_type_builders
                     .into_iter()
-                    .filter_map(|builder| {
-                        if builder.is_empty() {
-                            None
-                        } else {
-                            Some(builder.build())
-                        }
-                    }),
+                    .filter(|builder| !builder.is_empty())
+                    .map(UnionBuilder::build),
             );
 
+            let mut materialized = None;
             for current in group {
                 prefix_len += 1;
-                for (builder, slot) in union_parameter_types.iter_mut().zip(&current.slots) {
-                    builder.add_in_place(slot.parameter);
+                let mut coverage_at = |index: usize| {
+                    let (examined, known) = &mut coverage[index];
+                    for candidate in &candidates[*examined..prefix_len] {
+                        if *known == ParameterCoverage::Universal {
+                            break;
+                        }
+                        if let Some(slot) = candidate.slots.get(index) {
+                            known.add(db, env, slot.parameter);
+                        }
+                    }
+                    *examined = prefix_len;
+                    *known
+                };
+
+                // Both tuples omit empty slots. If all arguments are present, either
+                // the parameters line up or this prefix is too short to cover them.
+                let arguments = argument_types.fixed_elements();
+                if arguments.len() == max_slot_count {
+                    if arguments.enumerate().any(|(index, &arg)| {
+                        requires_plain_object(db, arg)
+                            && coverage_at(index) == ParameterCoverage::ExcludesObject
+                    }) {
+                        continue;
+                    }
+                    if (0..max_slot_count)
+                        .all(|index| coverage_at(index) == ParameterCoverage::Universal)
+                    {
+                        return prefix_len;
+                    }
                 }
+                let top_materialized_argument_type = *materialized
+                    .get_or_insert_with(|| Type::tuple(TupleType::new(db, env, &argument_types)));
+                // Earlier overloads still contribute, even when the argument context changes.
+                for candidate in &candidates[built..prefix_len] {
+                    for (builder, slot) in union_parameter_types.iter_mut().zip(&candidate.slots) {
+                        builder.add_in_place(slot.parameter);
+                    }
+                }
+                built = prefix_len;
 
                 let parameter_types = Type::heterogeneous_tuple(
                     db,
@@ -4156,47 +4224,29 @@ impl<'db> CallableBinding<'db> {
         signature_type: Type<'db>,
         overloads: impl IntoIterator<Item = Signature<'db>>,
     ) -> Self {
-        Self::from_indexed_overloads(
-            signature_type,
-            overloads.into_iter().enumerate().map(|(index, signature)| {
-                (
-                    signature.source_overload_index().unwrap_or(index),
-                    signature,
-                )
-            }),
-        )
+        let overloads = overloads.into_iter();
+        let mut binding = Self::with_capacity(signature_type, overloads.size_hint().0);
+        for signature in overloads {
+            binding.push_overload(signature);
+        }
+        binding
     }
 
-    /// Constructs a callable binding from overloads while preserving each overload's position in
-    /// the defining function's overload list.
-    ///
-    /// The preserved indexes are used for diagnostics so filtered or reordered bindings can still
-    /// point back to the correct overload declaration.
-    fn from_indexed_overloads(
-        signature_type: Type<'db>,
-        overloads: impl IntoIterator<Item = (usize, Signature<'db>)>,
-    ) -> Self {
-        let overloads = overloads
-            .into_iter()
-            .map(|(source_overload_index, signature)| {
-                Binding::single(signature_type, signature)
-                    .with_source_overload_index(source_overload_index)
-            })
-            .collect();
-        Self {
-            callable_type: signature_type,
-            signature_type,
-            is_implicitly_invoked: false,
-            dunder_call_is_possibly_unbound: false,
-            bound_type: None,
-            overload_call_result: None,
-            matching_overload_before_type_checking: None,
-            overloads,
-            context_disagreements: Vec::new(),
-        }
+    /// Preserve the original declaration index when signatures were filtered or reordered.
+    pub(crate) fn push_overload(&mut self, signature: Signature<'db>) {
+        let index = signature
+            .source_overload_index()
+            .unwrap_or(self.overloads.len());
+        self.overloads.push(
+            Binding::single(self.signature_type, signature).with_source_overload_index(index),
+        );
     }
 
     pub(crate) fn not_callable(signature_type: Type<'db>) -> Self {
+        Self::with_capacity(signature_type, 0)
+    }
+
+    pub(crate) fn with_capacity(signature_type: Type<'db>, capacity: usize) -> Self {
         Self {
             callable_type: signature_type,
             signature_type,
@@ -4205,7 +4255,7 @@ impl<'db> CallableBinding<'db> {
             bound_type: None,
             overload_call_result: None,
             matching_overload_before_type_checking: None,
-            overloads: smallvec![],
+            overloads: SmallVec::with_capacity(capacity),
             context_disagreements: Vec::new(),
         }
     }
@@ -4577,12 +4627,23 @@ impl<'db> CallableBinding<'db> {
         env: &ProgramEnvironment<'db>,
         arguments: &CallArguments<'_, 'db>,
     ) {
-        // If this callable is a bound method, prepend the self instance onto the arguments list
-        // before checking.
-        let bound_arguments = arguments.with_self(self.bound_type);
-
+        // Positional matches only need the receiver's position. Avoid cloning the arguments
+        // to prepend it until an overload needs the full argument matcher.
+        let positional = arguments.iter().all(|argument| {
+            matches!(
+                argument,
+                CallArgument::Positional(_) | CallArgument::Synthetic(_)
+            )
+        });
+        let count = arguments.len() + usize::from(self.bound_type.is_some());
+        let mut bound_arguments = None;
         for overload in &mut self.overloads {
-            overload.match_parameters(db, env, bound_arguments.as_ref());
+            if positional && overload.try_match_positional_prefix(count) {
+                continue;
+            }
+            let arguments =
+                bound_arguments.get_or_insert_with(|| arguments.with_self(self.bound_type));
+            overload.match_parameters(db, env, arguments.as_ref());
         }
     }
 
@@ -4676,6 +4737,8 @@ impl<'db> CallableBinding<'db> {
             matching_overload_index = ?self.matching_overload_index(),
             "after step 2",
         );
+
+        let constraints = constraints.unlimited();
 
         // If we are in the "retry for provisional arity" case, we have to try argument expansion
         // before deciding we are done or moving on to step 4+.
@@ -4968,7 +5031,7 @@ impl<'db> CallableBinding<'db> {
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        constraints: &ConstraintSetBuilder<'db>,
+        constraints: Construction<'_, '_, 'db>,
         arguments: &CallArguments<'_, 'db>,
         indexes: &[usize],
     ) {
@@ -5050,7 +5113,7 @@ impl<'db> CallableBinding<'db> {
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        constraints: &ConstraintSetBuilder<'db>,
+        constraints: Construction<'_, '_, 'db>,
         arguments: &CallArguments<'_, 'db>,
         matching_overload_indexes: &[usize],
     ) {
@@ -5061,7 +5124,12 @@ impl<'db> CallableBinding<'db> {
             let env = &ProgramEnvironment::from_program(pair.program(db));
             Some(
                 pair.first(db)
-                    .when_equivalent_to(db, env, pair.second(db), &ConstraintSetBuilder::new())
+                    .when_equivalent_to(
+                        db,
+                        env,
+                        pair.second(db),
+                        ConstraintSetBuilder::new().unlimited(),
+                    )
                     .is_always_satisfied(db, env, TypeVarSet::None),
             )
         }
@@ -5243,6 +5311,27 @@ impl<'db> CallableBinding<'db> {
                 Err(_) => marker,
             };
         }
+        // Overloads of a field specifier can disagree on the type of the default. If the
+        // `Field` instances otherwise have the same metadata, combine them into a single `Field`
+        // instance whose default is the merged default type.
+        if let [Type::KnownInstance(KnownInstanceType::Field(first)), ..] =
+            possible_return_types.as_slice()
+            && let Some(defaults) = possible_return_types
+                .iter()
+                .map(|ty| {
+                    let Type::KnownInstance(KnownInstanceType::Field(field)) = *ty else {
+                        return None;
+                    };
+                    let default = field.default_type(db)?;
+                    (first.with_default_type(db, default) == field).then_some(default)
+                })
+                .collect::<Option<Vec<_>>>()
+        {
+            let default = UnsafeUnionType::from_inferred_elements(db, env, defaults);
+            return Type::KnownInstance(KnownInstanceType::Field(
+                first.with_default_type(db, default),
+            ));
+        }
         match UnsafeUnionType::from_inferred_elements(db, env, possible_return_types) {
             // A dynamic return type admits every materialization, so the menu is no longer
             // finite. Keep the marker type instead, which records that this `Unknown` came
@@ -5354,7 +5443,7 @@ impl<'db> CallableBinding<'db> {
             .filter(|(_, overload)| !overload.has_errors_affecting_overload_resolution())
     }
 
-    /// Returns the overloads selected for deprecation reporting without changing the matches
+    /// Returns the overloads selected for this call without changing the matches
     /// retained for argument inference. Equivalent return types select the first match;
     /// ambiguous calls retain every match, and argument expansion combines its selected matches.
     fn selected_overloads(&self) -> impl Iterator<Item = (usize, &Binding<'db>)> + Clone {
@@ -5372,6 +5461,26 @@ impl<'db> CallableBinding<'db> {
                 OverloadCallResult::ArgumentTypeExpansionLimitReached(_) => false,
             }
         }))
+    }
+
+    fn ignored_declared_constraints(&self) -> bool {
+        // The declared constraints may have been discarded for a single expanded argument list.
+        if let Some(OverloadCallResult::ArgumentTypeExpansion(expanded)) =
+            &self.overload_call_result
+        {
+            return expanded.cases.iter().any(|case| {
+                case.snapshot
+                    .matching_overloads
+                    .iter()
+                    .any(|(index, binding)| {
+                        binding.ignored_declared_constraints
+                            && case.selected_overloads.contains(index)
+                    })
+            });
+        }
+
+        self.selected_overloads()
+            .any(|(_, overload)| overload.ignored_declared_constraints)
     }
 
     /// Returns the deprecated implementation, taking precedence over any deprecated overloads.
@@ -5486,7 +5595,7 @@ impl<'db> CallableBinding<'db> {
         &self,
         context: &CallDiagnosticContext<'_, '_, 'db, '_>,
         node: ast::AnyNodeRef,
-        compound_diag: Option<&dyn CompoundDiagnostic>,
+        compound_diag: Option<&CompoundDiagnostic<'_, 'db>>,
         constructed_instance_type: Option<Type<'db>>,
     ) {
         let env = context.program_environment();
@@ -5827,12 +5936,18 @@ pub(crate) enum MatchingOverloadIndex {
     Multiple(Vec<usize>),
 }
 
-#[derive(Default, Clone, Copy)]
-struct ParameterInfo {
-    matched: bool,
-    suppress_missing_error: bool,
+bitflags::bitflags! {
+    #[derive(Clone, Copy)]
+    struct ParameterInfo: u8 {
+        const MATCHED = 1 << 0;
+        /// A keyword targeting this positional-only parameter already produced a diagnostic.
+        const SUPPRESS_MISSING_ERROR = 1 << 1;
+        /// Reserved for a named argument or a required key in a known keyword unpack.
+        const EXPLICIT_KEYWORD = 1 << 2;
+    }
 }
 
+#[expect(clippy::struct_excessive_bools)]
 struct ArgumentMatcher<'a, 'db> {
     arguments: &'a CallArguments<'a, 'db>,
     parameters: &'a Parameters<'db>,
@@ -5840,7 +5955,8 @@ struct ArgumentMatcher<'a, 'db> {
     is_partial_application: bool,
 
     argument_matches: Vec<MatchedArgument<'db>>,
-    parameter_info: Vec<ParameterInfo>,
+    // On 64-bit targets, 16 one-byte entries fit inline in the space of a Vec.
+    parameter_info: SmallVec<[ParameterInfo; 16]>,
     next_positional: usize,
     first_excess_positional: Option<usize>,
     num_synthetic_args: usize,
@@ -5849,12 +5965,7 @@ struct ArgumentMatcher<'a, 'db> {
     /// Forwarded argument indices and the lengths of their fixed tuple prefixes and suffixes.
     variable_length_positional_arguments: SmallVec<[(usize, usize, usize); 1]>,
     variadic_argument_matched_to_variadic_parameter: bool,
-
-    /// Parameter indices that have explicit keyword arguments (e.g., `foo=value`).
-    ///
-    /// This is used to prevent variadic arguments from greedily matching parameters that will be
-    /// explicitly provided via keyword arguments.
-    explicit_keyword_parameters: FxHashSet<usize>,
+    explicit_keywords_marked: bool,
 
     /// basedpython: whether the matches being made now are ones the argument may not make at
     /// runtime. see [`MatchedParameter::conditional`]
@@ -5868,43 +5979,46 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         errors: &'a mut Vec<BindingError<'db>>,
         is_partial_application: bool,
     ) -> Self {
-        let mut explicit_keyword_parameters: FxHashSet<usize> = arguments
-            .iter()
-            .filter_map(|argument| {
-                let argument = argument.kind();
-                if let Argument::Keyword(name) = argument {
-                    parameters.keyword_by_name(name).map(|(idx, _)| idx)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for argument in arguments.iter() {
-            if let CallArgument::Keywords(keywords) = argument {
-                explicit_keyword_parameters.extend(
-                    keywords.explicit_keyword_names().filter_map(|name| {
-                        parameters.keyword_by_name(name).map(|(index, _)| index)
-                    }),
-                );
-            }
-        }
-
         Self {
             arguments,
             parameters,
             errors,
             is_partial_application,
             argument_matches: vec![MatchedArgument::default(); arguments.len()],
-            parameter_info: vec![ParameterInfo::default(); parameters.len()],
+            parameter_info: smallvec![ParameterInfo::empty(); parameters.len()],
             next_positional: 0,
             first_excess_positional: None,
             num_synthetic_args: 0,
             num_synthetic_args_matched: 0,
             variable_length_positional_arguments: SmallVec::new(),
             variadic_argument_matched_to_variadic_parameter: false,
-            explicit_keyword_parameters,
+            explicit_keywords_marked: false,
             conditional: false,
         }
+    }
+
+    /// Mark parameters that a variable-length positional unpack must leave for keywords.
+    /// For example, in `f(*items, limit=10)`, the variable part of `items` stops at `limit`.
+    fn mark_explicit_keywords(&mut self) {
+        let mut mark = |name: &str| {
+            if let Some((index, _)) = self.parameters.keyword_by_name(name) {
+                self.parameter_info[index].insert(ParameterInfo::EXPLICIT_KEYWORD);
+            }
+        };
+        for argument in self.arguments.iter() {
+            match argument {
+                CallArgument::Keyword { name, .. } => mark(name),
+                CallArgument::Keywords(keywords) => {
+                    for name in keywords.explicit_keyword_names() {
+                        mark(name);
+                    }
+                }
+                CallArgument::Synthetic(_)
+                | CallArgument::Positional(_)
+                | CallArgument::Variadic(_) => {}
+            }
+        }
+        self.explicit_keywords_marked = true;
     }
 
     fn has_later_positional_input(&self, argument_index: usize) -> bool {
@@ -5951,7 +6065,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         (self.next_positional..self.parameters.len())
             .take_while(|index| {
                 self.parameters.get_positional(*index).is_some()
-                    && !self.explicit_keyword_parameters.contains(index)
+                    && !self.parameter_info[*index].contains(ParameterInfo::EXPLICIT_KEYWORD)
             })
             .count()
     }
@@ -5980,7 +6094,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         positional: bool,
         variable_argument_length: bool,
     ) {
-        if self.parameter_info[parameter_index].matched
+        if self.parameter_info[parameter_index].contains(ParameterInfo::MATCHED)
             && !parameter.is_variadic()
             && !parameter.is_keyword_variadic()
             // Repeated explicit keywords are already reported as syntax errors.
@@ -6016,7 +6130,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             conditional: self.conditional,
         });
         matched_argument.matched = true;
-        self.parameter_info[parameter_index].matched = true;
+        self.parameter_info[parameter_index].insert(ParameterInfo::MATCHED);
     }
 
     fn match_positional(
@@ -6078,7 +6192,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                         argument_index: self.get_argument_index(argument_index),
                         parameter: ParameterContext::new(parameter, parameter_index, true),
                     });
-                self.parameter_info[parameter_index].suppress_missing_error = true;
+                self.parameter_info[parameter_index].insert(ParameterInfo::SUPPRESS_MISSING_ERROR);
             } else {
                 self.errors.push(BindingError::UnknownArgument {
                     argument_name: ast::name::Name::new(name),
@@ -6136,6 +6250,9 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             env,
             !has_variadic_parameter && !self.has_later_positional_input(argument_index),
         );
+        if unpacked.length.is_variable() && !self.explicit_keywords_marked {
+            self.mark_explicit_keywords();
+        }
         // Choose an unpacked length that leaves room for later positional values. Resizing
         // preserves both fixed ends: truncating the element iterator could discard a required
         // suffix, or treat the variable element as a required value when that segment is empty.
@@ -6201,9 +6318,8 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         // positional parameter, because the shorter members would still be missing that argument.
         if has_fixed_union_tail {
             while let Some(parameter) = self.parameters.get_positional(self.next_positional) {
-                if self
-                    .explicit_keyword_parameters
-                    .contains(&self.next_positional)
+                if self.parameter_info[self.next_positional]
+                    .contains(ParameterInfo::EXPLICIT_KEYWORD)
                 {
                     break;
                 }
@@ -6307,7 +6423,8 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             // a mapping of unknown keys may hold any of them, or none
             self.conditional = true;
             for (parameter_index, parameter) in self.parameters.iter().enumerate() {
-                if self.parameter_info[parameter_index].matched && !parameter.is_keyword_variadic()
+                if self.parameter_info[parameter_index].contains(ParameterInfo::MATCHED)
+                    && !parameter.is_keyword_variadic()
                 {
                     continue;
                 }
@@ -6358,7 +6475,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
 
         if has_explicit_extra_items {
             for (parameter_index, parameter) in self.parameters.iter().enumerate() {
-                if self.parameter_info[parameter_index].matched
+                if self.parameter_info[parameter_index].contains(ParameterInfo::MATCHED)
                     || parameter.keyword_name().is_none()
                 {
                     continue;
@@ -6541,28 +6658,19 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         let paramspec = self.parameters.as_paramspec();
 
         let mut missing = vec![];
-        for (
-            index,
-            ParameterInfo {
-                matched,
-                suppress_missing_error,
-            },
-        ) in self.parameter_info.iter().copied().enumerate()
-        {
-            if !matched {
-                if suppress_missing_error {
-                    continue;
-                }
-                let param = &self.parameters[index];
-                if paramspec.is_none() && (param.is_variadic() || param.is_keyword_variadic())
-                    || param.has_default()
-                {
-                    // variadic/keywords and defaulted arguments are not required
-                    // (unless the parameters represent a ParamSpec)
-                    continue;
-                }
-                missing.push(ParameterContext::new(param, index, false));
+        for (index, info) in self.parameter_info.iter().enumerate() {
+            if info.intersects(ParameterInfo::MATCHED | ParameterInfo::SUPPRESS_MISSING_ERROR) {
+                continue;
             }
+            let param = &self.parameters[index];
+            if paramspec.is_none() && (param.is_variadic() || param.is_keyword_variadic())
+                || param.has_default()
+            {
+                // variadic/keywords and defaulted arguments are not required
+                // (unless the parameters represent a ParamSpec)
+                continue;
+            }
+            missing.push(ParameterContext::new(param, index, false));
         }
         self.match_unpacked_variadic(db, env, &mut missing);
         // Callers supply the remaining arguments when they invoke the partial. Defer this
@@ -6788,7 +6896,7 @@ fn validate_keyword_unpack_key_type<'db>(
             db,
             env,
             KnownClass::Str.to_instance(db, env),
-            constraints,
+            constraints.unlimited(),
             inferable_typevars,
         )
         .is_always_satisfied(db, env, inferable_typevars)
@@ -6823,6 +6931,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             arguments_validated,
             errors: inference_errors,
             constraint_set_errors,
+            ignored_declared_constraints: _,
         } = inferred;
         errors.extend(inference_errors);
         Self {
@@ -7063,11 +7172,6 @@ impl<'db> ParameterContextKey<'db> {
 
 /// Given the type arguments inferred from a call's arguments and expected return type, returns
 /// the specialization of `generic_context` to apply to parameter annotations on the next pass.
-///
-/// Ordinary inference uses the result of solving against the full parameter types. For a union
-/// such as `T | list[T]`, we also solve the call with matching arguments restricted to `list[T]`
-/// and use that result to specialize just that arm. Both paths use the same rules for promoting
-/// inferred types within their bounds and marking unsolved variables that have no default.
 fn inferred_parameter_specialization<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -7156,15 +7260,13 @@ fn parameter_context_specialization<'db>(
     file: ruff_db::files::File,
     generic_context: GenericContext<'db>,
     inference: Option<TypeVarInference<'db>>,
-    constraints: &ConstraintSetBuilder<'db>,
     return_context: Option<ReturnTypeContext<'db>>,
 ) -> ArgumentContextSpecialization<'db> {
     let mut return_type_solutions: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>> =
         FxHashMap::default();
     let return_bounds = return_context.map(|context| context.bounds(db, env, generic_context));
     if let Some(bounds) = return_bounds
-        && let Solutions::Constrained(solutions) =
-            bounds.solve_for_argument_context(db, env, constraints)
+        && let Solutions::Constrained(solutions) = bounds.solve_for_argument_context(db, env)
     {
         for solution in solutions.into_vec() {
             for binding in solution.solved_typevars {
@@ -7211,13 +7313,23 @@ fn parameter_context_specialization<'db>(
         .variables(db)
         .map(|typevar| {
             let identity = typevar.identity(db);
-            if return_type_solutions.contains_key(&identity) {
-                return_context.map(|context| context.kind)
-            } else {
-                inference
+            let Some(&return_ty) = return_type_solutions.get(&identity) else {
+                return inference
                     .is_some_and(|inference| inference.has_inferred_type(db, identity))
-                    .then_some(TypeContextKind::Inferred)
+                    .then_some(TypeContextKind::Inferred);
+            };
+
+            let kind = return_context?.kind;
+
+            // Propagate the type context as originating from an annotated assignment only if the
+            // annotated type directly specialized the type variable.
+            if kind == TypeContextKind::annotated_assignment()
+                && specialization.get(db, typevar) != Some(return_ty)
+            {
+                return Some(TypeContextKind::preference());
             }
+
+            Some(kind)
         })
         .collect();
 
@@ -7227,8 +7339,9 @@ fn parameter_context_specialization<'db>(
     }
 }
 
-/// Inputs to generic inference when a call has no expected return type. Only
-/// the ordered formal and actual types affect a successful solution.
+/// Inputs to generic inference.
+///
+/// basedpython: only a call without a type context shares its solve, so none is carried
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 struct GenericArguments<'db> {
     #[returns(copy)]
@@ -7239,6 +7352,9 @@ struct GenericArguments<'db> {
     relations: Box<[(Type<'db>, Type<'db>)]>,
 }
 
+/// Solve the location-independent part of a generic call. A cycle or an error that
+/// needs an argument location falls back to inference with the original arguments.
+/// Argument validation and diagnostics still belong to each call site.
 #[salsa::tracked(
     returns(copy),
     cycle_result=|_, _, _| None,
@@ -7252,18 +7368,82 @@ fn infer_generic_arguments<'db>(
     let env = &ProgramEnvironment::from_program(context.program(db));
     let constraints = &ConstraintSetBuilder::new();
     let mut builder = SpecializationBuilder::new(db, env, constraints, context);
-    for &(formal, actual) in arguments.relations(db) {
+    let relations = arguments.relations(db);
+    for &(formal, actual) in relations {
         builder.infer(formal, actual).ok()?;
     }
     let return_ty = arguments.return_ty(db);
-    let prefer = TypeContext::default().should_prefer_expected_type();
-    builder
-        .build_inference_with(ReportDiagnostics::Yes, |_, bounds| {
-            bounds.map(|bounds| {
-                CallInference::solve_typevar(db, env, return_ty, constraints, bounds, prefer, false)
-            })
+    let prefer_expected_type = TypeContext::default().should_prefer_expected_type();
+    let choose = |_: BoundTypeVarInstance<'db>, bounds: Option<&CandidateTypeVarSolution<'db>>| {
+        bounds.map(|bounds| {
+            CallInference::solve_typevar(
+                db,
+                env,
+                return_ty,
+                constraints,
+                bounds,
+                prefer_expected_type,
+                false,
+            )
         })
-        .ok()
+    };
+    match builder.build_inference_with(ReportDiagnostics::Yes, choose) {
+        Ok(inference) => Some(inference),
+        // Even if the constraints are unsatisfiable, the arguments can yield a
+        // partial specialization. With no solver errors there are no locations to recover.
+        Err(errors) if errors.is_empty() => {
+            Some(builder.build_diagnostic_inference_with(relations.iter().copied(), choose))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Check the selected specialization against the same type that supplied the constraints.
+fn matches_return_context<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    inference: TypeVarInference<'db>,
+    return_ty: Type<'db>,
+    selected: Type<'db>,
+    arguments_validated: bool,
+    return_context: Option<(Type<'db>, Type<'db>)>,
+) -> bool {
+    let Some((contextual_return_ty, tcx)) = return_context else {
+        return true;
+    };
+    // An unchecked merge may still contain union members discarded when constraining
+    // the return type. Validate just the members that contributed constraints.
+    let selected = if arguments_validated || contextual_return_ty == return_ty {
+        selected
+    } else {
+        contextual_return_ty.apply_specialization(db, inference.merged_specialization(db))
+    };
+    selected.is_assignable_to(db, env, tcx)
+}
+
+/// Add constraints from the expected type and retain the narrowed pair for validation.
+fn infer_return_constraints<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    builder: &mut SpecializationBuilder<'db, '_>,
+    inferable: TypeVarSet<'db>,
+    return_ty: Type<'db>,
+    context: TypeContext<'db>,
+) -> Option<(Type<'db>, Type<'db>)> {
+    let tcx = context.expected_type()?;
+    let return_ty = return_ty
+        .discard_disjoint_union_elements(db, env, tcx, inferable)
+        .or_never();
+    let tcx = tcx
+        .discard_disjoint_union_elements(db, env, return_ty, inferable)
+        .or_never();
+    let provenance = if context.kind() == TypeContextKind::Validity {
+        ConstraintProvenance::VALIDITY
+    } else {
+        ConstraintProvenance::DECLARED
+    };
+    builder.record_return_context(return_ty, tcx, provenance);
+    Some((return_ty, tcx))
 }
 
 /// Completed inference and its diagnostics, passed together to argument validation.
@@ -7276,6 +7456,8 @@ struct InferredCall<'db> {
     return_ty: Type<'db>,
     /// Whether inference has checked argument assignability for the selected return type.
     arguments_validated: bool,
+    /// Whether the solver retried without the declared type.
+    ignored_declared_constraints: bool,
     /// Inference errors retained after any retry without the expected return type.
     errors: Vec<BindingError<'db>>,
     /// Flags indexed by call argument, including synthetic receivers, to suppress duplicate errors.
@@ -7793,7 +7975,7 @@ impl<'db> CallInference<'_, 'db> {
             let expected_return = self.call_expression_tcx.expected_type().filter(|_| {
                 matches!(
                     self.call_expression_tcx.kind(),
-                    TypeContextKind::Expected { .. }
+                    TypeContextKind::Expected { .. } | TypeContextKind::CollectionPeer
                 )
             });
 
@@ -8015,6 +8197,106 @@ impl<'db> CallInference<'_, 'db> {
         })
     }
 
+    /// Prefer the element type of a list passed to `T | list[T]`. A sibling
+    /// or the expected return type can require the list itself to be `T`.
+    /// Try all restrictions together, falling back to the original parameters
+    /// if the resulting specialization doesn't work for the whole call.
+    fn infer_structured(
+        &self,
+        constraints: &ConstraintSetBuilder<'db>,
+    ) -> Option<InferredCall<'db>> {
+        self.signature.generic_context?;
+        let db = self.db;
+        let env = self.env;
+        let vars = self.inferable_typevars;
+        let mut restricted = None;
+        let matches = self.argument_matches.iter().zip(self.arguments.iter());
+        for (index, (matched, argument)) in matches.enumerate() {
+            for (i, param) in matched.iter().enumerate() {
+                let parameter = &self.signature.parameters()[param.index];
+                let formal = param
+                    .expected_type
+                    .unwrap_or_else(|| parameter.annotated_type())
+                    .expand_top_level_aliases(db, env);
+                let Some(union) = formal.as_union() else {
+                    continue;
+                };
+                let Some(actual) =
+                    argument.matched_type(parameter.argument_context_type(), param.argument_type)
+                else {
+                    continue;
+                };
+                // In T | list[T] | list[U], removing T still lets the same list bind U.
+                // Narrowing T in a purely contravariant return would widen the result.
+                let mut bare = SmallVec::<[_; 1]>::new();
+                for &member in union.elements(db) {
+                    if let Some(var) = member.as_typevar()
+                        && var.is_inferable(db, vars)
+                        && let Some(nested) = nested_members(db, env, formal, var)
+                        && self.can_match(constraints, actual, nested)
+                        && self
+                            .return_ty
+                            .variance_of(db, env, var.identity(db))
+                            .evaluate(db)
+                            != TypeVarVariance::Contravariant
+                    {
+                        bare.push(member);
+                    }
+                }
+                if !bare.is_empty() {
+                    let matches = restricted.get_or_insert_with(|| self.argument_matches.to_vec());
+                    matches[index].parameters[i].expected_type =
+                        Some(union.filter(db, |member| !bare.contains(member)));
+                }
+            }
+        }
+        let call = CallInference {
+            argument_matches: restricted.as_deref()?,
+            ..*self
+        };
+        let result = call.infer(constraints);
+        let inference = result.inference?;
+        // Prefer the restricted call only if inference completed without binding or
+        // constraint errors or budget exhaustion, the merged specialization accepts
+        // every argument, and the return type fits the expected type.
+        (result.errors.is_empty()
+            && !result.constraint_set_errors.contains(&true)
+            && inference.solutions(db).is_complete()
+            && call.accepts_arguments(inference.merged_specialization(db))
+            && self
+                .call_expression_tcx
+                .expected_type()
+                .is_none_or(|expected| result.return_ty.is_assignable_to(db, env, expected)))
+        .then_some(result)
+    }
+
+    /// Test whether assigning `actual` to the candidate arm `formal` produces
+    /// satisfiable constraints on this call's type variables. For example,
+    /// `list[int]` can match `list[T]`, but an enclosing function's unconstrained
+    /// `U` cannot be assumed to be a list.
+    ///
+    /// The full solve checks declared bounds and constraints, sibling arguments,
+    /// and the expected return type. If this preliminary check exhausts its
+    /// budget, return `false` so we don't restrict the parameter on that basis.
+    fn can_match(
+        &self,
+        constraints: &ConstraintSetBuilder<'db>,
+        actual: Type<'db>,
+        formal: Type<'db>,
+    ) -> bool {
+        let vars = self.inferable_typevars;
+        actual
+            .when_assignable_to(
+                self.db,
+                self.env,
+                formal,
+                constraints.with_budget(&ConstructionBudget::default()),
+                vars,
+            )
+            .is_never_satisfied_bounded(self.db, self.env, vars)
+            == Some(false)
+    }
+
     fn infer(&self, constraints: &ConstraintSetBuilder<'db>) -> InferredCall<'db> {
         let db = self.db;
         let mut constraint_set_errors = vec![false; self.arguments.len()];
@@ -8024,6 +8306,7 @@ impl<'db> CallInference<'_, 'db> {
                 inference: None,
                 return_ty: self.return_ty,
                 arguments_validated: false,
+                ignored_declared_constraints: false,
                 errors: Vec::new(),
                 constraint_set_errors,
             };
@@ -8033,16 +8316,18 @@ impl<'db> CallInference<'_, 'db> {
             return self.infer_legacy(constraints, generic_context, constraint_set_errors);
         }
 
-        // Expected return types and unpacked variadic packs can add constraints
-        // beyond the argument relations. Keep those calls and any failed solutions
-        // on the path that has the full argument list and diagnostic locations.
+        // A starred parameter annotation depends on the complete argument list. Other calls
+        // can share the solver result while validating each call's own arguments.
+        //
+        // basedpython: the shared solve reads neither the call's own type context (literal
+        // preservation, a pending enclosing solve) nor its declared bounds between type
+        // parameters (`R: T`), and both are only honoured on the full path below, so a call
+        // with an expected type or a bounded, constrained or defaulted type parameter takes it
         if self.call_expression_tcx == TypeContext::default()
             && generic_context.program(db) == self.env.program(db)
-            // With a declared bound or constraints, rejecting one overload can be
-            // expensive. Solve those calls once with the full diagnostic context.
             && generic_context.variables(db).all(|var| {
                 let var = var.typevar(db);
-                var.is_simple(db) || var.is_self(db)
+                (var.is_simple(db) && !var.has_lower_bound(db)) || var.is_self(db)
             })
             && self
                 .signature
@@ -8050,9 +8335,19 @@ impl<'db> CallInference<'_, 'db> {
                 .variadic()
                 .is_none_or(|(_, parameter)| !parameter.has_starred_annotation())
         {
+            // Equal types need no inference and assignability is reflexive in recovery.
+            // Concrete values passed to an untyped parameter cannot constrain a variable.
+            // Keep type variables, aliases and compound types, which can add evidence.
             let relations: SmallVec<[_; 4]> = self
                 .argument_relations()
-                .filter(|r| r.declared_type != r.argument_type)
+                .filter(|r| {
+                    r.declared_type != r.argument_type
+                        && !(matches!(r.declared_type, Type::Dynamic(_))
+                            && matches!(
+                                r.argument_type,
+                                Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
+                            ))
+                })
                 .map(|r| (r.declared_type, r.argument_type))
                 .chain(
                     self.initialising_defaults
@@ -8062,13 +8357,18 @@ impl<'db> CallInference<'_, 'db> {
                 .collect();
             let arguments =
                 GenericArguments::new(db, generic_context, self.return_ty, relations.as_slice());
+            // a cycle or an error that needs an argument location takes the full path below
             if let Some(inference) = infer_generic_arguments(db, arguments) {
+                // basedpython: the shared solve selects the return type through the gradual
+                // reading of the specialization, but this call's result is read through
+                // `call_specialization`, which depends on the call
                 let (return_ty, arguments_validated) = self.select_return_type(inference);
                 return InferredCall {
                     inferable_typevars: self.inferable_typevars,
                     inference: Some(inference),
                     return_ty,
                     arguments_validated,
+                    ignored_declared_constraints: false,
                     errors: Vec::new(),
                     constraint_set_errors,
                 };
@@ -8086,31 +8386,14 @@ impl<'db> CallInference<'_, 'db> {
             &mut constraint_set_errors,
         );
 
-        let return_context = self.call_expression_tcx.expected_type().map(|tcx| {
-            let return_ty = self
-                .return_ty
-                .discard_disjoint_union_elements(db, self.env, tcx, self.inferable_typevars)
-                .or_never();
-            let tcx = tcx
-                .discard_disjoint_union_elements(db, self.env, return_ty, self.inferable_typevars)
-                .or_never();
-            let provenance = if self.call_expression_tcx.kind() == TypeContextKind::Validity {
-                ConstraintProvenance::VALIDITY
-            } else {
-                ConstraintProvenance::DECLARED
-            };
-            let return_constraints = return_ty
-                .when_constraint_set_assignable_to_owned_with_evaluation(
-                    db,
-                    self.env,
-                    tcx,
-                    self.inferable_typevars,
-                    TypeVarEvaluation::Lazy,
-                    provenance,
-                );
-            builder.record_constraint_set(constraints.load(db, self.env, &return_constraints));
-            (return_ty, tcx)
-        });
+        let return_context = infer_return_constraints(
+            db,
+            self.env,
+            &mut builder,
+            self.inferable_typevars,
+            self.return_ty,
+            self.call_expression_tcx,
+        );
 
         let mut solution = self.solve(constraints, &mut builder, return_context);
 
@@ -8119,7 +8402,8 @@ impl<'db> CallInference<'_, 'db> {
         // Note that this retry only exists to provide more precise diagnostics in cases where
         // the declared type may partially influence the type inferred for the call, leading to
         // confusing results.
-        if return_context.is_some() && solution.is_err() {
+        let ignored_declared_constraints = return_context.is_some() && solution.is_err();
+        if ignored_declared_constraints {
             builder = SpecializationBuilder::new(db, self.env, constraints, generic_context);
             specialization_errors.clear();
             constraint_set_errors.fill(false);
@@ -8168,6 +8452,7 @@ impl<'db> CallInference<'_, 'db> {
             inference: Some(inference),
             return_ty,
             arguments_validated,
+            ignored_declared_constraints,
             errors: specialization_errors,
             constraint_set_errors,
         }
@@ -8231,13 +8516,9 @@ impl<'db> CallInference<'_, 'db> {
                     self.inferable_typevars,
                 );
 
+                let preliminary_solver = CandidateSolutions::preliminary_solver(db, self.env);
                 let solutions = path_bounds.solve_with(|variance, path_bound| {
-                    let outcome = CandidateSolutions::preliminary_solve(
-                        db,
-                        self.env,
-                        constraints,
-                        path_bound,
-                    );
+                    let outcome = preliminary_solver(path_bound);
                     // Each path has already combined its lower and upper evidence; having both
                     // makes its variance invariant. Paths are alternatives, so invariant evidence
                     // on one path cannot justify selecting an upper-only preference on another.
@@ -8385,6 +8666,7 @@ impl<'db> CallInference<'_, 'db> {
             inference: Some(inference),
             return_ty,
             arguments_validated,
+            ignored_declared_constraints: !assignable_to_declared_type,
             errors: specialization_errors,
             constraint_set_errors,
         }
@@ -8396,8 +8678,6 @@ impl<'db> CallInference<'_, 'db> {
         builder: &mut SpecializationBuilder<'db, '_>,
         return_context: Option<(Type<'db>, Type<'db>)>,
     ) -> Result<(TypeVarInference<'db>, Type<'db>, bool), Vec<SpecializationError<'db>>> {
-        let db = self.db;
-
         let report_diagnostics = if return_context.is_some() {
             // Note that we perform a retry for failures performed with return context, and so can
             // avoid constructing expensive diagnostics on the initial failure in that case.
@@ -8419,22 +8699,29 @@ impl<'db> CallInference<'_, 'db> {
                 )
             })
         })?;
+        self.validate_return_type(inference, return_context)
+    }
+
+    /// Select a return type using this call's arguments and check it against the expected type.
+    fn validate_return_type(
+        &self,
+        inference: TypeVarInference<'db>,
+        return_context: Option<(Type<'db>, Type<'db>)>,
+    ) -> Result<(TypeVarInference<'db>, Type<'db>, bool), Vec<SpecializationError<'db>>> {
         let (return_ty, arguments_validated) = self.select_return_type(inference);
-
-        // Retry if the selected return is incompatible with the declared type. For an unchecked
-        // merge, use the return type that supplied the declared constraints.
-        if let Some((contextual_return_ty, tcx)) = return_context {
-            let selected = if arguments_validated || contextual_return_ty == self.return_ty {
-                return_ty
-            } else {
-                contextual_return_ty.apply_specialization(db, inference.merged_specialization(db))
-            };
-            if !selected.is_assignable_to(db, self.env, tcx) {
-                return Err(Vec::new());
-            }
+        if matches_return_context(
+            self.db,
+            self.env,
+            inference,
+            self.return_ty,
+            return_ty,
+            arguments_validated,
+            return_context,
+        ) {
+            Ok((inference, return_ty, arguments_validated))
+        } else {
+            Err(Vec::new())
         }
-
-        Ok((inference, return_ty, arguments_validated))
     }
 
     fn solve_typevar(
@@ -9517,7 +9804,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                     db,
                     self.env,
                     expected_ty,
-                    constraints,
+                    constraints.unlimited(),
                     self.inferable_typevars,
                 )
                 .is_never_satisfied(db, self.env, self.inferable_typevars)
@@ -9886,37 +10173,47 @@ impl<'db> MatchedArgument<'db> {
     }
 }
 
-/// The members in which a bare type variable from the same union occurs inside another type.
-/// For example, in `T | list[T] | None` only `list[T]` has this property.
-fn nested_union_members<'db>(
+/// For both `T | list[T]` and `T & list[T]`, `list[T]` can bind the
+/// same variable as the bare `T`, but to the type of a list element.
+fn nested_members<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
-    inferable: TypeVarSet<'db>,
-) -> Option<(UnionType<'db>, Type<'db>)> {
-    let union = ty.expand_top_level_aliases(db, env).as_union()?;
-    let bare = TypeVarSet::from_typevars(
+    var: BoundTypeVarInstance<'db>,
+) -> Option<Type<'db>> {
+    let bare = Type::TypeVar(var);
+    let members = match ty {
+        Type::Union(u) if u.contains_member(db, bare) => {
+            Either::Left(u.elements(db).iter().copied())
+        }
+        Type::Intersection(i) if i.positive(db).contains(&bare) => {
+            Either::Right(i.iter_positive(db))
+        }
+        _ => return None,
+    };
+    let vars = TypeVarSet::from_typevars(db, [var]);
+    let nested = UnionType::from_elements(
         db,
-        union
-            .elements(db)
-            .iter()
-            .filter_map(|member| member.as_typevar())
-            .filter(|var| var.is_inferable(db, inferable)),
+        env,
+        members.filter(|&member| {
+            !member.is_type_var() && inferable_typevar_occurrences(db, env, member, vars) > 0
+        }),
     );
-    if bare == TypeVarSet::None {
-        return None;
-    }
-    let nested = union.filter(db, |&member| {
-        !member.is_type_var() && inferable_typevar_occurrences(db, env, member, bare) > 0
-    });
-    (!nested.is_never()).then_some((union, nested))
+    (!nested.is_never()).then_some(nested)
 }
 
 /// Specializations shared by all arguments of one overload during an inference pass.
 #[derive(Default)]
 pub(crate) struct ArgumentContextCache<'db> {
     ordinary: OnceCell<Cow<'db, ArgumentContextSpecialization<'db>>>,
-    nested: OnceCell<Option<Specialization<'db>>>,
+    siblings: OnceCell<Option<SiblingHint<'db>>>,
+}
+
+struct SiblingHint<'db> {
+    specialization: Specialization<'db>,
+    /// Restrict the hint to these parameters if the nested matches couldn't
+    /// supply a common element type to the rest of the arguments.
+    parameters: Option<FxHashSet<usize>>,
 }
 
 /// The call specialization inferred during fixpoint generic call inference.
@@ -10441,6 +10738,7 @@ fn declared_bound_ceiling<'db>(
 
 /// Binding information for one of the overloads of a callable.
 #[derive(Debug, Clone, get_size2::GetSize, salsa::SalsaValue)]
+#[expect(clippy::struct_excessive_bools)]
 pub(crate) struct Binding<'db> {
     pub(crate) signature: Signature<'db>,
 
@@ -10484,6 +10782,9 @@ pub(crate) struct Binding<'db> {
     /// basedpython: whether the call was last checked under a
     /// [pending](TypeContext::is_pending) context. see [`unsolved_typevar_solution`]
     pending_context: bool,
+
+    /// Whether the solver retried without the declared type.
+    ignored_declared_constraints: bool,
 
     /// Whether these arguments construct a partial instead of completing a call.
     is_partial_application: bool,
@@ -10605,6 +10906,7 @@ impl<'db> Binding<'db> {
             constructor_context: None,
             inferable_typevars: TypeVarSet::None,
             inference: None,
+            ignored_declared_constraints: false,
             is_partial_application: false,
             argument_matches: Box::from([]),
             typevars_reached_by_arguments: Box::from([]),
@@ -10732,7 +11034,6 @@ impl<'db> Binding<'db> {
                         env,
                         generic,
                         specialized_overload.inference,
-                        constraints,
                         call_expression_tcx,
                     );
                     parameter_type =
@@ -10898,7 +11199,6 @@ impl<'db> Binding<'db> {
                         env,
                         generic_context,
                         self.inference,
-                        constraints,
                         call_expression_tcx,
                     )
                 })
@@ -10943,47 +11243,69 @@ impl<'db> Binding<'db> {
                 tcx_kind = parameter_tcx_kind;
             }
 
-            let nested_context = || {
-                self.inference?;
-                let (union, nested) =
-                    nested_union_members(db, env, parameter_type, self.inferable_typevars)?;
-                let actual = arguments_types
-                    .get(argument_index)?
-                    .matched_type(original_parameter_type, None)?;
-                let nested_specialization = (*cache.nested.get_or_init(|| {
-                    self.nested_union_specialization(
+            let mut specialization = ordinary_context.specialization;
+            if self.inference.is_some()
+                && let Some(hint) = cache.siblings.get_or_init(|| {
+                    self.sibling_specialization(
                         db,
                         file,
                         env,
                         binding,
                         arguments_types,
                         call_expression_tcx,
+                        specialization,
                     )
-                }))?;
-                let specialized_nested = nested.apply_specialization(db, nested_specialization);
-                // An unsolved variable in the nested member supplies no evidence for the next
-                // pass. A gradual argument can also still need the bare arm, even if it is
-                // assignable to the nested member (e.g. `list[int] | Unknown` and `Iterable[int]`).
-                if specialized_nested.has_unspecialized_type_var(db, env)
-                    || !actual.is_redundant_with(db, env, specialized_nested)
+                })
+                && hint
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|params| params.contains(&matched_parameter.index))
+            {
+                specialization = hint.specialization;
+            }
+            let specialize = |ty: Type<'db>| {
+                if specialization == ordinary_context.specialization
+                    || !specialization
+                        .types(db)
+                        .contains(&Type::Dynamic(DynamicType::UnspecializedTypeVar))
                 {
-                    return None;
+                    ty.apply_specialization(db, specialization)
+                } else {
+                    ty.apply_type_mapping(
+                        db,
+                        env,
+                        &TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint {
+                            siblings: specialization,
+                            ordinary: ordinary_context.specialization,
+                            flipped: false,
+                        }),
+                        TypeContext::default(),
+                    )
                 }
-                Some(union.map_leave_aliases(db, env, |&member| {
-                    if member == nested {
-                        specialized_nested
-                    } else if let Type::Union(members) = nested
-                        && members.contains_member(db, member)
-                    {
-                        member.apply_specialization(db, nested_specialization)
-                    } else {
-                        member.apply_specialization(db, ordinary_context.specialization)
-                    }
-                }))
             };
-            parameter_type = nested_context().unwrap_or_else(|| {
-                parameter_type.apply_specialization(db, ordinary_context.specialization)
-            });
+            // In T | Tree[T], a subtype in T can supply a hint for a subclass's
+            // own type parameters. As in cycle recovery, flatten and deduplicate
+            // the temporary union without dropping subtypes. Validation still
+            // specializes the ordinary parameter type.
+            parameter_type = match parameter_type.expand_top_level_aliases(db, env) {
+                Type::Union(union)
+                    if union.elements(db).iter().any(|member| {
+                        member.as_typevar().is_some_and(|var| {
+                            nested_members(db, env, Type::Union(union), var).is_some()
+                        })
+                    }) =>
+                {
+                    UnionType::from_elements_cycle_recovery(
+                        db,
+                        env,
+                        union
+                            .elements(db)
+                            .iter()
+                            .map(|&ty| specialize(ty).expand_top_level_aliases(db, env)),
+                    )
+                }
+                _ => specialize(parameter_type),
+            };
             if let Some(expected_return_ty) = call_expression_tcx.expected_type()
                 && let Some(expected) = self.typevartuple_argument_context(
                     db,
@@ -11032,13 +11354,13 @@ impl<'db> Binding<'db> {
     /// `list[T]` with `T = int`. Using both bindings to specialize `list[T]` gives the next
     /// inference pass a hint of `list[int | list[int]]`. Repeating this can add more list layers.
     ///
-    /// To compute the hint for the `list[T]` arm, solve the call again as if `x` were declared
-    /// `list[T]`. The argument now contributes `int` as the element type. Apply the same
-    /// restriction to other arguments that can match a nested union member. The remaining
-    /// arguments and the expected return type still constrain `T`. The bare `T` arm uses the
-    /// ordinary specialization. Nested members share a specialization, so in a union like
-    /// `T | list[T] | list[list[T]]` the two nested members can still add list layers.
-    fn nested_union_specialization(
+    /// If the previous pass combined both matches, solve again for a hint.
+    /// Given `def f[T](*xs: T | list[T])` and `f([1], [], [])`, keep the
+    /// `list[T]` match of `[1]` and the expected return type. Exclude both
+    /// empty lists together so neither can pass a growing element type back
+    /// to the other. Call validation still uses all arguments.
+    #[expect(clippy::too_many_arguments)]
+    fn sibling_specialization(
         &self,
         db: &'db dyn Db,
         file: ruff_db::files::File,
@@ -11046,82 +11368,116 @@ impl<'db> Binding<'db> {
         binding: &CallableBinding<'db>,
         arguments: &CallArguments<'_, 'db>,
         tcx: TypeContext<'db>,
-    ) -> Option<Specialization<'db>> {
-        let generic = self.signature.generic_context?;
+        ordinary: Specialization<'db>,
+    ) -> Option<SiblingHint<'db>> {
+        let generic = ordinary.generic_context(db);
+        // A single binding can't combine the bare and nested matches.
+        let hints: SmallVec<[_; 2]> = generic
+            .variables(db)
+            .zip(ordinary.types(db))
+            .filter_map(|(var, hint)| Some((var, hint.as_union()?)))
+            .collect();
+        if hints.is_empty() {
+            return None;
+        }
         let constraints = &ConstraintSetBuilder::new();
         let arguments = arguments.with_self(binding.bound_type);
-        let mut restricted = None;
-        for (argument_index, (matched, argument)) in self
-            .argument_matches
-            .iter()
-            .zip(arguments.iter())
-            .enumerate()
-        {
-            for (match_index, parameter) in matched.parameters.iter().enumerate() {
-                let raw = self.signature.parameters()[parameter.index].annotated_type();
-                let Some((_, nested)) = nested_union_members(
-                    db,
-                    env,
-                    parameter.expected_type.unwrap_or(raw),
-                    self.inferable_typevars,
-                ) else {
-                    continue;
-                };
-                let Some(actual) = argument.matched_type(raw, parameter.argument_type) else {
-                    continue;
-                };
-                // An enclosing function's unbounded `U` can be a `list` for some callers,
-                // but that does not let us bind an argument of type `U` to `list[T]` here.
-                if actual
-                    .when_assignable_to(db, env, nested, constraints, self.inferable_typevars)
-                    .is_never_satisfied_bounded(db, env, self.inferable_typevars)
-                    == Some(false)
-                {
-                    let matches = restricted.get_or_insert_with(|| self.argument_matches.clone());
-                    matches[argument_index].parameters[match_index].expected_type = Some(nested);
-                }
-            }
-        }
         let initialising_defaults =
             initialising_defaults(db, env, &self.signature, &self.argument_matches);
         let call = CallInference {
-            argument_matches: restricted.as_deref()?,
             return_ty: self.unspecialized_return_type(db),
             inferable_typevars: self.inferable_typevars,
             ..CallInference::new(db, env, self, &arguments, tcx, &initialising_defaults)
         };
-        let result = call.infer(constraints);
-        let inference = result.inference?;
-        // A `list[int]` and a `list[str]` can each match `list[T]`, but they require different
-        // values for `T`. We compute one restricted specialization for the whole call. If it
-        // fails for any argument, use the ordinary specialization for all of them.
-        //
-        // `infer` can also succeed by retrying without the expected return type. For example,
-        // given `def f[T](x: T | list[T]) -> T` and `xs: list[int]`, the assignment
-        // `out: list[int] = f(xs)` works through the bare arm with `T = list[int]`. Restricting
-        // `x` to `list[T]` gives `T = int`. That accepts `xs`, but the return type is now `int`,
-        // so keep the ordinary specialization that made the assignment valid.
-        if !result.errors.is_empty()
-            || !call.accepts_arguments(inference.merged_specialization(db))
-            || tcx.expected_type().is_some_and(|target| {
-                self.return_ty.is_assignable_to(db, env, target)
-                    && !result.return_ty.is_assignable_to(db, env, target)
-            })
-        {
+        let mut ambiguous = FxHashSet::default();
+        let mut siblings = self.argument_matches.to_vec();
+        let mut recursive = FxHashSet::default();
+        for (matched, argument) in siblings.iter_mut().zip(arguments.iter()) {
+            matched.parameters.retain(|param| {
+                let parameter = &self.signature.parameters()[param.index];
+                let Some(actual) =
+                    argument.matched_type(parameter.argument_context_type(), param.argument_type)
+                else {
+                    return false;
+                };
+                let formal = param
+                    .expected_type
+                    .unwrap_or_else(|| parameter.annotated_type())
+                    .expand_top_level_aliases(db, env);
+                let members = actual
+                    .as_union()
+                    .map_or(std::slice::from_ref(&actual), |u| u.elements(db));
+                let mut omit = false;
+                let mut arms = SmallVec::<[_; 1]>::new();
+                for &(var, hint) in &hints {
+                    if let Some(nested) = nested_members(db, env, formal, var) {
+                        if members
+                            .iter()
+                            .any(|&ty| call.can_match(constraints, ty, nested))
+                        {
+                            ambiguous.insert(var);
+                            arms.push(nested);
+                        }
+                    } else if any_over_type(db, env, formal, false, |part| {
+                        // In tuple[T | list[T]], look for a list among the bindings for T.
+                        nested_members(db, env, part, var).is_some_and(|nested| {
+                            hint.elements(db)
+                                .iter()
+                                .any(|&ty| call.can_match(constraints, ty, nested))
+                        })
+                    }) {
+                        ambiguous.insert(var);
+                        omit = true;
+                    }
+                }
+                if !omit && arms.is_empty() {
+                    return true;
+                }
+                recursive.insert(param.index);
+                if omit || !formal.is_union() || actual.is_union() {
+                    // We can't isolate one match inside a tuple, an intersection,
+                    // or an argument whose type already combines both matches.
+                    return false;
+                }
+                // Branch[Unknown] doesn't supply an element type yet. Let the
+                // other arguments and the expected return type fill it in.
+                if any_over_type(db, env, actual, false, |ty| ty.is_unknown()) {
+                    return false;
+                }
+                param.expected_type = Some(UnionType::from_elements(db, env, arms));
+                true
+            });
+        }
+        if ambiguous.is_empty() {
             return None;
         }
-        Some(
-            self.argument_type_context_specialization(
-                db,
-                file,
-                env,
-                generic,
-                Some(inference),
-                constraints,
-                tcx,
-            )
-            .specialization,
-        )
+        let restricted = CallInference {
+            argument_matches: &siblings,
+            ..call
+        };
+        let inference = restricted.infer(constraints).inference?;
+        let valid = restricted.accepts_arguments(inference.merged_specialization(db));
+        let initial = self
+            .argument_type_context_specialization(db, file, env, generic, None, tcx)
+            .specialization;
+        let specialization = inference.merged_specialization_with(db, |var, inferred| {
+            if !ambiguous.contains(&var) {
+                return ordinary.get(db, var);
+            }
+            let expected = initial.get(db, var)?;
+            if valid && (expected.is_dynamic() || expected.has_unspecialized_type_var(db, env)) {
+                inferred.or(Some(expected))
+            } else {
+                Some(expected)
+            }
+        });
+        // If an argument needs to match the bare T, a list[T] sibling needs
+        // the whole argument among its element types. Keep the ordinary hint
+        // for such siblings unless the new hint works for the full call.
+        Some(SiblingHint {
+            specialization,
+            parameters: (!valid || !call.accepts_arguments(specialization)).then_some(recursive),
+        })
     }
 
     /// Returns the specialization that should be applied to the parameters of this overload for
@@ -11134,7 +11490,6 @@ impl<'db> Binding<'db> {
         clippy::unnecessary_wraps,
         reason = "Salsa supplies None while the inferred parameter context is resolving a cycle"
     )]
-    #[expect(clippy::too_many_arguments)]
     fn argument_type_context_specialization(
         &self,
         db: &'db dyn Db,
@@ -11142,7 +11497,6 @@ impl<'db> Binding<'db> {
         env: &ProgramEnvironment<'db>,
         generic_context: GenericContext<'db>,
         inference: Option<TypeVarInference<'db>>,
-        constraints: &ConstraintSetBuilder<'db>,
         call_expression_tcx: TypeContext<'db>,
     ) -> Cow<'db, ArgumentContextSpecialization<'db>> {
         #[salsa::tracked(
@@ -11172,7 +11526,6 @@ impl<'db> Binding<'db> {
                 key.file(db),
                 key.generic_context(db),
                 key.inference(db),
-                &ConstraintSetBuilder::new(),
                 key.return_context(db),
             ))
         }
@@ -11204,7 +11557,6 @@ impl<'db> Binding<'db> {
             file,
             generic_context,
             inference,
-            constraints,
             return_context,
         ))
     }
@@ -11274,6 +11626,38 @@ impl<'db> Binding<'db> {
             .cloned()
             .unwrap_or_else(|| self.signature.freshen_bound_typevars(db, env, delta));
         self.return_ty = self.initial_return_type(db);
+    }
+
+    /// A positional prefix followed only by defaulted parameters maps directly by index.
+    /// Variadic parameters have no defaults and always go through the full matcher.
+    ///
+    /// basedpython: a generic signature goes through the full matcher too, which records the
+    /// type variables the call's arguments reached (see [`typevars_reached_by_arguments`])
+    fn try_match_positional_prefix(&mut self, count: usize) -> bool {
+        let parameters = self.signature.parameters();
+        if self.signature.generic_context.is_some()
+            || count > parameters.len()
+            || !parameters.iter().take(count).all(Parameter::is_positional)
+            || !parameters.iter().skip(count).all(Parameter::has_default)
+        {
+            return false;
+        }
+
+        self.argument_matches = (0..count)
+            .map(|index| MatchedArgument {
+                parameters: smallvec![MatchedParameter {
+                    index,
+                    argument_type: None,
+                    expected_type: None,
+                    provenance: InvalidArgumentTypeProvenance::Argument,
+                    conditional: false,
+                }],
+                matched: true,
+            })
+            .collect();
+        self.parameter_tys = vec![None; parameters.len()].into_boxed_slice();
+        self.variadic_argument_matched_to_variadic_parameter = false;
+        true
     }
 
     fn match_parameters(
@@ -11366,13 +11750,21 @@ impl<'db> Binding<'db> {
                     return false;
                 }
                 let declared = parameter.annotated_type();
-                let Some(expected) = declared.as_literal_value() else {
-                    return false;
-                };
-                argument
+                let Some(actual) = argument
                     .matched_type(declared, matched.argument_type)
                     .and_then(Type::as_literal_value)
-                    .is_some_and(|actual| actual.is_disjoint_from(db, env, expected))
+                else {
+                    return false;
+                };
+                match declared {
+                    Type::LiteralValue(expected) => actual.is_disjoint_from(db, env, expected),
+                    Type::Union(union) => union.elements(db).iter().all(|element| {
+                        element
+                            .as_literal_value()
+                            .is_some_and(|expected| actual.is_disjoint_from(db, env, expected))
+                    }),
+                    _ => false,
+                }
             })
     }
 
@@ -11420,15 +11812,18 @@ impl<'db> Binding<'db> {
         let initialising_defaults =
             initialising_defaults(db, env, &self.signature, &self.argument_matches);
 
-        let inferred = CallInference::new(
+        let call = CallInference::new(
             db,
             env,
             self,
             arguments,
             call_expression_tcx,
             &initialising_defaults,
-        )
-        .infer(constraints);
+        );
+        let inferred = call
+            .infer_structured(constraints)
+            .unwrap_or_else(|| call.infer(constraints));
+        self.ignored_declared_constraints = inferred.ignored_declared_constraints;
 
         let mut checker = ArgumentTypeChecker::new(
             db,
@@ -11802,7 +12197,7 @@ impl<'db> Binding<'db> {
         node: ast::AnyNodeRef,
         callable_ty: Type<'db>,
         constructed_instance_type: Option<Type<'db>>,
-        compound_diag: Option<&dyn CompoundDiagnostic>,
+        compound_diag: Option<&CompoundDiagnostic<'_, 'db>>,
         matching_overload: Option<&MatchingOverloadLiteral<'db>>,
     ) {
         let mut reported_argument_errors: FxHashMap<_, SmallVec<[_; 1]>> = FxHashMap::default();
@@ -11841,6 +12236,7 @@ impl<'db> Binding<'db> {
             return_ty: self.return_ty,
             inferable_typevars: self.inferable_typevars,
             inference: self.inference,
+            ignored_declared_constraints: self.ignored_declared_constraints,
             argument_matches: self.argument_matches.clone(),
             parameter_tys: self.parameter_tys.clone(),
             errors: self.errors.clone(),
@@ -11852,6 +12248,7 @@ impl<'db> Binding<'db> {
             return_ty,
             inferable_typevars,
             inference,
+            ignored_declared_constraints,
             argument_matches,
             parameter_tys,
             errors,
@@ -11860,6 +12257,7 @@ impl<'db> Binding<'db> {
         self.return_ty = return_ty;
         self.inferable_typevars = inferable_typevars;
         self.inference = inference;
+        self.ignored_declared_constraints = ignored_declared_constraints;
         self.argument_matches = argument_matches;
         self.parameter_tys = parameter_tys;
         self.errors = errors;
@@ -11946,6 +12344,7 @@ impl<'db> Binding<'db> {
         self.return_ty = self.initial_return_type(db);
         self.inferable_typevars = TypeVarSet::None;
         self.inference = None;
+        self.ignored_declared_constraints = false;
         self.argument_matches = Box::from([]);
         self.parameter_tys = Box::from([]);
         self.errors.clear();
@@ -11957,6 +12356,7 @@ struct BindingSnapshot<'db> {
     return_ty: Type<'db>,
     inferable_typevars: TypeVarSet<'db>,
     inference: Option<TypeVarInference<'db>>,
+    ignored_declared_constraints: bool,
     argument_matches: Box<[MatchedArgument<'db>]>,
     parameter_tys: Box<[Option<Type<'db>>]>,
     errors: Vec<BindingError<'db>>,
@@ -11997,6 +12397,7 @@ impl CallableBindingSnapshot<'_> {
                 snapshot.return_ty = binding.return_ty;
                 snapshot.inferable_typevars = binding.inferable_typevars;
                 snapshot.inference = binding.inference;
+                snapshot.ignored_declared_constraints = binding.ignored_declared_constraints;
                 snapshot
                     .argument_matches
                     .clone_from(&binding.argument_matches);
@@ -12075,7 +12476,7 @@ impl<'db> CallableDescription<'db> {
     ) -> CallableDescription<'static> {
         let body_scope = function.body_scope(db);
         let index = semantic_index(db, body_scope.program_file(db));
-        let class = index.class_definition_of_method(body_scope.file_scope_id(db));
+        let class = index.class_definition_of_method(db, body_scope.file_scope_id(db));
         let mut name = class.and_then(|class| class.name(db)).map_or_else(
             || function.name(db).as_str().to_owned(),
             |class_name| format!("{class_name}.{}", function.name(db)),
@@ -12106,7 +12507,7 @@ impl<'db> CallableDescription<'db> {
         let enclosing_scope = semantic_index.scope(function.definition(db).file_scope(db));
         let class_node = enclosing_scope.node().as_class()?;
 
-        original_class_type(db, semantic_index.expect_single_definition(class_node))
+        original_class_type(db, semantic_index.expect_single_definition(db, class_node))
     }
 
     pub(crate) fn new(
@@ -12784,7 +13185,7 @@ impl<'db> BindingError<'db> {
         node: ast::AnyNodeRef,
         callable_ty: Type<'db>,
         constructed_instance_type: Option<Type<'db>>,
-        compound_diag: Option<&dyn CompoundDiagnostic>,
+        compound_diag: Option<&CompoundDiagnostic<'_, 'db>>,
         matching_overload: Option<&MatchingOverloadLiteral<'_>>,
         source_parameter_index_offset: usize,
     ) {
@@ -13776,123 +14177,73 @@ impl<'db> BindingError<'db> {
     }
 }
 
-/// Trait for adding context about compound types (unions/intersections) to diagnostics.
-trait CompoundDiagnostic {
-    /// Adds context about any relevant compound type function types to the given diagnostic.
-    fn add_context(&self, db: &dyn Db, env: &ProgramEnvironment<'_>, diag: &mut Diagnostic);
+/// All failing variants of a call share this note. Format the union only if we emit a diagnostic.
+struct UnionDiagnosticContext<'db> {
+    ty: Type<'db>,
+    message: OnceCell<String>,
 }
 
-/// Contains additional context for union specific diagnostics.
-///
-/// This is used when a function call is inconsistent with one or more variants
-/// of a union. This can be used to attach sub-diagnostics that clarify that
-/// the error is part of a union.
-struct UnionDiagnostic<'db> {
-    /// The type of the union.
-    callable_type: Type<'db>,
-    /// The type associated with the specific union variant that failed.
-    variant_type: Type<'db>,
-}
+impl<'db> UnionDiagnosticContext<'db> {
+    fn new(ty: Type<'db>) -> Self {
+        Self {
+            ty,
+            message: OnceCell::new(),
+        }
+    }
 
-impl CompoundDiagnostic for UnionDiagnostic<'_> {
-    fn add_context(&self, db: &dyn Db, env: &ProgramEnvironment<'_>, diag: &mut Diagnostic) {
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Union variant `{callable_ty}` is incompatible with this call site",
-                callable_ty = self.variant_type.display(db, env),
-            ),
-        );
-        diag.sub(sub);
-
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
+    fn message(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> &str {
+        self.message.get_or_init(|| {
+            format!(
                 "Attempted to call union type `{}`",
-                self.callable_type.display(db, env)
-            ),
-        );
-        diag.sub(sub);
+                self.ty.display(db, env)
+            )
+        })
     }
 }
 
-/// Contains additional context for intersection specific diagnostics.
-///
-/// This is used when a function call is inconsistent with all elements
-/// of an intersection. This can be used to attach sub-diagnostics that clarify that
-/// the error is part of an intersection.
-struct IntersectionDiagnostic<'b, 'db> {
-    /// The type of the intersection.
-    callable_type: Type<'db>,
-    /// The specific binding that failed.
-    binding: &'b CallableBinding<'db>,
+/// Identifies the part of a compound callable that failed to bind.
+enum CompoundDiagnostic<'a, 'db> {
+    UnionVariant {
+        variant: Type<'db>,
+        union: &'a UnionDiagnosticContext<'db>,
+    },
+    IntersectionElement {
+        element: Type<'db>,
+        intersection: Type<'db>,
+        union: Option<&'a UnionDiagnosticContext<'db>>,
+    },
 }
 
-impl CompoundDiagnostic for IntersectionDiagnostic<'_, '_> {
-    fn add_context(&self, db: &dyn Db, env: &ProgramEnvironment<'_>, diag: &mut Diagnostic) {
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Intersection element `{callable_ty}` is incompatible with this call site",
-                callable_ty = self.binding.callable_type.display(db, env),
-            ),
-        );
-        diag.sub(sub);
-
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Attempted to call intersection type `{}`",
-                self.callable_type.display(db, env)
-            ),
-        );
-        diag.sub(sub);
-    }
-}
-
-/// Contains both union and intersection context for layered diagnostics.
-///
-/// Used when an intersection fails inside a union - we want to report both
-/// that this is a union variant AND that this is an intersection element.
-struct LayeredDiagnostic<'b, 'db> {
-    /// The type of the union.
-    union_callable_type: Type<'db>,
-    /// The type of the intersection (for intersection context).
-    intersection_callable_type: Type<'db>,
-    /// The specific binding that failed.
-    binding: &'b CallableBinding<'db>,
-}
-
-impl CompoundDiagnostic for LayeredDiagnostic<'_, '_> {
-    fn add_context(&self, db: &dyn Db, env: &ProgramEnvironment<'_>, diag: &mut Diagnostic) {
-        // Add intersection context first (more specific)
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Intersection element `{callable_ty}` is incompatible with this call site",
-                callable_ty = self.binding.callable_type.display(db, env),
-            ),
-        );
-        diag.sub(sub);
-
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Attempted to call intersection type `{}`",
-                self.intersection_callable_type.display(db, env)
-            ),
-        );
-        diag.sub(sub);
-
-        // Then add union context (outer layer)
-        let sub = SubDiagnostic::new(
-            SubDiagnosticSeverity::Info,
-            format_args!(
-                "Attempted to call union type `{}`",
-                self.union_callable_type.display(db, env)
-            ),
-        );
-        diag.sub(sub);
+impl<'db> CompoundDiagnostic<'_, 'db> {
+    /// Describe the failing member first, then the enclosing intersection and union, if any.
+    fn add_context(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, diag: &mut Diagnostic) {
+        let union = match *self {
+            Self::UnionVariant { variant, union } => {
+                diag.info(format_args!(
+                    "Union variant `{}` is incompatible with this call site",
+                    variant.display(db, env)
+                ));
+                Some(union)
+            }
+            Self::IntersectionElement {
+                element,
+                intersection,
+                union,
+            } => {
+                diag.info(format_args!(
+                    "Intersection element `{}` is incompatible with this call site",
+                    element.display(db, env)
+                ));
+                diag.info(format_args!(
+                    "Attempted to call intersection type `{}`",
+                    intersection.display(db, env)
+                ));
+                union
+            }
+        };
+        if let Some(union) = union {
+            diag.info(union.message(db, env));
+        }
     }
 }
 

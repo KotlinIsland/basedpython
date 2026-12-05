@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
-use ruff_db::files::{File, system_path_to_directory, system_path_to_file};
+use ruff_db::files::{File, FilePath, system_path_to_directory, system_path_to_file};
 use ruff_db::panic::PanicActivity;
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::{SystemPath, SystemPathBuf, deduplicate_nested_paths};
@@ -256,13 +256,8 @@ pub struct CollectReporter(std::sync::Mutex<Vec<Diagnostic>>);
 
 impl CollectReporter {
     pub fn into_sorted(self, db: &dyn Db) -> Vec<Diagnostic> {
-        let mut diagnostics = self.0.into_inner().unwrap();
         let resolver: &dyn ruff_db::Db = db;
-        diagnostics.sort_by(|left, right| {
-            left.rendering_sort_key(&resolver)
-                .cmp(&right.rendering_sort_key(&resolver))
-        });
-        diagnostics
+        ruff_db::diagnostic::sort_project_diagnostics(self.0.into_inner().unwrap(), &resolver)
     }
 }
 
@@ -531,15 +526,15 @@ impl Project {
         path: &SystemPath,
         workspace: uv::UvWorkspace,
     ) -> Result<ProjectReloadResult, ProjectMetadataError> {
-        let mut metadata = self.metadata(db).rediscover(db.system(), path, workspace)?;
-        if let Err(error) = metadata.apply_configuration_files(db.system()) {
-            let error = anyhow::Error::new(error);
-            tracing::error!(
-                "Failed to apply configuration files, \
-                continuing without applying them: {error:#}"
-            );
-        }
+        let metadata = self.metadata(db).rediscover(db.system(), path, workspace)?;
+        Ok(self.apply_rediscovered_metadata(db, metadata))
+    }
 
+    fn apply_rediscovered_metadata(
+        self,
+        db: &mut dyn Db,
+        metadata: ProjectMetadata,
+    ) -> ProjectReloadResult {
         metadata.try_add_project_root(db);
         let merged_options = metadata.to_merged_options();
 
@@ -578,7 +573,7 @@ impl Project {
         );
 
         tracing::debug!("Reloading project after structural change");
-        Ok(self.reload(db, metadata, settings, settings_diagnostics))
+        self.reload(db, metadata, settings, settings_diagnostics)
     }
 
     /// Reload the project after its metadata or settings have changed.
@@ -672,11 +667,11 @@ impl Project {
         let reporter: &dyn ProgressReporter = reporter;
         let open_files = self.open_files(db);
         let check_start = ruff_db::Instant::now();
-
-        let files: Vec<_> = (&files).into_iter().collect();
+        let initial_full_check =
+            matches!(files, ProjectFiles::Indexed(_)) && !db.has_completed_full_check();
 
         files
-            .into_par_iter()
+            .parallel_checks(db, initial_full_check)
             .for_each_with_project_db(db, |db, file| {
                 db.unwind_if_revision_cancelled();
 
@@ -735,6 +730,11 @@ impl Project {
 
                     reporter.report_checked_file(db, file, &checker.check_file(db, file));
                 });
+        }
+
+        // A cancelled check unwinds before this point, so its retry can still start large files first.
+        if initial_full_check {
+            db.mark_full_check_completed();
         }
 
         tracing::debug!(
@@ -1057,7 +1057,7 @@ impl ScriptFiles<'_> {
 }
 
 fn check_file(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    if !is_in_check_set(db, file) {
+    if !should_report_diagnostics(db, file) {
         return Vec::new();
     }
 
@@ -1071,11 +1071,10 @@ fn check_file(db: &dyn Db, file: File) -> Vec<Diagnostic> {
 /// editor is holding it, and [`ProjectDatabase::check_file`] answers nothing for a file outside the
 /// mode's set — which under [`CheckMode::OpenFiles`] is every file the editor has closed.
 ///
-/// The mode chooses which files a check reports; it does not decide whether a file *can* be
-/// checked. Every file [`should_check_file`](ty_python_core::Db::should_check_file) accepts can,
-/// once a script's first environment is there: until then it reports nothing.
+/// Every file `should_check_file` accepts can be checked, once a script's first environment is
+/// there: until then it reports nothing.
 pub fn check_file_ignoring_check_mode(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    if !db.should_check_file(file) || db.uv_environments().is_initialization_pending(db, file) {
+    if !should_check_file(db, file) || db.uv_environments().is_initialization_pending(db, file) {
         return Vec::new();
     }
 
@@ -1090,7 +1089,7 @@ pub fn check_file_ignoring_check_mode(db: &dyn Db, file: File) -> Vec<Diagnostic
 /// for editor operations, but their semantic diagnostics must not be reported.
 /// Call this outside Salsa queries because uv initialization progress is untracked.
 pub fn should_check_semantics(db: &dyn Db, file: File) -> bool {
-    if !db.should_check_file(file) || db.uv_environments().is_initialization_pending(db, file) {
+    if !should_report_diagnostics(db, file) {
         return false;
     }
 
@@ -1113,31 +1112,49 @@ pub(crate) fn is_project_file(db: &dyn Db, file: File) -> bool {
     project.files(db).contains(file) || project.open_files(db).contains(&file)
 }
 
-/// Returns `true` if the type checker produces diagnostics for `file`: it is virtual, indexed in
-/// the project, or in the open file set.
+/// In open-files mode, only report diagnostics while the file is open, even if
+/// we already collected them while resolving an import.
 ///
-/// This does not depend on the project's check mode, and it must not. The checker asks it *inside*
-/// inference — see `LintDiagnosticGuardBuilder::severity_and_source` — so its answer is baked into
-/// every memoized result for the file. A gate that followed the mode therefore left a file the
-/// editor had closed impossible to check at all on an unchanged database, because its diagnostics
-/// were never collected in the first place; and the same gate, asked about the file some *other*
-/// callable is defined in, made an open file's diagnostics depend on which files happened to be
-/// open beside it. Which files a check *reports* is [`is_in_check_set`].
+/// Call this outside Salsa queries because uv initialization progress is untracked.
+fn should_report_diagnostics(db: &dyn Db, file: File) -> bool {
+    let project = db.project();
+    if project.check_mode(db) == CheckMode::OpenFiles && !project.open_files(db).contains(&file) {
+        tracing::trace!(
+            "Not reporting diagnostics for {} because it is not open",
+            file.path(db)
+        );
+        return false;
+    }
+
+    should_check_file(db, file) && !db.uv_environments().is_initialization_pending(db, file)
+}
+
+fn should_check_file(db: &dyn Db, file: File) -> bool {
+    match file.path(db) {
+        FilePath::System(_) => should_check_system_file(db, file),
+        FilePath::SystemVirtual(_) => true,
+        FilePath::Vendored(path) => {
+            tracing::trace!("Not checking {path} because it is a vendored path");
+            false
+        }
+    }
+}
+
+/// Returns whether to collect diagnostics for a system file.
 ///
-/// The cost of that is paid under [`CheckMode::OpenFiles`], where this now answers `true` for
-/// every project file rather than only the open ones: the checker builds a closed file's
-/// diagnostics while inferring it, and keeps them in the memoized inference result, instead of
-/// dropping them at `report_lint`. That is the price of the mode not reaching inside inference,
-/// and it buys an answer that does not depend on which editor tabs happen to be open. A mode
-/// that wants the saving back has to keep files out of inference altogether, not out of the
-/// diagnostics inference produces.
+/// Both modes check open files. For closed files, [`CheckMode::OpenFiles`] uses the
+/// language server's inclusion rules and [`CheckMode::AllFiles`] uses the project index.
 ///
 /// This query provides a per-file backdating boundary around the project-wide file sets. Updating
-/// either set still revalidates this query, but unchanged results are backdated before invalidation
+/// either set can revalidate this query, but Salsa can backdate unchanged results before invalidation
 /// reaches semantic-index and type-inference queries.
 #[salsa::tracked(returns(copy))]
-pub(crate) fn should_check_file(db: &dyn Db, file: File) -> bool {
-    let path = file.path(db);
+fn should_check_system_file(db: &dyn Db, file: File) -> bool {
+    let project = db.project();
+    let path = file
+        .path(db)
+        .as_system_path()
+        .expect("Expected a system file");
 
     // NOTE: The tracing messages below were added because whether a file should be checked or not
     // can sometimes be at the root of confusing UX like "diagnostics all of a sudden stopped
@@ -1145,58 +1162,39 @@ pub(crate) fn should_check_file(db: &dyn Db, file: File) -> bool {
     // be quite helpful for narrowing down the issue. The messages are at TRACE because they are
     // extremely noisy.
 
-    if path.is_vendored_path() {
-        tracing::trace!("Not checking {path} because it is a vendored path");
-        return false;
-    }
-
-    // Virtual files are always checked.
-    //
-    // We also check the open file set. In theory, we shouldn't need to do this since it is
-    // accounted for by the virtual file check (for the case when a file wants to be checked
-    // but isn't saved to disk yet). However, not all clients follow the LSP convention that
-    // URIs for documents not on disk yet use the `untitled://...` scheme. That is, we assume
-    // that a `file://...` scheme corresponds to a saved file on disk, and anything else is
-    // "virtual." For example, neovim uses `file://...` even for an open buffer that does not
-    // correspond to a file saved to disk yet.
-    if path.is_system_virtual_path() {
-        return true;
-    }
-
-    let project = db.project();
-    let should_check = project.files(db).contains(file) || project.open_files(db).contains(&file);
-    if !should_check {
-        tracing::trace!(
-            "Not checking {path} because it is not a virtual path, in the project files \
-             or in the open file set"
-        );
-    }
-    should_check
-}
-
-/// Returns `true` if a check reports `file`'s diagnostics.
-///
-/// This is where the project's check mode applies:
-/// * For [`CheckMode::OpenFiles`], the file must be in the open file set.
-/// * For [`CheckMode::AllFiles`], it is every file [`should_check_file`] accepts.
-///
-/// Unlike [`should_check_file`] this is answered outside of any query, so a file moving in or out
-/// of the set invalidates nothing the checker computed for it.
-fn is_in_check_set(db: &dyn Db, file: File) -> bool {
-    let project = db.project();
     match project.check_mode(db) {
         CheckMode::OpenFiles => {
-            let reported = project.open_files(db).contains(&file);
-            if !reported {
+            // Check the path first so we don't walk the project or depend on the open file set
+            // for included files. Opening or closing one can then reuse its index and inferred types.
+            let should_check = project.is_file_included(db, path).is_included()
+                || project.open_files(db).contains(&file);
+            if !should_check {
                 tracing::trace!(
-                    "Not reporting {path} because check mode is `OpenFiles` \
-                     and it is not in the open file set",
-                    path = file.path(db)
+                    "Not checking {path} because check mode is `OpenFiles` \
+                     and it is neither included nor open"
                 );
             }
-            reported && db.should_check_file(file)
+            should_check
         }
-        CheckMode::AllFiles => db.should_check_file(file),
+        CheckMode::AllFiles => {
+            // We also check the open file set. In theory, we shouldn't need to do this since it is
+            // accounted for by the virtual file check (for the case when a file wants to be checked
+            // but isn't saved to disk yet). However, not all clients follow the LSP convention that
+            // URIs for documents not on disk yet use the `untitled://...` scheme. That is, we assume
+            // that a `file://...` scheme corresponds to a saved file on disk, and anything else is
+            // "virtual." For example, neovim uses `file://...` even for an open buffer that does not
+            // correspond to a file saved to disk yet.
+            let should_check =
+                project.files(db).contains(file) || project.open_files(db).contains(&file);
+            if !should_check {
+                tracing::trace!(
+                    "Not checking {path} because check mode is `AllFiles` \
+                     and it is not a virtual path, in the project files \
+                     or in the open file set"
+                );
+            }
+            should_check
+        }
     }
 }
 
@@ -1279,6 +1277,40 @@ impl<'a> ProjectFiles<'a> {
             CheckMode::OpenFiles => ProjectFiles::OpenFiles(project.open_files(db)),
             CheckMode::AllFiles => ProjectFiles::Indexed(project.files(db)),
         }
+    }
+
+    /// Start larger files first when checking the whole project for the first time.
+    fn parallel_checks(
+        &self,
+        db: &dyn Db,
+        initial_full_check: bool,
+    ) -> impl ParallelIterator<Item = File> + use<> {
+        let mut files: Vec<_> = self.into_iter().collect();
+        if !initial_full_check || rayon::current_num_threads() == 1 {
+            return rayon::iter::Either::Left(files.into_par_iter());
+        }
+
+        // A large file started late can leave most workers idle. Discovery scans ordinary
+        // sources for script tags, so their text is usually cached. Don't load notebooks just to sort.
+        files.sort_by_cached_key(|&file| {
+            db.unwind_if_revision_cancelled();
+            let bytes = if ruff_db::source::is_notebook(db, file) {
+                0
+            } else {
+                ruff_db::source::source_text(db, file).as_str().len()
+            };
+            std::cmp::Reverse(bytes)
+        });
+
+        // Rayon splits the work into contiguous ranges. Keep its job granularity
+        // but give each worker the next file when it's ready. The counter only
+        // assigns unique indices into an immutable list.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        rayon::iter::Either::Right(
+            (0..files.len())
+                .into_par_iter()
+                .map(move |_| files[next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)]),
+        )
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
@@ -1416,9 +1448,11 @@ mod tests {
     use ruff_db::diagnostic::DiagnosticId;
     use ruff_db::files::system_path_to_file;
     use ruff_db::panic::PanicActivity;
+    use ruff_db::parsed::parsed_module;
     use ruff_db::source::source_text;
     use ruff_db::system::{DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemPathBuf};
     use ruff_db::testing::assert_function_query_was_not_run;
+    use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
 
@@ -1541,6 +1575,54 @@ mod tests {
             messages,
             vec![r#"Object of type `"b"` is not assignable to `"c"`"#.to_string()]
         );
+    }
+
+    #[test]
+    fn explicit_file_under_an_excluded_directory() -> ruff_db::system::Result<()> {
+        let root = SystemPathBuf::from("/project");
+        let path = root.join("dist/keep.py");
+        let mut db = TestDb::new(ProjectMetadata::new("test", root.clone()));
+        let project = db.project();
+        db.write_file(&path, "")?;
+        let file = system_path_to_file(&db, &path).unwrap();
+
+        project.set_included_paths(&mut db, vec![root, path]);
+        assert!(project.files(&db).contains(file));
+
+        project.set_force_exclude(&mut db, true);
+        project.reload_files(&mut db);
+        assert!(!project.files(&db).contains(file));
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_dependency_enables_diagnostic_indexing() -> anyhow::Result<()> {
+        let metadata = ProjectMetadata::new("test", SystemPathBuf::from("/project"));
+        let mut db = TestDb::new(metadata);
+        let path = "/deps/library.py";
+        db.write_file(path, "if (value := 1):\n    return\n")?;
+        let file = system_path_to_file(&db, path)?;
+        let module = parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+        let condition = &module.syntax().body[0].as_if_stmt().unwrap().test;
+
+        let check_index = |db: &TestDb, checked: bool| {
+            let index = semantic_index(db, db.program_file(file));
+            assert!(
+                index
+                    .try_definition(db, condition.as_named_expr().unwrap())
+                    .is_some()
+            );
+            assert_eq!(index.is_boolean_test_root(condition), checked);
+            assert_eq!(index.semantic_syntax_errors().len(), usize::from(checked));
+        };
+
+        let project = db.project();
+        check_index(&db, false);
+        project.open_file(&mut db, file);
+        check_index(&db, true);
+        project.close_file(&mut db, file);
+        check_index(&db, false);
+        Ok(())
     }
 
     #[test]

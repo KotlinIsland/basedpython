@@ -222,7 +222,7 @@ pub fn change_signature(
     let model = SemanticModel::new(db, file);
     let index = semantic_index(db, file);
     let Some(definition) = index
-        .try_definitions(AnyNodeRef::from(function))
+        .try_definitions(db, AnyNodeRef::from(function))
         .and_then(<[_]>::first)
         .copied()
     else {
@@ -1479,7 +1479,7 @@ fn binds_beside(
 ) -> bool {
     let index = ty_python_core::semantic_index(db, file);
     let Some(definition) = index
-        .try_definitions(AnyNodeRef::from(function))
+        .try_definitions(db, AnyNodeRef::from(function))
         .and_then(<[_]>::first)
     else {
         return false;

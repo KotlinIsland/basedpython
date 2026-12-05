@@ -2380,7 +2380,7 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
         reverse_transforms::reified_generic::ReifiedGenericReverse::new(src);
     let mut runtime_helpers_rev = reverse_transforms::runtime_helpers::RuntimeHelpersReverse::new(
         src,
-        module.tokens(),
+        module.tokens(&db),
         module.suite(),
         &model,
     );

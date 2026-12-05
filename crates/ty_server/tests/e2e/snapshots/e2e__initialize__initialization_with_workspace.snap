@@ -128,7 +128,8 @@ expression: initialization_result
           "annotation",
           "dunder",
           "keywordArgument",
-          "unreachable"
+          "unreachable",
+          "escapeSequence"
         ]
       },
       "range": true,

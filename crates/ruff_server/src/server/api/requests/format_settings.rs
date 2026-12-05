@@ -72,7 +72,19 @@ impl super::BackgroundDocumentRequestHandler for FormatSettingsHandler {
                 return Ok(None);
             }
         };
-        let settings = snapshot.query().settings();
+        let query = snapshot.query();
+        let project_settings = query.project_settings();
+        let settings = match query.settings() {
+            Ok(settings) => settings,
+            Err(diagnostic) => {
+                tracing::warn!(
+                    "Returning no format settings for {} due to invalid script metadata: {}",
+                    query.virtual_file_path().display(),
+                    diagnostic.concise_message()
+                );
+                return Ok(None);
+            }
+        };
         let formatter = &settings.formatter;
         Ok(Some(FormatSettings {
             line_length: formatter.line_width.value(),
@@ -95,7 +107,7 @@ impl super::BackgroundDocumentRequestHandler for FormatSettingsHandler {
                 LineEnding::Native => "native",
             }
             .to_string(),
-            configuration_file: settings
+            configuration_file: project_settings
                 .path()
                 .and_then(|path| Uri::from_file_path(path).ok()),
         }))

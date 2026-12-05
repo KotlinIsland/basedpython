@@ -1470,7 +1470,7 @@ impl<'src> Parser<'src> {
     /// A declaration binds exactly one name, which is what a block's value
     /// requires, so unlike the assignment path there is no target shape to reject.
     fn parse_declaration_value(&mut self) -> Expr {
-        let value = self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+        let value = self.parse_yield_or_star_expressions();
         self.parse_trailing_lambda_value(value).expr
     }
 
@@ -1702,9 +1702,7 @@ impl<'src> Parser<'src> {
         self.bump(TokenKind::Identifier); // consume "newtype"
         let name = self.parse_identifier();
         self.bump(TokenKind::Equal);
-        let value = self
-            .parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or())
-            .expr;
+        let value = self.parse_yield_or_star_expressions().expr;
         let target = Expr::Name(ast::ExprName {
             id: name.id.clone(),
             ctx: ExprContext::Store,
@@ -1883,9 +1881,7 @@ impl<'src> Parser<'src> {
         let name = self.parse_identifier();
         self.check_visibility_placement(visibility, TextRange::new(start, name.range.start()));
         self.bump(TokenKind::Colon); // consume ":"
-        let annotation_expr = self
-            .parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or())
-            .expr;
+        let annotation_expr = self.parse_yield_or_star_expressions().expr;
         let assigned = self
             .eat(TokenKind::Equal)
             .then(|| Box::new(self.parse_declaration_value()));
@@ -3062,8 +3058,7 @@ impl<'src> Parser<'src> {
                 // def f(): 1, (yield 1)
 
                 // simple_stmt: `... | yield_stmt | star_expressions | ...`
-                let parsed_expr =
-                    self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+                let parsed_expr = self.parse_yield_or_star_expressions();
 
                 if self.at(TokenKind::Equal) {
                     Stmt::Assign(self.parse_assign_statement(parsed_expr, start))
@@ -3085,7 +3080,10 @@ impl<'src> Parser<'src> {
                     ))
                 } else if self.options.mode == Mode::Ipython && self.at(TokenKind::Question) {
                     Stmt::IpyEscapeCommand(
-                        self.parse_ipython_help_end_escape_command_statement(&parsed_expr),
+                        self.parse_ipython_help_end_escape_command_statement(
+                            &parsed_expr.expr,
+                            token,
+                        ),
                     )
                 } else {
                     Stmt::Expr(ast::StmtExpr {
@@ -3164,7 +3162,9 @@ impl<'src> Parser<'src> {
 
         // basedpython: a statement expression may supply the returned value, and
         // its keyword does not otherwise start an expression
-        let at_value = self.at_expr() || starts_statement_expression(self.current_token_kind());
+        let at_value = self.at_expr()
+            || (self.options.is_basedpython
+                && starts_statement_expression(self.current_token_kind()));
 
         // test_err return_stmt_invalid_expr
         // return *
@@ -4199,7 +4199,8 @@ impl<'src> Parser<'src> {
     /// If the parser isn't positioned at a `?` token.
     fn parse_ipython_help_end_escape_command_statement(
         &mut self,
-        parsed_expr: &ParsedExpr,
+        expr: &Expr,
+        first_token: TokenKind,
     ) -> ast::StmtIpyEscapeCommand {
         // We are permissive than the original implementation because we would allow whitespace
         // between the expression and the suffix while the IPython implementation doesn't allow it.
@@ -4260,7 +4261,13 @@ impl<'src> Parser<'src> {
             IpyEscapeKind::Help
         };
 
-        if parsed_expr.is_parenthesized {
+        // test_err ipython_help_parenthesized_name
+        // # parse_options: {"mode": "ipython"}
+        // (x)?
+        // (x)[0]?
+        // (x).attr??
+
+        if first_token == TokenKind::Lpar {
             let token_range = self.node_range(start);
             self.add_error(
                 ParseErrorType::OtherError(
@@ -4281,12 +4288,12 @@ impl<'src> Parser<'src> {
         }
 
         let mut value = String::new();
-        unparse_expr(self, &parsed_expr.expr, &mut value);
+        unparse_expr(self, expr, &mut value);
 
         ast::StmtIpyEscapeCommand {
             value: value.into_boxed_str(),
             kind,
-            range: self.node_range(parsed_expr.start()),
+            range: self.node_range(expr.start()),
             node_index: AtomicNodeIndex::NONE,
         }
     }
@@ -4324,16 +4331,14 @@ impl<'src> Parser<'src> {
         // x = (*lambda x: x,)
         // x = x := 1
 
-        let mut value =
-            self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+        let mut value = self.parse_yield_or_star_expressions();
 
         if self.at(TokenKind::Equal) {
             // This path is only taken when there are more than one assignment targets.
             self.parse_list(RecoveryContextKind::AssignmentTargets, |parser| {
                 parser.bump(TokenKind::Equal);
 
-                let mut parsed_expr =
-                    parser.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+                let mut parsed_expr = parser.parse_yield_or_star_expressions();
 
                 std::mem::swap(&mut value, &mut parsed_expr);
 
@@ -4419,8 +4424,7 @@ impl<'src> Parser<'src> {
                 // x: Any = *a and b
                 // x: Any = x := 1
                 // x: list = [x, *a | b, *a or b]
-                let value =
-                    self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+                let value = self.parse_yield_or_star_expressions();
                 // basedpython: `a: T = f:` + suite, as for a plain assignment
                 Some(Box::new(
                     self.try_parse_trailing_lambda_value(value, std::slice::from_ref(&target.expr))
@@ -4495,7 +4499,7 @@ impl<'src> Parser<'src> {
         // x += *yield from x
         // x += *lambda x: x
         // x += y := 1
-        let value = self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+        let value = self.parse_yield_or_star_expressions();
 
         ast::StmtAugAssign {
             target: Box::new(target.expr),
@@ -6022,12 +6026,7 @@ impl<'src> Parser<'src> {
                         None
                     };
                     let init = if self.eat(TokenKind::Equal) {
-                        Some(
-                            self.parse_expression_list(
-                                ExpressionContext::yield_or_starred_bitwise_or(),
-                            )
-                            .expr,
-                        )
+                        Some(self.parse_yield_or_star_expressions().expr)
                     } else {
                         None
                     };
@@ -6937,7 +6936,7 @@ impl<'src> Parser<'src> {
                     Expr::Named(_) => ParseErrorType::UnparenthesizedNamedExpression,
                     Expr::Starred(_) => ParseErrorType::InvalidStarredExpressionUsage,
                     Expr::Yield(_) | Expr::YieldFrom(_) => {
-                        ParseErrorType::InvalidYieldExpressionUsage
+                        ParseErrorType::UnparenthesizedYieldExpression
                     }
                     _ => continue,
                 };
@@ -7033,8 +7032,9 @@ impl<'src> Parser<'src> {
                 //
                 // Thus, we can conclude that the grammar used should be:
                 //      (yield_expr | star_named_expression)
-                self.parse_named_expression_or_higher(
-                    ExpressionContext::yield_or_starred_bitwise_or(),
+                self.parse_yield_or(
+                    ExpressionContext::starred_bitwise_or(),
+                    Self::parse_named_expression_or_higher,
                 )
             }
             WithItemParsingState::Regular => self.parse_conditional_expression_or_higher(),

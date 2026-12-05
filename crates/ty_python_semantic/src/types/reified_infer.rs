@@ -551,7 +551,7 @@ pub(crate) fn forwarded_type_params<'db>(
     }
     let written = crate::reified::reified_type_param_names(source_type, function);
     let file = scope.program_file(db);
-    let definition = semantic_index(db, file).expect_single_definition(function);
+    let definition = semantic_index(db, file).expect_single_definition(db, function);
     let model = SemanticModel::new(db, file);
     let env = ProgramEnvironment::from_file(file);
     let mut forwarded = ForwardedCalls {

@@ -51,7 +51,7 @@ pub(crate) fn reaching_definitions<'db>(
             maybe_unbound: true,
         };
     };
-    let use_def = index.use_def_map(scope);
+    let use_def = index.use_def_map(db, scope);
     let mut reaching = Reaching::default();
     let mut seen = FxHashSet::default();
     let mut pending: Vec<DefinitionState<'db>> = use_def
@@ -95,7 +95,7 @@ pub(crate) fn bindings_of_symbol<'db>(
     in_stub: bool,
 ) -> Vec<Definition<'db>> {
     index
-        .use_def_map(scope)
+        .use_def_map(db, scope)
         .definitions_with_usage()
         .map(|(_, definition, _)| definition)
         .filter(|definition| definition.place(db) == ScopedPlaceId::Symbol(symbol))

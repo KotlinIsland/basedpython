@@ -697,7 +697,7 @@ pub(crate) fn operand_guard<'db>(
         return None;
     }
     let index = semantic_index(db, file);
-    let definition = index.try_definition(function)?;
+    let definition = index.try_definition(db, function)?;
     // a decorated dunder is called through whatever the decorator made, which a test written at
     // the top of this body doesn't guard
     let Type::FunctionLiteral(function_type) = binding_type(db, definition) else {

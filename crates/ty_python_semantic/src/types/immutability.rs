@@ -151,7 +151,7 @@ fn instance_is_deeply_immutable<'db>(
     }
 
     let class = instance.class(db, env);
-    let Some((literal, specialization)) = class.static_class_literal(db) else {
+    let Some((literal, specialization)) = class.static_class_literal_and_specialization(db) else {
         return false;
     };
 
@@ -218,7 +218,10 @@ pub(crate) fn is_builtin_mutable_container<'db>(
     let Type::NominalInstance(instance) = underlying(db, ty) else {
         return false;
     };
-    let Some((literal, specialization)) = instance.class(db, env).static_class_literal(db) else {
+    let Some((literal, specialization)) = instance
+        .class(db, env)
+        .static_class_literal_and_specialization(db)
+    else {
         return false;
     };
     literal
@@ -250,7 +253,10 @@ pub(crate) fn is_write_projected<'db>(
     let Type::NominalInstance(instance) = underlying(db, ty) else {
         return false;
     };
-    let Some((_, Some(specialization))) = instance.class(db, env).static_class_literal(db) else {
+    let Some((_, Some(specialization))) = instance
+        .class(db, env)
+        .static_class_literal_and_specialization(db)
+    else {
         return false;
     };
     specialization
@@ -269,7 +275,10 @@ fn is_read_only_view<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Ty
     let Type::NominalInstance(instance) = underlying(db, ty) else {
         return false;
     };
-    let Some((_, Some(specialization))) = instance.class(db, env).static_class_literal(db) else {
+    let Some((_, Some(specialization))) = instance
+        .class(db, env)
+        .static_class_literal_and_specialization(db)
+    else {
         return false;
     };
     let projections = specialization.projections(db);

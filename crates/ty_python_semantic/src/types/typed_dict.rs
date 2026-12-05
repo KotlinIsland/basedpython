@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, btree_map::Entry};
+use std::convert::Infallible;
 use std::ops::{Deref, DerefMut};
 
 use bitflags::bitflags;
@@ -11,7 +12,9 @@ use ruff_python_ast::{self as ast, AnyNodeRef, StmtClassDef, name::Name};
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashMap;
 
-use super::class::{ClassLiteral, ClassType, CodeGeneratorKind, Field, KnownClass};
+use super::class::{
+    ClassLiteral, ClassType, CodeGeneratorKind, DynamicTypedDictLiteral, Field, KnownClass,
+};
 use super::context::InferContext;
 use super::diagnostic::{
     self, INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_TYPED_DICT_KEY,
@@ -28,7 +31,9 @@ use crate::types::TypeContext;
 use crate::types::TypeDefinition;
 use crate::types::class::FieldKind;
 use crate::types::constraints::{ConstraintSet, IteratorConstraintsExtension};
-use crate::types::relation::{DisjointnessChecker, TypeRelation, TypeRelationChecker};
+use crate::types::relation::{
+    DisjointnessChecker, TypeRelation, TypeRelationChecker, try_constraint,
+};
 use crate::types::variance::VarianceOrigin;
 use crate::{Db, ProgramEnvironment};
 use ty_python_core::Truthiness;
@@ -284,8 +289,7 @@ impl<'db> TypedDictType<'db> {
             db: &'db dyn Db,
             class: ClassType<'db>,
         ) -> TypedDictOpenness<'db> {
-            let (class_literal, specialization) = class.class_literal_and_specialization(db);
-            let static_class = match class_literal {
+            let static_class = match class.class_literal(db) {
                 ClassLiteral::Static(static_class) => static_class,
                 ClassLiteral::DynamicTypedDict(dynamic) => {
                     return dynamic.openness(db);
@@ -313,7 +317,7 @@ impl<'db> TypedDictType<'db> {
                 if let Some(extra_items) = arguments.find_keyword("extra_items") {
                     let annotation =
                         definition_expression_annotation(db, class_definition, &extra_items.value)
-                            .map_type(|ty| ty.apply_optional_specialization(db, specialization));
+                            .map_type(|ty| class.specialize_type(db, ty));
                     return TypedDictOpenness::extra(
                         db,
                         annotation.inner_type(),
@@ -332,7 +336,7 @@ impl<'db> TypedDictType<'db> {
             }
 
             for base in static_class.explicit_bases(db) {
-                let base = base.apply_optional_specialization(db, specialization);
+                let base = class.specialize_type(db, *base);
                 let base_class = match base {
                     Type::ClassLiteral(base) => ClassType::NonGeneric(base),
                     Type::GenericAlias(base) => ClassType::Generic(base),
@@ -514,29 +518,34 @@ impl<'db> TypedDictType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Type<'db>> {
-        self.dict_value_type_if(db, |field_ty, extra_items_ty| {
-            field_ty.is_equivalent_to(db, env, extra_items_ty)
-        })
+        let Ok(ty) = self.dict_value_type_if(db, |field_ty, extra_items_ty| {
+            Ok::<_, Infallible>(field_ty.is_equivalent_to(db, env, extra_items_ty))
+        });
+        ty
     }
 
     /// Like [`Self::dict_value_type`], but uses the caller's equivalence or mutual-assignability
     /// check so recursive comparisons can share their cycle guards.
-    pub(super) fn dict_value_type_if(
+    pub(super) fn dict_value_type_if<E>(
         self,
         db: &'db dyn Db,
-        types_match: impl Fn(Type<'db>, Type<'db>) -> bool,
-    ) -> Option<Type<'db>> {
-        let extra_items = self.explicit_extra_items(db)?;
-        if extra_items.is_read_only()
-            || self.items(db).values().any(|field| {
-                field.is_required()
-                    || field.is_read_only()
-                    || !types_match(field.declared_ty, extra_items.declared_ty)
-            })
-        {
-            return None;
+        types_match: impl Fn(Type<'db>, Type<'db>) -> Result<bool, E>,
+    ) -> Result<Option<Type<'db>>, E> {
+        let Some(extra_items) = self.explicit_extra_items(db) else {
+            return Ok(None);
+        };
+        if extra_items.is_read_only() {
+            return Ok(None);
         }
-        Some(extra_items.declared_ty)
+        for field in self.items(db).values() {
+            if field.is_required()
+                || field.is_read_only()
+                || !types_match(field.declared_ty, extra_items.declared_ty)?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(extra_items.declared_ty))
     }
 
     pub(crate) fn items(self, db: &'db dyn Db) -> &'db TypedDictSchema<'db> {
@@ -548,7 +557,9 @@ impl<'db> TypedDictType<'db> {
             heap_size=ruff_memory_usage::heap_size
         )]
         fn class_based_items<'db>(db: &'db dyn Db, class: ClassType<'db>) -> TypedDictSchema<'db> {
-            let Some((class_literal, specialization)) = class.static_class_literal(db) else {
+            let Some((class_literal, specialization)) =
+                class.static_class_literal_and_specialization(db)
+            else {
                 return TypedDictSchema::default();
             };
             class_literal
@@ -804,7 +815,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     self.check_type_pair(db, source_item_field.declared_ty, target_ty),
                 );
 
-                if result.is_trivially_never_satisfied() {
+                if result.short_circuits_and() {
                     return result;
                 }
             }
@@ -831,7 +842,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             target_item_field.declared_ty,
                         ),
                     );
-                    if result.is_trivially_never_satisfied() {
+                    if result.short_circuits_and() {
                         return result;
                     }
                 }
@@ -861,7 +872,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         // This should be cheaper in many cases, and also helps us avoid some cycles.
         if let Some(defining_class) = source.defining_class()
             && let Some(target_defining_class) = target.defining_class()
-            && self.is_class_subtype(db, defining_class, target_defining_class)
+            && try_constraint!(self.is_class_subtype(db, defining_class, target_defining_class))
         {
             return self.always();
         }
@@ -1014,6 +1025,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 }
             };
             result.intersect(db, self.constraints, field_constraints);
+            if result.is_budget_exceeded() {
+                return result;
+            }
             if result.is_trivially_never_satisfied()
                 || (self.is_context_collection_enabled()
                     && result.is_never_satisfied(db, self.env, self.inferable))
@@ -1053,39 +1067,26 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 result.intersect(
                     db,
                     self.constraints,
-                    self.check_type_pair(
-                        db,
+                    check_mutable_field(
                         source_extra_items.declared_ty,
                         target_extra_items.declared_ty,
-                    )
-                    .and(db, self.constraints, || {
-                        self.check_type_pair(
-                            db,
-                            target_extra_items.declared_ty,
-                            source_extra_items.declared_ty,
-                        )
-                    }),
+                    ),
                 );
                 for (source_item_name, source_item_field) in source_items {
                     if !target_items.contains_key(source_item_name) {
+                        if result.is_budget_exceeded() {
+                            return result;
+                        }
                         if source_item_field.is_required() || source_item_field.is_read_only() {
                             return self.never();
                         }
                         result.intersect(
                             db,
                             self.constraints,
-                            self.check_type_pair(
-                                db,
+                            check_mutable_field(
                                 source_item_field.declared_ty,
                                 target_extra_items.declared_ty,
-                            )
-                            .and(db, self.constraints, || {
-                                self.check_type_pair(
-                                    db,
-                                    target_extra_items.declared_ty,
-                                    source_item_field.declared_ty,
-                                )
-                            }),
+                            ),
                         );
                     }
                 }
@@ -1109,6 +1110,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 }
                 for (source_item_name, source_item_field) in source_items {
                     if !target_items.contains_key(source_item_name) {
+                        if result.is_budget_exceeded() {
+                            return result;
+                        }
                         result.intersect(
                             db,
                             self.constraints,
@@ -1500,8 +1504,11 @@ impl<'db> VarianceInferable<'db> for TypedDictType<'db> {
 )]
 pub(super) fn deferred_functional_typed_dict_schema<'db>(
     db: &'db dyn Db,
-    definition: Definition<'db>,
+    class: DynamicTypedDictLiteral<'db>,
 ) -> TypedDictSchema<'db> {
+    let definition = class
+        .definition(db)
+        .expect("deferred inference requires a definition");
     let program_file = definition.program_file(db);
     let python_file = program_file.python_file(db);
     let env = ProgramEnvironment::from_file(program_file);
@@ -1565,8 +1572,11 @@ pub(super) fn deferred_functional_typed_dict_schema<'db>(
 )]
 pub(super) fn deferred_functional_typed_dict_openness<'db>(
     db: &'db dyn Db,
-    definition: Definition<'db>,
+    class: DynamicTypedDictLiteral<'db>,
 ) -> TypedDictOpenness<'db> {
+    let definition = class
+        .definition(db)
+        .expect("deferred inference requires a definition");
     let program_file = definition.program_file(db);
     let python_file = program_file.python_file(db);
     let env = ProgramEnvironment::from_file(program_file);

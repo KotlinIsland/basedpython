@@ -2098,7 +2098,7 @@ fn is_mark_decorator<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Ty
     ty.nominal_class(db, env).is_some_and(|class| {
         class.iter_mro(db).any(|base| {
             base.into_class()
-                .and_then(|base| base.static_class_literal(db))
+                .and_then(|base| base.static_class_literal_and_specialization(db))
                 .is_some_and(|(base, _)| {
                     base.name(db).as_str() == "MarkDecorator"
                         && file_to_module(db, base.program_file(db).resolver_file(db))
@@ -2459,7 +2459,7 @@ pub(super) fn marking_classes_of<'db>(
             match base {
                 ClassBase::Class(base) if base.is_object(db) => {}
                 ClassBase::Class(base) => {
-                    let (base, _) = base.static_class_literal(db)?;
+                    let (base, _) = base.static_class_literal_and_specialization(db)?;
                     classes.push(base.definition(db));
                 }
                 ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
@@ -2605,7 +2605,7 @@ pub(in crate::types) fn request_param_type<'db>(
     };
     let module = parsed_module(db, parameter.python_file(db)).load(db);
     let fixture = semantic_index(db, parameter.program_file(db))
-        .expect_single_definition(function.node(&module));
+        .expect_single_definition(db, function.node(&module));
     let function = infer_definition_types(db, fixture).function_type(fixture)?;
     if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture)
         || !matches!(

@@ -387,7 +387,7 @@ fn defining_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<C
         return None;
     }
     let class = scope.node().as_class()?;
-    original_class_type(db, index.expect_single_definition(class))
+    original_class_type(db, index.expect_single_definition(db, class))
 }
 
 /// the markers calling the function `function` defines registers, by every use of what holds the
@@ -1569,7 +1569,7 @@ fn class_registrations<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Regist
                 return Registrations::unreadable();
             }
         };
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some((base, _)) = base.static_class_literal_and_specialization(db) else {
             return Registrations::unreadable();
         };
         for symbol in place_table(db, base.body_scope(db)).symbols() {
@@ -1583,7 +1583,7 @@ fn class_registrations<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Regist
     for base in class.iter_mro(db) {
         let Some((base, _)) = base
             .into_class()
-            .and_then(|base| base.static_class_literal(db))
+            .and_then(|base| base.static_class_literal_and_specialization(db))
         else {
             continue;
         };
@@ -2398,7 +2398,7 @@ pub(super) fn made_marks<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<
                         .iter_non_variadic_params()
                         .filter_map(|parameter| parameter.default.as_deref()),
                 );
-                Some(index.expect_single_definition(function))
+                Some(index.expect_single_definition(db, function))
             }
             Evaluated::Class(class) => {
                 expressions.extend(
@@ -2411,11 +2411,11 @@ pub(super) fn made_marks<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<
                     expressions.extend(arguments.args.iter());
                     expressions.extend(arguments.keywords.iter().map(|keyword| &keyword.value));
                 }
-                Some(index.expect_single_definition(class))
+                Some(index.expect_single_definition(db, class))
             }
             Evaluated::Assignment(target, value) => {
                 expressions.push(value);
-                assignment_definition(index, target)
+                assignment_definition(db, index, target)
             }
         };
         let Some(definition) = definition else {
@@ -2447,6 +2447,7 @@ pub(super) fn made_marks<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<
 
 /// the definition the statement binding `target` makes of the first name it binds
 fn assignment_definition<'db>(
+    db: &'db dyn Db,
     index: &SemanticIndex<'db>,
     target: &ast::Expr,
 ) -> Option<Definition<'db>> {
@@ -2454,10 +2455,10 @@ fn assignment_definition<'db>(
         ast::Expr::Tuple(ast::ExprTuple { elts, .. })
         | ast::Expr::List(ast::ExprList { elts, .. }) => elts
             .iter()
-            .find_map(|element| assignment_definition(index, element)),
-        ast::Expr::Starred(starred) => assignment_definition(index, &starred.value),
+            .find_map(|element| assignment_definition(db, index, element)),
+        ast::Expr::Starred(starred) => assignment_definition(db, index, &starred.value),
         ast::Expr::Name(_) => index
-            .try_definitions(ast::AnyNodeRef::from(target))
+            .try_definitions(db, ast::AnyNodeRef::from(target))
             .and_then(|definitions| definitions.first().copied()),
         _ => None,
     }

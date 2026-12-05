@@ -49,7 +49,7 @@ pub fn evaluatable_expression(
     // the name is found from the tokens rather than from the tree, so that a
     // position between `.` and a name, or right after a name, is on that name
     let token = parsed
-        .tokens()
+        .tokens(db)
         .at_offset(offset)
         .find(|token| token.kind() == TokenKind::Identifier || token.kind().is_soft_keyword())?;
     let covering = covering_node(parsed.syntax().into(), token.range());

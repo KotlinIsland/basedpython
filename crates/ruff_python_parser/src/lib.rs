@@ -68,6 +68,7 @@ pub use crate::error::{
     UnsupportedSyntaxError, UnsupportedSyntaxErrorKind,
 };
 pub use crate::parser::ParseOptions;
+pub use crate::string::escape_sequence_ranges;
 
 use crate::parser::Parser;
 
@@ -344,26 +345,21 @@ pub fn parse_cells_unchecked(
         // The cell is lexed from `range.start()`, so the slice must keep the leading text to
         // preserve absolute offsets into the concatenated source.
         let cell_source = &source[TextRange::up_to(range.end())];
-        let Parsed {
-            syntax,
-            tokens: cell_tokens,
-            errors: cell_errors,
-            ran_out_of_input: cell_ran_out_of_input,
-            unsupported_syntax_errors: cell_unsupported_syntax_errors,
-            generated_names: cell_generated_names,
-        } = Parser::new_starts_at(cell_source, range.start(), options.clone())
-            .parse()
-            .try_into_module()
-            .expect("module options should parse into a module");
+        let (cell, cell_tokens) =
+            Parser::new_starts_at(cell_source, range.start(), options.clone())
+                .parse()
+                .try_into_module()
+                .expect("module options should parse into a module")
+                .into_parts();
 
-        body.extend(syntax.body);
+        body.extend(cell.syntax.body);
         tokens.extend(cell_tokens);
         if errors.is_empty() {
-            ran_out_of_input = cell_ran_out_of_input;
+            ran_out_of_input = cell.ran_out_of_input;
         }
-        errors.extend(cell_errors);
-        unsupported_syntax_errors.extend(cell_unsupported_syntax_errors);
-        generated_names.extend(cell_generated_names);
+        errors.extend(cell.errors);
+        unsupported_syntax_errors.extend(cell.unsupported_syntax_errors);
+        generated_names.extend(cell.generated_names);
 
         // Each range excludes its trailing `\n` separator (see the doc comment above), leaving a
         // one-byte gap in the token stream. Cover it with a `NonLogicalNewline` so token-based
@@ -383,62 +379,53 @@ pub fn parse_cells_unchecked(
     }
 
     body.shrink_to_fit();
-    tokens.shrink_to_fit();
     errors.shrink_to_fit();
     unsupported_syntax_errors.shrink_to_fit();
     generated_names.shrink_to_fit();
 
-    Parsed {
-        syntax: ModModule {
-            node_index: AtomicNodeIndex::NONE,
-            range: TextRange::up_to(source.text_len()),
-            body,
-        },
-        tokens: Tokens::new(tokens),
-        generated_names,
+    let module = ModModule {
+        node_index: AtomicNodeIndex::NONE,
+        range: TextRange::up_to(source.text_len()),
+        body,
+    };
+    Parsed::new(
+        module,
+        Tokens::new(tokens),
         errors,
         ran_out_of_input,
         unsupported_syntax_errors,
-    }
+        generated_names,
+    )
 }
 
-/// Represents the parsed source code.
+/// The syntax tree and diagnostics from a parse, without the token stream.
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
-pub struct Parsed<T> {
+pub struct ParsedSyntax<T> {
     syntax: T,
-    tokens: Tokens,
     errors: Vec<ParseError>,
     ran_out_of_input: bool,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
     generated_names: GeneratedNames,
 }
 
-impl<T> Parsed<T> {
-    /// Returns the syntax node represented by this parsed output.
+impl<T> ParsedSyntax<T> {
+    /// Returns the syntax tree.
     pub fn syntax(&self) -> &T {
         &self.syntax
     }
 
-    /// Returns all the tokens for the parsed output.
-    pub fn tokens(&self) -> &Tokens {
-        &self.tokens
-    }
-
-    /// Returns a list of syntax errors found during parsing.
+    /// Returns the syntax errors found during parsing.
     pub fn errors(&self) -> &[ParseError] {
         &self.errors
     }
 
     /// basedpython: whether the first syntax error the parser met is the input ending where the
-    /// grammar needs more of it — a block whose body has not begun, a decorator with nothing
-    /// after it, a `try` with no handler yet — which is what an interactive console reads as
-    /// an input still being typed. an open bracket or an unterminated string is the lexer's
-    /// error instead, in [`Parsed::errors`]
-    pub fn ran_out_of_input(&self) -> bool {
+    /// grammar needs more of it, see [`Parsed::ran_out_of_input`]
+    fn ran_out_of_input(&self) -> bool {
         self.ran_out_of_input
     }
 
-    /// Returns a list of version-related syntax errors found during parsing.
+    /// Returns the syntax errors specific to the target Python version.
     pub fn unsupported_syntax_errors(&self) -> &[UnsupportedSyntaxError] {
         &self.unsupported_syntax_errors
     }
@@ -448,14 +435,94 @@ impl<T> Parsed<T> {
         &self.generated_names
     }
 
+    /// Returns whether the syntax is valid, ignoring version-specific errors.
+    pub fn has_valid_syntax(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Returns whether parsing found any errors, including version-specific errors.
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.has_valid_syntax() || !self.unsupported_syntax_errors.is_empty()
+    }
+}
+
+impl ParsedSyntax<ModModule> {
+    /// Returns the module body.
+    pub fn suite(&self) -> &Suite {
+        &self.syntax.body
+    }
+}
+
+/// Represents the parsed source code.
+#[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
+pub struct Parsed<T> {
+    parsed: ParsedSyntax<T>,
+    tokens: Tokens,
+}
+
+impl<T> Parsed<T> {
+    fn new(
+        syntax: T,
+        tokens: Tokens,
+        errors: Vec<ParseError>,
+        ran_out_of_input: bool,
+        unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
+        generated_names: GeneratedNames,
+    ) -> Self {
+        Self {
+            parsed: ParsedSyntax {
+                syntax,
+                errors,
+                ran_out_of_input,
+                unsupported_syntax_errors,
+                generated_names,
+            },
+            tokens,
+        }
+    }
+
+    /// Returns the syntax node represented by this parsed output.
+    pub fn syntax(&self) -> &T {
+        self.parsed.syntax()
+    }
+
+    /// Returns all the tokens for the parsed output.
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    /// Separates the syntax tree and diagnostics from the token stream.
+    pub fn into_parts(self) -> (ParsedSyntax<T>, Tokens) {
+        (self.parsed, self.tokens)
+    }
+
+    /// Returns a list of syntax errors found during parsing.
+    pub fn errors(&self) -> &[ParseError] {
+        self.parsed.errors()
+    }
+
+    /// basedpython: whether the first syntax error the parser met is the input ending where the
+    /// grammar needs more of it — a block whose body has not begun, a decorator with nothing
+    /// after it, a `try` with no handler yet — which is what an interactive console reads as
+    /// an input still being typed. an open bracket or an unterminated string is the lexer's
+    /// error instead, in [`Parsed::errors`]
+    pub fn ran_out_of_input(&self) -> bool {
+        self.parsed.ran_out_of_input()
+    }
+
+    /// Returns a list of version-related syntax errors found during parsing.
+    pub fn unsupported_syntax_errors(&self) -> &[UnsupportedSyntaxError] {
+        self.parsed.unsupported_syntax_errors()
+    }
+
     /// Consumes the [`Parsed`] output and returns the contained syntax node.
     pub fn into_syntax(self) -> T {
-        self.syntax
+        self.parsed.syntax
     }
 
     /// Consumes the [`Parsed`] output and returns a list of syntax errors found during parsing.
     fn into_errors(self) -> Vec<ParseError> {
-        self.errors
+        self.parsed.errors
     }
 
     /// Returns `true` if the parsed source code is valid i.e., it has no [`ParseError`]s.
@@ -464,7 +531,7 @@ impl<T> Parsed<T> {
     ///
     /// See [`Parsed::has_no_syntax_errors`] for a version that takes these into account.
     pub fn has_valid_syntax(&self) -> bool {
-        self.errors.is_empty()
+        self.parsed.has_valid_syntax()
     }
 
     /// Returns `true` if the parsed source code is invalid i.e., it has [`ParseError`]s.
@@ -481,7 +548,7 @@ impl<T> Parsed<T> {
     ///
     /// See [`Parsed::has_valid_syntax`] for a version specific to [`ParseError`]s.
     pub fn has_no_syntax_errors(&self) -> bool {
-        self.has_valid_syntax() && self.unsupported_syntax_errors.is_empty()
+        !self.parsed.has_syntax_errors()
     }
 
     /// Returns `true` if the parsed source code contains any [`ParseError`]s *or*
@@ -501,7 +568,7 @@ impl<T> Parsed<T> {
         if self.has_valid_syntax() {
             Ok(self)
         } else {
-            Err(&self.errors)
+            Err(self.errors())
         }
     }
 
@@ -528,14 +595,16 @@ impl Parsed<Mod> {
     ///
     /// [`Some(Parsed<ModModule>)`]: Some
     pub fn try_into_module(self) -> Option<Parsed<ModModule>> {
-        match self.syntax {
+        match self.parsed.syntax {
             Mod::Module(module) => Some(Parsed {
-                syntax: module,
+                parsed: ParsedSyntax {
+                    syntax: module,
+                    errors: self.parsed.errors,
+                    ran_out_of_input: self.parsed.ran_out_of_input,
+                    unsupported_syntax_errors: self.parsed.unsupported_syntax_errors,
+                    generated_names: self.parsed.generated_names,
+                },
                 tokens: self.tokens,
-                errors: self.errors,
-                ran_out_of_input: self.ran_out_of_input,
-                unsupported_syntax_errors: self.unsupported_syntax_errors,
-                generated_names: self.generated_names,
             }),
             Mod::Expression(_) => None,
         }
@@ -549,15 +618,17 @@ impl Parsed<Mod> {
     ///
     /// [`Some(Parsed<ModExpression>)`]: Some
     fn try_into_expression(self) -> Option<Parsed<ModExpression>> {
-        match self.syntax {
+        match self.parsed.syntax {
             Mod::Module(_) => None,
             Mod::Expression(expression) => Some(Parsed {
-                syntax: expression,
+                parsed: ParsedSyntax {
+                    syntax: expression,
+                    errors: self.parsed.errors,
+                    ran_out_of_input: self.parsed.ran_out_of_input,
+                    unsupported_syntax_errors: self.parsed.unsupported_syntax_errors,
+                    generated_names: self.parsed.generated_names,
+                },
                 tokens: self.tokens,
-                errors: self.errors,
-                ran_out_of_input: self.ran_out_of_input,
-                unsupported_syntax_errors: self.unsupported_syntax_errors,
-                generated_names: self.generated_names,
             }),
         }
     }
@@ -566,29 +637,29 @@ impl Parsed<Mod> {
 impl Parsed<ModModule> {
     /// Returns the module body contained in this parsed output as a [`Suite`].
     pub fn suite(&self) -> &Suite {
-        &self.syntax.body
+        self.parsed.suite()
     }
 
     /// Consumes the [`Parsed`] output and returns the module body as a [`Suite`].
     pub fn into_suite(self) -> Suite {
-        self.syntax.body
+        self.into_syntax().body
     }
 }
 
 impl Parsed<ModExpression> {
     /// Returns the expression contained in this parsed output.
     pub fn expr(&self) -> &Expr {
-        &self.syntax.body
+        &self.syntax().body
     }
 
     /// Returns a mutable reference to the expression contained in this parsed output.
     fn expr_mut(&mut self) -> &mut Expr {
-        &mut self.syntax.body
+        &mut self.parsed.syntax.body
     }
 
     /// Consumes the [`Parsed`] output and returns the contained [`Expr`].
     pub fn into_expr(self) -> Expr {
-        *self.syntax.body
+        *self.into_syntax().body
     }
 }
 

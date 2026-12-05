@@ -231,7 +231,7 @@ pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> M
         let node = index.scope(file_scope).node();
         if let Some(function) = node.as_function() {
             // a function's marks parametrize the tests of the class it is defined in
-            let definition = index.expect_single_definition(function);
+            let definition = index.expect_single_definition(db, function);
             let parent = index.parent_scope_id(file_scope);
             let mut marked = Supplies::default();
             for decorator in &function.node(&module).decorator_list {
@@ -254,7 +254,7 @@ pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> M
         let Some(class_ref) = node.as_class() else {
             continue;
         };
-        let definition = index.expect_single_definition(class_ref);
+        let definition = index.expect_single_definition(db, class_ref);
         let mut class_supplies = Supplies::default();
         let Some(class) = original_class_type(db, definition) else {
             class_supplies.any = true;
@@ -334,7 +334,7 @@ fn seen_classes<'db>(db: &'db dyn Db, class: Definition<'db>) -> Option<Box<[Def
             match base {
                 ClassBase::Class(base) if base.is_object(db) => {}
                 ClassBase::Class(base) => {
-                    seen.push(base.static_class_literal(db)?.0.definition(db));
+                    seen.push(base.static_class_literal(db)?.definition(db));
                 }
                 ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
                 ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return None,

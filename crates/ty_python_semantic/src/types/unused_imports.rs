@@ -110,6 +110,7 @@ pub(crate) fn report_unused_imports(
     });
     let source = source_text(db, source_file);
     let removals = Removals::new(
+        db,
         &parsed,
         source.as_str(),
         removed.map(|import| (import.statement, import.alias_index)),
@@ -173,6 +174,7 @@ pub(crate) fn unread_import_removals(
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let source = source_text(db, file.file(db));
     let removals = Removals::new(
+        db,
         &parsed,
         source.as_str(),
         imports
@@ -212,7 +214,7 @@ fn unused_by_scope<'db>(
     // import is only ever unused when the index records no read of it
     let unread_import = checked_scopes().any(|scope| {
         index
-            .use_def_map(scope.file_scope_id(db))
+            .use_def_map(db, scope.file_scope_id(db))
             .definitions_with_usage()
             .any(|(_, definition, is_used)| !is_used && definition.kind(db).is_import())
     });
@@ -257,7 +259,7 @@ impl<'db> Uses<'db> {
 
         let read = index.scope_ids().flat_map(|scope| {
             index
-                .use_def_map(scope.file_scope_id(db))
+                .use_def_map(db, scope.file_scope_id(db))
                 .definitions_with_usage()
                 .filter_map(|(_, definition, is_used)| is_used.then_some(definition))
         });
@@ -267,7 +269,7 @@ impl<'db> Uses<'db> {
         // a read of a loop's header reads every binding live at the top of the loop, which
         // is how a use earlier in the body reaches a binding later in it
         for scope in index.scope_ids() {
-            let use_def = index.use_def_map(scope.file_scope_id(db));
+            let use_def = index.use_def_map(db, scope.file_scope_id(db));
             for (_, definition, is_used) in use_def.definitions_with_usage() {
                 if !is_used {
                     continue;
@@ -352,7 +354,7 @@ fn unused_in_scope<'db>(
 ) -> Vec<UnusedImport> {
     let is_stub = file.is_stub(db);
     let place_table = index.place_table(scope);
-    let use_def = index.use_def_map(scope);
+    let use_def = index.use_def_map(db, scope);
 
     // what happens to each name over the scope, in the order the scope does it: a binding,
     // or a `del` (or the end of an `except … as` clause) that unbinds it
@@ -700,6 +702,7 @@ struct Run<'a> {
 impl<'a> Removals<'a> {
     /// the removals of `removed`, each an import statement and the index of one of its aliases
     fn new(
+        db: &'a dyn Db,
         parsed: &'a ParsedModuleRef,
         source: &'a str,
         removed: impl Iterator<Item = (TextRange, usize)>,
@@ -723,7 +726,7 @@ impl<'a> Removals<'a> {
 
         Self {
             source,
-            indexer: Indexer::from_tokens(parsed.tokens(), source),
+            indexer: Indexer::from_tokens(parsed.tokens(db), source),
             statements: suites.statements,
             deleted: suites.deleted,
             runs: suites.runs,

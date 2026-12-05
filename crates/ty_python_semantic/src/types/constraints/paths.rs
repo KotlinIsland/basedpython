@@ -59,10 +59,14 @@ struct AssignmentIndex;
 pub(crate) struct PathAssignments {
     /// All of the rules that we know for inferring derived constraints on the current path.
     sequents: Vec<Sequent<AtomicConstraintId, u16>>,
-    /// The sequents that can fire when a particular assignment is added to the path.
+    /// The sequents to check when an assignment is added to the path, keyed by the assignment
+    /// ignoring provenance. Implications still require evidence from their exact antecedents.
     sequent_antecedents: FxHashMap<Assignment<AtomicConstraintId>, Vec<usize>>,
     /// Each assignment's source constraint and greatest remaining per-path fuel.
     pub(super) assignments: FxIndexMap<Assignment<AtomicConstraintId>, (AtomicConstraintId, u16)>,
+    /// A view of `assignments` that ignores provenance. This lets us check for contradictions
+    /// between assignments with different provenances.
+    assignments_ignoring_provenance: FxIndexSet<Assignment<AtomicConstraintId>>,
     /// Constraints that have been _replaced_ with other constraints on this path, because a
     /// sequent substituted an exact type for some typevar.
     substituted_constraints: FxIndexSet<AtomicConstraintId>,
@@ -71,7 +75,6 @@ pub(crate) struct PathAssignments {
     /// Positions in `assignments`, cleared when their branch is left. Fuel stays in the map so
     /// replenishment and rollback do not need to update these indices.
     positive_assignment_indices: IndexVec<AtomicConstraintId, Option<AssignmentIndex>>,
-    negative_assignment_indices: IndexVec<AtomicConstraintId, Option<AssignmentIndex>>,
     /// Previous fuel values, keyed by assignment index, for rolling back replenishments when
     /// leaving a BDD branch. Keeping the maximum in `assignments` makes fuel lookups constant-time.
     fuel_undo: Vec<(usize, u16)>,
@@ -104,6 +107,7 @@ pub(crate) struct PathAssignments {
 /// Branch-local state restored after visiting an edge.
 pub(super) struct PathSnapshot {
     assignments: usize,
+    assignments_ignoring_provenance: usize,
     substituted_constraints: usize,
     fuel_undo: usize,
     remaining_overall_fuel: u16,
@@ -196,10 +200,10 @@ impl Default for PathAssignments {
             sequents: Vec::default(),
             sequent_antecedents: FxHashMap::default(),
             assignments: FxIndexMap::default(),
+            assignments_ignoring_provenance: FxIndexSet::default(),
             substituted_constraints: FxIndexSet::default(),
             pending_substitutions: Vec::default(),
             positive_assignment_indices: IndexVec::default(),
-            negative_assignment_indices: IndexVec::default(),
             fuel_undo: Vec::default(),
             remaining_overall_fuel: OVERALL_FUEL_BUDGET,
             discovered: FxIndexMap::default(),
@@ -454,6 +458,7 @@ impl PathAssignments {
     pub(super) fn snapshot(&self) -> PathSnapshot {
         PathSnapshot {
             assignments: self.assignments.len(),
+            assignments_ignoring_provenance: self.assignments_ignoring_provenance.len(),
             substituted_constraints: self.substituted_constraints.len(),
             fuel_undo: self.fuel_undo.len(),
             remaining_overall_fuel: self.remaining_overall_fuel,
@@ -469,17 +474,13 @@ impl PathAssignments {
             self.assignments[index].1 = previous_fuel;
         }
         for assignment in self.assignments[snapshot.assignments..].keys() {
-            match *assignment {
-                Assignment::Positive(constraint) => {
-                    self.positive_assignment_indices[constraint] = None;
-                }
-                Assignment::Negative(constraint) => {
-                    self.negative_assignment_indices[constraint] = None;
-                }
-                Assignment::Unconstrained(_) => {}
+            if let Assignment::Positive(constraint) = *assignment {
+                self.positive_assignment_indices[constraint] = None;
             }
         }
         self.assignments.truncate(snapshot.assignments);
+        self.assignments_ignoring_provenance
+            .truncate(snapshot.assignments_ignoring_provenance);
         self.substituted_constraints
             .truncate(snapshot.substituted_constraints);
         self.remaining_overall_fuel = snapshot.remaining_overall_fuel;
@@ -580,52 +581,32 @@ impl PathAssignments {
         self.substituted_constraints.contains(&constraint)
     }
 
-    fn assignment_holds(&self, assignment: Assignment<AtomicConstraintId>) -> bool {
-        self.assignment_index(assignment).is_some()
-    }
-
-    fn assignment_index(&self, assignment: Assignment<AtomicConstraintId>) -> Option<usize> {
-        let indices = match assignment {
-            Assignment::Positive(_) => &self.positive_assignment_indices,
-            Assignment::Negative(_) => &self.negative_assignment_indices,
-            Assignment::Unconstrained(_) => {
-                return self.assignments.get_index_of(&assignment);
-            }
-        };
-        indices
-            .get(assignment.constraint())
-            .copied()
-            .flatten()
-            .map(AssignmentIndex::as_usize)
-    }
-
-    fn record_assignment_index(
-        &mut self,
+    fn assignment_holds(
+        &self,
+        storage: &mut ConstraintSetStorage<'_>,
         assignment: Assignment<AtomicConstraintId>,
-        index: usize,
-    ) {
-        let indices = match assignment {
-            Assignment::Positive(_) => &mut self.positive_assignment_indices,
-            Assignment::Negative(_) => &mut self.negative_assignment_indices,
-            Assignment::Unconstrained(_) => return,
-        };
-        let constraint = assignment.constraint();
-        if indices.len() <= constraint.into_inner().as_usize() {
-            indices.resize(constraint.into_inner().as_usize() + 1, None);
-        }
-        indices[constraint] = Some(AssignmentIndex::from_usize(index));
+    ) -> bool {
+        self.representative_assignment_holds(assignment.ignoring_provenance(storage))
     }
 
-    fn contains_constraint(&self, constraint: AtomicConstraintId) -> bool {
-        self.assignment_holds(constraint.when_true())
-            || self.assignment_holds(constraint.when_false())
-            || self.assignment_holds(constraint.when_unconstrained())
+    fn representative_assignment_holds(
+        &self,
+        representative: Assignment<AtomicConstraintId>,
+    ) -> bool {
+        self.assignments_ignoring_provenance
+            .contains(&representative)
     }
 
-    /// Returns the greatest remaining fuel for any derivation of `assignment` on this path.
-    fn max_remaining_fuel_for(&self, assignment: Assignment<AtomicConstraintId>) -> Option<u16> {
-        self.assignment_index(assignment)
-            .map(|index| self.assignments[index].1)
+    fn contains_constraint_ignoring_provenance(&self, representative: AtomicConstraintId) -> bool {
+        self.representative_assignment_holds(representative.when_true())
+            || self.representative_assignment_holds(representative.when_false())
+            || self.representative_assignment_holds(representative.when_unconstrained())
+    }
+
+    /// Returns the greatest remaining fuel for any positive derivation of `constraint` on this path.
+    fn max_remaining_fuel_for(&self, constraint: AtomicConstraintId) -> Option<u16> {
+        let index = self.positive_assignment_indices.get(constraint)?.as_ref()?;
+        Some(self.assignments[index.as_usize()].1)
     }
 
     fn add_sequents<'db>(
@@ -645,24 +626,26 @@ impl PathAssignments {
         ) {
             for sequent in sequents {
                 let sequent_index = dest.len();
-                let mut add_antecedent = |assignment| {
-                    antecedents
-                        .entry(assignment)
-                        .or_default()
-                        .push(sequent_index);
-                };
+                let mut add_antecedent =
+                    |storage: &mut ConstraintSetStorage<'db>,
+                     assignment: Assignment<AtomicConstraintId>| {
+                        antecedents
+                            .entry(assignment.ignoring_provenance(storage))
+                            .or_default()
+                            .push(sequent_index);
+                    };
 
                 let sequent = match sequent {
                     Sequent::SingleTautology { ante } => {
                         let ante = storage.intern_atomic_constraint(db, env, ante.constraint(db));
-                        add_antecedent(ante.when_false());
+                        add_antecedent(storage, ante.when_false());
                         Sequent::SingleTautology { ante }
                     }
                     Sequent::PairImpossibility { ante1, ante2 } => {
                         let ante1 = storage.intern_atomic_constraint(db, env, ante1.constraint(db));
                         let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
-                        add_antecedent(ante1.when_true());
-                        add_antecedent(ante2.when_true());
+                        add_antecedent(storage, ante1.when_true());
+                        add_antecedent(storage, ante2.when_true());
                         Sequent::PairImpossibility { ante1, ante2 }
                     }
                     Sequent::TripleImpossibility {
@@ -674,9 +657,9 @@ impl PathAssignments {
                         let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
                         let negated_post =
                             storage.intern_atomic_constraint(db, env, negated_post.constraint(db));
-                        add_antecedent(ante1.when_true());
-                        add_antecedent(ante2.when_true());
-                        add_antecedent(negated_post.when_true());
+                        add_antecedent(storage, ante1.when_true());
+                        add_antecedent(storage, ante2.when_true());
+                        add_antecedent(storage, negated_post.when_true());
                         Sequent::TripleImpossibility {
                             ante1,
                             ante2,
@@ -693,8 +676,8 @@ impl PathAssignments {
                         let ante1 = storage.intern_atomic_constraint(db, env, ante1.constraint(db));
                         let ante2 = storage.intern_atomic_constraint(db, env, ante2.constraint(db));
                         let post = storage.intern_atomic_constraint(db, env, post.constraint(db));
-                        add_antecedent(ante1.when_true());
-                        add_antecedent(ante2.when_true());
+                        add_antecedent(storage, ante1.when_true());
+                        add_antecedent(storage, ante2.when_true());
                         let (ante1_depth, _) =
                             storage.cached_constraint_bound_depth(db, env, ante1);
                         let (ante2_depth, _) =
@@ -712,7 +695,7 @@ impl PathAssignments {
                     Sequent::SingleImplication { ante, post, .. } => {
                         let ante = storage.intern_atomic_constraint(db, env, ante.constraint(db));
                         let post = storage.intern_atomic_constraint(db, env, post.constraint(db));
-                        add_antecedent(ante.when_true());
+                        add_antecedent(storage, ante.when_true());
                         let (ante_depth, _) = storage.cached_constraint_bound_depth(db, env, ante);
                         let fuel_cost = storage.sequent_fuel_cost(db, env, post, ante_depth);
                         Sequent::SingleImplication {
@@ -949,11 +932,12 @@ impl PathAssignments {
         source_constraint: AtomicConstraintId,
         fuel: AssignmentFuel,
     ) -> Result<(), PathAssignmentConflict> {
+        let representative = assignment.ignoring_provenance(storage);
         if matches!(assignment, Assignment::Unconstrained(_)) {
             // An `Unconstrained` assignment means "this constraint can go either way". If there is
             // already any assignment for this constraint (positive, negative, or unconstrained),
             // the existing assignment is at least as informative, and we skip.
-            if self.contains_constraint(assignment.constraint()) {
+            if self.contains_constraint_ignoring_provenance(representative.constraint()) {
                 return Ok(());
             }
 
@@ -963,11 +947,11 @@ impl PathAssignments {
             // sequent map.
             self.assignments
                 .insert(assignment, (source_constraint, fuel.remaining));
+            self.assignments_ignoring_provenance.insert(representative);
             return Ok(());
         }
 
-        // First add this assignment. If it causes a conflict, return that as an error.
-        if self.assignment_holds(assignment.negated()) {
+        if self.representative_assignment_holds(representative.negated()) {
             tracing::trace!(
                 target: "ty_python_semantic::types::constraints::PathAssignment",
                 assignment = %assignment.into_inner().display(db, env, storage),
@@ -993,7 +977,14 @@ impl PathAssignments {
                 }
                 let index = entry.index();
                 entry.insert((source_constraint, fuel.remaining));
-                self.record_assignment_index(assignment, index);
+                if let Assignment::Positive(constraint) = assignment {
+                    let indices = &mut self.positive_assignment_indices;
+                    if indices.len() <= constraint.into_inner().as_usize() {
+                        indices.resize(constraint.into_inner().as_usize() + 1, None);
+                    }
+                    indices[constraint] = Some(AssignmentIndex::from_usize(index));
+                }
+                self.assignments_ignoring_provenance.insert(representative);
             }
 
             Entry::Occupied(mut entry) => {
@@ -1038,7 +1029,7 @@ impl PathAssignments {
         let previous_sequents_len = self.sequents.len();
         let previous_antecedents_len = self
             .sequent_antecedents
-            .get(&assignment)
+            .get(&representative)
             .map_or(0, Vec::len);
         self.discover_constraint(db, env, storage, inferable, assignment.constraint());
         let sequents_len = self.sequents.len();
@@ -1046,7 +1037,7 @@ impl PathAssignments {
         // Previously discovered sequents can only start firing if the assignment that we just
         // added is one of their antecedents.
         for index in 0..previous_antecedents_len {
-            let sequent_index = self.sequent_antecedents[&assignment][index];
+            let sequent_index = self.sequent_antecedents[&representative][index];
             let sequent = self.sequents[sequent_index];
             self.check_sequent(db, env, storage, sequent)?;
         }
@@ -1134,7 +1125,7 @@ impl PathAssignments {
         storage: &mut ConstraintSetStorage<'db>,
         ante: AtomicConstraintId,
     ) -> Result<(), PathAssignmentConflict> {
-        if self.assignment_holds(ante.when_false()) {
+        if self.assignment_holds(storage, ante.when_false()) {
             // The sequent map says (ante1) is always true, and the current path asserts that
             // it's false.
             tracing::trace!(
@@ -1162,7 +1153,9 @@ impl PathAssignments {
         ante1: AtomicConstraintId,
         ante2: AtomicConstraintId,
     ) -> Result<(), PathAssignmentConflict> {
-        if self.assignment_holds(ante1.when_true()) && self.assignment_holds(ante2.when_true()) {
+        if self.assignment_holds(storage, ante1.when_true())
+            && self.assignment_holds(storage, ante2.when_true())
+        {
             // The sequent map says (ante1 ∧ ante2) is an impossible combination, and the
             // current path asserts that both are true.
             tracing::trace!(
@@ -1192,9 +1185,9 @@ impl PathAssignments {
         ante2: AtomicConstraintId,
         negated_post: AtomicConstraintId,
     ) -> Result<(), PathAssignmentConflict> {
-        if self.assignment_holds(ante1.when_true())
-            && self.assignment_holds(ante2.when_true())
-            && self.assignment_holds(negated_post.when_true())
+        if self.assignment_holds(storage, ante1.when_true())
+            && self.assignment_holds(storage, ante2.when_true())
+            && self.assignment_holds(storage, negated_post.when_true())
         {
             // Both antecedents hold, but the path also asserts the atom they rule out.
             tracing::trace!(
@@ -1231,10 +1224,10 @@ impl PathAssignments {
         if constraint.is_trivial_self_relation(db) {
             return;
         }
-        let Some(ante1_fuel) = self.max_remaining_fuel_for(ante1.when_true()) else {
+        let Some(ante1_fuel) = self.max_remaining_fuel_for(ante1) else {
             return;
         };
-        let Some(ante2_fuel) = self.max_remaining_fuel_for(ante2.when_true()) else {
+        let Some(ante2_fuel) = self.max_remaining_fuel_for(ante2) else {
             return;
         };
         if is_substitution {
@@ -1261,7 +1254,7 @@ impl PathAssignments {
         if constraint.is_trivial_self_relation(db) {
             return;
         }
-        let Some(available_fuel) = self.max_remaining_fuel_for(ante.when_true()) else {
+        let Some(available_fuel) = self.max_remaining_fuel_for(ante) else {
             return;
         };
         if let Some(post_fuel) = available_fuel.checked_sub(fuel_cost) {
@@ -1278,7 +1271,9 @@ struct PathAssignmentConflict;
 
 #[cfg(test)]
 mod tests {
+    use super::super::sequents::{InternedSequentConstraint, Sequent, SequentGroup, SequentMap};
     use super::super::solutions::{Polarity, SolutionWalker};
+    use super::super::variables::ConcreteEquivalenceBound;
     use super::super::*;
 
     use crate::db::tests::{TestDb, setup_db};
@@ -1296,7 +1291,7 @@ mod tests {
 
     fn create_constraint<'db, 'c>(
         db: &'db TestDb,
-        builder: &'c ConstraintSetBuilder<'db>,
+        build: Construction<'_, 'c, 'db>,
         bound_typevar: BoundTypeVarInstance<'db>,
         bound: KnownClass,
     ) -> ConstraintSet<'db, 'c> {
@@ -1305,7 +1300,7 @@ mod tests {
         ConstraintSet::constrain_typevar_equivalence_bound(
             db,
             &env,
-            builder,
+            build,
             ConstraintProvenance::INFERRED,
             TypeVarSet::All,
             bound_typevar,
@@ -1321,21 +1316,22 @@ mod tests {
         let t = create_typevar(db, "T");
         let u = create_typevar(db, "U");
         let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
 
-        let t_int = create_constraint(db, &builder, t, KnownClass::Int);
-        let t_bool = create_constraint(db, &builder, t, KnownClass::Bool);
-        let u_str = create_constraint(db, &builder, u, KnownClass::Str);
-        let u_int = create_constraint(db, &builder, u, KnownClass::Int);
+        let t_int = create_constraint(db, build, t, KnownClass::Int);
+        let t_bool = create_constraint(db, build, t, KnownClass::Bool);
+        let u_str = create_constraint(db, build, u, KnownClass::Str);
+        let u_int = create_constraint(db, build, u, KnownClass::Int);
 
-        let lhs = t_int.or(db, &builder, || u_str);
-        let rhs = t_bool.or(db, &builder, || u_int);
-        let intersection = lhs.and(db, &builder, || rhs);
-        let tautology = lhs.or(db, &builder, || lhs.negate(db, &builder));
+        let lhs = t_int.or(db, build, || u_str);
+        let rhs = t_bool.or(db, build, || u_int);
+        let intersection = lhs.and(db, build, || rhs);
+        let tautology = lhs.or(db, build, || lhs.negate(db, build));
 
         let t_bool_upper = ConstraintSet::constrain_typevar_upper_bound(
             db,
             &env,
-            &builder,
+            build,
             ConstraintProvenance::INFERRED,
             TypeVarSet::All,
             t,
@@ -1344,20 +1340,18 @@ mod tests {
         let t_int_upper = ConstraintSet::constrain_typevar_upper_bound(
             db,
             &env,
-            &builder,
+            build,
             ConstraintProvenance::INFERRED,
             TypeVarSet::All,
             t,
             KnownClass::Int.to_instance(db, &env),
         );
-        let implication = t_bool_upper
-            .negate(db, &builder)
-            .or(db, &builder, || t_int_upper);
+        let implication = t_bool_upper.negate(db, build).or(db, build, || t_int_upper);
 
         for set in [lhs, rhs, intersection, tautology, implication] {
             assert_eq!(
                 set.is_always_satisfied(db, &env, TypeVarSet::All),
-                set.negate(db, &builder)
+                set.negate(db, build)
                     .is_never_satisfied(db, &env, TypeVarSet::All)
             );
         }
@@ -1371,18 +1365,19 @@ mod tests {
         let t = create_typevar(db, "T");
         let u = create_typevar(db, "U");
         let builder = ConstraintSetBuilder::new();
-        let t_int = create_constraint(db, &builder, t, KnownClass::Int);
-        let u_str = create_constraint(db, &builder, u, KnownClass::Str);
+        let build = builder.unlimited();
+        let t_int = create_constraint(db, build, t, KnownClass::Int);
+        let u_str = create_constraint(db, build, u, KnownClass::Str);
 
         // Construct the set in the opposite order from constraint creation. This ensures the
         // initializer follows the sidecar rather than either TDD traversal or constraint IDs.
-        let set = u_str.and(db, &builder, || t_int);
+        let set = u_str.and(db, build, || t_int).diagram().unwrap();
         let mut storage = builder.storage.borrow_mut();
         let source_orders = storage.calculate_source_orders(set.source_order);
         let path = set
             .node
             .path_assignments(db, &env, &mut storage, &source_orders);
-        let expected = [u_str.node, t_int.node].map(|node| {
+        let expected = [u_str.diagram().unwrap().node, t_int.diagram().unwrap().node].map(|node| {
             storage
                 .interior_node_data(node)
                 .constraint
@@ -1394,29 +1389,92 @@ mod tests {
     }
 
     #[test]
+    fn previously_discovered_sequents_ignore_provenance_for_contradictions() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let mut storage = ConstraintSetStorage::default();
+        let mut path = PathAssignments::default();
+
+        // Register A → B and A ∧ B → ¬C before walking the path. Newly discovered
+        // sequents are checked immediately, which would bypass the antecedent lookup.
+        let [a, b, c] = ["A", "B", "C"].map(|name| {
+            let bound = ConcreteEquivalenceBound::new(
+                ConstraintProvenance::INFERRED,
+                create_typevar(db, name),
+                KnownClass::Int.to_instance(db, &env),
+            );
+            InternedSequentConstraint::new(db, AtomicConstraint::ConcreteEquivalence(bound))
+        });
+        let rules = SequentMap {
+            sequents: Box::new([SequentGroup::Ungrouped(Box::new([
+                Sequent::SingleImplication {
+                    ante: a,
+                    post: b,
+                    fuel_cost: (),
+                },
+                Sequent::TripleImpossibility {
+                    ante1: a,
+                    ante2: b,
+                    negated_post: c,
+                },
+            ]))]),
+        };
+        path.add_sequents(db, &env, &mut storage, &rules);
+
+        let [a, b, c] = [a, b, c].map(|atom| {
+            let bound = atom
+                .constraint(db)
+                .with_provenance(ConstraintProvenance::VALIDITY);
+            storage.intern_atomic_constraint(db, &env, bound)
+        });
+        let mut assume = |path: &mut PathAssignments, id: AtomicConstraintId| {
+            path.assume(
+                db,
+                &env,
+                &mut storage,
+                TypeVarSet::All,
+                id.when_true(),
+                UnspecializedTypeVarPolicy::Ignore,
+            )
+        };
+
+        // Validating A cannot supply inference evidence for B.
+        assert!(assume(&mut path, a));
+        assert!(path.positive_constraints().map(|(id, _)| id).eq([a]));
+
+        // All three validity bounds together still contradict the second rule.
+        assert!(assume(&mut path, b));
+        assert!(!assume(&mut path, c));
+    }
+
+    #[test]
     fn solution_walker_break_restores_path_assignments() {
         let db = setup_db();
         let db = &db;
         let env = db.program_environment();
         let t = create_typevar(db, "T");
         let builder = ConstraintSetBuilder::new();
-        let t_int = create_constraint(db, &builder, t, KnownClass::Int);
-        let t_str = create_constraint(db, &builder, t, KnownClass::Str);
-        let set = t_int.or(db, &builder, || t_str);
+        let build = builder.unlimited();
+        let t_int = create_constraint(db, build, t, KnownClass::Int);
+        let t_str = create_constraint(db, build, t, KnownClass::Str);
+        let set = t_int.or(db, build, || t_str);
+        let diagram = set.diagram().unwrap();
         let source_orders = builder
             .storage
             .borrow()
-            .calculate_source_orders(set.source_order);
+            .calculate_source_orders(diagram.source_order);
         let inferable = TypeVarSet::from_typevars(db, [t]);
         let expected = CandidateSolutions::compute(
             db,
             &env,
-            &mut builder.storage.borrow_mut(),
-            set.node,
+            set,
             inferable,
-            set.source_order,
+            SolutionContext::unbounded(build.budget, &SolutionCache::default()),
             UnspecializedTypeVarPolicy::Ignore,
-        );
+            CandidateSearch::All(ReportDiagnostics::Yes),
+        )
+        .unwrap();
 
         // Both limits interrupt an edge with path-local assignments: the visit limit stops
         // below the root, and the path limit stops after collecting the first alternative.
@@ -1425,18 +1483,24 @@ mod tests {
             (1, usize::MAX, ProjectionError::PathBudgetExceeded),
         ] {
             let mut storage = builder.storage.borrow_mut();
-            let limits = BoundedSolutionLimits {
-                remaining_paths,
-                remaining_visits,
-            };
+            let cache = SolutionCache::default();
+            let context = SolutionContext::bounded(
+                SolutionBudget {
+                    paths: remaining_paths,
+                    visits: remaining_visits,
+                    ..SolutionBudget::default()
+                },
+                build.budget,
+                &cache,
+            );
             let (mut walker, mut path) = SolutionWalker::for_node(
                 db,
                 &env,
                 &mut storage,
                 source_orders.clone(),
                 inferable,
-                limits,
-                set.node,
+                context,
+                diagram.node,
             );
             assert_eq!(
                 walker.visit_node(
@@ -1446,31 +1510,34 @@ mod tests {
                     &mut path,
                     None,
                     Polarity::Positive,
-                    set.node
+                    diagram.node
                 ),
                 ControlFlow::Break(error)
             );
             drop(walker);
 
-            let limits = UnboundedSolutionLimits;
+            let context = SolutionContext::unbounded(build.budget, &cache);
             let (mut walker, _) = SolutionWalker::for_node(
                 db,
                 &env,
                 &mut storage,
                 source_orders.clone(),
                 inferable,
-                limits,
-                set.node,
+                context,
+                diagram.node,
             );
-            let ControlFlow::Continue(()) = walker.visit_node(
-                db,
-                &env,
-                &mut storage,
-                &mut path,
-                None,
-                Polarity::Positive,
-                set.node,
-            );
+            walker
+                .visit_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    &mut path,
+                    None,
+                    Polarity::Positive,
+                    diagram.node,
+                )
+                .continue_ok()
+                .unwrap();
             assert_eq!(walker.finish(), expected);
         }
     }

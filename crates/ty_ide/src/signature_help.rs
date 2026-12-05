@@ -91,10 +91,12 @@ fn signature_help_inner<'db>(
     file: ProgramFile<'db>,
     offset: TextSize,
 ) -> Option<SignatureHelpInfo<'db>> {
-    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let python_file = file.python_file(db);
+    let parsed = parsed_module(db, python_file).load(db);
+    let source = source_text(db, python_file.file(db));
 
     // Get the call expression at the given position.
-    let (call_expr, current_arg_index) = get_call_expr(db, &parsed, offset)?;
+    let (call_expr, current_arg_index) = get_call_expr(db, &parsed, &source, offset)?;
 
     let model = SemanticModel::new(db, file);
 
@@ -128,10 +130,10 @@ fn signature_help_inner<'db>(
 fn get_call_expr<'ast>(
     db: &dyn Db,
     parsed: &'ast ruff_db::parsed::ParsedModuleRef,
+    source: &str,
     offset: TextSize,
 ) -> Option<(&'ast ast::ExprCall, usize)> {
     let root_node: AnyNodeRef = parsed.syntax().into();
-    let source = source_text(db, parsed.module().file());
     let line_range = source.line_range(offset);
     let line = &source[line_range];
     let line_end = line_range.start() + TextSize::of(line.trim_whitespace_end());
@@ -139,7 +141,7 @@ fn get_call_expr<'ast>(
 
     // Find the token under the cursor and use its offset to find the node
     let token = parsed
-        .tokens()
+        .tokens(db)
         .at_offset(token_offset)
         .max_by_key(|token| match token.kind() {
             TokenKind::Identifier

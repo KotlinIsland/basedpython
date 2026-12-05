@@ -145,7 +145,7 @@ pub(super) fn private_member_view<'db>(
     for (base, base_specialization) in own_class
         .iter_mro(db)
         .filter_map(ClassBase::into_class)
-        .filter_map(|base| base.static_class_literal(db))
+        .filter_map(|base| base.static_class_literal_and_specialization(db))
     {
         if class_member(db, base.body_scope(db), attribute)
             .ignore_possibly_undefined()

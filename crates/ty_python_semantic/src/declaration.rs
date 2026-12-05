@@ -140,7 +140,7 @@ fn definition_declaration(db: &dyn Db, definition: Definition<'_>) -> Option<Dec
 
     // the scope the declared name lives in: a class's, for an attribute a method assigns
     let owner = if on_self {
-        let class = index.class_definition_of_method(scope)?;
+        let class = index.class_definition_of_method(db, scope)?;
         Some((class.file_scope(db), class.name(db)?))
     } else {
         None
@@ -194,7 +194,7 @@ pub fn declaring_class(db: &dyn Db, resolved: &ResolvedDefinition<'_>) -> Option
     let scope = definition.file_scope(db);
     if let PlaceExprRef::Member(member) = index.place_table(scope).place(definition.place(db)) {
         member.as_instance_attribute()?;
-        let class = index.class_definition_of_method(scope)?;
+        let class = index.class_definition_of_method(db, scope)?;
         return declaring_class(db, &ResolvedDefinition::Definition(class));
     }
     if index.scope(scope).kind() != ScopeKind::Class {

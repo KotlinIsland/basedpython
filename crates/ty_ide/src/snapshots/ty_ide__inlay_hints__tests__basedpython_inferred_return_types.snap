@@ -52,10 +52,10 @@ LL | def h(a: int)[ -> "x" | None]:
    |                         ^^^^
 
 info[inlay-hint-location]: Inlay Hint Target
-  --> stdlib/typing_extensions.byi:LL:9
+  --> stdlib/typing.byi:LL:5
    |
-LL |         Never,
-   |         ^^^^^
+LL |     Never: _SpecialForm
+   |     ^^^^^
 info: Source
   --> main2.py:LL:18
    |

@@ -60,7 +60,7 @@ pub fn complete_statement(
     indent_unit: &str,
 ) -> CompletedStatement {
     let parsed = parsed_module(db, file).load(db);
-    let tokens = parsed.tokens();
+    let tokens = parsed.tokens(db);
     let source = source_text(db, file.file(db));
     let source = source.as_str();
     let line_ending = Stylist::from_tokens(tokens, source).line_ending();

@@ -550,7 +550,7 @@ fn classes_marking<'db>(db: &'db dyn Db, classes: &[Definition<'db>]) -> Vec<Def
         for base in class_type.iter_mro(db) {
             if let ClassBase::Class(base) = base
                 && !base.is_object(db)
-                && let Some((base, _)) = base.static_class_literal(db)
+                && let Some((base, _)) = base.static_class_literal_and_specialization(db)
             {
                 let definition = base.definition(db);
                 if !marking.contains(&definition) {
@@ -1166,7 +1166,7 @@ fn called_mark<'db>(
         }
         // a class pytest declares for one of its other marks
         let declared_for_other = class
-            .and_then(|class| class.static_class_literal(db))
+            .and_then(|class| class.static_class_literal_and_specialization(db))
             .is_some_and(|(class, _)| {
                 class.name(db).as_str() != "MarkDecorator"
                     && file_to_module(db, class.program_file(db).resolver_file(db))
@@ -1197,7 +1197,7 @@ fn usefixtures_mark_class<'db>(
         return None;
     };
     let class = usefixtures.ty.nominal_class(db, env)?;
-    let (literal, _) = class.static_class_literal(db)?;
+    let (literal, _) = class.static_class_literal_and_specialization(db)?;
     (literal.name(db).as_str() != "MarkDecorator").then_some(class)
 }
 

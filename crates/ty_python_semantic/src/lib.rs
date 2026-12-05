@@ -13,7 +13,7 @@ use crate::types::template::{Written, WrittenType};
 pub use db::Db;
 pub(crate) use diagnostic::add_inferred_python_version_hint_to_diagnostic;
 pub use diagnostic::inferred_python_version_source_annotation;
-pub use fixes::{fix_all_diagnostics, suppress_all_diagnostics};
+pub use fixes::{FixAllResult, FixProgress, fix_all_diagnostics, suppress_all_diagnostics};
 pub use place::definitions::DefinitionResolution;
 pub use place::{
     basedpython_module_symbol, basedpython_typing_added_in, basedpython_warnings_added_in,
@@ -26,6 +26,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::{SourceTextError, source_text};
 use ruff_python_ast::PythonVersion;
+use ruff_python_codegen::Stylist;
 use ruff_python_parser::{UnsupportedSyntaxError, UnsupportedSyntaxErrorKind};
 use ruff_text_size::TextRange;
 use rustc_hash::FxHasher;
@@ -46,7 +47,8 @@ use ty_python_core::definition::docstring_from_body;
 use ty_python_core::platform::PythonPlatform;
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
-    BindingWithConstraints, DeclarationsIterator, FileScopeId, attribute_scopes, semantic_index,
+    BindingWithConstraints, DeclarationsIterator, FileScopeId, receiver_attribute_places,
+    semantic_index,
 };
 pub use ty_site_packages::{
     PythonEnvironment, PythonVersionFileSource, PythonVersionSource, PythonVersionWithSource,
@@ -526,10 +528,8 @@ pub(crate) fn attribute_assignments<'db, 's>(
 > + use<'s, 'db> {
     let index = semantic_index(db, class_body_scope.program_file(db));
 
-    attribute_scopes(db, class_body_scope).filter_map(move |function_scope_id| {
-        let place_table = index.place_table(function_scope_id);
-        let member = place_table.member_id_by_instance_attribute_name(name)?;
-        let use_def = index.use_def_map(function_scope_id);
+    receiver_attribute_places(db, class_body_scope, name).map(move |(function_scope_id, member)| {
+        let use_def = index.use_def_map(db, function_scope_id);
         let assignments = use_def
             .reachable_member_bindings(member)
             .filter(move |binding| {
@@ -537,7 +537,7 @@ pub(crate) fn attribute_assignments<'db, 's>(
                     .binding
                     .is_defined_and(|definition| definition.kind(db).is_loop_header())
             });
-        Some((assignments, function_scope_id))
+        (assignments, function_scope_id)
     })
 }
 
@@ -553,14 +553,12 @@ pub(crate) fn attribute_declarations<'db, 's>(
 ) -> impl Iterator<Item = (DeclarationsIterator<'db, 'db>, FileScopeId)> + use<'s, 'db> {
     let index = semantic_index(db, class_body_scope.program_file(db));
 
-    attribute_scopes(db, class_body_scope).filter_map(|function_scope_id| {
-        let place_table = index.place_table(function_scope_id);
-        let member = place_table.member_id_by_instance_attribute_name(name)?;
-        let use_def = index.use_def_map(function_scope_id);
-        Some((
+    receiver_attribute_places(db, class_body_scope, name).map(move |(function_scope_id, member)| {
+        let use_def = index.use_def_map(db, function_scope_id);
+        (
             use_def.reachable_member_declarations(member),
             function_scope_id,
-        ))
+        )
     })
 }
 
@@ -569,6 +567,14 @@ pub(crate) fn module_docstring(db: &dyn Db, file: PythonFile<'_>) -> Option<Stri
     let module = parsed_module(db, file).load(db);
     docstring_from_body(module.suite())
         .map(|docstring_expr| docstring_expr.value.to_str().to_owned())
+}
+
+/// Detects source style once per file revision, shared by diagnostics and IDE features.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn stylist(db: &dyn Db, file: PythonFile<'_>) -> Stylist<'static> {
+    let parsed = parsed_module(db, file).load(db);
+    let source = source_text(db, file.file(db));
+    Stylist::from_tokens(parsed.tokens(db), &source).into_owned()
 }
 
 pub fn check_file_unwrap(db: &dyn Db, file: ProgramFile<'_>) -> Vec<Diagnostic> {
@@ -708,7 +714,7 @@ fn unwritable_written_types(
     parsed: &ParsedModuleRef,
     written_types: &[WrittenType],
 ) -> Vec<Diagnostic> {
-    let version = parsed.module().python_version();
+    let version = parsed.python_version();
     if version >= PythonVersion::PY312 || written_types.is_empty() {
         return Vec::new();
     }

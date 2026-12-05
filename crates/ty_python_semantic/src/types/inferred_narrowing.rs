@@ -112,7 +112,7 @@ pub(crate) fn inferred_predicate_guards<'db>(
 
     // a body that hands back nothing gives a caller no value to test. what it establishes is an
     // assertion instead — see [`recovered_assertion_guards`]
-    if index.use_def_map(file_scope_id).records_normal_exit() {
+    if index.use_def_map(db, file_scope_id).records_normal_exit() {
         return Box::default();
     }
 
@@ -183,7 +183,7 @@ pub(crate) fn inferred_predicate_guards<'db>(
 
     // falling off the end of the body hands back `None`, which is falsy and says nothing about
     // any place, so it rules the falsy side out for every candidate at once
-    let falls_off_end = can_implicitly_return_none(db, index.use_def_map(file_scope_id));
+    let falls_off_end = can_implicitly_return_none(db, index.use_def_map(db, file_scope_id));
 
     candidates
         .into_iter()
@@ -218,7 +218,7 @@ pub(crate) fn may_recover_assertions<'db>(db: &'db dyn Db, overload: OverloadLit
 
     // the index records a merged exit state for exactly the bodies an assertion is read from:
     // those that hand back nothing, and that cannot return through a `finally` suite
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
     if !use_def.records_normal_exit() {
         return false;
     }
@@ -314,7 +314,7 @@ pub(crate) fn recovered_assertion_guards<'db>(
     let index = semantic_index(db, program_file);
     let file_scope_id = overload.body_scope(db).file_scope_id(db);
     let place_table = index.place_table(file_scope_id);
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
     let first_parameter = node
         .parameters
         .iter()
@@ -523,7 +523,7 @@ pub(crate) fn holds_the_argument<'db>(
     members: &[Name],
 ) -> bool {
     let place_table = index.place_table(file_scope_id);
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
 
     // a name the body never mentions is one it cannot have put anything in
     let Some(symbol_id) = place_table.symbol_id(name) else {
@@ -738,7 +738,7 @@ pub(crate) fn with_narrowed_members<'db>(
     };
     let index = semantic_index(db, program_file);
     let file_scope_id = scope.file_scope_id(db);
-    let use_def = index.use_def_map(file_scope_id);
+    let use_def = index.use_def_map(db, file_scope_id);
     let place_table = index.place_table(file_scope_id);
     // the places recorded alongside the return spell out the whole path from the root, so the
     // chain the protocol describes starts below the place being returned

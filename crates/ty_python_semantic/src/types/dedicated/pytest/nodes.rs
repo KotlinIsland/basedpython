@@ -428,7 +428,7 @@ impl<'db> Collector<'db> {
             .iter_mro(db)
             .filter_map(ClassBase::into_class)
             .filter(|base| !base.is_object(db))
-            .filter_map(|base| base.static_class_literal(db))
+            .filter_map(|base| base.static_class_literal_and_specialization(db))
             .map(|(base, _)| base.body_scope(db))
             .collect();
         let tables: Vec<_> = scopes
@@ -1772,7 +1772,7 @@ pub(super) fn class_hook_definitions<'db>(
             ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
             ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return None,
         };
-        let (base, _) = base.static_class_literal(db)?;
+        let (base, _) = base.static_class_literal_and_specialization(db)?;
         let body = base.body_scope(db);
         let table = place_table(db, body);
         let Some(symbol) = table
@@ -3819,7 +3819,7 @@ fn visible_hierarchy<'db>(db: &'db dyn Db, class: Definition<'db>) -> Vec<Defini
         .flat_map(|class| class.iter_mro(db))
         .filter_map(ClassBase::into_class)
         .filter(|base| !base.is_object(db))
-        .filter_map(|base| base.static_class_literal(db))
+        .filter_map(|base| base.static_class_literal_and_specialization(db))
         .map(|(base, _)| base.definition(db))
         .collect()
 }
@@ -4464,7 +4464,7 @@ fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Defini
                             .iter_mro(db)
                             .filter_map(ClassBase::into_class)
                             .filter(|base| !base.is_object(db))
-                            .filter_map(|base| base.static_class_literal(db))
+                            .filter_map(|base| base.static_class_literal_and_specialization(db))
                             .map(|(base, _)| base.body_scope(db)),
                     );
                 }

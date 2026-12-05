@@ -582,7 +582,7 @@ fn is_bound_more_than_once(
         return false;
     };
     index
-        .use_def_map(scope)
+        .use_def_map(context.db, scope)
         .reachable_symbol_bindings(symbol)
         .filter(|binding| binding.binding.definition().is_some())
         .nth(1)

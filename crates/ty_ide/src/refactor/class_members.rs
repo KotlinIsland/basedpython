@@ -410,7 +410,7 @@ pub fn pull_members_up(
             .iter()
             .map(|(_, kind, text)| (*kind, reindent(text, &from_indent, &to_indent)))
             .collect::<Vec<_>>(),
-        Stylist::from_tokens(superclass.parsed.tokens(), super_source)
+        Stylist::from_tokens(superclass.parsed.tokens(db), super_source)
             .line_ending()
             .as_str(),
     ));
@@ -638,7 +638,7 @@ pub fn push_members_down(
             sub_source,
             sub_def,
             &copies,
-            Stylist::from_tokens(subclass.parsed.tokens(), sub_source)
+            Stylist::from_tokens(subclass.parsed.tokens(db), sub_source)
                 .line_ending()
                 .as_str(),
         ));
@@ -787,7 +787,7 @@ pub fn extract_superclass(
     texts.sort_by_key(|(index, _, _)| *index);
 
     let file_id = class.file.file(db);
-    let line_ending = Stylist::from_tokens(class.parsed.tokens(), source)
+    let line_ending = Stylist::from_tokens(class.parsed.tokens(db), source)
         .line_ending()
         .as_str()
         .to_string();
@@ -1852,7 +1852,7 @@ fn add_override(db: &dyn Db, class: &ClassSite<'_>, statement: &Stmt) -> Vec<Fil
     } else {
         "typing_extensions"
     };
-    let stylist = Stylist::from_tokens(class.parsed.tokens(), source);
+    let stylist = Stylist::from_tokens(class.parsed.tokens(db), source);
     let importer = import_order::importer(db, class.file, &class.parsed);
     let action = importer.import(
         ImportRequest::import_from(module, "override"),

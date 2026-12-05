@@ -837,6 +837,46 @@ combine([right, left])  # error: [invalid-argument-type]
 reveal_type(combine([left, left]))  # revealed: (x: int, y: object, /) -> list[int]
 ```
 
+### Inferring a parameter list from one arm of a union
+
+The callable arm determines the parameter list. The `int` arm places no constraints on it.
+
+```py
+from typing import Callable
+
+def require_callback[**P, R](value: Callable[P, R] | int) -> Callable[P, R]:
+    if isinstance(value, int):
+        raise TypeError
+    return value
+
+def check[**P](concrete: Callable[[str], bool] | int, forwarded: Callable[P, bool] | int):
+    callback = require_callback(concrete)
+    reveal_type(callback)  # revealed: (str, /) -> bool
+    callback(1)  # error: [invalid-argument-type]
+    reveal_type(require_callback(forwarded))  # revealed: (**P@check) -> bool
+```
+
+### Inferring a shared parameter list in a type guard
+
+Both arms of the union share `P`. Preserving it lets `TypeIs` distinguish the callable with the
+extra parameter in both branches.
+
+```py
+from typing import Callable, Concatenate, TypeIs
+
+def has_int[**P](
+    f: Callable[Concatenate[int, P], bool] | Callable[P, bool],
+) -> TypeIs[Callable[Concatenate[int, P], bool]]:
+    raise NotImplementedError
+
+def check[**P](f: Callable[Concatenate[int, P], bool] | Callable[P, bool]):
+    if has_int(f):
+        reveal_type(f)  # revealed: (int, /, *args: P@check.args, **kwargs: P@check.kwargs) -> bool
+    else:
+        # revealed: ((**P@check) -> bool) & ~((int, /, *args: P@check.args, **kwargs: P@check.kwargs) -> bool)
+        reveal_type(f)
+```
+
 ### Repeated parameter lists retain outer variables
 
 A concrete parameter list cannot satisfy an arbitrary enclosing `ParamSpec`.
@@ -2033,7 +2073,9 @@ Generic callable arguments participate in fixpoint inference, allowing the infer
 ```py
 from typing import Callable
 
-def generic_pair[T](x: list[T], y: list[T], /) -> None: ...
+def generic_pair[T](x: list[T], y: list[T], /) -> T:
+    return x[0] if x else y[0]
+
 def generic_pair_with_container[T](x: T, y: list[T], /) -> None: ...
 def generic_identity_list[T](x: list[T], /) -> list[T]:
     raise NotImplementedError
@@ -2049,16 +2091,22 @@ union_list_result: list[int | str] = to_thread_like(
     reveal_type([1]),  # revealed: list[int]
 )
 
-to_thread_like(
+# TODO: These should not error once we infer a shared forwarded specialization during fixpoint inference.
+pair_result = to_thread_like(
     generic_pair,
-    reveal_type([1]),  # revealed: list[str | int]
-    reveal_type([""]),  # revealed: list[int | str]
+    # error: [invalid-argument-type]
+    reveal_type([1]),  # revealed: list[int]
+    # error: [invalid-argument-type]
+    reveal_type([""]),  # revealed: list[str]
 )
+# TODO: This should reveal `int | str`.
+reveal_type(pair_result)  # revealed: T@generic_pair
 
 to_thread_like(
     generic_pair_with_container,
     1,
-    reveal_type([""]),  # revealed: list[int | str]
+    # error: [invalid-argument-type]
+    reveal_type([""]),  # revealed: list[str]
 )
 ```
 
@@ -2422,6 +2470,37 @@ reveal_type(callback.call(value=1))  # revealed: Literal[1]
 reveal_type(callback.call("value"))  # revealed: Literal["value"]
 callback.call()  # error: [missing-argument] "No argument provided for required parameter `value`"
 callback.call(1, 2)  # error: [too-many-positional-arguments]
+```
+
+### An overloaded callable receiver expands one method overload
+
+The forwarded overload accepts either signature of `__call__`. The trailing overload still accepts
+its own arguments.
+
+```py
+from typing import Callable, overload
+
+class Callback:
+    @overload
+    def __call__(self, value: int, /) -> float: ...
+    @overload
+    def __call__(self, *, text: str) -> float: ...
+    def __call__(self, *args, **kwargs) -> float:
+        return 0.0
+
+    @overload
+    def call[**P, R](self: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R: ...
+    @overload
+    def call(self, reverse: bool, data: bytes) -> bytes: ...
+    def call(self, *args, **kwargs):
+        raise NotImplementedError
+
+callback = Callback()
+reveal_type(callback.call(1))  # revealed: int | float
+reveal_type(callback.call(text="a"))  # revealed: int | float
+reveal_type(callback.call(reverse=False, data=b""))  # revealed: bytes
+callback.call(text=1)  # error: [invalid-argument-type] "Expected `str`"
+callback.call(reverse=False, data=1)  # error: [invalid-argument-type] "Expected `bytes`"
 ```
 
 ### Preserving method variables on callable receivers

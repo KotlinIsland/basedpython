@@ -1,6 +1,6 @@
 pub(crate) mod definitions;
 
-use crate::ProgramEnvironment;
+use crate::{Program, ProgramEnvironment};
 use itertools::Either;
 use ruff_index::IndexSlice;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
@@ -36,11 +36,12 @@ use ty_python_core::predicate::{Predicate, ScopedPredicateId};
 use ty_python_core::reachability_constraints::{
     ReachabilityConstraints, ScopedReachabilityConstraintId,
 };
-use ty_python_core::scope::{FileScopeId, ScopeId, ScopeKind};
+use ty_python_core::scope::{FileScopeId, ScopeId};
 use ty_python_core::{
-    BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
-    DeclarationWithConstraint, DeclarationsIterator, ImportedFinalCandidatesIterator, ProgramFile,
-    SemanticIndex, Truthiness, global_scope, place_table, semantic_index, use_def_map,
+    BindingKind, BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
+    DeclarationSources, DeclarationWithConstraint, DeclarationsIterator,
+    ImportedFinalCandidatesIterator, PlaceTable, ProgramFile, SemanticIndex, Truthiness,
+    global_scope, place_table, semantic_index, use_def_map,
 };
 
 pub(crate) use implicit_globals::{
@@ -505,6 +506,7 @@ pub(crate) fn symbol<'db>(
     symbol_impl(
         db,
         scope,
+        None,
         name,
         RequiresExplicitReExport::No,
         considered_definitions,
@@ -521,12 +523,14 @@ pub(crate) fn symbol<'db>(
 /// Use [`imported_symbol`] to perform the lookup as seen from outside the file (e.g. via imports).
 pub(crate) fn explicit_global_symbol<'db>(
     db: &'db dyn Db,
-    file: ProgramFile<'db>,
+    index: &SemanticIndex<'db>,
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
+    let global = FileScopeId::global();
     symbol_impl(
         db,
-        global_scope(db, file),
+        index.scope_id(global),
+        Some(index.place_table(global)),
         name,
         RequiresExplicitReExport::No,
         ConsideredDefinitions::AllReachable,
@@ -547,7 +551,7 @@ pub(crate) fn global_symbol<'db>(
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
     let env = ProgramEnvironment::from_file(file);
-    explicit_global_symbol(db, file, name).or_fall_back_to(db, &env, || {
+    explicit_global_symbol(db, semantic_index(db, file), name).or_fall_back_to(db, &env, || {
         module_type_implicit_global_symbol(db, file, name)
     })
 }
@@ -1307,6 +1311,7 @@ pub(crate) fn imported_symbol<'db>(
         symbol_impl(
             db,
             global_scope(db, file),
+            None,
             name,
             requires_explicit_reexport,
             ConsideredDefinitions::EndOfScope,
@@ -1404,13 +1409,11 @@ fn builtins_symbol_impl<'db>(
     visibility: BuiltinVisibility,
 ) -> Option<(ScopeId<'db>, PlaceAndQualifiers<'db>)> {
     let program = env.program(db);
-    let resolver_environment = program.resolver_environment(db);
-    let resolver = |module: Module<'db>| {
-        let file = ProgramFile::new(db, module.file(db)?, program);
-        let scope = global_scope(db, file);
+    let resolver = |scope: ScopeId<'db>| {
         let found_symbol = symbol_impl(
             db,
             scope,
+            None,
             symbol,
             RequiresExplicitReExport::Yes,
             ConsideredDefinitions::EndOfScope,
@@ -1419,7 +1422,7 @@ fn builtins_symbol_impl<'db>(
             // We're looking up in the builtins namespace and not the module, so we should
             // do the normal lookup in `types.ModuleType` and not the special one as in
             // `imported_symbol`.
-            module_type_implicit_global_symbol(db, file, symbol)
+            module_type_implicit_global_symbol(db, scope.program_file(db), symbol)
         });
         found_symbol.ignore_possibly_undefined()?;
 
@@ -1434,16 +1437,23 @@ fn builtins_symbol_impl<'db>(
         Some((scope, found_symbol))
     };
     // If this symbol is not present in project-level builtins, search in the default ones.
-    resolve_module_confident(
+    project_builtins_scope(db, program)
+        .and_then(resolver)
+        .or_else(|| standard_builtins_scope(db, program).and_then(resolver))
+}
+
+/// Resolves the optional `__builtins__` scope shared by builtin name lookups in this program.
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+fn project_builtins_scope<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<ScopeId<'db>> {
+    let module = resolve_module_confident(
         db,
-        resolver_environment,
+        program.resolver_environment(db),
         &ModuleName::new_static("__builtins__").unwrap(),
-    )
-    .and_then(resolver)
-    .or_else(|| {
-        resolve_module_confident(db, resolver_environment, &KnownModule::Builtins.name())
-            .and_then(resolver)
-    })
+    )?;
+    Some(global_scope(
+        db,
+        ProgramFile::new(db, module.file(db)?, program),
+    ))
 }
 
 /// Lookup the type of `symbol` in a given known module.
@@ -1618,7 +1628,18 @@ pub(crate) fn builtins_module_scope<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
 ) -> Option<ScopeId<'db>> {
-    core_module_scope(db, env, KnownModule::Builtins)
+    standard_builtins_scope(db, env.program(db))
+}
+
+/// Resolves `builtins` separately so a name found in `__builtins__` does not
+/// depend on the standard module's scope.
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+fn standard_builtins_scope<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<ScopeId<'db>> {
+    core_module_scope(
+        db,
+        &ProgramEnvironment::from_program(program),
+        KnownModule::Builtins,
+    )
 }
 
 /// Get the scope of a module ty resolves by name.
@@ -1678,21 +1699,15 @@ pub(crate) fn has_bound_prefix<'db>(
     bindings: BindingWithConstraintsIterator<'_, 'db>,
     cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> bool {
-    let mut rows = bindings.clone();
-    if let Some(row) = rows.next()
-        && rows.next().is_none()
-    {
+    if let Some(row) = bindings.as_single() {
         match row.binding {
             DefinitionState::Undefined => return false,
-            DefinitionState::Defined(definition) => {
-                let kind = definition.kind(db);
-                if kind.is_user_visible() && !matches!(kind, DefinitionKind::DictKeyAssignment(_)) {
-                    // With no unbound or deleted alternative, even an unreachable binding gives
-                    // a defined place of type Never. Either way the outer prefix is shadowed.
-                    return true;
-                }
+            DefinitionState::Defined(_) if row.kind == BindingKind::Default => {
+                // With no unbound or deleted alternative, even an unreachable binding gives
+                // a defined place of type Never. Either way the outer prefix is shadowed.
+                return true;
             }
-            DefinitionState::Deleted => {}
+            DefinitionState::Defined(_) | DefinitionState::Deleted => {}
         }
     }
     !place_from_bindings_impl(db, env, bindings, RequiresExplicitReExport::No, cache)
@@ -1716,18 +1731,33 @@ pub(crate) fn place_from_declarations<'db>(
     place_from_declarations_impl(db, env, declarations, RequiresExplicitReExport::No, None)
 }
 
-pub(crate) fn place_from_declarations_with_reachability_cache<'db>(
+/// Resolve the declarations and imported qualifiers that constrain a binding.
+/// An import replaces previous imports. For other bindings, an imported `Final`
+/// can supply an expected type if there is no annotation.
+pub(crate) fn place_from_binding_declarations<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    declarations: DeclarationsIterator<'_, 'db>,
+    sources: DeclarationSources<'_, 'db>,
+    is_import: bool,
     reachability_cache: &ReachabilityEvaluationCache<'db>,
 ) -> PlaceFromDeclarationsResult<'db> {
-    place_from_declarations_impl(
+    let declared = place_from_declarations_impl(
         db,
         env,
-        declarations,
+        sources.declarations(),
         RequiresExplicitReExport::No,
         Some(reachability_cache),
+    );
+    if is_import {
+        return declared;
+    }
+    declared.with_imported_final_impl(
+        db,
+        env,
+        sources.imported_final_candidates(),
+        RequiresExplicitReExport::No,
+        Some(reachability_cache),
+        true,
     )
 }
 
@@ -1741,7 +1771,8 @@ type DeclaredTypeAndConflictingTypes<'db> = (
 pub(crate) struct PlaceFromDeclarationsResult<'db> {
     /// A reachable declaration can supply qualifiers without specifying a type.
     place: Option<DefinedPlace<'db, Option<Type<'db>>>>,
-    qualifiers: TypeQualifiers,
+    declared_qualifiers: TypeQualifiers,
+    imported_qualifiers: TypeQualifiers,
     conflicting_types: Option<Box<indexmap::set::Slice<Type<'db>>>>,
     /// At least one reachable declaration supplies qualifiers without a type, even if other
     /// declarations of the same place specify a type.
@@ -1753,7 +1784,11 @@ pub(crate) struct PlaceFromDeclarationsResult<'db> {
 
 impl<'db> PlaceFromDeclarationsResult<'db> {
     pub(crate) fn qualifiers(&self) -> TypeQualifiers {
-        self.qualifiers
+        self.declared_qualifiers | self.imported_qualifiers
+    }
+
+    pub(crate) fn has_final_declaration(&self) -> bool {
+        self.declared_qualifiers.contains(TypeQualifiers::FINAL)
     }
 
     pub(crate) fn is_qualifier_only(&self) -> bool {
@@ -1778,24 +1813,20 @@ impl<'db> PlaceFromDeclarationsResult<'db> {
         )
     }
 
-    /// Also use an imported `Final`'s source type to constrain an assignment when the target has
-    /// no declared type. An existing annotation always takes precedence over that source type.
+    /// For a `global` or `nonlocal` assignment, keep qualifiers from both scopes.
+    /// The owner supplies the type and any conflicting declarations. Fall back to
+    /// the forwarding scope's type only when the owner has no declaration.
     #[must_use]
-    pub(crate) fn with_imported_final_for_assignment(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        candidates: ImportedFinalCandidatesIterator<'_, 'db>,
-        reachability_cache: &ReachabilityEvaluationCache<'db>,
-    ) -> Self {
-        self.with_imported_final_impl(
-            db,
-            env,
-            candidates,
-            RequiresExplicitReExport::No,
-            Some(reachability_cache),
-            true,
-        )
+    pub(crate) fn with_forwarding_scope(self, local: &Self) -> Self {
+        let source = if self.place.is_some() { &self } else { local };
+        Self {
+            place: source.place,
+            first_declaration: source.first_declaration,
+            has_qualifier_only_declaration: source.has_qualifier_only_declaration,
+            declared_qualifiers: self.declared_qualifiers | local.declared_qualifiers,
+            imported_qualifiers: self.imported_qualifiers | local.imported_qualifiers,
+            conflicting_types: self.conflicting_types,
+        }
     }
 
     /// This can be called cross-module, so resolve imports through semantic queries without
@@ -1850,7 +1881,7 @@ impl<'db> PlaceFromDeclarationsResult<'db> {
                 continue;
             }
 
-            self.qualifiers.insert(TypeQualifiers::FINAL);
+            self.imported_qualifiers.insert(TypeQualifiers::FINAL);
 
             // Public lookup must still regard this symbol as undeclared. Only assignment
             // inference without an annotation needs the imported source type as a constraint.
@@ -1904,7 +1935,7 @@ impl<'db> PlaceFromDeclarationsResult<'db> {
             .map_or(Place::Undefined, |place| {
                 Place::Defined(place.with_type(place.ty.unwrap_or_else(Type::unknown)))
             })
-            .with_qualifiers(self.qualifiers)
+            .with_qualifiers(self.qualifiers())
     }
 
     pub(crate) fn into_place_and_conflicting_declarations(
@@ -2251,13 +2282,11 @@ pub(crate) fn place_by_id<'db>(
                     .place;
 
             // basedpython: a module variable or class attribute the module's stub declares is
-            // declared by the stub, wherever the module binds it
+            // declared by the stub, wherever the module binds it. the stub index holds only
+            // module and class scopes, so the scope's kind needs no asking, which would read the
+            // whole semantic index and rerun this lookup on every edit of the module
             if declaration.is_none()
                 && let Some(symbol_id) = place_id.as_symbol()
-                && matches!(
-                    scope.node(db).scope_kind(),
-                    ScopeKind::Module | ScopeKind::Class
-                )
                 && let Some(declared) =
                     stub_declared_type(db, scope, place_table(db, scope).symbol(symbol_id).name())
                 && let Place::Defined(binding) = inferred
@@ -2313,6 +2342,22 @@ pub(crate) fn place_by_id<'db>(
                 }
             }
 
+            // Module-level globals can be mutated externally, and strict application of the
+            // gradual guarantee would suggest that if not annotated, all such external mutations
+            // should be valid. However, external modifications (or modifications through `global`
+            // statements) that would require a different public type are relatively rare. From a
+            // practical perspective, we get a better user experience by trusting the inferred type
+            // by default, and only requiring annotation for the rare case.
+            if inferred.is_undefined() || scope.file_scope_id(db).is_global() {
+                return inferred.with_qualifiers(qualifiers);
+            }
+
+            // Private scopes cannot be modified externally. We also trust undeclared places
+            // in stubs and expose their raw type.
+            if scope.scope(db).visibility().is_private() || scope.file(db).is_stub(db) {
+                return inferred.with_qualifiers(qualifiers);
+            }
+
             // `__slots__` is a symbol with special behavior in Python's runtime. It can be
             // modified externally, but those changes do not take effect. We therefore issue
             // a diagnostic if we see it being modified externally. In type inference, we
@@ -2329,26 +2374,7 @@ pub(crate) fn place_by_id<'db>(
                 )
             });
 
-            // Module-level globals can be mutated externally, and strict application of the
-            // gradual guarantee would suggest that if not annotated, all such external mutations
-            // should be valid. However, external modifications (or modifications through `global`
-            // statements) that would require a different public type are relatively rare. From a
-            // practical perspective, we get a better user experience by trusting the inferred type
-            // by default, and only requiring annotation for the rare case.
-            let is_module_global = scope.node(db).scope_kind().is_module();
-
-            // If the visibility of the scope is private (like for a function scope), we also keep
-            // the raw type, because the symbol cannot be modified externally.
-            let scope_has_private_visibility = scope.scope(db).visibility().is_private();
-
-            // We generally trust undeclared places in stubs and expose the raw type.
-            let in_stub_file = scope.file(db).is_stub(db);
-
-            if !(is_considered_non_modifiable
-                || is_module_global
-                || scope_has_private_visibility
-                || in_stub_file)
-            {
+            if !is_considered_non_modifiable {
                 // Public inferred types should expose a promoted view rather than their raw
                 // inferred literal form. The adjustment is applied lazily when converting to
                 // `LookupResult` via `into_lookup_result`.
@@ -2574,7 +2600,7 @@ fn source_declaration<'db>(
             ))
         }
         PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::ExplicitGlobalSymbol { file, name }) => {
-            declared_place(explicit_global_symbol(db, file, &name))
+            declared_place(explicit_global_symbol(db, semantic_index(db, file), &name))
         }
         PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::ModuleImplicitGlobal { file, name }) => {
             declared_place(module_type_implicit_global_symbol(db, file, &name))
@@ -2864,7 +2890,7 @@ fn binds_where_the_checker_does_not_look<'db>(
     scope: FileScopeId,
     place: ScopedPlaceId,
 ) -> bool {
-    let bindings = index.use_def_map(scope).reachable_bindings(place);
+    let bindings = index.use_def_map(db, scope).reachable_bindings(place);
     let predicates = bindings.predicates();
     let reachability_constraints = bindings.reachability_constraints();
     bindings.into_iter().any(|binding| {
@@ -2903,7 +2929,7 @@ fn declared_type_of_binding<'db>(
         db,
         env,
         index
-            .use_def_map(binding.file_scope(db))
+            .use_def_map(db, binding.file_scope(db))
             .declarations_at_binding(binding),
     )
     .ignore_conflicting_declarations()
@@ -2915,6 +2941,7 @@ fn declared_type_of_binding<'db>(
 fn symbol_impl<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
+    table: Option<&PlaceTable>,
     name: &str,
     requires_explicit_reexport: RequiresExplicitReExport,
     considered_definitions: ConsideredDefinitions,
@@ -2957,7 +2984,8 @@ fn symbol_impl<'db>(
         }
     }
 
-    place_table(db, scope)
+    table
+        .unwrap_or_else(|| place_table(db, scope))
         .symbol_id(name)
         .map_or_default(|symbol| {
             place_by_id(
@@ -3222,6 +3250,16 @@ fn place_from_bindings_impl<'db>(
     requires_explicit_reexport: RequiresExplicitReExport,
     reachability_cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> PlaceWithDefinition<'db> {
+    if !requires_explicit_reexport.is_yes()
+        && let Some(binding) = bindings_with_constraints.single_unconstrained_binding()
+    {
+        return PlaceWithDefinition {
+            place: Place::bound(crate::types::creation::binding_type_in(db, env, binding))
+                .with_definition(binding),
+            first_definition: Some(binding),
+        };
+    }
+
     let predicates = bindings_with_constraints.predicates();
     let reachability_constraints = bindings_with_constraints.reachability_constraints();
     let boundness_analysis = bindings_with_constraints.boundness_analysis();
@@ -3266,13 +3304,15 @@ fn place_from_bindings_impl<'db>(
     let mut types = bindings_with_constraints.filter_map(
         |BindingWithConstraints {
              binding,
+             kind,
              narrowing_constraint,
              reachability_constraint,
              ..
          }| {
             let binding = match binding {
                 DefinitionState::Defined(binding)
-                    if is_discarded_dict_key_assignment(db, binding) =>
+                    if kind == BindingKind::DictKeyAssignment
+                        && is_discarded_dict_key_assignment(db, binding) =>
                 {
                     // This synthesized `d[key] = value` binding was derived from an assignment such
                     // as `d = {key: value}`. If the RHS is not known to be stored unchanged, discard
@@ -3368,8 +3408,7 @@ fn place_from_bindings_impl<'db>(
             // We need to "look through" loop header definitions to do boundness analysis. The
             // actual type is computed by `infer_loop_header_definition` via `binding_type` below,
             // like all other bindings, so that it can participate in fixpoint iteration.
-            let binding_kind = binding.kind(db);
-            if binding_kind.is_loop_header() {
+            if kind == BindingKind::LoopHeader {
                 let loop_header = loop_header_reachability_in(db, env, binding);
                 deleted_reachability = deleted_reachability.or(loop_header.deleted_reachability);
                 // If all the bindings in the loop are in statically false branches, it might be
@@ -3379,7 +3418,7 @@ fn place_from_bindings_impl<'db>(
                 if loop_header.reachable_bindings.is_empty() {
                     return None;
                 }
-            } else if matches!(binding_kind, DefinitionKind::NestedBindings(_)) {
+            } else if kind == BindingKind::NestedBindings {
                 // Nested bindings definitions similar to loop header definitions, synthetic
                 // bindings with special shadowing behavior. They can also coexist with `UNBOUND`.
             } else {
@@ -3720,7 +3759,8 @@ fn place_from_declarations_impl<'db>(
                     .with_definedness(boundness)
                     .with_provenance(provenance),
             ),
-            qualifiers: declared.qualifiers(),
+            declared_qualifiers: declared.qualifiers(),
+            imported_qualifiers: TypeQualifiers::empty(),
             conflicting_types: conflicting,
             has_qualifier_only_declaration,
             first_declaration,

@@ -9,8 +9,8 @@ use salsa::plumbing::AsId;
 
 use crate::types::Type;
 use crate::types::constraints::{
-    ALWAYS_FALSE, ALWAYS_TRUE, ConstraintSetStorage, Node, NodeId, SourceOrderId,
-    max_constructor_and_typevar_depth, wobble_index,
+    ALWAYS_FALSE, ALWAYS_TRUE, ConstraintSetStorage, ConstructionBudget, Node, NodeId,
+    ProjectionError, SourceOrderId, max_constructor_and_typevar_depth, wobble_index,
 };
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain, TypeVarSet};
 use crate::{Db, ProgramEnvironment};
@@ -136,7 +136,8 @@ impl<'db> Constraint<'db> {
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
         constraints: I,
-    ) -> (NodeId, Option<SourceOrderId>)
+        budget: &ConstructionBudget,
+    ) -> Result<(NodeId, Option<SourceOrderId>), ProjectionError>
     where
         I: IntoIterator<Item = Result<C, UnsatisfiableBound>>,
         C: Into<Self>,
@@ -144,14 +145,14 @@ impl<'db> Constraint<'db> {
         let (mut node, mut source_order) = (ALWAYS_TRUE, None);
         for constraint in constraints {
             let Ok(constraint) = constraint else {
-                return (ALWAYS_FALSE, None);
+                return Ok((ALWAYS_FALSE, None));
             };
             let constraint = constraint.into();
             let (constraint_node, constraint_source_order) = constraint.new_node(db, env, storage);
-            node = node.and(storage, constraint_node);
+            node = node.and(storage, constraint_node, budget)?;
             source_order = storage.ordered_source_order(source_order, constraint_source_order);
         }
-        (node, source_order)
+        Ok((node, source_order))
     }
 
     pub(super) fn display<'a>(
@@ -478,6 +479,10 @@ impl<'db> AtomicConstraint<'db> {
         unspecialized_type_var_policy.should_retain_constraint(db, env, bound)
     }
 
+    pub(super) fn without_provenance(self) -> Self {
+        self.with_provenance(ConstraintProvenance::empty())
+    }
+
     pub(super) fn with_provenance(mut self, provenance: ConstraintProvenance) -> Self {
         match &mut self {
             AtomicConstraint::ConcreteLower(this) => this.provenance = provenance,
@@ -542,6 +547,41 @@ impl<'db> AtomicConstraint<'db> {
         )
     }
 
+    /// The variables that receive a candidate bound from this atom, in builder order.
+    /// Only the atom and the inference context matter, even if the atom was derived.
+    pub(super) fn candidate_subjects(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        inferable: TypeVarSet<'db>,
+        policy: UnspecializedTypeVarPolicy,
+    ) -> [Option<BoundTypeVarInstance<'db>>; 2] {
+        let include = |typevar, bound| {
+            self.provides_candidate_bound(db, env, Some(bound), policy)
+                .then_some(typevar)
+        };
+        let (left, right) = match self.operands() {
+            ConstraintOperands::Concrete(typevar, bound) => {
+                return if typevar.is_inferable(db, inferable) {
+                    [include(typevar, bound), None]
+                } else {
+                    [None, None]
+                };
+            }
+            ConstraintOperands::TypeVarRange(bound) => (bound.left, bound.right),
+            ConstraintOperands::TypeVarEquivalence(bound) => bound.in_builder(db, storage),
+        };
+        if left.is_inferable(db, inferable) || right.is_inferable(db, inferable) {
+            [
+                include(left, Type::TypeVar(right)),
+                include(right, Type::TypeVar(left)),
+            ]
+        } else {
+            [None, None]
+        }
+    }
+
     /// The variables that receive bounds from this constraint.
     pub(super) fn subjects(self) -> impl Iterator<Item = BoundTypeVarInstance<'db>> {
         let (first, second) = match self.operands() {
@@ -599,7 +639,7 @@ impl<'db> AtomicConstraint<'db> {
         }
     }
 
-    pub(super) fn operands(self) -> ConstraintOperands<'db> {
+    fn operands(self) -> ConstraintOperands<'db> {
         match self {
             Self::ConcreteLower(this) => ConstraintOperands::Concrete(this.typevar, this.bound),
             Self::ConcreteUpper(this) => ConstraintOperands::Concrete(this.typevar, this.bound),
@@ -640,7 +680,7 @@ impl<'db> AtomicConstraint<'db> {
     }
 }
 
-pub(super) enum ConstraintOperands<'db> {
+enum ConstraintOperands<'db> {
     Concrete(BoundTypeVarInstance<'db>, Type<'db>),
     TypeVarRange(TypeVarRangeBound<'db>),
     TypeVarEquivalence(TypeVarEquivalenceBound<'db>),

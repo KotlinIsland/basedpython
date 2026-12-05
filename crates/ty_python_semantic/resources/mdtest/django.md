@@ -474,8 +474,8 @@ reveal_type(Article.__init__)
 article = Article(title="t")
 reveal_type(article.id)  # revealed: int
 
-# the abstract model keeps the stubs' gradual fallbacks
-reveal_type(Timestamped.__init__)  # revealed: (self: Timestamped, /, *, label: str | int = ..., pk: int | None = ...) -> None
+# the abstract model keeps the stubs' gradual fallbacks, and django gives it no automatic key
+reveal_type(Timestamped.__init__)  # revealed: (self: Timestamped, /, *, label: str | int = ..., pk: Unknown | None = ...) -> None
 reveal_type(Timestamped().pk)  # revealed: Any
 
 # error: [unknown-argument]

@@ -18,8 +18,8 @@ pub(crate) use asked_text::TextHash;
 pub(crate) use location::ToLink;
 pub use notebook::NotebookDocument;
 pub(crate) use range::{
-    FileRangeExt, LspRange, PositionExt, RangeExt, TextSizeExt, ToRangeExt, cell_range,
-    resolve_file_uri_range, text_range_to_lsp_range, text_size_to_lsp_position,
+    FileRangeExt, LspRange, PositionExt, RangeConverter, RangeExt, TextSizeExt, ToRangeExt,
+    cell_content_range, resolve_file_uri_range, text_range_to_lsp_range, text_size_to_lsp_position,
 };
 pub use text_document::TextDocument;
 pub(crate) use text_document::{DocumentVersion, LanguageId};

@@ -350,7 +350,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     DefinitionNodeKey::from_assignment(assignment.node(self.module()))
                         .exactly_one()
                         .ok()?;
-                self.index.try_definition(candidate_def)?
+                self.index.try_definition(self.db(), candidate_def)?
             }
             InferenceRegion::Definition(definition) => {
                 let assignment = definition.kind(self.db()).as_unannotated_assignment()?;
@@ -389,7 +389,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let file_scope = scope.file_scope_id(db);
         if self
             .index
-            .use_def_map(file_scope)
+            .use_def_map(db, file_scope)
             .declarations_at_binding(candidate_def)
             .any(|declaration| declaration.declaration.definition().is_some())
         {

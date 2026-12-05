@@ -220,7 +220,7 @@ pub(crate) fn extension_granting_imports(db: &dyn Db, file: File) -> Box<[Extens
     let importing = ImportingFile::File(file, program_file.resolver_environment(db));
     let mut grants = Vec::new();
     for scope in index.scope_ids() {
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         for (_, definition, _) in use_def.definitions_with_usage() {
             let modules: Vec<ModuleName> = match definition.kind(db) {
                 DefinitionKind::Import(import) => {

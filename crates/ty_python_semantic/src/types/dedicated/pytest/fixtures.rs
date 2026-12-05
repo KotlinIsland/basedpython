@@ -150,7 +150,7 @@ pub fn fixture_bindings_for_parameter<'db>(
     let Some(function_ref) = index.scope(parameter.file_scope(db)).node().as_function() else {
         return Box::default();
     };
-    let function_definition = index.expect_single_definition(function_ref);
+    let function_definition = index.expect_single_definition(db, function_ref);
     let Some(function) =
         infer_definition_types(db, function_definition).function_type(function_definition)
     else {
@@ -254,7 +254,7 @@ pub(super) fn enclosing_classes<'db>(
         non_type_parameter_parent(index, *scope)
     })
     .map_while(move |scope| index.scope(scope).node().as_class())
-    .map(move |class| index.expect_single_definition(class))
+    .map(move |class| index.expect_single_definition(db, class))
 }
 
 /// resolves `name` among the fixtures one class a test is collected under provides, through its
@@ -276,7 +276,7 @@ pub(super) fn class_fixtures<'db>(
     if binds_unread_fixture(db, name, search_scope)
         || class.iter_mro(db).any(|base| {
             base.into_class()
-                .and_then(|base| base.static_class_literal(db))
+                .and_then(|base| base.static_class_literal_and_specialization(db))
                 .is_some_and(|(base, _)| class_rebinds_unseen_names(db, base.body_scope(db)))
         })
     {
@@ -427,7 +427,7 @@ fn class_may_gain_attributes<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> 
                     if base.is_object(db) {
                         return false;
                     }
-                    let Some((base, _)) = base.static_class_literal(db) else {
+                    let Some((base, _)) = base.static_class_literal_and_specialization(db) else {
                         return true;
                     };
                     position > 0
@@ -1002,7 +1002,8 @@ fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
     let mut value = binding_type(db, definition);
     let index = semantic_index(db, definition.program_file(db));
     if let Some(class_ref) = index.scope(definition.file_scope(db)).node().as_class() {
-        let Some(class) = original_class_type(db, index.expect_single_definition(class_ref)) else {
+        let Some(class) = original_class_type(db, index.expect_single_definition(db, class_ref))
+        else {
             return true;
         };
         value = match value.try_call_dunder_get(db, &env, None, Type::ClassLiteral(class)) {
@@ -1348,7 +1349,7 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
             match statement {
                 ast::Stmt::FunctionDef(function) => {
                     if self.in_function && !function.decorator_list.is_empty() {
-                        self.declares(self.index.try_definition(function));
+                        self.declares(self.index.try_definition(self.db, function));
                     }
                     for decorator in &function.decorator_list {
                         self.visit_decorator(decorator);
@@ -1376,7 +1377,7 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                         if self.in_function
                             && let ast::Expr::Name(target) = target
                         {
-                            self.declares(self.index.try_definition(target));
+                            self.declares(self.index.try_definition(self.db, target));
                         }
                     }
                     for target in targets {
@@ -2718,7 +2719,7 @@ fn is_available_fixture_search_scope<'db>(
             }
 
             let class_ref = index.scope(scope).node().expect_class();
-            let definition = index.expect_single_definition(class_ref);
+            let definition = index.expect_single_definition(db, class_ref);
             is_available_definition(db, definition)
         }),
         _ => false,
@@ -2752,7 +2753,7 @@ impl<'db> FixtureSearchScope<'db> {
                     .iter_mro(db)
                     .filter_map(ClassBase::into_class)
                     .filter(|ancestor| !ancestor.is_object(db))
-                    .filter_map(|ancestor| ancestor.static_class_literal(db))
+                    .filter_map(|ancestor| ancestor.static_class_literal_and_specialization(db))
                     .map(|(ancestor, _)| ancestor.body_scope(db)),
             ),
             FixtureSearchScope::Scope(scope) => Either::Right(std::iter::once(scope)),
@@ -3531,9 +3532,9 @@ fn fixture_exposures_from_import<'db>(
     local_name: &Name,
 ) -> Vec<FixtureExposure<'db>> {
     let program_file = importing_definition.program_file(db);
-    let importing_file =
-        ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
-    let Some(imported_module) = resolve_module_for_import_from(db, importing_file, import) else {
+    let Some(imported_module) =
+        resolve_module_for_import_from(db, program_file.as_importing_file(db), import)
+    else {
         return Vec::new();
     };
 
@@ -6889,7 +6890,7 @@ resource = None
             let file = self.db.program_file(file);
             let module = parsed_module(&self.db, file.python_file(&self.db)).load(&self.db);
             let function = find_function(module.suite(), name).expect("function exists");
-            semantic_index(&self.db, file).expect_single_definition(function)
+            semantic_index(&self.db, file).expect_single_definition(&self.db, function)
         }
 
         fn global_definition<'db>(&'db self, path: &str, name: &str) -> Definition<'db> {
@@ -6972,14 +6973,7 @@ resource = None
                 .iter()
                 .find(|candidate| candidate.name().as_str() == parameter_name)
                 .expect("test parameter exists");
-            match parameter {
-                ast::AnyParameterRef::Variadic(parameter) => {
-                    index.expect_single_definition(parameter)
-                }
-                ast::AnyParameterRef::NonVariadic(parameter) => {
-                    index.expect_single_definition(parameter)
-                }
-            }
+            index.expect_single_definition(db, parameter)
         }
     }
 

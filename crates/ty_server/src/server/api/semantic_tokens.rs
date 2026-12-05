@@ -1,5 +1,4 @@
 use lsp_types::SemanticToken;
-use ruff_db::source::{line_index, source_text};
 use ruff_source_file::OneIndexed;
 use ruff_text_size::{Ranged, TextRange};
 use ty_ide::{
@@ -9,7 +8,7 @@ use ty_ide::{
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
 use crate::capabilities::ResolvedClientCapabilities;
-use crate::document::{PositionEncoding, ToRangeExt};
+use crate::document::{PositionEncoding, RangeConverter};
 
 /// Common logic for generating semantic tokens, either for full document or a specific range.
 /// If no range is provided, the entire file is processed.
@@ -31,8 +30,7 @@ pub(crate) fn generate_semantic_tokens(
         Fragments::Strings
     };
     let without_unreachable_code = capabilities.leaves_unreachable_code_without_semantic_tokens();
-    let source = source_text(db, file);
-    let line_index = line_index(db, file);
+    let ranges = RangeConverter::new(db, file, encoding);
     let semantic_token_data = if django_template {
         django_template_semantic_tokens(db, file, range)
     } else {
@@ -64,11 +62,7 @@ pub(crate) fn generate_semantic_tokens(
         if unreachable.contains(token.range()) {
             continue;
         }
-        let Some(lsp_range) = token
-            .range()
-            .to_lsp_range(db, file, encoding)
-            .map(|lsp_range| lsp_range.local_range())
-        else {
+        let Some(lsp_range) = ranges.to_local_range(token.range()) else {
             continue;
         };
 
@@ -81,11 +75,7 @@ pub(crate) fn generate_semantic_tokens(
             let mut len = 0;
 
             for line in lsp_range.start.line..lsp_range.end.line {
-                let line_len = line_index.line_len(
-                    OneIndexed::from_zero_indexed(line as usize),
-                    &source,
-                    encoding.into(),
-                );
+                let line_len = ranges.file_line_len(OneIndexed::from_zero_indexed(line as usize));
 
                 len += u32::try_from(line_len).unwrap();
             }
@@ -97,34 +87,21 @@ pub(crate) fn generate_semantic_tokens(
 
             encoder.push_token_at(lsp_range.start, len, token.token_type, token.modifiers);
         } else {
-            // Multiline token but the client only supports single line tokens
-            // Push a token for each line.
-            for line in lsp_range.start.line..=lsp_range.end.line {
-                let start_character = if line == lsp_range.start.line {
-                    lsp_range.start.character
-                } else {
-                    0
-                };
-
-                let start = lsp_types::Position {
-                    line,
-                    character: start_character,
-                };
-
-                let end = if line == lsp_range.end.line {
+            // Split the token across lines for clients that only support single-line tokens.
+            let mut start = lsp_range.start;
+            while start < lsp_range.end {
+                let end = if start.line == lsp_range.end.line {
                     lsp_range.end.character
                 } else {
-                    let line_len = line_index.line_len(
-                        OneIndexed::from_zero_indexed(line as usize),
-                        &source,
-                        encoding.into(),
-                    );
+                    let line_len =
+                        ranges.file_line_len(OneIndexed::from_zero_indexed(start.line as usize));
                     u32::try_from(line_len).unwrap()
                 };
 
                 let len = end - start.character;
-
                 encoder.push_token_at(start, len, token.token_type, token.modifiers);
+
+                start = lsp_types::Position::new(start.line + 1, 0);
             }
         }
     }

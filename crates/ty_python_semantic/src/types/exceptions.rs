@@ -239,6 +239,7 @@ pub(crate) fn specialization_reaches_exception_set<'db>(
         return false;
     };
     enclosing_binding_contexts(
+        db,
         semantic_index(db, overload.program_file(db)),
         overload.body_scope(db).file_scope_id(db),
     )
@@ -395,6 +396,7 @@ fn visible_binding_contexts<'db>(
     body_scope: ScopeId<'db>,
 ) -> Vec<BindingContext<'db>> {
     enclosing_binding_contexts(
+        db,
         semantic_index(db, program_file),
         body_scope.file_scope_id(db),
     )
@@ -1358,7 +1360,7 @@ fn runtime_type_parameter_sources<'db>(
             NodeWithScopeKind::Class(class) => {
                 if direct && method_receiver(function).is_some() {
                     sources.push((
-                        index.expect_single_definition(class).into(),
+                        index.expect_single_definition(db, class).into(),
                         RuntimeSource::Receiver,
                         reified_class_reads(PySourceType::BasedPython, class.node(&module)).names,
                     ));
@@ -1367,7 +1369,7 @@ fn runtime_type_parameter_sources<'db>(
             }
             NodeWithScopeKind::Function(enclosing) => {
                 sources.push((
-                    index.expect_single_definition(enclosing).into(),
+                    index.expect_single_definition(db, enclosing).into(),
                     RuntimeSource::Closure,
                     reified_type_param_names(PySourceType::BasedPython, enclosing.node(&module)),
                 ));

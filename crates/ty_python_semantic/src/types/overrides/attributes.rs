@@ -2,7 +2,8 @@
 
 use std::cell::{LazyCell, OnceCell};
 
-use ruff_db::diagnostic::Annotation;
+use ruff_db::diagnostic::{Annotation, Span};
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::is_mangled_private;
 use ty_python_core::{
@@ -19,7 +20,10 @@ use crate::{
         IntersectionType, KnownInstanceType, MemberLookupPolicy, StaticClassLiteral, Type,
         TypeQualifiers,
         abstract_methods::{forwarded_implementation, type_as_abstract_method},
-        attribute_write::{DescriptorSetterDomain, descriptor_setter_domain},
+        attribute_write::{
+            AttributeWriteFailure, DescriptorSetterDomain, attribute_write_requirement,
+            descriptor_setter_domain,
+        },
         class::CodeGeneratorKind,
         context::InferContext,
         diagnostic::{
@@ -166,7 +170,7 @@ fn unbound_member_contract<'db>(
     if owner.is_object(db) && matches!(name, "__class__" | "__hash__" | "__dict__") {
         return None;
     }
-    let (literal, _) = owner.static_class_literal(db)?;
+    let literal = owner.static_class_literal(db)?;
     // NamedTuple fields have a dedicated override rule, including synthesized properties.
     if CodeGeneratorKind::NamedTuple.matches(db, literal.into())
         && literal
@@ -432,6 +436,7 @@ enum AttributeViolation<'db> {
     },
     Write {
         target: Type<'db>,
+        reason: Option<AttributeWriteFailure<'db>>,
     },
     Unreadable(ReadAccess),
     ReadOnly,
@@ -530,7 +535,7 @@ fn attribute_violation<'db>(
         && target_receiver
             .nominal_class(db, env)
             .and_then(|class| class.static_class_literal(db))
-            .is_some_and(|(literal, _)| literal.is_neutral_dataclass(db))
+            .is_some_and(|literal| literal.is_neutral_dataclass(db))
         && source.is_frozen_field
     {
         return None;
@@ -545,10 +550,12 @@ fn attribute_violation<'db>(
     } else {
         target_receiver
     };
+    let receiver_writable =
+        source.write.is_some() && receiver.is_attribute_writable_with(db, env, name, write);
     if !source
         .write
         .is_some_and(|source_write| write.is_assignable_to(db, env, source_write))
-        || !receiver.is_attribute_writable_with(db, env, name, write)
+        || !receiver_writable
     {
         // Do not require a write that the superclass itself cannot perform, for example
         // when a descriptor or custom `__setattr__` rejects the declared value type.
@@ -558,7 +565,15 @@ fn attribute_violation<'db>(
         return Some(if source.write.is_none() {
             AttributeViolation::ReadOnly
         } else {
-            AttributeViolation::Write { target: write }
+            AttributeViolation::Write {
+                target: write,
+                reason: if receiver_writable {
+                    None
+                } else {
+                    attribute_write_requirement(db, env, receiver, name, None)
+                        .failure_reason(db, env, name)
+                },
+            }
         });
     }
     None
@@ -618,11 +633,47 @@ impl<'db> AttributeOverrideViolation<'db> {
                     ));
                 }
             }
-            AttributeViolation::Write { target } => {
+            AttributeViolation::Write { target, reason } => {
                 diagnostic.set_primary_annotation_message(format_args!(
                     "Override does not accept writes of type `{}`",
                     target.display(db, env),
                 ));
+                match reason {
+                    Some(AttributeWriteFailure::MissingSlot) => {
+                        diagnostic.info(format_args!(
+                            "Attribute `{name}` is not included in `__slots__`, and the class has no instance dictionary",
+                        ));
+                    }
+                    Some(AttributeWriteFailure::SetAttr {
+                        definition,
+                        missing_slot,
+                    }) => {
+                        if missing_slot {
+                            diagnostic.info(format_args!(
+                                "Attribute `{name}` is missing from `__slots__` and the class has no \
+                                 instance dictionary, so this override relies on `__setattr__` \
+                                 accepting writes",
+                            ));
+                        } else {
+                            diagnostic.info(format_args!(
+                                "Writes to attribute `{name}` are handled by `__setattr__`",
+                            ));
+                        }
+                        if let Some(definition) = definition {
+                            let module = parsed_module(db, definition.python_file(db)).load(db);
+                            diagnostic.annotate(
+                                Annotation::secondary(Span::from(
+                                    definition.focus_range(db, &module),
+                                ))
+                                .message(format_args!(
+                                    "This `__setattr__` does not accept writes of type `{}`",
+                                    target.display(db, env),
+                                )),
+                            );
+                        }
+                    }
+                    None => {}
+                }
             }
             AttributeViolation::Unreadable(access) => {
                 diagnostic.set_primary_annotation_message(access.unavailable_message());
@@ -801,7 +852,7 @@ pub(super) fn check_instance_overrides<'db>(
 ) {
     let db = context.db();
     let env = &context.program_environment();
-    let Some((literal, _)) = class.static_class_literal(db) else {
+    let Some(literal) = class.static_class_literal(db) else {
         return;
     };
     for name in super::declared_instance_attribute_names(db, literal.body_scope(db)) {
@@ -1128,7 +1179,7 @@ pub(super) fn check_inherited_conflict<'db>(
                 source.display(db, env),
                 target.display(db, env),
             )),
-            AttributeViolation::Write { target } => diagnostic.info(format_args!(
+            AttributeViolation::Write { target, .. } => diagnostic.info(format_args!(
                 "Inherited attribute does not accept writes of type `{}`",
                 target.display(db, env),
             )),
@@ -1140,7 +1191,7 @@ pub(super) fn check_inherited_conflict<'db>(
             }
         }
         for owner in [owner, target_owner] {
-            let Some((literal, _)) = owner.static_class_literal(db) else {
+            let Some(literal) = owner.static_class_literal(db) else {
                 continue;
             };
             let definition = place_table(db, literal.body_scope(db))

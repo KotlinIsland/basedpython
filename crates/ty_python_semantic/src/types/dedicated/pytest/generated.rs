@@ -220,7 +220,7 @@ pub(super) fn class_hook_effects<'db>(
                 return Some(HookEffects::any());
             }
         };
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some((base, _)) = base.static_class_literal_and_specialization(db) else {
             return Some(HookEffects::any());
         };
         let body = base.body_scope(db);

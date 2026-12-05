@@ -85,7 +85,7 @@ pub(super) fn plan(context: &RefactorContext<'_>, range: TextRange) -> Result<Pl
     };
 
     let method = match enclosing {
-        Some(function) if index.class_definition_of_method(scope).is_some() => {
+        Some(function) if index.class_definition_of_method(db, scope).is_some() => {
             Some(Method::of(context, function)?)
         }
         _ => None,
@@ -140,7 +140,7 @@ pub(super) fn plan(context: &RefactorContext<'_>, range: TextRange) -> Result<Pl
     let table = index.place_table(scope);
 
     // what the statements bind in the enclosing scope
-    let use_def = index.use_def_map(scope);
+    let use_def = index.use_def_map(db, scope);
     let mut bound: Vec<(Name, Definition<'_>)> = Vec::new();
     for (_, definition, _) in use_def.definitions_with_usage() {
         let ScopedPlaceId::Symbol(symbol) = definition.place(db) else {
@@ -648,7 +648,7 @@ fn bindings_outside(
         return false;
     };
     index
-        .use_def_map(scope)
+        .use_def_map(db, scope)
         .definitions_with_usage()
         .any(|(_, definition, _)| {
             definition.place(db) == ScopedPlaceId::Symbol(symbol)
@@ -709,7 +709,7 @@ fn scope_is_top_level(index: &SemanticIndex<'_>, scope: FileScopeId) -> bool {
 /// starts inside a multi-line string is part of the string and is left alone.
 fn reindent(context: &RefactorContext<'_>, lines: TextRange, from: &str, to: &str) -> String {
     let source = context.source();
-    let tokens = context.parsed.tokens();
+    let tokens = context.parsed.tokens(context.db);
     let mut result = String::new();
     let mut offset = lines.start();
     let mut first = true;

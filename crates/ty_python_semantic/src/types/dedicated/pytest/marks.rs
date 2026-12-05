@@ -460,6 +460,12 @@ fn unreachable_runtime_definitions<'db>(
     scope: ScopeId<'db>,
 ) -> Box<[(Name, Definition<'db>)]> {
     let file = scope.program_file(db);
+    // the bundled stubs are indexed against the configured python version and platform, which
+    // drops the bindings their guards leave out: those stubs describe the standard library as
+    // the checker takes it, with nothing more that may run
+    if file.file(db).path(db).is_vendored_path() {
+        return Box::default();
+    }
     let module = parsed_module(db, file.python_file(db)).load(db);
     let index = semantic_index(db, file);
     let table = place_table(db, scope);
@@ -542,6 +548,7 @@ pub(super) fn reaching_definitions<'db>(
                 return Some(definitions);
             };
             let EnclosingSnapshotResult::FoundBindings(bindings) = index.enclosing_snapshot(
+                db,
                 FileScopeId::global(),
                 PlaceExprRef::Symbol(module_table.symbol(symbol)),
                 scope.file_scope_id(db),
@@ -654,7 +661,12 @@ pub(super) fn may_be_builtin<'db>(
                     && current.is_global()
                     && class.to_scope_id(db, file).node(db).scope_kind().is_class()
                 {
-                    match index.enclosing_snapshot(current, PlaceExprRef::Symbol(declared), class) {
+                    match index.enclosing_snapshot(
+                        db,
+                        current,
+                        PlaceExprRef::Symbol(declared),
+                        class,
+                    ) {
                         EnclosingSnapshotResult::FoundBindings(bindings) => {
                             leaves_unbound(db, bindings.map(|binding| binding.binding))
                         }

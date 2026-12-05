@@ -259,7 +259,7 @@ impl<'db> RefactorContext<'db> {
     fn new(db: &'db dyn Db, file: ProgramFile<'db>) -> Self {
         let parsed = parsed_module(db, file.python_file(db)).load(db);
         let source = source_text(db, file.file(db));
-        let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str()).into_owned();
+        let stylist = Stylist::from_tokens(parsed.tokens(db), source.as_str()).into_owned();
         Self {
             db,
             file,
@@ -349,7 +349,7 @@ pub fn refactors(
         return Vec::new();
     }
     let context = RefactorContext::new(db, file);
-    if context.parsed.has_invalid_syntax() {
+    if !context.parsed.has_valid_syntax() {
         return Vec::new();
     }
 
@@ -399,7 +399,7 @@ pub fn refactor(
         return Err(NOT_HERE.to_string());
     }
     let context = RefactorContext::new(db, file);
-    if context.parsed.has_invalid_syntax() {
+    if !context.parsed.has_valid_syntax() {
         return Err("the file has syntax errors".to_string());
     }
     match context.plan(kind, range) {

@@ -65,8 +65,9 @@ use crate::types::{
 };
 use crate::{Db, FxIndexSet};
 
+pub(super) use builder::MethodCall;
 use builder::TypeInferenceBuilder;
-pub(super) use comparisons::UnsupportedComparisonError;
+pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
@@ -79,7 +80,6 @@ pub(crate) use builder::{
     fold_tuple_concat, fold_tuple_multiplication, literal_binary_op, literal_unary_op,
 };
 mod legacy_type_alias;
-use legacy_type_alias::legacy_type_alias_definition;
 pub(super) use legacy_type_alias::legacy_type_alias_parameters;
 mod comparisons;
 pub(crate) use comparisons::deferred_comparison;
@@ -1123,7 +1123,7 @@ pub(crate) fn nearest_enclosing_class<'db>(
         .ancestor_scopes(scope.file_scope_id(db))
         .find_map(|(_, ancestor_scope)| {
             let class = ancestor_scope.node().as_class()?;
-            let definition = semantic.expect_single_definition(class);
+            let definition = semantic.expect_single_definition(db, class);
             original_class_type(db, definition).and_then(ClassLiteral::as_static)
         })
 }
@@ -1140,7 +1140,7 @@ pub(crate) fn enclosing_class_for_self<'db>(
     if let NodeWithScopeKind::ClassTypeParameters(class) =
         semantic.scope(scope.file_scope_id(db)).node()
     {
-        let definition = semantic.expect_single_definition(class);
+        let definition = semantic.expect_single_definition(db, class);
         return original_class_type(db, definition).and_then(ClassLiteral::as_static);
     }
     nearest_enclosing_class(db, semantic, scope)
@@ -1200,7 +1200,7 @@ pub(crate) fn nearest_enclosing_function<'db>(
         .ancestor_scopes(scope.file_scope_id(db))
         .find_map(|(_, ancestor_scope)| {
             let func = ancestor_scope.node().as_function()?;
-            let definition = semantic.expect_single_definition(func);
+            let definition = semantic.expect_single_definition(db, func);
             infer_definition_types(db, definition).function_type(definition)
         })
 }
@@ -1914,7 +1914,7 @@ impl<'db> DefinitionInference<'db> {
 
             if assignment.value(&module).is_none()
                 && index
-                    .use_def_map(definition.file_scope(db))
+                    .use_def_map(db, definition.file_scope(db))
                     .bindings_at_definition(definition)
                     .any(|binding| {
                         binding

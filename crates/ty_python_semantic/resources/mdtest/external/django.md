@@ -659,9 +659,36 @@ from django.db import models
 class Book(models.Model):
     title = models.CharField()
 
+reveal_type(Book.pk)  # revealed: property
+
 def _(book: Book):
     reveal_type(book.id)  # revealed: int
     reveal_type(book.pk)  # revealed: int
+
+    # `pk` is assigned whatever the automatic `AutoField` is: the stubs' `IntegerField` also takes
+    # a `float` or a `str`, which django converts when it saves
+    book.pk = models.F("id")
+    book.pk = "1"
+    book.pk = object()  # error: [invalid-assignment]
+    book.id = object()  # error: [invalid-assignment]
+```
+
+To save a copy of a model instance, Django lets you clear its automatic primary key.
+
+```py
+def copy_book(book: Book):
+    # TODO: Allow clearing the automatic primary key. See https://github.com/astral-sh/ty/issues/4932
+    book.pk = None  # error: [invalid-assignment]
+    book._state.adding = True
+    book.save()
+
+    reveal_type(book.pk)  # revealed: int
+    reveal_type(book.id)  # revealed: int
+
+def _(book: Book, key: int | None):
+    # TODO: Allow clearing the key through `id` and assigning an optional integer.
+    book.id = None  # error: [invalid-assignment]
+    book.pk = key  # error: [invalid-assignment]
 ```
 
 A subclass inherits the primary key behavior of its parent.
@@ -700,9 +727,17 @@ from django.db import models
 class Book(models.Model):
     isbn = models.CharField(max_length=13, primary_key=True)
 
+reveal_type(Book.pk)  # revealed: property
+
 def _(book: Book):
     reveal_type(book.isbn)  # revealed: str
     reveal_type(book.pk)  # revealed: str
+
+    # `pk` is assigned whatever `isbn` is, which in the stubs takes an `int` too
+    book.pk = "9780000000000"
+    book.pk = models.F("isbn")
+    book.pk = None  # error: [invalid-assignment]
+    book.pk = b"9780000000000"  # error: [invalid-assignment]
 
     # This is an error now, `id` is not created when a custom primary key is defined.
     book.id  # error: [missing-attribute]
@@ -725,6 +760,20 @@ reveal_type(sku.pk)  # revealed: str
 
 # error: [missing-attribute] "Object of type `Sku` has no attribute `id`"
 sku.id
+
+# A key field's own value types come through `pk`, here a `UUIDField`'s, read as a `UUID` and
+# assigned a `UUID` or a `str`:
+import uuid
+
+class Order(models.Model):
+    reference = models.UUIDField(primary_key=True)
+
+def _(order: Order, reference: uuid.UUID):
+    reveal_type(order.pk)  # revealed: UUID
+    order.pk = reference
+    order.pk = str(reference)
+    order.pk = 1  # error: [invalid-assignment]
+    order.pk = None  # error: [invalid-assignment]
 ```
 
 ### Explicit `id` field
@@ -748,8 +797,8 @@ def _(book: Book, ebook: Ebook):
 ### ForeignKey and OneToOneField as primary keys
 
 When a `OneToOneField` or `ForeignKey` is the primary key, `pk` has the value type of the related
-model's primary key. In the following example, `Book.id` is a UUID field, so `Ebook.pk` and
-`Review.pk` have type `UUID`, while their `book` attributes have type `Book`.
+model's primary key. In the following example, `Book.id` is a UUID field, so `ebook.pk` and
+`review.pk` have type `UUID`, while their `book` attributes have type `Book`.
 
 `manage.py`:
 
@@ -784,6 +833,8 @@ def _(ebook: Ebook, review: Review):
     reveal_type(ebook.book)  # revealed: Book
     reveal_type(ebook.book_id)  # revealed: UUID
     reveal_type(ebook.pk)  # revealed: UUID
+    ebook.pk = ebook.book_id
+    ebook.pk = ebook.book  # error: [invalid-assignment]
     ebook.id  # error: [missing-attribute]
 
     reveal_type(review.book)  # revealed: Book
@@ -810,6 +861,128 @@ def _(book: Book, ebook: EbookByIsbn, review: ReviewByIsbn):
     reveal_type(review.book)  # revealed: Book
     reveal_type(review.book_id)  # revealed: str
     reveal_type(review.pk)  # revealed: str
+
+# Here, `to_field="book"` names a relation that is itself the primary key of `Ebook`. Django stores
+# the UUID from `ebook.book_id`, just as it would if we omitted `to_field`.
+class EbookReview(models.Model):
+    ebook = models.ForeignKey(Ebook, to_field="book", on_delete=models.CASCADE, primary_key=True)
+
+def _(review: EbookReview):
+    reveal_type(review.ebook)  # revealed: Ebook
+    reveal_type(review.ebook_id)  # revealed: UUID
+    reveal_type(review.pk)  # revealed: UUID
+```
+
+### Primary keys under multi-table inheritance
+
+A child model's own `primary_key=True` field is its primary key, even when its parent has one of
+another type:
+
+```py
+import uuid
+from django.db import models
+
+class Document(models.Model):
+    reference = models.UUIDField(primary_key=True, default=uuid.uuid4)
+
+class Page(Document):
+    number = models.IntegerField(primary_key=True)
+
+def _(page: Page):
+    reveal_type(page.pk)  # revealed: int
+    page.pk = 8
+    page.pk = uuid.uuid4()  # error: [invalid-assignment]
+```
+
+Without one, Django makes the link to the first parent the primary key. The link holds the parent's
+primary key, and `pk` is written through it whether the model declares the link or Django adds it:
+
+```py
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    place = models.OneToOneField(Place, on_delete=models.CASCADE, parent_link=True, primary_key=True)
+
+class Bistro(Place):
+    pass
+
+class Diner(Place, Document):
+    pass
+
+def _(restaurant: Restaurant, bistro: Bistro, diner: Diner):
+    reveal_type(restaurant.pk)  # revealed: int
+    reveal_type(bistro.pk)  # revealed: int
+    reveal_type(diner.pk)  # revealed: int
+
+    # the link's column takes what `Place`'s automatic key takes
+    restaurant.pk = "1"
+    bistro.pk = "1"
+    restaurant.pk = 1.5  # error: [invalid-assignment]
+    bistro.pk = 1.5  # error: [invalid-assignment]
+```
+
+### Primary keys of abstract models
+
+An abstract model that declares a primary key has `pk` as its concrete subclasses do. The key a
+field copied from an abstract parent declares outranks that of a concrete parent:
+
+```py
+import uuid
+from django.db import models
+
+class Keyed(models.Model):
+    uid = models.UUIDField(primary_key=True, default=uuid.uuid4)
+
+    class Meta:
+        abstract = True
+
+class Document(models.Model):
+    reference = models.CharField(max_length=10, primary_key=True)
+
+class Note(Keyed, Document):
+    pass
+
+reveal_type(Keyed.pk)  # revealed: property
+
+def _(keyed: Keyed, note: Note):
+    reveal_type(keyed.pk)  # revealed: UUID
+    keyed.pk = 1  # error: [invalid-assignment]
+    reveal_type(note.pk)  # revealed: UUID
+```
+
+Django gives an abstract model no automatic key, so one that declares none keeps the stubs' `pk`:
+
+```py
+class Named(models.Model):
+    name = models.CharField(max_length=10)
+
+    class Meta:
+        abstract = True
+
+def _(named: Named):
+    reveal_type(named.pk)  # revealed: Any
+```
+
+### Primary keys of proxy models
+
+A proxy model has the primary key of the model it stands for:
+
+```py
+from django.db import models
+
+class Base(models.Model):
+    pass
+
+class Numbered(Base):
+    number = models.IntegerField(primary_key=True)
+
+class NumberedProxy(Numbered):
+    class Meta:
+        proxy = True
+
+def _(proxy: NumberedProxy):
+    reveal_type(proxy.pk)  # revealed: int
 ```
 
 ## Foreign key IDs
@@ -5538,4 +5711,50 @@ class Book(models.Model):
 
 # error: [unresolved-reference] "Name `published` used when not defined"
 Book.objects.filter(published.__class__ == 1)
+```
+
+## Completions for generated members
+
+Completions on a model and its instances include the attributes and methods Django generates,
+including those inherited from a base model.
+
+```py
+from django.db import models
+from ty_extensions import static_assert
+from ty_extensions._internal import has_member
+
+class Author(models.Model):
+    name = models.CharField(primary_key=True)
+
+class Article(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    status = models.CharField(name="state", choices=[("D", "Draft")])
+    published = models.DateField()
+    reviewed = models.DateField(null=True)
+
+class NewsArticle(Article):
+    pass
+
+def _(article: NewsArticle):
+    static_assert(has_member(article, "id"))
+    static_assert(has_member(article, "pk"))
+    static_assert(has_member(article, "author_id"))
+    static_assert(has_member(article, "get_state_display"))
+    static_assert(has_member(article, "get_next_by_published"))
+    static_assert(has_member(article, "get_previous_by_published"))
+
+    static_assert(has_member(Article, "get_state_display"))
+    static_assert(has_member(NewsArticle, "author_id"))
+
+    # The display method uses the explicit field name `state`.
+    static_assert(not has_member(article, "get_status_display"))
+
+    # Nullable date fields have no navigation methods.
+    static_assert(not has_member(article, "get_next_by_reviewed"))
+
+    # `published` is a date field, so it has no foreign key ID.
+    static_assert(not has_member(article, "published_id"))
+
+    # `Author` declares its own primary key, so Django doesn't add an automatic `id`.
+    static_assert(not has_member(Author, "id"))
 ```

@@ -96,3 +96,11 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 [[profile.ci.overrides]]
 filter = 'package(by_transforms) & (test(/subsumed_lowerings::(every_type_in_|a_copied_part_of_|a_shadowed_name_in_a_polyfilled_generic_is_left)/) | test(=a_copied_operand_is_the_operand_written))'
 slow-timeout = { period = "60s", terminate-after = 15 }
+
+# an mdtest failure is a github annotation in the linux job, which sets
+# `MDTEST_GITHUB_ANNOTATIONS_FORMAT`, so it is printed once rather than again at the end. this
+# lives in `ci` rather than a profile inheriting it, because an inheriting profile doesn't
+# inherit `ci`'s overrides, and would run the linux job without the timeouts above
+[[profile.ci.overrides]]
+filter = 'binary(mdtest)'
+failure-output = "immediate"

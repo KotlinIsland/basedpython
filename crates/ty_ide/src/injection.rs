@@ -170,7 +170,7 @@ pub fn injections<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Injections {
     let model = SemanticModel::new(db, file);
     let source = source_text(db, file.file(db));
 
-    let markers = comment_markers(&module, source.as_str());
+    let markers = comment_markers(db, &module, source.as_str());
 
     let mut finder = InjectionFinder {
         db,
@@ -207,9 +207,13 @@ pub fn injections<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Injections {
 }
 
 /// Every `# language=<id>` comment in the file, as (comment range, language).
-fn comment_markers(module: &ParsedModuleRef, source: &str) -> Vec<(TextRange, String)> {
+fn comment_markers(
+    db: &dyn Db,
+    module: &ParsedModuleRef,
+    source: &str,
+) -> Vec<(TextRange, String)> {
     module
-        .tokens()
+        .tokens(db)
         .iter()
         .filter(|token| token.kind() == TokenKind::Comment)
         .filter_map(|token| {

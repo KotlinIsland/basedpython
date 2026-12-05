@@ -237,6 +237,14 @@ fn declares_match_type<'db>(db: &'db dyn Db, definition: Definition<'db>) -> boo
 
 #[salsa::tracked]
 impl<'db> PEP695TypeAliasType<'db> {
+    /// The alias at its declaration, without specialization or pending materialization.
+    pub(super) fn unspecialized(self, db: &'db dyn Db) -> Self {
+        if self.specialization(db).is_none() && self.materialization_kind(db).is_none() {
+            return self;
+        }
+        Self::new(db, self.name(db), self.definition(db), None, None)
+    }
+
     /// The RHS type of a PEP-695 style type alias with specialization applied.
     ///
     /// basedpython: for a match type there is no single RHS — the value is the body of the
@@ -724,14 +732,11 @@ impl<'db> TypeAliasType<'db> {
     /// Returns the alias without an applied specialization or pending materialization.
     pub(super) fn unspecialized(self, db: &'db dyn Db) -> Self {
         match self {
-            TypeAliasType::PEP695(alias) => TypeAliasType::PEP695(PEP695TypeAliasType::new(
-                db,
-                alias.name(db),
-                alias.definition(db),
-                None,
-                None,
-            )),
+            TypeAliasType::PEP695(alias) => TypeAliasType::PEP695(alias.unspecialized(db)),
             TypeAliasType::ManualPEP695(alias) => {
+                if alias.specialization(db).is_none() && alias.materialization_kind(db).is_none() {
+                    return self;
+                }
                 TypeAliasType::ManualPEP695(ManualPEP695TypeAliasType::new(
                     db,
                     alias.name(db),
@@ -820,7 +825,8 @@ impl<'db> TypeAliasType<'db> {
     ) -> Type<'db> {
         let ty = Type::TypeAlias(self);
         match type_mapping {
-            TypeMapping::ApplyRecursiveSubstitution(_) => {
+            TypeMapping::ApplyRecursiveSubstitution(_)
+            | TypeMapping::WidenRecursiveInference(_) => {
                 Type::TypeAlias(self.map_stored_specialization(db, type_mapping, visitor))
             }
             TypeMapping::ApplySpecialization(ApplySpecialization::Single(
@@ -911,7 +917,7 @@ impl<'db> TypeAliasType<'db> {
     }
 
     /// Rewrite stored arguments without evaluating the alias's definition or defaults.
-    fn map_stored_specialization(
+    pub(super) fn map_stored_specialization(
         self,
         db: &'db dyn Db,
         mapping: &TypeMapping<'_, 'db>,
@@ -1046,15 +1052,9 @@ impl<'db> QualifiedTypeAliasName<'db> {
     /// Returns the components of the qualified name of this type alias, excluding the alias itself.
     ///
     /// For example, calling this method on a type alias `D` inside a class `C` in module `a.b`
-    /// would return `["a", "b", "C"]`.
+    /// would return `["a.b", "C"]`.
     pub(crate) fn components_excluding_self(&self) -> Vec<String> {
-        let definition = self.definition;
-        let file = definition.program_file(self.db);
-        let file_scope_id = definition.file_scope(self.db);
-
-        // Type aliases are defined directly in their enclosing scope (no body scope like classes),
-        // so we don't skip any ancestor scopes.
-        qualified_name_components_from_scope(self.db, file, file_scope_id, 0)
+        qualified_name_components_from_scope(self.db, self.definition.scope_id(self.db))
     }
 }
 

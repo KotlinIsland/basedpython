@@ -244,7 +244,8 @@ pub enum LintSource {
     Imports,
     Noqa,
     Filesystem,
-    /// A TOML config file, either `pyproject.toml`, `ruff.toml`, or `.ruff.toml`.
+    /// A TOML config file, either `pyproject.toml`, `ruff.toml`, or `.ruff.toml`, or TOML
+    /// configuration embedded in inline script metadata.
     Toml,
 }
 
@@ -366,10 +367,10 @@ impl Rule {
             | Rule::TooFewSpacesBeforeInlineComment
             | Rule::UnexpectedIndentation
             | Rule::UnexpectedIndentationComment
-            | Rule::UnexpectedSpacesAroundKeywordParameterEquals
+            | Rule::UnexpectedSpacesAroundArgumentOrParameterEquals
             | Rule::WhitespaceAfterOpenBracket
             | Rule::WhitespaceBeforeCloseBracket
-            | Rule::WhitespaceBeforeParameters
+            | Rule::WhitespaceBeforeOpenBracket
             | Rule::WhitespaceBeforePunctuation => LintSource::LogicalLines,
             _ => LintSource::Ast,
         }

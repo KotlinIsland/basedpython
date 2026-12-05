@@ -685,6 +685,27 @@ fn benchmark_optional_str_enum_comparison(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[optional_str_enum_comparison]", &code);
 }
 
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5206>.
+///
+/// Calling `.lower()` prevents ty from ruling out aliases. Building a union of
+/// exclusions for `text` used to require comparing every pair of enum members.
+fn benchmark_str_enum_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("from enum import StrEnum\n\nclass Code(StrEnum):\n");
+    for index in 0..256 {
+        writeln!(code, "    M{index} = 'M{index}'.lower()").ok();
+    }
+    code.push_str(
+        "
+def unmatched(code: Code, text: str) -> str | None:
+    if code == text:
+        return None
+    return text
+",
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[str_enum_exclusions]", &code);
+}
+
 /// Ensure explicit enum-literal unions are compared as value sets, not member pairs.
 fn benchmark_enum_literal_union_comparison(criterion: &mut Criterion) {
     const NUM_ENUM_MEMBERS: usize = 256;
@@ -1114,6 +1135,21 @@ fn benchmark_many_protocol_members_mismatch(criterion: &mut Criterion) {
     });
 }
 
+/// Literal-key groups should skip generic default inference for unrelated keys.
+fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
+    let mut code =
+        "from typing import Literal, TypedDict\n\nclass Fields(TypedDict, total=False):\n"
+            .to_string();
+    for i in 0..200 {
+        writeln!(code, "    a{i}: Literal[{i}]\n    b{i}: Literal[{i}]").ok();
+    }
+    code.push_str("\ndef check(data: Fields):\n");
+    for i in 0..200 {
+        writeln!(code, "    data.get(\"a{i}\", None)").ok();
+    }
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
+}
+
 /// Regression benchmarks for ty#4269: recursive protocol inference and assignment diagnostics.
 ///
 /// Explicit receiver annotations can repeatedly expand inherited recursive protocol members
@@ -1216,6 +1252,147 @@ fn benchmark_nested_generic_constructor_arguments(criterion: &mut Criterion) {
             criterion,
             &format!("ty_micro[nested_generic_constructor_arguments{suffix}]"),
             &code,
+        );
+    }
+
+    // Keep the attribute unannotated. An explicit `: object` lets the solver prefer the expected
+    // type in nested calls, which can mask repeated growth of the type arguments of A and B.
+    let attr = "
+            class Example:
+                tree = object()
+
+                def update(self):
+                    self.tree";
+
+    for (suffix, field, target) in [
+        ("inferred_attribute", "", attr),
+        // Adding a writable `value` makes `Tree` invariant in `T`.
+        ("inferred_attribute_invariant", "value: T", attr),
+        ("annotated", "", "tree: Tree[A[Any] | int | None]"),
+        ("annotated_any", "", "tree: Tree[A[Any] | Any | int | None]"),
+    ] {
+        let code = format!(
+            r#"
+            from typing import Any
+
+            class Tree[T]:
+                {field}
+                def __init__(self, *xs: "T | Tree[T]"): ...
+
+            class A[T](Tree[T]): ...
+            class B[T](Tree[T]): ...
+
+            {target} = Tree(Tree(Tree(A(), B()), None), None)
+        "#
+        );
+        benchmark_micro_case(
+            criterion,
+            &format!("ty_micro[nested_generic_constructor_arguments_{suffix}]"),
+            &code,
+        );
+    }
+
+    // A inherits the constructor. A and B forward T, specialize K differently, and
+    // introduce a type parameter that doesn't occur in Tree.
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[nested_generic_constructor_arguments_inferred_attribute_inherited]",
+        &format!(
+            r#"
+            class Tree[T, K]:
+                def __init__(self, *xs: "T | Tree[T, K]"): ...
+
+            class A[T, Tag](Tree[T, int]): ...
+            class B[T, Tag](Tree[T, bool]): ...
+
+            {attr} = Tree(Tree(A(A(), B()), None), None)
+        "#
+        ),
+    );
+
+    // In Bokeh's Either constructor, the literal union comes from a fixed sibling.
+    // Solving again without the nested call is expensive even though no hint can grow.
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[nested_generic_constructor_arguments_literal_union]",
+        r#"
+        from typing import Literal
+
+        class Property[G]:
+            get: G
+
+        class Either[G, S]:
+            values: tuple[G, S]
+
+            def __init__[A, B](self: "Either[A | B, A | B]", x: type[Property[A]], y: Property[B]): ...
+
+        type Marker = Literal[
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"
+        ]
+        MarkerType = Property[Marker]
+        Either(MarkerType, Property[str]())
+        "#,
+    );
+}
+
+/// Each additional argument allows more inference passes. Using the whole list as
+/// context for its own elements can add a layer of `list` on every pass.
+fn benchmark_generic_list_arguments(criterion: &mut Criterion) {
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[generic_intersection_arguments]",
+        "
+        from ty_extensions import Intersection
+
+        def first[T](*xs: Intersection[T, list[T]]) -> T:
+            return xs[0]
+
+        first([], [], [], [], [], [], [], [], [], [])
+        ",
+    );
+
+    // The union is inside the tuple, so the argument can't be restricted to list[T].
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[tuple_with_ambiguous_list_arguments]",
+        "
+        def f[T](*xs: tuple[T | list[T]]) -> None: ...
+
+        f(([1],), ([1],), ([1],), ([1],), ([1],), ([1],), ([1],), ([1],), ([1],))
+        ",
+    );
+
+    // Even when the tuple arguments don't get the combined hint, a list[T]
+    // sibling can pass it back to them on the next inference pass.
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[tuple_with_ambiguous_list_arguments_and_sibling]",
+        r#"
+        def f[T](out: list[T], *xs: tuple[T | list[T]]) -> T:
+            return out[0]
+
+        f([], ([1],), (["s"],), ([],), ([],), ([],), ([],), ([],), ([],), ([],), ([],))
+        "#,
+    );
+
+    // The typed lists can't both match list[T] with the same T. Even a
+    // nonempty literal can pass a growing hint to its siblings.
+    for (suffix, value) in [
+        ("", "[]"),
+        ("_nested", "[[1]]"),
+        ("_conditional", "[[1]] if flag else 0"),
+    ] {
+        benchmark_micro_case(
+            criterion,
+            &format!("ty_micro[conflicting_list_arguments{suffix}]"),
+            &format!(
+                "
+                def f[T](*xs: T | list[T]) -> None: ...
+
+                def _(a: list[int], b: list[str], flag: bool):
+                    f(a, b, {value}, {value}, {value}, {value}, {value}, {value})
+                "
+            ),
         );
     }
 }
@@ -1818,6 +1995,23 @@ fn benchmark_typed_dict_get_large_literal_union(criterion: &mut Criterion) {
     );
 }
 
+/// A union with no `TypedDict` members needs no speculative passes over the nested list.
+fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
+    let mut code = String::new();
+    for i in 0..100 {
+        writeln!(
+            code,
+            "row_{i}: None | int | str | dict[str, list[int]] = {{'items': [1, 2, 3]}}"
+        )
+        .unwrap();
+    }
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[dict_literal_union_context_plain]",
+        &code,
+    );
+}
+
 fn benchmark_typed_dict_union_assignability(criterion: &mut Criterion) {
     let variants = |name: &str, count| {
         (0..count)
@@ -1940,6 +2134,22 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
         "ty_micro[generic_union_type_form_256]",
         &type_form,
     );
+
+    // Looking up one inherited method binds the same function to each subclass. Building
+    // the union of bound methods should avoid caching a comparison for every receiver pair.
+    let mut methods = String::from("class Base:\n    def link(self) -> None: ...\n");
+    for index in 0..NUM_CLASSES {
+        writeln!(methods, "class C{index}(Base): ...").ok();
+    }
+    let instances = (0..NUM_CLASSES)
+        .map(|index| format!("C{index}()"))
+        .join(", ");
+    writeln!(
+        methods,
+        "def lookup():\n    for item in [{instances}]:\n        _ = item.link"
+    )
+    .ok();
+    benchmark_micro_case(criterion, "ty_micro[inherited_method_union_256]", &methods);
 
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
@@ -2105,6 +2315,39 @@ fn benchmark_class_or_pattern_captures(criterion: &mut Criterion) {
         benchmark_micro_case(
             criterion,
             &format!("ty_micro[class_or_pattern_captures_{num_classes}]"),
+            &code,
+        );
+    }
+}
+
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5187>.
+///
+/// Each class can have a subclass that implements `Mapping`. Computing what reaches the
+/// second case used to negate a union of intersections, one per class, at exponential cost.
+fn benchmark_mapping_class_pattern_fallthrough(criterion: &mut Criterion) {
+    for num_classes in [8, 12] {
+        let classes = (0..num_classes)
+            .map(|i| format!("class C{i}: ..."))
+            .join("\n");
+        let members = (0..num_classes).map(|i| format!("C{i}")).join(", ");
+        let code = format!(
+            "from collections.abc import Mapping
+from typing import Union
+
+{classes}
+
+def f(subject: Union[{members}]) -> None:
+    match subject:
+        case Mapping():
+            pass
+        case C0():
+            pass
+"
+        );
+
+        benchmark_micro_case(
+            criterion,
+            &format!("ty_micro[mapping_class_pattern_fallthrough_{num_classes}]"),
             &code,
         );
     }
@@ -2382,6 +2625,39 @@ fn benchmark_int_match_fallthrough(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[int_match_fallthrough]", &code);
 }
 
+/// Each returning case introduces a new subscript place. Retaining the flow snapshot
+/// from every exit would keep quadratically many place states alive until the merge.
+fn benchmark_returning_match_cases(criterion: &mut Criterion) {
+    let mut code =
+        String::from("def dispatch(op: str, payload: dict[str, int]) -> int:\n    match op:\n");
+    for i in 0..1000 {
+        writeln!(
+            code,
+            "        case 'event_{i}': return payload['field_{i}']"
+        )
+        .unwrap();
+    }
+    code.push_str("        case _: return 0\n");
+
+    benchmark_micro_case(criterion, "ty_micro[returning_match_cases]", &code);
+}
+
+/// Exercise the same growing place table in an `if`/`elif` dispatch chain.
+fn benchmark_returning_elif_clauses(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(op: str, payload: dict[str, int]) -> int:\n");
+    for i in 0..1000 {
+        let keyword = if i == 0 { "if" } else { "elif" };
+        writeln!(
+            code,
+            "    {keyword} op == 'event_{i}': return payload['field_{i}']"
+        )
+        .unwrap();
+    }
+    code.push_str("    else: return 0\n");
+
+    benchmark_micro_case(criterion, "ty_micro[returning_elif_clauses]", &code);
+}
+
 /// Benchmarks guarded `match` fallthrough over a gradual literal subject.
 ///
 /// This generates a large version of this Python shape:
@@ -2410,6 +2686,21 @@ fn benchmark_literal_match_fallthrough_guarded_any(criterion: &mut Criterion) {
         "ty_micro[literal_match_fallthrough_guarded_any]",
         &literal_match_fallthrough_code(true),
     );
+}
+
+/// Regression benchmark for <https://github.com/astral-sh/ty/issues/5224>.
+///
+/// Each `elif` reads `value` with all preceding literals excluded. Storing a separate copy
+/// of those exclusions for each comparison takes quadratic space even when every branch returns.
+fn benchmark_str_equality_fallthrough(criterion: &mut Criterion) {
+    let mut code = String::from("def decode(value: str) -> int:\n");
+    for i in 0..512 {
+        let keyword = if i == 0 { "if" } else { "elif" };
+        writeln!(code, "    {keyword} value == 'S{i}': return {i}").ok();
+    }
+    code.push_str("    return -1\n");
+
+    benchmark_micro_case(criterion, "ty_micro[str_equality_fallthrough]", &code);
 }
 
 /// Benchmarks guarded fallthrough through many equality checks.
@@ -3321,6 +3612,7 @@ criterion_group!(
     benchmark_many_enum_members,
     benchmark_narrowed_str_enum_comparison,
     benchmark_optional_str_enum_comparison,
+    benchmark_str_enum_exclusions,
     benchmark_enum_literal_union_comparison,
     benchmark_repeated_str_enum_comparisons,
     benchmark_cross_str_enum_comparison,
@@ -3328,8 +3620,10 @@ criterion_group!(
     benchmark_string_literal_union_comparison,
     benchmark_many_enum_members_2,
     benchmark_many_protocol_members_mismatch,
+    benchmark_typed_dict_get_many_groups,
     benchmark_inherited_recursive_protocol,
     benchmark_nested_generic_constructor_arguments,
+    benchmark_generic_list_arguments,
     benchmark_nested_recursive_protocol_receiver,
     benchmark_materialized_recursive_protocol_overload,
     benchmark_materialized_recursive_protocol_subtyping,
@@ -3344,6 +3638,7 @@ criterion_group!(
     benchmark_paramspec_bounded_overloads,
     benchmark_vararg_parameter_type_accumulation,
     benchmark_typed_dict_get_large_literal_union,
+    benchmark_dict_literal_union_context,
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,
@@ -3351,10 +3646,14 @@ criterion_group!(
     benchmark_literal_union_aliases,
     benchmark_large_union_narrowing,
     benchmark_class_or_pattern_captures,
+    benchmark_mapping_class_pattern_fallthrough,
     benchmark_large_isinstance_narrowing,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
+    benchmark_returning_match_cases,
+    benchmark_returning_elif_clauses,
     benchmark_literal_match_fallthrough_guarded_any,
+    benchmark_str_equality_fallthrough,
     benchmark_literal_equality_fallthrough_guarded_any,
     benchmark_enum_union_equality,
     benchmark_disjoint_membership_exclusions,

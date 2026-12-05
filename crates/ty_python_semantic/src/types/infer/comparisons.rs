@@ -6,8 +6,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::RefCell;
 
-use crate::ProgramEnvironment;
-use crate::types::call::{CallArguments, CallDunderError};
+use crate::types::call::{
+    CallArguments, CallDunderError, RichComparison, RichComparisonNotAccepted,
+};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
 use crate::types::cyclic::CycleDetector;
@@ -25,6 +26,7 @@ use crate::types::{
     LiteralValueTypeKind, MemberLookupPolicy, PropertyInstanceType, Type, TypeContext,
     TypeTransformer, TypeVarBoundOrConstraints, UnionBuilder, UnionType,
 };
+use crate::{Program, ProgramEnvironment};
 use ty_python_core::Truthiness;
 
 impl<'db> Type<'db> {
@@ -645,7 +647,7 @@ type BinaryComparisonVisitor<'db> = CycleDetector<
 >;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum RichCompareOperator {
+pub(in crate::types) enum RichCompareOperator {
     Eq,
     Ne,
     Gt,
@@ -668,6 +670,43 @@ impl From<RichCompareOperator> for ast::CmpOp {
 }
 
 impl RichCompareOperator {
+    /// Reuse the result of normal and reflected method dispatch across comparison sites.
+    /// A missing result leaves any operator-specific fallback to the caller.
+    pub(in crate::types) fn try_call<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        left: Type<'db>,
+        right: Type<'db>,
+        policy: MemberLookupPolicy,
+    ) -> Result<RichComparison<'db>, RichComparisonNotAccepted> {
+        #[salsa::tracked(
+            returns(copy),
+            cycle_initial=|_, _, _, _, _, _, _, _| Ok(RichComparison { answer: None, falls_through: true }),
+            heap_size=ruff_memory_usage::heap_size,
+        )]
+        fn call_rich_comparison<'db>(
+            db: &'db dyn Db,
+            program: Program<'db>,
+            left: Type<'db>,
+            op: RichCompareOperator,
+            right: Type<'db>,
+            policy: MemberLookupPolicy,
+        ) -> Result<RichComparison<'db>, RichComparisonNotAccepted> {
+            Type::try_call_rich_comparison_dunder(
+                db,
+                &ProgramEnvironment::from_program(program),
+                left,
+                right,
+                op.dunder(),
+                op.reflect().dunder(),
+                policy,
+            )
+        }
+
+        call_rich_comparison(db, env.program(db), left, self, right, policy)
+    }
+
     #[must_use]
     const fn dunder(self) -> &'static str {
         match self {
@@ -801,31 +840,23 @@ pub(crate) fn deferred_comparison<'db>(
         return Some(folded);
     }
 
-    Type::try_call_rich_comparison_dunder(
-        db,
-        env,
-        left,
-        right,
-        rich.dunder(),
-        rich.reflect().dunder(),
-        MemberLookupPolicy::default(),
-    )
-    .ok()
-    .and_then(|comparison| {
-        // with every method able to hand the operand back, `==` and `!=` may answer by identity
-        let fallback = match (comparison.falls_through, rich) {
-            (false, _) => None,
-            (true, RichCompareOperator::Eq | RichCompareOperator::Ne) => {
-                Some(KnownClass::Bool.to_instance(db, env))
-            }
-            (true, _) => return None,
-        };
-        Some(UnionType::from_elements(
-            db,
-            env,
-            comparison.answer.into_iter().chain(fallback),
-        ))
-    })
+    rich.try_call(db, env, left, right, MemberLookupPolicy::default())
+        .ok()
+        .and_then(|comparison| {
+            // with every method able to hand the operand back, `==` and `!=` may answer by identity
+            let fallback = match (comparison.falls_through, rich) {
+                (false, _) => None,
+                (true, RichCompareOperator::Eq | RichCompareOperator::Ne) => {
+                    Some(KnownClass::Bool.to_instance(db, env))
+                }
+                (true, _) => return None,
+            };
+            Some(UnionType::from_elements(
+                db,
+                env,
+                comparison.answer.into_iter().chain(fallback),
+            ))
+        })
 }
 
 /// Fold a rich comparison of two literal operands to a `Literal[bool]`, mirroring the
@@ -1467,10 +1498,11 @@ fn infer_binary_type_comparison_inner<'db>(
             Type::KnownInstance(KnownInstanceType::ConstraintSet(right)),
         ) => {
             let constraints = ConstraintSetBuilder::new();
-            let left = constraints.load(db, env, left.constraints(db));
-            let right = constraints.load(db, env, right.constraints(db));
+            let build = constraints.unlimited();
+            let left = build.load(db, env, left.constraints(db));
+            let right = build.load(db, env, right.constraints(db));
             let equivalent =
-                left.iff(db, &constraints, right)
+                left.iff(db, build, right)
                     .is_always_satisfied(db, env, TypeVarSet::All);
             match op {
                 NonIdentityOperator::Rich(RichCompareOperator::Eq) => {
@@ -1724,45 +1756,37 @@ fn infer_rich_comparison<'db>(
 ) -> Result<Type<'db>, UnsupportedComparisonError<'db>> {
     let db = context.db();
     let env = &context.program_environment();
-    Type::try_call_rich_comparison_dunder(
-        db,
-        env,
-        left,
-        right,
-        op.dunder(),
-        op.reflect().dunder(),
-        policy,
-    )
-    .ok()
-    .and_then(|comparison| {
-        if !comparison.falls_through {
-            return comparison.answer;
-        }
-        // When no appropriate method returns any value other than NotImplemented,
-        // the `==` and `!=` operators will fall back to `is` and `is not`, respectively.
-        // refer to `<https://docs.python.org/3/reference/datamodel.html#object.__eq__>`
-        if matches!(op, RichCompareOperator::Eq | RichCompareOperator::Ne)
+    op.try_call(db, env, left, right, policy)
+        .ok()
+        .and_then(|comparison| {
+            if !comparison.falls_through {
+                return comparison.answer;
+            }
+            // When no appropriate method returns any value other than NotImplemented,
+            // the `==` and `!=` operators will fall back to `is` and `is not`, respectively.
+            // refer to `<https://docs.python.org/3/reference/datamodel.html#object.__eq__>`
+            if matches!(op, RichCompareOperator::Eq | RichCompareOperator::Ne)
             // This branch implements specific behavior of the `__eq__` and `__ne__` methods
             // on `object`, so it does not apply if we skip looking up attributes on `object`.
             && !policy.mro_no_object_fallback()
-        {
-            Some(UnionType::from_elements(
-                db,
-                env,
-                comparison
-                    .answer
-                    .into_iter()
-                    .chain([KnownClass::Bool.to_instance(db, env)]),
-            ))
-        } else {
-            None
-        }
-    })
-    .ok_or_else(|| UnsupportedComparisonError {
-        op: op.into(),
-        left_ty: left,
-        right_ty: right,
-    })
+            {
+                Some(UnionType::from_elements(
+                    db,
+                    env,
+                    comparison
+                        .answer
+                        .into_iter()
+                        .chain([KnownClass::Bool.to_instance(db, env)]),
+                ))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| UnsupportedComparisonError {
+            op: op.into(),
+            left_ty: left,
+            right_ty: right,
+        })
 }
 
 /// Performs a membership test (`in` and `not in`) between two instances and returns the resulting type, or `None` if the test is unsupported.

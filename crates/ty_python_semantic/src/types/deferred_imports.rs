@@ -87,7 +87,7 @@ pub(crate) fn deferrable_from_imports<'db>(
     // every definition the module scope makes, by the place it makes it of. a deletion is
     // a `del`, whose target is a name node the read walk below finds, or the end of an
     // `except … as` clause, which bound the name first
-    let use_def = index.use_def_map(global);
+    let use_def = index.use_def_map(db, global);
     let mut definitions: FxHashMap<ScopedPlaceId, Vec<Definition<'db>>> = FxHashMap::default();
     for (_, definition, _) in use_def.definitions_with_usage() {
         definitions
@@ -102,7 +102,7 @@ pub(crate) fn deferrable_from_imports<'db>(
         let sole = global_table.symbol_id(&bound).is_some_and(|symbol| {
             let place = ScopedPlaceId::Symbol(symbol);
             index
-                .try_definitions(AnyNodeRef::from(alias))
+                .try_definitions(db, AnyNodeRef::from(alias))
                 .is_some_and(|own| {
                     own.len() == 1
                         && definitions

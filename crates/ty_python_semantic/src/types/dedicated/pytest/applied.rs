@@ -484,7 +484,7 @@ impl<'db> Applications<'_, 'db> {
             ast::Expr::Starred(starred) => self.target_definition(&starred.value),
             target => self
                 .index
-                .try_definitions(AnyNodeRef::from(target))
+                .try_definitions(self.db, AnyNodeRef::from(target))
                 .and_then(|definitions| definitions.first().copied()),
         }
     }
@@ -696,7 +696,7 @@ impl<'ast> Visitor<'ast> for Applications<'_, '_> {
                 }
                 let Some(definition) = self
                     .index
-                    .try_definitions(AnyNodeRef::from(statement))
+                    .try_definitions(self.db, AnyNodeRef::from(statement))
                     .and_then(|definitions| definitions.first().copied())
                 else {
                     return;

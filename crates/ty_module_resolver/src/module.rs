@@ -335,6 +335,8 @@ pub enum KnownModule {
     DjangoDbModelsManager,
     #[strum(serialize = "django.db.models.query")]
     DjangoDbModelsQuery,
+    #[strum(serialize = "factory.base")]
+    FactoryBase,
     #[strum(serialize = "pydantic.config")]
     PydanticConfig,
     #[strum(serialize = "pydantic.fields")]
@@ -433,6 +435,7 @@ impl KnownModule {
             }
             Self::DjangoDbModelsManager => "django.db.models.manager",
             Self::DjangoDbModelsQuery => "django.db.models.query",
+            Self::FactoryBase => "factory.base",
             Self::PydanticConfig => "pydantic.config",
             Self::PydanticFields => "pydantic.fields",
             Self::PydanticFunctionalValidators => "pydantic.functional_validators",
@@ -506,6 +509,7 @@ impl KnownModule {
             | Self::DjangoDbModelsFieldsRelatedDescriptors
             | Self::DjangoDbModelsManager
             | Self::DjangoDbModelsQuery
+            | Self::FactoryBase
             | Self::PydanticConfig
             | Self::PydanticFields
             | Self::PydanticFunctionalValidators

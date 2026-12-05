@@ -75,7 +75,7 @@ mod tests {
         let unsatisfiable = [
             Rule::ImplicitNamespacePackage,
             Rule::MissingCopyrightNotice,
-            Rule::DocstringMissingReturns,
+            Rule::MissingDocstringReturnsSection,
             Rule::Assert,
             Rule::IncorrectBlankLineBeforeClassDocstring,
         ];

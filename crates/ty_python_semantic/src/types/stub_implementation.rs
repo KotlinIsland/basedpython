@@ -175,7 +175,7 @@ impl<'db> RuntimeReader<'db> {
     fn visible(self, db: &'db dyn Db) -> Vec<BindingContext<'db>> {
         let index = semantic_index(db, self.scope.program_file(db));
         let mut visible: Vec<BindingContext<'db>> =
-            enclosing_binding_contexts(index, self.scope.file_scope_id(db)).collect();
+            enclosing_binding_contexts(db, index, self.scope.file_scope_id(db)).collect();
         if let Some(function) = self.function {
             visible.push(function.into());
         }

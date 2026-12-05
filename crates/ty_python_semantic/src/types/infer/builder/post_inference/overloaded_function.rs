@@ -74,7 +74,7 @@ pub(crate) fn check_overloaded_function<'db>(
     }
 
     let scope_id = context.scope().file_scope_id(db);
-    let use_def = index.use_def_map(scope_id);
+    let use_def = index.use_def_map(db, scope_id);
     let symbol = place.as_symbol().unwrap();
 
     let function =
@@ -189,7 +189,7 @@ fn accounts_for_every_declaration<'db>(
         return false;
     };
     index
-        .use_def_map(scope)
+        .use_def_map(db, scope)
         .reachable_symbol_declarations(symbol)
         .all(|declaration| match declaration.declaration {
             DefinitionState::Defined(declaration) => function.contains_definition(db, declaration),
@@ -277,7 +277,7 @@ fn check_overload_set<'db>(
         } else if let NodeWithScopeKind::Class(class_node_ref) = scope
             && let Some(class) = original_class_type(
                 db,
-                index.expect_single_definition(class_node_ref.node(context.module())),
+                index.expect_single_definition(db, class_node_ref.node(context.module())),
             )
         {
             if class.is_protocol(db)

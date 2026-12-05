@@ -158,7 +158,7 @@ fn reflected_method_priority<'db>(
 }
 
 /// The outcome of dispatching a rich comparison whose methods take their operands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct RichComparison<'db> {
     /// What the methods that may answer return, `None` when none can.
     pub(crate) answer: Option<Type<'db>>,
@@ -169,7 +169,7 @@ pub(crate) struct RichComparison<'db> {
 
 /// A rich comparison method takes the other operand but doesn't accept it. Python calls it
 /// anyway, so nothing falls back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct RichComparisonNotAccepted;
 
 impl<'db> Type<'db> {
@@ -465,8 +465,8 @@ impl<'db> CallError<'db> {
     /// is no useful binding: basedpython's implementation conversions read the
     /// matched parameter types out of a call whose argument the checker accepted
     /// only because a witness converts it.
-    pub(crate) fn into_bindings(self) -> Box<Bindings<'db>> {
-        self.1
+    pub(crate) fn into_bindings(self) -> Bindings<'db> {
+        *self.1
     }
 
     pub(crate) fn return_type(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {

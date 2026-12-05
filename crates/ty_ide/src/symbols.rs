@@ -612,8 +612,7 @@ impl<'db> Imports<'db> {
         name: &ModuleName,
     ) -> Option<&'db FlatSymbols> {
         let module_kind = self.module_names.get(name.as_str())?;
-        let importing_file =
-            ImportingFile::File(program_file.file(db), program_file.resolver_environment(db));
+        let importing_file = program_file.as_importing_file(db);
         let module_name = match module_kind {
             ImportModuleKind::Definitive(name) | ImportModuleKind::Possible(name) => {
                 name.to_module_name(db, importing_file)?
@@ -951,10 +950,7 @@ impl<'db> SymbolVisitor<'db> {
             AstImport::Import(_) => ImportedFrom::import(alias, import_kind),
             AstImport::ImportFrom(ast) => ImportedFrom::import_from(
                 self.db,
-                ImportingFile::File(
-                    self.file.file(self.db),
-                    self.file.resolver_environment(self.db),
-                ),
+                self.file.as_importing_file(self.db),
                 ast,
                 import_kind,
             ),
@@ -1122,10 +1118,7 @@ impl<'db> SymbolVisitor<'db> {
             .iter()
             .find(|alias| &alias.name == "*")
             .map(Ranged::range);
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         self.symbols
             .extend(symbols.symbols.iter().filter_map(|symbol| {
                 // If there's no `__all__`, then names with an underscore
@@ -1186,10 +1179,7 @@ impl<'db> SymbolVisitor<'db> {
         &self,
         import_from: &ast::StmtImportFrom,
     ) -> Option<&'db FlatSymbols> {
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         let module_name =
             ModuleName::from_import_statement(self.db, importing_file, import_from).ok()?;
         let module = resolve_module(self.db, importing_file, &module_name)?;

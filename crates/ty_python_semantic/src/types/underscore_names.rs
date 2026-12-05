@@ -292,7 +292,7 @@ fn mro_spelling<'db>(
     let mut spelling = Spelling::Undeclared;
     for base in mro {
         let ancestor = match base {
-            ClassBase::Class(class) => match class.static_class_literal(db) {
+            ClassBase::Class(class) => match class.static_class_literal_and_specialization(db) {
                 Some((literal, _)) => literal,
                 None => return Spelling::Dictated,
             },
@@ -389,7 +389,7 @@ fn underscore_members<'db>(
     let index = semantic_index(db, class_scope.program_file(db));
     for method_scope in attribute_scopes(db, class_scope) {
         let method_places = index.place_table(method_scope);
-        let method_use_def = index.use_def_map(method_scope);
+        let method_use_def = index.use_def_map(db, method_scope);
         for member in method_places.members() {
             let Some(name) = member.as_instance_attribute() else {
                 continue;

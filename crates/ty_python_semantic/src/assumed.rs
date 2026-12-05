@@ -142,7 +142,7 @@ fn enum_member<'db>(
     let enum_class = resolved_class(db, env, class)?
         .as_class_literal()?
         .into_enum_class(db)?;
-    if !enum_class.member_names(db).any(|name| name == member) {
+    if !enum_class.member_names(db).contains(member) {
         return None;
     }
     Some(Type::enum_literal(EnumLiteralType::new(
@@ -233,7 +233,7 @@ pub(crate) fn seeds<'db>(
     let env = ProgramEnvironment::from_scope(scope);
     let index = semantic_index(db, file);
     let table = index.place_table(file_scope);
-    let use_def = index.use_def_map(file_scope);
+    let use_def = index.use_def_map(db, file_scope);
 
     for observation in observations {
         let Some(place_id) = place_id_of(table, &observation.name) else {

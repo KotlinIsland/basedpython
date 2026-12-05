@@ -1341,7 +1341,7 @@ fn inlay_hints_inner(
         file,
         importer,
         source.as_str(),
-        ast.tokens(),
+        ast.tokens(db),
         range,
         settings,
     );
@@ -10621,10 +10621,10 @@ Source with applied edits:
         my_func(x="hello")
         ---------------------------------------------
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing_extensions.byi:LL:9
+          --> stdlib/typing.byi:LL:5
            |
-        LL |         LiteralString,
-           |         ^^^^^^^^^^^^^
+        LL |     LiteralString: _SpecialForm
+           |     ^^^^^^^^^^^^^
         info: Source
           --> main2.py:LL:9
            |
@@ -16683,10 +16683,10 @@ def each(fn: (int) -> None) -> None:
 
         ---------------------------------------------
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing_extensions.byi:LL:9
+          --> stdlib/typing.byi:LL:5
            |
-        LL |         TypeIs,
-           |         ^^^^^^
+        LL |     TypeIs: _SpecialForm
+           |     ^^^^^^
         info: Source
           --> main2.py:LL:26
            |
@@ -16705,10 +16705,10 @@ def each(fn: (int) -> None) -> None:
            |                                 ^^^
 
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing_extensions.byi:LL:9
+          --> stdlib/typing.byi:LL:5
            |
-        LL |         TypeIs,
-           |         ^^^^^^
+        LL |     TypeIs: _SpecialForm
+           |     ^^^^^^
         info: Source
           --> main2.py:LL:37
            |
@@ -16727,10 +16727,10 @@ def each(fn: (int) -> None) -> None:
            |                                            ^^^
 
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing_extensions.byi:LL:9
+          --> stdlib/typing.byi:LL:5
            |
-        LL |         TypeIs,
-           |         ^^^^^^
+        LL |     TypeIs: _SpecialForm
+           |     ^^^^^^
         info: Source
           --> main2.py:LL:31
            |
@@ -16749,10 +16749,10 @@ def each(fn: (int) -> None) -> None:
            |                                      ^^^
 
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing_extensions.byi:LL:9
+          --> stdlib/typing.byi:LL:5
            |
-        LL |         TypeIs,
-           |         ^^^^^^
+        LL |     TypeIs: _SpecialForm
+           |     ^^^^^^
         info: Source
           --> main2.py:LL:35
            |
@@ -16774,7 +16774,7 @@ def each(fn: (int) -> None) -> None:
         info[inlay-hint-edit]: Inlay hint edits
         --> main.py:1:1
            |
-        1  + from typing_extensions import TypeIs
+        1  + from typing import TypeIs
         2  +
         3  |
         --------------------------------------------------------------------------------

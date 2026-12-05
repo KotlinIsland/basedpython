@@ -212,7 +212,7 @@ fn indirect_completions<'db>(
     let mut functions = FunctionCollector::default();
     functions.visit_body(module.suite());
     for function in functions.functions {
-        let definition = index.expect_single_definition(function);
+        let definition = index.expect_single_definition(db, function);
         for decorator in &function.decorator_list {
             let Some(marker) = parametrize_marker(db, &env, definition, decorator) else {
                 continue;

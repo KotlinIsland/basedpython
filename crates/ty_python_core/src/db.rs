@@ -8,7 +8,8 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
-    /// Returns `true` if the file should be checked.
+    /// Whether indexing and type inference should collect diagnostics for this file.
+    /// An editor can collect diagnostics for closed files and report them when opened.
     fn should_check_file(&self, file: File) -> bool;
 
     /// basedpython: whether `file` is source of the project, whichever files of it a run was

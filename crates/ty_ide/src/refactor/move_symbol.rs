@@ -318,7 +318,7 @@ pub fn move_symbol(
     let target_text = ruff_db::source::source_text(db, target);
     let target_text = target_text.as_str();
     let target_end = TextSize::of(target_text);
-    let stylist = Stylist::from_tokens(target_parsed.tokens(), target_text);
+    let stylist = Stylist::from_tokens(target_parsed.tokens(db), target_text);
     let importer = import_order::importer(db, target_file, &target_parsed);
     let members = MembersInScope::empty(target_end);
     let mut actions: Vec<ImportAction> = Vec::new();
@@ -831,7 +831,7 @@ pub(super) fn loads(statement: &Stmt) -> Vec<&ast::ExprName> {
 /// a name of the module's own that a `global` in a scope inside `range` assigns
 fn global_written_by(db: &dyn Db, index: &SemanticIndex<'_>, range: TextRange) -> Option<String> {
     index
-        .use_def_map(FileScopeId::global())
+        .use_def_map(db, FileScopeId::global())
         .definitions_with_usage()
         .find_map(|(_, definition, _)| match definition.kind(db) {
             DefinitionKind::NestedBindings(nested) => nested
@@ -1241,7 +1241,7 @@ fn rewrite_references(
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let text = source_text(db, file.file(db));
     let text = text.as_str();
-    let stylist = Stylist::from_tokens(parsed.tokens(), text);
+    let stylist = Stylist::from_tokens(parsed.tokens(db), text);
     let importer = import_order::importer(db, file, &parsed);
     let model = SemanticModel::new(db, file);
     let importing_file = ImportingFile::File(file.file(db), file.resolver_environment(db));
@@ -1287,7 +1287,7 @@ fn rewrite_references(
                     continue;
                 };
                 if from.names.len() == 1 {
-                    if let Some(module_range) = from_module_range(&parsed, from) {
+                    if let Some(module_range) = from_module_range(db, &parsed, from) {
                         moved.edits.push(FileEdit {
                             file: file_id,
                             edit: Edit::range_replacement(target_module.to_string(), module_range),
@@ -1323,7 +1323,7 @@ fn rewrite_references(
                             }
                             None => format!("from {target_module} import {name}"),
                         };
-                        let tokens = parsed.tokens();
+                        let tokens = parsed.tokens(db);
                         let starts_line = tokens.before(from.start()).last().is_none_or(|token| {
                             matches!(
                                 token.kind(),
@@ -1424,8 +1424,12 @@ fn rewrite_references(
 
 /// the range of the module a `from` import names, its leading dots included: from the token
 /// after `from` to the end of the module's name, or of its dots when it has none
-fn from_module_range(parsed: &ParsedModuleRef, from: &ast::StmtImportFrom) -> Option<TextRange> {
-    let mut tokens = parsed.tokens().in_range(from.range()).iter();
+fn from_module_range(
+    db: &dyn Db,
+    parsed: &ParsedModuleRef,
+    from: &ast::StmtImportFrom,
+) -> Option<TextRange> {
+    let mut tokens = parsed.tokens(db).in_range(from.range()).iter();
     let keyword = tokens.next()?;
     if keyword.kind() != TokenKind::From {
         return None;

@@ -32,7 +32,7 @@ use colored::Colorize;
 use crossbeam::channel as crossbeam_channel;
 use rayon::ThreadPoolBuilder;
 use ruff_command_line::TerminalColor;
-use ruff_db::cancellation::{Canceled, CancellationToken, CancellationTokenSource};
+use ruff_db::cancellation::{CancellationToken, CancellationTokenSource};
 use ruff_db::diagnostic::{
     Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, UnifiedFile,
 };
@@ -48,17 +48,20 @@ use ty_project::api_lock::{api_lock_target, read_api_lock};
 use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::Options;
 use ty_project::metadata::options::EnvironmentOptions;
+use ty_project::metadata::options::ProjectManager;
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::settings::TerminalSettings;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::watch::ProjectWatcher;
 use ty_project::{
-    ChangeResult, CollectReporter, Db, Project, ScriptEnvironmentAvailability, UseUv,
-    UvSyncProgress, watch,
+    ChangeResult, CollectReporter, Db, ProgressReporter, Project, ScriptEnvironmentAvailability,
+    UseUv, UvSyncProgress, watch,
 };
 use ty_project::{ProjectDatabase, ProjectMetadata, ProjectReloadResult};
 use ty_python_semantic::api_lockfile::{ApiLockTarget, FORMAT_VERSION, format_version};
-use ty_python_semantic::{fix_all_diagnostics, suppress_all_diagnostics};
+use ty_python_semantic::{
+    FixAllResult, FixProgress, fix_all_diagnostics, suppress_all_diagnostics,
+};
 use ty_static::EnvVars;
 
 use crate::args::{CheckCommand, Command, ExplainCommand};
@@ -518,14 +521,12 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
             ProjectMetadata::from_config_file(config_file.clone(), &project_path, &system)?
         }
         None => ProjectMetadata::discover(&project_path, &system)?,
-    }
-    .with_uv_workspace_discovery(use_uv.is_some_and(UseUv::workspace_discovery_enabled));
+    };
 
     let no_server = args.no_server;
     let env_options = Options::from_uv_mode(use_uv.map(RangedValue::cli));
     project_metadata.set_override_options(env_options.combine(args.into_options()));
-    if project_metadata.uv_workspace_discovery_enabled()
-        && let [path] = check_paths.as_slice()
+    if let [path] = check_paths.as_slice()
         && system.is_file(path)
         && system
             .read_to_string(path)
@@ -533,7 +534,7 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
     {
         // A single PEP 723 script uses its own uv environment, even with an explicit ty
         // configuration file. The other explicit paths still discover workspace metadata.
-        project_metadata = project_metadata.with_uv_workspace_discovery(false);
+        project_metadata.override_project_manager(RangedValue::cli(ProjectManager::None));
     }
 
     by_stage::project::read_surrounding_configuration(
@@ -587,20 +588,25 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         });
     }
 
-    // Disabling LRU only assumes that the database is short-lived; unlike freezing below, it does
-    // not require immutable inputs.
+    // Eviction can be disabled for a short-lived database even if its inputs
+    // can still change.
     if !watch {
-        ruff_db::disable_lru(&mut db);
+        ruff_db::disable_eviction(&mut db);
     }
 
     // The CLI never opens files, so this is safe even where the freeze below isn't
     db.freeze_open_files();
 
     // A one-shot check never mutates these heavily read inputs, so freezing them avoids recording
-    // unnecessary Salsa dependencies. Watch mode updates inputs incrementally, fix modes apply
+    // unnecessary Salsa dependencies. Baseline updates write the output only after checking and
+    // never feed it back to the database. Watch mode updates inputs incrementally, fix modes apply
     // source-text overrides, and memory reports measure the database without this optimization, so
     // they must keep the inputs mutable.
-    if !watch && matches!(mode, MainLoopMode::Check) && memory_report.is_none() {
+    let freeze_inputs = match mode {
+        MainLoopMode::Check | MainLoopMode::UpdateBaseline => !watch && memory_report.is_none(),
+        MainLoopMode::Fix(_) => false,
+    };
+    if freeze_inputs {
         db.freeze();
     }
 
@@ -616,24 +622,10 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         }
     })?;
 
-    let exit_status = main_loop.run(&mut db, watch)?;
-    tracing::debug!("Exiting main loop");
-
-    let mut stdout = printer.stream_for_requested_summary().lock();
-    match memory_report.as_deref() {
-        Some("short") => write!(stdout, "{}", db.salsa_memory_dump().display_short())?,
-        Some("full") => write!(stdout, "{}", db.salsa_memory_dump().display_full())?,
-        Some("json") => writeln!(stdout, "{}", db.salsa_memory_dump().to_json())?,
-        Some(other) => {
-            tracing::warn!(
-                "Unknown value for `TY_MEMORY_REPORT`: `{other}`. \
-                Valid values are `short`, `full`, and `json`."
-            );
-        }
-        None => {}
-    }
-
+    let result = main_loop.run_and_report(&mut db, watch, memory_report.as_deref());
+    // Skip dropping cached queries even if the reader closed stdout early.
     db.forget_storage_on_exit();
+    let exit_status = result?;
 
     if matches!(exit_status, ExitStatus::Interrupted) {
         return Ok(ExitStatus::Interrupted);
@@ -737,17 +729,64 @@ impl MainLoop {
         tracing::debug!("Starting watch mode");
         let sender = self.sender.clone();
         let watcher = watch::directory_watcher(move |event| {
-            sender.send(MainLoopMessage::ApplyChanges(event)).unwrap();
+            // A final batch of file changes can arrive after Ctrl+C has closed the receiver.
+            if sender.send(MainLoopMessage::ApplyChanges(event)).is_err() {
+                tracing::debug!("Ignoring file changes after the main loop exited");
+            }
         })?;
 
         self.watcher = Some(ProjectWatcher::new(watcher, db));
         Ok(())
     }
 
+    fn run_and_report(
+        self,
+        db: &mut ProjectDatabase,
+        watch: bool,
+        memory_report: Option<&str>,
+    ) -> Result<ExitStatus> {
+        let printer = self.printer;
+        let exit_status = self.run(db, watch)?;
+        tracing::debug!("Exiting main loop");
+
+        let mut stdout = printer.stream_for_requested_summary().lock();
+        match memory_report {
+            Some("short") => write!(stdout, "{}", db.salsa_memory_dump().display_short())?,
+            Some("full") => write!(stdout, "{}", db.salsa_memory_dump().display_full())?,
+            Some("json") => writeln!(stdout, "{}", db.salsa_memory_dump().to_json())?,
+            Some(other) => {
+                tracing::warn!(
+                    "Unknown value for `TY_MEMORY_REPORT`: `{other}`. \
+                    Valid values are `short`, `full`, and `json`."
+                );
+            }
+            None => {}
+        }
+
+        Ok(exit_status)
+    }
+
     fn run(mut self, db: &mut ProjectDatabase, watch: bool) -> Result<ExitStatus> {
         tracing::debug!("Starting main loop");
 
         let mut revision = 0u64;
+
+        // In fix mode, both the initial check and the check after fixing send
+        // `CheckCompleted`. The handler uses `recheck` to tell them apart.
+        //
+        // - With `None`, run the fix loop on the diagnostics. If it attempts
+        //   any edits, save the fix errors in `recheck` and queue another check.
+        // - With `Some`, skip the fix loop and print the updated diagnostics
+        //   along with the saved errors.
+        //
+        // A file or environment change resets `recheck` to `None` so the next
+        // check can find fixes for the new revision.
+        let mut recheck: Option<Recheck> = None;
+
+        // A change can cancel the recheck, but the fixes already written to disk
+        // still count. Reset this count only after printing the summary.
+        let mut fixed = 0;
+
         let uv_sync_wakeups = db.uv_environments().sync_wakeups();
         let (check_sender, check_receiver) = crossbeam_channel::bounded(1);
 
@@ -777,39 +816,34 @@ impl MainLoop {
                         tracing::debug!("Deferring check until uv synchronization completes");
                         continue;
                     }
+
                     self.sync_progress = None;
                     let db = db.clone();
                     let sender = self.sender.clone();
-                    let progress = self.progress.clone();
                     let mode = self.mode;
+
+                    // Keep the errors in case a uv wakeup restarts this check without changes.
+                    let (message, errors) = match &recheck {
+                        Some(recheck) => ("Rechecking", recheck.errors.clone()),
+                        None => ("Checking", Vec::new()),
+                    };
+                    let progress = ProgressBar::new(self.progress.clone(), message);
 
                     // Spawn a new task that checks the project. This needs to be done in a separate thread
                     // to prevent blocking the main loop here.
                     rayon::spawn(move || {
-                        match salsa::Cancelled::catch(|| {
-                            let mut reporter = IndicatifReporter::new(progress);
-                            db.check_with_reporter(&mut reporter);
-                            let diagnostics = reporter.into_sorted_diagnostics(&db);
-                            match mode {
-                                MainLoopMode::Check => {
-                                    by_stage::emit::with_helper_name_clashes(&db, diagnostics)
-                                }
-                                // nothing fixes these, and neither an ignore comment nor a
-                                // baseline silences one
-                                MainLoopMode::Fix(_) | MainLoopMode::UpdateBaseline => diagnostics,
-                            }
-                        }) {
+                        match check_project(db, progress, errors, mode) {
                             Ok(result) => {
                                 // Send the result back to the main loop for printing.
-                                sender
-                                    .send(MainLoopMessage::CheckCompleted { result, revision })
-                                    .unwrap();
+                                let _ = sender
+                                    .send(MainLoopMessage::CheckCompleted { result, revision });
                             }
                             Err(cancelled) => {
                                 tracing::debug!("Check has been cancelled: {cancelled:?}");
                             }
                         }
                     });
+
                     tracing::debug!("Waiting for next main loop message.");
                     continue;
                 }
@@ -817,6 +851,11 @@ impl MainLoop {
                     result,
                     revision: check_revision,
                 } => {
+                    if self.cancellation_token.is_cancelled() {
+                        // The Ctrl+C handler also sends Exit.
+                        continue;
+                    }
+
                     if check_revision != revision {
                         tracing::debug!(
                             "Discarding check result for outdated revision: \
@@ -834,74 +873,89 @@ impl MainLoop {
                         retain_visible_diagnostics(&mut result);
                     }
 
-                    let result = match self.mode {
+                    let diagnostics = match self.mode {
                         MainLoopMode::Check => {
                             // TODO: We should have an official flag to silence workspace diagnostics.
                             if std::env::var("TY_MEMORY_REPORT").as_deref() == Ok("json") {
                                 return Ok(ExitStatus::Success);
                             }
 
-                            self.write_diagnostics(db, &result, None)?;
+                            self.write_diagnostics(db, &result, 0)?;
 
-                            if self.cancellation_token.is_cancelled() {
-                                Err(Canceled)
-                            } else {
-                                Ok(result)
-                            }
+                            result
                         }
                         MainLoopMode::Fix(mode) => {
-                            // both of these rewrite a file through its python tokens, so a
-                            // diagnostic on a file that is not python is reported unchanged
-                            // rather than fixed
-                            let (result, other_language) = split_other_language(db, result);
+                            // If `recheck` is `Some`, the fix loop has already run. Skip straight
+                            // to reporting so a failed fix doesn't trigger an endless retry loop.
+                            if let Some(recheck) = recheck.take() {
+                                tracing::debug!(
+                                    target: "ty::fix",
+                                    "Applying fixes and rechecking took {:.3}s",
+                                    recheck.start.elapsed().as_secs_f64(),
+                                );
+                            } else {
+                                // both of these rewrite a file through its python tokens, so a
+                                // diagnostic on a file that is not python is reported unchanged
+                                // rather than fixed
+                                let (fixable, other_language) = split_other_language(db, result);
 
-                            let result = match mode {
-                                FixMode::AddIgnore => {
-                                    suppress_all_diagnostics(db, result, &self.cancellation_token)
-                                }
-                                FixMode::ApplyFixes => fix_all_diagnostics(
-                                    db,
-                                    result,
-                                    Applicability::Safe,
-                                    &self.cancellation_token,
-                                ),
-                            };
+                                let progress = ProgressBar::for_fixes(self.progress.clone(), mode);
+                                let fix_progress = progress.as_ref().map(|p| p as &dyn FixProgress);
 
-                            if let Ok(mut result) = result {
-                                result.diagnostics.extend(other_language);
-                                result.diagnostics.sort_by(|left, right| {
-                                    left.rendering_sort_key(db)
-                                        .cmp(&right.rendering_sort_key(db))
-                                });
-                                retain_visible_diagnostics(&mut result.diagnostics);
-                                let fixed_diagnostics = match mode {
-                                    FixMode::AddIgnore => None,
-                                    FixMode::ApplyFixes => Some(result.count),
+                                let start = ruff_db::Instant::now();
+                                let outcome = match mode {
+                                    FixMode::AddIgnore => suppress_all_diagnostics(
+                                        db,
+                                        fixable,
+                                        &self.cancellation_token,
+                                        fix_progress,
+                                    ),
+                                    FixMode::ApplyFixes => fix_all_diagnostics(
+                                        db,
+                                        fixable,
+                                        Applicability::Safe,
+                                        &self.cancellation_token,
+                                        fix_progress,
+                                    ),
                                 };
-                                self.write_diagnostics(db, &result.diagnostics, fixed_diagnostics)?;
 
-                                let terminal_settings = db.project().settings(db).terminal();
-                                let is_human_readable =
-                                    terminal_settings.output_format.is_human_readable();
+                                let Ok(outcome) = outcome else {
+                                    // Fixing was cancelled. Let the main loop handle `Exit`.
+                                    continue;
+                                };
 
-                                if is_human_readable {
-                                    match mode {
-                                        FixMode::AddIgnore => {
-                                            writeln!(
-                                                self.printer.stream_for_failure_summary(),
-                                                "Added {} ignore comment{}",
-                                                result.count,
-                                                if result.count > 1 { "s" } else { "" }
-                                            )?;
-                                        }
-                                        FixMode::ApplyFixes => {}
+                                match outcome {
+                                    FixAllResult::Unchanged(mut diagnostics) => {
+                                        diagnostics.extend(other_language);
+                                        diagnostics.sort_by(|left, right| {
+                                            left.rendering_sort_key(db)
+                                                .cmp(&right.rendering_sort_key(db))
+                                        });
+                                        result = diagnostics;
+                                    }
+                                    FixAllResult::Fixed { count, errors } => {
+                                        // Even diagnostics in unchanged files can point into edited files.
+                                        // Recheck once all edits have been committed or reverted.
+                                        tracing::debug!(
+                                            target: "ty::fix",
+                                            "Applying fixes took {:.3}s. Rechecking project",
+                                            start.elapsed().as_secs_f64(),
+                                        );
+
+                                        fixed += count;
+                                        recheck = Some(Recheck { errors, start });
+
+                                        revision += 1;
+                                        request_check(&check_sender);
+                                        continue;
                                     }
                                 }
-
-                                Ok(result.diagnostics)
-                            } else {
-                                Err(Canceled)
                             }
+
+                            self.write_diagnostics(db, &result, fixed)?;
+                            fixed = 0;
+
+                            result
                         }
                         MainLoopMode::UpdateBaseline => {
                             let settings = db.project().settings(db);
@@ -912,7 +966,7 @@ impl MainLoop {
                             };
                             let result = ty_project::baseline::write(db, baseline_path, result)?;
                             if !result.diagnostics.is_empty() {
-                                self.write_diagnostics(db, &result.diagnostics, None)?;
+                                self.write_diagnostics(db, &result.diagnostics, 0)?;
                             }
 
                             if settings.terminal().output_format.is_human_readable() {
@@ -923,18 +977,17 @@ impl MainLoop {
                                     if count == 1 { "" } else { "s" }
                                 )?;
                             }
-                            Ok(result.diagnostics)
+
+                            result.diagnostics
                         }
                     };
 
-                    let exit_status = match result.as_deref() {
-                        Ok([]) => ExitStatus::Success,
-                        Ok(diagnostics) => {
-                            let terminal_settings = db.project().settings(db).terminal();
-                            exit_status_from_diagnostics(diagnostics, terminal_settings)
-                        }
-                        Err(Canceled) => ExitStatus::Interrupted,
-                    };
+                    if self.cancellation_token.is_cancelled() {
+                        continue;
+                    }
+
+                    let terminal_settings = db.project().settings(db).terminal();
+                    let exit_status = exit_status_from_diagnostics(&diagnostics, terminal_settings);
 
                     if exit_status.is_internal_error() {
                         tracing::warn!(
@@ -954,19 +1007,15 @@ impl MainLoop {
                 MainLoopMessage::PollUvEnvironments => {
                     let environments = db.uv_environments().clone();
                     let changes = environments.poll_sync(db);
+
                     if !changes.is_empty() {
                         revision += 1;
+                        recheck = None;
                     }
-                    if let Some(project_change) = changes.project {
-                        if matches!(
-                            project_change,
-                            ProjectReloadResult::Changed {
-                                files_changed: true,
-                            }
-                        ) {
-                            let scripts = db.project().scripts_to_synchronize(db);
-                            self.synchronize_scripts(db, &scripts);
-                        }
+
+                    if matches!(changes.project, Some(ProjectReloadResult::Changed { .. })) {
+                        let scripts = db.project().scripts_to_synchronize(db);
+                        self.synchronize_scripts(db, &scripts);
                     }
                     if !changes.is_empty()
                         && let Some(watcher) = self.watcher.as_mut()
@@ -978,6 +1027,8 @@ impl MainLoop {
 
                 MainLoopMessage::ApplyChanges(changes) => {
                     revision += 1;
+                    recheck = None;
+
                     // Automatically cancels any pending queries and waits for them to complete.
                     let result = db.apply_changes(&changes);
                     self.synchronize_environments(db, &result)?;
@@ -1008,16 +1059,18 @@ impl MainLoop {
         let sender = self.sender.clone();
         let progress = self.progress.clone();
         rayon::spawn(move || {
-            let reporter = IndicatifReporter::new(progress);
-            reporter.start_indexing();
-            let indexed = salsa::Cancelled::catch(|| db.project().files(&db));
-            // Indicatif skips terminal cleanup while unwinding.
-            drop(reporter);
+            let indexed = {
+                // Indicatif skips terminal cleanup while unwinding.
+                let _progress = ProgressBar::for_indexing(progress);
+                salsa::Cancelled::catch(|| db.project().files(&db))
+            };
+
             if indexed.is_err() {
                 // On Ctrl-C, the main loop is already handling `Exit` and waiting
                 // for this worker to release its database handle.
                 return;
             }
+
             let _ = sender.send(MainLoopMessage::ProjectIndexed);
         });
     }
@@ -1075,12 +1128,12 @@ impl MainLoop {
         &self,
         db: &ProjectDatabase,
         diagnostics: &[Diagnostic],
-        fixed_diagnostics: Option<usize>,
+        fixed: usize,
     ) -> anyhow::Result<()> {
         let terminal_settings = db.project().settings(db).terminal();
         let is_human_readable = terminal_settings.output_format.is_human_readable();
 
-        {
+        if !diagnostics.is_empty() || !is_human_readable {
             let stdout = self.printer.stream_for_details().lock();
 
             // Only render diagnostics if they're going to be displayed, since doing
@@ -1103,13 +1156,32 @@ impl MainLoop {
             }
         }
 
+        let fixed_diagnostics = match self.mode {
+            MainLoopMode::Fix(FixMode::ApplyFixes) => Some(fixed),
+            MainLoopMode::Check
+            | MainLoopMode::Fix(FixMode::AddIgnore)
+            | MainLoopMode::UpdateBaseline => None,
+        };
         write_summary(
             self.printer,
             diagnostics.len(),
             is_human_readable,
             fixed_diagnostics,
             self.cancellation_token.is_cancelled(),
-        )
+        )?;
+
+        if is_human_readable
+            && !self.cancellation_token.is_cancelled()
+            && matches!(self.mode, MainLoopMode::Fix(FixMode::AddIgnore))
+        {
+            writeln!(
+                self.printer.stream_for_failure_summary(),
+                "Added {fixed} ignore comment{}",
+                if fixed > 1 { "s" } else { "" }
+            )?;
+        }
+
+        Ok(())
     }
 }
 
@@ -1166,11 +1238,46 @@ pub(crate) fn write_summary(
     Ok(())
 }
 
+/// Take ownership of `db` and `progress` so both are dropped before the worker
+/// sends `CheckCompleted`. Otherwise, the worker could block on a full channel
+/// while the main loop waits for the worker to drop `db` before applying file changes.
+#[expect(clippy::needless_pass_by_value)]
+fn check_project(
+    db: ProjectDatabase,
+    progress: Option<ProgressBar>,
+    errors: Vec<Diagnostic>,
+    mode: MainLoopMode,
+) -> Result<Vec<Diagnostic>, salsa::Cancelled> {
+    // Clear the progress bar after unwinding, even if the check was cancelled.
+    let bar = progress.as_ref().map(|progress| &progress.bar);
+    salsa::Cancelled::catch(|| {
+        let mut reporter = CheckReporter {
+            bar,
+            collector: CollectReporter::default(),
+        };
+
+        reporter.report_diagnostics(&db, errors);
+        db.check_with_reporter(&mut reporter);
+
+        let diagnostics = reporter.collector.into_sorted(&db);
+        match mode {
+            MainLoopMode::Check => by_stage::emit::with_helper_name_clashes(&db, diagnostics),
+            // nothing fixes these, and neither an ignore comment nor a baseline silences one
+            MainLoopMode::Fix(_) | MainLoopMode::UpdateBaseline => diagnostics,
+        }
+    })
+}
+
 #[derive(Copy, Clone, Debug)]
 enum MainLoopMode {
     Check,
     Fix(FixMode),
     UpdateBaseline,
+}
+
+struct Recheck {
+    errors: Vec<Diagnostic>,
+    start: ruff_db::Instant,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1253,70 +1360,102 @@ pub(crate) fn exit_status_from_summary(
     }
 }
 
-/// A progress reporter for `ty check`.
-struct IndicatifReporter {
-    collector: CollectReporter,
-
+struct ProgressBar {
     /// Show a spinner during indexing and a file count once the number of files to check is known.
     bar: indicatif::ProgressBar,
     multi_progress: indicatif::MultiProgress,
 }
 
-impl IndicatifReporter {
-    fn new(multi_progress: indicatif::MultiProgress) -> Self {
-        Self {
-            bar: multi_progress.add(indicatif::ProgressBar::hidden()),
+impl ProgressBar {
+    fn new(multi_progress: indicatif::MultiProgress, message: &'static str) -> Option<Self> {
+        if multi_progress.is_hidden() {
+            return None;
+        }
+
+        Some(Self {
+            bar: multi_progress.add(indicatif::ProgressBar::new_spinner().with_message(message)),
             multi_progress,
-            collector: CollectReporter::default(),
-        }
+        })
     }
 
-    fn start_indexing(&self) {
-        if self.bar.is_hidden() {
-            return;
-        }
+    fn for_indexing(multi_progress: indicatif::MultiProgress) -> Option<Self> {
+        let progress = Self::new(multi_progress, "Indexing files")?;
+        progress.bar.enable_steady_tick(Duration::from_millis(100));
 
-        self.bar
-            .set_style(indicatif::ProgressStyle::default_spinner());
-        self.bar.set_message("Indexing files");
-        self.bar.enable_steady_tick(Duration::from_millis(100));
+        Some(progress)
     }
 
-    fn into_sorted_diagnostics(mut self, db: &dyn Db) -> Vec<Diagnostic> {
-        std::mem::take(&mut self.collector).into_sorted(db)
+    fn for_fixes(multi_progress: indicatif::MultiProgress, mode: FixMode) -> Option<Self> {
+        let message = match mode {
+            FixMode::AddIgnore => "Adding ignores",
+            FixMode::ApplyFixes => "Fixing",
+        };
+
+        Self::new(multi_progress, message)
     }
 }
 
-impl ty_project::ProgressReporter for IndicatifReporter {
+fn set_file_count(bar: &indicatif::ProgressBar, files: usize) {
+    bar.set_style(
+        indicatif::ProgressStyle::with_template(
+            "{msg:8.dim} {wide_bar:.green/black.dim} {pos}/{len} files",
+        )
+        .unwrap()
+        .progress_chars("--"),
+    );
+    bar.set_length(files as u64);
+    bar.force_draw();
+}
+
+impl FixProgress for ProgressBar {
+    fn start_fixing(&self, files: usize) {
+        set_file_count(&self.bar, files);
+    }
+
+    fn file_finished(&self) {
+        self.bar.inc(1);
+    }
+
+    fn start_writing(&self) {
+        self.bar
+            .set_style(indicatif::ProgressStyle::default_spinner());
+        self.bar.set_message("Writing changes");
+        self.bar.enable_steady_tick(Duration::from_millis(100));
+    }
+}
+
+impl Drop for ProgressBar {
+    fn drop(&mut self) {
+        self.bar.finish_and_clear();
+        self.multi_progress.remove(&self.bar);
+    }
+}
+
+/// A progress reporter for `ty check`.
+struct CheckReporter<'a> {
+    bar: Option<&'a indicatif::ProgressBar>,
+    collector: CollectReporter,
+}
+
+impl ProgressReporter for CheckReporter<'_> {
     fn set_files(&mut self, files: usize) {
         self.collector.set_files(files);
 
-        self.bar.set_length(files as u64);
-        self.bar.set_message("Checking");
-        self.bar.set_style(
-            indicatif::ProgressStyle::with_template(
-                "{msg:8.dim} {wide_bar:.green/dim} {pos}/{len} files",
-            )
-            .unwrap()
-            .progress_chars("--"),
-        );
-        self.bar.force_draw();
+        if let Some(bar) = self.bar {
+            set_file_count(bar, files);
+        }
     }
 
     fn report_checked_file(&self, db: &ProjectDatabase, file: File, diagnostics: &[Diagnostic]) {
         self.collector.report_checked_file(db, file, diagnostics);
-        self.bar.inc(1);
+
+        if let Some(bar) = self.bar {
+            bar.inc(1);
+        }
     }
 
     fn report_diagnostics(&mut self, db: &ProjectDatabase, diagnostics: Vec<Diagnostic>) {
         self.collector.report_diagnostics(db, diagnostics);
-    }
-}
-
-impl Drop for IndicatifReporter {
-    fn drop(&mut self) {
-        self.bar.finish_and_clear();
-        self.multi_progress.remove(&self.bar);
     }
 }
 
@@ -1335,7 +1474,7 @@ impl SyncProgress {
         script_bar.set_message("Syncing");
         script_bar.set_style(
             indicatif::ProgressStyle::with_template(
-                "{msg:8.dim} {wide_bar:.green/dim} {pos}/{len} scripts",
+                "{msg:8.dim} {wide_bar:.green/black.dim} {pos}/{len} scripts",
             )
             .unwrap()
             .progress_chars("--"),

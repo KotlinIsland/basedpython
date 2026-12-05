@@ -40,7 +40,7 @@ fn fixed_python_source(
     linter_settings: &LinterSettings,
     source_type: PySourceType,
 ) -> crate::Result<Option<FixedSource>> {
-    let settings = query.settings();
+    let settings = query.project_settings();
     let document_path = query.virtual_file_path();
     let source_kind = query.make_python_source_kind(source_type);
 
@@ -105,11 +105,11 @@ pub(crate) fn fix_all_text(
         return Ok(None);
     }
 
-    let settings = query.settings();
+    let settings = query.project_settings();
     if is_document_excluded_for_linting(
         &query.virtual_file_path(),
         &settings.file_resolver,
-        linter_settings,
+        &settings.linter,
         query.text_document_language_id(),
     ) {
         return Ok(None);
@@ -128,14 +128,14 @@ pub(crate) fn fix_all(
     linter_settings: &LinterSettings,
     encoding: PositionEncoding,
 ) -> crate::Result<Fixes> {
-    let settings = query.settings();
+    let settings = query.project_settings();
     let document_path = query.virtual_file_path();
 
     // If the document is excluded, return an empty list of fixes.
     if is_document_excluded_for_linting(
         &document_path,
         &settings.file_resolver,
-        linter_settings,
+        &settings.linter,
         query.text_document_language_id(),
     ) {
         return Ok(Fixes::default());
@@ -222,7 +222,7 @@ fn fix_toml(
         document.contents(),
         linter_settings,
         source_type,
-        query.settings().unsafe_fixes,
+        query.project_settings().unsafe_fixes,
     )
     .transformed;
 

@@ -213,7 +213,6 @@ pub fn completion<'db>(
                     expr,
                     &context.cursor,
                     &model,
-                    &parsed,
                     source_type,
                     &source,
                     capabilities,
@@ -1294,7 +1293,7 @@ impl<'m> Context<'m> {
         source: &'m SourceText,
         offset: TextSize,
     ) -> Option<Context<'m>> {
-        let cursor = ContextCursor::new(parsed, source, offset);
+        let cursor = ContextCursor::new(db, parsed, source, offset);
         if cursor.is_in_comment() || cursor.is_in_number_literal() {
             return None;
         }
@@ -1309,11 +1308,9 @@ impl<'m> Context<'m> {
             ContextKind::ParameterName { function, slot }
         } else if cursor.is_in_definition_place() {
             return None;
-        } else if let Some(import) = ImportStatement::detect(
-            db,
-            ImportingFile::File(file.file(db), file.resolver_environment(db)),
-            &cursor,
-        ) {
+        } else if let Some(import) =
+            ImportStatement::detect(db, file.as_importing_file(db), &cursor)
+        {
             ContextKind::Import(import)
         } else {
             let target_token = CompletionTargetTokens::find(&cursor)?;
@@ -1400,6 +1397,8 @@ struct ContextCursor<'m> {
     /// When empty, this is just an empty range at the
     /// position of the cursor.
     range: TextRange,
+    /// All tokens in the module.
+    tokens: &'m Tokens,
     /// The tokens that appear before the cursor.
     tokens_before: &'m [Token],
     /// The covering node based on `parsed` and `range`.
@@ -1439,11 +1438,13 @@ impl RangeEndPosition {
 impl<'m> ContextCursor<'m> {
     /// Returns information about the context of the cursor.
     fn new(
+        db: &dyn Db,
         parsed: &'m ParsedModuleRef,
         source: &'m SourceText,
         offset: TextSize,
     ) -> ContextCursor<'m> {
-        let tokens_before = tokens_start_before(parsed.tokens(), offset);
+        let tokens = parsed.tokens(db);
+        let tokens_before = tokens_start_before(tokens, offset);
         let Some(range) = ContextCursor::find_typed_text_range(tokens_before, offset) else {
             let range = TextRange::empty(offset);
             let covering_node = covering_node(parsed.syntax().into(), range);
@@ -1453,6 +1454,7 @@ impl<'m> ContextCursor<'m> {
                 typed: None,
                 offset,
                 range,
+                tokens,
                 tokens_before,
                 covering_node,
             };
@@ -1471,6 +1473,7 @@ impl<'m> ContextCursor<'m> {
             typed: Some(text),
             offset,
             range,
+            tokens,
             tokens_before,
             covering_node,
         }
@@ -1628,8 +1631,7 @@ impl<'m> ContextCursor<'m> {
     }
 
     fn next_token_is_open_parenthesis(&self) -> bool {
-        self.parsed
-            .tokens()
+        self.tokens
             .at_offset(self.offset)
             .last()
             .is_some_and(|token| token.kind() == TokenKind::Lpar)
@@ -1793,7 +1795,7 @@ impl<'m> ContextCursor<'m> {
             return None;
         }
         // a `/` after the cursor makes the parameter positional-only
-        let tokens = self.parsed.tokens();
+        let tokens = self.tokens;
         let after = &tokens[tokens.partition_point(|token| token.end() <= self.offset)..];
         if after
             .iter()
@@ -1921,15 +1923,13 @@ impl<'m> ContextCursor<'m> {
         parent: AnyNodeRef,
     ) -> impl Iterator<Item = &Token> {
         let right_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .in_range(TextRange::new(range.end(), parent.end()))
             .iter()
             .filter(|token| !token.kind().is_trivia())
             .take_while(|token| token.kind() == TokenKind::Rpar);
         let left_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .before(range.start())
             .iter()
             .rev()
@@ -1987,8 +1987,7 @@ impl<'m> ContextCursor<'m> {
         }
 
         let Some(next) = self
-            .parsed
-            .tokens()
+            .tokens
             .after(self.offset)
             .iter()
             .find(|token| !token.kind().is_trivia())
@@ -2043,8 +2042,7 @@ impl<'m> ContextCursor<'m> {
         if token.kind() == TokenKind::Newline
             || token.end() >= start
             || self
-                .parsed
-                .tokens()
+                .tokens
                 .in_range(TextRange::new(token.end(), start))
                 .iter()
                 .any(|token| !token.kind().is_trivia())
@@ -3110,12 +3108,12 @@ fn is_type_check_only_module<'db>(
     // though the actual module is a third-party package. Since the bundled stub
     // takes precedence during module resolution, look past it to check whether a
     // corresponding runtime module is also available from the project or site-packages.
-    let importing_file = ImportingFile::File(
-        importing_from.file(db),
-        importing_from.resolver_environment(db),
-    );
-    resolve_real_shadowable_module(db, importing_file, &KnownModule::TypingExtensions.name())
-        .is_none()
+    resolve_real_shadowable_module(
+        db,
+        importing_from.as_importing_file(db),
+        &KnownModule::TypingExtensions.name(),
+    )
+    .is_none()
 }
 
 /// An instruction to indicate an ordering preference.
@@ -3931,7 +3929,7 @@ fn add_main_completion(
         return;
     }
 
-    let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
+    let stylist = Stylist::from_tokens(cursor.tokens, source.as_str());
     let indent = stylist.indentation().as_str();
     for (name, prefix, documentation) in [
         (
@@ -4211,7 +4209,7 @@ fn add_dunder_completions(
 
     let importer = import_order::importer(db, file, parsed);
     let members = importer.members_in_scope_at(class.into(), class.start());
-    let stylist = Stylist::from_tokens(parsed.tokens(), cursor.source.as_str());
+    let stylist = Stylist::from_tokens(parsed.tokens(db), cursor.source.as_str());
     let indent = stylist.indentation().as_str();
     let version = file.python_version(db);
     // whether `async` is written before the `def` already
@@ -4322,7 +4320,7 @@ fn add_python_class_completions(
 
     let importer = import_order::importer(completions.db, completions.program_file, parsed);
     let members = importer.members_in_scope_at(node, node.start());
-    let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
+    let stylist = Stylist::from_tokens(cursor.tokens, source.as_str());
     let indent = stylist.indentation().as_str();
     // the class is written with the file's own line endings, as its import is
     let line_ending = stylist.line_ending().as_str();
@@ -4708,7 +4706,6 @@ fn add_postfix_completions<'db>(
     expr: &ast::ExprAttribute,
     cursor: &ContextCursor<'_>,
     model: &SemanticModel<'db>,
-    parsed: &ParsedModuleRef,
     source_type: PySourceType,
     source: &SourceText,
     capabilities: CompletionCapabilities,
@@ -4756,7 +4753,7 @@ fn add_postfix_completions<'db>(
         } else {
             line_indentation(source.as_str(), statement.start())
         };
-        let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
+        let stylist = Stylist::from_tokens(cursor.tokens, source.as_str());
         format!("{own}{}", stylist.indentation().as_str())
     });
 

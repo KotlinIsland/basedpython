@@ -105,6 +105,11 @@ if (foo1 := Foo()).val:
 
 ## Narrowing tagged unions of nominal classes by attribute truthiness
 
+```toml
+[environment]
+python-version = "3.12"
+```
+
 ```py
 from typing import Literal
 
@@ -154,6 +159,19 @@ def truthiness_after_value_guard(response: Success | Failure | None):
     else:
         reveal_type(response)  # revealed: Failure & ~AlwaysFalsy
         reveal_type(response.errors)  # revealed: list[str]
+```
+
+The check distinguishes `Success` from `Failure` inside `Response`. `AmbiguousTag` remains possible
+in both branches.
+
+```py
+type Response = Success | Failure
+
+def _(response: Response | AmbiguousTag):
+    if response.success:
+        reveal_type(response)  # revealed: Success | AmbiguousTag
+    else:
+        reveal_type(response)  # revealed: Failure | AmbiguousTag
 ```
 
 ## Function Literals

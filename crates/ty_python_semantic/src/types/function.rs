@@ -624,7 +624,7 @@ impl<'db> OverloadLiteral<'db> {
         let accessor = body_scope.node(db).expect_function().node(&module);
         let index = semantic_index(db, body_scope.program_file(db));
         let class = index
-            .class_definition_of_method(body_scope.file_scope_id(db))?
+            .class_definition_of_method(db, body_scope.file_scope_id(db))?
             .kind(db)
             .as_class()?
             .node(&module);
@@ -654,7 +654,7 @@ impl<'db> OverloadLiteral<'db> {
             }
             _ => None,
         })?;
-        let definition = index.try_definition(target)?;
+        let definition = index.try_definition(db, target)?;
         let env = ProgramEnvironment::from_scope(body_scope);
         Some(promote_undeclared(db, &env, binding_type(db, definition)))
     }
@@ -745,7 +745,7 @@ impl<'db> OverloadLiteral<'db> {
         }
         let scope = self.definition(db).scope(db);
         let index = semantic_index(db, scope.program_file(db));
-        let use_def = index.use_def_map(scope.file_scope_id(db));
+        let use_def = index.use_def_map(db, scope.file_scope_id(db));
         let Some(symbol_id) = index
             .place_table(scope.file_scope_id(db))
             .symbol_id(self.name(db))
@@ -1098,7 +1098,7 @@ impl<'db> OverloadLiteral<'db> {
         let body_scope = self.body_scope(db);
         let index = semantic_index(db, body_scope.program_file(db));
         let node = function_node_ref(index, body_scope.file_scope_id(db));
-        index.expect_single_definition(node)
+        index.expect_single_definition(db, node)
     }
 
     /// Overload sets ending at different declarations share their earlier links.
@@ -1113,7 +1113,7 @@ impl<'db> OverloadLiteral<'db> {
         let module = parsed_module(db, file.python_file(db)).load(db);
         let index = semantic_index(db, file);
         let node = function_node_ref(index, scope.file_scope_id(db)).node(&module);
-        self.previous_overload(db, index, node, index.expect_single_definition(node))
+        self.previous_overload(db, index, node, index.expect_single_definition(db, node))
     }
 
     /// Find the previous overload using the declaration already available during inference.
@@ -1141,7 +1141,7 @@ impl<'db> OverloadLiteral<'db> {
         {
             return None;
         }
-        let use_def = index.use_def_map(local_scope);
+        let use_def = index.use_def_map(db, local_scope);
         let use_id = node.name.scoped_use_id(db, scope.program_file(db));
 
         let env = ProgramEnvironment::from_scope(scope);
@@ -1330,7 +1330,7 @@ impl<'db> OverloadLiteral<'db> {
                 return false;
             }
 
-            let Some(class_definition) = index.class_definition_of_method(scope) else {
+            let Some(class_definition) = index.class_definition_of_method(db, scope) else {
                 return false;
             };
 
@@ -1361,7 +1361,7 @@ impl<'db> OverloadLiteral<'db> {
         let index = semantic_index(db, program_file);
         let file_scope_id = scope.file_scope_id(db);
         let function_stmt_node = function_node_ref(index, file_scope_id).node(&module);
-        let definition = index.expect_single_definition(function_stmt_node);
+        let definition = index.expect_single_definition(db, function_stmt_node);
         let pep695_ctx = function_stmt_node
             .type_params
             .as_ref()
@@ -1422,7 +1422,7 @@ impl<'db> OverloadLiteral<'db> {
             let class_scope_id = definition.scope(db);
             let class_scope = index.scope(class_scope_id.file_scope_id(db));
             let class_node = class_scope.node().as_class()?;
-            let class_def = index.expect_single_definition(class_node);
+            let class_def = index.expect_single_definition(db, class_node);
             let class_literal = original_class_type(db, class_def)?;
 
             // basedpython: an extension method's `self` is a `Self` bounded by the
@@ -1604,7 +1604,8 @@ impl<'db> OverloadLiteral<'db> {
             // a type variable this method can see is one bound by its class or a scope around
             // that. anything else an inherited type mentions belongs to a base method
             let visible: Vec<BindingContext<'db>> =
-                enclosing_binding_contexts(index, definition.scope(db).file_scope_id(db)).collect();
+                enclosing_binding_contexts(db, index, definition.scope(db).file_scope_id(db))
+                    .collect();
             raw_signature.inherit_unannotated_parameters(
                 db,
                 env,
@@ -2191,7 +2192,7 @@ impl<'db> OverloadLiteral<'db> {
             .scope(definition.scope(db).file_scope_id(db))
             .node()
             .as_class()?;
-        let class = original_class_type(db, index.expect_single_definition(class_node))?;
+        let class = original_class_type(db, index.expect_single_definition(db, class_node))?;
 
         let mut sources = Vec::new();
         for step in
@@ -2229,7 +2230,7 @@ impl<'db> OverloadLiteral<'db> {
         let class_scope_id = definition.scope(db);
         let class_scope = index.scope(class_scope_id.file_scope_id(db));
         let class_node = class_scope.node().as_class()?;
-        let class_def = index.expect_single_definition(class_node);
+        let class_def = index.expect_single_definition(db, class_node);
         let class_literal = original_class_type(db, class_def)?;
 
         let name = self.name(db);
@@ -2294,6 +2295,8 @@ impl<'db> OverloadLiteral<'db> {
 pub struct FunctionLiteral<'db> {
     pub(crate) last_definition: OverloadLiteral<'db>,
     overloaded: bool,
+    last_definition_is_classmethod: bool,
+    last_definition_is_staticmethod: bool,
 }
 
 impl<'db> FunctionLiteral<'db> {
@@ -2304,9 +2307,14 @@ impl<'db> FunctionLiteral<'db> {
         node: &ast::StmtFunctionDef,
         definition: Definition<'db>,
     ) -> Self {
+        let decorators = last_definition.decorators(db);
         Self {
             last_definition,
-            overloaded: last_definition.is_overload(db)
+            last_definition_is_classmethod: decorators.contains(FunctionDecorators::CLASSMETHOD)
+                || is_implicit_classmethod(&node.name),
+            last_definition_is_staticmethod: decorators.contains(FunctionDecorators::STATICMETHOD)
+                || is_implicit_staticmethod(&node.name),
+            overloaded: decorators.contains(FunctionDecorators::OVERLOAD)
                 || last_definition
                     .previous_overload(db, index, node, definition)
                     .is_some(),
@@ -2357,6 +2365,31 @@ impl<'db> FunctionLiteral<'db> {
     fn has_known_decorator(self, db: &'db dyn Db, decorator: FunctionDecorators) -> bool {
         self.iter_overloads_and_implementation(db)
             .any(|overload| overload.decorators(db).contains(decorator))
+    }
+
+    /// Whether every definition is explicitly or implicitly a classmethod.
+    fn is_classmethod(self, db: &'db dyn Db) -> bool {
+        self.last_definition_is_classmethod
+            && (!self.overloaded
+                || self.all_definitions_match(db, |definition| definition.is_classmethod(db)))
+    }
+
+    /// Whether every definition is explicitly or implicitly a staticmethod.
+    fn is_staticmethod(self, db: &'db dyn Db) -> bool {
+        self.last_definition_is_staticmethod
+            && (!self.overloaded
+                || self.all_definitions_match(db, |definition| definition.is_staticmethod(db)))
+    }
+
+    /// Check all overloads and the implementation. During cycle recovery, overload
+    /// discovery can return no definitions, in which case neither decorator applies.
+    fn all_definitions_match(
+        self,
+        db: &'db dyn Db,
+        predicate: impl Fn(OverloadLiteral<'db>) -> bool,
+    ) -> bool {
+        let mut definitions = self.iter_overloads_and_implementation(db);
+        definitions.next().is_some_and(&predicate) && definitions.all(predicate)
     }
 
     /// If the implementation of this function is deprecated, returns the `@warnings.deprecated`.
@@ -3399,22 +3432,15 @@ impl<'db> FunctionType<'db> {
         self.updated_signature(db).is_none() && self.is_reified(db)
     }
 
-    /// Returns true if every definition of this method uses `@classmethod`, or is implicitly a
-    /// classmethod. An inconsistently applied decorator does not affect method binding.
+    /// Whether this function acts as a classmethod after any descriptor override.
     pub(crate) fn is_classmethod(self, db: &'db dyn Db) -> bool {
-        if let Some(kind) = self.descriptor_kind(db) {
-            return kind == CallableTypeKind::ClassMethodLike;
-        }
-        let mut overloads = self.iter_overloads_and_implementation(db);
-        // Overload discovery can return no definitions during cycle recovery.
-        overloads
-            .next()
-            .is_some_and(|overload| overload.is_classmethod(db))
-            && overloads.all(|overload| overload.is_classmethod(db))
+        self.descriptor_kind(db).map_or_else(
+            || self.literal(db).is_classmethod(db),
+            |kind| kind == CallableTypeKind::ClassMethodLike,
+        )
     }
 
-    /// Returns true if every definition of this method uses `@staticmethod`, or is implicitly a
-    /// static method. An inconsistently applied decorator does not affect method binding.
+    /// Whether this function acts as a staticmethod after any descriptor override.
     pub(crate) fn is_staticmethod(self, db: &'db dyn Db) -> bool {
         self.descriptor_kind(db).map_or_else(
             || self.has_staticmethod_declaration(db),
@@ -3425,12 +3451,7 @@ impl<'db> FunctionType<'db> {
     /// Whether this function was declared as a staticmethod, even if descriptor access has
     /// already exposed the ordinary function. Diagnostics can still use its declaration kind.
     pub(super) fn has_staticmethod_declaration(self, db: &'db dyn Db) -> bool {
-        let mut overloads = self.iter_overloads_and_implementation(db);
-        // Overload discovery can return no definitions during cycle recovery.
-        overloads
-            .next()
-            .is_some_and(|overload| overload.is_staticmethod(db))
-            && overloads.all(|overload| overload.is_staticmethod(db))
+        self.literal(db).is_staticmethod(db)
     }
 
     /// Returns true if this function has an implicit `self` or `cls` receiver parameter.
@@ -3691,9 +3712,13 @@ impl<'db> FunctionType<'db> {
 
     /// Return the kind for this function when it is converted into a [`CallableType`].
     pub(crate) fn callable_type_kind(self, db: &'db dyn Db) -> CallableTypeKind {
-        if self.is_classmethod(db) {
+        if let Some(kind) = self.descriptor_kind(db) {
+            return kind;
+        }
+        let literal = self.literal(db);
+        if literal.is_classmethod(db) {
             CallableTypeKind::ClassMethodLike
-        } else if self.is_staticmethod(db) {
+        } else if literal.is_staticmethod(db) {
             CallableTypeKind::StaticMethodLike
         } else {
             CallableTypeKind::FunctionLike
@@ -3701,12 +3726,10 @@ impl<'db> FunctionType<'db> {
     }
 
     pub(super) fn runtime_class(self, db: &'db dyn Db) -> KnownClass {
-        if self.is_classmethod(db) {
-            KnownClass::Classmethod
-        } else if self.is_staticmethod(db) {
-            KnownClass::Staticmethod
-        } else {
-            KnownClass::FunctionType
+        match self.callable_type_kind(db) {
+            CallableTypeKind::ClassMethodLike => KnownClass::Classmethod,
+            CallableTypeKind::StaticMethodLike => KnownClass::Staticmethod,
+            _ => KnownClass::FunctionType,
         }
     }
 
@@ -4092,6 +4115,8 @@ pub enum KnownFunction {
     RevealMro,
     /// `struct.unpack`
     Unpack,
+    /// `struct.unpack_from`
+    UnpackFrom,
     /// `types.new_class`
     NewClass,
 }
@@ -4225,7 +4250,7 @@ impl KnownFunction {
             | Self::RevealMro
             | Self::AllMembers => module.is_ty_extensions_internal(),
             Self::ImportModule => module.is_importlib(),
-            Self::Unpack => {
+            Self::Unpack | Self::UnpackFrom => {
                 matches!(module, KnownModule::Struct)
             }
             Self::NewClass => {
@@ -4405,7 +4430,7 @@ pub(crate) mod tests {
                 KnownFunction::ImportModule => KnownModule::ImportLib,
                 KnownFunction::NamedTuple => KnownModule::Collections,
                 KnownFunction::TotalOrdering => KnownModule::Functools,
-                KnownFunction::Unpack => KnownModule::Struct,
+                KnownFunction::Unpack | KnownFunction::UnpackFrom => KnownModule::Struct,
                 KnownFunction::NewClass => KnownModule::Types,
             };
 

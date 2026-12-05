@@ -309,13 +309,17 @@ pub(crate) fn class_body_member_name<'db>(
             let bound = if lazy {
                 let symbol = index.place_table(class_scope).symbol_id(&reference.id)?;
                 index
-                    .use_def_map(class_scope)
+                    .use_def_map(db, class_scope)
                     .end_of_scope_symbol_bindings(symbol)
                     .any(defined)
             } else {
                 let place = PlaceExpr::try_from_expr(reference)?;
-                match index.enclosing_snapshot(class_scope, PlaceExprRef::from(&place), file_scope)
-                {
+                match index.enclosing_snapshot(
+                    db,
+                    class_scope,
+                    PlaceExprRef::from(&place),
+                    file_scope,
+                ) {
                     EnclosingSnapshotResult::FoundBindings(mut bindings) => bindings.any(defined),
                     EnclosingSnapshotResult::FoundConstraint(_)
                     | EnclosingSnapshotResult::NotFound
@@ -330,7 +334,7 @@ pub(crate) fn class_body_member_name<'db>(
         _ => return None,
     };
     let class_node = index.scope(class_scope).node().as_class()?;
-    let definition = index.expect_single_definition(class_node);
+    let definition = index.expect_single_definition(db, class_node);
     let class = super::infer::original_class_type(db, definition)?.as_static()?;
     let visibility = *class.member_visibilities(db).get(reference.id.as_str())?;
     if reference.ctx.is_load() {
@@ -634,7 +638,7 @@ pub(crate) fn class_member_spellings<'db>(
     name: &str,
 ) -> Option<(String, String)> {
     let index = crate::semantic_index(db, file);
-    let definition = index.expect_single_definition(class);
+    let definition = index.expect_single_definition(db, class);
     let literal = super::infer::original_class_type(db, definition)?.as_static()?;
     let visibility = *literal.member_visibilities(db).get(name)?;
     let in_body =
@@ -837,7 +841,7 @@ pub(crate) fn scope_is_within_class<'db>(
         .ancestor_scopes(scope.file_scope_id(db))
         .filter_map(|(_, ancestor)| ancestor.node().as_class())
         .any(|ancestor| {
-            let definition = index.expect_single_definition(ancestor);
+            let definition = index.expect_single_definition(db, ancestor);
             super::infer::original_class_type(db, definition)
                 .and_then(super::class::ClassLiteral::as_static)
                 == Some(class)
@@ -856,7 +860,7 @@ pub(crate) fn scope_is_within_subclass_of<'db>(
         .ancestor_scopes(scope.file_scope_id(db))
         .filter_map(|(_, ancestor)| ancestor.node().as_class())
         .any(|ancestor| {
-            let definition = index.expect_single_definition(ancestor);
+            let definition = index.expect_single_definition(db, ancestor);
             let Some(literal) = super::infer::original_class_type(db, definition) else {
                 return false;
             };

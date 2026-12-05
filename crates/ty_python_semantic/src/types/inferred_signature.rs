@@ -32,7 +32,7 @@ use ty_python_core::{UseDefMap, semantic_index, use_def_map};
 use crate::Db;
 use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::ProgramEnvironment;
-use crate::types::call::CallArguments;
+use crate::types::call::{CallArguments, CallError};
 use crate::types::callable::CallableType;
 use crate::types::constraints::{ConstraintSetBuilder, max_constructor_and_typevar_depth};
 use crate::types::function::OverloadLiteral;
@@ -89,7 +89,7 @@ pub(crate) fn inferred_return_type<'db>(
         body_scope,
         node,
         file_scope_id.is_generator_function(index),
-        index.use_def_map(file_scope_id),
+        index.use_def_map(db, file_scope_id),
         |expr| inference.expression_type(expr),
     )
 }
@@ -294,7 +294,7 @@ fn parameter_function_definition<'db>(
     let scope = parameter.scope(db);
     let index = semantic_index(db, scope.program_file(db));
     let function = index.scope(scope.file_scope_id(db)).node().as_function()?;
-    Some(index.expect_single_definition(function))
+    Some(index.expect_single_definition(db, function))
 }
 
 /// The type of `parameter`'s default value, which is the [PEP 696] default of the
@@ -574,7 +574,7 @@ pub(crate) fn body_parameter_constraints<'db>(
         .map(|parameter| {
             (
                 parameter.parameter.name.id.clone(),
-                index.expect_single_definition(&parameter.parameter),
+                index.expect_single_definition(db, &parameter.parameter),
             )
         })
         .collect();
@@ -829,7 +829,7 @@ fn asserted_parameter_types<'db>(
             let place_id = place_table.symbol_id(parameter.parameter.name.as_str())?;
             Some((
                 place_id.into(),
-                index.expect_single_definition(&parameter.parameter),
+                index.expect_single_definition(db, &parameter.parameter),
             ))
         })
         .collect();
@@ -2443,7 +2443,7 @@ fn call_parameter_types<'db>(
             TypeContext::default(),
             &[],
         )
-        .unwrap_or_else(|error| *error.into_bindings());
+        .unwrap_or_else(CallError::into_bindings);
     bindings.plain_callee_parameter_types(call_arguments.len())
 }
 

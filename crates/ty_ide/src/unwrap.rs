@@ -54,18 +54,18 @@ pub fn unwrap_options(
     range: TextRange,
 ) -> Result<Vec<UnwrapOption>, String> {
     let parsed = parsed_module(db, file).load(db);
-    if parsed.has_invalid_syntax() {
+    if !parsed.has_valid_syntax() {
         return Err("the file has syntax errors".to_string());
     }
     let source = source_text(db, file.file(db));
-    let stylist = Stylist::from_tokens(parsed.tokens(), source.as_str());
+    let stylist = Stylist::from_tokens(parsed.tokens(db), source.as_str());
     let unwrapper = Unwrapper {
         source: source.as_str(),
         line_ending: stylist.line_ending().as_str(),
-        tokens: parsed.tokens(),
+        tokens: parsed.tokens(db),
         builder: OutlineBuilder {
             source: source.as_str(),
-            tokens: parsed.tokens(),
+            tokens: parsed.tokens(db),
         },
     };
 

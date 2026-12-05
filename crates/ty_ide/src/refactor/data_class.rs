@@ -93,7 +93,7 @@ pub(super) fn plan(
             }
             let Some(keyword) = context
                 .parsed
-                .tokens()
+                .tokens(context.db)
                 .iter()
                 .filter(|token| {
                     token.kind() == TokenKind::Class

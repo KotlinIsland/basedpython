@@ -598,7 +598,7 @@ fn capture_typevar<'db>(
     name: &ast::Identifier,
 ) -> Option<BoundTypeVarInstance<'db>> {
     let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
-    let definition = index.try_definition(name)?;
+    let definition = index.try_definition(db, name)?;
     let Type::KnownInstance(KnownInstanceType::TypeVar(typevar)) = binding_type(db, definition)
     else {
         return None;

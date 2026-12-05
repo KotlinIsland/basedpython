@@ -708,7 +708,7 @@ impl<'db> CalleeResolver<'_, 'db> {
         if !receives {
             return None;
         }
-        index.try_definition(class).map(Resolved::Receiver)
+        index.try_definition(db, class).map(Resolved::Receiver)
     }
 }
 

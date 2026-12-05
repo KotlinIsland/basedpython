@@ -42,8 +42,8 @@ use ruff_python_ast::visitor::source_order::{
     walk_stmt,
 };
 use ruff_python_ast::{
-    self as ast, AnyNodeRef, ArgOrKeyword, BytesLiteral, Expr, InterpolatedStringElement, Stmt,
-    StringLiteral, TypeParam,
+    self as ast, AnyNodeRef, AnyStringFlags, ArgOrKeyword, BytesLiteral, Expr,
+    InterpolatedStringElement, Stmt, StringLiteral, TypeParam,
 };
 use ruff_python_literal::format::FormatSpec;
 use ruff_python_literal::mini_language::FormatSpecComponent;
@@ -193,6 +193,8 @@ bitflags! {
         /// the token lies in code reported as unreachable, where the client asked for every
         /// token there to say so; see [`mark_unreachable_code`]
         const UNREACHABLE = 1 << 9;
+        /// the token is an escape sequence inside a string literal, `\n` in `"a\nb"`
+        const ESCAPE_SEQUENCE = 1 << 10;
     }
 }
 
@@ -218,6 +220,7 @@ impl SemanticTokenModifier {
             "dunder",
             "keywordArgument",
             "unreachable",
+            "escapeSequence",
         ]
     }
 }
@@ -266,7 +269,7 @@ pub fn mark_unreachable_code(
             None => Some(*unreachable),
         });
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
-    let lexed = parsed.tokens();
+    let lexed = parsed.tokens(db);
     for region in regions {
         let first = lexed.partition_point(|token| token.end() <= region.start());
         for token in &lexed[first..] {
@@ -931,6 +934,85 @@ impl<'db> SemanticTokenVisitor<'db> {
         !spans.is_empty()
     }
 
+    fn highlight_string(&mut self, range: TextRange, flags: AnyStringFlags) {
+        if self
+            .range_filter
+            .is_some_and(|filter| range.intersect(filter).is_none())
+        {
+            return;
+        }
+
+        let mut modifiers = SemanticTokenModifier::empty();
+        modifiers.set(SemanticTokenModifier::DOCUMENTATION, self.in_docstring);
+
+        let mut start = range.start();
+        // a string annotation's sub-AST has no source to find escapes in, see `source`
+        if self.source.get(range.to_std_range()).is_some() {
+            for escape in ruff_python_parser::escape_sequence_ranges(self.source, range, flags) {
+                self.add_token(
+                    TextRange::new(start, escape.start()),
+                    SemanticTokenType::String,
+                    modifiers,
+                );
+                self.add_token(
+                    escape,
+                    SemanticTokenType::String,
+                    modifiers | SemanticTokenModifier::ESCAPE_SEQUENCE,
+                );
+                start = escape.end();
+            }
+        }
+
+        self.add_token(
+            TextRange::new(start, range.end()),
+            SemanticTokenType::String,
+            modifiers,
+        );
+    }
+
+    fn visit_interpolated_elements(
+        &mut self,
+        elements: &ast::InterpolatedStringElements,
+        flags: AnyStringFlags,
+    ) {
+        for element in elements {
+            if !self.enter_node(element.into()).is_traverse() {
+                continue;
+            }
+
+            match element {
+                InterpolatedStringElement::Literal(literal) => {
+                    // inside a format spec the literal text is a language of its
+                    // own, worth more than one flat `String` token
+                    if let Some(language) = self.in_format_spec
+                        && self.add_format_spec_tokens(literal, language)
+                    {
+                        continue;
+                    }
+                    self.highlight_string(literal.range(), flags);
+                }
+                InterpolatedStringElement::Interpolation(field) => {
+                    // the format spec's own elements are told apart from the field's
+                    // expression, which is ordinary code even when the field is nested
+                    // inside a spec
+                    let outer = self.in_format_spec.take();
+                    self.visit_expr(&field.expression);
+                    if let Some(spec) = &field.format_spec {
+                        // which language the spec is in is decided by the value's
+                        // `__format__`, so the type has to be asked
+                        let env = &self.model.program_environment();
+                        self.in_format_spec = field
+                            .expression
+                            .inferred_type(self.model)
+                            .and_then(|ty| spec_language(self.model.db(), env, ty));
+                        self.visit_interpolated_elements(&spec.elements, flags);
+                    }
+                    self.in_format_spec = outer;
+                }
+            }
+        }
+    }
+
     fn add_token(
         &mut self,
         ranged: impl Ranged,
@@ -1086,7 +1168,7 @@ impl<'db> SemanticTokenVisitor<'db> {
         let db = self.model.db();
         let index = ty_python_core::semantic_index(db, self.model.program_file());
         let in_function = index
-            .try_definitions(node.into())
+            .try_definitions(db, node.into())
             .and_then(|definitions| definitions.first().copied())
             .is_some_and(|definition| self.is_function_scoped(definition));
         if in_function {
@@ -2662,65 +2744,19 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
         if self.holds_injection(string_literal.content_range()) {
             return;
         }
-        // Emit a semantic token for this string literal part
-        let modifiers = if self.in_docstring {
-            SemanticTokenModifier::DOCUMENTATION
-        } else {
-            SemanticTokenModifier::empty()
-        };
-        self.add_token(string_literal.range(), SemanticTokenType::String, modifiers);
+        self.highlight_string(string_literal.range(), string_literal.flags.into());
     }
 
     fn visit_bytes_literal(&mut self, bytes_literal: &BytesLiteral) {
-        // Emit a semantic token for this bytes literal part
-        self.add_token(
-            bytes_literal.range(),
-            SemanticTokenType::String,
-            SemanticTokenModifier::empty(),
-        );
+        self.highlight_string(bytes_literal.range(), bytes_literal.flags.into());
     }
 
-    fn visit_interpolated_string_element(
-        &mut self,
-        interpolated_string_element: &InterpolatedStringElement,
-    ) {
-        let env = &self.model.program_environment();
-        match interpolated_string_element {
-            InterpolatedStringElement::Literal(literal) => {
-                // inside a format spec the literal text is a language of its
-                // own, worth more than one flat `String` token
-                if let Some(language) = self.in_format_spec
-                    && self.add_format_spec_tokens(literal, language)
-                {
-                    return;
-                }
-                // Emit a String token for literal parts of f-strings/t-strings
-                self.add_token(
-                    literal.range(),
-                    SemanticTokenType::String,
-                    SemanticTokenModifier::empty(),
-                );
-            }
-            InterpolatedStringElement::Interpolation(element) => {
-                // the walk is done by hand so the format spec's own elements
-                // can be told apart from the field's expression, which is
-                // ordinary code even when the field is nested inside a spec
-                let outer = self.in_format_spec.take();
-                self.visit_expr(&element.expression);
-                if let Some(format_spec) = &element.format_spec {
-                    // which language the spec is in is decided by the value's
-                    // `__format__`, so the type has to be asked
-                    self.in_format_spec = element
-                        .expression
-                        .inferred_type(self.model)
-                        .and_then(|ty| spec_language(self.model.db(), env, ty));
-                    for part in &format_spec.elements {
-                        self.visit_interpolated_string_element(part);
-                    }
-                }
-                self.in_format_spec = outer;
-            }
-        }
+    fn visit_f_string(&mut self, string: &ast::FString) {
+        self.visit_interpolated_elements(&string.elements, string.flags.into());
+    }
+
+    fn visit_t_string(&mut self, string: &ast::TString) {
+        self.visit_interpolated_elements(&string.elements, string.flags.into());
     }
 
     /// Visit decorators, handling simple name decorators vs complex expressions
@@ -5978,6 +6014,111 @@ A_1 = 1
     }
 
     #[test]
+    fn string_escapes() {
+        let test = SemanticTokenTest::new(
+            r#"
+"""é\n\t"""
+x = "\\n\"\1234\xff\u1234\U0001F600\N{SNOWMAN}"
+y = b"\x00\u1234" rb"\n"
+z = r"\n" "\q\n"
+"a\
+b"
+"#,
+        );
+
+        assert_snapshot!(test.to_snapshot(&test.highlight_file()), @r#"
+        "\"\"\"é" @ 1..6: String [documentation]
+        "\\n" @ 6..8: String [documentation, escapeSequence]
+        "\\t" @ 8..10: String [documentation, escapeSequence]
+        "\"\"\"" @ 10..13: String [documentation]
+        "x" @ 14..15: Variable [definition]
+        "\"" @ 18..19: String
+        "\\\\" @ 19..21: String [escapeSequence]
+        "n" @ 21..22: String
+        "\\\"" @ 22..24: String [escapeSequence]
+        "\\123" @ 24..28: String [escapeSequence]
+        "4" @ 28..29: String
+        "\\xff" @ 29..33: String [escapeSequence]
+        "\\u1234" @ 33..39: String [escapeSequence]
+        "\\U0001F600" @ 39..49: String [escapeSequence]
+        "\\N{SNOWMAN}" @ 49..60: String [escapeSequence]
+        "\"" @ 60..61: String
+        "y" @ 62..63: Variable [definition]
+        "b\"" @ 66..68: String
+        "\\x00" @ 68..72: String [escapeSequence]
+        "\\u1234\"" @ 72..79: String
+        "rb\"\\n\"" @ 80..86: String
+        "z" @ 87..88: Variable [definition]
+        "r\"\\n\"" @ 91..96: String
+        "\"\\q" @ 97..100: String
+        "\\n" @ 100..102: String [escapeSequence]
+        "\"" @ 102..103: String
+        "\"a" @ 104..106: String [documentation]
+        "\\\n" @ 106..108: String [documentation, escapeSequence]
+        "b\"" @ 108..110: String [documentation]
+        "#);
+    }
+
+    #[test]
+    fn interpolated_string_escapes() {
+        let test = SemanticTokenTest::new(
+            r#"
+x = 3
+f"\n{x:\t>4}"
+t"\n{x}"
+rf"\n{f'\t{x}'}\n"
+"#,
+        );
+
+        assert_snapshot!(test.to_snapshot(&test.highlight_file()), @r#"
+        "x" @ 1..2: Variable [definition]
+        "3" @ 5..6: Number
+        "\\n" @ 9..11: String [escapeSequence]
+        "x" @ 12..13: Variable
+        "\\t" @ 14..16: String [escapeSequence]
+        ">4" @ 16..18: String
+        "\\n" @ 23..25: String [escapeSequence]
+        "x" @ 26..27: Variable
+        "\\n" @ 33..35: String
+        "\\t" @ 38..40: String [escapeSequence]
+        "x" @ 41..42: Variable
+        "\\n" @ 45..47: String
+        "#);
+    }
+
+    #[test]
+    fn malformed_escapes() {
+        let test = SemanticTokenTest::new(
+            r#"x = "\x\n"
+y = "\u1é\t\x"
+z = "\N{unfinished\\n""#,
+        );
+
+        assert_snapshot!(test.to_snapshot(&test.highlight_file()), @r#"
+        "x" @ 0..1: Variable [definition]
+        "\"\\x" @ 4..7: String
+        "\\n" @ 7..9: String [escapeSequence]
+        "\"" @ 9..10: String
+        "y" @ 11..12: Variable [definition]
+        "\"\\u1é" @ 15..21: String
+        "\\t" @ 21..23: String [escapeSequence]
+        "\\x\"" @ 23..26: String
+        "z" @ 27..28: Variable [definition]
+        "\"\\N{unfinished" @ 31..45: String
+        "\\\\" @ 45..47: String [escapeSequence]
+        "n\"" @ 47..49: String
+        "#);
+    }
+
+    #[test]
+    fn range_inside_escape() {
+        let test = SemanticTokenTest::new(r#"x = "é\u0041""#);
+        let tokens = test.highlight_range(TextRange::new(10.into(), 11.into()));
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#""\\u0041" @ 7..13: String [escapeSequence]"#);
+    }
+
+    #[test]
     fn implicitly_concatenated_strings() {
         let test = SemanticTokenTest::new(
             r#"x = "hello" "world"
@@ -8771,6 +8912,12 @@ x = cast(int, "")
                     .contains(SemanticTokenModifier::DOCUMENTATION)
                 {
                     mods.push("documentation");
+                }
+                if token
+                    .modifiers
+                    .contains(SemanticTokenModifier::ESCAPE_SEQUENCE)
+                {
+                    mods.push("escapeSequence");
                 }
                 let modifiers_text = if mods.is_empty() {
                     String::new()

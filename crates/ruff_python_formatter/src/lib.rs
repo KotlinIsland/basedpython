@@ -9,6 +9,7 @@ use tracing::Level;
 pub use range::format_range;
 use ruff_formatter::prelude::*;
 use ruff_formatter::{FormatError, Formatted, PrintError, Printed, SourceCode, format, write};
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::{AnyNodeRef, Mod};
 use ruff_python_parser::{ParseError, ParseOptions, Parsed, parse};
 use ruff_python_trivia::TriviaRanges;
@@ -156,11 +157,12 @@ pub fn format_module_ast<'a>(
     source: &'a str,
     options: PyFormatOptions,
 ) -> FormatResult<Formatted<PyFormatContext<'a>>> {
-    format_node(parsed, trivia, source, options)
+    format_node(parsed.syntax(), parsed.tokens(), trivia, source, options)
 }
 
 fn format_node<'a, N>(
-    parsed: &'a Parsed<N>,
+    syntax: &'a N,
+    tokens: &'a Tokens,
     trivia: &'a TriviaRanges,
     source: &'a str,
     options: PyFormatOptions,
@@ -170,12 +172,12 @@ where
     &'a N: Into<AnyNodeRef<'a>>,
 {
     let source_code = SourceCode::new(source);
-    let comments = Comments::from_ast(parsed.syntax(), source_code, trivia);
+    let comments = Comments::from_ast(syntax, source_code, trivia);
 
-    let context = PyFormatContext::new(options, source, comments, trivia, parsed.tokens())
-        .with_assignment_alignment(parsed.syntax().into());
+    let context = PyFormatContext::new(options, source, comments, trivia, tokens)
+        .with_assignment_alignment(syntax.into());
 
-    let formatted = format!(context, [parsed.syntax().format()])?;
+    let formatted = format!(context, [syntax.format()])?;
     formatted
         .context()
         .comments()
@@ -192,10 +194,11 @@ pub fn formatted_file(db: &dyn Db, file: File) -> Result<Option<String>, FormatM
         return Err(FormatModuleError::ParseError(first.clone()));
     }
 
-    let trivia = TriviaRanges::from(parsed.tokens());
+    let tokens = parsed.tokens(db);
+    let trivia = TriviaRanges::from(tokens);
     let source = source_text(db, file);
 
-    let formatted = format_node(&parsed, &trivia, &source, options)?;
+    let formatted = format_node(parsed.syntax(), tokens, &trivia, &source, options)?;
     let printed = formatted.print()?;
 
     if printed.as_code() == &*source {

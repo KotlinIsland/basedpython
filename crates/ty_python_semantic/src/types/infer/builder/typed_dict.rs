@@ -1,3 +1,4 @@
+use ruff_diagnostics::Applicability;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, AnyNodeRef, HasNodeIndex, NodeIndex, PythonVersion};
 use rustc_hash::FxHashMap;
@@ -336,8 +337,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 name_arg,
                 "TypedDict",
                 &assigned_name,
-                name,
-                name_type,
+                name.ok_or(name_type),
+                Some(Applicability::Safe),
             );
         }
 
@@ -502,9 +503,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         } else {
             callable_type
         };
-        let bindings =
-            self.bindings_for_call(binding_callable)
-                .match_parameters(db, env, &call_arguments);
+        let bindings = self
+            .bindings_for_call(binding_callable, None)
+            .match_parameters(db, env, &call_arguments);
 
         if can_infer && !bindings.satisfies(|_| true) {
             self.context.mark_failed_call(call_expression);

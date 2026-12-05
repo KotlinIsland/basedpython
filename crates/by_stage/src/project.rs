@@ -179,9 +179,9 @@ impl Rebuilder {
 }
 
 /// reads what surrounds the project into `metadata`, as `by check` reads it: the user-level
-/// configuration, and, where uv's discovery is on (`TY_UV`), the uv workspace the project at
-/// `path` is a member of, whose root is then the project's unless the project configures ty
-/// itself
+/// configuration, and, where uv manages the project (`project-manager.project` or `TY_UV`), the uv
+/// workspace the project at `path` is a member of, whose root is then the project's unless the
+/// project configures ty itself
 ///
 /// one path for every command, because a command that read less than the check analyses
 /// another project than the one the check reported on
@@ -195,7 +195,7 @@ pub fn read_surrounding_configuration(
 }
 
 /// the half of [`read_surrounding_configuration`] after the user-level configuration: the uv
-/// workspace the project at `path` is a member of, where uv's discovery is on
+/// workspace the project at `path` is a member of, where uv manages the project
 ///
 /// apart for the language server, which reads the user-level configuration into a project it
 /// could not discover, to fall back on, but asks uv about none
@@ -204,7 +204,7 @@ pub fn read_uv_workspace(
     path: &SystemPath,
     system: &dyn System,
 ) -> anyhow::Result<()> {
-    if metadata.uv_workspace_discovery_enabled() {
+    if metadata.project_uses_uv() {
         let workspace = UvWorkspace::discover(path, system);
         metadata.apply_uv_workspace(system, workspace)?;
     }
@@ -219,7 +219,7 @@ pub fn with_uv_mode(metadata: ProjectMetadata, system: &dyn System) -> ProjectMe
     let Some(use_uv) = UseUv::from_system(system) else {
         return metadata;
     };
-    let mut metadata = metadata.with_uv_workspace_discovery(use_uv.workspace_discovery_enabled());
+    let mut metadata = metadata;
     metadata.apply_override_options(Options::from_uv_mode(Some(RangedValue::cli(use_uv))));
     metadata
 }
@@ -238,9 +238,9 @@ pub fn discover_project(path: &SystemPath, system: &dyn System) -> anyhow::Resul
 /// reads from it
 ///
 /// discovering the project is reading its configuration, the user-level one among it, and where
-/// uv's discovery is on (`TY_UV`), asking uv about its workspace. a command that discovered it
-/// again for each answer it took from it paid for that each time, and two discoveries need not
-/// agree: the configuration or the workspace can change in between
+/// uv manages the project (`project-manager.project` or `TY_UV`), asking uv about its workspace. a
+/// command that discovered it again for each answer it took from it paid for that each time, and
+/// two discoveries need not agree: the configuration or the workspace can change in between
 #[derive(Clone)]
 pub struct DiscoveredProject {
     metadata: ProjectMetadata,
@@ -568,7 +568,7 @@ pub fn build_project_db_for(
     // tree is kept until it exits rather than evicted, a trade only a short-lived db should
     // make. the freeze reaches only files indexed after it, so it comes before the sources
     // are read
-    ruff_db::disable_lru(&mut db);
+    ruff_db::disable_eviction(&mut db);
     db.freeze_open_files();
     db.freeze();
 
