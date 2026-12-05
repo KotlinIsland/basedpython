@@ -4819,16 +4819,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .filter(|meta| meta.name(db) == "Meta");
         let declaring = meta.and_then(|_| self.class_enclosing_body_scope(scope));
 
+        // django checks a model's options only on a model it registers, which an
+        // abstract one is not, so one that may be abstract is left alone
+        let registered_model = declaring.filter(|model| {
+            django::is_model(db, *model)
+                && django::is_registered_model(db, env, *model) == Some(true)
+        });
+
+        if let Some(option) = django::LocalFieldsOption::from_name(name)
+            && let Some(model) = registered_model
+        {
+            self.check_django_local_fields(model, option, value);
+            return;
+        }
+
         let resolved = if name == "ordering" {
-            // a model's `Meta.ordering`: the model is the class declaring `Meta`.
-            // django checks it only on a model it registers, which an abstract one
-            // is not, so one that may be abstract is left alone
-            declaring
-                .filter(|model| {
-                    django::is_model(db, *model)
-                        && django::is_registered_model(db, env, *model) == Some(true)
-                })
-                .map(|model| (model, django::FieldListKind::Ordering))
+            // a model's `Meta.ordering`: the model is the class declaring `Meta`
+            registered_model.map(|model| (model, django::FieldListKind::Ordering))
         } else if let Some((meta, declaring)) = meta.zip(declaring)
             && let Some(declarer) = django::meta_fields_declarer(db, declaring)
             && declarer.checks(name)
@@ -4858,6 +4865,42 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 builder.into_diagnostic(format_args!(
                     "Model `{model}` has no field `{segment}` (in `{name}`)"
                 ));
+            }
+        }
+    }
+
+    /// Validate the field names of a model's `Meta.indexes`, `Meta.unique_together` and
+    /// `Meta.constraints`, which django's system checks require to name fields the model
+    /// declares (`models.E012`), other than many-to-many ones (`models.E013`).
+    fn check_django_local_fields(
+        &self,
+        model: StaticClassLiteral<'db>,
+        option: django::LocalFieldsOption,
+        value: &ast::Expr,
+    ) {
+        let env = self.program_environment();
+        let db = self.db();
+        let call_class = |call: &ast::ExprCall| {
+            self.try_expression_type(&call.func)?
+                .as_class_literal()?
+                .as_static()
+        };
+        for (name, range) in option.entries(db, value, call_class) {
+            let message = match django::resolve_local_field(db, env, model, name) {
+                django::LocalField::Found => continue,
+                django::LocalField::Unknown => format!(
+                    "Model `{}` has no field `{name}` (in `{}`)",
+                    model.name(db),
+                    option.name()
+                ),
+                django::LocalField::ManyToMany => format!(
+                    "`{}` can't name the many-to-many field `{name}` of model `{}`",
+                    option.name(),
+                    model.name(db)
+                ),
+            };
+            if let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) {
+                builder.into_diagnostic(message);
             }
         }
     }

@@ -4607,6 +4607,68 @@ class AlsoNotChecked(models.Model):
     ordering = ["nope"]
 ```
 
+## Field names in a model's indexes and constraints
+
+Django's system checks resolve each field name of `Meta.indexes`, `Meta.unique_together` and the
+`UniqueConstraint`s of `Meta.constraints` among the fields the model declares and their attnames,
+reporting a name that is none of them as `models.E012` and a many-to-many field as `models.E013`.
+The stubs type the names as plain `str`, so ty resolves each literal one against the model.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models.functions import Lower
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+    class Meta:
+        constraints = [
+            # a reverse relation is no field of the model's own
+            # error: [invalid-field-lookup] "Model `Author` has no field `book` (in `constraints`)"
+            models.UniqueConstraint(fields=["name", "book"], name="reverse"),
+        ]
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    tags = models.ManyToManyField(Author, related_name="tagged")
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["-title", "author_id"], include=["author"], name="ok"),
+            # an expression's references aren't read
+            models.Index(Lower("nope"), name="lower"),
+            # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `indexes`)"
+            models.Index(fields=["titel"], name="typo"),
+        ]
+        unique_together = [
+            ("title", "author"),
+            # error: [invalid-field-lookup] "`unique_together` can't name the many-to-many field `tags` of model `Book`"
+            ("title", "tags"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(title="x"), name="check"),
+            # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `constraints`)"
+            models.UniqueConstraint(fields=["titel"], name="unique"),
+        ]
+```
+
 ## Choices
 
 ### Display methods

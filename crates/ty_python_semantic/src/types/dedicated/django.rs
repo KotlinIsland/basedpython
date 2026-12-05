@@ -7359,6 +7359,163 @@ pub(in crate::types) fn literal_field_list_entries(
         .collect()
 }
 
+/// a model `Meta` option whose field names django checks with `Model._check_local_fields`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum LocalFieldsOption {
+    /// `Meta.indexes`: the `fields` and `include` of each `Index`
+    Indexes,
+    /// `Meta.unique_together`: a list of field-name groups, or a single group
+    UniqueTogether,
+    /// `Meta.constraints`: the `fields` and `include` of each `UniqueConstraint`
+    Constraints,
+}
+
+impl LocalFieldsOption {
+    pub(in crate::types) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "indexes" => Some(Self::Indexes),
+            "unique_together" => Some(Self::UniqueTogether),
+            "constraints" => Some(Self::Constraints),
+            _ => None,
+        }
+    }
+
+    pub(in crate::types) fn name(self) -> &'static str {
+        match self {
+            Self::Indexes => "indexes",
+            Self::UniqueTogether => "unique_together",
+            Self::Constraints => "constraints",
+        }
+    }
+
+    /// the literal field names the option's value `value` gives django to check, with their
+    /// ranges. `call_class` answers the class an element of an index or constraint list calls
+    ///
+    /// each name is checked on its own, so an element this can't read hides nothing about the
+    /// others
+    pub(in crate::types) fn entries<'a, 'db>(
+        self,
+        db: &'db dyn Db,
+        value: &'a ast::Expr,
+        call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
+    ) -> Vec<(&'a str, TextRange)> {
+        let Some(elements) = list_or_tuple_elements(value) else {
+            return Vec::new();
+        };
+        match self {
+            // django's `normalize_together` reads a list whose first element is not itself a
+            // list or tuple as a single group
+            Self::UniqueTogether => match elements.first() {
+                Some(ast::Expr::StringLiteral(_)) => literal_strings(elements).collect(),
+                Some(ast::Expr::List(_) | ast::Expr::Tuple(_)) => elements
+                    .iter()
+                    .filter_map(list_or_tuple_elements)
+                    .flat_map(literal_strings)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            Self::Indexes | Self::Constraints => {
+                let (module, class_name) = match self {
+                    Self::Indexes => ("django.db.models.indexes", "Index"),
+                    _ => ("django.db.models.constraints", "UniqueConstraint"),
+                };
+                elements
+                    .iter()
+                    .filter_map(ast::Expr::as_call_expr)
+                    .filter(|call| {
+                        call_class(call).is_some_and(|class| {
+                            has_base_named(db, class, module, class_name)
+                                && initializer_is_djangos(db, class)
+                        })
+                    })
+                    .flat_map(|call| {
+                        call.arguments.keywords.iter().filter(|keyword| {
+                            keyword
+                                .arg
+                                .as_ref()
+                                .is_some_and(|arg| arg == "fields" || arg == "include")
+                        })
+                    })
+                    .filter_map(|keyword| list_or_tuple_elements(&keyword.value))
+                    .flat_map(literal_strings)
+                    // an index orders a field descending by a leading `-`
+                    .map(|(name, range)| match self {
+                        Self::Indexes => (name.strip_prefix('-').unwrap_or(name), range),
+                        _ => (name, range),
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// the elements of a list or tuple display
+fn list_or_tuple_elements(value: &ast::Expr) -> Option<&[ast::Expr]> {
+    match value {
+        ast::Expr::List(list) => Some(&list.elts),
+        ast::Expr::Tuple(tuple) => Some(&tuple.elts),
+        _ => None,
+    }
+}
+
+/// the string literals among `elements`, with their ranges
+fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = (&str, TextRange)> {
+    elements.iter().filter_map(|element| {
+        let literal = element.as_string_literal_expr()?;
+        Some((literal.value.to_str(), literal.range))
+    })
+}
+
+/// whether the `__init__` an instance of `class` is made with is one of django's own, so that its
+/// keywords mean what django's say
+fn initializer_is_djangos(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    class
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .find(|base| {
+            place_table(db, base.body_scope(db))
+                .symbol_id("__init__")
+                .is_some()
+        })
+        .and_then(|base| file_to_module(db, base.program_file(db).resolver_file(db)))
+        .is_some_and(|module| module.name(db).as_str().starts_with("django."))
+}
+
+/// what a name in a model `Meta` option checked by `Model._check_local_fields` names
+pub(in crate::types) enum LocalField {
+    /// a field the model declares, or its attname
+    Found,
+    /// a many-to-many field, which django refuses there (`models.E013`)
+    ManyToMany,
+    /// no field of the model (`models.E012`): `pk`, a reverse relation and a `__` path among
+    /// them, since django reads only forward field names and attnames
+    Unknown,
+}
+
+pub(in crate::types) fn resolve_local_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> LocalField {
+    // `pk` is the alias lookups read; a field can't be named so (`fields.E003`)
+    if name == "pk" {
+        return LocalField::Unknown;
+    }
+    match field_ref(db, env, model, name) {
+        None => LocalField::Unknown,
+        Some(field)
+            if field
+                .declared_type
+                .is_some_and(|ty| is_many_to_many_instance(db, env, ty)) =>
+        {
+            LocalField::ManyToMany
+        }
+        Some(_) => LocalField::Found,
+    }
+}
+
 impl<'db> FieldListKind<'db> {
     /// resolve one literal entry of the list against `model`
     pub(in crate::types) fn resolve(

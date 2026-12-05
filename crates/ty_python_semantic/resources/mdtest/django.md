@@ -2306,6 +2306,184 @@ Author.objects.order_by("bogus")
 Book.objects.filter(author__missing="x")
 ```
 
+## Field names in a model's indexes and constraints
+
+Django's system checks require each field name in `Meta.indexes`, `Meta.unique_together` and the
+`UniqueConstraint`s of `Meta.constraints` to name a field the model declares, or its attname
+(`models.E012`), and refuse a many-to-many field there (`models.E013`). `pk`, a reverse relation and
+a `__` path name no field of the model in that sense.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.constraints import UniqueConstraint as UniqueConstraint
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+from django.db.models.indexes import Index as Index
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+from django.db.models.fields import Field, _ST, _GT
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(Field[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/indexes.pyi`:
+
+```pyi
+from typing import Any, Sequence
+
+class Index:
+    def __init__(self, *expressions: Any, fields: Sequence[str] = ..., name: str | None = None, include: Sequence[str] | None = None) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/constraints.pyi`:
+
+```pyi
+from typing import Any, Sequence
+
+class BaseConstraint:
+    def __init__(self, *, name: str) -> None: ...
+
+class UniqueConstraint(BaseConstraint):
+    def __init__(self, *expressions: Any, fields: Sequence[str] = (), name: str | None = None, include: Sequence[str] | None = None) -> None: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Tag)
+    tags = models.ManyToManyField(Tag)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["-title", "author", "author_id", "id"], name="ok"),
+            # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `indexes`)"
+            models.Index(fields=["-titel"], name="typo"),
+            # error: [invalid-field-lookup] "Model `Post` has no field `pk` (in `indexes`)"
+            models.Index(fields=["title"], include=["pk"], name="pk"),
+            # error: [invalid-field-lookup] "Model `Post` has no field `author__name` (in `indexes`)"
+            models.Index(fields=["author__name"], name="path"),
+        ]
+        unique_together = [
+            ("title", "author_id"),
+            # error: [invalid-field-lookup] "`unique_together` can't name the many-to-many field `tags` of model `Post`"
+            ("title", "tags"),
+        ]
+        constraints = [
+            # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `constraints`)"
+            models.UniqueConstraint(fields=["titel"], name="u"),
+        ]
+
+# a `unique_together` whose first element is not itself a group is a single group, as django's
+# `normalize_together` reads it
+class Pair(models.Model):
+    first = models.CharField()
+    second = models.CharField()
+
+    class Meta:
+        # error: [invalid-field-lookup] "Model `Pair` has no field `secnd` (in `unique_together`)"
+        unique_together = ("first", "secnd")
+
+# django checks the options of the models it registers, which an abstract model is not, so an
+# abstract model's indexes may name a field only the models inheriting it have
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+        indexes = [models.Index(fields=["created"], name="created")]  # ok
+
+# an index class with an `__init__` of its own may give `fields` another meaning
+class Covering(models.Index):
+    def __init__(self, *, fields: list[str], name: str) -> None: ...
+
+class Note(models.Model):
+    body = models.CharField()
+
+    class Meta:
+        indexes = [Covering(fields=["nope"], name="covering")]  # ok
+```
+
 ## Managers made from a queryset
 
 `BaseManager.from_queryset(SomeQuerySet)` makes a new manager class at runtime, a subclass of the
