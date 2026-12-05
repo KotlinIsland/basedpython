@@ -1,0 +1,343 @@
+//! every way a module's top level gives a name a value
+//!
+//! a settings module and a url configuration are both read for what django ends
+//! up holding under a name once the module has run: `INSTALLED_APPS`, `TEMPLATES`,
+//! `urlpatterns`. nothing here decides which of two statements wins. every
+//! statement that gives the name a value is kept, a statement in an `if` beside
+//! one outside it, so what a reader builds from them is everything the name may
+//! hold: a superset, which is what saying "django has no such template" needs
+//!
+//! the other half is knowing that nothing else touched the name. a read of it in
+//! a position none of the kept statements accounts for (an argument, a subscript,
+//! another name's value) may be a change this cannot see, so the name is recorded
+//! as loose and its reader gives up on it
+
+use compact_str::{CompactString, ToCompactString};
+use ruff_db::files::File;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
+use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashSet;
+use ty_project::Db;
+use ty_python_semantic::SemanticModel;
+
+/// one way a module gives a name a value
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) enum Binding<V> {
+    /// `name = value`
+    Value(V),
+    /// `name += value`, `name.extend(value)`
+    Extended(V),
+    /// `name.append(value)`, `name.insert(index, value)`
+    Element(V),
+    /// `from module import original as name`, the module `None` where it can't be found
+    Imported(Option<File>, CompactString),
+    /// a statement that binds the name any other way
+    Opaque,
+}
+
+/// a name, and every way the module binds it
+type Named<V> = (CompactString, Box<[Binding<V>]>);
+
+/// what a module's top level binds
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) struct ModuleBindings<V> {
+    names: Box<[Named<V>]>,
+    /// the modules a `from module import *` names, `None` for one that can't be found
+    star_imports: Box<[Option<File>]>,
+    /// the names read where no binding accounts for the read, sorted
+    loose: Box<[CompactString]>,
+}
+
+impl<V> Default for ModuleBindings<V> {
+    fn default() -> Self {
+        Self {
+            names: Box::default(),
+            star_imports: Box::default(),
+            loose: Box::default(),
+        }
+    }
+}
+
+impl<V> ModuleBindings<V> {
+    pub(super) fn of(&self, name: &str) -> &[Binding<V>] {
+        self.names
+            .iter()
+            .find(|(bound, _)| bound == name)
+            .map_or(&[], |(_, bindings)| bindings)
+    }
+
+    pub(super) fn star_imports(&self) -> &[Option<File>] {
+        &self.star_imports
+    }
+
+    pub(super) fn is_loose(&self, name: &str) -> bool {
+        self.loose
+            .binary_search_by(|loose| loose.as_str().cmp(name))
+            .is_ok()
+    }
+
+    /// the names one of whose bindings `matches`
+    pub(super) fn bound<'a>(
+        &'a self,
+        mut matches: impl FnMut(&Binding<V>) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.names
+            .iter()
+            .filter(move |(_, bindings)| bindings.iter().any(&mut matches))
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+/// the name nodes a reader has accounted for
+pub(super) type Reads = FxHashSet<TextRange>;
+
+/// read what the top level of `body`, the module `file`, binds
+///
+/// `convert` turns a bound expression into the reader's own value, adding to the
+/// set it is given every name node it kept as a name
+pub(super) fn module_bindings<V>(
+    db: &dyn Db,
+    file: File,
+    body: &[Stmt],
+    convert: &mut dyn FnMut(&Expr, &mut Reads) -> V,
+) -> ModuleBindings<V> {
+    let mut collector = Collector {
+        model: SemanticModel::new(db, db.program_file(file)),
+        convert,
+        names: Vec::new(),
+        star_imports: Vec::new(),
+        accounted: Reads::default(),
+    };
+    collector.statements(body);
+
+    let Collector {
+        mut names,
+        star_imports,
+        accounted,
+        ..
+    } = collector;
+
+    let mut stray = Stray {
+        accounted,
+        loose: FxHashSet::default(),
+        rebound: Vec::new(),
+    };
+    stray.visit_body(body);
+
+    for name in stray.rebound {
+        push(&mut names, name, Binding::Opaque);
+    }
+
+    let mut loose: Vec<CompactString> = stray.loose.into_iter().collect();
+    loose.sort_unstable();
+
+    ModuleBindings {
+        names: names
+            .into_iter()
+            .map(|(name, bindings)| (name, bindings.into_boxed_slice()))
+            .collect(),
+        star_imports: star_imports.into_boxed_slice(),
+        loose: loose.into_boxed_slice(),
+    }
+}
+
+fn push<V>(
+    names: &mut Vec<(CompactString, Vec<Binding<V>>)>,
+    name: CompactString,
+    binding: Binding<V>,
+) {
+    match names.iter_mut().find(|(bound, _)| *bound == name) {
+        Some((_, bindings)) => bindings.push(binding),
+        None => names.push((name, vec![binding])),
+    }
+}
+
+struct Collector<'a, 'db, V> {
+    model: SemanticModel<'db>,
+    convert: &'a mut dyn FnMut(&Expr, &mut Reads) -> V,
+    names: Vec<(CompactString, Vec<Binding<V>>)>,
+    star_imports: Vec<Option<File>>,
+    accounted: Reads,
+}
+
+impl<V> Collector<'_, '_, V> {
+    fn bind(
+        &mut self,
+        target: &ast::ExprName,
+        binding: impl FnOnce(V) -> Binding<V>,
+        value: &Expr,
+    ) {
+        self.accounted.insert(target.range());
+        let value = (self.convert)(value, &mut self.accounted);
+        push(
+            &mut self.names,
+            target.id.to_compact_string(),
+            binding(value),
+        );
+    }
+
+    /// every statement the module runs at its top level, whichever branch it is in
+    fn statements(&mut self, body: &[Stmt]) {
+        for statement in body {
+            match statement {
+                Stmt::Assign(assign) => {
+                    if let [Expr::Name(target)] = assign.targets.as_slice() {
+                        self.bind(target, Binding::Value, &assign.value);
+                    }
+                }
+                Stmt::AnnAssign(assign) => {
+                    if let Expr::Name(target) = &*assign.target {
+                        match assign.value.as_deref() {
+                            Some(value) => self.bind(target, Binding::Value, value),
+                            // a bare annotation binds nothing
+                            None => {
+                                self.accounted.insert(target.range());
+                            }
+                        }
+                    }
+                }
+                Stmt::AugAssign(assign) => {
+                    if let Expr::Name(target) = &*assign.target
+                        && assign.op == ast::Operator::Add
+                    {
+                        self.bind(target, Binding::Extended, &assign.value);
+                    }
+                }
+                Stmt::Expr(expression) => self.method_call(&expression.value),
+                Stmt::ImportFrom(import) => self.import_from(import),
+                Stmt::Import(import) => {
+                    for alias in &import.names {
+                        let bound = alias.asname.as_ref().map_or_else(
+                            || alias.name.split('.').next().unwrap_or_default(),
+                            ast::Identifier::as_str,
+                        );
+                        push(&mut self.names, bound.to_compact_string(), Binding::Opaque);
+                    }
+                }
+                Stmt::FunctionDef(function) => {
+                    push(
+                        &mut self.names,
+                        function.name.to_compact_string(),
+                        Binding::Opaque,
+                    );
+                }
+                Stmt::ClassDef(class) => {
+                    push(
+                        &mut self.names,
+                        class.name.to_compact_string(),
+                        Binding::Opaque,
+                    );
+                }
+                Stmt::If(conditional) => {
+                    self.statements(&conditional.body);
+                    for clause in &conditional.elif_else_clauses {
+                        self.statements(&clause.body);
+                    }
+                }
+                Stmt::Try(attempt) => {
+                    self.statements(&attempt.body);
+                    for handler in &attempt.handlers {
+                        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        self.statements(&handler.body);
+                    }
+                    self.statements(&attempt.orelse);
+                    self.statements(&attempt.finalbody);
+                }
+                Stmt::With(with) => self.statements(&with.body),
+                Stmt::For(repeat) => {
+                    self.statements(&repeat.body);
+                    self.statements(&repeat.orelse);
+                }
+                Stmt::While(repeat) => {
+                    self.statements(&repeat.body);
+                    self.statements(&repeat.orelse);
+                }
+                Stmt::Match(matched) => {
+                    for case in &matched.cases {
+                        self.statements(&case.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `name.append(value)`, `name.insert(index, value)` and `name.extend(value)`
+    fn method_call(&mut self, expr: &Expr) {
+        let Expr::Call(call) = expr else {
+            return;
+        };
+        let Expr::Attribute(method) = &*call.func else {
+            return;
+        };
+        let Expr::Name(receiver) = &*method.value else {
+            return;
+        };
+        if !call.arguments.keywords.is_empty()
+            || call.arguments.args.iter().any(Expr::is_starred_expr)
+        {
+            return;
+        }
+
+        match (method.attr.as_str(), &*call.arguments.args) {
+            ("append", [value]) | ("insert", [_, value]) => {
+                self.bind(receiver, Binding::Element, value);
+            }
+            ("extend", [value]) => self.bind(receiver, Binding::Extended, value),
+            _ => {}
+        }
+    }
+
+    fn import_from(&mut self, import: &ast::StmtImportFrom) {
+        let module = self
+            .model
+            .resolve_module(import.module.as_deref(), import.level)
+            .and_then(|module| module.file(self.model.db()));
+
+        for alias in &import.names {
+            if &alias.name == "*" {
+                self.star_imports.push(module);
+                continue;
+            }
+            let bound = alias.asname.as_ref().unwrap_or(&alias.name);
+            push(
+                &mut self.names,
+                bound.to_compact_string(),
+                Binding::Imported(module, alias.name.to_compact_string()),
+            );
+        }
+    }
+}
+
+/// finds the names read or bound where the collector accounted for neither
+struct Stray {
+    accounted: Reads,
+    loose: FxHashSet<CompactString>,
+    rebound: Vec<CompactString>,
+}
+
+impl<'ast> Visitor<'ast> for Stray {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            // a comparison reads its operands and changes none of them
+            Expr::Compare(compare) => {
+                for operand in &compare.operands {
+                    if let Expr::Name(name) = operand {
+                        self.accounted.insert(name.range());
+                    }
+                }
+            }
+            Expr::Name(name) if !self.accounted.contains(&name.range()) => {
+                let id = name.id.to_compact_string();
+                if !matches!(name.ctx, ExprContext::Load) {
+                    self.rebound.push(id.clone());
+                }
+                self.loose.insert(id);
+            }
+            _ => {}
+        }
+
+        walk_expr(self, expr);
+    }
+}

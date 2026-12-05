@@ -184,6 +184,23 @@ these stay `Any` on purpose:
 - a setting your module does not assign, even one `django.conf.global_settings` gives a default for. django's own code is written to survive a settings module putting anything in them, and typing them turns that defensive code into errors
 - writing a setting. `settings.DEBUG = 1` is what `override_settings` does, and it is checked no more strictly than before
 
+### template and route names
+
+a template or a route named in python is looked up the way django looks it up, and a name django would not find is reported where it is written:
+
+```by
+def post(request):
+    return render(request, "blog/psot.html")  # error: no template named `blog/psot.html`
+
+
+class PostView(TemplateView):
+    template_name = "blog/psot.html"  # error: no template named `blog/psot.html`
+```
+
+- a template name given to `render`, `render_to_string`, `get_template`, `TemplateResponse` or `SimpleTemplateResponse`, a view's `template_name` and `as_view(template_name=...)`. a list of names, as `select_template` takes, is reported where none of them is there
+
+a name is reported only where django itself raises, so nothing is said until everything django would search is written out. for a template that is the settings: every engine is django's own and names no `loaders`, every one of its `DIRS` is an absolute path such as `BASE_DIR / "templates"`, every installed app can be found, and nothing in the project overrides `TEMPLATES` or `INSTALLED_APPS`. a view class is read where `TemplateResponseMixin` alone picks its template: a class with its own `get_template_names()`, and a list view, which adds a name made from its model, are left alone
+
 ### the user model
 
 the model `AUTH_USER_MODEL` names is the user model wherever django-stubs spell it, as it is for django:

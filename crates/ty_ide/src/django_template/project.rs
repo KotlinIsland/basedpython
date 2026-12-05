@@ -2072,7 +2072,7 @@ fn registered_name(
 /// to be written out in the source, so a file whose text doesn't contain it
 /// cannot produce a result and doesn't need parsing. skipping those is what
 /// keeps one template's completions from parsing a project's every file.
-fn mentions(db: &dyn Db, file: File, names: &[&str]) -> bool {
+pub(super) fn mentions(db: &dyn Db, file: File, names: &[&str]) -> bool {
     let source = source_text(db, file);
     names.iter().any(|name| source.contains(name))
 }
@@ -2952,6 +2952,55 @@ pub(crate) fn resolved_class<T>(
 
             Some(read(defining, class))
         })
+}
+
+/// where everything `expr` may name is defined: the module, and the name it is
+/// defined under where it is a function, a class or a plain assignment
+///
+/// `None` where it names nothing that could be found. a name may have several
+/// definitions, as `os.path.join` has one in `posixpath` and one in `ntpath`
+pub(super) fn defined(
+    db: &dyn Db,
+    file: File,
+    expr: &Expr,
+) -> Option<Vec<(CompactString, Option<CompactString>)>> {
+    let definitions = definitions_of(db, file, expr)
+        .into_iter()
+        .map(|resolved| {
+            let definition = resolved.definition()?;
+            Some((
+                module_name(db, definition.file(db))?,
+                definition.name(db).map(CompactString::from),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    (!definitions.is_empty()).then_some(definitions)
+}
+
+/// the module and the name `expr` is defined under, where it has one definition
+/// or its definitions all agree
+///
+/// this is how a call is known to be django's own `render` rather than a function
+/// of the project's that is called the same: by where what it names is defined
+pub(super) fn defined_as(
+    db: &dyn Db,
+    file: File,
+    expr: &Expr,
+) -> Option<(CompactString, CompactString)> {
+    let mut definitions = defined(db, file, expr)?.into_iter();
+    let (module, name) = definitions.next()?;
+    let first = (module, name?);
+
+    definitions
+        .all(|(module, name)| module == first.0 && name.as_ref() == Some(&first.1))
+        .then_some(first)
+}
+
+/// the dotted name `file` is imported under
+pub(super) fn module_name(db: &dyn Db, file: File) -> Option<CompactString> {
+    file_to_module(db, db.program_file(file).resolver_file(db))
+        .map(|module| module.name(db).as_str().to_compact_string())
 }
 
 /// every definition `expr` resolves to, import aliases followed to their source

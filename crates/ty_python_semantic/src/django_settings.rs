@@ -102,6 +102,24 @@ pub fn settings_file(db: &dyn Db, namings: &[SettingsNaming]) -> Option<File> {
     .file(db)
 }
 
+/// the settings module each of the namings points at, `None` for one that can't be found
+pub fn named_settings_files(db: &dyn Db, namings: &[SettingsNaming]) -> Vec<Option<File>> {
+    namings
+        .iter()
+        .map(|naming| {
+            resolve_module(
+                db,
+                ImportingFile::File(
+                    naming.file,
+                    crate::types::context::chosen_resolver_environment(db, naming.file),
+                ),
+                &ModuleName::new(&naming.module)?,
+            )?
+            .file(db)
+        })
+        .collect()
+}
+
 /// the namings that are django's own entry point, the script `manage.py test`,
 /// `manage.py migrate` and the rest are run through, in path order: one for each
 /// django project among the files

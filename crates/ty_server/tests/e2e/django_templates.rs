@@ -1415,3 +1415,141 @@ value = settings.ROOT_URLCONF
 
     Ok(())
 }
+
+const NAMING_VIEWS: &str = "\
+from django.shortcuts import render
+
+
+def card(request):
+    return render(request, 'blog/card.html')
+";
+
+/// a project whose view names a template that isn't there, with settings that write out
+/// every directory django searches and as much of django as the call is told by
+fn server_naming_a_template() -> Result<TestServer> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(
+            SystemPath::new("src/manage.py"),
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+        )?
+        .with_file(SystemPath::new("src/project/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/project/settings.py"),
+            "from pathlib import Path\n\
+             \n\
+             BASE_DIR = Path(__file__).resolve().parent.parent\n\
+             \n\
+             INSTALLED_APPS = ['blog']\n\
+             \n\
+             TEMPLATES = [\n\
+             \x20   {\n\
+             \x20       'BACKEND': 'django.template.backends.django.DjangoTemplates',\n\
+             \x20       'DIRS': [BASE_DIR / 'templates'],\n\
+             \x20       'APP_DIRS': True,\n\
+             \x20   },\n\
+             ]\n",
+        )?
+        .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/django/shortcuts.py"),
+            "def render(request, template_name, context=None): ...\n",
+        )?
+        .with_file(SystemPath::new("src/blog/__init__.py"), "")?
+        .with_file(SystemPath::new("src/blog/views.py"), NAMING_VIEWS)?
+        .with_file(SystemPath::new("src/blog/templates/blog/base.html"), BASE)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(SystemPath::new("src/blog/views.py"), NAMING_VIEWS, 1);
+
+    Ok(server)
+}
+
+/// the template names the server reports in the view module
+fn unresolved_templates(server: &mut TestServer) -> Vec<String> {
+    let report = server.document_diagnostic_request(SystemPath::new("src/blog/views.py"), None);
+    let DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(report) = report else {
+        panic!("expected a full report, got {report:?}");
+    };
+
+    report
+        .full_document_diagnostic_report
+        .items
+        .into_iter()
+        .filter(|diagnostic| {
+            diagnostic.code == Some(lsp_types::Code::String("unresolved-template".to_string()))
+        })
+        .map(|diagnostic| match diagnostic.message {
+            lsp_types::Message::String(message) => message,
+            lsp_types::Message::MarkupContent(message) => message.value,
+        })
+        .collect()
+}
+
+#[test]
+fn a_template_named_in_python_is_reported_until_it_is_created() -> Result<()> {
+    let mut server = server_naming_a_template()?;
+
+    assert_eq!(
+        unresolved_templates(&mut server),
+        ["no template named `blog/card.html`"]
+    );
+
+    // in a directory of the app, and for a second server in one of `DIRS`, which is
+    // not there until the template is
+    let created = SystemPath::new("src/blog/templates/blog/card.html");
+    server.write_file(created, "<p>a card</p>\n")?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(created),
+        kind: FileChangeType::Created,
+    }]);
+
+    assert_eq!(unresolved_templates(&mut server), Vec::<String>::new());
+
+    let mut server = server_naming_a_template()?;
+    let created = SystemPath::new("src/templates/blog/card.html");
+    server.write_file(created, "<p>a card</p>\n")?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(created),
+        kind: FileChangeType::Created,
+    }]);
+
+    assert_eq!(unresolved_templates(&mut server), Vec::<String>::new());
+
+    Ok(())
+}
+
+#[test]
+fn a_template_named_in_python_is_not_reported_once_the_settings_stop_saying_where_to_look()
+-> Result<()> {
+    let mut server = server_naming_a_template()?;
+    assert_eq!(
+        unresolved_templates(&mut server),
+        ["no template named `blog/card.html`"]
+    );
+
+    let settings = SystemPath::new("src/project/settings.py");
+    server.write_file(
+        settings,
+        "import os\n\
+         \n\
+         INSTALLED_APPS = ['blog']\n\
+         \n\
+         TEMPLATES = [\n\
+         \x20   {\n\
+         \x20       'BACKEND': 'django.template.backends.django.DjangoTemplates',\n\
+         \x20       'DIRS': [os.environ['TEMPLATE_DIR']],\n\
+         \x20       'APP_DIRS': True,\n\
+         \x20   },\n\
+         ]\n",
+    )?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(settings),
+        kind: FileChangeType::Changed,
+    }]);
+
+    assert_eq!(unresolved_templates(&mut server), Vec::<String>::new());
+
+    Ok(())
+}

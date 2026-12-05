@@ -2492,6 +2492,50 @@ pub fn class_definition_mro<'db>(
     original_class_type(db, definition).map_or_else(Vec::new, |class| class_mro(db, class))
 }
 
+/// a class and the classes it inherits from, in its method resolution order
+#[derive(Debug, Clone)]
+pub struct ClassLineage<'db> {
+    /// the class itself first, `object` last
+    pub classes: Vec<TypeHierarchyClass<'db>>,
+    /// whether every base is a class
+    ///
+    /// a base of a dynamic type, as one that could not be resolved is, has members nothing
+    /// can list, so what the class inherits is then only partly known
+    pub complete: bool,
+}
+
+/// the lineage of the class `ty` is, `None` where it is no class
+///
+/// written for the web frameworks, which read a class attribute where the framework reads it
+/// from: the class of a django view, with every class that could override what django does
+/// with the attribute
+pub fn class_lineage<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<ClassLineage<'db>> {
+    let class = match ty {
+        Type::ClassLiteral(class) => class,
+        Type::GenericAlias(alias) => alias.origin(db),
+        _ => return None,
+    };
+
+    let mut lineage = ClassLineage {
+        classes: Vec::new(),
+        complete: true,
+    };
+    for base in class.default_specialization(db).iter_mro(db) {
+        match base {
+            ClassBase::Class(class) => lineage
+                .classes
+                .push(class_literal_to_hierarchy_info(db, class.class_literal(db))),
+            // neither is a class of its own at run time where a stub writes it as a base
+            ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => {}
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
+                lineage.complete = false;
+            }
+        }
+    }
+
+    Some(lineage)
+}
+
 fn class_mro<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Vec<TypeHierarchyClass<'db>> {
     class
         .default_specialization(db)

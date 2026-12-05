@@ -170,7 +170,10 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks for an `{% extends %}` or `{% include %}` naming a template that
-    /// is not there.
+    /// is not there, and for a template named in Python where Django is asked
+    /// to load it: `render()`, `render_to_string()`, `get_template()`,
+    /// `select_template()`, `TemplateResponse`, `SimpleTemplateResponse`, and
+    /// the `template_name` of a class-based view.
     ///
     /// ## Why is this bad?
     /// Django raises `TemplateDoesNotExist` when it renders the template, so the
@@ -180,9 +183,21 @@ declare_lint! {
     /// a project with no readable settings *and* no directory named `templates`
     /// is one whose template set cannot be established.
     ///
+    /// A name written in Python is held to more than that. It is reported only
+    /// where the settings write out every directory Django searches: each
+    /// engine is Django's own and names no `loaders`, each of its `DIRS` is an
+    /// absolute path, every installed app can be found, and nothing in the
+    /// project overrides `TEMPLATES` or `INSTALLED_APPS`. A list of names is
+    /// reported where none of them is there, and a view class only where
+    /// nothing but `TemplateResponseMixin` picks its template.
+    ///
     /// ## Examples
     /// ```django
     /// {% extends "blog/bass.html" %}    {# error: the template is `blog/base.html` #}
+    /// ```
+    ///
+    /// ```python
+    /// render(request, "blog/psot.html")  # error: the template is `blog/post.html`
     /// ```
     pub static UNRESOLVED_TEMPLATE = {
         summary: "detects a reference to a template that is not there",

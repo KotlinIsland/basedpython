@@ -13,6 +13,7 @@
 //! a view renders and the route name a view reverses are plain strings to python,
 //! and it is what lets the python services see them for what they are.
 
+mod bindings;
 mod builtins;
 mod code_lens;
 mod completion;
@@ -23,6 +24,7 @@ mod hover;
 mod index;
 mod inlay_hints;
 mod lexer;
+mod names;
 mod project;
 mod python;
 mod references;
@@ -30,8 +32,10 @@ mod rename;
 mod resolve;
 mod routes;
 mod semantic_tokens;
+mod settings;
 mod signature_help;
 mod symbols;
+mod templates;
 mod test_discovery;
 mod uses;
 
@@ -235,7 +239,9 @@ pub(crate) fn django_python_diagnostics(
     env: &ProgramEnvironment<'_>,
     file: File,
 ) -> Vec<Diagnostic> {
-    routes::diagnostics(db, env, file)
+    let mut found = routes::diagnostics(db, env, file);
+    found.extend(names::diagnostics(db, file));
+    found
 }
 
 /// django's checks, as something [`ty_project::Project::check`] can run
