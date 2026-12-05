@@ -29,6 +29,7 @@ use ty_python_semantic::types::ide_support::{
 };
 
 use super::bindings::{Binding, ModuleBindings, Read, Reads, bindings_of, module_bindings};
+use super::names::AS_VIEW;
 use super::project::{self, defined, defined_as};
 use super::settings::{
     INSTALLED_APPS_SETTING, Overrides, ROOT_URLCONF_SETTING, Settings, overrides, settings_files,
@@ -455,11 +456,16 @@ impl Reader<'_> {
                     .map_or(Url::Opaque, |include| Url::Include(Box::new(include))),
                 view if self.is_admin_urls(view) => Url::Admin,
                 // django takes a tuple or a list for what an `include()` returned,
-                // and anything else for a view
-                view if is_never_tuple_or_list(&self.model, view) => Url::Route(Box::new(Route {
-                    name,
-                    takes: takes(false),
-                })),
+                // and anything else for a view. its own `as_view()` returns a function,
+                // which is read off where it is defined as it has no type without stubs
+                view if matches!(view, Expr::Call(made) if self.calls(&made.func, AS_VIEW.0, AS_VIEW.1))
+                    || is_never_tuple_or_list(&self.model, view) =>
+                {
+                    Url::Route(Box::new(Route {
+                        name,
+                        takes: takes(false),
+                    }))
+                }
                 _ => Url::Opaque,
             };
         }

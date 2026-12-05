@@ -99,7 +99,7 @@ const TEMPLATE_SITES: &[TemplateSite] = &[
 const TEMPLATE_NAME: &str = "template_name";
 
 /// what a view class is made into a view with
-const AS_VIEW: (&str, &str) = ("django.views.generic.base", "as_view");
+pub(super) const AS_VIEW: (&str, &str) = ("django.views.generic.base", "as_view");
 
 /// the class that reads `template_name`, and loads the template it names and no other
 const TEMPLATE_RESPONSE_MIXIN: (&str, &str) =
@@ -789,6 +789,15 @@ mod tests {
                 name = None
             ",
         ),
+        ("django/utils/__init__.py", ""),
+        (
+            "django/utils/decorators.py",
+            "
+            class classonlymethod(classmethod):
+                def __get__(self, instance, cls=None):
+                    return super().__get__(instance, cls)
+            ",
+        ),
         ("django/views/__init__.py", ""),
         (
             "django/views/generic/__init__.py",
@@ -801,8 +810,11 @@ mod tests {
         (
             "django/views/generic/base.py",
             "
+            from django.utils.decorators import classonlymethod
+
+
             class View:
-                @classmethod
+                @classonlymethod
                 def as_view(cls, **initkwargs): ...
 
 
@@ -1903,6 +1915,20 @@ class ShopConfig(AppConfig):
                 "a view of no known type",
                 "
                 urlpatterns += [path('unknown/', getattr(pages, 'included'))]
+                ",
+            ),
+            (
+                "a view made by an as_view() that isn't django's own",
+                "
+                from django.utils.decorators import classonlymethod
+
+
+                class Included(pages.Page):
+                    @classonlymethod
+                    def as_view(cls, **initkwargs):
+                        return ([path('nope/', pages.index, name='nope')], None, None)
+
+                urlpatterns += [path('made/', Included.as_view())]
                 ",
             ),
             (
