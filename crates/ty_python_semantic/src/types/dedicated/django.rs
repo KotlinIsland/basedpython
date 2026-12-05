@@ -6407,7 +6407,7 @@ pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMetho
         "create" | "acreate" => Some(QuerysetMethodKind::Create),
         "update" | "aupdate" => Some(QuerysetMethodKind::Update),
         "order_by" | "only" | "defer" | "values" | "values_list" | "earliest" | "latest"
-        | "aearliest" | "alatest" => Some(QuerysetMethodKind::FieldNames),
+        | "aearliest" | "alatest" | "distinct" => Some(QuerysetMethodKind::FieldNames),
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
         "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
         _ => None,

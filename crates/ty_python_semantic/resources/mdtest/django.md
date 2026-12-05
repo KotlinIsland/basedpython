@@ -2241,6 +2241,7 @@ class Manager(Generic[_T]):
     def get(self, *args: object, **kwargs: object) -> _T: ...
     def create(self, **kwargs: object) -> _T: ...
     def order_by(self, *field_names: str) -> QuerySet[_T, _T]: ...
+    def distinct(self, *field_names: str) -> QuerySet[_T, _T]: ...
     def values(self, *fields: str, **expressions: object) -> QuerySet[_T, dict[str, object]]: ...
     def values_list(self, *fields: str, flat: bool = False, named: bool = False) -> QuerySet[_T, object]: ...
 ```
@@ -2304,6 +2305,12 @@ Author.objects.order_by("bogus")
 
 # error: [invalid-field-lookup] "Model `Author` has no field `missing` (in lookup `author__missing`)"
 Book.objects.filter(author__missing="x")
+
+# `distinct()`'s field names are resolved as `order_by()`'s are
+Book.objects.distinct("author__name")  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+Book.objects.distinct("author__nme")
 ```
 
 ## Field names in a model's indexes and constraints

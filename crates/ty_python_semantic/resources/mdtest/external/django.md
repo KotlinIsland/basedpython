@@ -1765,6 +1765,12 @@ Author.objects.order_by("bogus")
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nonfield` (in lookup `author__nonfield`)"
 Book.objects.filter(author__nonfield="x")
+
+# `distinct()`'s field names, a postgres feature, are resolved as `order_by()`'s are
+Book.objects.distinct("title", "author__name")  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.distinct("titel")
 ```
 
 ## `update()` keywords
