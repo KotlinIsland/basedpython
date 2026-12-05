@@ -5626,6 +5626,48 @@ Author.objects.filter(name="x")
 Author.objects.filter(nam="x")
 ```
 
+## Field names a queryset method takes in a `.by` file
+
+The field names given to a queryset's methods are checked in a `.by` file as in a `.py` one.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    class Meta:
+        # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `indexes`)"
+        indexes = [models.Index(fields=["titel"])]
+
+# error: [invalid-field-lookup] "Model `Book` has no field `athor` (in `select_related`)"
+Book.objects.select_related("athor")
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.update(titel="x")
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `bulk_update`)"
+Book.objects.bulk_update([], ["titel"])
+```
+
 ## Lookups written as expressions
 
 basedpython spells the `__` lookup DSL as ordinary expressions. A name in the leading position of a
