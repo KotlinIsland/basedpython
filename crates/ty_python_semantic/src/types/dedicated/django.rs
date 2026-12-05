@@ -6392,6 +6392,10 @@ pub(in crate::types) enum QuerysetMethodKind {
     Create,
     /// positional `*args` are literal field-name strings (`order_by("name")`)
     FieldNames,
+    /// positional `*args` are relation paths `select_related` follows
+    SelectRelated,
+    /// positional `*args` are attribute paths, or `Prefetch` objects, `prefetch_related` follows
+    PrefetchRelated,
 }
 
 pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
@@ -6401,6 +6405,8 @@ pub(in crate::types) fn queryset_method_kind(name: &str) -> Option<QuerysetMetho
         "create" | "acreate" => Some(QuerysetMethodKind::Create),
         "order_by" | "only" | "defer" | "values" | "values_list" | "earliest" | "latest"
         | "aearliest" | "alatest" => Some(QuerysetMethodKind::FieldNames),
+        "select_related" => Some(QuerysetMethodKind::SelectRelated),
+        "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
         _ => None,
     }
 }
@@ -7203,6 +7209,166 @@ pub(in crate::types) fn resolve_field_name<'db>(
     }
 }
 
+/// why django refuses a `select_related()` or `prefetch_related()` path, where it certainly does
+pub(in crate::types) enum RelationPathFailure {
+    /// `segment` names nothing `model` has by that kind of name
+    Unknown { model: Box<str>, segment: Box<str> },
+    /// `segment` is a field of `model` that the method can't follow
+    NotFollowable { model: Box<str>, segment: Box<str> },
+}
+
+/// resolve a `select_related()` path (`author__profile`) against `model`
+///
+/// django's compiler follows each segment from the forward fields of the model it has reached,
+/// where it must be a foreign key or a one-to-one field, and from the one-to-one relations
+/// declared to that model. anything else is a `FieldError` when the queryset runs: a name of no
+/// field, a concrete field, an attname, `pk`, a many-to-many field. a reverse relation is
+/// followed only when it is one-to-one, which isn't read here, so a path stops being checked at
+/// one
+pub(in crate::types) fn resolve_select_related<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    path: &str,
+) -> Option<RelationPathFailure> {
+    let mut model = model;
+    for segment in path.split("__") {
+        let field = match LookupField::resolve(db, env, model, segment) {
+            LookupField::Field(field) => field,
+            LookupField::Reverse { .. } | LookupField::Undetermined => return None,
+            LookupField::Unknown => {
+                return Some(RelationPathFailure::Unknown {
+                    model: model.name(db).as_str().into(),
+                    segment: segment.into(),
+                });
+            }
+        };
+        if field.is_relation {
+            model = field.relation_model?;
+            continue;
+        }
+        // a relation field other than a foreign key may be one django follows, as a
+        // `ForeignObject` is, but a many-to-many field never is
+        let declared = field
+            .declared_type
+            .and_then(|ty| instance_static_class(db, env, ty));
+        if declared.is_some_and(|class| {
+            has_base_named(db, class, "django.db.models.fields.related", "RelatedField")
+                && !has_base(db, class, KnownClass::DjangoManyToManyField)
+        }) {
+            return None;
+        }
+        return Some(RelationPathFailure::NotFollowable {
+            model: model.name(db).as_str().into(),
+            segment: segment.into(),
+        });
+    }
+    None
+}
+
+/// resolve a `prefetch_related()` lookup of a single attribute (`tags`) against `model`
+///
+/// django prefetches the last attribute of a lookup only through a descriptor of the model's
+/// class, so an attribute the model doesn't have is an error once the queryset fetches a row.
+/// a lookup of several attributes may pass through what an earlier lookup stored on the
+/// instances, so only a single attribute is read
+pub(in crate::types) fn resolve_prefetch_related<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    attribute: &str,
+) -> Option<RelationPathFailure> {
+    if attribute.contains("__") || field_ref(db, env, model, attribute).is_some() {
+        return None;
+    }
+    let instance = Type::instance(db, env, model.default_specialization(db));
+    matches!(instance.member(db, env, attribute).place, Place::Undefined).then(|| {
+        RelationPathFailure::Unknown {
+            model: model.name(db).as_str().into(),
+            segment: attribute.into(),
+        }
+    })
+}
+
+/// a `prefetch_related()` argument whose lookup is a literal: a string, or a `Prefetch(...)` call
+pub(in crate::types) struct PrefetchLookup<'a> {
+    /// the attributes the lookup follows
+    pub(in crate::types) through: &'a ast::ExprStringLiteral,
+    /// what django records the lookup as done under: the lookup itself, or for a single
+    /// attribute stored elsewhere, its `to_attr`. `None` where that can't be read
+    pub(in crate::types) prefetch_to: Option<&'a str>,
+}
+
+/// the literal lookup a `prefetch_related()` argument names, `call_class` answering the class a
+/// call calls. `None` for an argument that can't be read
+pub(in crate::types) fn prefetch_lookup<'a, 'db>(
+    db: &'db dyn Db,
+    argument: &'a ast::Expr,
+    call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
+) -> Option<PrefetchLookup<'a>> {
+    match argument {
+        ast::Expr::StringLiteral(literal) => Some(PrefetchLookup {
+            through: literal,
+            prefetch_to: Some(literal.value.to_str()),
+        }),
+        ast::Expr::Call(call)
+            if call_class(call).is_some_and(|class| {
+                has_base_named(db, class, "django.db.models.query", "Prefetch")
+                    && member_definer_is_djangos(db, class, "__init__")
+            }) =>
+        {
+            let through = call
+                .arguments
+                .find_argument_value("lookup", 0)?
+                .as_string_literal_expr()?;
+            let lookup = through.value.to_str();
+            let prefetch_to = match call.arguments.find_argument_value("to_attr", 2) {
+                None | Some(ast::Expr::NoneLiteral(_)) => Some(lookup),
+                Some(ast::Expr::StringLiteral(to_attr)) if !lookup.contains("__") => {
+                    Some(to_attr.value.to_str())
+                }
+                // a lookup of several attributes is recorded under one of several, which no
+                // single attribute is
+                Some(ast::Expr::StringLiteral(_)) => Some(lookup),
+                Some(_) => None,
+            };
+            Some(PrefetchLookup {
+                through,
+                prefetch_to,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// whether a manager instance makes its querysets with `BaseManager.get_queryset`, which starts
+/// each with no lookups to prefetch
+///
+/// a manager class of django's beyond `django.db.models.manager` may make them otherwise even
+/// where its stub says nothing of it: a related manager hands back the queryset an earlier
+/// prefetch stored on the instance, lookups and all
+pub(in crate::types) fn manager_queryset_is_plain<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    self_instance: Type<'db>,
+) -> bool {
+    const MANAGER_MODULE: &str = "django.db.models.manager";
+    let Some(class) = instance_static_class(db, env, self_instance) else {
+        return false;
+    };
+    has_base(db, class, KnownClass::DjangoManager)
+        && member_definer_module(db, class, "get_queryset").as_deref() == Some(MANAGER_MODULE)
+        && class
+            .iter_mro(db, None)
+            .filter_map(ClassBase::into_class)
+            .filter_map(|base| base.class_literal(db).as_static())
+            .filter_map(|base| file_to_module(db, base.program_file(db).resolver_file(db)))
+            .all(|module| {
+                let name = module.name(db).as_str();
+                name == MANAGER_MODULE || !name.starts_with("django.")
+            })
+}
+
 // ---------------------------------------------------------------------------
 // class-body field-name lists
 //
@@ -7425,7 +7591,7 @@ impl LocalFieldsOption {
                     .filter(|call| {
                         call_class(call).is_some_and(|class| {
                             has_base_named(db, class, module, class_name)
-                                && initializer_is_djangos(db, class)
+                                && member_definer_is_djangos(db, class, "__init__")
                         })
                     })
                     .flat_map(|call| {
@@ -7466,20 +7632,25 @@ fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = (&str, TextRa
     })
 }
 
-/// whether the `__init__` an instance of `class` is made with is one of django's own, so that its
-/// keywords mean what django's say
-fn initializer_is_djangos(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
-    class
+/// whether the class `class` reads its attribute `name` from is one of django's own, so that the
+/// attribute does what django's does
+fn member_definer_is_djangos(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> bool {
+    member_definer_module(db, class, name).is_some_and(|module| module.starts_with("django."))
+}
+
+/// the module of the class `class` reads its attribute `name` from
+fn member_definer_module(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> Option<String> {
+    let definer = class
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.class_literal(db).as_static())
         .find(|base| {
             place_table(db, base.body_scope(db))
-                .symbol_id("__init__")
+                .symbol_id(name)
                 .is_some()
-        })
-        .and_then(|base| file_to_module(db, base.program_file(db).resolver_file(db)))
-        .is_some_and(|module| module.name(db).as_str().starts_with("django."))
+        })?;
+    let module = file_to_module(db, definer.program_file(db).resolver_file(db))?;
+    Some(module.name(db).as_str().to_string())
 }
 
 /// what a name in a model `Meta` option checked by `Model._check_local_fields` names

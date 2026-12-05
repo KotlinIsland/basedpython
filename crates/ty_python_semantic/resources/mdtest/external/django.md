@@ -1767,6 +1767,69 @@ Author.objects.order_by("bogus")
 Book.objects.filter(author__nonfield="x")
 ```
 
+## Relation paths of `select_related` and `prefetch_related`
+
+`select_related()` follows forward foreign keys and one-to-one fields and the one-to-one relations
+declared to the model, and raises a `FieldError` for any other name once the queryset runs.
+`prefetch_related()` follows attributes of the model's class, and raises an `AttributeError` for
+one the model doesn't have once the queryset fetches a row.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models import Prefetch
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Profile(models.Model):
+    author = models.OneToOneField(Author, on_delete=models.CASCADE)
+
+class Tag(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    tags = models.ManyToManyField(Tag)
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+Review.objects.select_related("book__author__profile")  # ok
+Author.objects.select_related("profile")  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `athor` (in `select_related`)"
+Book.objects.filter(title="x").select_related("athor")
+
+# error: [invalid-field-lookup] "`title` of model `Book` is not a foreign key or a one-to-one field (in `select_related` path `book__title`)"
+Review.objects.select_related("book__title")
+
+Book.objects.prefetch_related("tags", "review_set", Prefetch("author"))  # ok
+Author.objects.prefetch_related("book_set__tags")  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no attribute `tgs` (in `prefetch_related`)"
+Book.objects.prefetch_related("tgs")
+
+# a related manager may hand back a queryset an earlier prefetch made, lookups and all
+Book().tags.prefetch_related("nope")  # ok
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own

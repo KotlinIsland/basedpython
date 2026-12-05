@@ -2484,6 +2484,192 @@ class Note(models.Model):
         indexes = [Covering(fields=["nope"], name="covering")]  # ok
 ```
 
+## Relation paths of `select_related` and `prefetch_related`
+
+`select_related()` follows foreign keys and one-to-one fields, `__` by `__`, and refuses with a
+`FieldError` a name of no field, a concrete field, an attname, `pk` or a many-to-many field.
+`prefetch_related()` follows attributes of the model's class, and refuses one the model doesn't
+have once the queryset fetches a row.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.fields import Field as Field, CharField as CharField
+from django.db.models.fields.related import ForeignKey as ForeignKey, ManyToManyField as ManyToManyField
+from django.db.models.manager import Manager as Manager
+from django.db.models.query import Prefetch as Prefetch, QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class ModelBase(type): ...
+
+class Model(metaclass=ModelBase):
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | int
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+from django.db.models.fields import Field, _ST, _GT
+
+_To = TypeVar("_To")
+_Through = TypeVar("_Through")
+
+class RelatedField(Field[_ST, _GT]): ...
+
+class ForeignKey(RelatedField[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, null: bool = False, **kwargs: Any) -> None: ...
+
+class ManyToManyField(RelatedField[Any, Any], Generic[_To, _Through]):
+    def __init__(self, to: Any, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T")
+
+class BaseManager(Generic[_T]):
+    def get_queryset(self) -> QuerySet[_T, _T]: ...
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def select_related(self, *fields: str | None) -> QuerySet[_T, _T]: ...
+    def prefetch_related(self, *lookups: object) -> QuerySet[_T, _T]: ...
+
+class Manager(BaseManager[_T]): ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+_Model = TypeVar("_Model")
+_Row = TypeVar("_Row")
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_Model, _Row]: ...
+    def select_related(self, *fields: str | None) -> QuerySet[_Model, _Row]: ...
+    def prefetch_related(self, *lookups: object) -> QuerySet[_Model, _Row]: ...
+
+class Prefetch:
+    def __init__(self, lookup: str, queryset: Any = None, to_attr: str | None = None) -> None: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Tag(models.Model):
+    name = models.CharField()
+
+class Post(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+    tags = models.ManyToManyField(Tag)
+
+class Comment(models.Model):
+    post = models.ForeignKey(Post)
+
+Comment.objects.select_related("post", "post__author", None)  # ok
+Post.objects.filter(title="x").select_related("author")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `athor` (in `select_related`)"
+Post.objects.select_related("athor")
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in `select_related` path `post__author__nme`)"
+Comment.objects.select_related("post__author__nme")
+
+# error: [invalid-field-lookup] "`tags` of model `Post` is not a foreign key or a one-to-one field (in `select_related`)"
+Post.objects.select_related("tags")
+
+# error: [invalid-field-lookup] "`author_id` of model `Post` is not a foreign key or a one-to-one field (in `select_related`)"
+Post.objects.select_related("author_id")
+
+Post.objects.prefetch_related("tags", "author", "comment_set", models.Prefetch("tags"))  # ok
+Post.objects.prefetch_related("tags__nme")  # ok: only a single attribute is read
+
+# error: [invalid-field-lookup] "Model `Post` has no attribute `tgs` (in `prefetch_related`)"
+Post.objects.prefetch_related("tgs")
+
+# error: [invalid-field-lookup] "Model `Post` has no attribute `comment` (in `prefetch_related`)"
+Post.objects.prefetch_related(models.Prefetch("comment"))
+
+# django skips a lookup it has already recorded as done, and a queryset may carry lookups an
+# earlier call added, so a name an earlier `to_attr` stores, and any lookup on a queryset rather
+# than on a manager, is left alone
+Post.objects.prefetch_related(models.Prefetch("tags", to_attr="tag_list"), "tag_list")  # ok
+Post.objects.filter(title="x").prefetch_related("tgs")  # ok
+```
+
 ## Managers made from a queryset
 
 `BaseManager.from_queryset(SomeQuerySet)` makes a new manager class at runtime, a subclass of the
