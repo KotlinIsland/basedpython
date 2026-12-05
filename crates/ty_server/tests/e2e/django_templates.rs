@@ -1468,6 +1468,11 @@ fn server_naming_a_template() -> Result<TestServer> {
 
 /// the template names the server reports in the view module
 fn unresolved_templates(server: &mut TestServer) -> Vec<String> {
+    reported_in_views(server, "unresolved-template")
+}
+
+/// what the server reports of `rule` in the view module
+fn reported_in_views(server: &mut TestServer, rule: &str) -> Vec<String> {
     let report = server.document_diagnostic_request(SystemPath::new("src/blog/views.py"), None);
     let DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(report) = report else {
         panic!("expected a full report, got {report:?}");
@@ -1477,9 +1482,7 @@ fn unresolved_templates(server: &mut TestServer) -> Vec<String> {
         .full_document_diagnostic_report
         .items
         .into_iter()
-        .filter(|diagnostic| {
-            diagnostic.code == Some(lsp_types::Code::String("unresolved-template".to_string()))
-        })
+        .filter(|diagnostic| diagnostic.code == Some(lsp_types::Code::String(rule.to_string())))
         .map(|diagnostic| match diagnostic.message {
             lsp_types::Message::String(message) => message,
             lsp_types::Message::MarkupContent(message) => message.value,
@@ -1550,6 +1553,134 @@ fn a_template_named_in_python_is_not_reported_once_the_settings_stop_saying_wher
     }]);
 
     assert_eq!(unresolved_templates(&mut server), Vec::<String>::new());
+
+    Ok(())
+}
+
+const REVERSING_VIEWS: &str = "\
+from django.urls import reverse
+
+
+def card(request):
+    return reverse('blog:card')
+";
+
+const REVERSED_URLS: &str = "\
+from django.urls import include, path
+
+urlpatterns = [path('blog/', include('blog.urls'))]
+";
+
+/// a project whose view reverses a route no pattern names, with a url tree that is
+/// written out and as much of django as its calls are told by
+fn server_reversing_a_route() -> Result<TestServer> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(
+            SystemPath::new("src/manage.py"),
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+        )?
+        .with_file(SystemPath::new("src/project/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/project/settings.py"),
+            "INSTALLED_APPS = ['blog']\n\nROOT_URLCONF = 'project.urls'\n",
+        )?
+        .with_file(SystemPath::new("src/project/urls.py"), REVERSED_URLS)?
+        .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/django/urls/__init__.py"),
+            "from .base import reverse\nfrom .conf import include, path\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/urls/base.py"),
+            "def reverse(viewname, urlconf=None, args=None, kwargs=None, current_app=None): ...\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/urls/conf.py"),
+            "def include(arg, namespace=None): ...\n\n\ndef path(route, view, kwargs=None, name=None): ...\n",
+        )?
+        .with_file(SystemPath::new("src/blog/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/blog/urls.py"),
+            "from django.urls import path\n\
+             \n\
+             from . import views\n\
+             \n\
+             app_name = 'blog'\n\
+             urlpatterns = [path('', views.card, name='index')]\n",
+        )?
+        .with_file(SystemPath::new("src/blog/views.py"), REVERSING_VIEWS)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(SystemPath::new("src/blog/views.py"), REVERSING_VIEWS, 1);
+
+    Ok(server)
+}
+
+#[test]
+fn a_route_named_in_python_is_reported_until_a_url_configuration_names_it() -> Result<()> {
+    let mut server = server_reversing_a_route()?;
+    assert_eq!(
+        reported_in_views(&mut server, "unresolved-route"),
+        ["no route named `blog:card`"]
+    );
+
+    let urls = SystemPath::new("src/blog/urls.py");
+    server.write_file(
+        urls,
+        "from django.urls import path\n\
+         \n\
+         from . import views\n\
+         \n\
+         app_name = 'blog'\n\
+         urlpatterns = [\n\
+         \x20   path('', views.card, name='index'),\n\
+         \x20   path('card/', views.card, name='card'),\n\
+         ]\n",
+    )?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(urls),
+        kind: FileChangeType::Changed,
+    }]);
+
+    assert_eq!(
+        reported_in_views(&mut server, "unresolved-route"),
+        Vec::<String>::new()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn a_route_named_in_python_is_not_reported_once_the_url_tree_stops_being_written_out() -> Result<()>
+{
+    let mut server = server_reversing_a_route()?;
+    assert_eq!(
+        reported_in_views(&mut server, "unresolved-route"),
+        ["no route named `blog:card`"]
+    );
+
+    // the root starts adding patterns a function builds, under any namespace
+    let urls = SystemPath::new("src/project/urls.py");
+    server.write_file(
+        urls,
+        "from django.urls import include, path\n\
+         \n\
+         from project.plugins import plugin_patterns\n\
+         \n\
+         urlpatterns = [path('blog/', include('blog.urls'))]\n\
+         urlpatterns += plugin_patterns()\n",
+    )?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(urls),
+        kind: FileChangeType::Changed,
+    }]);
+
+    assert_eq!(
+        reported_in_views(&mut server, "unresolved-route"),
+        Vec::<String>::new()
+    );
 
     Ok(())
 }

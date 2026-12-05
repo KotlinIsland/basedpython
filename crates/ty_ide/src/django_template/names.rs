@@ -3,13 +3,13 @@
 //! `render(request, "blog/post.html")` names a template, and to python the name
 //! is a string like any other: nothing says it is wrong until django fails to
 //! load it. a template reports the same mistake in an `{% include %}`, and this
-//! is the python side of it
+//! is the python side of it. `reverse("blog:detail")` names a route the same way
 //!
 //! the rule is the one the template checks are written around: a diagnostic only
 //! where django raises. so a name is read only where it is written out at a call
 //! of django's own function, told by where the callee is defined rather than by
 //! what it is called, and it is held against the project only where everything
-//! django would search is known ([`super::templates`])
+//! django would search is known ([`super::templates`], [`super::url_tree`])
 
 use compact_str::{CompactString, ToCompactString};
 use ruff_db::diagnostic::{Annotation, Diagnostic, DiagnosticId, Span};
@@ -20,13 +20,14 @@ use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::file_to_module;
 use ty_project::Db;
-use ty_python_semantic::django_template::UNRESOLVED_TEMPLATE;
+use ty_python_semantic::django_template::{UNRESOLVED_ROUTE, UNRESOLVED_TEMPLATE};
 use ty_python_semantic::lint::{LintId, LintMetadata};
 use ty_python_semantic::types::ide_support::{ClassLineage, class_lineage};
 use ty_python_semantic::{HasType, SemanticModel};
 
 use super::project::{callee_name, defined_as, mentions};
 use super::templates::{self, Bound};
+use super::url_tree;
 
 /// a callable of django's that loads the template it is given the name of
 struct TemplateSite {
@@ -112,10 +113,60 @@ const SINGLE_OBJECT_MIXIN: (&str, &str) = (
 const GET_TEMPLATE_NAMES: &str = "get_template_names";
 const LOADING_MEMBERS: [&str; 2] = ["render_to_response", "response_class"];
 
+/// a callable of django's that reverses the route it is given the name of
+struct RouteSite {
+    module: &'static str,
+    name: &'static str,
+    /// the keyword the name may be given by, which is the first argument too
+    keyword: &'static str,
+    /// where a url configuration to reverse in may be given, by position and by keyword
+    urlconf: Option<(usize, &'static str)>,
+    /// whether what names no route is taken for a url where it reads as one
+    takes_urls: bool,
+}
+
+const ROUTE_SITES: &[RouteSite] = &[
+    RouteSite {
+        module: "django.urls.base",
+        name: "reverse",
+        keyword: "viewname",
+        urlconf: Some((1, "urlconf")),
+        takes_urls: false,
+    },
+    RouteSite {
+        module: "django.urls.base",
+        name: "reverse_lazy",
+        keyword: "viewname",
+        urlconf: Some((1, "urlconf")),
+        takes_urls: false,
+    },
+    RouteSite {
+        module: "django.shortcuts",
+        name: "redirect",
+        keyword: "to",
+        urlconf: None,
+        takes_urls: true,
+    },
+    RouteSite {
+        module: "django.shortcuts",
+        name: "resolve_url",
+        keyword: "to",
+        urlconf: None,
+        takes_urls: true,
+    },
+];
+
+/// what `resolve_url()` returns as it is given: a path relative to the page
+const RELATIVE_URL_PREFIXES: [&str; 2] = ["./", "../"];
+
+/// what makes `resolve_url()` take a string that names no route for a url
+const URL_CHARACTERS: [char; 2] = ['/', '.'];
+
 /// everything wrong with the django names `file` writes out
 pub(crate) fn diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     let mut named: Vec<&str> = TEMPLATE_SITES.iter().map(|site| site.name).collect();
     named.push(TEMPLATE_NAME);
+    named.extend(ROUTE_SITES.iter().map(|site| site.name));
     if !mentions(db, file, &named) {
         return Vec::new();
     }
@@ -175,6 +226,61 @@ impl Checker<'_> {
         };
 
         self.templates(argument, site.one, site.several);
+    }
+
+    /// `reverse("blog:detail")`, `redirect("home")`
+    fn route_call(&mut self, call: &ast::ExprCall) {
+        let Some(site) = ROUTE_SITES
+            .iter()
+            .find(|site| self.calls(&call.func, site.module, site.name))
+        else {
+            return;
+        };
+        let arguments = &call.arguments;
+        let Some(Expr::StringLiteral(literal)) = arguments.find_argument_value(site.keyword, 0)
+        else {
+            return;
+        };
+
+        if let Some((position, keyword)) = site.urlconf {
+            // the url configuration may be among arguments this can't count
+            if arguments.args.iter().any(Expr::is_starred_expr)
+                || arguments
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.arg.is_none())
+            {
+                return;
+            }
+            // and one that is given is another tree than the project's
+            if arguments
+                .find_argument_value(keyword, position)
+                .is_some_and(|urlconf| !urlconf.is_none_literal_expr())
+            {
+                return;
+            }
+        }
+
+        let name = literal.value.to_str();
+        if site.takes_urls
+            && (RELATIVE_URL_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                || name.contains(URL_CHARACTERS))
+        {
+            return;
+        }
+
+        let Some(roots) = url_tree::url_roots(self.db, self.db.project()) else {
+            return;
+        };
+        if !url_tree::resolves(roots, name) {
+            self.report(
+                &UNRESOLVED_ROUTE,
+                contents(literal),
+                format_args!("no route named `{name}`"),
+            );
+        }
     }
 
     /// `View.as_view(template_name="blog/post.html")`
@@ -342,6 +448,7 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
         if let Expr::Call(call) = expr {
             self.template_call(call);
             self.as_view_call(call);
+            self.route_call(call);
         }
 
         walk_expr(self, expr);
@@ -398,6 +505,8 @@ fn contents(string: &ast::ExprStringLiteral) -> TextRange {
 
 #[cfg(test)]
 mod tests {
+    use ruff_python_trivia::textwrap::dedent;
+
     use crate::django_template::tests::TemplateTest;
 
     /// as much of django as loads a template by its name, each callable in the
@@ -408,6 +517,65 @@ mod tests {
             "django/shortcuts.py",
             "
             def render(request, template_name, context=None, content_type=None, status=None, using=None): ...
+
+            def redirect(to, *args, permanent=False, preserve_request=False, **kwargs): ...
+
+            def resolve_url(to, *args, **kwargs): ...
+            ",
+        ),
+        (
+            "django/urls/__init__.py",
+            "
+            from .base import reverse, reverse_lazy, set_urlconf
+            from .conf import include, path, re_path
+            ",
+        ),
+        (
+            "django/urls/base.py",
+            "
+            def reverse(viewname, urlconf=None, args=None, kwargs=None, current_app=None): ...
+
+            def reverse_lazy(viewname, urlconf=None, args=None, kwargs=None, current_app=None): ...
+
+            def set_urlconf(urlconf_name): ...
+            ",
+        ),
+        (
+            "django/urls/conf.py",
+            "
+            def include(arg, namespace=None): ...
+
+            def path(route, view, kwargs=None, name=None): ...
+
+            def re_path(route, view, kwargs=None, name=None): ...
+            ",
+        ),
+        (
+            "django/conf/__init__.py",
+            "
+            class LazySettings: ...
+
+
+            settings = LazySettings()
+            ",
+        ),
+        ("django/conf/urls/__init__.py", ""),
+        (
+            "django/conf/urls/i18n.py",
+            "
+            def i18n_patterns(*urls, prefix_default_language=True): ...
+            ",
+        ),
+        (
+            "django/conf/urls/static.py",
+            "
+            def static(prefix, view=None, **kwargs): ...
+            ",
+        ),
+        (
+            "django/test/__init__.py",
+            "
+            def override_settings(**kwargs): ...
             ",
         ),
         ("django/template/__init__.py", ""),
@@ -496,7 +664,39 @@ mod tests {
             ",
         ),
         ("django/contrib/__init__.py", ""),
-        ("django/contrib/admin/__init__.py", ""),
+        (
+            "django/contrib/admin/__init__.py",
+            "from .sites import AdminSite, site\n",
+        ),
+        (
+            "django/contrib/admin/sites.py",
+            "
+            class AdminSite:
+                def __init__(self, name='admin'):
+                    self.name = name
+
+                @property
+                def urls(self):
+                    return [], 'admin', self.name
+
+
+            site = AdminSite()
+            ",
+        ),
+        (
+            "django/contrib/admin/apps.py",
+            "
+            from django.apps import AppConfig
+
+
+            class SimpleAdminConfig(AppConfig):
+                name = 'django.contrib.admin'
+                default_site = 'django.contrib.admin.sites.AdminSite'
+
+
+            class AdminConfig(SimpleAdminConfig): ...
+            ",
+        ),
         ("django/contrib/admin/templates/admin/base.html", ""),
     ];
 
@@ -1173,6 +1373,824 @@ class ShopConfig(AppConfig):
         );
     }
 
+    // ---- a route name --------------------------------------------------------
+
+    /// a url configuration that is written out: routes of its own, modules it
+    /// includes with a namespace and without one, the admin
+    const URLS: &str = "
+        from django.conf.urls.i18n import i18n_patterns
+        from django.contrib import admin
+        from django.urls import include, path, re_path
+
+        import shop.urls
+        from blog import pages
+
+        listed = [path('listed/', pages.index, name='listed')]
+        home = path('', pages.index, name='home')
+
+        urlpatterns = [
+            home,
+            path('admin/', admin.site.urls),
+            path('blog/', include('blog.urls')),
+            path('second/', include('blog.urls', namespace='second')),
+            path('shop/', include(shop.urls)),
+            path('listed/', include(listed)),
+            path('tupled/', include((listed, 'tupled'))),
+            re_path(r'^year/(?P<year>[0-9]{4})/$', pages.index, name='year'),
+            path('unnamed/', pages.index),
+        ]
+        urlpatterns += i18n_patterns(path('about/', pages.Page.as_view(), name='about'))
+        ";
+
+    const BLOG_URLS: &str = "
+        from django.urls import include, path
+
+        from . import pages
+
+        app_name = 'blog'
+        urlpatterns = [
+            path('', pages.index, name='index'),
+            path('inner/', include('blog.inner')),
+        ]
+        ";
+
+    /// a project whose root url configuration is `urls`, with `views` as the module under test
+    fn routed(urls: &str, views: &str, more: &[(&str, &str)]) -> TemplateTest {
+        let settings = routed_settings();
+        let mut sources = vec![
+            ("project/urls.py", urls),
+            (
+                "blog/pages.py",
+                "
+                from django.views.generic import TemplateView
+
+
+                def index(request): ...
+
+
+                class Page(TemplateView): ...
+                ",
+            ),
+            ("blog/urls.py", BLOG_URLS),
+            (
+                "blog/inner.py",
+                "
+                from django.urls import path
+
+                from . import pages
+
+                app_name = 'inner'
+                urlpatterns = [path('leaf/', pages.index, name='leaf')]
+                ",
+            ),
+            ("shop/__init__.py", ""),
+            (
+                "shop/urls.py",
+                "
+                from django.urls import path
+
+                from blog import pages
+
+                urlpatterns = [path('', pages.index, name='shop-index')]
+                ",
+            ),
+        ];
+        sources.extend_from_slice(more);
+
+        project_with(&settings, views, &sources)
+    }
+
+    /// [`SETTINGS`] naming `project.urls` as the root url configuration
+    fn routed_settings() -> String {
+        format!("{}\nROOT_URLCONF = 'project.urls'\n", dedent(SETTINGS))
+    }
+
+    fn check_routes(views: &str) -> Vec<String> {
+        routed(URLS, views, &[]).python_diagnostics("blog/views.py")
+    }
+
+    #[test]
+    fn a_route_no_pattern_names_is_reported_where_django_is_asked_to_reverse_it() {
+        assert_eq!(
+            check_routes(
+                "
+                from django import urls
+                from django.shortcuts import redirect, resolve_url
+                from django.urls import reverse, reverse_lazy
+
+
+                def view(request):
+                    reverse('nope')
+                    reverse(viewname='nope_keyword')
+                    reverse('nope_none', None)
+                    urls.reverse('nope_attribute')
+                    resolve_url('nope_resolved')
+                    return redirect('nope_redirect', permanent=True)
+
+
+                class View:
+                    success_url = reverse_lazy('nope_lazy')
+                "
+            ),
+            [
+                "unresolved-route Error: no route named `nope` [nope]",
+                "unresolved-route Error: no route named `nope_keyword` [nope_keyword]",
+                "unresolved-route Error: no route named `nope_none` [nope_none]",
+                "unresolved-route Error: no route named `nope_attribute` [nope_attribute]",
+                "unresolved-route Error: no route named `nope_resolved` [nope_resolved]",
+                "unresolved-route Error: no route named `nope_redirect` [nope_redirect]",
+                "unresolved-route Error: no route named `nope_lazy` [nope_lazy]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_route_the_url_tree_names_is_not_reported() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.shortcuts import redirect
+                from django.urls import reverse
+
+
+                def view(request):
+                    reverse('home')
+                    reverse('year', kwargs={'year': 2024})
+                    reverse('about')
+                    reverse('shop-index')
+                    reverse('listed')
+                    reverse('blog:index')
+                    reverse('second:index')
+                    reverse('tupled:listed')
+                    reverse('blog:inner:leaf')
+                    reverse('second:inner:leaf')
+                    reverse('admin:index')
+                    reverse('admin:auth_user_changelist')
+                    return redirect('home')
+                "
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_route_is_looked_for_under_the_namespace_it_is_named_with() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.urls import reverse
+
+
+                def view(request):
+                    reverse('index')
+                    reverse('blog:home')
+                    reverse('nope:index')
+                    reverse('inner:leaf')
+                    reverse('blog:nope:leaf')
+                    reverse('tupled:home')
+                "
+            ),
+            [
+                "unresolved-route Error: no route named `index` [index]",
+                "unresolved-route Error: no route named `blog:home` [blog:home]",
+                "unresolved-route Error: no route named `nope:index` [nope:index]",
+                "unresolved-route Error: no route named `inner:leaf` [inner:leaf]",
+                "unresolved-route Error: no route named `blog:nope:leaf` [blog:nope:leaf]",
+                "unresolved-route Error: no route named `tupled:home` [tupled:home]",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_redirect_takes_for_a_url_is_not_a_route() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.shortcuts import redirect, resolve_url
+                from django.urls import reverse
+
+                NAME = 'nope_variable'
+
+
+                def view(request, post):
+                    redirect('/nope/')
+                    redirect('nope.html')
+                    redirect('./nope')
+                    redirect('../nope')
+                    redirect('https://example.com/')
+                    redirect(post)
+                    redirect(NAME)
+                    resolve_url('nope/')
+                    reverse(NAME)
+                    reverse(post)
+                    # reverse() takes nothing for a url
+                    reverse('nope.html')
+                "
+            ),
+            ["unresolved-route Error: no route named `nope.html` [nope.html]"]
+        );
+    }
+
+    #[test]
+    fn a_name_reversed_in_another_url_configuration_is_not_read() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.urls import reverse
+
+                ARGUMENTS = ['shop.urls']
+
+
+                def view(request):
+                    reverse('shop-index', urlconf='shop.urls')
+                    reverse('nope', 'shop.urls')
+                    reverse('nope', *ARGUMENTS)
+                    reverse('nope', **{'urlconf': 'shop.urls'})
+                "
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_reversing_call_is_told_by_where_its_callee_is_defined() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.urls import reverse as django_reverse
+
+
+                def reverse(name):
+                    return name
+
+
+                def redirect(name):
+                    return name
+
+
+                def view(request):
+                    reverse('nope')
+                    return redirect('nope')
+                "
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    const ROUTE_TYPO: &str = "
+        from django.urls import reverse
+
+
+        def view(request):
+            return reverse('nope')
+        ";
+
+    const ROUTE_REPORTED: &[&str] = &["unresolved-route Error: no route named `nope` [nope]"];
+
+    /// [`URLS`] with more statements after it
+    fn urls_with(more: &str) -> String {
+        format!("{}\n{}", dedent(URLS), dedent(more))
+    }
+
+    #[test]
+    fn nothing_is_reported_where_a_part_of_the_url_tree_cannot_be_read() {
+        let reported: Vec<_> = [
+            (
+                "a list a function built",
+                "
+                def more():
+                    return [path('more/', pages.index, name='nope')]
+
+                urlpatterns += more()
+                ",
+            ),
+            (
+                "the urls of a router",
+                "
+                class Router:
+                    @property
+                    def urls(self):
+                        return [path('routed/', pages.index, name='nope')]
+
+                urlpatterns += [path('api/', include(Router().urls))]
+                ",
+            ),
+            (
+                "a name that is computed",
+                "
+                PREFIX = 'no'
+                urlpatterns += [path('computed/', pages.index, name=PREFIX + 'pe')]
+                ",
+            ),
+            (
+                "patterns added in a loop",
+                "
+                for name in ['nope']:
+                    urlpatterns.append(path(name, pages.index, name=name))
+                ",
+            ),
+            (
+                "patterns a comprehension makes",
+                "
+                urlpatterns += [path(name, pages.index, name=name) for name in ['nope']]
+                ",
+            ),
+            (
+                "a list handed to a function",
+                "
+                def register(patterns):
+                    patterns.append(path('nope/', pages.index, name='nope'))
+
+                register(urlpatterns)
+                ",
+            ),
+            (
+                "a list changed under another name",
+                "
+                same = urlpatterns
+                same.append(path('nope/', pages.index, name='nope'))
+                ",
+            ),
+            (
+                "a view that may be what an include() returned",
+                "
+                included = ([path('nope/', pages.index, name='nope')], None, None)
+                urlpatterns += [path('included/', included)]
+                ",
+            ),
+            (
+                "a view of no known type",
+                "
+                urlpatterns += [path('unknown/', getattr(pages, 'included'))]
+                ",
+            ),
+            (
+                "a pattern made with arguments that can't be counted",
+                "
+                ARGUMENTS = {'name': 'nope'}
+                urlpatterns += [path('spread/', pages.index, **ARGUMENTS)]
+                ",
+            ),
+            (
+                "an included module that can't be found",
+                "
+                urlpatterns += [path('missing/', include('missing.urls'))]
+                ",
+            ),
+            (
+                "an include whose target is computed",
+                "
+                urlpatterns += [path('computed/', include('.'.join(['blog', 'more'])))]
+                ",
+            ),
+            (
+                "a namespace given to patterns that have no app name",
+                "
+                urlpatterns += [path('odd/', include(listed, namespace='odd'))]
+                ",
+            ),
+            (
+                "patterns another callable wraps",
+                "
+                def wrapped(*patterns):
+                    return [path('nope/', pages.index, name='nope'), *patterns]
+
+                urlpatterns = wrapped(*urlpatterns)
+                ",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, more)| {
+            !routed(&urls_with(more), ROUTE_TYPO, &[])
+                .python_diagnostics("blog/views.py")
+                .is_empty()
+        })
+        .map(|(why, _)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn what_cannot_be_read_under_a_namespace_leaves_the_names_outside_it_known() {
+        let test = routed(
+            &urls_with("urlpatterns += [path('built/', include('built.urls'))]"),
+            "
+            from django.urls import reverse
+
+
+            def view(request):
+                reverse('built:anything')
+                reverse('nope')
+            ",
+            &[
+                ("built/__init__.py", ""),
+                (
+                    "built/urls.py",
+                    "
+                    app_name = 'built'
+                    urlpatterns = make()
+                    ",
+                ),
+            ],
+        );
+
+        assert_eq!(test.python_diagnostics("blog/views.py"), ROUTE_REPORTED);
+    }
+
+    #[test]
+    fn nothing_is_reported_where_an_included_module_names_its_namespace_another_way() {
+        let reported: Vec<_> = [
+            ("computed", "app_name = 'BLOG'.lower()"),
+            ("imported from nowhere", "from missing import app_name"),
+            (
+                "bound in a function",
+                "def name():\n    global app_name\n    app_name = 'x'",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, app_name)| {
+            let urls = format!(
+                "from django.urls import path\n\nfrom . import pages\n\n{app_name}\nurlpatterns = [path('', pages.index, name='index')]\n"
+            );
+            !routed(URLS, ROUTE_TYPO, &[("blog/urls.py", &urls)])
+                .python_diagnostics("blog/views.py")
+                .is_empty()
+        })
+        .map(|(why, _)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn nothing_is_reported_where_django_may_run_under_another_url_configuration() {
+        let reported: Vec<_> = [
+            (
+                "an override that isn't written out",
+                "
+                from django.test import override_settings
+
+                URLS = 'blog.' + 'test_urls'
+
+
+                @override_settings(ROOT_URLCONF=URLS)
+                class Test: ...
+                ",
+            ),
+            (
+                "set_urlconf()",
+                "
+                from django.urls import set_urlconf
+
+
+                def enter(tenant):
+                    set_urlconf(tenant)
+                ",
+            ),
+            (
+                "a request given one of its own",
+                "
+                def middleware(request):
+                    request.urlconf = 'blog.tenant_urls'
+                ",
+            ),
+            (
+                "the setting assigned",
+                "
+                from django.conf import settings
+
+
+                def use(module):
+                    settings.ROOT_URLCONF = module
+                ",
+            ),
+            (
+                "the setting named for a callee to set",
+                "
+                from django.conf import settings
+
+
+                def use(module):
+                    setattr(settings, 'ROOT_URLCONF', module)
+                ",
+            ),
+            (
+                "another settings module that computes it",
+                "
+                ROOT_URLCONF = '.'.join(['project', 'urls'])
+                ",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, tests)| {
+            !routed(URLS, ROUTE_TYPO, &[("blog/tests.py", tests)])
+                .python_diagnostics("blog/views.py")
+                .is_empty()
+        })
+        .map(|(why, _)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn nothing_is_reported_where_the_settings_do_not_name_the_root() {
+        let views = "
+            from django.urls import reverse
+
+
+            def view(request):
+                return reverse('nope')
+            ";
+
+        // the settings name no root at all, and then one that is computed
+        assert_eq!(check(SETTINGS, views), Vec::<String>::new());
+        assert_eq!(
+            check(
+                &format!(
+                    "{}\nROOT_URLCONF = '.'.join(['project', 'urls'])\n",
+                    dedent(SETTINGS)
+                ),
+                views
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_url_configuration_a_test_names_is_a_root_beside_the_settings_own() {
+        let test = routed(
+            URLS,
+            "
+            from django.urls import reverse
+
+
+            def view(request):
+                reverse('test-only')
+                reverse('home')
+                reverse('nope')
+            ",
+            &[
+                (
+                    "blog/tests.py",
+                    "
+                    from django.test import override_settings
+
+
+                    @override_settings(ROOT_URLCONF='blog.test_urls')
+                    class Test: ...
+                    ",
+                ),
+                (
+                    "blog/test_urls.py",
+                    "
+                    from django.urls import path
+
+                    from . import pages
+
+                    urlpatterns = [path('', pages.index, name='test-only')]
+                    ",
+                ),
+            ],
+        );
+
+        assert_eq!(test.python_diagnostics("blog/views.py"), ROUTE_REPORTED);
+    }
+
+    #[test]
+    fn the_admin_is_a_namespace_only_where_its_site_is_the_one_django_ships() {
+        let views = "
+            from django.urls import reverse
+
+
+            def view(request):
+                return reverse('nope:index')
+            ";
+        let reported = ["unresolved-route Error: no route named `nope:index` [nope:index]"];
+        assert_eq!(check_routes(views), reported);
+
+        // a configuration made from the admin's names another site, which names itself
+        let settings = routed_settings().replace(
+            "'django.contrib.admin'",
+            "'project.apps.ProjectAdminConfig'",
+        );
+        let test = routed(
+            URLS,
+            views,
+            &[
+                ("project/settings.py", &settings),
+                (
+                    "project/apps.py",
+                    "
+                    from django.contrib.admin.apps import AdminConfig
+
+
+                    class ProjectAdminConfig(AdminConfig):
+                        default_site = 'project.sites.Site'
+                    ",
+                ),
+            ],
+        );
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+
+        // and a module may put another site in the place of django's
+        let test = routed(
+            URLS,
+            views,
+            &[(
+                "project/sites.py",
+                "
+                from django.contrib import admin
+
+                admin.site = admin.AdminSite(name='nope')
+                ",
+            )],
+        );
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+    }
+
+    // ---- patterns another module adds to a url configuration -------------------
+
+    #[test]
+    fn nothing_is_reported_where_another_module_may_change_the_patterns() {
+        let reported: Vec<_> = [
+            (
+                "an app adds to them as it is made ready",
+                "",
+                "
+                from django.urls import path
+
+
+                class BlogConfig:
+                    def ready(self):
+                        from project import urls
+
+                        from . import pages
+
+                        urls.urlpatterns.append(path('late/', pages.index, name='nope'))
+                ",
+            ),
+            (
+                "a function imports the list and adds to it",
+                "",
+                "
+                from django.urls import path
+
+
+                def ready():
+                    from project.urls import urlpatterns
+
+                    from . import pages
+
+                    urlpatterns.append(path('late/', pages.index, name='nope'))
+                ",
+            ),
+            (
+                "a function adds to the list its module imports",
+                "",
+                "
+                from django.urls import path
+
+                from project.urls import urlpatterns
+
+                from . import pages
+
+
+                def ready():
+                    urlpatterns.append(path('late/', pages.index, name='nope'))
+                ",
+            ),
+            (
+                "the list is imported and handed to a function",
+                "",
+                "
+                from project.urls import urlpatterns as patterns
+
+
+                def register(patterns): ...
+
+
+                register(patterns)
+                ",
+            ),
+            (
+                "the list is read off a module that isn't known",
+                "",
+                "
+                from importlib import import_module
+
+
+                def ready():
+                    import_module('project.urls').urlpatterns.clear()
+                ",
+            ),
+            (
+                "the list is named for a callee to read",
+                "",
+                "
+                import project.urls
+
+
+                def ready():
+                    getattr(project.urls, 'urlpatterns').clear()
+                ",
+            ),
+            (
+                "the module writes to its own namespace",
+                "vars()['urlpatterns'] = [path('late/', pages.index, name='nope')]",
+                "",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, urls, apps)| {
+            !routed(&urls_with(urls), ROUTE_TYPO, &[("blog/apps.py", apps)])
+                .python_diagnostics("blog/views.py")
+                .is_empty()
+        })
+        .map(|(why, ..)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn patterns_another_url_configuration_adds_in_place_are_read_with_the_list() {
+        // `+=` adds to the list `project.urls` holds, which the star import bound
+        let test = routed(
+            URLS,
+            "
+            from django.urls import reverse
+
+
+            def view(request):
+                reverse('debug')
+                return reverse('nope')
+            ",
+            &[(
+                "project/debug_urls.py",
+                "
+                from django.urls import path
+
+                from blog import pages
+                from project.urls import *
+
+                urlpatterns += [path('debug/', pages.index, name='debug')]
+                ",
+            )],
+        );
+
+        assert_eq!(test.python_diagnostics("blog/views.py"), ROUTE_REPORTED);
+    }
+
+    #[test]
+    fn a_list_that_is_read_outside_its_module_and_not_changed_is_still_known() {
+        let test = routed(
+            &urls_with(
+                "
+                from shop.urls import urlpatterns as more
+
+                urlpatterns += more
+                ",
+            ),
+            ROUTE_TYPO,
+            &[(
+                "blog/routers.py",
+                "
+                class Router:
+                    def __init__(self):
+                        self.urlpatterns = []
+
+                    def register(self, pattern):
+                        self.urlpatterns.append(pattern)
+                ",
+            )],
+        );
+
+        assert_eq!(test.python_diagnostics("blog/views.py"), ROUTE_REPORTED);
+    }
+
+    #[test]
+    fn a_route_added_to_the_url_configuration_is_found_there() {
+        let mut test = routed(URLS, ROUTE_TYPO, &[]);
+        assert_eq!(test.python_diagnostics("blog/views.py"), ROUTE_REPORTED);
+
+        test.rewrite(
+            "project/urls.py",
+            &urls_with("urlpatterns += [path('nope/', pages.index, name='nope')]"),
+        );
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+    }
+
     // ---- the project check --------------------------------------------------
 
     /// what the project check reports of `rule` in the file at `path`
@@ -1247,6 +2265,59 @@ class ShopConfig(AppConfig):
             [
                 "unresolved-template Error: no template named `blog/nope.html` [blog/nope.html]",
                 "unresolved-template Error: no template named `blog/nope_page.html` [blog/nope_page.html]",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_ignore_comment_silences_a_route_name_and_is_then_used() {
+        let test = routed(
+            URLS,
+            "
+            from django.urls import reverse
+
+
+            def view(request):
+                return reverse('nope')  # ty: ignore[unresolved-route]
+
+
+            def other(request):
+                return reverse('nope')
+            ",
+            &[],
+        );
+
+        assert_eq!(
+            checked(&test, "blog/views.py", "unresolved-route"),
+            ["unresolved-route: no route named `nope`"]
+        );
+    }
+
+    #[test]
+    fn a_basedpython_module_has_its_route_names_checked_as_a_python_one_has() {
+        let test = routed(
+            URLS,
+            "",
+            &[(
+                "blog/flows.by",
+                "
+                from django.shortcuts import redirect
+                from django.urls import reverse
+
+
+                def flow(request):
+                    reverse('blog:index')
+                    reverse('blog:nope')
+                    return redirect('nope')
+                ",
+            )],
+        );
+
+        assert_eq!(
+            test.python_diagnostics("blog/flows.by"),
+            [
+                "unresolved-route Error: no route named `blog:nope` [blog:nope]",
+                "unresolved-route Error: no route named `nope` [nope]",
             ]
         );
     }

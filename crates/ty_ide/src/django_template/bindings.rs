@@ -67,18 +67,44 @@ impl<V> ModuleBindings<V> {
             .map_or(&[], |(_, bindings)| bindings)
     }
 
-    pub(super) fn star_imports(&self) -> &[Option<File>] {
+    fn star_imports(&self) -> &[Option<File>] {
         &self.star_imports
     }
 
-    pub(super) fn is_loose(&self, name: &str) -> bool {
+    fn is_loose(&self, name: &str) -> bool {
         self.loose
             .binary_search_by(|loose| loose.as_str().cmp(name))
             .is_ok()
     }
 
+    /// whether the list or dict `name` holds may be changed where no statement
+    /// that names it shows the change. `reading` are the names being read
+    pub(super) fn changes_unseen(&self, name: &str, reading: &[(File, CompactString)]) -> bool
+    where
+        V: Read,
+    {
+        self.is_loose(name)
+            // `EXTRA = INSTALLED_APPS` makes `EXTRA.append(…)` a change to
+            // `INSTALLED_APPS` that no statement naming `INSTALLED_APPS` shows,
+            // unless it is `EXTRA` that is being read
+            || self
+                .bound(
+                    |binding| matches!(binding, Binding::Value(value) if value.name() == Some(name)),
+                )
+                .any(|alias| !reading.iter().any(|(_, read)| read == alias))
+            // and a list or a dict that holds the value can be reached into for it
+            || self
+                .bound(|binding| {
+                    matches!(
+                        binding,
+                        Binding::Value(value) | Binding::Element(value) if value.holds(name)
+                    )
+                })
+                .any(|holder| self.is_loose(holder))
+    }
+
     /// the names one of whose bindings `matches`
-    pub(super) fn bound<'a>(
+    fn bound<'a>(
         &'a self,
         mut matches: impl FnMut(&Binding<V>) -> bool + 'a,
     ) -> impl Iterator<Item = &'a str> + 'a {
@@ -87,6 +113,98 @@ impl<V> ModuleBindings<V> {
             .filter(move |(_, bindings)| bindings.iter().any(&mut matches))
             .map(|(name, _)| name.as_str())
     }
+}
+
+/// a value a reader converts the expressions of a module to
+pub(super) trait Read: Sized + 'static {
+    /// what the top level of `file` binds, read as this kind of value
+    fn module(db: &dyn Db, file: File) -> &ModuleBindings<Self>;
+
+    /// the name the value is, where it is nothing but a name
+    fn name(&self) -> Option<&str>;
+
+    /// whether the value is a display that keeps hold of what `name` is bound to
+    fn holds(&self, name: &str) -> bool;
+
+    /// the statements of other modules that add to the list or dict `name` of
+    /// `file` holds, or `None` where another module may change it in a way no
+    /// statement shows
+    fn added_outside<'db>(
+        _db: &'db dyn Db,
+        _file: File,
+        _name: &str,
+    ) -> Option<Vec<(File, &'db Binding<Self>)>> {
+        Some(Vec::new())
+    }
+}
+
+/// how many modules a name is followed through
+const MAX_IMPORT_DEPTH: usize = 16;
+
+/// every statement that binds `name` as `file` sees it, with the module each is written in
+///
+/// `None` where one of them can't be read. `changeable` says the name holds a
+/// list or a dict, which a read this didn't account for may have changed.
+/// `reading` are the names the caller is in the middle of reading
+pub(super) fn bindings_of<'db, V: Read>(
+    db: &'db dyn Db,
+    file: File,
+    name: &str,
+    changeable: bool,
+    reading: &[(File, CompactString)],
+) -> Option<Vec<(File, &'db Binding<V>)>> {
+    followed(db, file, name, changeable, reading, MAX_IMPORT_DEPTH)
+}
+
+fn followed<'db, V: Read>(
+    db: &'db dyn Db,
+    file: File,
+    name: &str,
+    changeable: bool,
+    reading: &[(File, CompactString)],
+    depth: usize,
+) -> Option<Vec<(File, &'db Binding<V>)>> {
+    if depth == 0 {
+        return None;
+    }
+    let module = V::module(db, file);
+    let mut found = Vec::new();
+
+    if changeable {
+        if module.changes_unseen(name, reading) {
+            return None;
+        }
+        found.extend(V::added_outside(db, file, name)?);
+    }
+
+    for imported in module.star_imports() {
+        found.extend(followed(
+            db,
+            (*imported)?,
+            name,
+            changeable,
+            reading,
+            depth - 1,
+        )?);
+    }
+    for binding in module.of(name) {
+        match binding {
+            Binding::Imported(module, original) => {
+                found.extend(followed(
+                    db,
+                    (*module)?,
+                    original,
+                    changeable,
+                    reading,
+                    depth - 1,
+                )?);
+            }
+            Binding::Opaque => return None,
+            binding => found.push((file, binding)),
+        }
+    }
+
+    Some(found)
 }
 
 /// the name nodes a reader has accounted for

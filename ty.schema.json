@@ -3319,8 +3319,8 @@
           ]
         },
         "unresolved-route": {
-          "title": "detects a `{% url %}` naming a route that does not exist",
-          "description": "## What it does\nChecks for a `{% url %}` naming a route the url configuration does not\nhave.\n\n## Why is this bad?\nDjango raises `NoReverseMatch` when it renders the template, so the page\n500s.\n\nThe route names are the ones the walk from `ROOT_URLCONF` finds. A project\nthat does not say where its url tree starts, or whose tree could not be\nwalked in full, reports nothing.\n\n## Examples\n```django\n<a href=\"{% url 'blog:detail' book.pk %}\">    {# error: it is `blog:detail` #}\n```",
+          "title": "detects a reference to a route that does not exist",
+          "description": "## What it does\nChecks for a `{% url %}` naming a route the url configuration does not\nhave, and for a route named in Python: the name given to `reverse()`,\n`reverse_lazy()`, `redirect()` or `resolve_url()`.\n\n## Why is this bad?\nDjango raises `NoReverseMatch` when it renders the template or runs the\ncall, so the page 500s.\n\nThe route names are the ones the walk from `ROOT_URLCONF` finds. A project\nthat does not say where its url tree starts, or whose tree could not be\nwalked in full, reports nothing.\n\nA name written in Python is held against every url configuration Django\nmay run the project under: the one each settings module names and the one\na test overrides `ROOT_URLCONF` with. Where part of the tree is not\nwritten out (patterns a function builds, a router's urls), any name may be\na route of that part: of the whole tree, or of the namespace the part is\nincluded under. What `redirect()` and `resolve_url()` take for a url (a\nstring that holds a `/` or a `.`) is not a route name.\n\n## Examples\n```django\n<a href=\"{% url 'blog:show' book.pk %}\">    {# error: it is `blog:detail` #}\n```\n\n```python\nredirect(\"blog:show\", pk=book.pk)  # error: the route is `blog:detail`\n```",
           "default": "error",
           "oneOf": [
             {

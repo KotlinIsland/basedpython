@@ -155,20 +155,13 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
 /// them is read: which one django picks changes nothing where every one that it
 /// could pick is in the answer
 fn app_directories(db: &dyn Db, settings: File, entry: &str) -> Option<Vec<SystemPathBuf>> {
-    let model = SemanticModel::new(db, db.program_file(settings));
-    let name = ModuleName::new(entry)?;
+    let (directory, configurations) = configurations(db, settings, entry)?;
 
-    let Some(directory) = module_directory(db, settings, &name) else {
-        // not a module, so a configuration class in one
-        let (module, class) = entry.rsplit_once('.')?;
-        let configuration = model
-            .module_completions(&ModuleName::new(module)?)
-            .into_iter()
-            .find(|member| member.name == class)?
-            .ty?;
-        let Configuration::Of(app) =
-            configuration_of(db, settings, &class_lineage(db, configuration)?)?
-        else {
+    let Some(directory) = directory else {
+        let [configuration] = configurations.as_slice() else {
+            return None;
+        };
+        let Configuration::Of(app) = configuration_of(db, settings, configuration)? else {
             return None;
         };
 
@@ -180,21 +173,53 @@ fn app_directories(db: &dyn Db, settings: File, entry: &str) -> Option<Vec<Syste
     };
 
     let mut directories = vec![directory];
-
-    let mut apps = name;
-    apps.extend(&ModuleName::new_static(APPS_MODULE)?);
-    if model.resolve_module_name(&apps).is_some() {
-        for member in model.module_completions(&apps) {
-            let Some(lineage) = member.ty.and_then(|ty| class_lineage(db, ty)) else {
-                continue;
-            };
-            if let Configuration::Of(app) = configuration_of(db, settings, &lineage)? {
-                directories.push(module_directory(db, settings, &ModuleName::new(&app)?)?);
-            }
+    for configuration in &configurations {
+        if let Configuration::Of(app) = configuration_of(db, settings, configuration)? {
+            directories.push(module_directory(db, settings, &ModuleName::new(&app)?)?);
         }
     }
 
     Some(directories)
+}
+
+/// the classes an `INSTALLED_APPS` entry may take its app's configuration from,
+/// and the directory of the module it names where it names a module
+///
+/// an entry that names a class takes that one, and an entry that names a module
+/// takes one of the classes of the module's `apps` submodule, or none of them
+pub(super) fn configurations<'db>(
+    db: &'db dyn Db,
+    settings: File,
+    entry: &str,
+) -> Option<(Option<SystemPathBuf>, Vec<ClassLineage<'db>>)> {
+    let model = SemanticModel::new(db, db.program_file(settings));
+    let name = ModuleName::new(entry)?;
+
+    let Some(directory) = module_directory(db, settings, &name) else {
+        // not a module, so a configuration class in one
+        let (module, class) = entry.rsplit_once('.')?;
+        let configuration = model
+            .module_completions(&ModuleName::new(module)?)
+            .into_iter()
+            .find(|member| member.name == class)?
+            .ty?;
+
+        return Some((None, vec![class_lineage(db, configuration)?]));
+    };
+
+    let mut apps = name;
+    apps.extend(&ModuleName::new_static(APPS_MODULE)?);
+    let configurations = if model.resolve_module_name(&apps).is_some() {
+        model
+            .module_completions(&apps)
+            .into_iter()
+            .filter_map(|member| class_lineage(db, member.ty?))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Some((Some(directory), configurations))
 }
 
 /// the directory django takes a module to live in: the one that holds its file

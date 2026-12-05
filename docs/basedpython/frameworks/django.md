@@ -199,7 +199,11 @@ class PostView(TemplateView):
 
 - a template name given to `render`, `render_to_string`, `get_template`, `TemplateResponse` or `SimpleTemplateResponse`, a view's `template_name` and `as_view(template_name=...)`. a list of names, as `select_template` takes, is reported where none of them is there
 
+- a route name given to `reverse`, `reverse_lazy`, `redirect` or `resolve_url`, under the namespace it is named with: `reverse("blog:show")` reports `` no route named `blog:show` `` where the route is `blog:detail`. what `redirect` and `resolve_url` take for a url, a string holding a `/` or a `.`, is not a route name
+
 a name is reported only where django itself raises, so nothing is said until everything django would search is written out. for a template that is the settings: every engine is django's own and names no `loaders`, every one of its `DIRS` is an absolute path such as `BASE_DIR / "templates"`, every installed app can be found, and nothing in the project overrides `TEMPLATES` or `INSTALLED_APPS`. a view class is read where `TemplateResponseMixin` alone picks its template: a class with its own `get_template_names()`, and a list view, which adds a name made from its model, are left alone
+
+for a route it is the url tree under `ROOT_URLCONF`: every `urlpatterns` is a list of `path()`, `re_path()` and `include()` calls with the names written out, added to with `+=`, `append` or `i18n_patterns()` at most. patterns a function builds or a router lists may name anything, so they leave every name unreported: every name of the tree, or only the names under their namespace where they are included with one. the admin is such a namespace. a url configuration a test names with `override_settings(ROOT_URLCONF=...)` or `pytest.mark.urls` is searched beside the settings' own, a route being missing only where each of them misses it, and a `reverse(..., urlconf=...)` is left alone
 
 ### the user model
 

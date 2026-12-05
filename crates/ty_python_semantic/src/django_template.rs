@@ -233,22 +233,35 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks for a `{% url %}` naming a route the url configuration does not
-    /// have.
+    /// have, and for a route named in Python: the name given to `reverse()`,
+    /// `reverse_lazy()`, `redirect()` or `resolve_url()`.
     ///
     /// ## Why is this bad?
-    /// Django raises `NoReverseMatch` when it renders the template, so the page
-    /// 500s.
+    /// Django raises `NoReverseMatch` when it renders the template or runs the
+    /// call, so the page 500s.
     ///
     /// The route names are the ones the walk from `ROOT_URLCONF` finds. A project
     /// that does not say where its url tree starts, or whose tree could not be
     /// walked in full, reports nothing.
     ///
+    /// A name written in Python is held against every url configuration Django
+    /// may run the project under: the one each settings module names and the one
+    /// a test overrides `ROOT_URLCONF` with. Where part of the tree is not
+    /// written out (patterns a function builds, a router's urls), any name may be
+    /// a route of that part: of the whole tree, or of the namespace the part is
+    /// included under. What `redirect()` and `resolve_url()` take for a url (a
+    /// string that holds a `/` or a `.`) is not a route name.
+    ///
     /// ## Examples
     /// ```django
-    /// <a href="{% url 'blog:detail' book.pk %}">    {# error: it is `blog:detail` #}
+    /// <a href="{% url 'blog:show' book.pk %}">    {# error: it is `blog:detail` #}
+    /// ```
+    ///
+    /// ```python
+    /// redirect("blog:show", pk=book.pk)  # error: the route is `blog:detail`
     /// ```
     pub static UNRESOLVED_ROUTE = {
-        summary: "detects a `{% url %}` naming a route that does not exist",
+        summary: "detects a reference to a route that does not exist",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
     }

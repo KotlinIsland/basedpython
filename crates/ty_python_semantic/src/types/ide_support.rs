@@ -2536,6 +2536,115 @@ pub fn class_lineage<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<ClassLineage
     Some(lineage)
 }
 
+/// whether `expr` is certainly neither a `tuple` nor a `list`: a function, a method, a class,
+/// another callable, or an instance of a class that inherits from neither
+///
+/// written for django's `path()`, which takes what it is given for a view unless it is a tuple
+/// or a list, and then for the url configuration an `include()` returns
+pub fn is_never_tuple_or_list(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
+    fn check<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+        match ty {
+            Type::FunctionLiteral(_)
+            | Type::BoundMethod(_)
+            | Type::KnownBoundMethod(_)
+            | Type::Callable(_)
+            | Type::ClassLiteral(_)
+            | Type::GenericAlias(_) => true,
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .all(|element| check(db, env, *element)),
+            Type::NominalInstance(instance) => {
+                instance.class(db, env).iter_mro(db).all(|base| match base {
+                    ClassBase::Class(class) => {
+                        !class.is_known(db, KnownClass::Tuple)
+                            && !class.is_known(db, KnownClass::List)
+                    }
+                    ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => true,
+                    ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => false,
+                })
+            }
+            _ => false,
+        }
+    }
+
+    expr.inferred_type(model)
+        .is_some_and(|ty| check(model.db(), &model.program_environment(), ty))
+}
+
+/// what is known of the module `expr` evaluates to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleRead {
+    /// the module of this file
+    Module(File),
+    /// it may be a module, and which one is not known: a value of an unknown type, or a
+    /// `types.ModuleType`, as `importlib.import_module()` returns
+    Unknown,
+    /// it is no module
+    Never,
+}
+
+/// whether `expr` evaluates to a module, and to which one
+///
+/// written for django's url configurations, whose `urlpatterns` another module may reach
+/// through the module itself: `urls.urlpatterns.append(…)`
+pub fn module_read(model: &SemanticModel<'_>, expr: &ast::Expr) -> ModuleRead {
+    fn check<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> ModuleRead {
+        match ty {
+            Type::ModuleLiteral(module) => module
+                .module(db)
+                .file(db)
+                .map_or(ModuleRead::Unknown, ModuleRead::Module),
+            Type::FunctionLiteral(_)
+            | Type::BoundMethod(_)
+            | Type::KnownBoundMethod(_)
+            | Type::Callable(_)
+            | Type::ClassLiteral(_)
+            | Type::GenericAlias(_)
+            | Type::SubclassOf(_) => ModuleRead::Never,
+            Type::Union(union) => {
+                let mut read = ModuleRead::Never;
+                for element in union.elements(db) {
+                    read = match (read, check(db, env, *element)) {
+                        (read, ModuleRead::Never) => read,
+                        (ModuleRead::Never, found) => found,
+                        (ModuleRead::Module(one), ModuleRead::Module(other)) if one == other => {
+                            read
+                        }
+                        _ => return ModuleRead::Unknown,
+                    };
+                }
+                read
+            }
+            Type::TypeVar(typevar) => match typevar.typevar(db).upper_bound(db, env) {
+                Some(bound) => check(db, env, bound),
+                None => ModuleRead::Unknown,
+            },
+            // an instance of a class is a module where the class inherits from the one
+            // modules are instances of. `object` is what anything is an instance of
+            Type::NominalInstance(instance) => {
+                let class = instance.class(db, env);
+                let is_module = class.is_known(db, KnownClass::Object)
+                    || class.iter_mro(db).any(|base| match base {
+                        ClassBase::Class(class) => class.is_known(db, KnownClass::ModuleType),
+                        ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => false,
+                        ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => true,
+                    });
+                if is_module {
+                    ModuleRead::Unknown
+                } else {
+                    ModuleRead::Never
+                }
+            }
+            _ => ModuleRead::Unknown,
+        }
+    }
+
+    expr.inferred_type(model).map_or(ModuleRead::Unknown, |ty| {
+        check(model.db(), &model.program_environment(), ty)
+    })
+}
+
 fn class_mro<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Vec<TypeHierarchyClass<'db>> {
     class
         .default_specialization(db)

@@ -17,20 +17,33 @@ use compact_str::{CompactString, ToCompactString};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::{SystemPath, SystemPathBuf};
-use ruff_python_ast::visitor::{Visitor, walk_expr};
-use ruff_python_ast::{self as ast, Expr, ExprContext};
-use ruff_text_size::Ranged;
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
+use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashSet;
 use ty_project::{Db, Project};
+use ty_python_semantic::SemanticModel;
 use ty_python_semantic::django_settings as settings_source;
+use ty_python_semantic::types::ide_support::module_value_file;
 
-use super::bindings::{Binding, ModuleBindings, Reads, module_bindings};
-use super::project::{self, defined, mentions};
+use super::bindings::{Binding, ModuleBindings, Read, Reads, bindings_of, module_bindings};
+use super::project::{self, defined, defined_as, mentions};
 
 pub(super) const TEMPLATES_SETTING: &str = "TEMPLATES";
 pub(super) const INSTALLED_APPS_SETTING: &str = "INSTALLED_APPS";
+pub(super) const ROOT_URLCONF_SETTING: &str = "ROOT_URLCONF";
 
-/// how many modules a name is followed through
-const MAX_IMPORT_DEPTH: usize = 16;
+/// the request attribute and the function that give one request a url configuration of its own
+const URLCONF_ATTRIBUTE: &str = "urlconf";
+const SET_URLCONF: (&str, &str) = ("django.urls.base", "set_urlconf");
+
+/// the attribute of `django.contrib.admin` that holds the site django makes
+const ADMIN_SITE_ATTRIBUTE: &str = "site";
+
+/// `pytest.mark.urls`
+const PYTEST_MODULE: &str = "pytest";
+const PYTEST_MARK: &str = "mark";
+const PYTEST_URLS_MARKER: &str = "urls";
 
 /// an expression of a settings module, as far as it can be read without running it
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
@@ -224,15 +237,26 @@ fn is_defined_in(db: &dyn Db, file: File, expr: &Expr, modules: &[&str]) -> bool
     })
 }
 
-/// whether `value` is a display that keeps hold of what `name` is bound to
-fn holds(value: &Value, name: &str) -> bool {
-    let holds =
-        |item: &Value| matches!(item, Value::Name(held) if held == name) || holds(item, name);
+impl Read for Value {
+    fn module(db: &dyn Db, file: File) -> &ModuleBindings<Self> {
+        settings_module(db, file)
+    }
 
-    match value {
-        Value::List(items) => items.iter().any(holds),
-        Value::Dict(items) => items.iter().any(|(_, item)| holds(item)),
-        _ => false,
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn holds(&self, name: &str) -> bool {
+        let holds = |item: &Self| item.name() == Some(name) || item.holds(name);
+
+        match self {
+            Self::List(items) => items.iter().any(holds),
+            Self::Dict(items) => items.iter().any(|(_, item)| holds(item)),
+            _ => false,
+        }
     }
 }
 
@@ -254,67 +278,13 @@ impl<'db> Settings<'db> {
         }
     }
 
-    /// every statement that binds `name` as `file` sees it, with the module each is written in
-    ///
-    /// `None` where one of them can't be read. `changeable` says the name holds a
-    /// list or a dict, which a read this didn't account for may have changed
     fn bindings(
-        &mut self,
+        &self,
         file: File,
         name: &str,
         changeable: bool,
-        depth: usize,
     ) -> Option<Vec<(File, &'db Binding<Value>)>> {
-        if depth == 0 {
-            return None;
-        }
-        let module = settings_module(self.db, file);
-
-        if changeable {
-            if module.is_loose(name) {
-                return None;
-            }
-            // `EXTRA = INSTALLED_APPS` makes `EXTRA.append(…)` a change to
-            // `INSTALLED_APPS` that no statement naming `INSTALLED_APPS` shows,
-            // unless it is `EXTRA` that is being read
-            let reading = &self.reading;
-            if module
-                .bound(|binding| {
-                    matches!(binding, Binding::Value(Value::Name(aliased)) if aliased == name)
-                })
-                .any(|alias| !reading.iter().any(|(_, read)| read == alias))
-            {
-                return None;
-            }
-            // and a list or a dict that holds the value can be reached into for it
-            if module
-                .bound(|binding| {
-                    matches!(
-                        binding,
-                        Binding::Value(value) | Binding::Element(value) if holds(value, name)
-                    )
-                })
-                .any(|holder| module.is_loose(holder))
-            {
-                return None;
-            }
-        }
-
-        let mut found = Vec::new();
-        for imported in module.star_imports() {
-            found.extend(self.bindings((*imported)?, name, changeable, depth - 1)?);
-        }
-        for binding in module.of(name) {
-            match binding {
-                Binding::Imported(module, original) => {
-                    found.extend(self.bindings((*module)?, original, changeable, depth - 1)?);
-                }
-                Binding::Opaque => return None,
-                binding => found.push((file, binding)),
-            }
-        }
-
-        Some(found)
+        bindings_of(self.db, file, name, changeable, &self.reading)
     }
 
     /// run `read` with `name` marked as being read, or answer `again` where it already is
@@ -343,7 +313,7 @@ impl<'db> Settings<'db> {
     ) -> Option<(bool, Vec<(File, Value)>)> {
         // a name read while it is being read adds nothing to itself
         self.reading(file, name, Some((true, Vec::new())), |settings| {
-            let bindings = settings.bindings(file, name, true, MAX_IMPORT_DEPTH)?;
+            let bindings = settings.bindings(file, name, true)?;
             let mut elements = Vec::new();
 
             for (file, binding) in &bindings {
@@ -389,7 +359,7 @@ impl<'db> Settings<'db> {
             Value::Dict(items) => Some(vec![(file, items.clone())]),
             Value::Name(name) => self.reading(file, name, None, |settings| {
                 let mut dicts = Vec::new();
-                for (file, binding) in settings.bindings(file, name, true, MAX_IMPORT_DEPTH)? {
+                for (file, binding) in settings.bindings(file, name, true)? {
                     let Binding::Value(value) = binding else {
                         return None;
                     };
@@ -408,7 +378,7 @@ impl<'db> Settings<'db> {
             Value::None => Some(Vec::new()),
             Value::Name(name) => self.reading(file, name, None, |settings| {
                 let mut strings = Vec::new();
-                for (file, binding) in settings.bindings(file, name, false, MAX_IMPORT_DEPTH)? {
+                for (file, binding) in settings.bindings(file, name, false)? {
                     let Binding::Value(value) = binding else {
                         return None;
                     };
@@ -418,6 +388,16 @@ impl<'db> Settings<'db> {
             }),
             _ => None,
         }
+    }
+
+    /// every string the setting `name` of the settings module `file` may be, or
+    /// `None` where it binds none or one of them can't be read
+    pub(super) fn named_strings(&mut self, file: File, name: &str) -> Option<Vec<CompactString>> {
+        if self.bindings(file, name, false)?.is_empty() {
+            return None;
+        }
+
+        self.strings(file, &Value::Name(name.to_compact_string()))
     }
 
     /// every directory `value` may name, each as the path the project's files are known under
@@ -508,7 +488,7 @@ impl<'db> Settings<'db> {
                     .collect(),
             ),
             Value::Name(name) => self.reading(file, name, None, |settings| {
-                let bindings = settings.bindings(file, name, false, MAX_IMPORT_DEPTH)?;
+                let bindings = settings.bindings(file, name, false)?;
                 if bindings.is_empty() {
                     return None;
                 }
@@ -547,7 +527,7 @@ pub(super) fn settings_files(db: &dyn Db, project: Project) -> Option<Vec<File>>
 
 /// the settings the project gives a value outside its settings module
 ///
-/// `override_settings(TEMPLATES=…)` on a test, the `settings` fixture, a
+/// `override_settings(ROOT_URLCONF=…)` on a test, the `settings` fixture, a
 /// `settings.configure(…)`: under each of them django runs with a value the
 /// settings module doesn't hold
 #[derive(Debug, Clone, Default, PartialEq, Eq, get_size2::GetSize)]
@@ -557,6 +537,13 @@ pub(super) struct Overrides {
     /// the modules that have a name `TEMPLATES` or `INSTALLED_APPS` of their own,
     /// each of which may be a settings module django is run under
     pub(super) settings_modules: Box<[File]>,
+    /// the modules `ROOT_URLCONF` is set to anywhere, a settings module's own
+    /// assignment among them, sorted
+    pub(super) urlconfs: Box<[CompactString]>,
+    /// whether a url configuration is set in a way that names no module
+    pub(super) urlconf_unknown: bool,
+    /// whether a module's `site` is given a value, as `admin.site = MySite()` does
+    pub(super) admin_site_replaced: bool,
 }
 
 /// every override the project's own files make
@@ -564,69 +551,181 @@ pub(super) struct Overrides {
 pub(super) fn overrides(db: &dyn Db, project: Project) -> Overrides {
     let mut merged = Overrides::default();
     let mut settings_modules = Vec::new();
+    let mut urlconfs = Vec::new();
 
     for file in &project.files(db) {
         let found = overrides_in_file(db, file);
         merged.templates |= found.templates;
+        merged.urlconf_unknown |= found.urlconf_unknown;
+        merged.admin_site_replaced |= found.admin_site_replaced;
         settings_modules.extend(found.settings_modules.iter().copied());
+        urlconfs.extend(found.urlconfs.iter().cloned());
     }
 
+    urlconfs.sort_unstable();
+    urlconfs.dedup();
+    merged.urlconfs = urlconfs.into_boxed_slice();
     merged.settings_modules = settings_modules.into_boxed_slice();
     merged
 }
 
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn overrides_in_file(db: &dyn Db, file: File) -> Overrides {
-    if !mentions(db, file, &[TEMPLATES_SETTING, INSTALLED_APPS_SETTING]) {
+    if !mentions(
+        db,
+        file,
+        &[
+            TEMPLATES_SETTING,
+            INSTALLED_APPS_SETTING,
+            ROOT_URLCONF_SETTING,
+            URLCONF_ATTRIBUTE,
+            PYTEST_URLS_MARKER,
+            ADMIN_SITE_ATTRIBUTE,
+        ],
+    ) {
         return Overrides::default();
     }
 
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
     let mut visitor = OverrideVisitor {
+        db,
         file,
         found: Overrides::default(),
+        urlconfs: Vec::new(),
+        read: FxHashSet::default(),
     };
     visitor.visit_body(parsed.suite());
 
+    visitor.urlconfs.sort_unstable();
+    visitor.urlconfs.dedup();
+    visitor.found.urlconfs = visitor.urlconfs.into_boxed_slice();
     visitor.found
 }
 
-struct OverrideVisitor {
+struct OverrideVisitor<'db> {
+    db: &'db dyn Db,
     file: File,
     found: Overrides,
+    urlconfs: Vec<CompactString>,
+    /// the assignment targets whose value was read as a url configuration
+    read: FxHashSet<TextRange>,
 }
 
-impl OverrideVisitor {
-    /// a setting named `name` is given a value, or named where a callee may give it one
-    fn given(&mut self, name: &str) {
-        if matches!(name, TEMPLATES_SETTING | INSTALLED_APPS_SETTING) {
-            self.found.templates = true;
+impl OverrideVisitor<'_> {
+    /// a setting named `name` is given `value`
+    fn given(&mut self, name: &str, value: &Expr) {
+        match name {
+            TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
+            ROOT_URLCONF_SETTING => self.urlconf(value),
+            _ => {}
         }
+    }
+
+    /// a setting is named where a callee may give it a value this can't follow
+    fn named(&mut self, name: &str) {
+        match name {
+            TEMPLATES_SETTING | INSTALLED_APPS_SETTING => self.found.templates = true,
+            ROOT_URLCONF_SETTING => self.found.urlconf_unknown = true,
+            _ => {}
+        }
+    }
+
+    fn urlconf(&mut self, value: &Expr) {
+        match value {
+            Expr::StringLiteral(module) => {
+                self.urlconfs
+                    .push(module.value.to_str().to_compact_string());
+            }
+            // `None` puts back the one the settings name
+            Expr::NoneLiteral(_) => {}
+            _ => self.found.urlconf_unknown = true,
+        }
+    }
+
+    /// whether `call` is `pytest.mark.urls(…)`, pytest-django's marker that gives
+    /// a test a url configuration of its own
+    fn is_urls_marker(&self, call: &ast::ExprCall) -> bool {
+        let Expr::Attribute(marker) = &*call.func else {
+            return false;
+        };
+        let Expr::Attribute(mark) = &*marker.value else {
+            return false;
+        };
+        if marker.attr.as_str() != PYTEST_URLS_MARKER || mark.attr.as_str() != PYTEST_MARK {
+            return false;
+        }
+
+        let model = SemanticModel::new(self.db, self.db.program_file(self.file));
+        module_value_file(&model, &mark.value)
+            .and_then(|file| project::module_name(self.db, file))
+            .is_some_and(|module| module == PYTEST_MODULE)
     }
 }
 
-impl<'ast> Visitor<'ast> for OverrideVisitor {
+impl<'ast> Visitor<'ast> for OverrideVisitor<'_> {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        // `settings.ROOT_URLCONF = "tests.urls"`, and a settings module's own
+        // `ROOT_URLCONF = "tests.urls"`
+        let (targets, value) = match stmt {
+            Stmt::Assign(assign) => (assign.targets.as_slice(), Some(&*assign.value)),
+            Stmt::AnnAssign(assign) => (
+                std::slice::from_ref(&*assign.target),
+                assign.value.as_deref(),
+            ),
+            _ => (&[][..], None),
+        };
+        if let Some(value) = value {
+            for target in targets {
+                let named = match target {
+                    Expr::Attribute(attribute) => attribute.attr.as_str(),
+                    Expr::Name(name) => name.id.as_str(),
+                    _ => continue,
+                };
+                if named == ROOT_URLCONF_SETTING {
+                    self.read.insert(target.range());
+                    self.urlconf(value);
+                }
+            }
+        }
+
+        walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
             Expr::Call(call) => {
                 for keyword in &call.arguments.keywords {
                     if let Some(name) = &keyword.arg {
-                        self.given(name.as_str());
+                        self.given(name.as_str(), &keyword.value);
                     }
                 }
                 // `setattr(settings, "TEMPLATES", …)`, with the value wherever
                 // the callee takes it
                 for argument in &call.arguments.args {
                     if let Expr::StringLiteral(name) = argument {
-                        self.given(name.value.to_str());
+                        self.named(name.value.to_str());
+                    }
+                }
+
+                if defined_as(self.db, self.file, &call.func)
+                    .is_some_and(|(module, name)| (module.as_str(), name.as_str()) == SET_URLCONF)
+                    && !matches!(&*call.arguments.args, [Expr::NoneLiteral(_)])
+                {
+                    self.found.urlconf_unknown = true;
+                }
+
+                if self.is_urls_marker(call) {
+                    match &*call.arguments.args {
+                        [module] => self.urlconf(module),
+                        _ => self.found.urlconf_unknown = true,
                     }
                 }
             }
-            // `{"TEMPLATES": […]}`, for an `override_settings(**…)`
+            // `{"ROOT_URLCONF": "tests.urls"}`, for an `override_settings(**…)`
             Expr::Dict(dict) => {
                 for item in &dict.items {
                     if let Some(Expr::StringLiteral(key)) = &item.key {
-                        self.given(key.value.to_str());
+                        self.given(key.value.to_str(), &item.value);
                     }
                 }
             }
@@ -634,8 +733,21 @@ impl<'ast> Visitor<'ast> for OverrideVisitor {
                 let name = attribute.attr.as_str();
                 let stored = !matches!(attribute.ctx, ExprContext::Load);
 
+                // `request.urlconf = "tenant.urls"`, which a middleware does
+                if stored && name == URLCONF_ATTRIBUTE {
+                    self.found.urlconf_unknown = true;
+                }
+                if stored && name == ROOT_URLCONF_SETTING && !self.read.contains(&attribute.range())
+                {
+                    self.found.urlconf_unknown = true;
+                }
                 if stored && matches!(name, TEMPLATES_SETTING | INSTALLED_APPS_SETTING) {
                     self.found.templates = true;
+                }
+                if stored && name == ADMIN_SITE_ATTRIBUTE {
+                    let model = SemanticModel::new(self.db, self.db.program_file(self.file));
+                    self.found.admin_site_replaced |=
+                        module_value_file(&model, &attribute.value).is_some();
                 }
                 // `settings.INSTALLED_APPS.append(…)`
                 if let Expr::Attribute(receiver) = &*attribute.value
@@ -648,6 +760,11 @@ impl<'ast> Visitor<'ast> for OverrideVisitor {
                 }
             }
             Expr::Name(name) => {
+                let stored = !matches!(name.ctx, ExprContext::Load);
+
+                if stored && name.id == ROOT_URLCONF_SETTING && !self.read.contains(&name.range()) {
+                    self.found.urlconf_unknown = true;
+                }
                 if matches!(name.id.as_str(), TEMPLATES_SETTING | INSTALLED_APPS_SETTING) {
                     self.found.settings_modules = Box::new([self.file]);
                 }
