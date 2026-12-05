@@ -1684,3 +1684,52 @@ fn a_route_named_in_python_is_not_reported_once_the_url_tree_stops_being_written
 
     Ok(())
 }
+
+#[test]
+fn the_arguments_of_a_route_are_reported_until_its_pattern_takes_them() -> Result<()> {
+    let views = "\
+from django.urls import reverse
+
+
+def card(request):
+    return reverse('blog:index', args=[1])
+";
+    let mut server = server_reversing_a_route()?;
+    server.change_text_document(
+        SystemPath::new("src/blog/views.py"),
+        vec![
+            lsp_types::TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                lsp_types::TextDocumentContentChangeWholeDocument {
+                    text: views.to_string(),
+                },
+            ),
+        ],
+        2,
+    );
+    assert_eq!(
+        reported_in_views(&mut server, "invalid-route-arguments"),
+        ["`blog:index` takes 0 arguments, not 1"]
+    );
+
+    let urls = SystemPath::new("src/blog/urls.py");
+    server.write_file(
+        urls,
+        "from django.urls import path\n\
+         \n\
+         from . import views\n\
+         \n\
+         app_name = 'blog'\n\
+         urlpatterns = [path('<int:pk>/', views.card, name='index')]\n",
+    )?;
+    server.did_change_watched_files(vec![FileEvent {
+        uri: server.file_uri(urls),
+        kind: FileChangeType::Changed,
+    }]);
+
+    assert_eq!(
+        reported_in_views(&mut server, "invalid-route-arguments"),
+        Vec::<String>::new()
+    );
+
+    Ok(())
+}

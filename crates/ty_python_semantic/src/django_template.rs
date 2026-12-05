@@ -269,16 +269,29 @@ declare_lint! {
 
 declare_lint! {
     /// ## What it does
-    /// Checks the arguments a `{% url %}` passes against the route's own pattern.
+    /// Checks the arguments a `{% url %}` passes against the route's own pattern,
+    /// and the arguments a route is reversed with in Python: the `args` and
+    /// `kwargs` of `reverse()` and `reverse_lazy()`, and what `redirect()` and
+    /// `resolve_url()` are given after the name.
     ///
     /// ## Why is this bad?
-    /// Django raises `NoReverseMatch` when it renders the template, so the page
-    /// 500s. A route's pattern names the arguments it takes and the converter
-    /// each of them goes through, so a missing, extra or misnamed argument — and
-    /// a literal the converter would reject — is a reversal that cannot match.
+    /// Django raises `NoReverseMatch` when it renders the template or runs the
+    /// call, so the page 500s. A route's pattern names the arguments it takes and
+    /// the converter each of them goes through, so a missing, extra or misnamed
+    /// argument — and a literal the converter would reject — is a reversal that
+    /// cannot match.
     ///
     /// Only a route whose whole pattern is known is checked, and a name several
     /// routes share is reported only when none of them accepts the arguments.
+    ///
+    /// In Python the arguments are held against the pattern and every pattern it
+    /// is included under, by their number where they are given by position and
+    /// by their names where they are given by name; a value is not checked.
+    /// Arguments that are not written out at the call (a variable, a `*args`)
+    /// are left alone, and so is a pattern Django's own reader does not reverse,
+    /// such as a regular expression with an alternation. Giving arguments both
+    /// by position and by name is reported whatever the route takes: Django
+    /// refuses the mix.
     ///
     /// ## Examples
     /// ```django
@@ -287,8 +300,15 @@ declare_lint! {
     /// {% url 'detail' pk='x' %}   {# error: `pk` goes through `int` #}
     /// {% url 'detail' pk=1 %}     {# ok #}
     /// ```
+    ///
+    /// ```python
+    /// reverse("detail")                    # error: `detail` needs an argument named `pk`
+    /// reverse("detail", kwargs={"id": 1})  # error: `detail` takes no argument named `id`
+    /// redirect("detail", 1, 2)             # error: `detail` takes 1 argument, not 2
+    /// redirect("detail", pk=1)             # ok
+    /// ```
     pub static INVALID_ROUTE_ARGUMENTS = {
-        summary: "detects a `{% url %}` whose arguments the route cannot take",
+        summary: "detects a route reversed with arguments it cannot take",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
     }

@@ -34,6 +34,7 @@ use super::settings::{
     INSTALLED_APPS_SETTING, Overrides, ROOT_URLCONF_SETTING, Settings, overrides, settings_files,
 };
 use super::templates::configurations;
+use super::url_arguments::{Captures, Defaults, Takes};
 
 /// the names django reads off a url configuration module
 const URLPATTERNS: &str = "urlpatterns";
@@ -41,7 +42,8 @@ const APP_NAME: &str = "app_name";
 
 /// where django defines what a url configuration is written with
 const URL_CONF: &str = "django.urls.conf";
-const PATTERN_CALLEES: [&str; 2] = ["path", "re_path"];
+const PATH: &str = "path";
+const RE_PATH: &str = "re_path";
 const INCLUDE: &str = "include";
 
 /// the wrapper that puts patterns behind a language prefix, naming what they name
@@ -78,8 +80,8 @@ pub(super) enum Url {
     /// `left + right`
     Concat(Box<Url>, Box<Url>),
     Name(CompactString),
-    /// `path()` or `re_path()` given a view, with the name it gives the route
-    Route(Option<CompactString>),
+    /// `path()` or `re_path()` given a view
+    Route(Box<Route>),
     /// `path()` or `re_path()` given an `include()`
     Include(Box<Include>),
     /// `path("admin/", admin.site.urls)`
@@ -89,11 +91,20 @@ pub(super) enum Url {
     Opaque,
 }
 
-/// `include(target, namespace=…)`
+/// a pattern that serves a view
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) struct Route {
+    name: Option<CompactString>,
+    takes: Takes,
+}
+
+/// a pattern that is given `include(target, namespace=…)`
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct Include {
     target: Target,
     namespace: Namespace,
+    /// what the pattern takes that the included ones are under
+    takes: Takes,
 }
 
 /// what an `include()` is given
@@ -355,7 +366,7 @@ fn url_module(db: &dyn Db, file: File) -> ModuleBindings<Url> {
 }
 
 /// whether a call spreads arguments this can't count: `f(*args)`, `f(**kwargs)`
-fn spreads(arguments: &ast::Arguments) -> bool {
+pub(super) fn spreads(arguments: &ast::Arguments) -> bool {
     arguments.args.iter().any(Expr::is_starred_expr)
         || arguments
             .keywords
@@ -400,10 +411,8 @@ impl Reader<'_> {
     fn call(&self, call: &ast::ExprCall, reads: &mut Reads) -> Url {
         let arguments = &call.arguments;
 
-        if PATTERN_CALLEES
-            .iter()
-            .any(|callee| self.calls(&call.func, URL_CONF, callee))
-        {
+        let is_regex = self.calls(&call.func, URL_CONF, RE_PATH);
+        if is_regex || self.calls(&call.func, URL_CONF, PATH) {
             if spreads(arguments) {
                 return Url::Opaque;
             }
@@ -415,15 +424,42 @@ impl Reader<'_> {
                 Some(Expr::StringLiteral(name)) => Some(name.value.to_str().to_compact_string()),
                 Some(_) => return Url::Opaque,
             };
+            let takes = |includes: bool| Takes {
+                captures: match arguments.find_argument_value("route", 0) {
+                    Some(Expr::StringLiteral(route)) if is_regex => {
+                        Captures::of_regex(route.value.to_str(), includes)
+                    }
+                    Some(Expr::StringLiteral(route)) => Captures::of_route(route.value.to_str()),
+                    _ => Captures::Unknown,
+                },
+                defaults: match arguments.find_argument_value("kwargs", 2) {
+                    None | Some(Expr::NoneLiteral(_)) => Defaults::Known(Vec::new()),
+                    Some(Expr::Dict(dict)) => dict
+                        .items
+                        .iter()
+                        .map(|item| match &item.key {
+                            Some(Expr::StringLiteral(key)) => {
+                                Some(key.value.to_str().to_compact_string())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map_or(Defaults::Unknown, Defaults::Known),
+                    Some(_) => Defaults::Unknown,
+                },
+            };
 
             return match view {
                 Expr::Call(inner) if self.calls(&inner.func, URL_CONF, INCLUDE) => self
-                    .include(inner, reads)
+                    .include(inner, takes(true), reads)
                     .map_or(Url::Opaque, |include| Url::Include(Box::new(include))),
                 view if self.is_admin_urls(view) => Url::Admin,
                 // django takes a tuple or a list for what an `include()` returned,
                 // and anything else for a view
-                view if is_never_tuple_or_list(&self.model, view) => Url::Route(name),
+                view if is_never_tuple_or_list(&self.model, view) => Url::Route(Box::new(Route {
+                    name,
+                    takes: takes(false),
+                })),
                 _ => Url::Opaque,
             };
         }
@@ -456,7 +492,7 @@ impl Reader<'_> {
     }
 
     /// `include(arg, namespace=None)`
-    fn include(&self, call: &ast::ExprCall, reads: &mut Reads) -> Option<Include> {
+    fn include(&self, call: &ast::ExprCall, takes: Takes, reads: &mut Reads) -> Option<Include> {
         if spreads(&call.arguments) {
             return None;
         }
@@ -470,7 +506,11 @@ impl Reader<'_> {
             Some(_) => Namespace::Unknown,
         };
 
-        Some(Include { target, namespace })
+        Some(Include {
+            target,
+            namespace,
+            takes,
+        })
     }
 
     fn target(&self, expr: &Expr, reads: &mut Reads) -> Target {
@@ -522,13 +562,24 @@ impl Reader<'_> {
 /// an include brought under a namespace
 #[derive(Debug, Clone, Default, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct Scope {
-    routes: Vec<CompactString>,
-    /// the includes under a namespace: the instance namespace, the app's, and what is in it
-    namespaces: Vec<(CompactString, CompactString, Scope)>,
+    /// the name of each route, and what it takes from here down
+    routes: Vec<(CompactString, Takes)>,
+    namespaces: Vec<Namespaced>,
     /// whether it may hold routes that were not read
     open: bool,
     /// whether it may hold namespaces that were not read
     namespaces_open: bool,
+}
+
+/// an include under a namespace
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+struct Namespaced {
+    /// the namespace of this include, and the one every include of the app shares
+    instance: CompactString,
+    app: CompactString,
+    /// what the patterns the include is under capture
+    prefix: Captures,
+    scope: Scope,
 }
 
 impl Scope {
@@ -550,29 +601,68 @@ impl Scope {
         self.namespaces_open |= other.namespaces_open;
     }
 
-    /// whether `name`, split at its colons, may reverse to a route of this scope
+    /// the scope as it is under a pattern that takes `prefix`
+    ///
+    /// a route takes what the pattern takes too. a namespace is under what the
+    /// pattern captures, and django reverses into one without the `kwargs` of
+    /// the patterns it is under
+    fn under(mut self, prefix: &Takes) -> Self {
+        for (_, takes) in &mut self.routes {
+            *takes = prefix.then(takes);
+        }
+        for namespaced in &mut self.namespaces {
+            namespaced.prefix = prefix.captures.then(&namespaced.prefix);
+        }
+        self
+    }
+
+    /// add every route `name`, split at its colons, may reverse to, each with
+    /// what it takes under `prefix`. `false` where it may be a route that was
+    /// not read
     ///
     /// django takes a namespace for an app's or for an instance's, and for an
     /// app's picks one of the instances. which one is not followed: a name is
     /// missing only where no instance has it
-    fn resolves(&self, name: &[&str]) -> bool {
+    fn find(&self, name: &[&str], prefix: &Captures, found: &mut Vec<Takes>) -> bool {
         match name {
-            [] => false,
-            [route] => self.open || self.routes.iter().any(|known| known == route),
+            [] => true,
+            [route] => {
+                found.extend(self.routes.iter().filter(|(known, _)| known == route).map(
+                    |(_, takes)| Takes {
+                        captures: prefix.then(&takes.captures),
+                        defaults: takes.defaults.clone(),
+                    },
+                ));
+                !self.open
+            }
             [namespace, rest @ ..] => {
-                self.namespaces_open
-                    || self.namespaces.iter().any(|(instance, app, scope)| {
-                        (instance == namespace || app == namespace) && scope.resolves(rest)
-                    })
+                !self.namespaces_open
+                    && self
+                        .namespaces
+                        .iter()
+                        .filter(|namespaced| {
+                            namespaced.instance == *namespace || namespaced.app == *namespace
+                        })
+                        .all(|namespaced| {
+                            namespaced
+                                .scope
+                                .find(rest, &prefix.then(&namespaced.prefix), found)
+                        })
             }
         }
     }
 }
 
-/// whether `name` may reverse to a route under one of the root url configurations
-pub(super) fn resolves(roots: &[Scope], name: &str) -> bool {
+/// every route `name` may reverse to under one of the root url configurations,
+/// or `None` where it may be a route that was not read
+pub(super) fn routes_named(roots: &[Scope], name: &str) -> Option<Vec<Takes>> {
     let name: Vec<&str> = name.split(project::NAMESPACE_SEPARATOR).collect();
-    roots.iter().any(|root| root.resolves(&name))
+    let mut found = Vec::new();
+
+    roots
+        .iter()
+        .all(|root| root.find(&name, &Captures::none(), &mut found))
+        .then_some(found)
 }
 
 /// the routes of every root url configuration django may run this project under,
@@ -668,7 +758,7 @@ fn installs_the_shipped_admin_or_none(db: &dyn Db, settings: File, entry: &str) 
 }
 
 /// the module that runs under the dotted name `module`, rather than a stub for it
-fn real_module(db: &dyn Db, importing: File, module: &str) -> Option<File> {
+pub(super) fn real_module(db: &dyn Db, importing: File, module: &str) -> Option<File> {
     resolve_real_module(
         db,
         ImportingFile::File(
@@ -763,13 +853,19 @@ impl Builder<'_> {
     /// add what one pattern holds to `scope`
     fn pattern(&mut self, file: File, value: &Url, scope: &mut Scope) {
         match value {
-            Url::Route(name) => scope.routes.extend(name.clone()),
+            Url::Route(route) => scope.routes.extend(
+                route
+                    .name
+                    .as_ref()
+                    .map(|name| (name.clone(), route.takes.clone())),
+            ),
             Url::Include(include) => self.include(file, include, scope),
-            Url::Admin if self.admin_is_named => scope.namespaces.push((
-                ADMIN_NAMESPACE.to_compact_string(),
-                ADMIN_NAMESPACE.to_compact_string(),
-                Scope::unknown(),
-            )),
+            Url::Admin if self.admin_is_named => scope.namespaces.push(Namespaced {
+                instance: ADMIN_NAMESPACE.to_compact_string(),
+                app: ADMIN_NAMESPACE.to_compact_string(),
+                prefix: Captures::Unknown,
+                scope: Scope::unknown(),
+            }),
             // `home = path(…)`, listed by its name
             Url::Name(name) => {
                 let bindings = bindings_of::<Url>(self.db, file, name, false, &self.reading)
@@ -799,7 +895,7 @@ impl Builder<'_> {
 
         match (app, &include.namespace) {
             // without a namespace an include's routes are the including scope's own
-            (AppName::Unset, Namespace::Unset) => scope.merge(included),
+            (AppName::Unset, Namespace::Unset) => scope.merge(included.under(&include.takes)),
             // django refuses a namespace without an app name as it loads the
             // configuration, and whether there is an app name may not be known
             (AppName::Unset | AppName::Unknown, _) => scope.merge(Scope::unknown()),
@@ -813,7 +909,12 @@ impl Builder<'_> {
                             app.clone()
                         }
                     };
-                    scope.namespaces.push((instance, app, included.clone()));
+                    scope.namespaces.push(Namespaced {
+                        instance,
+                        app,
+                        prefix: include.takes.captures.clone(),
+                        scope: included.clone(),
+                    });
                 }
             }
         }

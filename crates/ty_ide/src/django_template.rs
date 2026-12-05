@@ -37,6 +37,7 @@ mod signature_help;
 mod symbols;
 mod templates;
 mod test_discovery;
+mod url_arguments;
 mod url_tree;
 mod uses;
 

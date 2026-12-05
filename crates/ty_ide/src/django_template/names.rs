@@ -20,14 +20,17 @@ use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::file_to_module;
 use ty_project::Db;
-use ty_python_semantic::django_template::{UNRESOLVED_ROUTE, UNRESOLVED_TEMPLATE};
+use ty_python_semantic::django_template::{
+    INVALID_ROUTE_ARGUMENTS, UNRESOLVED_ROUTE, UNRESOLVED_TEMPLATE,
+};
 use ty_python_semantic::lint::{LintId, LintMetadata};
 use ty_python_semantic::types::ide_support::{ClassLineage, class_lineage};
 use ty_python_semantic::{HasType, SemanticModel};
 
 use super::project::{callee_name, defined_as, mentions};
 use super::templates::{self, Bound};
-use super::url_tree;
+use super::url_arguments::{Given, complaint};
+use super::url_tree::{self, spreads};
 
 /// a callable of django's that loads the template it is given the name of
 struct TemplateSite {
@@ -119,40 +122,50 @@ struct RouteSite {
     name: &'static str,
     /// the keyword the name may be given by, which is the first argument too
     keyword: &'static str,
-    /// where a url configuration to reverse in may be given, by position and by keyword
-    urlconf: Option<(usize, &'static str)>,
-    /// whether what names no route is taken for a url where it reads as one
-    takes_urls: bool,
+    reversal: Reversal,
 }
+
+/// how a callable reverses the name it is given
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reversal {
+    /// `reverse(viewname, urlconf, args, kwargs)`: in the url configuration it
+    /// may be given, with the arguments it is given as a sequence or as a mapping
+    Passed,
+    /// `redirect(to, *args, **kwargs)`: with the arguments of the call itself,
+    /// and only where the name doesn't read as a url
+    Own,
+}
+
+/// where `reverse()` takes the url configuration to reverse in and the
+/// arguments to reverse with, each by position and by keyword
+const REVERSE_URLCONF: (usize, &str) = (1, "urlconf");
+const REVERSE_ARGS: (usize, &str) = (2, "args");
+const REVERSE_KWARGS: (usize, &str) = (3, "kwargs");
 
 const ROUTE_SITES: &[RouteSite] = &[
     RouteSite {
         module: "django.urls.base",
         name: "reverse",
         keyword: "viewname",
-        urlconf: Some((1, "urlconf")),
-        takes_urls: false,
+        reversal: Reversal::Passed,
     },
     RouteSite {
         module: "django.urls.base",
         name: "reverse_lazy",
         keyword: "viewname",
-        urlconf: Some((1, "urlconf")),
-        takes_urls: false,
+        reversal: Reversal::Passed,
     },
     RouteSite {
         module: "django.shortcuts",
         name: "redirect",
         keyword: "to",
-        urlconf: None,
-        takes_urls: true,
+        reversal: Reversal::Own,
     },
     RouteSite {
         module: "django.shortcuts",
         name: "resolve_url",
         keyword: "to",
-        urlconf: None,
-        takes_urls: true,
+        reversal: Reversal::Own,
     },
 ];
 
@@ -228,7 +241,7 @@ impl Checker<'_> {
         self.templates(argument, site.one, site.several);
     }
 
-    /// `reverse("blog:detail")`, `redirect("home")`
+    /// `reverse("blog:detail", kwargs={"pk": 1})`, `redirect("home")`
     fn route_call(&mut self, call: &ast::ExprCall) {
         let Some(site) = ROUTE_SITES
             .iter()
@@ -241,28 +254,8 @@ impl Checker<'_> {
         else {
             return;
         };
-
-        if let Some((position, keyword)) = site.urlconf {
-            // the url configuration may be among arguments this can't count
-            if arguments.args.iter().any(Expr::is_starred_expr)
-                || arguments
-                    .keywords
-                    .iter()
-                    .any(|keyword| keyword.arg.is_none())
-            {
-                return;
-            }
-            // and one that is given is another tree than the project's
-            if arguments
-                .find_argument_value(keyword, position)
-                .is_some_and(|urlconf| !urlconf.is_none_literal_expr())
-            {
-                return;
-            }
-        }
-
         let name = literal.value.to_str();
-        if site.takes_urls
+        if site.reversal == Reversal::Own
             && (RELATIVE_URL_PREFIXES
                 .iter()
                 .any(|prefix| name.starts_with(prefix))
@@ -271,15 +264,151 @@ impl Checker<'_> {
             return;
         }
 
+        let written = self.written(site, call);
+        // django refuses arguments of both kinds before it looks for the route
+        if let Some(written) = &written
+            && written.positional > 0
+            && !written.named.is_empty()
+        {
+            self.report(
+                &INVALID_ROUTE_ARGUMENTS,
+                written.range.unwrap_or_else(|| contents(literal)),
+                format_args!("`{name}` cannot take positional and keyword arguments at once"),
+            );
+            return;
+        }
+
+        if site.reversal == Reversal::Passed {
+            // the url configuration may be among arguments this can't count
+            if spreads(arguments) {
+                return;
+            }
+            // and one that is given is another tree than the project's
+            if arguments
+                .find_argument_value(REVERSE_URLCONF.1, REVERSE_URLCONF.0)
+                .is_some_and(|urlconf| !urlconf.is_none_literal_expr())
+            {
+                return;
+            }
+        }
+
         let Some(roots) = url_tree::url_roots(self.db, self.db.project()) else {
             return;
         };
-        if !url_tree::resolves(roots, name) {
+        let Some(routes) = url_tree::routes_named(roots, name) else {
+            return;
+        };
+        if routes.is_empty() {
             self.report(
                 &UNRESOLVED_ROUTE,
                 contents(literal),
                 format_args!("no route named `{name}`"),
             );
+            return;
+        }
+
+        let Some(written) = written else {
+            return;
+        };
+        let given = if written.positional > 0 {
+            Given::ByPosition(written.positional)
+        } else {
+            Given::ByName(written.named)
+        };
+        // several routes may share the name, and django takes the first that
+        // takes the arguments. one that may take anything may take these
+        if routes
+            .iter()
+            .any(|route| route.accepts(&given) != Some(false))
+        {
+            return;
+        }
+        self.report(
+            &INVALID_ROUTE_ARGUMENTS,
+            written.range.unwrap_or_else(|| contents(literal)),
+            format_args!("`{name}` {}", complaint(&routes, &given)),
+        );
+    }
+
+    /// the arguments a call reverses its route with, or `None` where they
+    /// aren't all written out at the call
+    fn written(&self, site: &RouteSite, call: &ast::ExprCall) -> Option<Written> {
+        let arguments = &call.arguments;
+        if spreads(arguments) {
+            return None;
+        }
+
+        match site.reversal {
+            Reversal::Passed => {
+                let args = arguments
+                    .find_argument_value(REVERSE_ARGS.1, REVERSE_ARGS.0)
+                    .filter(|args| !args.is_none_literal_expr());
+                let kwargs = arguments
+                    .find_argument_value(REVERSE_KWARGS.1, REVERSE_KWARGS.0)
+                    .filter(|kwargs| !kwargs.is_none_literal_expr());
+
+                let positional = match args {
+                    None => 0,
+                    Some(
+                        Expr::List(ast::ExprList { elts, .. })
+                        | Expr::Tuple(ast::ExprTuple { elts, .. }),
+                    ) if !elts.iter().any(Expr::is_starred_expr) => elts.len(),
+                    Some(_) => return None,
+                };
+                let named = match kwargs {
+                    None => Vec::new(),
+                    Some(Expr::Dict(dict)) => dict
+                        .items
+                        .iter()
+                        .map(|item| match &item.key {
+                            Some(Expr::StringLiteral(key)) => {
+                                Some(key.value.to_str().to_compact_string())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    Some(_) => return None,
+                };
+
+                Some(Written {
+                    positional,
+                    named,
+                    range: covering(args.into_iter().chain(kwargs).map(Ranged::range)),
+                })
+            }
+            Reversal::Own => {
+                let own = declared_parameters(self.db, self.file, site.module, site.name)?;
+                let positional = if arguments.find_keyword(site.keyword).is_some() {
+                    arguments.args.as_ref()
+                } else {
+                    arguments.args.get(1..)?
+                };
+                let named: Vec<&ast::Keyword> = arguments
+                    .keywords
+                    .iter()
+                    .filter(|keyword| {
+                        keyword
+                            .arg
+                            .as_ref()
+                            .is_some_and(|name| !own.iter().any(|own| own == name.as_str()))
+                    })
+                    .collect();
+
+                Some(Written {
+                    positional: positional.len(),
+                    named: named
+                        .iter()
+                        .filter_map(|keyword| keyword.arg.as_ref())
+                        .map(|name| name.to_compact_string())
+                        .collect(),
+                    range: covering(
+                        positional
+                            .iter()
+                            .map(Ranged::range)
+                            .chain(named.iter().map(Ranged::range)),
+                    ),
+                })
+            }
         }
     }
 
@@ -453,6 +582,58 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
 
         walk_expr(self, expr);
     }
+}
+
+/// the arguments a call reverses a route with
+struct Written {
+    /// how many are given by position, and the names of the ones given by name
+    positional: usize,
+    named: Vec<CompactString>,
+    /// where they are written, where any is
+    range: Option<TextRange>,
+}
+
+/// the range from the first of `ranges` to the last
+fn covering(ranges: impl Iterator<Item = TextRange>) -> Option<TextRange> {
+    ranges.reduce(TextRange::cover)
+}
+
+/// the parameters the function `module.name` declares by name, where it takes
+/// any other argument too: `to` and `permanent` of
+/// `redirect(to, *args, permanent=False, **kwargs)`
+///
+/// read off the module that runs: a stub may be of another django than the one
+/// installed, and a keyword the installed one doesn't declare is an argument
+/// of the route
+fn declared_parameters(
+    db: &dyn Db,
+    importing: File,
+    module: &str,
+    name: &str,
+) -> Option<Vec<CompactString>> {
+    let file = url_tree::real_module(db, importing, module)?;
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let mut functions = parsed.suite().iter().filter_map(|stmt| match stmt {
+        Stmt::FunctionDef(function) if function.name.as_str() == name => Some(function),
+        _ => None,
+    });
+    let (Some(function), None) = (functions.next(), functions.next()) else {
+        return None;
+    };
+
+    let parameters = &function.parameters;
+    if parameters.vararg.is_none() || parameters.kwarg.is_none() {
+        return None;
+    }
+
+    Some(
+        parameters
+            .args
+            .iter()
+            .chain(&parameters.kwonlyargs)
+            .map(|parameter| parameter.name().to_compact_string())
+            .collect(),
+    )
 }
 
 /// whether anything in `body` assigns to an attribute named `name`: `self.name = …`
@@ -2191,6 +2372,242 @@ class ShopConfig(AppConfig):
         );
     }
 
+    // ---- the arguments of a route ---------------------------------------------
+
+    /// routes that take arguments: by a converter, by a group with a name and
+    /// without one, under an include that takes one too
+    const ARGUMENT_URLS: &str = "
+        from django.urls import include, path, re_path
+
+        from blog import pages
+
+        urlpatterns = [
+            path('', pages.index, name='home'),
+            path('post/<int:pk>/', pages.index, name='detail'),
+            path('archive/', pages.index, name='archive'),
+            path('archive/<int:year>/', pages.index, name='archive'),
+            path('first/', pages.index, {'pk': 1}, name='first'),
+            re_path(r'^year/(?P<year>[0-9]{4})/(?:(?P<month>[0-9]{2})/)?$', pages.index, name='year'),
+            re_path(r'^number/([0-9]+)/$', pages.index, name='number'),
+            path('<slug:section>/', include('blog.urls')),
+            path('shop/<int:shop>/', include('shop.urls'), {'tenant': 'a'}),
+        ]
+        ";
+
+    #[test]
+    fn arguments_a_route_does_not_take_are_reported() {
+        let test = routed(
+            ARGUMENT_URLS,
+            "
+            from django.shortcuts import redirect, resolve_url
+            from django.urls import reverse, reverse_lazy
+
+
+            def view(request):
+                reverse('home', args=[1])
+                reverse('detail')
+                reverse('detail', kwargs={'id': 1})
+                reverse('detail', args=[1, 2])
+                reverse('archive', args=[1, 2])
+                reverse('year', kwargs={'month': 1})
+                reverse('number', kwargs={'number': 1})
+                reverse('blog:index')
+                reverse('blog:inner:leaf', args=[1, 2])
+                reverse('shop-index', kwargs={'tenant': 'a'})
+                reverse('detail', args=[1], kwargs={'pk': 1})
+                reverse_lazy('detail', None, [1, 2])
+                redirect('detail')
+                redirect('detail', 1, 2)
+                redirect('detail', id=1, permanent=True)
+                resolve_url('detail', 1, pk=1)
+            ",
+            &[],
+        );
+
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            [
+                "invalid-route-arguments Error: `home` takes 0 arguments, not 1 [[1]]",
+                "invalid-route-arguments Error: `detail` needs an argument named `pk` [detail]",
+                "invalid-route-arguments Error: `detail` takes no argument named `id` [{'id': 1}]",
+                "invalid-route-arguments Error: `detail` takes 1 argument, not 2 [[1, 2]]",
+                "invalid-route-arguments Error: `archive` takes 0 or 1 arguments, not 2 [[1, 2]]",
+                "invalid-route-arguments Error: `year` needs an argument named `year` [{'month': 1}]",
+                "invalid-route-arguments Error: `number` takes 1 argument by position [{'number': 1}]",
+                "invalid-route-arguments Error: `blog:index` needs an argument named `section` [blog:index]",
+                "invalid-route-arguments Error: `blog:inner:leaf` takes 1 argument, not 2 [[1, 2]]",
+                "invalid-route-arguments Error: `shop-index` needs an argument named `shop` [{'tenant': 'a'}]",
+                "invalid-route-arguments Error: `detail` cannot take positional and keyword arguments at once [[1], kwargs={'pk': 1}]",
+                "invalid-route-arguments Error: `detail` takes 1 argument, not 2 [[1, 2]]",
+                "invalid-route-arguments Error: `detail` needs an argument named `pk` [detail]",
+                "invalid-route-arguments Error: `detail` takes 1 argument, not 2 [1, 2]",
+                "invalid-route-arguments Error: `detail` takes no argument named `id` [id=1]",
+                "invalid-route-arguments Error: `detail` cannot take positional and keyword arguments at once [1, pk=1]",
+            ]
+        );
+    }
+
+    #[test]
+    fn arguments_one_of_the_routes_of_the_name_takes_are_not_reported() {
+        let test = routed(
+            ARGUMENT_URLS,
+            "
+            from django.shortcuts import redirect, resolve_url
+            from django.urls import reverse
+
+
+            def view(request, post):
+                reverse('home')
+                reverse('home', args=[], kwargs={})
+                reverse('home', args=None, kwargs=None)
+                reverse('detail', args=[post.pk])
+                reverse('detail', args=(post.pk,))
+                reverse('detail', kwargs={'pk': post.pk})
+                reverse('detail', None, [post.pk])
+                reverse('detail', None, None, {'pk': post.pk})
+                reverse('archive')
+                reverse('archive', args=[2024])
+                reverse('archive', kwargs={'year': 2024})
+                # a key of the pattern's own `kwargs` may be given or left out
+                reverse('first')
+                reverse('first', kwargs={'pk': 1})
+                reverse('year', kwargs={'year': 2024})
+                reverse('year', kwargs={'year': 2024, 'month': 1})
+                reverse('year', args=[2024])
+                reverse('year', args=[2024, 1])
+                reverse('number', args=[1])
+                reverse('blog:index', kwargs={'section': 'a'})
+                reverse('blog:inner:leaf', args=['a'])
+                reverse('shop-index', args=[1])
+                reverse('shop-index', kwargs={'shop': 1})
+                reverse('shop-index', kwargs={'shop': 1, 'tenant': 'a'})
+                redirect('detail', post.pk)
+                redirect('detail', pk=post.pk)
+                # what redirect() declares for itself is no argument of the route
+                redirect('detail', pk=post.pk, permanent=True)
+                redirect('home', permanent=True, preserve_request=True)
+                resolve_url('detail', pk=post.pk)
+            ",
+            &[],
+        );
+
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn arguments_that_are_not_written_out_at_the_call_are_not_read() {
+        let test = routed(
+            ARGUMENT_URLS,
+            "
+            from django.shortcuts import redirect
+            from django.urls import reverse
+
+            ARGS = [1]
+            KWARGS = {'pk': 1}
+            KEY = 'pk'
+
+
+            def view(request):
+                reverse('detail', args=ARGS)
+                reverse('detail', kwargs=KWARGS)
+                reverse('detail', args=[*ARGS])
+                reverse('detail', kwargs={**KWARGS})
+                reverse('detail', kwargs={KEY: 1})
+                reverse('detail', kwargs=dict(pk=1))
+                reverse('detail', *[None, ARGS])
+                redirect('detail', *ARGS)
+                redirect('detail', **KWARGS)
+            ",
+            &[],
+        );
+
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_of_the_arguments_of_a_route_whose_pattern_is_not_read() {
+        let reported: Vec<_> = [
+            (
+                "a route that is computed",
+                "urlpatterns += [path(PREFIX + '<int:a>/', pages.index, name='odd')]",
+                "reverse('odd', args=[1])",
+            ),
+            (
+                "an expression with an alternation, which django reverses to nothing",
+                "urlpatterns += [re_path(r'^(?:a|b)/([0-9]+)/$', pages.index, name='odd')]",
+                "reverse('odd', args=[1])",
+            ),
+            (
+                "kwargs that are computed",
+                "urlpatterns += [path('odd/', pages.index, dict(a=1), name='odd')]",
+                "reverse('odd', kwargs={'a': 1})",
+            ),
+            (
+                "an include under a route that is computed",
+                "urlpatterns += [path(PREFIX, include([path('', pages.index, name='odd')]))]",
+                "reverse('odd', args=[1])",
+            ),
+            (
+                "an include under an expression that ends, where django stops reading",
+                "urlpatterns += [re_path(r'^odd/$', include([path('<int:a>/', pages.index, name='odd')]))]",
+                "reverse('odd')",
+            ),
+            (
+                "a group given by the name django makes up for it",
+                "urlpatterns += [re_path(r'^odd/([0-9]+)/$', pages.index, name='odd')]",
+                "reverse('odd', kwargs={'_0': 1})",
+            ),
+            (
+                "one route of the name that is read and one that is not",
+                "urlpatterns += [path('odd/', pages.index, name='odd'), path(PREFIX, pages.index, name='odd')]",
+                "reverse('odd', args=[1])",
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, urls, call)| {
+            let urls = format!("{}\nPREFIX = 'odd/'\n{urls}\n", dedent(ARGUMENT_URLS));
+            let views = format!("from django.urls import reverse\n\n{call}\n");
+            !routed(&urls, &views, &[])
+                .python_diagnostics("blog/views.py")
+                .is_empty()
+        })
+        .map(|(why, ..)| why)
+        .collect();
+
+        assert_eq!(reported, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_pattern_edited_to_take_an_argument_takes_it() {
+        let views = "
+            from django.urls import reverse
+
+
+            def view(request):
+                return reverse('home', args=[1])
+            ";
+        let mut test = routed(ARGUMENT_URLS, views, &[]);
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            ["invalid-route-arguments Error: `home` takes 0 arguments, not 1 [[1]]"]
+        );
+
+        test.rewrite(
+            "project/urls.py",
+            &dedent(ARGUMENT_URLS).replace("path('', pages", "path('<int:page>/', pages"),
+        );
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            Vec::<String>::new()
+        );
+    }
+
     // ---- the project check --------------------------------------------------
 
     /// what the project check reports of `rule` in the file at `path`
@@ -2319,6 +2736,32 @@ class ShopConfig(AppConfig):
                 "unresolved-route Error: no route named `blog:nope` [blog:nope]",
                 "unresolved-route Error: no route named `nope` [nope]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_basedpython_module_has_its_route_arguments_checked_and_an_ignore_comment_silences_them() {
+        let test = routed(
+            ARGUMENT_URLS,
+            "",
+            &[(
+                "blog/flows.by",
+                "
+                from django.shortcuts import redirect
+                from django.urls import reverse
+
+
+                def flow(request):
+                    reverse('detail', kwargs={'pk': 1})
+                    reverse('detail', kwargs={'id': 1})  # ty: ignore[invalid-route-arguments]
+                    return redirect('detail', 1, 2)
+                ",
+            )],
+        );
+
+        assert_eq!(
+            checked(&test, "blog/flows.by", "invalid-route-arguments"),
+            ["invalid-route-arguments: `detail` takes 1 argument, not 2"]
         );
     }
 }

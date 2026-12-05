@@ -5536,17 +5536,30 @@ Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a
 
 **What it does**
 
-Checks the arguments a `{% url %}` passes against the route's own pattern.
+Checks the arguments a `{% url %}` passes against the route's own pattern,
+and the arguments a route is reversed with in Python: the `args` and
+`kwargs` of `reverse()` and `reverse_lazy()`, and what `redirect()` and
+`resolve_url()` are given after the name.
 
 **Why is this bad?**
 
-Django raises `NoReverseMatch` when it renders the template, so the page
-500s. A route's pattern names the arguments it takes and the converter
-each of them goes through, so a missing, extra or misnamed argument — and
-a literal the converter would reject — is a reversal that cannot match.
+Django raises `NoReverseMatch` when it renders the template or runs the
+call, so the page 500s. A route's pattern names the arguments it takes and
+the converter each of them goes through, so a missing, extra or misnamed
+argument — and a literal the converter would reject — is a reversal that
+cannot match.
 
 Only a route whose whole pattern is known is checked, and a name several
 routes share is reported only when none of them accepts the arguments.
+
+In Python the arguments are held against the pattern and every pattern it
+is included under, by their number where they are given by position and
+by their names where they are given by name; a value is not checked.
+Arguments that are not written out at the call (a variable, a `*args`)
+are left alone, and so is a pattern Django's own reader does not reverse,
+such as a regular expression with an alternation. Giving arguments both
+by position and by name is reported whatever the route takes: Django
+refuses the mix.
 
 **Examples**
 
@@ -5557,13 +5570,20 @@ routes share is reported only when none of them accepts the arguments.
 {% url 'detail' pk=1 %}     {# ok #}
 ```
 
+```python
+reverse("detail")                    # error: `detail` needs an argument named `pk`
+reverse("detail", kwargs={"id": 1})  # error: `detail` takes no argument named `id`
+redirect("detail", 1, 2)             # error: `detail` takes 1 argument, not 2
+redirect("detail", pk=1)             # ok
+```
+
 ## `invalid-route-handler`
 
 <small>
 Default level: <a href="../../rules#rule-levels" title="This lint has a default level of 'error'."><code>error</code></a> ·
 Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a> ·
 <a href="https://github.com/astral-sh/ty/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20%22invalid-route-handler%22" target="_blank">Related issues</a> ·
-<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L381" target="_blank">View source</a>
+<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L401" target="_blank">View source</a>
 </small>
 
 
@@ -5604,7 +5624,7 @@ def detail(request, pk): ...     # ok
 Default level: <a href="../../rules#rule-levels" title="This lint has a default level of 'warn'."><code>warn</code></a> ·
 Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a> ·
 <a href="https://github.com/astral-sh/ty/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20%22invalid-route-parameter-type%22" target="_blank">Related issues</a> ·
-<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L416" target="_blank">View source</a>
+<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L436" target="_blank">View source</a>
 </small>
 
 
@@ -11057,7 +11077,7 @@ def is_bar(value: Foo) -> TypeIs[Bar]:  # error: "`Bar` is not assignable to the
 Default level: <a href="../../rules#rule-levels" title="This lint has a default level of 'warn'."><code>warn</code></a> ·
 Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a> ·
 <a href="https://github.com/astral-sh/ty/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20%22template-member-alters-data%22" target="_blank">Related issues</a> ·
-<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L352" target="_blank">View source</a>
+<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L372" target="_blank">View source</a>
 </small>
 
 
@@ -11092,7 +11112,7 @@ as django's own `AltersData` propagates it at runtime.
 Default level: <a href="../../rules#rule-levels" title="This lint has a default level of 'warn'."><code>warn</code></a> ·
 Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a> ·
 <a href="https://github.com/astral-sh/ty/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20%22template-member-needs-arguments%22" target="_blank">Related issues</a> ·
-<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L324" target="_blank">View source</a>
+<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L344" target="_blank">View source</a>
 </small>
 
 
@@ -12143,7 +12163,7 @@ a = 20 / 0  # ty: ignore[division-by-zero]
 Default level: <a href="../../rules#rule-levels" title="This lint has a default level of 'warn'."><code>warn</code></a> ·
 Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.69">0.0.69</a> ·
 <a href="https://github.com/astral-sh/ty/issues?q=sort%3Aupdated-desc%20is%3Aissue%20is%3Aopen%20%22unknown-template-block%22" target="_blank">Related issues</a> ·
-<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L297" target="_blank">View source</a>
+<a href="https://github.com/astral-sh/ruff/blob/main/crates%2Fty_python_semantic%2Fsrc%2Fdjango_template.rs#L317" target="_blank">View source</a>
 </small>
 
 
