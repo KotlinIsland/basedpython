@@ -2245,7 +2245,7 @@ fn first_concrete_parent<'db>(
 /// the key django gives the model `class`, in the program answers are given in: one of its fields,
 /// the link to a parent, the automatic `id`, or none
 enum ModelKey<'db> {
-    Field(&'db Field<'db>),
+    Field(&'db Name, &'db Field<'db>),
     ParentLink(StaticClassLiteral<'db>),
     Auto,
     None,
@@ -2262,8 +2262,8 @@ fn model_key<'db>(
     match primary_key(db, known.twin) {
         PrimaryKey::Field(name) => class
             .fields(db, None, CodeGeneratorKind::Django)
-            .get(name)
-            .map_or(ModelKey::None, ModelKey::Field),
+            .get_key_value(name)
+            .map_or(ModelKey::None, |(name, field)| ModelKey::Field(name, field)),
         PrimaryKey::ParentLink(parent) => known
             .class(db, *parent)
             .map_or(ModelKey::None, ModelKey::ParentLink),
@@ -2293,7 +2293,7 @@ fn model_pk_type_visiting<'db>(
     match model_key(db, env, class) {
         // `Model.pk` reads the primary key's attname, which for a to-one relation is the
         // `<name>_id` column holding the target's key rather than the related object
-        ModelKey::Field(field) => attname_type_visiting(db, env, field, visiting)
+        ModelKey::Field(_, field) => attname_type_visiting(db, env, field, visiting)
             .or_else(|| field_get_type(db, env, field.declared_ty))
             .unwrap_or_else(Type::unknown),
         ModelKey::ParentLink(parent) => model_pk_type_visiting(db, env, parent, visiting),
@@ -2302,41 +2302,126 @@ fn model_pk_type_visiting<'db>(
     }
 }
 
-/// `Model.pk`, which django defines as `property(_get_pk_val, _set_pk_val)`: read on the class it
-/// is that `property`, and through an instance it reads and writes the primary key's attname. so an
-/// instance reads the key's value type ([`model_pk_type`]) and is assigned whatever assigning the
-/// key field takes, such as an `F(...)` expression
-fn primary_key_property<'db>(
+/// an attribute django adds to a model for a value it stores: what an instance reads it as, and
+/// what assigning it takes. the two differ as a field's do: a key reads an `int` and is assigned
+/// whatever its field converts on saving, an `F(...)` expression included
+#[derive(Clone, Copy)]
+struct ValueAttribute<'db> {
+    read: Type<'db>,
+    write: Type<'db>,
+}
+
+impl<'db> ValueAttribute<'db> {
+    /// the attribute as a member of `class`: a property an instance reads and writes, as django's
+    /// own `Model.pk` is one, `property(_get_pk_val, _set_pk_val)`
+    fn member(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        class: StaticClassLiteral<'db>,
+    ) -> Type<'db> {
+        let instance = Type::instance(db, env, class.default_specialization(db));
+        let receiver = Parameter::positional_only(Some(Name::new_static("self")))
+            .with_annotated_type(instance);
+        let getter = Type::single_callable(
+            db,
+            Signature::new(Parameters::standard([receiver.clone()]), self.read),
+        );
+        let setter = Type::single_callable(
+            db,
+            Signature::new(
+                Parameters::standard([
+                    receiver,
+                    Parameter::positional_only(Some(Name::new_static("value")))
+                        .with_annotated_type(self.write),
+                ]),
+                Type::none(db, env),
+            ),
+        );
+        Type::PropertyInstance(PropertyInstanceType::new(
+            db,
+            Some(getter),
+            Some(setter),
+            None,
+        ))
+    }
+}
+
+/// `Model.pk`, which reads and writes the primary key's attname: an instance reads the key's
+/// value type ([`model_pk_type`]) and is assigned whatever assigning the key field takes
+fn primary_key_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> ValueAttribute<'db> {
+    ValueAttribute {
+        read: model_pk_type(db, env, class),
+        write: model_pk_write_type(db, env, class, &mut FxHashSet::default()),
+    }
+}
+
+/// the automatic `id` of `class`, which reads an `int` and is assigned what the `AutoField`
+/// django adds takes
+fn auto_key_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> ValueAttribute<'db> {
+    ValueAttribute {
+        read: KnownClass::Int.to_instance(db, env),
+        write: auto_key_write_type(db, env, class),
+    }
+}
+
+/// the `<name>_id` attname of the to-one relation `field`, which holds the key of the row the
+/// relation points at. `None` for a field that is no relation
+fn attname_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &Field<'db>,
+) -> Option<ValueAttribute<'db>> {
+    Some(ValueAttribute {
+        read: attname_type(db, env, field)?,
+        write: attname_write_type(db, env, field, &mut FxHashSet::default())?,
+    })
+}
+
+/// what assigning the field of type `field_ty` on an instance of `class` takes: what its
+/// `__set__` takes
+fn field_write_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    field_ty: Type<'db>,
+) -> Type<'db> {
+    let instance = Type::instance(db, env, class.default_specialization(db));
+    match descriptor_setter_domain(db, env, field_ty, instance) {
+        DescriptorSetterDomain::Known(ty) => ty,
+        DescriptorSetterDomain::Missing => {
+            field_get_type(db, env, field_ty).unwrap_or_else(Type::unknown)
+        }
+        DescriptorSetterDomain::Deferred => Type::unknown(),
+    }
+}
+
+/// what assigning the automatic `id` of `class` takes. the automatic key is an `AutoField()`,
+/// pinned the way the constructor call would be
+fn auto_key_write_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
 ) -> Type<'db> {
-    let instance = Type::instance(db, env, class.default_specialization(db));
-    let read_ty = model_pk_type(db, env, class);
-    let write_ty = model_pk_write_type(db, env, class, &mut FxHashSet::default());
-    let receiver =
-        Parameter::positional_only(Some(Name::new_static("self"))).with_annotated_type(instance);
-    let getter = Type::single_callable(
-        db,
-        Signature::new(Parameters::standard([receiver.clone()]), read_ty),
-    );
-    let setter = Type::single_callable(
-        db,
-        Signature::new(
-            Parameters::standard([
-                receiver,
-                Parameter::positional_only(Some(Name::new_static("value")))
-                    .with_annotated_type(write_ty),
-            ]),
-            Type::none(db, env),
-        ),
-    );
-    Type::PropertyInstance(PropertyInstanceType::new(
-        db,
-        Some(getter),
-        Some(setter),
-        None,
-    ))
+    known_module_symbol(db, env, KnownModule::DjangoDbModelsFields, "AutoField")
+        .place
+        .ignore_possibly_undefined()
+        .and_then(|auto_field| auto_field.as_class_literal()?.as_static())
+        .and_then(|auto_field| {
+            field_constructor_instance_type(db, env, auto_field, None, None, None)
+        })
+        .map_or_else(
+            || KnownClass::Int.to_instance(db, env),
+            |auto_field| field_write_type(db, env, class, auto_field),
+        )
 }
 
 /// what assigning `pk` on an instance of `class` takes: what the primary key field's `__set__`
@@ -2349,38 +2434,12 @@ fn model_pk_write_type<'db>(
     class: StaticClassLiteral<'db>,
     visiting: &mut FxHashSet<StaticClassLiteral<'db>>,
 ) -> Type<'db> {
-    let field_ty = match model_key(db, env, class) {
-        ModelKey::Field(field) => {
-            if let Some(attname_ty) = attname_write_type(db, env, field, visiting) {
-                return attname_ty;
-            }
-            field.declared_ty
-        }
-        ModelKey::ParentLink(parent) => return model_pk_write_type(db, env, parent, visiting),
-        ModelKey::Auto => {
-            // the automatic key is an `AutoField()`, pinned the way the constructor call would be
-            let Some(auto_field) =
-                known_module_symbol(db, env, KnownModule::DjangoDbModelsFields, "AutoField")
-                    .place
-                    .ignore_possibly_undefined()
-                    .and_then(|auto_field| auto_field.as_class_literal()?.as_static())
-                    .and_then(|auto_field| {
-                        field_constructor_instance_type(db, env, auto_field, None, None, None)
-                    })
-            else {
-                return KnownClass::Int.to_instance(db, env);
-            };
-            auto_field
-        }
-        ModelKey::None => return Type::unknown(),
-    };
-    let instance = Type::instance(db, env, class.default_specialization(db));
-    match descriptor_setter_domain(db, env, field_ty, instance) {
-        DescriptorSetterDomain::Known(ty) => ty,
-        DescriptorSetterDomain::Missing => {
-            field_get_type(db, env, field_ty).unwrap_or_else(Type::unknown)
-        }
-        DescriptorSetterDomain::Deferred => Type::unknown(),
+    match model_key(db, env, class) {
+        ModelKey::Field(_, field) => attname_write_type(db, env, field, visiting)
+            .unwrap_or_else(|| field_write_type(db, env, class, field.declared_ty)),
+        ModelKey::ParentLink(parent) => model_pk_write_type(db, env, parent, visiting),
+        ModelKey::Auto => auto_key_write_type(db, env, class),
+        ModelKey::None => Type::unknown(),
     }
 }
 
@@ -3301,32 +3360,98 @@ fn synthesized_field_attribute<'db>(
     if class.is_known(db, KnownClass::DjangoModel) {
         return None;
     }
-    if is_abstract_model(db, known.twin) {
-        return (name == "pk" && has_declared_primary_key(db, known))
-            .then(|| primary_key_property(db, env, class));
-    }
     if let Some(field) = fields.get(name)
         && is_renamed_field(db, field, name)
+        && !is_abstract_model(db, known.twin)
     {
         return Some(field.declared_ty);
     }
+    match synthesized_value(db, env, known, class, fields, name)? {
+        SynthesizedValue::Column(column) => Some(column.read),
+        SynthesizedValue::KeyAlias(key) => Some(key.member(db, env, class)),
+        SynthesizedValue::ParentLink(parent) => {
+            Some(Type::instance(db, env, parent.default_specialization(db)))
+        }
+        SynthesizedValue::PossibleParentLink => Some(Type::unknown()),
+    }
+}
+
+/// a name django adds to a model for a value it stores
+enum SynthesizedValue<'db> {
+    /// the automatic `id` or an attname: a column's value, which django keeps in the row as it
+    /// was assigned (`DeferredAttribute` has no `__set__`, and `ForeignKeyDeferredAttribute`'s
+    /// stores its argument), so a read after an assignment is the value assigned
+    Column(ValueAttribute<'db>),
+    /// `pk`, the property that reads and writes the key's column
+    KeyAlias(ValueAttribute<'db>),
+    /// the link to this parent, which reads as the parent's row
+    ParentLink(StaticClassLiteral<'db>),
+    /// a parent link django may add, or its attname
+    PossibleParentLink,
+}
+
+/// what the name `name` django adds to the model `class` for a value holds: see
+/// [`synthesized_field_attribute`]. an abstract model has `pk` alone, where it declares a key
+fn synthesized_value<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    known: Known<'db>,
+    class: StaticClassLiteral<'db>,
+    fields: &FxIndexMap<Name, Field<'db>>,
+    name: &str,
+) -> Option<SynthesizedValue<'db>> {
+    if is_abstract_model(db, known.twin) {
+        return (name == "pk" && has_declared_primary_key(db, known))
+            .then(|| SynthesizedValue::KeyAlias(primary_key_attribute(db, env, class)));
+    }
     match parent_link_name(db, known, name) {
-        ParentLinkName::Link(parent) => {
-            return Some(Type::instance(db, env, parent.default_specialization(db)));
-        }
+        ParentLinkName::Link(parent) => return Some(SynthesizedValue::ParentLink(parent)),
         ParentLinkName::Attname(parent) => {
-            return Some(model_pk_type(db, env, parent));
+            return Some(SynthesizedValue::Column(primary_key_attribute(
+                db, env, parent,
+            )));
         }
-        ParentLinkName::Possible => return Some(Type::unknown()),
+        ParentLinkName::Possible => return Some(SynthesizedValue::PossibleParentLink),
         ParentLinkName::None => {}
     }
-    match name {
-        "pk" => Some(primary_key_property(db, env, class)),
-        "id" => (!has_explicit_primary_key(fields)).then(|| KnownClass::Int.to_instance(db, env)),
-        _ => {
-            let field_name = name.strip_suffix("_id")?;
-            attname_type(db, env, fields.get(field_name)?)
+    let column = match name {
+        "pk" => {
+            return Some(SynthesizedValue::KeyAlias(primary_key_attribute(
+                db, env, class,
+            )));
         }
+        "id" => {
+            if has_explicit_primary_key(fields) {
+                return None;
+            }
+            auto_key_attribute(db, env, class)
+        }
+        _ => attname_attribute(db, env, fields.get(name.strip_suffix("_id")?)?)?,
+    };
+    Some(SynthesizedValue::Column(column))
+}
+
+/// what assigning the attribute `name` of an instance of `class` takes, where it is a column
+/// django adds to the model, the automatic `id` or an attname: such an attribute reads as the
+/// column's value and is assigned whatever the column's field converts on saving
+pub(in crate::types) fn column_write_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return None;
+    }
+    let fields = class.fields(db, None, CodeGeneratorKind::Django);
+    if fields.contains_key(name) {
+        return None;
+    }
+    match synthesized_value(db, env, known(db, env, class)?, class, fields, name)? {
+        SynthesizedValue::Column(column) => Some(column.write),
+        SynthesizedValue::KeyAlias(_)
+        | SynthesizedValue::ParentLink(_)
+        | SynthesizedValue::PossibleParentLink => None,
     }
 }
 
@@ -6219,9 +6344,10 @@ pub(in crate::types) fn synthesized_member_names<'db>(
 }
 
 /// extra keyword parameters django's `Model.__init__` accepts beyond the
-/// field names themselves: the `pk` alias, the `<field>_id` attnames, and the
-/// parent links with their attnames. all optional and none-able — requiredness
-/// is a `save` concern
+/// names of the fields the model declares: the automatic `id`, the `pk` alias,
+/// the `<field>_id` attnames, and the parent links with their attnames. each
+/// takes what assigning the attribute does. all optional and none-able —
+/// requiredness is a `save` concern
 pub(in crate::types) fn extra_constructor_parameters<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -6232,36 +6358,35 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
     let Some(known) = known(db, env, class) else {
         return extras;
     };
+    let optional = |ty| UnionType::from_two_elements(db, env, ty, Type::none(db, env));
+    if !fields.contains_key("id")
+        && let Some(SynthesizedValue::Column(id)) =
+            synthesized_value(db, env, known, class, fields, "id")
+    {
+        extras.push((Name::new_static("id"), optional(id.write)));
+    }
     if !fields.contains_key("pk") {
         extras.push((
             Name::new_static("pk"),
-            UnionType::from_two_elements(
-                db,
-                env,
-                model_pk_type(db, env, class),
-                Type::none(db, env),
-            ),
+            optional(primary_key_attribute(db, env, class).write),
         ));
     }
     for (name, field) in fields {
-        let Some(attname_ty) = attname_type(db, env, field) else {
+        let Some(attname) = attname_attribute(db, env, field) else {
             continue;
         };
-        let attname = Name::new(format!("{name}_id"));
-        if fields.contains_key(&attname) {
+        let attname_name = Name::new(format!("{name}_id"));
+        if fields.contains_key(&attname_name) {
             continue;
         }
-        extras.push((
-            attname,
-            UnionType::from_two_elements(db, env, attname_ty, Type::none(db, env)),
-        ));
+        extras.push((attname_name, optional(attname.write)));
     }
     for (link, target) in known_parent_link_names(db, known) {
         // a link django may not add is given too, taking anything
         let (link_ty, attname_ty) = match target {
             Some(target) => (
                 Type::instance(db, env, target.default_specialization(db)),
-                model_pk_type(db, env, target),
+                primary_key_attribute(db, env, target).write,
             ),
             None => (Type::unknown(), Type::unknown()),
         };
@@ -6270,10 +6395,7 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
             if fields.contains_key(&name) || extras.iter().any(|(extra, _)| *extra == name) {
                 continue;
             }
-            extras.push((
-                name,
-                UnionType::from_two_elements(db, env, ty, Type::none(db, env)),
-            ));
+            extras.push((name, optional(ty)));
         }
     }
     extras
@@ -7042,6 +7164,8 @@ struct FieldRef<'db> {
     /// questions only the field *class* answers. `None` for a name the model
     /// declares no field for — `pk`, and the synthesized `<fk>_id` attnames
     declared_type: Option<Type<'db>>,
+    /// the to-one relation the name is the attname of: `author` for `author_id`
+    attname_of: Option<Name>,
 }
 
 impl<'db> FieldRef<'db> {
@@ -7053,6 +7177,7 @@ impl<'db> FieldRef<'db> {
             set_type: Type::unknown(),
             value_type: Type::unknown(),
             declared_type: None,
+            attname_of: None,
         }
     }
 }
@@ -7069,13 +7194,14 @@ fn field_ref<'db>(
     let known = known(db, env, model);
 
     if name == "pk" {
-        let pk = model_pk_type(db, env, model);
+        let pk = primary_key_attribute(db, env, model);
         return Some(FieldRef {
             relation_model: None,
             is_relation: false,
-            set_type: pk,
-            value_type: pk,
+            set_type: pk.write,
+            value_type: pk.read,
             declared_type: None,
+            attname_of: None,
         });
     }
 
@@ -7095,6 +7221,7 @@ fn field_ref<'db>(
                 set_type: Type::unknown(),
                 value_type,
                 declared_type: Some(field.declared_ty),
+                attname_of: None,
             });
         }
         return Some(FieldRef {
@@ -7103,6 +7230,7 @@ fn field_ref<'db>(
             set_type: field_set_type(db, env, field.declared_ty).unwrap_or_else(Type::unknown),
             value_type: field_get_type(db, env, field.declared_ty).unwrap_or_else(Type::unknown),
             declared_type: Some(field.declared_ty),
+            attname_of: None,
         });
     }
 
@@ -7115,6 +7243,7 @@ fn field_ref<'db>(
             set_type: Type::unknown(),
             value_type: Type::unknown(),
             declared_type: None,
+            attname_of: None,
         });
     };
     match parent_link_name(db, known, name) {
@@ -7125,6 +7254,7 @@ fn field_ref<'db>(
                 set_type: Type::unknown(),
                 value_type: model_pk_type(db, env, parent),
                 declared_type: None,
+                attname_of: None,
             });
         }
         // a link django may add is a relation to a model that can't be told
@@ -7135,6 +7265,7 @@ fn field_ref<'db>(
                 set_type: Type::unknown(),
                 value_type: Type::unknown(),
                 declared_type: None,
+                attname_of: None,
             });
         }
         ParentLinkName::Attname(_) | ParentLinkName::None => {}
@@ -7143,17 +7274,20 @@ fn field_ref<'db>(
     // synthesized names: the auto `id`, the `<fk>_id` attnames and those of the
     // parent links. a synthesized method such as `get_<field>_display` is not a
     // field, so no lookup names one
-    if let Some(synthesized) = synthesized_field_attribute(db, env, known, model, fields, name) {
-        return Some(FieldRef {
-            relation_model: None,
-            is_relation: false,
-            set_type: synthesized,
-            value_type: synthesized,
-            declared_type: None,
-        });
-    }
-
-    None
+    let Some(SynthesizedValue::Column(attribute) | SynthesizedValue::KeyAlias(attribute)) =
+        synthesized_value(db, env, known, model, fields, name)
+    else {
+        return None;
+    };
+    Some(FieldRef {
+        relation_model: None,
+        is_relation: false,
+        set_type: attribute.write,
+        value_type: attribute.read,
+        declared_type: None,
+        // every name here but the automatic `id` is an attname
+        attname_of: name.strip_suffix("_id").map(Name::new),
+    })
 }
 
 /// what a lookup segment names on a model
@@ -7185,6 +7319,43 @@ impl<'db> LookupField<'db> {
             ReverseRelation::Known(source) => Self::Reverse { source },
             ReverseRelation::Undetermined => Self::Undetermined,
             ReverseRelation::None => Self::Unknown,
+        }
+    }
+
+    /// what the segment `name` of a lookup names on `model`: the field django's query reads it
+    /// as
+    ///
+    /// `Query.names_to_path` replaces `pk` with the name of the model's key, and asks
+    /// `Options.get_field`, which knows a to-one relation by its attname too. so `pk` on a model
+    /// whose key is a relation, and `author_id`, are the relation itself: they take the values
+    /// it takes, a row of the model it points at included, and a lookup goes on through them
+    fn resolve_segment(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        model: StaticClassLiteral<'db>,
+        name: &str,
+    ) -> Self {
+        let key_name;
+        let name = if name == "pk" {
+            match model_key(db, env, model) {
+                ModelKey::Field(name, _) => name.as_str(),
+                ModelKey::ParentLink(parent) => {
+                    key_name = parent_link_name_of(db, parent);
+                    key_name.as_str()
+                }
+                ModelKey::Auto => "id",
+                // a key that can't be told is what `pk` alone says of it
+                ModelKey::None => name,
+            }
+        } else {
+            name
+        };
+        match Self::resolve(db, env, model, name) {
+            Self::Field(FieldRef {
+                attname_of: Some(relation),
+                ..
+            }) => Self::resolve(db, env, model, &relation),
+            found => found,
         }
     }
 
@@ -7244,7 +7415,7 @@ pub(in crate::types) fn resolve_lookup<'db>(
 
         // only the leading segment is unambiguously a field position; a later
         // unknown segment was already classified as a lookup below
-        let field = match LookupField::resolve(db, env, model, segment) {
+        let field = match LookupField::resolve_segment(db, env, model, segment) {
             LookupField::Field(field) => field,
             LookupField::Reverse { source } => FieldRef::reverse(source),
             LookupField::Undetermined => return FieldResolution::Resolved { operand: None },
@@ -7268,7 +7439,7 @@ pub(in crate::types) fn resolve_lookup<'db>(
             let next = segments[index + 1];
             // after a relation hop the next segment is expected to be a field
             // on the target model — traverse into it
-            let next_field = LookupField::resolve(db, env, target, next);
+            let next_field = LookupField::resolve_segment(db, env, target, next);
             if next_field.is_found() {
                 model = target;
                 index += 1;
@@ -7744,8 +7915,8 @@ pub(in crate::types) enum UpdateTarget<'db> {
 
 /// resolve an `update()` keyword against `model`
 ///
-/// django reads the keyword with `Options.get_field`, which knows no `pk`, and refuses a field
-/// that isn't concrete
+/// django reads the keyword with `Options.get_field`, which knows no `pk` and gives a to-one
+/// relation for its attname, and refuses a field that isn't concrete
 pub(in crate::types) fn resolve_update_kwarg<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -7770,7 +7941,12 @@ pub(in crate::types) fn resolve_update_kwarg<'db>(
         {
             not_concrete()
         }
-        Some(_) => UpdateTarget::Field(resolve_create_kwarg(db, env, model, key)),
+        Some(field) => UpdateTarget::Field(resolve_create_kwarg(
+            db,
+            env,
+            model,
+            field.attname_of.as_deref().unwrap_or(key),
+        )),
         None => match reverse_relation(db, env, model, key) {
             ReverseRelation::Known(_) => not_concrete(),
             ReverseRelation::Undetermined => {

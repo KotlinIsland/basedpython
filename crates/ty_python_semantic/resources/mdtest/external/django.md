@@ -985,6 +985,116 @@ def _(proxy: NumberedProxy):
     reveal_type(proxy.pk)  # revealed: int
 ```
 
+### Values a primary key takes
+
+A key is read as one type and given as another, as a field is: under its own name and as `pk` it
+takes what its field takes, in a lookup, in `create()`, in the constructor and when it is assigned.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+import uuid
+
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Token(models.Model):
+    uid = models.UUIDField(primary_key=True, default=uuid.uuid4)
+
+class Coded(models.Model):
+    code = models.CharField(max_length=10, primary_key=True)
+
+    class Meta:
+        abstract = True
+
+class Shelf(Coded):
+    pass
+
+class Profile(models.Model):
+    author = models.OneToOneField(Author, primary_key=True, on_delete=models.CASCADE)
+
+class Editor(Author):
+    desk = models.CharField(max_length=10)
+```
+
+The `id` django adds is an `AutoField`.
+
+`automatic_key.py`:
+
+```py
+from django.db.models import F, OuterRef, Subquery, Value
+from main import Author
+
+def _(author: Author):
+    Author.objects.filter(pk="3", id=F("pk"))  # ok
+    Author.objects.filter(pk=OuterRef("pk"), id__in=Subquery(Author.objects.values("pk")))  # ok
+    Author.objects.create(id="5", name="x")  # ok
+    Author(id=1, pk=Value(1))  # ok
+    author.id = "3"  # ok
+
+    reveal_type(author.id)  # revealed: int
+
+    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `Combinable | int | str | None`"
+    Author.objects.filter(pk=author)
+    # error: [invalid-field-lookup] "Value for `id` has type `Literal[b"3"]`, but `Author` expects `Combinable | int | str | None`"
+    Author.objects.filter(id=b"3")
+    Author(id=b"3")  # error: [invalid-argument-type]
+    author.id = b"3"  # error: [invalid-assignment]
+```
+
+A key the model declares takes what its field does, a key inherited from an abstract model included.
+
+`declared_key.py`:
+
+```py
+from django.db.models import F
+from main import Shelf, Token
+
+def _(token: Token):
+    Token.objects.filter(pk="00000000-0000-0000-0000-000000000001")  # ok
+    Token.objects.filter(pk=token.uid)  # ok
+    Shelf.objects.filter(pk=F("code"))  # ok
+    Shelf(pk="a")  # ok
+
+    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Token` expects `str | UUID | None`"
+    Token.objects.filter(pk=1)
+    Shelf(pk=b"a")  # error: [invalid-argument-type]
+```
+
+A key that is a relation is that relation under the name `pk`: a lookup through it takes a row of
+the model it points at and goes on into that model. The link of a multi-table child is such a key.
+
+`relation_key.py`:
+
+```py
+from main import Author, Editor, Profile
+
+def _(author: Author):
+    Profile.objects.filter(pk=author)  # ok
+    Profile.objects.filter(pk__name="x")  # ok
+    Editor.objects.filter(pk=author, id="3")  # ok
+    Editor(id="3", author_ptr_id="3")  # ok
+
+    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `pk__nme`)"
+    Profile.objects.filter(pk__nme="x")
+```
+
 ## Foreign key IDs
 
 ### Automatic primary key
@@ -1082,12 +1192,126 @@ def _(review: Review):
     reveal_type(review.book_id)  # revealed: str
 ```
 
+### Values an attname takes
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    isbn = models.CharField(max_length=13, unique=True)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    editor = models.ForeignKey(Author, on_delete=models.SET_NULL, null=True, related_name="+")
+
+class Review(models.Model):
+    book = models.ForeignKey(Book, to_field="isbn", on_delete=models.CASCADE)
+```
+
+In a lookup, django reads an attname as the relation itself: `author_id` is the field `author`
+there, which takes a row of `Author` as well as a key, and which a lookup goes on through.
+`update()` reads its keywords the same way.
+
+`lookups.py`:
+
+```py
+from django.db.models import F, OuterRef
+from main import Author, Book
+
+def _(author: Author):
+    Book.objects.filter(author_id=author)  # ok
+    Book.objects.filter(author_id=F("id"), editor_id=OuterRef("pk"))  # ok
+    Book.objects.filter(author_id__in=Author.objects.all(), author_id__name="x")  # ok
+    Book.objects.update(author_id=author, editor_id=F("author_id"))  # ok
+
+    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author_id__nme`)"
+    Book.objects.filter(author_id__nme="x")
+```
+
+Assigned, an attname holds the key of the row the relation points at, so it takes what that key
+takes and no row: in `create()`, in the constructor and as an attribute. With `to_field`, it takes
+what the field it names takes.
+
+`assignments.py`:
+
+```py
+from django.db.models import F, Value
+from main import Author, Book, Review
+
+def _(author: Author, book: Book, review: Review):
+    Book.objects.create(isbn="9", author_id="1")  # ok
+    Book(author_id="1", editor_id=Value(1))  # ok
+    book.author_id = "1"  # ok
+    book.editor_id = None  # ok
+    Review.objects.create(book_id="9780000000000")  # ok
+    review.book_id = F("book_id")  # ok
+
+    # error: [invalid-field-lookup] "Value for `author_id` has type `Author`, but `Book` expects `Combinable | int | str`"
+    Book.objects.create(isbn="9", author_id=author)
+    Book(author_id=author)  # error: [invalid-argument-type]
+    book.author_id = author  # error: [invalid-assignment]
+    book.author_id = None  # error: [invalid-assignment]
+    review.book_id = b"9780000000000"  # error: [invalid-assignment]
+```
+
+Django keeps what is assigned to the automatic `id` or to an attname in the row, so a read after an
+assignment is the value assigned, as it is for any attribute. A value the column's field only
+converts when the row is saved, a string for an integer key, is not of the type the column reads as,
+and the read keeps that type. `pk` is a property over the key's column, and is not narrowed.
+
+`reads_after_assignment.py`:
+
+```py
+from main import Author, Book, Review
+
+def takes_int(key: int) -> int:
+    return key
+
+def _(author: Author, book: Book, review: Review):
+    reveal_type(book.author_id)  # revealed: int
+    reveal_type(book.editor_id)  # revealed: int | None
+    reveal_type(review.book_id)  # revealed: str
+
+    book.editor_id = 5
+    takes_int(book.editor_id)  # ok
+    reveal_type(book.editor_id)  # revealed: Literal[5]
+    book.editor_id = author.id
+    reveal_type(book.editor_id)  # revealed: int
+    book.editor_id = None
+    reveal_type(book.editor_id)  # revealed: None
+
+    author.id = 3
+    reveal_type(author.id)  # revealed: Literal[3]
+    author.id = "3"
+    reveal_type(author.id)  # revealed: int
+
+    author.pk = 7
+    reveal_type(author.pk)  # revealed: int
+```
+
 ## Constructor
 
 The stubs declare `Model.__init__` as `(*args: Any, **kwargs: Any)`; ty synthesizes a precise
 keyword-only signature from the field list instead. Every parameter is optional — requiredness is a
-`full_clean`/`save` concern — and the `pk` alias and fk attnames are accepted alongside the field
-names. Many-to-many values cannot be passed at construction.
+`full_clean`/`save` concern — and the automatic `id`, the `pk` alias and fk attnames are accepted
+alongside the field names. Many-to-many values cannot be passed at construction.
 
 ```py
 from django.db import models
@@ -1101,13 +1325,15 @@ class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
     contributors = models.ManyToManyField(Author)
 
-# revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | Combinable | None = ..., pk: int | None = ...) -> None
+# revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | Combinable | None = ..., id: Combinable | int | str | None = ..., pk: Combinable | int | str | None = ...) -> None
 reveal_type(Author.__init__)
 
 author = Author(name="x")
 reveal_type(author)  # revealed: Author
 
 book = Book(title="t", author=author, author_id=1)
+Author(id=1)  # ok
+Book(id=3, title="t", author_id="1")  # ok
 
 # error: [unknown-argument] "Argument `nom` does not match any known parameter"
 Author(nom="typo")
@@ -4660,7 +4886,7 @@ Guest.objects.filter(vist__id=1)
 
 # `AbstractUser` and the models it inherits from, `AbstractBaseUser` and `PermissionsMixin`, are all
 # abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
-# revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., pk: int | None = ...) -> None
+# revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., id: Combinable | int | str | None = ..., pk: Combinable | int | str | None = ...) -> None
 reveal_type(Guest.__init__)
 
 # error: [missing-attribute] "Object of type `Guest` has no attribute `abstractuser_ptr`"
@@ -6144,6 +6370,31 @@ class Author(models.Model):
 
 # error: [invalid-field-lookup] "Value for `age__gt` has type `b"x"`, but `Author` expects `int | float | str | Combinable | None`"
 Author.objects.filter(age > b"x")
+```
+
+## A key in a lookup expression
+
+`pk` and an attname take in a lookup expression what they take as a keyword: `pk` what the key's
+field takes, and an attname what the relation it stands for takes, a row included.
+
+```by
+from django.db import models
+from django.db.models import F
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+def _(row: Author) -> None:
+    Author.objects.filter(pk == "3")  # ok
+    Author.objects.filter(pk > F("id"))  # ok
+    Book.objects.filter(author.pk == "3")  # ok
+    Book.objects.filter(author_id == row)  # ok
+
+    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `Combinable | int | str | None`"
+    Author.objects.filter(pk == row)
 ```
 
 ## Lexical scope wins

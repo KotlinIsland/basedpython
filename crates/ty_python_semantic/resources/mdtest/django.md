@@ -468,7 +468,7 @@ class Timestamped(models.Model):
 class Article(Timestamped):
     title = models.CharField()
 
-# revealed: (self: Article, /, *, label: str | int = ..., title: str | int = ..., pk: int | None = ...) -> None
+# revealed: (self: Article, /, *, label: str | int = ..., title: str | int = ..., id: int | None = ..., pk: int | None = ...) -> None
 reveal_type(Article.__init__)
 
 article = Article(title="t")
@@ -2311,6 +2311,291 @@ Book.objects.distinct("author__name")  # ok
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nme`"
 Book.objects.distinct("author__nme")
+```
+
+## Values given through the primary key and a relation's attname
+
+A model's key and the `<field>_id` attname of a to-one relation hold a value that is read as one
+type and assigned as another, as a field's is: the key reads an `int`, and is assigned whatever its
+field converts when the row is saved.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/__init__.pyi`:
+
+```pyi
+from django.db.models.base import Model as Model
+from django.db.models.expressions import F as F
+from django.db.models.fields import AutoField as AutoField, CharField as CharField, Field as Field
+from django.db.models.fields.related import ForeignKey as ForeignKey
+from django.db.models.manager import Manager as Manager
+from django.db.models.query import QuerySet as QuerySet
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/base.pyi`:
+
+```pyi
+from typing import Any, ClassVar
+from typing_extensions import Self
+
+from django.db.models.manager import Manager
+
+class Model:
+    pk: Any
+    objects: ClassVar[Manager[Self]]
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/expressions.pyi`:
+
+```pyi
+class Combinable: ...
+
+class F(Combinable):
+    def __init__(self, name: str) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/__init__.pyi`:
+
+```pyi
+from typing import Any, Generic, TypeVar
+
+from django.db.models.expressions import Combinable
+
+_ST = TypeVar("_ST", contravariant=True)
+_GT = TypeVar("_GT", covariant=True)
+
+class Field(Generic[_ST, _GT]):
+    _pyi_private_set_type: Any
+    _pyi_private_get_type: Any
+    def __init__(self, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+    def __set__(self, instance: Any, value: _ST) -> None: ...
+    def __get__(self, instance: Any, owner: Any) -> _GT: ...
+
+class AutoField(Field[_ST, _GT]):
+    _pyi_private_set_type: Combinable | int | str
+    _pyi_private_get_type: int
+
+class CharField(Field[_ST, _GT]):
+    _pyi_private_set_type: str | Combinable
+    _pyi_private_get_type: str
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/fields/related.pyi`:
+
+```pyi
+from typing import Any
+
+from django.db.models.expressions import Combinable
+from django.db.models.fields import Field, _ST, _GT
+
+class ForeignKey(Field[_ST, _GT]):
+    _pyi_private_set_type: Any | Combinable
+    _pyi_private_get_type: Any
+    def __init__(self, to: Any, *args: Any, primary_key: bool = False, null: bool = False, **kwargs: Any) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/manager.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+from django.db.models.query import QuerySet
+
+_T = TypeVar("_T")
+
+class Manager(Generic[_T]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_T, _T]: ...
+    def create(self, **kwargs: object) -> _T: ...
+    def update(self, **kwargs: object) -> int: ...
+```
+
+`/.venv/<path-to-site-packages>/django-stubs/db/models/query.pyi`:
+
+```pyi
+from typing import Generic, TypeVar
+
+_Model = TypeVar("_Model")
+_Row = TypeVar("_Row")
+
+class QuerySet(Generic[_Model, _Row]):
+    def filter(self, *args: object, **kwargs: object) -> QuerySet[_Model, _Row]: ...
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField()
+
+class Book(models.Model):
+    title = models.CharField()
+    author = models.ForeignKey(Author)
+    editor = models.ForeignKey(Author, null=True)
+
+class Isbn(models.Model):
+    code = models.CharField(primary_key=True)
+
+class Cover(models.Model):
+    book = models.ForeignKey(Book, primary_key=True)
+```
+
+The `id` django adds is an `AutoField`. It takes what an `AutoField` the model declared would, under
+its own name and as `pk`, in a lookup, in `create()`, in the constructor and when it is assigned.
+
+`automatic_key.py`:
+
+```py
+from django.db.models import F
+from main import Author, Book
+
+def _(author: Author):
+    Author.objects.filter(pk="1", id__gt=F("pk"))  # ok
+    Book.objects.filter(author__pk="1", author__id=F("id"))  # ok
+    Author.objects.create(id="5", name="x")  # ok
+    Author(id=1, pk=F("id"))  # ok
+    author.id = "1"  # ok
+    author.pk = F("id")  # ok
+
+    reveal_type(author.id)  # revealed: int
+
+    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `Combinable | int | str | None`"
+    Author.objects.filter(pk=author)
+    # error: [invalid-field-lookup] "Value for `id` has type `Literal[b"x"]`, but `Author` expects `Combinable | int | str`"
+    Author.objects.create(id=b"x")
+    Author(id=b"x")  # error: [invalid-argument-type]
+    author.id = b"x"  # error: [invalid-assignment]
+
+# the constructor takes `id` beside `pk`
+# revealed: (self: Author, /, *, name: str | Combinable = ..., id: Combinable | int | str | None = ..., pk: Combinable | int | str | None = ...) -> None
+reveal_type(Author.__init__)
+```
+
+`pk` is the key the model declares, which may take other values than an `AutoField` does. A model
+that declares its key has no `id`.
+
+`declared_key.py`:
+
+```py
+from django.db.models import F
+from main import Isbn
+
+def _(isbn: Isbn):
+    Isbn.objects.filter(pk=F("code"))  # ok
+    Isbn(pk="x")  # ok
+    isbn.pk = F("code")  # ok
+
+    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Isbn` expects `str | Combinable | None`"
+    Isbn.objects.filter(pk=1)
+    Isbn(pk=1)  # error: [invalid-argument-type]
+    Isbn(id=1)  # error: [unknown-argument]
+```
+
+Django's query reads an attname as the relation itself: `author_id` is the field `author` there,
+which takes a row of `Author` as well as a key, and which a lookup goes on through. `update()` reads
+its keywords the same way. A key that is itself a relation is that relation under the name `pk` too.
+
+`attname_lookups.py`:
+
+```py
+from django.db.models import F
+from main import Author, Book, Cover
+
+def _(author: Author, book: Book):
+    Book.objects.filter(author_id=author)  # ok
+    Book.objects.filter(author_id="1", editor_id=F("author_id"))  # ok
+    Book.objects.filter(author_id__name="x")  # ok
+    Book.objects.update(author_id=author)  # ok
+
+    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author_id__nme`)"
+    Book.objects.filter(author_id__nme="x")
+
+    Cover.objects.filter(pk=book)  # ok
+    Cover.objects.filter(pk__title="x")  # ok
+
+    # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in lookup `pk__titel`)"
+    Cover.objects.filter(pk__titel="x")
+```
+
+Assigned, an attname holds the key of the row the relation points at, so it takes what that key
+takes and no row: in `create()`, in the constructor and as an attribute.
+
+`attname_assignments.py`:
+
+```py
+from django.db.models import F
+from main import Author, Book
+
+def _(author: Author, book: Book):
+    Book.objects.create(title="t", author_id="1")  # ok
+    Book(author_id="1", editor_id=None)  # ok
+    book.author_id = "1"  # ok
+    book.editor_id = F("author_id")  # ok
+    book.editor_id = None  # ok
+
+    # error: [invalid-field-lookup] "Value for `author_id` has type `Author`, but `Book` expects `Combinable | int | str`"
+    Book.objects.create(title="t", author_id=author)
+    Book(author_id=author)  # error: [invalid-argument-type]
+    book.author_id = author  # error: [invalid-assignment]
+    book.author_id = None  # error: [invalid-assignment]
+```
+
+Django keeps what is assigned to the automatic `id` or to an attname in the row, so a read after an
+assignment is the value assigned, as it is for any attribute. A value the column's field only
+converts when the row is saved, a string for an integer key, is not of the type the column reads as,
+and the read keeps that type. `pk` is a property over the key's column, and is not narrowed.
+
+`reads_after_assignment.py`:
+
+```py
+from main import Author, Book
+
+def _(author: Author, book: Book):
+    reveal_type(book.author_id)  # revealed: int
+    reveal_type(book.editor_id)  # revealed: int | None
+
+    book.editor_id = 5
+    reveal_type(book.editor_id)  # revealed: Literal[5]
+    book.editor_id = author.id
+    reveal_type(book.editor_id)  # revealed: int
+    book.editor_id = None
+    reveal_type(book.editor_id)  # revealed: None
+
+    author.id = 3
+    reveal_type(author.id)  # revealed: Literal[3]
+    author.id = "3"
+    reveal_type(author.id)  # revealed: int
+
+    author.pk = 7
+    reveal_type(author.pk)  # revealed: int
 ```
 
 ## Field names in a model's indexes and constraints

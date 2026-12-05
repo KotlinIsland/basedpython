@@ -15,7 +15,7 @@ use super::call::{Bindings, CallArguments, CallDunderError};
 use super::callable::CallableTypeKind;
 use super::class::FrozenDataclassDispatch;
 use super::constraints::{ConstraintSet, IteratorConstraintsExtension, OptionConstraintsExtension};
-use super::dedicated::pydantic;
+use super::dedicated::{django, pydantic};
 use super::relation::TypeRelationChecker;
 use super::safe_variance::private_member_write_type;
 use super::visitor::may_contain_typevar_matching;
@@ -1253,6 +1253,9 @@ fn class_fallback_write_requirement<'db>(
 /// A dataclass field with a converter accepts the converter's input type, not
 /// the field's post-conversion type. For example, a field declared as `int` with a
 /// `(str) -> int` converter is read as `int` but accepts `str` assignments.
+///
+/// basedpython: a column django adds to a model, the automatic `id` or a relation's attname,
+/// likewise reads as the column's value and accepts what the column's field converts on saving
 fn converter_write_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1261,7 +1264,11 @@ fn converter_write_type<'db>(
     receiver: Option<Type<'db>>,
 ) -> Option<Type<'db>> {
     let class = object_ty.nominal_class(db, env)?;
-    let ty = class.converter_input_type_for_field(db, attribute)?;
+    let ty = class
+        .converter_input_type_for_field(db, attribute)
+        .or_else(|| {
+            django::column_write_type(db, env, class.class_literal(db).as_static()?, attribute)
+        })?;
     Some(bind_attribute_self_typevars(
         db, env, ty, object_ty, receiver,
     ))
