@@ -27410,6 +27410,40 @@ fn run_refuses_a_project_file_that_collides_with_its_shim() {
     }
 }
 
+/// the runner python runs as a script is the module `_by_runner`, with the spec and the loader
+/// importing it gives it: python reads the source of a module's frame in a traceback through
+/// them, and from python 3.15 on warns of a module other than `__main__` without a spec, as for
+/// each collection error of `by collect-tests`, whose traceback passes through the runner
+#[test]
+fn run_gives_the_runner_the_spec_importing_it_gives_it() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "import sys\n\
+         \n\
+         runner = sys.modules[\"_by_runner\"]\n\
+         spec = runner.__spec__\n\
+         if spec is not None:\n    \
+             print(spec.name, id(spec.loader) == id(runner.__loader__), spec.origin == runner.__file__)\n",
+    )
+    .unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "main"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(
+        output_text(&output.stdout),
+        "_by_runner True True\n",
+        "{stderr}"
+    );
+}
+
 /// a compiler's output directory is not project source, and it is the one most
 /// likely to be enormous — this used to be copied in full on every build and
 /// every run

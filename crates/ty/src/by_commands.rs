@@ -9597,10 +9597,14 @@ def _privately(*names):
 # run as a script, this is the module `_by_runner` all the same, which every python the program
 # starts imports it as: what it defines is named after that module, and found in it, whatever the
 # program's `__main__` becomes, so a spec of one of the program's modules pickles in one python and
-# unpickles in another
+# unpickles in another. it has the spec and the loader importing it gives it, as python reads the
+# source of a module's frame in a traceback through them, and warns of a module other than
+# `__main__` without a spec, from python 3.15 on
 _RUN_AS_SCRIPT = __name__ == "__main__"
 if _RUN_AS_SCRIPT:
     __name__ = "_by_runner"
+    __spec__ = _bootstrap_external.spec_from_file_location(__name__, __file__)
+    __loader__ = __spec__.loader
     sys.modules["_by_runner"] = sys.modules["__main__"]
 
 
