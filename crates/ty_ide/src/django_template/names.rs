@@ -28,6 +28,7 @@ use ty_python_semantic::types::ide_support::{ClassLineage, class_lineage};
 use ty_python_semantic::{HasType, SemanticModel};
 
 use super::project::{callee_name, defined_as, mentions};
+use super::settings::{self, Settings};
 use super::templates::{self, Bound};
 use super::url_arguments::{Given, Takes, complaint};
 use super::url_tree::{self, spreads};
@@ -176,6 +177,52 @@ const PATTERN_NAME: &str = "pattern_name";
 const REDIRECT_URL: &str = "url";
 const GET_REDIRECT_URL: &str = "get_redirect_url";
 
+/// a callable of `django.contrib.auth` that sends a request to the login page, through
+/// `resolve_url()`, and where it takes the login page's url, by position and as `login_url`
+struct LoginSite {
+    module: &'static str,
+    name: &'static str,
+    position: usize,
+}
+
+const LOGIN_SITES: &[LoginSite] = &[
+    LoginSite {
+        module: "django.contrib.auth.decorators",
+        name: "login_required",
+        position: 2,
+    },
+    LoginSite {
+        module: "django.contrib.auth.decorators",
+        name: "user_passes_test",
+        position: 1,
+    },
+    LoginSite {
+        module: "django.contrib.auth.decorators",
+        name: "permission_required",
+        position: 1,
+    },
+    LoginSite {
+        module: "django.contrib.auth.views",
+        name: "redirect_to_login",
+        position: 1,
+    },
+];
+
+const LOGIN_URL: &str = "login_url";
+
+/// what makes `permission_required()` and an access mixin refuse a request with
+/// `PermissionDenied` rather than send it to the login page, by position and by keyword
+const RAISE_EXCEPTION: (usize, &str) = (2, "raise_exception");
+
+/// the mixin of the views that send a request to the login page its `login_url` names, and the
+/// methods that decide where that is
+const ACCESS_MIXIN: (&str, &str) = ("django.contrib.auth.mixins", "AccessMixin");
+const LOGIN_URL_MEMBERS: [&str; 2] = ["get_login_url", "handle_no_permission"];
+
+/// the settings `django.contrib.auth` hands to `resolve_url()`: the login page a request goes to
+/// where it is given none, and where a login and a logout go on to
+const LOGIN_SETTINGS: [&str; 3] = ["LOGIN_URL", "LOGIN_REDIRECT_URL", "LOGOUT_REDIRECT_URL"];
+
 /// what `resolve_url()` returns as it is given: a path relative to the page
 const RELATIVE_URL_PREFIXES: [&str; 2] = ["./", "../"];
 
@@ -187,6 +234,9 @@ pub(crate) fn diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     let mut named: Vec<&str> = TEMPLATE_SITES.iter().map(|site| site.name).collect();
     named.push(TEMPLATE_NAME);
     named.push(PATTERN_NAME);
+    named.extend(LOGIN_SITES.iter().map(|site| site.name));
+    named.push(LOGIN_URL);
+    named.extend(LOGIN_SETTINGS);
     named.extend(ROUTE_SITES.iter().map(|site| site.name));
     if !mentions(db, file, &named) {
         return Vec::new();
@@ -198,6 +248,7 @@ pub(crate) fn diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
         file,
         found: Vec::new(),
     };
+    checker.settings(parsed.suite());
     checker.visit_body(parsed.suite());
 
     checker.found
@@ -327,6 +378,65 @@ impl Checker<'_> {
         );
     }
 
+    /// the route `resolve_url()` reverses the string `literal` as, where it reads it as a route
+    /// name rather than a url. an empty string is no url at all: the login sites read it as not
+    /// given
+    fn resolved_route(&mut self, literal: &ast::ExprStringLiteral) {
+        let name = literal.value.to_str();
+        if name.is_empty()
+            || RELATIVE_URL_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            || name.contains(URL_CHARACTERS)
+        {
+            return;
+        }
+        self.routes(literal);
+    }
+
+    /// `login_required(login_url="login")`, `redirect_to_login(next, "login")`
+    fn login_call(&mut self, call: &ast::ExprCall) {
+        let Some(site) = LOGIN_SITES
+            .iter()
+            .find(|site| self.calls(&call.func, site.module, site.name))
+        else {
+            return;
+        };
+        let arguments = &call.arguments;
+        let Some(Expr::StringLiteral(literal)) =
+            arguments.find_argument_value(LOGIN_URL, site.position)
+        else {
+            return;
+        };
+        if site.name == "permission_required" && !redirects_to_login(arguments) {
+            return;
+        }
+        self.resolved_route(literal);
+    }
+
+    /// the settings module's own `LOGIN_URL = "login"`, where that is the value it settles on
+    fn settings(&mut self, suite: &[Stmt]) {
+        let Some(files) = settings::settings_files(self.db, self.db.project()) else {
+            return;
+        };
+        if !files.contains(&self.file) {
+            return;
+        }
+        let mut reader = Settings::new(self.db);
+        for name in LOGIN_SETTINGS {
+            let Some(Bound::To(Expr::StringLiteral(literal))) = templates::assigned(suite, name)
+            else {
+                continue;
+            };
+            if reader
+                .named_strings(self.file, name)
+                .is_some_and(|values| values == [literal.value.to_str()])
+            {
+                self.resolved_route(literal);
+            }
+        }
+    }
+
     /// the routes the name `literal` holds names, `None` where it names none, which is reported,
     /// or where the routes can't all be known
     fn routes(&mut self, literal: &ast::ExprStringLiteral) -> Option<Vec<Takes>> {
@@ -426,7 +536,8 @@ impl Checker<'_> {
         }
     }
 
-    /// `View.as_view(template_name="blog/post.html")`, `RedirectView.as_view(pattern_name="home")`
+    /// `View.as_view(template_name="blog/post.html")`, `RedirectView.as_view(pattern_name="home")`,
+    /// `LoginRequiredView.as_view(login_url="login")`
     fn as_view_call(&mut self, call: &ast::ExprCall) {
         let Expr::Attribute(method) = &*call.func else {
             return;
@@ -448,7 +559,12 @@ impl Checker<'_> {
                     .find_keyword(REDIRECT_URL)
                     .is_none_or(|url| url.value.is_none_literal_expr())
             });
-        if (template.is_none() && pattern.is_none())
+        let login = call
+            .arguments
+            .find_keyword(LOGIN_URL)
+            .and_then(|url| url.value.as_string_literal_expr())
+            .filter(|_| redirects_to_login(&call.arguments));
+        if (template.is_none() && pattern.is_none() && login.is_none())
             || defined_as(self.db, self.file, &call.func)
                 .is_none_or(|defined| (defined.0.as_str(), defined.1.as_str()) != AS_VIEW)
         {
@@ -473,6 +589,79 @@ impl Checker<'_> {
         {
             self.routes(name);
         }
+        if let Some(url) = login
+            && self.resolves_the_login_url(&lineage)
+        {
+            self.resolved_route(url);
+        }
+    }
+
+    /// `login_url = "login"` in the body of a view class of django's access mixins
+    fn login_class(&mut self, class: &ast::StmtClassDef) {
+        let Some(Bound::To(Expr::StringLiteral(url))) = templates::assigned(&class.body, LOGIN_URL)
+        else {
+            return;
+        };
+
+        let model = SemanticModel::new(self.db, self.db.program_file(self.file));
+        if class
+            .inferred_type(&model)
+            .and_then(|class| class_lineage(self.db, class))
+            .is_some_and(|lineage| self.resolves_the_login_url(&lineage))
+        {
+            self.resolved_route(url);
+        }
+    }
+
+    /// whether a view of this class sends a request it refuses to the url its `login_url` names
+    ///
+    /// `AccessMixin.handle_no_permission()` does, with `resolve_url()`, unless something else in
+    /// the class decides: a `get_login_url()` or `handle_no_permission()` of its own, a
+    /// `raise_exception` it sets, which refuses the request with `PermissionDenied` instead, or a
+    /// method that gives the view another `login_url` or `raise_exception` as it runs
+    fn resolves_the_login_url(&self, lineage: &ClassLineage<'_>) -> bool {
+        if !lineage.complete {
+            return false;
+        }
+        let mut resolves = false;
+
+        for class in &lineage.classes {
+            let Some(module) = file_to_module(self.db, class.file) else {
+                return false;
+            };
+            let identity = (module.name(self.db).as_str(), class.name.as_str());
+            if identity == ("builtins", "object") {
+                continue;
+            }
+            if identity == ACCESS_MIXIN {
+                resolves = true;
+                continue;
+            }
+
+            let Some(decides) = templates::class_body(self.db, self.file, class, |body| {
+                LOGIN_URL_MEMBERS
+                    .iter()
+                    .any(|member| templates::assigned(body, member).is_some())
+                    || templates::assigned(body, RAISE_EXCEPTION.1).is_some_and(|raises| {
+                        !matches!(
+                            raises,
+                            Bound::To(Expr::BooleanLiteral(ast::ExprBooleanLiteral {
+                                value: false,
+                                ..
+                            }))
+                        )
+                    })
+                    || stores_attribute(body, LOGIN_URL)
+                    || stores_attribute(body, RAISE_EXCEPTION.1)
+            }) else {
+                return false;
+            };
+            if decides {
+                return false;
+            }
+        }
+
+        resolves
     }
 
     /// `pattern_name = "home"` in the body of a redirect view class
@@ -662,6 +851,7 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
         if let Stmt::ClassDef(class) = stmt {
             self.view_class(class);
             self.redirect_class(class);
+            self.login_class(class);
         }
 
         walk_stmt(self, stmt);
@@ -672,6 +862,7 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
             self.template_call(call);
             self.as_view_call(call);
             self.route_call(call);
+            self.login_call(call);
         }
 
         walk_expr(self, expr);
@@ -685,6 +876,19 @@ struct Written {
     named: Vec<CompactString>,
     /// where they are written, where any is
     range: Option<TextRange>,
+}
+
+/// whether a call leaves `raise_exception` unset or `False`, so that a request it refuses goes to
+/// the login page rather than raising `PermissionDenied`
+fn redirects_to_login(arguments: &ast::Arguments) -> bool {
+    arguments
+        .find_argument_value(RAISE_EXCEPTION.1, RAISE_EXCEPTION.0)
+        .is_none_or(|raises| {
+            matches!(
+                raises,
+                Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: false, .. })
+            )
+        })
 }
 
 /// the range from the first of `ranges` to the last
@@ -992,6 +1196,39 @@ mod tests {
             ",
         ),
         ("django/contrib/admin/templates/admin/base.html", ""),
+        ("django/contrib/auth/__init__.py", ""),
+        (
+            "django/contrib/auth/decorators.py",
+            "
+            def user_passes_test(test_func, login_url=None, redirect_field_name='next'): ...
+
+            def login_required(function=None, redirect_field_name='next', login_url=None): ...
+
+            def permission_required(perm, login_url=None, raise_exception=False): ...
+            ",
+        ),
+        (
+            "django/contrib/auth/views.py",
+            "
+            def redirect_to_login(next, login_url=None, redirect_field_name='next'): ...
+            ",
+        ),
+        (
+            "django/contrib/auth/mixins.py",
+            "
+            class AccessMixin:
+                login_url = None
+                raise_exception = False
+
+                def get_login_url(self): ...
+
+                def handle_no_permission(self): ...
+
+
+            class LoginRequiredMixin(AccessMixin):
+                def dispatch(self, request, *args, **kwargs): ...
+            ",
+        ),
     ];
 
     const MANAGE: &str = "
@@ -2003,6 +2240,116 @@ class ShopConfig(AppConfig):
                 "unresolved-route Error: no route named `nope_without_url` [nope_without_url]",
                 "unresolved-route Error: no route named `nope_as_view` [nope_as_view]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_login_url_that_names_no_route_is_reported() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.contrib.auth import decorators
+                from django.contrib.auth.decorators import login_required, permission_required
+                from django.contrib.auth.mixins import LoginRequiredMixin
+                from django.contrib.auth.views import redirect_to_login
+                from django.views.generic import View
+
+
+                @login_required(login_url='nope_decorator')
+                def decorated(request): ...
+
+
+                @decorators.user_passes_test(lambda user: False, 'nope_test')
+                def tested(request): ...
+
+
+                @permission_required('blog.view', login_url='nope_permission')
+                def permitted(request): ...
+
+
+                @permission_required('blog.view', login_url='nope_raises', raise_exception=True)
+                def raising(request): ...
+
+
+                @login_required(login_url='home')
+                def routed(request): ...
+
+
+                @login_required(login_url='/login/')
+                def by_url(request): ...
+
+
+                @login_required(login_url='')
+                def by_setting(request): ...
+
+
+                def view(request):
+                    return redirect_to_login('/next/', 'nope_redirect')
+
+
+                class Missing(LoginRequiredMixin, View):
+                    login_url = 'nope_class'
+
+
+                class Raises(LoginRequiredMixin, View):
+                    login_url = 'nope_class_raises'
+                    raise_exception = True
+
+
+                class Decides(LoginRequiredMixin, View):
+                    login_url = 'nope_class_decides'
+
+                    def get_login_url(self):
+                        return '/login/'
+
+
+                class Plain(View):
+                    login_url = 'nope_not_a_mixin'
+
+
+                class Page(LoginRequiredMixin, View): ...
+
+
+                missing = Page.as_view(login_url='nope_as_view')
+                raises = Page.as_view(login_url='nope_as_view_raises', raise_exception=True)
+                decides = Decides.as_view(login_url='nope_as_view_decides')
+                "
+            ),
+            [
+                "unresolved-route Error: no route named `nope_decorator` [nope_decorator]",
+                "unresolved-route Error: no route named `nope_test` [nope_test]",
+                "unresolved-route Error: no route named `nope_permission` [nope_permission]",
+                "unresolved-route Error: no route named `nope_redirect` [nope_redirect]",
+                "unresolved-route Error: no route named `nope_class` [nope_class]",
+                "unresolved-route Error: no route named `nope_as_view` [nope_as_view]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_login_setting_that_names_no_route_is_reported_where_the_settings_module_sets_it() {
+        let settings = format!(
+            "{}\nLOGIN_URL = 'nope_login'\nLOGIN_REDIRECT_URL = 'home'\nLOGOUT_REDIRECT_URL = '/'\n",
+            routed_settings()
+        );
+        let test = routed_installing(&settings, URLS, "", &[], &[]);
+        assert_eq!(
+            test.python_diagnostics("project/settings.py"),
+            ["unresolved-route Error: no route named `nope_login` [nope_login]"]
+        );
+
+        // a value the module goes on to replace is not the one django reads
+        let replaced = format!(
+            "{}\nLOGIN_URL = 'nope_login'\nif DEBUG:\n    LOGIN_URL = '/login/'\n",
+            routed_settings().replace(
+                "from pathlib import Path",
+                "from pathlib import Path\nDEBUG = True"
+            )
+        );
+        let test = routed_installing(&replaced, URLS, "", &[], &[]);
+        assert_eq!(
+            test.python_diagnostics("project/settings.py"),
+            Vec::<String>::new()
         );
     }
 
