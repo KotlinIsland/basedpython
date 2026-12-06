@@ -29,7 +29,7 @@ use ty_python_semantic::{HasType, SemanticModel};
 
 use super::project::{callee_name, defined_as, mentions};
 use super::templates::{self, Bound};
-use super::url_arguments::{Given, complaint};
+use super::url_arguments::{Given, Takes, complaint};
 use super::url_tree::{self, spreads};
 
 /// a callable of django's that loads the template it is given the name of
@@ -169,6 +169,13 @@ const ROUTE_SITES: &[RouteSite] = &[
     },
 ];
 
+/// the view that redirects to the route its `pattern_name` names, where its `url` is unset, and
+/// the method that reverses it
+const REDIRECT_VIEW: (&str, &str) = ("django.views.generic.base", "RedirectView");
+const PATTERN_NAME: &str = "pattern_name";
+const REDIRECT_URL: &str = "url";
+const GET_REDIRECT_URL: &str = "get_redirect_url";
+
 /// what `resolve_url()` returns as it is given: a path relative to the page
 const RELATIVE_URL_PREFIXES: [&str; 2] = ["./", "../"];
 
@@ -179,6 +186,7 @@ const URL_CHARACTERS: [char; 2] = ['/', '.'];
 pub(crate) fn diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     let mut named: Vec<&str> = TEMPLATE_SITES.iter().map(|site| site.name).collect();
     named.push(TEMPLATE_NAME);
+    named.push(PATTERN_NAME);
     named.extend(ROUTE_SITES.iter().map(|site| site.name));
     if !mentions(db, file, &named) {
         return Vec::new();
@@ -292,20 +300,9 @@ impl Checker<'_> {
             }
         }
 
-        let Some(roots) = url_tree::url_roots(self.db, self.db.project()) else {
+        let Some(routes) = self.routes(literal) else {
             return;
         };
-        let Some(routes) = url_tree::routes_named(roots, name) else {
-            return;
-        };
-        if routes.is_empty() {
-            self.report(
-                &UNRESOLVED_ROUTE,
-                contents(literal),
-                format_args!("no route named `{name}`"),
-            );
-            return;
-        }
 
         let Some(written) = written else {
             return;
@@ -328,6 +325,23 @@ impl Checker<'_> {
             written.range.unwrap_or_else(|| contents(literal)),
             format_args!("`{name}` {}", complaint(&routes, &given)),
         );
+    }
+
+    /// the routes the name `literal` holds names, `None` where it names none, which is reported,
+    /// or where the routes can't all be known
+    fn routes(&mut self, literal: &ast::ExprStringLiteral) -> Option<Vec<Takes>> {
+        let name = literal.value.to_str();
+        let roots = url_tree::url_roots(self.db, self.db.project())?;
+        let routes = url_tree::routes_named(roots, name)?;
+        if routes.is_empty() {
+            self.report(
+                &UNRESOLVED_ROUTE,
+                contents(literal),
+                format_args!("no route named `{name}`"),
+            );
+            return None;
+        }
+        Some(routes)
     }
 
     /// the arguments a call reverses its route with, or `None` where they
@@ -412,7 +426,7 @@ impl Checker<'_> {
         }
     }
 
-    /// `View.as_view(template_name="blog/post.html")`
+    /// `View.as_view(template_name="blog/post.html")`, `RedirectView.as_view(pattern_name="home")`
     fn as_view_call(&mut self, call: &ast::ExprCall) {
         let Expr::Attribute(method) = &*call.func else {
             return;
@@ -420,10 +434,21 @@ impl Checker<'_> {
         if method.attr.as_str() != AS_VIEW.1 {
             return;
         }
-        let Some(name) = call.arguments.find_keyword(TEMPLATE_NAME) else {
-            return;
-        };
-        if !name.value.is_string_literal_expr()
+        let template = call
+            .arguments
+            .find_keyword(TEMPLATE_NAME)
+            .filter(|name| name.value.is_string_literal_expr());
+        // `get_redirect_url()` reverses `pattern_name` only where `url` is unset
+        let pattern = call
+            .arguments
+            .find_keyword(PATTERN_NAME)
+            .and_then(|name| name.value.as_string_literal_expr())
+            .filter(|_| {
+                call.arguments
+                    .find_keyword(REDIRECT_URL)
+                    .is_none_or(|url| url.value.is_none_literal_expr())
+            });
+        if (template.is_none() && pattern.is_none())
             || defined_as(self.db, self.file, &call.func)
                 .is_none_or(|defined| (defined.0.as_str(), defined.1.as_str()) != AS_VIEW)
         {
@@ -431,14 +456,82 @@ impl Checker<'_> {
         }
 
         let model = SemanticModel::new(self.db, self.db.program_file(self.file));
-        if method
+        let Some(lineage) = method
             .value
             .inferred_type(&model)
             .and_then(|class| class_lineage(self.db, class))
-            .is_some_and(|lineage| self.loads_the_named_template(&lineage))
+        else {
+            return;
+        };
+        if let Some(name) = template
+            && self.loads_the_named_template(&lineage)
         {
             self.templates(&name.value, true, false);
         }
+        if let Some(name) = pattern
+            && self.reverses_the_pattern_name(&lineage)
+        {
+            self.routes(name);
+        }
+    }
+
+    /// `pattern_name = "home"` in the body of a redirect view class
+    fn redirect_class(&mut self, class: &ast::StmtClassDef) {
+        let Some(Bound::To(Expr::StringLiteral(name))) =
+            templates::assigned(&class.body, PATTERN_NAME)
+        else {
+            return;
+        };
+
+        let model = SemanticModel::new(self.db, self.db.program_file(self.file));
+        if class
+            .inferred_type(&model)
+            .and_then(|class| class_lineage(self.db, class))
+            .is_some_and(|lineage| self.reverses_the_pattern_name(&lineage))
+        {
+            self.routes(name);
+        }
+    }
+
+    /// whether a view of this class reverses the route its `pattern_name` names
+    ///
+    /// `RedirectView.get_redirect_url()` does where `url` is unset, unless something else in the
+    /// class decides: a `get_redirect_url()` of its own, a `url` it sets, or a method that gives
+    /// the view another `url` or `pattern_name` as it runs
+    fn reverses_the_pattern_name(&self, lineage: &ClassLineage<'_>) -> bool {
+        if !lineage.complete {
+            return false;
+        }
+        let mut reverses = false;
+
+        for class in &lineage.classes {
+            let Some(module) = file_to_module(self.db, class.file) else {
+                return false;
+            };
+            let identity = (module.name(self.db).as_str(), class.name.as_str());
+            if identity == ("builtins", "object") {
+                continue;
+            }
+            if identity == REDIRECT_VIEW {
+                reverses = true;
+                continue;
+            }
+
+            let Some(decides) = templates::class_body(self.db, self.file, class, |body| {
+                templates::assigned(body, GET_REDIRECT_URL).is_some()
+                    || templates::assigned(body, REDIRECT_URL)
+                        .is_some_and(|url| !matches!(url, Bound::To(Expr::NoneLiteral(_))))
+                    || stores_attribute(body, REDIRECT_URL)
+                    || stores_attribute(body, PATTERN_NAME)
+            }) else {
+                return false;
+            };
+            if decides {
+                return false;
+            }
+        }
+
+        reverses
     }
 
     /// `template_name = "blog/post.html"` in the body of a view class
@@ -568,6 +661,7 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Stmt::ClassDef(class) = stmt {
             self.view_class(class);
+            self.redirect_class(class);
         }
 
         walk_stmt(self, stmt);
@@ -802,7 +896,7 @@ mod tests {
         (
             "django/views/generic/__init__.py",
             "
-            from .base import TemplateView, View
+            from .base import RedirectView, TemplateView, View
             from .detail import DetailView
             from .list import ListView
             ",
@@ -828,6 +922,13 @@ mod tests {
 
 
             class TemplateView(TemplateResponseMixin, View): ...
+
+
+            class RedirectView(View):
+                url = None
+                pattern_name = None
+
+                def get_redirect_url(self, *args, **kwargs): ...
             ",
         ),
         (
@@ -1848,6 +1949,60 @@ class ShopConfig(AppConfig):
                 "
             ),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_redirect_view_is_reported_for_the_route_its_pattern_name_names() {
+        assert_eq!(
+            check_routes(
+                "
+                from django.views.generic import RedirectView
+
+
+                class Missing(RedirectView):
+                    pattern_name = 'nope_class'
+
+
+                class Present(RedirectView):
+                    pattern_name = 'home'
+
+
+                class WithUrl(RedirectView):
+                    url = '/elsewhere/'
+                    pattern_name = 'nope_with_url'
+
+
+                class WithoutUrl(RedirectView):
+                    url = None
+                    pattern_name = 'nope_without_url'
+
+
+                class Decides(RedirectView):
+                    pattern_name = 'nope_decides'
+
+                    def get_redirect_url(self, *args, **kwargs):
+                        return '/elsewhere/'
+
+
+                class Stores(RedirectView):
+                    pattern_name = 'nope_stores'
+
+                    def setup(self, request, *args, **kwargs):
+                        self.url = '/elsewhere/'
+
+
+                missing = RedirectView.as_view(pattern_name='nope_as_view')
+                present = RedirectView.as_view(pattern_name='home')
+                url_given = RedirectView.as_view(pattern_name='nope_url_given', url='/elsewhere/')
+                url_inherited = WithUrl.as_view(pattern_name='nope_url_inherited')
+                "
+            ),
+            [
+                "unresolved-route Error: no route named `nope_class` [nope_class]",
+                "unresolved-route Error: no route named `nope_without_url` [nope_without_url]",
+                "unresolved-route Error: no route named `nope_as_view` [nope_as_view]",
+            ]
         );
     }
 
