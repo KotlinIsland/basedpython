@@ -380,7 +380,8 @@ declare_lint! {
     /// ## What it does
     /// Checks for a tag written where Django does not take it: an `{% extends %}`
     /// that is not the first tag of its template, that is written twice or that
-    /// is inside another tag.
+    /// is inside another tag, and an `{% else %}`, `{% elif %}` or `{% empty %}`
+    /// where the tag open there does not take one.
     ///
     /// ## Why is this bad?
     /// Django raises `TemplateSyntaxError` when it compiles the template, so the
@@ -389,10 +390,16 @@ declare_lint! {
     /// Text and `{# #}` comments may come before an `{% extends %}`. Anything
     /// else, a `{% load %}` and a `{% comment %}` included, may not.
     ///
+    /// An `{% else %}` belongs to the `{% if %}` or `{% ifchanged %}` it is
+    /// directly inside, an `{% elif %}` to an `{% if %}` that has not reached its
+    /// `{% else %}`, and an `{% empty %}` to a `{% for %}`.
+    ///
     /// ## Examples
     /// ```django
     /// {% load i18n %}
     /// {% extends "base.html" %}    {# error: `extends` must come first #}
+    ///
+    /// {% if user %}a{% else %}b{% elif staff %}c{% endif %}    {# error: `elif` after `else` #}
     /// ```
     pub static MISPLACED_TEMPLATE_TAG = {
         summary: "detects a django template tag written where django does not take it",

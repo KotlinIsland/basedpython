@@ -872,6 +872,36 @@ impl Checker<'_> {
             }
             Refusal::Arguments { .. } => &INVALID_TEMPLATE_TAG_ARGUMENTS,
             Refusal::FilterArguments { .. } => &INVALID_TEMPLATE_FILTER_ARGUMENTS,
+            Refusal::Unexpected { command, .. } => {
+                if command.starts_with(END_TAG_PREFIX) {
+                    let reported = closes_a_block(self.db, command)
+                        && self
+                            .index
+                            .strays()
+                            .iter()
+                            .any(|stray| stray.range == refused.range);
+                    if reported {
+                        return None;
+                    }
+                    &UNMATCHED_TEMPLATE_CLOSE
+                } else if BRANCH_TAGS.contains(&command.as_str()) {
+                    &MISPLACED_TEMPLATE_TAG
+                } else {
+                    // a tag nothing registers is `unknown-template-tag`'s
+                    return None;
+                }
+            }
+            Refusal::Unclosed { .. } => {
+                let reported = self.index.spans().iter().any(|block| {
+                    block.open_range == refused.range
+                        && !block.closed
+                        && opens_a_block(self.db, &block.name)
+                });
+                if reported {
+                    return None;
+                }
+                &UNCLOSED_TEMPLATE_BLOCK
+            }
             _ => return None,
         })
     }
@@ -3234,6 +3264,64 @@ mod tests {
                 "invalid-template-filter-arguments Error: filter `default` needs an argument \
                  [default]"
             ]
+        );
+    }
+
+    #[test]
+    fn a_branch_outside_any_tag_that_takes_it_is_reported() {
+        assert_eq!(
+            compiled("x{% else %}y").diagnostics(),
+            [
+                "misplaced-template-tag Error: `else` is outside any tag that takes it \
+                 [{% else %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% if a %}{% empty %}{% endif %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: the `if` open here does not take `empty` at this \
+                 point [{% empty %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_elif_after_an_else_is_reported() {
+        assert_eq!(
+            compiled("{% if a %}x{% else %}y{% elif b %}z{% endif %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: the `if` open here does not take `elif` at this \
+                 point [{% elif b %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_branches_a_tag_takes_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% if a %}{% elif b %}{% else %}{% endif %}\
+                 {% for x in y %}{% empty %}{% endfor %}\
+                 {% ifchanged %}{% else %}{% endifchanged %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_verbatim_its_closing_tag_does_not_name_is_reported_unclosed() {
+        assert_eq!(
+            compiled("{% verbatim raw %}x{% endverbatim %}").diagnostics(),
+            ["unclosed-template-block Error: unclosed `verbatim` [{% verbatim raw %}]"]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_block_is_reported_once() {
+        assert_eq!(
+            compiled("{% if a %}\n<p>hi</p>\n").diagnostics(),
+            ["unclosed-template-block Error: unclosed `if` [{% if a %}]"]
         );
     }
 }
