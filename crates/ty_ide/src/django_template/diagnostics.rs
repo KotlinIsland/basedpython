@@ -41,6 +41,7 @@ use crate::code_action::{FileEdit, QuickFix};
 use super::TEMPLATE_DIRECTORY;
 use super::compile::{self, Compiled, Refusal, Refused};
 use super::completion::{load_edit_for, loaded_libraries};
+use super::definitions;
 use super::index::{END_TAG_PREFIX, TemplateIndex};
 use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
 use super::project::{self, Parameter, RegistrationKind, UrlName};
@@ -66,9 +67,9 @@ struct Checker<'a> {
     loaded: FxHashSet<CompactString>,
     /// whether the library index answers for the whole project
     ///
-    /// a template that loads a library nothing here knows is a template whose
-    /// tags and filters cannot be enumerated, whatever the project-wide index
-    /// says, so this is per template rather than per project.
+    /// a template that loads a library nothing here knows, or one not read in
+    /// full, is a template whose tags and filters cannot be enumerated, whatever
+    /// the project-wide index says, so this is per template rather than per project.
     libraries_known: bool,
     /// whether the settings index answers for the whole project
     ///
@@ -130,12 +131,18 @@ pub(crate) fn diagnostics(
     let loaded = loaded_libraries(db, index);
 
     let settings_known = project::settings_are_authoritative(db, project);
+    let libraries = project::tag_libraries(db, project);
     let libraries_known = settings_known
         && index.loads().iter().all(|load| {
-            project::tag_libraries(db, project)
+            libraries
                 .iter()
                 .any(|library| library.name == load.library)
-        });
+        })
+        // a library that isn't read in full may register any name
+        && libraries
+            .iter()
+            .filter(|library| loaded.contains(&library.name))
+            .all(|library| definitions::definitions(db, library.file).is_some());
 
     let mut checker = Checker {
         db,
@@ -3145,6 +3152,36 @@ mod tests {
                     ",
                 ),
                 (
+                    "shop/templatetags/twice.py",
+                    "
+                    from django import template
+
+                    def echo(value): ...
+
+                    other = template.Library()
+                    other.filter('elsewhere', echo)
+
+                    register = template.Library()
+                    register.filter('first', echo)
+
+                    register = template.Library()
+                    register.filter('second', echo)
+                    ",
+                ),
+                (
+                    "shop/templatetags/named.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    def loud(value): ...
+
+                    register.filter(loud.__name__, loud)
+                    register.filter('unkept')
+                    ",
+                ),
+                (
                     "shop/templatetags/calls.py",
                     "
                     from django import template
@@ -3562,12 +3599,44 @@ mod tests {
     }
 
     #[test]
-    fn names_after_a_library_that_cannot_be_read_in_full_are_left_to_the_older_check() {
-        // `odd` stops the compiler, and the older check looks for a filter in
+    fn names_after_a_tag_with_a_parser_of_its_own_are_left_to_the_older_check() {
+        // `swallow` stops the compiler, and the older check looks for a filter in
         // every tag's arguments
         assert_eq!(
-            compiled("{% load odd %}{% now 'Y'|nope %}").diagnostics(),
+            compiled("{% load shop_tags %}{% swallow %}{% now 'Y'|nope %}").diagnostics(),
             ["unknown-template-filter Error: no template filter named `nope` [nope]"]
+        );
+    }
+
+    #[test]
+    fn names_a_library_not_read_in_full_may_register_are_not_reported() {
+        // `odd` registers in a loop, so any name may be one of its
+        assert_eq!(
+            compiled("{% load odd %}{{ x|nope }}{% nope %}{% now 'Y'|nope %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_library_is_what_its_module_binds_register_to_once_the_module_has_run() {
+        // `first` went into a library `register` was then rebound from, and
+        // `elsewhere` into one django never takes
+        assert_eq!(
+            compiled("{% load twice %}{{ x|second }}{{ x|first }}{{ x|elsewhere }}").diagnostics(),
+            [
+                "unknown-template-filter Error: no template filter named `first` [first]",
+                "unknown-template-filter Error: no template filter named `elsewhere` [elsewhere]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_registration_named_by_its_functions_name_is_read() {
+        // the decorator a call without a function returns registers nothing where
+        // nothing keeps it
+        assert_eq!(
+            compiled("{% load named %}{{ x|loud }}{{ x|unkept }}").diagnostics(),
+            ["unknown-template-filter Error: no template filter named `unkept` [unkept]"]
         );
     }
 

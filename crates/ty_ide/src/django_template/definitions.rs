@@ -1,9 +1,10 @@
 //! what a tag library registers, read for what django's compiler does with it
 //!
-//! a library is read here through every use it makes of its `Library()`: a
-//! registration written as a decorator on a function, or as a call of one of
-//! `Library`'s methods in any of the forms its signature takes, is read, and any
-//! other use of the object leaves the library unread. what is read serves two
+//! a library is the `Library()` django's `import_library` takes from the module's
+//! `register` once the module has run. it is read here through every use the
+//! module makes of it: a registration written as a decorator on a function, or as
+//! a call of one of `Library`'s methods in any of the forms its signature takes,
+//! is read, and any other use of the object leaves the library unread. what is read serves two
 //! readers. the project registry ([`super::project`]) takes every name found, for
 //! suggestions, where a name too few costs a completion. saying that django
 //! refuses a template ([`super::compile`]) takes the opposite, everything a
@@ -17,11 +18,15 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_project::Db;
+use ty_python_core::{DefinitionState, global_scope, place_table, use_def_map};
 
 use super::project::{defined_as, definitions_of, docstring_summary, module_name};
 
 /// the class a tag library is an instance of
 const LIBRARY: (&str, &str) = ("django.template.library", "Library");
+
+/// the module attribute django's `import_library` takes a library from
+const REGISTER: &str = "register";
 
 /// django's decorator that turns a filter's value into a string, which keeps the
 /// function it wraps reachable through `__wrapped__`
@@ -212,44 +217,111 @@ pub(super) struct Reading {
 }
 
 /// what the library `file` registers, as far as it can be read, or `None` where
-/// the module binds no one `Library()`
+/// what the module's `register` is once the module has run isn't one `Library()`
+/// a top-level assignment makes
 #[salsa::tracked(returns(as_ref), heap_size=ruff_memory_usage::heap_size)]
 pub(super) fn reading(db: &dyn Db, file: File) -> Option<Reading> {
     let module = module_name(db, file)?;
-    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let program_file = db.program_file(file);
+    let parsed = parsed_module(db, program_file.python_file(db)).load(db);
 
-    let mut libraries = parsed.suite().iter().filter_map(|statement| {
+    let global = global_scope(db, program_file);
+    let symbol = place_table(db, global).symbol_id(REGISTER)?;
+    let DefinitionState::Defined(definition) = use_def_map(db, global)
+        .end_of_scope_symbol_bindings(symbol)
+        .as_single()?
+        .binding
+    else {
+        return None;
+    };
+    let target = definition.focus_range(db, &parsed).range();
+
+    let suite = parsed.suite();
+    let (index, call) = suite.iter().enumerate().find_map(|(index, statement)| {
         let Stmt::Assign(assign) = statement else {
             return None;
         };
-        let ([Expr::Name(target)], Expr::Call(call)) = (&*assign.targets, &*assign.value) else {
+        let ([Expr::Name(name)], Expr::Call(call)) = (&*assign.targets, &*assign.value) else {
             return None;
         };
-        let (defining, name) = defined_as(db, file, &call.func)?;
-        ((defining.as_str(), name.as_str()) == LIBRARY).then_some((target.id.as_str(), assign))
-    });
-    // a module with two libraries registers into one that its name doesn't say
-    let (library, assignment) = libraries.next()?;
-    if libraries.next().is_some() {
+        (name.range() == target).then_some((index, call))
+    })?;
+    let (defining, name) = defined_as(db, file, &call.func)?;
+    if (defining.as_str(), name.as_str()) != LIBRARY {
         return None;
     }
 
     let mut reader = Reader {
         db,
         file,
-        library,
-        assignment,
         conditional: 0,
         unread: false,
         registered: Vec::new(),
     };
-    reader.visit_body(parsed.suite());
+    // what runs before the library is made uses an object django never takes, but a
+    // function defined there may be called once it is made
+    let mut earlier = Deferred::default();
+    earlier.visit_body(&suite[..index]);
+    reader.unread = earlier.uses;
+    reader.visit_body(&suite[index + 1..]);
 
     Some(Reading {
         module,
         registered: reader.registered.into_boxed_slice(),
         unread: reader.unread,
     })
+}
+
+/// whether code that may run later than where it is written, a function's or a
+/// lambda's body, names the library, or a function declares it global
+#[derive(Default)]
+struct Deferred {
+    /// how many function or lambda bodies the node being visited is inside
+    depth: usize,
+    uses: bool,
+}
+
+impl<'a> Visitor<'a> for Deferred {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Global(global) if global.names.iter().any(|name| name.as_str() == REGISTER) => {
+                self.uses = true;
+            }
+            Stmt::FunctionDef(function) => {
+                for decorator in &function.decorator_list {
+                    self.visit_decorator(decorator);
+                }
+                if let Some(type_params) = &function.type_params {
+                    self.visit_type_params(type_params);
+                }
+                self.visit_parameters(&function.parameters);
+                if let Some(returns) = &function.returns {
+                    self.visit_expr(returns);
+                }
+                self.depth += 1;
+                self.visit_body(&function.body);
+                self.depth -= 1;
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(name) if self.depth > 0 && name.id.as_str() == REGISTER => {
+                self.uses = true;
+            }
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    self.visit_parameters(parameters);
+                }
+                self.depth += 1;
+                self.visit_expr(&lambda.body);
+                self.depth -= 1;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
 }
 
 /// everything the library `file` registers, or `None` where it can't all be read
@@ -327,9 +399,6 @@ fn settled<T>(
 struct Reader<'a> {
     db: &'a dyn Db,
     file: File,
-    /// the name the module binds its `Library()` to
-    library: &'a str,
-    assignment: &'a ast::StmtAssign,
     /// how many statements that may not run, or not once, the one being read is inside
     conditional: usize,
     /// whether the library was used in a way that isn't a registration read here
@@ -468,28 +537,28 @@ fn bind(method: Method, call: &ast::ExprCall) -> Option<Vec<Option<&Expr>>> {
     Some(bound)
 }
 
+/// the method of the library `expr` names, as `register.filter` does
+fn library_method(expr: &Expr) -> Option<Method> {
+    let Expr::Attribute(attribute) = expr else {
+        return None;
+    };
+    let Expr::Name(object) = &*attribute.value else {
+        return None;
+    };
+    (object.id.as_str() == REGISTER)
+        .then(|| Method::of(attribute.attr.as_str()))
+        .flatten()
+}
+
+/// whether `expr` uses one of the library's methods, as a decorator or a call
+fn registers_with(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(call) => library_method(&call.func).is_some(),
+        expr => library_method(expr).is_some(),
+    }
+}
+
 impl<'a> Reader<'a> {
-    /// the method of the library `expr` names, as `register.filter` does
-    fn method(&self, expr: &Expr) -> Option<Method> {
-        let Expr::Attribute(attribute) = expr else {
-            return None;
-        };
-        let Expr::Name(object) = &*attribute.value else {
-            return None;
-        };
-        (object.id.as_str() == self.library)
-            .then(|| Method::of(attribute.attr.as_str()))
-            .flatten()
-    }
-
-    /// whether `expr` uses one of the library's methods, as a decorator or a call
-    fn registers_with(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Call(call) => self.method(&call.func).is_some(),
-            expr => self.method(expr).is_some(),
-        }
-    }
-
     /// what `expr`, `register.filter` or a call of it, does: `Library`'s methods
     /// tell a decorator use from a registration by which of their arguments are
     /// given, and by whether the first of them is callable
@@ -497,7 +566,7 @@ impl<'a> Reader<'a> {
         let Expr::Call(call) = expr else {
             // `@register.filter`: the method is handed the function itself, which
             // `inclusion_tag` takes for its template's name
-            return match self.method(expr) {
+            return match library_method(expr) {
                 Some(Method::InclusionTag) | None => Use::Unread,
                 Some(method) => Use::Decorator(Pending {
                     method,
@@ -507,7 +576,7 @@ impl<'a> Reader<'a> {
                 }),
             };
         };
-        let Some(method) = self.method(&call.func) else {
+        let Some(method) = library_method(&call.func) else {
             return Use::Unread;
         };
         let Some(bound) = bind(method, call) else {
@@ -538,7 +607,7 @@ impl<'a> Reader<'a> {
                 match (argument("name"), function) {
                     (None, None) => Use::Decorator(pending),
                     (Some(name), None) => {
-                        if let Some(name) = string(name) {
+                        if let Some(name) = self.name(name) {
                             pending.name = Some(name);
                             Use::Decorator(pending)
                         } else if callable(name) {
@@ -547,7 +616,7 @@ impl<'a> Reader<'a> {
                             Use::Unread
                         }
                     }
-                    (Some(name), Some(function)) => match string(name) {
+                    (Some(name), Some(function)) => match self.name(name) {
                         Some(name) => {
                             pending.name = Some(name);
                             Use::Registers(pending, function)
@@ -569,7 +638,7 @@ impl<'a> Reader<'a> {
                 // `name or func.__name__`
                 match argument("name") {
                     None | Some(Expr::NoneLiteral(_)) => {}
-                    Some(name) => match string(name) {
+                    Some(name) => match self.name(name) {
                         Some(name) => pending.name = Some(name).filter(|name| !name.is_empty()),
                         None => return Use::Unread,
                     },
@@ -600,6 +669,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// the string `expr` evaluates to, where it is a literal or the `__name__` of
+    /// a function whose name is known
+    fn name(&self, expr: &Expr) -> Option<CompactString> {
+        match expr {
+            Expr::Attribute(attribute) if attribute.attr.as_str() == "__name__" => {
+                self.handed(&attribute.value)?.name
+            }
+            expr => string(expr),
+        }
+    }
+
     /// the function `expr` evaluates to, where it is a lambda or names a
     /// function whose definition can be found
     fn handed(&self, expr: &Expr) -> Option<Handed> {
@@ -624,7 +704,7 @@ impl<'a> Reader<'a> {
                 // through `__wrapped__`, and each of `Library`'s methods hands back
                 // the function it registers
                 let transparent = function.decorator_list.iter().all(|decorator| {
-                    (defining == self.file && self.registers_with(&decorator.expression))
+                    (defining == self.file && registers_with(&decorator.expression))
                         || defined_as(self.db, defining, &decorator.expression).is_some_and(
                             |(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER,
                         )
@@ -713,7 +793,7 @@ impl<'a> Reader<'a> {
 
         // innermost first, the order python applies them in
         for decorator in function.decorator_list.iter().rev() {
-            if !self.registers_with(&decorator.expression) {
+            if !registers_with(&decorator.expression) {
                 transparent &= defined_as(self.db, self.file, &decorator.expression)
                     .is_some_and(|(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER);
                 self.visit_decorator(decorator);
@@ -753,14 +833,14 @@ impl<'a> Reader<'a> {
         let Expr::Call(call) = expr else {
             return false;
         };
-        let (pending, function, arguments) = if self.method(&call.func).is_some() {
+        let (pending, function, arguments) = if library_method(&call.func).is_some() {
             let Use::Registers(pending, function) = self.use_of(expr) else {
                 self.unread = true;
                 return true;
             };
             (pending, function, &call.arguments)
         } else if let Expr::Call(inner) = &*call.func
-            && self.method(&inner.func).is_some()
+            && library_method(&inner.func).is_some()
         {
             let Use::Decorator(pending) = self.use_of(&call.func) else {
                 self.unread = true;
@@ -790,7 +870,18 @@ impl<'a> Reader<'a> {
 impl<'a> Visitor<'a> for Reader<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
-            Stmt::Assign(assign) if std::ptr::eq(assign, self.assignment) => {}
+            Stmt::Global(global) if global.names.iter().any(|name| name.as_str() == REGISTER) => {
+                self.unread = true;
+            }
+            // a decorator one of the library's methods returns and nothing keeps
+            // registers nothing
+            Stmt::Expr(statement)
+                if let Expr::Call(call) = &*statement.value
+                    && library_method(&call.func).is_some()
+                    && matches!(self.use_of(&statement.value), Use::Decorator(_)) =>
+            {
+                self.visit_arguments(&call.arguments);
+            }
             Stmt::FunctionDef(function) => {
                 self.function(function);
                 self.visit_parameters(&function.parameters);
@@ -821,10 +912,19 @@ impl<'a> Visitor<'a> for Reader<'a> {
         if self.call(expr) {
             return;
         }
-        if let Expr::Name(name) = expr
-            && name.id.as_str() == self.library
-        {
-            self.unread = true;
+        match expr {
+            Expr::Name(name) if name.id.as_str() == REGISTER => self.unread = true,
+            // a body runs when the lambda is called, if it ever is
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    self.visit_parameters(parameters);
+                }
+                self.conditional += 1;
+                self.visit_expr(&lambda.body);
+                self.conditional -= 1;
+                return;
+            }
+            _ => {}
         }
         walk_expr(self, expr);
     }

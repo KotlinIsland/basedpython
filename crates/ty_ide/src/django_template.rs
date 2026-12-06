@@ -491,7 +491,11 @@ pub(crate) mod tests {
     /// that is what makes it stand in for a django the table has drifted from.
     pub(crate) const DJANGO_BUILTINS: &[(&str, &str)] = &[
         ("django/__init__.py", ""),
-        ("django/template/__init__.py", ""),
+        (
+            "django/template/__init__.py",
+            "from django.template.library import Library",
+        ),
+        ("django/template/library.py", "class Library: ..."),
         (
             "django/template/defaulttags.py",
             "
