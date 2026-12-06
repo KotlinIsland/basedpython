@@ -866,6 +866,9 @@ impl Checker<'_> {
                     | DjangoTag::Filter
                     | DjangoTag::For
                     | DjangoTag::If
+                    | DjangoTag::With
+                    | DjangoTag::Include
+                    | DjangoTag::Url
             )
         {
             return None;
@@ -3433,6 +3436,47 @@ mod tests {
             compiled(
                 "{% for a, b in books reversed %}{% endfor %}\
                  {% if not a or b in c and d is not e %}{% elif a >= 1 %}{% endif %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_with_that_binds_nothing_is_reported() {
+        assert_eq!(
+            compiled("{% with book %}x{% endwith %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `with` needs at least one `name=value` \
+                 [{% with book %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% with a=1 book %}x{% endwith %}").diagnostics(),
+            ["invalid-template-tag-arguments Error: `with` takes `name=value`, not `book` [book]"]
+        );
+    }
+
+    #[test]
+    fn an_include_or_a_url_with_arguments_django_refuses_is_reported() {
+        assert_eq!(
+            compiled("{% include %}{% include 'shop/base.html' only only %}{% url %}")
+                .diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `include` needs the template to include \
+                 [{% include %}]",
+                "invalid-template-tag-arguments Error: `include` takes `only` once [only]",
+                "invalid-template-tag-arguments Error: `url` needs the name of a route [{% url %}]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_with_and_an_include_django_reads_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% with a=1 b=c.d %}{% endwith %}{% with c as d %}{% endwith %}\
+                 {% include 'shop/base.html' with a=1 only %}"
             )
             .diagnostics(),
             Vec::<String>::new()

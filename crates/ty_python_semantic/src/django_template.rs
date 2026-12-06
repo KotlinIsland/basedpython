@@ -433,6 +433,8 @@ declare_lint! {
     /// {% filter escape %}{% endfilter %}    {# error: `filter` does not take `escape` #}
     /// {% for book %}{% endfor %}            {# error: `for` is written `for x in y` #}
     /// {% if a and %}{% endif %}             {# error: not a condition `if` can read #}
+    /// {% with book %}{% endwith %}          {# error: `with` needs a `name=value` #}
+    /// {% include "a.html" only only %}      {# error: `include` takes `only` once #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
         summary: "detects arguments one of django's own template tags does not take",
