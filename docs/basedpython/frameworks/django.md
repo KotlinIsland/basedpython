@@ -406,6 +406,17 @@ def get_author_email(book_id: int) -> str | None:
 
 django template files get their own language support in the editor — completions, go-to-definition and semantic highlighting, all joined up with the models, views and urls described here. see [django templates](django-templates.md).
 
+a template django would refuse to compile is reported where the mistake is written, rather than when a request first loads it:
+
+```django
+{% block title %}{{ title }}{% endblock header %}
+{# error: this closes nothing: the block open here is `title` #}
+```
+
+- an `{% endblock %}` naming another block, a block name used twice in one template, a `{% block %}` or an `{% extends %}` without its one argument, and an `{% extends %}` that is not the first tag, is written twice or is inside another tag
+
+each of these is what django raises `TemplateSyntaxError` for, read from the function django registers for the tag. a template is read only where the settings say one of django's own engines compiles it, and only as far as a tag with a parser of its own or a library that cannot be read in full: what follows one may be read by it in a way nothing here knows
+
 ## running tests
 
 an editor runs a django project's tests with `manage.py test`, and with pytest where

@@ -16,7 +16,9 @@
 mod bindings;
 mod builtins;
 mod code_lens;
+mod compile;
 mod completion;
+mod definitions;
 mod diagnostics;
 mod folding;
 mod goto;

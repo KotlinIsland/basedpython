@@ -23,7 +23,8 @@ use rustc_hash::FxHashSet;
 use ty_project::Db;
 use ty_python_semantic::UNUSED_IGNORE_COMMENT;
 use ty_python_semantic::django_template::{
-    INVALID_ROUTE_ARGUMENTS, TEMPLATE_MEMBER_ALTERS_DATA, TEMPLATE_MEMBER_NEEDS_ARGUMENTS,
+    DUPLICATE_TEMPLATE_BLOCK, INVALID_ROUTE_ARGUMENTS, INVALID_TEMPLATE_TAG_ARGUMENTS,
+    MISPLACED_TEMPLATE_TAG, TEMPLATE_MEMBER_ALTERS_DATA, TEMPLATE_MEMBER_NEEDS_ARGUMENTS,
     UNCLOSED_TEMPLATE_BLOCK, UNKNOWN_TEMPLATE_BLOCK, UNKNOWN_TEMPLATE_FILTER,
     UNKNOWN_TEMPLATE_LIBRARY, UNKNOWN_TEMPLATE_TAG, UNLOADED_TEMPLATE_LIBRARY,
     UNMATCHED_TEMPLATE_CLOSE, UNRESOLVED_ROUTE, UNRESOLVED_STATIC_FILE, UNRESOLVED_TEMPLATE,
@@ -36,13 +37,14 @@ use ty_python_semantic::types::ide_support::{
 use crate::code_action::{FileEdit, QuickFix};
 
 use super::TEMPLATE_DIRECTORY;
+use super::compile::{self, DjangoTag, Refusal, Refused};
 use super::completion::{load_edit_for, loaded_libraries};
 use super::index::{END_TAG_PREFIX, TemplateIndex};
 use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
 use super::project::{self, Parameter, RegistrationKind, UrlName};
 use super::resolve;
 use super::uses::URL_TAG;
-use super::{ancestors, builtins};
+use super::{ancestors, builtins, templates};
 use ty_python_semantic::ProgramEnvironment;
 
 /// the tag that names a static file
@@ -97,6 +99,16 @@ const TEMPLATE_LINTS: &[&LintMetadata] = &[
     &UNKNOWN_TEMPLATE_BLOCK,
     &TEMPLATE_MEMBER_NEEDS_ARGUMENTS,
     &TEMPLATE_MEMBER_ALTERS_DATA,
+    &DUPLICATE_TEMPLATE_BLOCK,
+    &MISPLACED_TEMPLATE_TAG,
+    &INVALID_TEMPLATE_TAG_ARGUMENTS,
+];
+
+/// the rules [`Checker::refused`] reports under, beside the ones older checks decide
+const COMPILE_LINTS: &[&LintMetadata] = &[
+    &DUPLICATE_TEMPLATE_BLOCK,
+    &MISPLACED_TEMPLATE_TAG,
+    &INVALID_TEMPLATE_TAG_ARGUMENTS,
 ];
 
 /// everything wrong with `file`, read as a django template
@@ -139,6 +151,7 @@ pub(crate) fn diagnostics(
     checker.routes();
     checker.unknown_blocks();
     checker.members_needing_arguments();
+    checker.refused();
     // last, since it answers for what every check above did or did not silence
     checker.unused_suppressions();
 
@@ -787,7 +800,76 @@ impl Checker<'_> {
         }
     }
 
-    // ---- 13. a suppression comment that silenced nothing --------------------
+    // ---- 13. a template django refuses to compile --------------------------
+
+    /// django raises `TemplateSyntaxError` for each of these when it loads the
+    /// template, whatever it is rendered with
+    ///
+    /// only a template django's own engine compiles is read: one in a directory
+    /// the settings say an engine loads from, in a project whose every engine is
+    /// django's. a file under a directory called `templates` that no engine is
+    /// seen to search may be another engine's, or no template at all
+    fn refused(&mut self) {
+        // once the settings are read these rules have their answer: a template
+        // django isn't seen to compile, or one whose libraries can't be read, is
+        // one they say nothing in
+        self.decides(COMPILE_LINTS);
+
+        let project = self.db.project();
+        if !self.settings_known || !project::django_is_authoritative(self.db, project) {
+            return;
+        }
+        let compiles = self
+            .file
+            .path(self.db)
+            .as_system_path()
+            .is_some_and(|path| {
+                templates::compiled_directories(self.db, project).is_some_and(|directories| {
+                    directories.iter().any(|root| path.starts_with(root))
+                })
+            });
+        if !compiles {
+            return;
+        }
+        let Some(compiled) = compile::compile(self.db, project, self.source) else {
+            return;
+        };
+
+        for refused in &compiled {
+            if let Some(lint) = self.rule_of(refused)
+                && let Some(diagnostic) = self.report(lint, refused.range, refused.why.message())
+                && let Some(help) = refused.why.help()
+            {
+                diagnostic.help(help);
+            }
+        }
+    }
+
+    /// the rule a refusal is reported under, or `None` where an older check
+    /// reports the same thing
+    fn rule_of(&self, refused: &Refused) -> Option<&'static LintMetadata> {
+        // the other tags are read for what follows them, and what they refuse
+        // isn't reported
+        if let Refusal::Arguments { tag, .. }
+        | Refusal::EndNames { tag, .. }
+        | Refusal::Duplicate { tag, .. } = &refused.why
+            && !matches!(tag, DjangoTag::Block | DjangoTag::Extends)
+        {
+            return None;
+        }
+
+        Some(match &refused.why {
+            Refusal::EndNames { .. } => &UNMATCHED_TEMPLATE_CLOSE,
+            Refusal::Duplicate { .. } => &DUPLICATE_TEMPLATE_BLOCK,
+            Refusal::ExtendsNotFirst | Refusal::ExtendsTwice | Refusal::ExtendsNested => {
+                &MISPLACED_TEMPLATE_TAG
+            }
+            Refusal::Arguments { .. } => &INVALID_TEMPLATE_TAG_ARGUMENTS,
+            _ => return None,
+        })
+    }
+
+    // ---- 14. a suppression comment that silenced nothing --------------------
 
     /// a `{# ty: ignore #}` that turned out to be doing nothing
     ///
@@ -2603,6 +2685,479 @@ mod tests {
         // what django itself registers was read and the table is all there is
         assert_eq!(
             project("{% lorem %}{{ book.title|slugify }}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    // ---- a template django refuses to compile ---------------------------------
+
+    /// a django that registers its tags and filters the way the real one does,
+    /// for the checks that read each of them from where it is registered
+    const COMPILING_DJANGO: &[(&str, &str)] = &[
+        ("django/__init__.py", ""),
+        (
+            "django/template/__init__.py",
+            "from django.template.library import Library",
+        ),
+        ("django/template/library.py", "class Library: ..."),
+        (
+            "django/template/defaulttags.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            class TemplateTagNode:
+                mapping = {'openblock': '{%', 'closeblock': '%}'}
+
+            @register.tag
+            def autoescape(parser, token): ...
+
+            @register.tag
+            def comment(parser, token): ...
+
+            @register.tag
+            def cycle(parser, token): ...
+
+            @register.tag('filter')
+            def do_filter(parser, token): ...
+
+            @register.tag
+            def firstof(parser, token): ...
+
+            @register.tag('for')
+            def do_for(parser, token): ...
+
+            @register.tag('if')
+            def do_if(parser, token): ...
+
+            @register.tag
+            def ifchanged(parser, token): ...
+
+            @register.tag
+            def load(parser, token): ...
+
+            @register.tag
+            def lorem(parser, token): ...
+
+            @register.tag
+            def now(parser, token): ...
+
+            @register.tag(name='partialdef')
+            def partialdef_func(parser, token): ...
+
+            @register.tag
+            def regroup(parser, token): ...
+
+            @register.tag
+            def resetcycle(parser, token): ...
+
+            @register.tag
+            def templatetag(parser, token): ...
+
+            @register.tag
+            def url(parser, token): ...
+
+            @register.tag
+            def verbatim(parser, token): ...
+
+            @register.tag
+            def widthratio(parser, token): ...
+
+            @register.tag('with')
+            def do_with(parser, token): ...
+            ",
+        ),
+        (
+            "django/template/defaultfilters.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            def stringfilter(func): ...
+
+            @register.filter(is_safe=True)
+            @stringfilter
+            def upper(value): ...
+
+            @register.filter(is_safe=False)
+            def default(value, arg): ...
+
+            @register.filter(is_safe=True)
+            def floatformat(text, arg=-1): ...
+
+            @register.filter('escape')
+            @stringfilter
+            def escape_filter(value): ...
+            ",
+        ),
+        (
+            "django/template/loader_tags.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('block')
+            def do_block(parser, token): ...
+
+            @register.tag('extends')
+            def do_extends(parser, token): ...
+
+            @register.tag('include')
+            def do_include(parser, token): ...
+            ",
+        ),
+        ("django/templatetags/__init__.py", ""),
+        (
+            "django/templatetags/i18n.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('get_current_language')
+            def do_get_current_language(parser, token): ...
+
+            @register.tag('translate')
+            @register.tag('trans')
+            def do_translate(parser, token): ...
+
+            @register.tag('blocktranslate')
+            @register.tag('blocktrans')
+            def do_block_translate(parser, token): ...
+
+            @register.tag
+            def language(parser, token): ...
+            ",
+        ),
+        (
+            "django/templatetags/static.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('static')
+            def do_static(parser, token): ...
+            ",
+        ),
+        (
+            "django/templatetags/l10n.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('localize')
+            def localize_tag(parser, token): ...
+            ",
+        ),
+        (
+            "django/templatetags/tz.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('localtime')
+            def localtime_tag(parser, token): ...
+
+            @register.tag('timezone')
+            def timezone_tag(parser, token): ...
+
+            @register.tag('get_current_timezone')
+            def get_current_timezone_tag(parser, token): ...
+            ",
+        ),
+        (
+            "django/templatetags/cache.py",
+            "
+            from django.template.library import Library
+
+            register = Library()
+
+            @register.tag('cache')
+            def do_cache(parser, token): ...
+            ",
+        ),
+    ];
+
+    const DJANGO_ENGINE: &str = "
+        INSTALLED_APPS = ['shop']
+
+        TEMPLATES = [{
+            'BACKEND': 'django.template.backends.django.DjangoTemplates',
+            'DIRS': [],
+            'APP_DIRS': True,
+            'OPTIONS': {},
+        }]
+        ";
+
+    /// a project whose one engine is django's, and `template` in the app it loads from
+    fn compiled(template: &str) -> TemplateTest {
+        compiled_at(DJANGO_ENGINE, "shop/templates/shop/page.html", template)
+    }
+
+    fn compiled_at(settings: &str, path: &str, template: &str) -> TemplateTest {
+        TemplateTest::with_site_packages(
+            &[
+                (
+                    "manage.py",
+                    "
+                    import os
+
+                    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')
+                    ",
+                ),
+                ("project/__init__.py", ""),
+                ("project/settings.py", settings),
+                ("shop/__init__.py", ""),
+                ("shop/templatetags/__init__.py", ""),
+                (
+                    "shop/templatetags/shop_tags.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    @register.filter
+                    def price(value, currency='eur'): ...
+
+                    @register.filter
+                    def plain(value): ...
+
+                    @register.filter('wrapped')
+                    @cached
+                    def wrapped(value): ...
+
+                    @register.tag
+                    def swallow(parser, token): ...
+                    ",
+                ),
+                (
+                    "shop/templatetags/odd.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    for name in ['a', 'b']:
+                        register.filter(name, lambda value: value)
+                    ",
+                ),
+                (
+                    "shop/templates/shop/base.html",
+                    "{% block a %}{% endblock %}",
+                ),
+                (path, template),
+            ],
+            COMPILING_DJANGO,
+        )
+    }
+
+    #[test]
+    fn an_endblock_naming_another_block_is_reported() {
+        assert_eq!(
+            compiled("{% block a %}x{% endblock b %}").diagnostics(),
+            [
+                "unmatched-template-close Error: this closes nothing: the block open here is `a` \
+                 [{% endblock b %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_endblock_naming_its_own_block_is_not_reported() {
+        assert_eq!(
+            compiled("{% block a %}x{% endblock a %}{% block b %}y{% endblock %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_block_name_used_twice_is_reported() {
+        assert_eq!(
+            compiled("{% block a %}x{% endblock %}{% block a %}y{% endblock %}").diagnostics(),
+            ["duplicate-template-block Error: block `a` is defined more than once [{% block a %}]"]
+        );
+        // a block inside another is the template's all the same
+        assert_eq!(
+            compiled(
+                "{% block b %}{% block a %}{% block b %}{% endblock %}{% endblock %}{% endblock %}"
+            )
+            .diagnostics(),
+            ["duplicate-template-block Error: block `b` is defined more than once [{% block b %}]"]
+        );
+    }
+
+    #[test]
+    fn a_block_without_one_name_is_reported() {
+        assert_eq!(
+            compiled("{% block %}x{% endblock %}{% block a b %}y{% endblock %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `block` takes one argument, its name \
+                 [{% block %}]",
+                "invalid-template-tag-arguments Error: `block` takes one argument, its name \
+                 [{% block a b %}]",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_extends_after_another_tag_is_reported() {
+        assert_eq!(
+            compiled("{% load i18n %}{% extends 'shop/base.html' %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: `extends` must be the first tag of the template \
+                 [{% extends 'shop/base.html' %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{{ title }}{% extends 'shop/base.html' %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: `extends` must be the first tag of the template \
+                 [{% extends 'shop/base.html' %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_extends_after_text_and_a_comment_is_not_reported() {
+        assert_eq!(
+            compiled(
+                "<!-- top -->{# note #}\n{% extends 'shop/base.html' %}{% block a %}{% endblock %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_second_extends_and_one_inside_a_tag_are_reported() {
+        assert_eq!(
+            compiled("{% extends 'shop/base.html' %}{% extends 'shop/base.html' %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: a template can have only one `extends` \
+                 [{% extends 'shop/base.html' %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% block a %}{% extends 'shop/base.html' %}{% endblock %}").diagnostics(),
+            [
+                "misplaced-template-tag Error: `extends` cannot be inside another tag \
+                 [{% extends 'shop/base.html' %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_extends_without_one_template_is_reported() {
+        assert_eq!(
+            compiled("{% extends %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `extends` takes one argument, the \
+                 template to extend [{% extends %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_template_of_another_engine_is_not_compiled() {
+        let jinja = "
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [{
+                'BACKEND': 'django.template.backends.jinja2.Jinja2',
+                'DIRS': [],
+                'APP_DIRS': True,
+            }]
+            ";
+        assert_eq!(
+            compiled_at(
+                jinja,
+                "shop/jinja2/shop/page.html",
+                "{% block a %}x{% endblock b %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled_at(
+                jinja,
+                "shop/templates/shop/page.html",
+                "{% block a %}x{% endblock b %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_template_no_engine_is_seen_to_load_is_not_compiled() {
+        // `notes` is no installed app, so nothing says django loads what is under it
+        assert_eq!(
+            compiled_at(
+                DJANGO_ENGINE,
+                "notes/templates/notes/page.html",
+                "{% block a %}x{% endblock b %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nothing_after_a_tag_with_a_parser_of_its_own_is_read() {
+        // `swallow` may read as much of what follows as it likes
+        assert_eq!(
+            compiled("{% load shop_tags %}{% swallow %}{% block a %}x{% endblock b %}")
+                .diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled("{% block a %}x{% endblock b %}{% load shop_tags %}{% swallow %}")
+                .diagnostics(),
+            [
+                "unmatched-template-close Error: this closes nothing: the block open here is `a` \
+                 [{% endblock b %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_after_a_library_that_cannot_be_read_in_full_is_read() {
+        // `odd` registers in a loop, so what a name means after it is loaded is unknown
+        assert_eq!(
+            compiled("{% load odd %}{% block a %}x{% endblock b %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nothing_after_a_tag_django_raises_something_else_for_is_read() {
+        // `ValueError` from splitting a `filter` with nothing after its name, and
+        // `StopIteration` from looking for the end of a translated string
+        assert_eq!(
+            compiled("{% filter %}{% block a %}x{% endblock b %}{% endfilter %}").diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled("{% firstof _('a b %}{% block a %}x{% endblock b %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn nothing_inside_a_comment_or_a_verbatim_is_read() {
+        assert_eq!(
+            compiled(
+                "{% comment %}{% block a %}x{% endblock b %}{% endcomment %}\
+                 {% verbatim %}{% block a %}x{% endblock b %}{% endverbatim %}\
+                 {# {% block %} #}"
+            )
+            .diagnostics(),
             Vec::<String>::new()
         );
     }

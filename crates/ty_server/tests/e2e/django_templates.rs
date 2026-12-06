@@ -1733,3 +1733,134 @@ def card(request):
 
     Ok(())
 }
+
+/// a project whose one engine is django's, with a django that registers
+/// `{% block %}` the way the real one does, and `template` open in the editor
+fn server_compiling_a_template(template: &str) -> Result<TestServer> {
+    const LIBRARY: &str = "from django.template.library import Library\n\nregister = Library()\n";
+
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("src"), None)?
+        .with_file(
+            SystemPath::new("src/manage.py"),
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+        )?
+        .with_file(SystemPath::new("src/project/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/project/settings.py"),
+            "INSTALLED_APPS = ['blog']\n\
+             \n\
+             TEMPLATES = [\n\
+             \x20   {\n\
+             \x20       'BACKEND': 'django.template.backends.django.DjangoTemplates',\n\
+             \x20       'DIRS': [],\n\
+             \x20       'APP_DIRS': True,\n\
+             \x20   },\n\
+             ]\n",
+        )?
+        .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/django/template/__init__.py"),
+            "from django.template.library import Library\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/template/library.py"),
+            "class Library: ...\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/template/defaulttags.py"),
+            LIBRARY,
+        )?
+        .with_file(
+            SystemPath::new("src/django/template/defaultfilters.py"),
+            LIBRARY,
+        )?
+        .with_file(
+            SystemPath::new("src/django/template/loader_tags.py"),
+            format!("{LIBRARY}\n\n@register.tag('block')\ndef do_block(parser, token): ...\n"),
+        )?
+        .with_file(SystemPath::new("src/blog/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/blog/templates/blog/post.html"),
+            template,
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document_as(
+        SystemPath::new("src/blog/templates/blog/post.html"),
+        template,
+        1,
+        LanguageKind::new("django-html"),
+    );
+
+    Ok(server)
+}
+
+/// what the server reports in the template, as `rule: message`
+fn reported_in_the_template(server: &mut TestServer) -> Vec<String> {
+    let report = server
+        .document_diagnostic_request(SystemPath::new("src/blog/templates/blog/post.html"), None);
+    let DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(report) = report else {
+        panic!("expected a full report, got {report:?}");
+    };
+
+    report
+        .full_document_diagnostic_report
+        .items
+        .into_iter()
+        .map(|diagnostic| {
+            let rule = match diagnostic.code {
+                Some(lsp_types::Code::String(rule)) => rule,
+                code => format!("{code:?}"),
+            };
+            let message = match diagnostic.message {
+                lsp_types::Message::String(message) => message,
+                lsp_types::Message::MarkupContent(message) => message.value,
+            };
+            // the help a diagnostic carries follows its message
+            format!("{rule}: {}", message.lines().next().unwrap_or_default())
+        })
+        .collect()
+}
+
+#[test]
+fn a_template_django_refuses_to_compile_is_reported_until_it_is_fixed() -> Result<()> {
+    let mut server = server_compiling_a_template("{% block a %}x{% endblock b %}\n")?;
+
+    assert_eq!(
+        reported_in_the_template(&mut server),
+        ["unmatched-template-close: this closes nothing: the block open here is `a`"]
+    );
+
+    server.change_text_document(
+        SystemPath::new("src/blog/templates/blog/post.html"),
+        vec![
+            lsp_types::TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                lsp_types::TextDocumentContentChangeWholeDocument {
+                    text: "{% block a %}x{% endblock a %}\n".to_string(),
+                },
+            ),
+        ],
+        2,
+    );
+    assert_eq!(reported_in_the_template(&mut server), Vec::<String>::new());
+
+    server.change_text_document(
+        SystemPath::new("src/blog/templates/blog/post.html"),
+        vec![
+            lsp_types::TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                lsp_types::TextDocumentContentChangeWholeDocument {
+                    text: "{% block a %}x{% endblock a %}{% block a %}{% endblock %}\n".to_string(),
+                },
+            ),
+        ],
+        3,
+    );
+    assert_eq!(
+        reported_in_the_template(&mut server),
+        ["duplicate-template-block: block `a` is defined more than once"]
+    );
+
+    Ok(())
+}

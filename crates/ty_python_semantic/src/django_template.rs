@@ -26,6 +26,9 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&UNRESOLVED_ROUTE);
     registry.register_lint(&INVALID_ROUTE_ARGUMENTS);
     registry.register_lint(&UNKNOWN_TEMPLATE_BLOCK);
+    registry.register_lint(&DUPLICATE_TEMPLATE_BLOCK);
+    registry.register_lint(&MISPLACED_TEMPLATE_TAG);
+    registry.register_lint(&INVALID_TEMPLATE_TAG_ARGUMENTS);
     registry.register_lint(&TEMPLATE_MEMBER_NEEDS_ARGUMENTS);
     registry.register_lint(&TEMPLATE_MEMBER_ALTERS_DATA);
     registry.register_lint(&INVALID_ROUTE_HANDLER);
@@ -63,12 +66,17 @@ declare_lint! {
     /// Django raises `TemplateSyntaxError` when it compiles the template, so the
     /// page does not render at all.
     ///
+    /// An `{% endblock %}` that names a block closes nothing where the block open
+    /// there has another name.
+    ///
     /// ## Examples
     /// ```django
     /// {% for book in books %}
     ///   <p>{{ book.title }}</p>
     /// {% endwith %}    {# error: nothing here opened a `{% with %}` #}
     /// {% endfor %}
+    ///
+    /// {% block title %}{% endblock content %}    {# error: the block open is `title` #}
     /// ```
     pub static UNMATCHED_TEMPLATE_CLOSE = {
         summary: "detects a django template closing tag that closes nothing",
@@ -338,6 +346,83 @@ declare_lint! {
         summary: "detects a `{% block %}` no ancestor template declares",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Warn,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a `{% block %}` whose name the template has already used.
+    ///
+    /// ## Why is this bad?
+    /// Django raises `TemplateSyntaxError` when it compiles the template, so the
+    /// page does not render at all. A block's name is what a child template
+    /// overrides it by, so a template can have only one block of a name, wherever
+    /// in it the two are written.
+    ///
+    /// Only a template the settings say one of Django's own engines loads is
+    /// read, and only as far as every tag before the block is one whose reading
+    /// of the template is known.
+    ///
+    /// ## Examples
+    /// ```django
+    /// {% block title %}one{% endblock %}
+    /// {% block title %}two{% endblock %}    {# error: `title` is defined twice #}
+    /// ```
+    pub static DUPLICATE_TEMPLATE_BLOCK = {
+        summary: "detects a django template block name used twice in one template",
+        status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a tag written where Django does not take it: an `{% extends %}`
+    /// that is not the first tag of its template, that is written twice or that
+    /// is inside another tag.
+    ///
+    /// ## Why is this bad?
+    /// Django raises `TemplateSyntaxError` when it compiles the template, so the
+    /// page does not render at all.
+    ///
+    /// Text and `{# #}` comments may come before an `{% extends %}`. Anything
+    /// else, a `{% load %}` and a `{% comment %}` included, may not.
+    ///
+    /// ## Examples
+    /// ```django
+    /// {% load i18n %}
+    /// {% extends "base.html" %}    {# error: `extends` must come first #}
+    /// ```
+    pub static MISPLACED_TEMPLATE_TAG = {
+        summary: "detects a django template tag written where django does not take it",
+        status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks the arguments of Django's own template tags against what each
+    /// tag's compile function takes: a `{% block %}` with no name or with two,
+    /// an `{% extends %}` with no template or with two.
+    ///
+    /// ## Why is this bad?
+    /// Django raises `TemplateSyntaxError` when it compiles the template, so the
+    /// page does not render at all.
+    ///
+    /// A tag is Django's own by the library that registers it. One a library of
+    /// the project registers under the same name reads its arguments its own
+    /// way, and is not checked.
+    ///
+    /// ## Examples
+    /// ```django
+    /// {% block %}{% endblock %}             {# error: `block` takes a name #}
+    /// {% extends "a.html" "b.html" %}       {# error: `extends` takes one template #}
+    /// ```
+    pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
+        summary: "detects arguments one of django's own template tags does not take",
+        status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
     }
 }
 

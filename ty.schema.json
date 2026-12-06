@@ -1088,6 +1088,16 @@
             }
           ]
         },
+        "duplicate-template-block": {
+          "title": "detects a django template block name used twice in one template",
+          "description": "## What it does\nChecks for a `{% block %}` whose name the template has already used.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all. A block's name is what a child template\noverrides it by, so a template can have only one block of a name, wherever\nin it the two are written.\n\nOnly a template the settings say one of Django's own engines loads is\nread, and only as far as every tag before the block is one whose reading\nof the template is known.\n\n## Examples\n```django\n{% block title %}one{% endblock %}\n{% block title %}two{% endblock %}    {# error: `title` is defined twice #}\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "dynamic-function-decorator-return": {
           "title": "detects decorators that replace a function with a dynamic type such as `Any`",
           "description": "## What it does\n\nDetects decorator applications that replace a function with `Any` or another [dynamic type].\n\n## Why is this bad?\n\nA decorator can replace the function it receives with any object. Type checkers therefore use the\ndecorator's return type as the type of the decorated function. If the decorator returns `Any` or\n`Unknown`, the original type is lost, along with the type checker's ability to catch invalid calls\nand attribute accesses. basedpython infers an unannotated return, so a decorator reaches this state\nby saying `Any` outright, or by coming from code the checker cannot read:\n\n```py\nfrom collections.abc import Callable\nfrom typing import Any\n\n\ndef untyped_decorator(function: Callable[..., object]) -> Any:\n    return function\n\n\n# error: \"Decorator returns `Any`\"\n@untyped_decorator\ndef stringify(value: int) -> str:\n    return str(value)\n\n\n# No type error is reported, even though `stringify` expects an integer.\nstringify(\"not an integer\")\n```\n\nThis rule identifies the point where a decorator erases useful type information, before that\nimprecision spreads to every use of the decorated function. It can be especially useful in cases\nwhere the decorator is defined in a third-party library. Whereas linter rules such as\n[`ANN201`][ann201] and [`ANN202`][ann202] can complain about missing annotations in your first-party\ncode, they cannot identify instances where unsound types leak into your code due to missing type\nannotations in third-party code installed into `site-packages`.\n\n## Examples\n\n`third_party_library.py`:\n\n```py\nfrom collections.abc import Callable\nfrom typing import Any\n\n\ndef untyped_decorator(function: Callable[..., object]) -> Any:\n    return function\n```\n\n`first_party.py`:\n\n```py\nfrom third_party_library import untyped_decorator\n\n\n# error: \"Decorator returns `Any`\"\n@untyped_decorator\ndef greet(name: str) -> str:\n    return f\"Hello, {name}!\"\n```\n\nIf making a PR to the third-party library to improve their annotations is not possible, fixes for\nthis diagnostic could include writing your own decorator or introducing a type-safe wrapper:\n\n```py\nfrom collections.abc import Callable\nfrom typing import TypeVar\n\nfrom third_party_library import untyped_decorator\n\n\nFunctionT = TypeVar(\"FunctionT\", bound=Callable[..., object])\n\n\ndef typed_wrapper(f: FunctionT) -> FunctionT:\n    decorated = untyped_decorator(f)\n    assert decorated is f\n    return decorated\n\n\n@typed_wrapper\ndef greet(name: str) -> str:\n    return f\"Hello, {name}!\"\n```\n\n## Default level\n\nThis rule is disabled by default. It is intended for advanced users wanting additional soundness\nchecks from their type checker, not for users who have just started to use type checkers on their\nPython code.\n\n[ann201]: https://docs.astral.sh/ruff/rules/missing-return-annotation-for-public-function/\n[ann202]: https://docs.astral.sh/ruff/rules/missing-return-annotation-for-private-function/\n[dynamic type]: https://typing.python.org/en/latest/spec/glossary.html#term-dynamic-type",
@@ -1948,6 +1958,16 @@
             }
           ]
         },
+        "invalid-template-tag-arguments": {
+          "title": "detects arguments one of django's own template tags does not take",
+          "description": "## What it does\nChecks the arguments of Django's own template tags against what each\ntag's compile function takes: a `{% block %}` with no name or with two,\nan `{% extends %}` with no template or with two.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nA tag is Django's own by the library that registers it. One a library of\nthe project registers under the same name reads its arguments its own\nway, and is not checked.\n\n## Examples\n```django\n{% block %}{% endblock %}             {# error: `block` takes a name #}\n{% extends \"a.html\" \"b.html\" %}       {# error: `extends` takes one template #}\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-total-ordering": {
           "title": "detects `@total_ordering` classes without an ordering method",
           "description": "## What it does\n\nChecks for classes decorated with `@functools.total_ordering` that don't define any ordering method\n(`__lt__`, `__le__`, `__gt__`, or `__ge__`).\n\n## Why is this bad?\n\nThe `@total_ordering` decorator requires the class to define at least one ordering method. If none\nis defined, Python raises a `ValueError` at runtime.\n\n## Example\n\n```python\nfrom functools import total_ordering\n\n\n# no ordering method defined\n@total_ordering  # error\nclass MyClass:\n    def __eq__(self, other: object) -> bool:\n        return True\n```\n\nUse instead:\n\n```python\nfrom functools import total_ordering\n\n\n@total_ordering\nclass MyClass:\n    def __eq__(self, other: object) -> bool:\n        return True\n\n    def __lt__(self, other: \"MyClass\") -> bool:\n        return True\n```",
@@ -2261,6 +2281,16 @@
         "misplaced-overload-decorator": {
           "title": "detects misplaced `@final` or `@override` decorators on overloaded methods",
           "description": "## What it does\n\nChecks for `@final` or `@override` decorators applied to the wrong definition of an overloaded\nmethod. If the overload set has an implementation function, put the decorator on the implementation.\nOtherwise, e.g. in a stub file, put the decorator on the first overload.\n\n## Why is this bad?\n\nThese decorators apply to the whole method. Placing one on an individual overload suggests that only\nthat overload is final or overrides a superclass method.\n\n## Example\n\n```pyi\nfrom typing_extensions import overload, override\n\nclass Decoder:\n    def decode(self, data: bytes) -> str: ...\n\nclass BatchDecoder(Decoder):\n    @overload\n    def decode(self, data: bytes) -> str: ...\n    @overload\n    @override\n    def decode(self, data: list[bytes]) -> list[str]: ...  # error\n```\n\nMove `@override` to the first overload of `BatchDecoder.decode`.\n\n## References\n\n- [Typing specification: Invalid overload definitions](https://typing.python.org/en/latest/spec/overload.html#invalid-overload-definitions)",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
+        "misplaced-template-tag": {
+          "title": "detects a django template tag written where django does not take it",
+          "description": "## What it does\nChecks for a tag written where Django does not take it: an `{% extends %}`\nthat is not the first tag of its template, that is written twice or that\nis inside another tag.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nText and `{# #}` comments may come before an `{% extends %}`. Anything\nelse, a `{% load %}` and a `{% comment %}` included, may not.\n\n## Examples\n```django\n{% load i18n %}\n{% extends \"base.html\" %}    {# error: `extends` must come first #}\n```",
           "default": "error",
           "oneOf": [
             {
@@ -3260,7 +3290,7 @@
         },
         "unmatched-template-close": {
           "title": "detects a django template closing tag that closes nothing",
-          "description": "## What it does\nChecks for a closing tag in a django template that closes nothing.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\n## Examples\n```django\n{% for book in books %}\n  <p>{{ book.title }}</p>\n{% endwith %}    {# error: nothing here opened a `{% with %}` #}\n{% endfor %}\n```",
+          "description": "## What it does\nChecks for a closing tag in a django template that closes nothing.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nAn `{% endblock %}` that names a block closes nothing where the block open\nthere has another name.\n\n## Examples\n```django\n{% for book in books %}\n  <p>{{ book.title }}</p>\n{% endwith %}    {# error: nothing here opened a `{% with %}` #}\n{% endfor %}\n\n{% block title %}{% endblock content %}    {# error: the block open is `title` #}\n```",
           "default": "error",
           "oneOf": [
             {

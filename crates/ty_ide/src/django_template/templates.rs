@@ -42,18 +42,49 @@ const APP_CONFIG: (&str, &str) = ("django.apps.config", "AppConfig");
 /// which settings module django runs under is the environment's to say, so the
 /// directories are those of every module that could be it: the ones a script
 /// names, and every other module of the project that writes engines of its own
-#[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<Box<[SystemPathBuf]>> {
+pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<&[SystemPathBuf]> {
+    searched(db, project).map(|searched| &*searched.directories)
+}
+
+/// every directory django compiles a template from as one of its own, or `None`
+/// where they can't all be named
+///
+/// the directories are those django loads from. what is added is that a
+/// template in one of them is compiled with the tag libraries django finds by
+/// itself: an engine that gives a library a name of its own
+/// (`OPTIONS["libraries"]`) loads something else under a name read here
+pub(super) fn compiled_directories(db: &dyn Db, project: Project) -> Option<&[SystemPathBuf]> {
+    searched(db, project)
+        .filter(|searched| !searched.names_libraries)
+        .map(|searched| &*searched.directories)
+}
+
+/// what the template engines of every settings module of the project search
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+struct Searched {
+    directories: Box<[SystemPathBuf]>,
+    /// whether one of the engines names tag libraries itself
+    names_libraries: bool,
+}
+
+#[salsa::tracked(returns(as_ref), heap_size=ruff_memory_usage::heap_size)]
+fn searched(db: &dyn Db, project: Project) -> Option<Searched> {
     let named = settings_files(db, project)?;
     let mut directories = Vec::new();
+    let mut names_libraries = false;
 
     for settings in &named {
         // a settings module that binds no engines has them from somewhere this
         // did not read
-        let Engines::Searching(found) = engines_of(db, *settings)? else {
+        let Engines::Searching {
+            directories: found,
+            names_libraries: names,
+        } = engines_of(db, *settings)?
+        else {
             return None;
         };
         directories.extend(found);
+        names_libraries |= names;
     }
 
     // every file of the project is read for what it overrides, under this one query
@@ -65,23 +96,34 @@ pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<Box<
     }
     for settings in &overrides.settings_modules {
         if !named.contains(settings)
-            && let Engines::Searching(found) = engines_of(db, *settings)?
+            && let Engines::Searching {
+                directories: found,
+                names_libraries: names,
+            } = engines_of(db, *settings)?
         {
             directories.extend(found);
+            names_libraries |= names;
         }
     }
 
     directories.sort_unstable();
     directories.dedup();
-    Some(directories.into_boxed_slice())
+    Some(Searched {
+        directories: directories.into_boxed_slice(),
+        names_libraries,
+    })
 }
 
 /// the template engines of a settings module
 enum Engines {
     /// the module binds none, which makes it no settings module of its own
     Unbound,
-    /// every directory its engines load from
-    Searching(Vec<SystemPathBuf>),
+    /// every directory its engines load from, and whether one of them names tag
+    /// libraries itself
+    Searching {
+        directories: Vec<SystemPathBuf>,
+        names_libraries: bool,
+    },
 }
 
 /// the engines of one settings module, or `None` where they can't all be read
@@ -94,6 +136,7 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
 
     let mut directories = Vec::new();
     let mut searches_apps = false;
+    let mut names_libraries = false;
 
     for (file, engine) in engines {
         for (file, engine) in reader.dicts(file, &engine)? {
@@ -121,6 +164,8 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
                             if options.iter().any(|(option, _)| option == "loaders") {
                                 return None;
                             }
+                            names_libraries |=
+                                options.iter().any(|(option, _)| option == "libraries");
                         }
                     }
                     _ => {}
@@ -147,7 +192,10 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
         }
     }
 
-    Some(Engines::Searching(directories))
+    Some(Engines::Searching {
+        directories,
+        names_libraries,
+    })
 }
 
 /// the directory of the app an `INSTALLED_APPS` entry installs

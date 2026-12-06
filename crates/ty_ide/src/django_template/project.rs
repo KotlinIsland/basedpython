@@ -132,7 +132,7 @@ const DJANGO_PACKAGE: &str = "django";
 /// this is django's `Engine.default_builtins`, and it is where `{% for %}`,
 /// `{% extends %}` and `|upper` come from. they are libraries like any other
 /// here; the only difference is that nothing has to `{% load %}` them.
-const DEFAULT_BUILTIN_MODULES: &[&str] = &[
+pub(super) const DEFAULT_BUILTIN_MODULES: &[&str] = &[
     "django.template.defaulttags",
     "django.template.defaultfilters",
     "django.template.loader_tags",
