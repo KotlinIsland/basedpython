@@ -27,8 +27,10 @@
 //! - its value sets are a list or tuple display, each set a display or a call of `pytest.param`
 //!   that writes out as many values as there are names, and a value of one name is not a
 //!   `ParameterSet` held some other way (see [`Reader::may_be_parameter_set`])
-//! - each value is typed as written, as the checker would type it as a binding's value (see
-//!   [`is_typed_as_written`])
+//! - each value is typed as the value of a binding of its own, `x = value` where the mark is
+//!   written, rather than by what the mark's call expects of it (see [`binding_value_type`]), and
+//!   holds no lambda, whose body is typed only by the statement that holds it (see
+//!   [`passed_value`])
 //! - nothing may change the marks before pytest applies them, nor what pytest passes the test: no
 //!   code of the module or class body that binds the test (see [`marks_may_be_changed`]), no
 //!   `pytest_generate_tests` hook that reaches the test's item, function, class or module (see
@@ -58,10 +60,13 @@
 //! read
 
 use ruff_db::parsed::parsed_module;
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::{self as ast};
+use ruff_python_ast::{self as ast, AnyRootNodeRef, HasNodeIndex, NodeIndex};
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::ast_node_ref::AstNodeRef;
 use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::expression::{Expression, ExpressionKind};
 use ty_python_core::{Program, ProgramFile, global_scope};
 
 use super::cases::{
@@ -89,8 +94,8 @@ use super::{
     FixtureLookup, Indirect, decorator_expression_type, is_installed, is_test_file,
     lookup_in_classes_then_modules, overridden_fixture, overridden_in_module, searched_conftests,
 };
-use crate::types::infer::original_class_type;
-use crate::types::{ProgramEnvironment, Type};
+use crate::types::infer::{infer_expression_type_uncached, original_class_type};
+use crate::types::{ProgramEnvironment, Type, TypeContext};
 use crate::{Db, FxIndexSet};
 
 /// a value pytest passes, at the expression that writes it
@@ -99,6 +104,9 @@ pub(super) struct PassedValue<'db> {
     /// the definition whose scope the expression is written in
     pub(super) definition: Definition<'db>,
     pub(super) range: TextRange,
+    /// the expression's node, in the module of `definition`
+    pub(super) node: NodeIndex,
+    /// its type as the value of an unannotated binding (see [`binding_value_type`])
     pub(super) ty: Type<'db>,
 }
 
@@ -366,7 +374,13 @@ fn mark_values<'db>(
 
 /// the value `value` of the parameter set `set`, both written in the scope of `definition`, each
 /// set being the value of one name where `whole_sets` says, or `None` where its type is not read
-/// (see [`is_typed_as_written`]) or a whole set may be a `ParameterSet`, which pytest takes apart
+/// or a whole set may be a `ParameterSet`, which pytest takes apart
+///
+/// a value holding a lambda, anywhere in it, is not read. the checker types a lambda's body once,
+/// with the parameter types the statement that holds the lambda gives it, here the mark's call
+/// (see `annotated_lambda_parameter_type`), so the body of `lambda v: v` written in a mark is not
+/// typed as it would be in `x = lambda v: v`, and it is typed by the inference of the test, which
+/// reads these values in turn
 fn passed_value<'db>(
     reader: &Reader<'_, 'db>,
     definition: Definition<'db>,
@@ -374,10 +388,11 @@ fn passed_value<'db>(
     value: &ast::Expr,
     whole_sets: bool,
 ) -> Option<PassedValue<'db>> {
-    if !is_typed_as_written(value) {
+    if any_over_expr(value, ast::Expr::is_lambda_expr) {
         return None;
     }
-    let ty = decorator_expression_type(reader.db, definition, value);
+    let node = value.node_index().load();
+    let ty = binding_value_type(reader.db, definition, node, None);
     let is_param =
         matches!(set, ast::Expr::Call(call) if reader.is_pytest_param(definition, &call.func));
     if whole_sets && !is_param && reader.may_be_parameter_set(definition, value, ty) {
@@ -386,35 +401,59 @@ fn passed_value<'db>(
     Some(PassedValue {
         definition,
         range: value.range(),
+        node,
         ty,
     })
 }
 
-/// whether the checker types `value` as it would were it the value of a binding of its own, so
-/// that its type is the one a parameter it is passed to is given: a literal, a name, an attribute
-/// of such a value, an operation on such values, or a tuple display of them
+/// the type of the expression `value`, an expression of the module of `definition` written in its
+/// scope, as the value of a binding of its own there, `x = value`, or `x: declared = value` where
+/// `declared` is given: the checker's inference of it as a standalone expression, with what the
+/// binding declares as its context, which is the type of what pytest passes
 ///
-/// a mark's arguments are typed by what the mark's call expects of them, which gives a list, set or
-/// dict display, a comprehension, a call or a lambda a type that depends on the call: there `[[]]`
-/// holds a `list[Never]`, where a binding of `[]` holds a `list[Unknown]`
-fn is_typed_as_written(value: &ast::Expr) -> bool {
-    match value {
-        ast::Expr::StringLiteral(_)
-        | ast::Expr::BytesLiteral(_)
-        | ast::Expr::FString(_)
-        | ast::Expr::NumberLiteral(_)
-        | ast::Expr::BooleanLiteral(_)
-        | ast::Expr::NoneLiteral(_)
-        | ast::Expr::EllipsisLiteral(_)
-        | ast::Expr::Name(_) => true,
-        ast::Expr::Attribute(attribute) => is_typed_as_written(&attribute.value),
-        ast::Expr::UnaryOp(unary) => is_typed_as_written(&unary.operand),
-        ast::Expr::BinOp(binary) => {
-            is_typed_as_written(&binary.left) && is_typed_as_written(&binary.right)
-        }
-        ast::Expr::Tuple(tuple) => tuple.elts.iter().all(is_typed_as_written),
-        _ => false,
-    }
+/// the mark's call types its arguments by what its parameters expect of them, which gives a list,
+/// set or dict display, a comprehension or a call a type that depends on the call, so that type is
+/// not the one read. a lambda's body is typed by the statement that holds it whatever its context,
+/// so a value holding one is not read at all (see [`passed_value`])
+///
+/// an empty display, `[]` or `set()`, is a `list[Never]` or `set[Never]` under `sound-types`, as
+/// what a fixture returning `[]` gives is, so a test passed `[[]]` can't `append` to its parameter.
+/// a binding `x = []` is widened by its later uses instead; a parametrized parameter could be
+/// widened the same way, from its uses in the test's body, but nothing does that
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, id, _, _, _, _| Type::divergent(id),
+    cycle_fn = |db: &'db dyn Db, cycle, previous: &Type<'db>, result: Type<'db>, definition: Definition<'db>, _, _| {
+        let env = ProgramEnvironment::from_file(definition.program_file(db));
+        result.cycle_normalized(db, &env, *previous, cycle)
+    },
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn binding_value_type<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    value: NodeIndex,
+    declared: Option<Type<'db>>,
+) -> Type<'db> {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let AnyRootNodeRef::Expr(node) = module.get_by_index(value) else {
+        return Type::unknown();
+    };
+    // the semantic index makes no standalone expression of a value, which is part of the mark's
+    // call, so one is made here, once for each declared type this query is cached for, and only
+    // the type is kept
+    let expression = Expression::new(
+        db,
+        definition.scope(db),
+        AstNodeRef::new(&module, node),
+        None,
+        ExpressionKind::Normal,
+    );
+    infer_expression_type_uncached(
+        db,
+        expression,
+        declared.map_or_else(TypeContext::default, TypeContext::from),
+    )
 }
 
 /// what `parametrize` marks pass a parameter directly

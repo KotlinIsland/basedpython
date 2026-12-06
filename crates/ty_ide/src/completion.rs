@@ -18817,6 +18817,28 @@ raise <CURSOR>
         "#);
     }
 
+    /// a value written as a display or a call is offered with the type a binding of it has
+    #[test]
+    fn fixture_parameter_offers_a_parametrized_display_or_call() {
+        let snapshot = pytest_completions(
+            r#"
+            from decimal import Decimal
+            import pytest
+
+            @pytest.mark.parametrize("rows, amount", [([1], Decimal("1"))])
+            def test_query(<CURSOR>): ...
+            "#,
+        );
+        assert_snapshot!(snapshot, @"
+        amount :: Decimal
+        database :: str
+        monkeypatch :: MonkeyPatch
+        request :: FixtureRequest
+        rows :: list[int]
+        tmp_path :: Path
+        ");
+    }
+
     /// pytest fills no parameter of a function it does not call, nor one with a default, nor the
     /// variadic ones
     #[test]

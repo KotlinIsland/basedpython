@@ -17821,6 +17821,107 @@ def each(fn: (int) -> None) -> None:
         "#);
     }
 
+    /// a value written as a display is typed as a binding of it is, so its parameter is hinted
+    /// with that type
+    #[test]
+    fn a_parametrized_parameter_is_hinted_with_its_displays() {
+        let mut test = pytest_inlay_hint_test(
+            r#"
+            import pytest
+
+            @pytest.mark.parametrize("rows", [[1], {"k": 2.5}])
+            def test_rows(rows): ...
+            "#,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            fixture_parameter_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        import pytest
+
+        @pytest.mark.parametrize("rows", [[1], {"k": 2.5}])
+        def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class list[in out Element](MutableSequence[Element]):
+           |       ^^^^
+        info: Source
+          --> main2.py:LL:22
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                      ^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class int:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:27
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                           ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class dict[in out Key: Hashable, in out Value](MutableMapping[Key, Value]):
+           |       ^^^^
+        info: Source
+          --> main2.py:LL:34
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                                  ^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:39
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                                       ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class int:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:44
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                                            ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class float:
+           |       ^^^^^
+        info: Source
+          --> main2.py:LL:50
+           |
+        LL | def test_rows(rows[: list[int] | dict[str, int | float]]): ...
+           |                                                  ^^^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> test_example.py:1:1
+          |
+        4 | @pytest.mark.parametrize("rows", [[1], {"k": 2.5}])
+          - def test_rows(rows): ...
+        5 + def test_rows(rows: list[int] | dict[str, int | float]): ...
+          |
+        "#);
+    }
+
     /// pytest passes no argument to a parameter with a default, nor to one that can only be
     /// passed by position, so a mark naming either gives it no hint
     #[test]

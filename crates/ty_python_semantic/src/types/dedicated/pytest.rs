@@ -2545,9 +2545,23 @@ fn parametrized_parameter_values<'db>(
 
 /// a value a `parametrize` mark passes a test's parameter, at the expression that writes it
 pub(in crate::types) struct ParametrizedValue<'db> {
-    pub(in crate::types) file: ProgramFile<'db>,
-    pub(in crate::types) range: TextRange,
-    pub(in crate::types) ty: Type<'db>,
+    value: values::PassedValue<'db>,
+}
+
+impl<'db> ParametrizedValue<'db> {
+    /// the module the value is written in
+    pub(in crate::types) fn file(&self, db: &'db dyn Db) -> ProgramFile<'db> {
+        self.value.definition.program_file(db)
+    }
+
+    pub(in crate::types) fn range(&self) -> TextRange {
+        self.value.range
+    }
+
+    /// the value's type as the value of a binding that declares `declared`, `x: declared = value`
+    pub(in crate::types) fn declared_as(&self, db: &'db dyn Db, declared: Type<'db>) -> Type<'db> {
+        values::binding_value_type(db, self.value.definition, self.value.node, Some(declared))
+    }
 }
 
 /// the values the `parametrize` marks of `function`, a test, pass its parameter `name` directly,
@@ -2564,11 +2578,7 @@ pub(in crate::types) fn parametrized_values<'db>(
     Some(
         values
             .iter()
-            .map(|value| ParametrizedValue {
-                file: value.definition.program_file(db),
-                range: value.range,
-                ty: value.ty,
-            })
+            .map(|value| ParametrizedValue { value: *value })
             .collect(),
     )
 }

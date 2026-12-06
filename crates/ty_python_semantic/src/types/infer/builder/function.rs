@@ -1115,14 +1115,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         };
         for value in values {
-            if value.ty.is_dynamic() || value.ty.is_assignable_to(db, env, declared) {
+            // each value is checked as the value of an assignment to the annotation would be,
+            // with the annotation as its context
+            let ty = value.declared_as(db, declared);
+            if ty.is_dynamic() || ty.is_assignable_to(db, env, declared) {
                 continue;
             }
             // a value written in another module, as a mark a variable there holds is, is
             // reported at the parameter
-            let in_file = value.file == self.program_file();
+            let file = value.file(db);
+            let in_file = file == self.program_file();
             let range = if in_file {
-                value.range
+                value.range()
             } else {
                 parameter_range
             };
@@ -1131,7 +1135,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             };
             let mut diagnostic = builder.into_diagnostic(format_args!(
                 "`parametrize` passes `{}` to `{name}`, which is annotated `{}`",
-                value.ty.display(db, env),
+                ty.display(db, env),
                 declared.display(db, env),
             ));
             if in_file {
@@ -1141,7 +1145,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 );
             } else {
                 diagnostic.annotate(
-                    Annotation::secondary(Span::from(value.file.file(db)).with_range(value.range))
+                    Annotation::secondary(Span::from(file.file(db)).with_range(value.range()))
                         .message("value passed here"),
                 );
             }

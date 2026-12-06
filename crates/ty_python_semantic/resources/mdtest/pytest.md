@@ -9301,8 +9301,8 @@ def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named
 ## A parametrized name takes the types of its values
 
 An unannotated parameter a `parametrize` mark passes directly takes the union of the types of the
-values the mark passes it, each typed as written (see below). A row of a mark of several names gives
-each name the value at its position, and `pytest.param` gives its values the same way:
+values the mark passes it, each typed as a binding's value (see below). A row of a mark of several
+names gives each name the value at its position, and `pytest.param` gives its values the same way:
 
 ```toml
 [environment]
@@ -9450,10 +9450,10 @@ class TestMarked:
         reveal_type(b)  # revealed: None
 ```
 
-A name is typed only where every value pytest may pass it is read. Values built by code, a mark a
-variable holds, whose lists may be changed through it, and a mark given no values, which pytest
-skips, leave the parameter as it was. So does an `indirect` that is not known, which may pass the
-name to the fixture instead:
+A name is typed only where every value pytest may pass it is read. Value sets built by code rather
+than written out as a display, a mark a variable holds, whose lists may be changed through it, and a
+mark given no values, which pytest skips, leave the parameter as it was. So does an `indirect` that
+is not known, which may pass the name to the fixture instead:
 
 `test_unread.py`:
 
@@ -9558,7 +9558,7 @@ def test_based(x, y) -> None:
 
 A value of a type the parameter's annotation does not accept is reported where it is written. A
 value of a gradual type is not checked, and neither are the values of a name whose values are not
-all typed as written:
+all read:
 
 ```toml
 [environment]
@@ -9666,6 +9666,78 @@ def test_row(x: int, y: str) -> None: ...
 def test_accepted(x: int | None) -> None: ...  # ok
 @pytest.mark.parametrize("x", [1, "a"])
 def test_generic(x: T) -> None: ...  # ok
+```
+
+Each value is checked as the value of an assignment to the annotation is, `x: list[float] = [1]`,
+with the annotation as its context, so a display or a call the annotation accepts is not reported:
+
+`test_context.py`:
+
+```py
+from typing import Generic, TypedDict, TypeVar
+import pytest
+
+T = TypeVar("T")
+
+class Movie(TypedDict):
+    name: str
+    year: int
+
+class Box(Generic[T]):
+    def __init__(self, value: T) -> None: ...
+
+@pytest.mark.parametrize("x", [[1, 2], []])
+def test_list(x: list[float]) -> None: ...  # ok
+@pytest.mark.parametrize("m", [{"name": "a", "year": 1}])
+def test_typeddict(m: Movie) -> None: ...  # ok
+@pytest.mark.parametrize("b", [Box(1)])
+def test_box(b: Box[float]) -> None: ...  # ok
+
+# error: [invalid-fixture-type] "`parametrize` passes `list[str]` to `x`, which is annotated `list[int | float]`"
+@pytest.mark.parametrize("x", [[1], ["s"]])
+def test_wrong_list(x: list[float]) -> None: ...
+
+# error: [invalid-fixture-type] "`parametrize` passes `dict[str, str]` to `m`, which is annotated `Movie`"
+@pytest.mark.parametrize("m", [{"name": "a"}])
+def test_missing_key(m: Movie) -> None: ...
+
+# error: [invalid-fixture-type] "`parametrize` passes `Box[str]` to `b`, which is annotated `Box[int | float]`"
+@pytest.mark.parametrize("b", [Box("s")])
+def test_wrong_box(b: Box[float]) -> None: ...
+```
+
+A value holding a lambda is not read (see below), so it is not checked either, where an assignment
+of it is:
+
+`test_unchecked_lambda.py`:
+
+```py
+from typing import Callable
+import pytest
+
+# error: [invalid-assignment]
+f: Callable[[int], str] = lambda v: v
+
+@pytest.mark.parametrize("g", [lambda v: v])
+def test_lambda(g: Callable[[int], str]) -> None: ...  # ok
+```
+
+A `.by` module's `float` holds no `int`, so there `[1]` is reported as its assignment is:
+
+`test_context_based.by`:
+
+```by
+import pytest
+
+@pytest.mark.parametrize("x", [[1.5, 2.5]])
+def test_list(x: list[float]) -> None: ...  # ok
+
+# error: [invalid-assignment]
+ints: list[float] = [1]
+
+# error: [invalid-fixture-type] "`parametrize` passes `list[int]` to `x`, which is annotated `list[float]`"
+@pytest.mark.parametrize("x", [[1]])
+def test_wrong_list(x: list[float]) -> None: ...
 ```
 
 Each value is reported with the parameter it is passed to:
@@ -9916,13 +9988,13 @@ def base(base, request):
 def test_base(base) -> None: ...
 ```
 
-## A parametrized value is typed as written
+## A parametrized value is typed as a binding's value
 
-A mark's arguments are typed by what the mark's call expects of them, so a value whose type depends
-on its context, as a list, set or dict display's, a comprehension's, a call's or a lambda's does, is
-not typed as it would be as a binding's value. Such a value leaves its name untyped, and is not
-checked against an annotation. A literal, a name, an attribute, an operation on such values and a
-tuple display of them are typed as written:
+Each value is typed as it would be as the value of a binding of its own written where the mark is,
+`x = value`, rather than by what the mark's call expects of it, so the parameter takes the type of
+what pytest passes it. A list, set or dict display, a comprehension and a call are typed this way
+too. These examples run without `sound-types`, which types an empty display otherwise (see the next
+section):
 
 ```toml
 [environment]
@@ -10009,46 +10081,223 @@ def fixture(
 def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
 ```
 
-`test_context.py`:
+`test_displays.py`:
 
 ```py
-from typing import Callable, TypedDict
 import pytest
 
-class Movie(TypedDict):
-    name: str
-    year: int
-
-def make() -> list[int]:
-    return [1]
+empty = []
 
 @pytest.mark.parametrize("t", [[]])
 def test_empty_list(t) -> None:
-    reveal_type(t)  # revealed: t@test_empty_list
+    reveal_type(empty)  # revealed: list[Unknown]
+    reveal_type(t)  # revealed: list[Unknown]
     t.append(1)  # ok
 
 @pytest.mark.parametrize("d", [{}])
 def test_empty_dict(d) -> None:
-    reveal_type(d)  # revealed: d@test_empty_dict
+    reveal_type(d)  # revealed: dict[Unknown, Unknown]
 
-@pytest.mark.parametrize("c", [make()])
-def test_called(c) -> None:
-    reveal_type(c)  # revealed: c@test_called
+floats = [3.5]
 
-@pytest.mark.parametrize("x, y", [([1, 2], "a")])
-def test_row(x, y) -> None:
-    reveal_type(x)  # revealed: x@test_row
-    reveal_type(y)  # revealed: Literal["a"]
+@pytest.mark.parametrize("x", [[1, 2], [3.5]])
+def test_list(x) -> None:
+    reveal_type(floats)  # revealed: list[int | float]
+    reveal_type(x)  # revealed: list[int] | list[int | float]
 
-@pytest.mark.parametrize("x", [[1, 2]])
-def test_list(x: list[float]) -> None: ...  # ok
-@pytest.mark.parametrize("m", [{"name": "a", "year": 1}])
-def test_typeddict(m: Movie) -> None: ...  # ok
-@pytest.mark.parametrize("f", [lambda v: v + 1])
-def test_callable(f: Callable[[int], int]) -> None: ...  # ok
+@pytest.mark.parametrize("s", [{1, 2}])
+def test_set(s) -> None:
+    reveal_type(s)  # revealed: set[int]
+
+@pytest.mark.parametrize("m", [{"k": 1}])
+def test_dict(m) -> None:
+    reveal_type(m)  # revealed: dict[str, int]
+
+@pytest.mark.parametrize("n", [{"k": [1, (2, "b")]}])
+def test_nested(n) -> None:
+    reveal_type(n)  # revealed: dict[str, list[int | tuple[int, str]]]
+
 @pytest.mark.parametrize("p", [(1, "a")])
 def test_tuple(p) -> None:
     reveal_type(p)  # revealed: tuple[Literal[1], Literal["a"]]
+```
+
+A call is typed by what it returns, a constructor's by the instance it makes:
+
+`test_calls.py`:
+
+```py
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+import pytest
+
+class Color(Enum):
+    RED = "red"
+
+def make() -> list[int]:
+    return [1]
+
+@pytest.mark.parametrize("c", [make()])
+def test_called(c) -> None:
+    reveal_type(c)  # revealed: list[int]
+
+@pytest.mark.parametrize("v", [Decimal("1"), Path("a")])
+def test_constructed(v) -> None:
+    reveal_type(v)  # revealed: Decimal | Path
+
+@pytest.mark.parametrize("e", [Color("red")])
+def test_enum(e) -> None:
+    reveal_type(e)  # revealed: Color
+
+@pytest.mark.parametrize("x", [pytest.param([1], id="one")])
+def test_param(x) -> None:
+    reveal_type(x)  # revealed: list[int]
+```
+
+An overloaded function is typed by the overload its arguments choose:
+
+`test_overload.py`:
+
+```py
+from typing import overload
+import pytest
+
+@overload
+def convert(x: int) -> int: ...
+@overload
+def convert(x: str) -> str: ...
+def convert(x: int | str) -> int | str:
+    return x
+
+@pytest.mark.parametrize("c", [convert("a")])
+def test_overload(c) -> None:
+    reveal_type(c)  # revealed: str
+```
+
+A comprehension is typed as a binding of it is:
+
+`test_built.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [[n for n in range(3)], {n: str(n) for n in range(3)}])
+def test_comprehension(x) -> None:
+    reveal_type(x)  # revealed: list[int] | dict[int, str]
+```
+
+A name an assignment expression binds in a row holds its value for the rest of the row:
+
+`test_walrus.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x, y", [((w := [1]), w)])
+def test_walrus(x, y) -> None:
+    reveal_type(x)  # revealed: list[int]
+    reveal_type(y)  # revealed: list[int]
+```
+
+A mark of a class body is read the same way:
+
+`test_class_body.py`:
+
+```py
+import pytest
+
+class TestBody:
+    pytestmark = [pytest.mark.parametrize("c", [{"k": b"v"}])]
+
+    @pytest.mark.parametrize("m", [[True]])
+    def test_method(self, c, m) -> None:
+        reveal_type(c)  # revealed: dict[str, bytes]
+        reveal_type(m)  # revealed: list[bool]
+```
+
+A value holding a lambda, anywhere in it, is not read. The checker types a lambda's body once, with
+the parameter types the statement that holds it gives it, so the body of a lambda written in a mark
+is typed by the mark's call rather than as it would be in `x = lambda v: v`. A lambda a binding of
+its own holds is typed by that binding:
+
+`test_lambda.py`:
+
+```py
+import pytest
+
+f = lambda v: v + 1
+
+@pytest.mark.parametrize("g", [lambda v: v + 1])
+def test_lambda(g) -> None:
+    reveal_type(g)  # revealed: g@test_lambda
+
+@pytest.mark.parametrize("g", [lambda v=1: v])
+def test_default(g) -> None:
+    reveal_type(g)  # revealed: g@test_default
+
+@pytest.mark.parametrize("g", [[lambda: 1], list(map(lambda v: v, [1])), (1, lambda: 2)])
+def test_nested(g) -> None:
+    reveal_type(g)  # revealed: g@test_nested
+
+@pytest.mark.parametrize("g", [f])
+def test_bound(g) -> None:
+    reveal_type(g)  # revealed: (v) -> Unknown
+```
+
+A row mixes values of every kind, each name taking the values at its position:
+
+`test_rows.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        (2, 4),
+        ("x", None),
+        (1.5, [1]),
+    ],
+)
+def test_ids(a, b) -> None:
+    reveal_type(a)  # revealed: Literal[2, "x"] | float
+    reveal_type(b)  # revealed: Literal[4] | None | list[int]
+
+@pytest.mark.parametrize("b", [4, None, [1]])
+def test_one(b) -> None:
+    reveal_type(b)  # revealed: Literal[4] | None | list[int]
+```
+
+A `.by` test module is read the same way:
+
+`test_displays_based.by`:
+
+```by
+import pytest
+
+@pytest.mark.parametrize("x, y", [([1], {"k": 2.5}), ([], {})])
+def test_based(x, y) -> None:
+    reveal_type(x)  # revealed: list[int] | list[Unknown]
+    reveal_type(y)  # revealed: dict[str, float] | dict[Unknown, Unknown]
+```
+
+The fixture a name is passed to indirectly still gives the test its value, and holds what the mark
+passes as `request.param`, typed the same way:
+
+`test_indirect.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[{"k": 1}])
+def config(request):
+    reveal_type(request.param)  # revealed: dict[str, int] | list[str]
+    return len(request.param)
+
+@pytest.mark.parametrize("config", [["a"]], indirect=True)
+def test_config(config) -> None:
+    reveal_type(config)  # revealed: int
 ```
 
 A parameter pytest passes no argument, one with a default, which pytest refuses to parametrize, or
@@ -10074,6 +10323,122 @@ def test_positional_only(only, /) -> None:
 @pytest.mark.parametrize("request", [1])
 def test_request(request) -> None:
     reveal_type(request)  # revealed: request@test_request
+```
+
+## An empty display holds nothing under `sound-types`
+
+Under `sound-types`, which the default `strict` preset turns on, a display or a constructor call
+that holds nothing leaves its element type unsolved as `Never`, as it does outside a binding whose
+later uses widen it, and as a fixture returning `[]` is typed. A parameter it is passed to is typed
+the same way:
+
+```toml
+[environment]
+python = "/.venv"
+
+[analysis]
+sound-types = true
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_empty.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def made():
+    return []
+
+@pytest.mark.parametrize("t", [[], set()])
+def test_empty(t, made) -> None:
+    reveal_type(made)  # revealed: list[Never]
+    reveal_type(t)  # revealed: list[Never] | set[Never]
+
+@pytest.mark.parametrize("t", [[], [1]])
+def test_empty_and_not(t) -> None:
+    reveal_type(t)  # revealed: list[Never] | list[int]
+    # error: [invalid-argument-type]
+    t.append(1)
 ```
 
 ## What may change what a test is passed

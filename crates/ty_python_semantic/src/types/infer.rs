@@ -844,6 +844,32 @@ fn infer_expression_type_impl<'db>(db: &'db dyn Db, input: InferExpression<'db>)
     inference.expression_type(expression.node_ref(db))
 }
 
+/// [`infer_expression_type`] for a caller that caches the type itself: the inference of the
+/// expression's sub-expressions is dropped rather than kept by a query of its own
+pub(crate) fn infer_expression_type_uncached<'db>(
+    db: &'db dyn Db,
+    expression: Expression<'db>,
+    tcx: TypeContext<'db>,
+) -> Type<'db> {
+    let program_file = expression.program_file(db);
+    let python_file = program_file.python_file(db);
+    let module = parsed_module(db, python_file).load(db);
+    let index = semantic_index(db, program_file);
+    let env = ProgramEnvironment::from_file(program_file);
+
+    TypeInferenceBuilder::new(
+        db,
+        &env,
+        InferenceRegion::Expression(expression, tcx),
+        python_file.file(db),
+        program_file,
+        index,
+        &module,
+    )
+    .finish_expression()
+    .expression_type(expression.node_ref(db))
+}
+
 /// Infer all types for a [`Statement`].
 ///
 /// This is useful when you want to infer a sub-expression with its natural type context, as
