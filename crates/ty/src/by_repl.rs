@@ -31,6 +31,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use by_stage::emit::CheckGate;
 use by_stage::project::Rebuilder;
 use by_stage::run_module::Entry;
 use by_stage::session::{Refusal, Session, input_status};
@@ -104,6 +105,7 @@ pub(crate) fn cmd_repl(
         flags.python,
         false,
         RunTarget::Session(flags.module),
+        CheckGate::AllErrors,
     )? {
         Ok(run) => run,
         Err(status) => return Ok(status),

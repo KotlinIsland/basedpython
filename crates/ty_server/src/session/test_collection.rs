@@ -2,9 +2,11 @@
 //! `requests::test_items`
 //!
 //! a collection is a `by collect-tests` of the `by` this server is, run on a thread of its own in
-//! the project's root: it stages the project as `by run` does and has pytest collect it, so what is
-//! collected is what pytest collects, its configuration, plugins and hooks included. it runs the
-//! project's code, so none is ever run for a workspace the client does not trust
+//! the project's root: it stages the project as `by run` does, but for what `by check` reports, and
+//! has pytest collect it, so what is collected is what pytest collects, its configuration, plugins
+//! and hooks included. it runs the project's code, so none is ever run for a workspace the client
+//! does not trust. what it writes is kept, the start and the end of it, for each project, for
+//! `by/testCollectionOutput`
 //!
 //! a collection runs when the projects are set up, and again once a module of the project, a
 //! pytest configuration file or a file collected from changes on disk to hold other text than
@@ -20,13 +22,13 @@
 //! a request never waits for one: it answers from the last collection, and says one is coming.
 //! the client is told once it has come, through the main loop, after the answer that said so
 
+mod output;
 mod process_tree;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash as _, Hasher as _};
-use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::{ChildStderr, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,8 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::Deserialize;
 use ty_project::watch::{ChangeEvent, CreatedKind};
 
+use self::output::Capture;
+pub(crate) use self::output::Output;
 use self::process_tree::ProcessTree;
 use crate::server::{Action, Event, MainLoopSender};
 use crate::session::TestCollection;
@@ -43,9 +47,6 @@ use crate::session::client::Client;
 
 /// how long a collection waits after the last change that asked for it
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
-
-/// how much of what a collection writes on standard error is kept, for the log
-const STDERR_LIMIT: usize = 64 * 1024;
 
 /// `by/testItemsChanged`: the answer to `by/testItems` changed, for the file `uri`, or for the
 /// whole project when there is none
@@ -162,6 +163,8 @@ impl KnownFile {
 struct ProjectCollection {
     /// what the last collection found, `None` before the first has finished
     result: Option<Arc<Collected>>,
+    /// how the last collection ran and what it wrote, `None` before the first has finished
+    run: Option<Arc<CollectionRun>>,
     /// every file it collected from, and every directory above one
     collected_paths: FxHashSet<SystemPathBuf>,
     running: Option<Running>,
@@ -323,6 +326,36 @@ pub(crate) struct CollectionError {
     pub(crate) summary: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) path: Option<SystemPathBuf>,
+}
+
+/// how a collection ran and what it wrote, as far as it is known: a collection that could not be
+/// started has no exit code, and one that was never started no command either
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CollectionRun {
+    /// the command it ran, as its arguments, the program first
+    pub(crate) command: Option<Vec<String>>,
+    /// the directory it ran in
+    pub(crate) cwd: SystemPathBuf,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) started_at: Option<jiff::Timestamp>,
+    /// what it wrote, `by`'s own staging output and pytest's standard output and error in the
+    /// order they were written, or why it could not be started
+    pub(crate) output: Output,
+}
+
+impl CollectionRun {
+    /// a collection that never ran a command, for `reason`
+    pub(crate) fn not_run(cwd: SystemPathBuf, reason: &str) -> CollectionRun {
+        CollectionRun {
+            command: None,
+            cwd,
+            exit_code: None,
+            duration: None,
+            started_at: None,
+            output: Output::of(&format!("{reason}\n")),
+        }
+    }
 }
 
 /// what a request answers from: the last collection of a project, and whether another is coming
@@ -817,12 +850,22 @@ impl TestCollections {
     /// records that `starting` cannot be run, for `reason`, as a collection that found so
     pub(crate) fn unavailable(&self, starting: &Starting, reason: String, client: &Client) {
         let sender = client.main_loop_sender();
+        let run = CollectionRun::not_run(starting.key.clone(), &reason);
         self.finish(
             &starting.key,
             starting.generation,
-            Collected::Unavailable(reason),
+            (Collected::Unavailable(reason), run),
             &sender,
         );
+    }
+
+    /// how the last collection of the project registered under `key` to have finished ran,
+    /// `None` before any has
+    pub(crate) fn run(&self, key: &SystemPath) -> Option<Arc<CollectionRun>> {
+        self.state()
+            .projects
+            .get(key)
+            .and_then(|project| project.run.clone())
     }
 
     /// runs `starting` as `launch` says, on a thread of its own
@@ -841,22 +884,33 @@ impl TestCollections {
                 }
             });
         if let Err(error) = spawned {
+            let reason = format!("the collection could not be started: {error}");
+            let run = CollectionRun::not_run(key.clone(), &reason);
             self.finish(
                 &key,
                 generation,
-                Collected::Unavailable(format!("the collection could not be started: {error}")),
+                (Collected::Unavailable(reason), run),
                 &sender,
             );
         }
     }
 
     /// runs the collection `generation` of the project registered under `key`, and reads what it
-    /// found
-    fn collect(&self, key: &SystemPath, generation: u64, launch: &Launch) -> Collected {
+    /// found, with how it ran
+    fn collect(
+        &self,
+        key: &SystemPath,
+        generation: u64,
+        launch: &Launch,
+    ) -> (Collected, CollectionRun) {
+        let not_run = |reason: String| {
+            let run = CollectionRun::not_run(launch.root.clone(), &reason);
+            (Collected::Unavailable(reason), run)
+        };
         let scratch = match tempfile::Builder::new().prefix("by-collect-").tempdir() {
             Ok(scratch) => scratch,
             Err(error) => {
-                return Collected::Unavailable(format!(
+                return not_run(format!(
                     "could not make a directory for the collection to write in: {error}"
                 ));
             }
@@ -871,21 +925,54 @@ impl TestCollections {
         if let Some(python) = &launch.python {
             command.arg("--python").arg(python.as_std_path());
         }
+        let argv: Vec<String> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        let mut run = CollectionRun {
+            command: Some(argv),
+            cwd: launch.root.clone(),
+            exit_code: None,
+            duration: None,
+            started_at: None,
+            output: Output::default(),
+        };
+        // one pipe for both, so that what is read of it is in the order it was written
+        let (reader, writer) = match std::io::pipe().and_then(|(reader, writer)| {
+            let stdout = writer.try_clone()?;
+            Ok((reader, (stdout, writer)))
+        }) {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                let reason =
+                    format!("could not make a pipe for the collection to write in: {error}");
+                run.output = Output::of(&format!("{reason}\n"));
+                return (Collected::Unavailable(reason), run);
+            }
+        };
         command
             .current_dir(launch.root.as_std_path())
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stdout(writer.0)
+            .stderr(writer.1);
+        run.started_at = Some(jiff::Timestamp::now());
         let started = Instant::now();
-        let (mut child, processes) = match ProcessTree::spawn(&mut command) {
+        let spawned = ProcessTree::spawn(&mut command);
+        // the command holds the pipe's ends it was given until it is dropped, and the pipe is read
+        // to its end once the processes holding the rest of them have ended
+        drop(command);
+        let (mut child, processes) = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
-                return Collected::Unavailable(format!(
+                let reason = format!(
                     "`{}` could not be run to collect the tests: {error}",
                     launch.by.display()
-                ));
+                );
+                run.output = Output::of(&format!("{reason}\n"));
+                return (Collected::Unavailable(reason), run);
             }
         };
+        let capture = Capture::start(reader);
         let processes = Arc::new(processes);
         // held until it has finished: closing it, as the server's ending does, ends it
         let stdin = child.stdin.take();
@@ -902,36 +989,41 @@ impl TestCollections {
                 None => processes.kill(),
             }
         }
-        let stderr = child.stderr.take().map(capture);
         let status = processes.wait(&mut child);
+        run.duration = Some(started.elapsed());
         drop(stdin);
-        let written = stderr.map(|stderr| {
-            let captured = stderr.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8_lossy(&captured).into_owned()
-        });
+        run.output = capture.finish();
+        run.exit_code = status
+            .as_ref()
+            .ok()
+            .and_then(std::process::ExitStatus::code);
         tracing::debug!(
             "Collected the tests of `{}` in {:?}: {status:?}\n{}",
             launch.root,
             started.elapsed(),
-            written.as_deref().unwrap_or_default().trim_end()
+            run.output.text().0.trim_end()
         );
         let text = match std::fs::read_to_string(&out) {
             Ok(text) => text,
             Err(error) => {
                 let status = status.map_or_else(|error| error.to_string(), |s| s.to_string());
-                return Collected::Unavailable(format!(
-                    "`by collect-tests` ended with {status} without saying what it collected \
-                     ({error})"
-                ));
+                return (
+                    Collected::Unavailable(format!(
+                        "`by collect-tests` ended with {status} without saying what it collected \
+                         ({error})"
+                    )),
+                    run,
+                );
             }
         };
         let place = Place::new(&launch.root);
-        match serde_json::from_str::<Written>(&text) {
+        let collected = match serde_json::from_str::<Written>(&text) {
             Ok(written) => written.into_collected(&|path| place.of(path)),
             Err(error) => Collected::Unavailable(format!(
                 "what `by collect-tests` wrote could not be read: {error}"
             )),
-        }
+        };
+        (collected, run)
     }
 
     /// keeps what the collection `generation` of the project registered under `key` found, unless
@@ -941,7 +1033,7 @@ impl TestCollections {
         &self,
         key: &SystemPath,
         generation: u64,
-        collected: Collected,
+        (collected, run): (Collected, CollectionRun),
         sender: &MainLoopSender,
     ) {
         let mut state = self.state();
@@ -965,6 +1057,7 @@ impl TestCollections {
         project.settled = generation;
         project.collected_paths = collected_paths(&collected);
         project.result = Some(Arc::new(collected));
+        project.run = Some(Arc::new(run));
         drop(state);
         // a request owed the news may have been of any file, or of the whole project
         let uri = match change {
@@ -1006,30 +1099,6 @@ impl<'a> Place<'a> {
             None => path.to_path_buf(),
         }
     }
-}
-
-/// reads what a collection writes on standard error, on a thread of its own, keeping the first
-/// [`STDERR_LIMIT`] bytes: a process the collection started may hold it open after the collection
-/// has finished, which nothing waits for
-fn capture(mut pipe: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let spawned = std::thread::Builder::new()
-        .name("by:collect-stderr".to_owned())
-        .spawn({
-            let captured = captured.clone();
-            move || {
-                let mut buffer = [0u8; 8192];
-                while let Ok(read @ 1..) = pipe.read(&mut buffer) {
-                    let mut captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
-                    let room = STDERR_LIMIT.saturating_sub(captured.len());
-                    captured.extend_from_slice(&buffer[..read.min(room)]);
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::debug!("Could not read what the test collection writes: {error}");
-    }
-    captured
 }
 
 /// how `collected` differs from `previous`
@@ -1279,8 +1348,16 @@ mod tests {
 
     #[cfg(unix)]
     use super::Place;
-    use super::{Collected, Found, TestCollections, Written, collected_paths, is_python_source};
+    use super::{
+        Collected, CollectionRun, Found, TestCollections, Written, collected_paths,
+        is_python_source,
+    };
     use crate::server::{Action, Event};
+
+    /// how a collection a test finishes ran, which these tests say nothing of
+    fn ran(key: &SystemPath) -> CollectionRun {
+        CollectionRun::not_run(key.to_path_buf(), "")
+    }
 
     /// a project in a directory of its own, whose last collection collected `tests/test_a.py` and
     /// `tests/data.yaml`, with the files a test changes beside them
@@ -1517,7 +1594,7 @@ mod tests {
             let [starting] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
                 panic!("one collection is due");
             };
-            collections.finish(key, starting.generation, collected, &sender);
+            collections.finish(key, starting.generation, (collected, ran(key)), &sender);
         };
         run(found(&["test_b"]));
         told();
@@ -1534,7 +1611,12 @@ mod tests {
         };
         let coming = collections.view(key).coming.expect("one is coming");
         assert!(!collections.answered_coming(key, coming));
-        collections.finish(key, starting.generation, found(&["test_b"]), &sender);
+        collections.finish(
+            key,
+            starting.generation,
+            (found(&["test_b"]), ran(key)),
+            &sender,
+        );
         assert_eq!(told(), [None]);
 
         // cancelled while owed
@@ -1569,7 +1651,7 @@ mod tests {
         };
         let coming = collections.view(key).coming.expect("one is coming");
         assert!(!collections.answered_coming(key, coming));
-        collections.finish(key, first.generation, found(), &sender);
+        collections.finish(key, first.generation, (found(), ran(key)), &sender);
         assert_eq!(told(), 1);
         assert_eq!(collections.view(key).coming, None);
 
@@ -1579,7 +1661,7 @@ mod tests {
             panic!("one collection is due");
         };
         let coming = collections.view(key).coming.expect("one is coming");
-        collections.finish(key, second.generation, found(), &sender);
+        collections.finish(key, second.generation, (found(), ran(key)), &sender);
         assert_eq!(told(), 0);
         assert!(collections.answered_coming(key, coming));
 
@@ -1592,12 +1674,12 @@ mod tests {
         collections.schedule(key, Instant::now());
         let coming = collections.view(key).coming.expect("one is coming");
         assert!(!collections.answered_coming(key, coming));
-        collections.finish(key, third.generation, found(), &sender);
+        collections.finish(key, third.generation, (found(), ran(key)), &sender);
         assert_eq!(told(), 0);
         let [fourth] = &collections.take_due(Instant::now(), &|_, _| false)[..] else {
             panic!("one collection is due");
         };
-        collections.finish(key, fourth.generation, found(), &sender);
+        collections.finish(key, fourth.generation, (found(), ran(key)), &sender);
         assert_eq!(told(), 1);
 
         // the project removed while its collection runs, and added again
@@ -1614,11 +1696,11 @@ mod tests {
         collections.finish(
             key,
             removed.generation,
-            Collected::Unavailable("gone".to_owned()),
+            (Collected::Unavailable("gone".to_owned()), ran(key)),
             &sender,
         );
         assert_eq!(collections.view(key).result, None);
-        collections.finish(key, added.generation, found(), &sender);
+        collections.finish(key, added.generation, (found(), ran(key)), &sender);
         assert_eq!(collections.view(key).result.as_deref(), Some(&found()));
     }
 

@@ -1262,7 +1262,8 @@ const CASE: &str = "case";
 const ERROR: &str = "error";
 const PYTEST: &str = "pytest";
 /// why the tests of a workspace the client does not trust are read from the text
-const UNTRUSTED: &str = "the workspace is not trusted, and collecting its tests would run its code";
+pub(super) const UNTRUSTED: &str =
+    "the workspace is not trusted, and collecting its tests would run its code";
 const STATIC: &str = "static";
 
 #[cfg(test)]

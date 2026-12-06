@@ -179,6 +179,9 @@ pub(super) fn request(req: server::Request) -> Task {
         requests::TestItemsHandler::METHOD => {
             background_request_task::<requests::TestItemsHandler>(req, BackgroundSchedule::Worker)
         }
+        requests::TestCollectionOutputHandler::METHOD => background_request_task::<
+            requests::TestCollectionOutputHandler,
+        >(req, BackgroundSchedule::Worker),
         requests::RunModulesHandler::METHOD => {
             background_request_task::<requests::RunModulesHandler>(req, BackgroundSchedule::Worker)
         }

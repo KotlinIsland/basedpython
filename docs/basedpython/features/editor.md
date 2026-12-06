@@ -2427,6 +2427,18 @@ text by the server, which runs nothing. a file is one or the other, never both:
     }
     ```
 
+- a `.by` module that cannot be read, parsed or transpiled is collected as pytest collects a
+    `.py` python cannot compile, and the rest of the project with it: importing it raises the
+    error python raises for such a module, at its place in the `.by`, the parser's for one that
+    does not parse, as `SyntaxError: Expected a parameter or the end of the parameter list`, a
+    `SyntaxError` worded as by says why for one by refused to transpile, and what reading it
+    raises for one that cannot be read. so a test module that is one, or that imports one as it
+    is imported, is an error of its file, at the line it failed at, a `conftest.by` that is one
+    stops pytest before it collects anything, and the test modules of a package whose
+    `__init__.by` is one fail to import. a module that imports one only where a test runs is
+    collected, and one pytest does not import, as one outside its `testpaths`, is in no file of
+    the answer, though `by check` reports it
+
 - an error's `summary` is what it was in one line, for a client to show where the whole
     `message` does not fit. it is what pytest's short test summary shows of the report after
     `ERROR <file> -`, and for a module that fails to import or to compile, of which that summary
@@ -2461,20 +2473,71 @@ text by the server, which runs nothing. a file is one or the other, never both:
     [what runs a file's tests](#what-runs-a-files-tests))
 
 when pytest cannot collect, the tests of every file are read from the text, and the answer says
-why as `collectionUnavailable`: the interpreter cannot import pytest, its pytest is older than
-8.0, a `.by` module of the project has an error `by check` reports, or pytest stopped before it
-collected anything, as an option it does not take, a `conftest` that fails to import, or a
-plugin's `pytest_configure` that raises or calls `pytest.exit` stops it, which it says with
-pytest's error first, without what pytest writes before it, as
+why as `collectionUnavailable`: the interpreter cannot be found or cannot import pytest, its
+pytest is older than 8.0, or pytest stopped before it collected anything, as an option it does not
+take, a `conftest` that fails to import, or a plugin's `pytest_configure` that raises or calls
+`pytest.exit` stops it, which it says with pytest's error first, without what pytest writes
+before it, as
 `pytest stopped before it collected anything: unrecognized arguments: --no-such-option`,
 followed by the configuration file and root directory pytest names. when pytest collects nothing
 as it is asked to, as `--markers` has it, the answer says so, with the exit code it ended with
 
-the collection checks the project as `by run` does: `by run` runs nothing of a project one of
-whose `.by` modules does not check, while an error in a `.py` module stops neither the run nor
-the collection. collecting imports every test module and `conftest`, which runs the project's code,
-so in a workspace the client does not trust (`untrustedWorkspace`) nothing is ever collected, and
-the answer says so the same way
+an error `by check` reports stops no collection, in a `.by` module or a `.py` one, though `by run`
+runs nothing of a project one of whose `.by` modules does not check, and a `.by` module that
+cannot be transpiled is collected as one python cannot compile. collecting imports every test
+module and `conftest`, which runs the project's code, so in a workspace the client does not trust
+(`untrustedWorkspace`) nothing is ever collected, and the answer says so the same way
+
+### what the collection wrote
+
+`by/testCollectionOutput` answers what the last collection of a project to have finished wrote
+and how it ran, whatever it found, for a client to show beside an error or a
+`collectionUnavailable`. its `uri`, a file or a directory of the project, as `by/testItems` is
+given a file, names the project whose root is the closest above it:
+
+```json
+{"uri": "file:///p/tests/test_calc.by"}
+```
+
+without it, or with no parameters at all, the answer is of the first project by its root, the one
+project of a workspace of one folder, and for a `uri` no project holds it is `null`:
+
+```json
+{
+  "command": ["/p/.venv/bin/by", "collect-tests", "--out", "/tmp/by-collect-x1/collected.json", "--until-stdin-closes", "--python", "/p/.venv"],
+  "cwd": "/p",
+  "exitCode": 0,
+  "durationMs": 1234,
+  "startedAt": "2026-12-06T10:15:30.123Z",
+  "output": "tests/test_calc.by::test_add\n\n==================================== ERRORS ====================================\n...",
+  "cut": false
+}
+```
+
+- `command` is the command line the server ran, in `cwd`, the project's root, as its arguments,
+    the program first. the file after `--out` is a temporary file of the server's, removed once it
+    is read, and `--until-stdin-closes` has the collection end with the server, so it runs again by
+    hand with a path of one's own after `--out` and without `--until-stdin-closes`. the server
+    gives `--python` only for an environment the editor chose, and without it the interpreter is
+    the one `by run` finds, from the project and the environment variables the server was started
+    with. it collects as `pytest --collect-only -q --maxfail=0` in the project staged as `by run`
+    stages it, with pytest's cache in a directory of its own
+- `output` is everything the collection wrote, in the order it was written: by's own output as it
+    staged the project, as `by check` writes what it reports, then what pytest and the project's
+    code wrote on standard output and error, where pytest captures none of it, and pytest's report
+    of what it collected, the errors among it, as a run of pytest ends with it. of more than
+    256 KiB, the first 16 KiB and the last 240 KiB are kept, with one line between them,
+    `… 123 bytes cut …`, and `cut` is `true`. neither part splits a character
+- `exitCode` is the exit status of `by collect-tests`: `0` whenever it wrote what pytest
+    collected, errors among it, or why the tests cannot be collected, which `by/testItems` tells,
+    and another only where `by` itself failed. `durationMs` is how long it ran, and `startedAt`
+    when it started, in RFC 3339
+- a collection that could not be started has `output` saying why, and no `exitCode`,
+    `durationMs` or `startedAt`. in a workspace the client does not trust, while the tests are to be
+    pytest's, the answer is the one `collectionUnavailable` gives, with no `command` either
+
+the answer is `null` before any collection of the project has finished, and is never part of
+`by/testItems`
 
 the client setting `testCollection` chooses where the tests are from: `"pytest"`, the default,
 or `"static"`, which collects nothing. a request's own `testCollection` comes before the setting,

@@ -26,6 +26,7 @@ use ruff_db::files::File;
 use ruff_db::panic::PanicActivity;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
+use ruff_text_size::TextRange;
 use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::options::{FloatLiteralLowering, Options};
 use ty_project::parallel::ParallelIteratorExt;
@@ -87,6 +88,17 @@ pub struct Emitted {
     pub diagnostics: Vec<Diagnostic>,
     /// whether the gate stopped the transpile before anything was emitted
     pub blocked: bool,
+    /// each module that was not emitted, as it could not be read, parsed or transpiled, in the
+    /// order of the handles. a gate that stops at the first failure has at most that one
+    pub not_emitted: Vec<NotEmitted>,
+}
+
+/// a module [`check_and_transpile`] did not emit, as its source could not be read or parsed, or
+/// its transpile failed or panicked, with what importing it raises
+pub struct NotEmitted {
+    pub by_path: PathBuf,
+    pub file: File,
+    pub uncompilable: Uncompilable,
 }
 
 /// how and where a build turns its sources into python: one value, because it
@@ -169,17 +181,26 @@ pub fn check_and_transpile(
             ok: false,
             diagnostics: all_diagnostics,
             blocked: true,
+            not_emitted: Vec::new(),
         });
     }
 
     let mut ok = unusable.is_empty();
+    let mut not_emitted: Vec<NotEmitted> = unusable
+        .iter()
+        .map(|(by_path, file, diagnostics)| NotEmitted {
+            by_path: by_path.clone(),
+            file: *file,
+            uncompilable: unusable_source(db, *file, diagnostics),
+        })
+        .collect();
     // the helpers a module calls come from a copy written beside it, and which
     // copy depends on where it lands, so the config is settled per file rather
     // than once for the build
     let layout = runtime.as_deref();
     let jobs: Vec<Job<'_>> = handles
         .iter()
-        .filter(|(_, file)| !unusable.contains(file))
+        .filter(|(_, file)| !unusable.iter().any(|(_, unusable, _)| unusable == file))
         .map(|(by_path, file)| Job {
             by_path,
             file: *file,
@@ -265,6 +286,11 @@ pub fn check_and_transpile(
             Outcome::Failed(error) => transpile_failure_diagnostic(job.file, &error),
             Outcome::Panicked(diagnostic) => diagnostic,
         };
+        not_emitted.push(NotEmitted {
+            by_path: job.by_path.to_path_buf(),
+            file: job.file,
+            uncompilable: Uncompilable::syntax_error(db, job.file, Some(&failure)),
+        });
         all_diagnostics.push(failure);
         ok = false;
         if gate == CheckGate::AllErrors {
@@ -275,19 +301,25 @@ pub fn check_and_transpile(
     let reported_an_error = all_diagnostics
         .iter()
         .any(|d| d.severity() >= Severity::Error);
+    // a module that could not be read or parsed is put among the handles' order with the ones
+    // whose transpile failed
+    let order = |file: &File| handles.iter().position(|(_, handle)| handle == file);
+    not_emitted.sort_by_cached_key(|module| order(&module.file));
     Ok(Emitted {
         ok: ok && !reported_an_error,
         diagnostics: all_diagnostics,
         blocked: false,
+        not_emitted,
     })
 }
 
 /// every diagnostic the check of `handles` reports but those a baseline suppresses, which `by
-/// check` does not show either, and the files among them that cannot be transpiled at all
+/// check` does not show either, and the files among them that cannot be transpiled at all, each
+/// with the diagnostics that say so
 fn check_all(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
-) -> (Vec<Diagnostic>, Vec<ruff_db::files::File>) {
+) -> (Vec<Diagnostic>, Vec<Unusable>) {
     // the same fan-out `by check` uses. two separate wins, and it took measuring
     // several variants to tell them apart: the fan-out is worth about half the
     // wall time, and the rest — a 10x drop in *total* cpu — comes from
@@ -322,10 +354,15 @@ fn check_all(
         })
         .collect();
     let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
-    let mut unusable: Vec<ruff_db::files::File> = Vec::new();
-    for ((_, file), mut diags) in handles.iter().zip(checked) {
-        if diags.iter().any(is_unusable_source) {
-            unusable.push(*file);
+    let mut unusable: Vec<Unusable> = Vec::new();
+    for ((by_path, file), mut diags) in handles.iter().zip(checked) {
+        let unusable_source: Vec<Diagnostic> = diags
+            .iter()
+            .filter(|d| is_unusable_source(d))
+            .cloned()
+            .collect();
+        if !unusable_source.is_empty() {
+            unusable.push((by_path.clone(), *file, unusable_source));
         }
         retain_visible_diagnostics(&mut diags);
         all_diagnostics.extend(diags);
@@ -333,9 +370,12 @@ fn check_all(
     (all_diagnostics, unusable)
 }
 
+/// a file that cannot be transpiled at all, with the diagnostics that say why
+type Unusable = (PathBuf, File, Vec<Diagnostic>);
+
 /// whether what a check reported keeps a program from running: an error, or a file that cannot
 /// be transpiled
-fn blocks_running(diagnostics: &[Diagnostic], unusable: &[ruff_db::files::File]) -> bool {
+fn blocks_running(diagnostics: &[Diagnostic], unusable: &[Unusable]) -> bool {
     !unusable.is_empty() || diagnostics.iter().any(|d| d.severity() >= Severity::Error)
 }
 
@@ -495,17 +535,21 @@ pub fn with_helper_name_clashes(
     checked
 }
 
-/// a module of the program whose source python could not compile, which a program run in place
-/// does not transpile: importing it raises the exception python raises for a module whose source
-/// does not parse, at this place in its source, 1-based lines and columns as python counts them,
-/// worded as the parser words it
+/// a module of the program that could not be transpiled, which a program run in place has no
+/// transpile of: importing it raises the exception python raises for a module it cannot compile,
+/// at this place in its source, 1-based lines and columns as python counts them. a source that
+/// does not parse raises the parser's error, and one whose transpile `by` refused a
+/// `SyntaxError`, worded as `by` words why, as python raises one for code its compiler refuses
+/// after it has parsed it
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Unparsed {
-    /// the digest of the source this describes, which a source saved since no longer has
-    digest: String,
-    /// the name of python's exception, `SyntaxError`, `IndentationError` or `TabError`
+pub struct Uncompilable {
+    /// the digest of the source this describes, which a source saved since no longer has. `None`
+    /// for a source that could not be read, which raises what reading it raises, while it cannot
+    digest: Option<String>,
+    /// the name of python's exception, `SyntaxError`, `IndentationError` or `TabError`, or `OSError`
+    /// for a source that could not be read
     class: String,
-    /// the error as the parser words it
+    /// the error as the parser or `by` words it
     message: String,
     /// where it is, `None` for an error python names no place of
     line: Option<usize>,
@@ -514,37 +558,87 @@ pub struct Unparsed {
     end_column: Option<usize>,
 }
 
-/// what makes the module at `file` [`Unparsed`], or `None` for one whose source parses: a syntax
-/// error for the python it targets, or a source that is not utf-8, which is what the checker
-/// reads a `.by` as, a coding declaration or none
-pub(crate) fn unparsed(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
+impl Uncompilable {
+    /// a `SyntaxError` for the module at `file`, which `by` could not transpile for `failure`,
+    /// worded as it is and at the place it names, if it names one
+    fn syntax_error(db: &ProjectDatabase, file: File, failure: Option<&Diagnostic>) -> Self {
+        let source = source_text(db, file);
+        Self::raised_at(
+            db,
+            file,
+            Some(crate::sourcemap::content_digest(source.as_bytes())),
+            "SyntaxError".to_owned(),
+            failure.map_or_else(String::new, |failure| failure.concise_message().to_string()),
+            failure
+                .and_then(Diagnostic::primary_span_ref)
+                .and_then(Span::range),
+        )
+    }
+
+    fn raised_at(
+        db: &ProjectDatabase,
+        file: File,
+        digest: Option<String>,
+        class: String,
+        message: String,
+        range: Option<TextRange>,
+    ) -> Self {
+        let source = source_text(db, file);
+        let lines = ruff_db::source::line_index(db, file);
+        let start = range.map(|range| lines.line_column(range.start(), source.as_str()));
+        let end = range.map(|range| lines.line_column(range.end(), source.as_str()));
+        Self {
+            digest,
+            class,
+            message,
+            line: start.map(|start| start.line.get()),
+            column: start.map(|start| start.column.get()),
+            end_line: end.map(|end| end.line.get()),
+            end_column: end.map(|end| end.column.get()),
+        }
+    }
+}
+
+/// what importing the module at `file` raises, whose source `diagnostics` say cannot be
+/// transpiled: the error of a source that does not parse, the error reading it of one that cannot
+/// be read, and otherwise a `SyntaxError` worded as the first of `diagnostics`, where it is
+fn unusable_source(db: &ProjectDatabase, file: File, diagnostics: &[Diagnostic]) -> Uncompilable {
+    if let Some(unparsed) = unparsed(db, file) {
+        return unparsed;
+    }
+    if source_text(db, file).read_error().is_some() {
+        let message = diagnostics
+            .first()
+            .map(|diagnostic| diagnostic.concise_message().to_string())
+            .unwrap_or_default();
+        return Uncompilable::raised_at(db, file, None, "OSError".to_owned(), message, None);
+    }
+    Uncompilable::syntax_error(db, file, diagnostics.first())
+}
+
+/// what makes the module at `file` [`Uncompilable`] for its source, or `None` for one whose source
+/// parses: a syntax error for the python it targets, or a source that is not utf-8, which is what
+/// the checker reads a `.by` as, a coding declaration or none
+pub(crate) fn unparsed(db: &ProjectDatabase, file: File) -> Option<Uncompilable> {
     let source = source_text(db, file);
     if source.read_error().is_some() {
         return undecodable(db, file);
     }
     let error = by_transforms::first_source_syntax_error(db, file)?;
-    let lines = ruff_db::source::line_index(db, file);
-    let start = error
-        .range
-        .map(|range| lines.line_column(range.start(), source.as_str()));
-    let end = error
-        .range
-        .map(|range| lines.line_column(range.end(), source.as_str()));
-    Some(Unparsed {
-        digest: crate::sourcemap::content_digest(source.as_bytes()),
-        class: error.class.name().to_owned(),
-        message: error.message,
-        line: start.map(|start| start.line.get()),
-        column: start.map(|start| start.column.get()),
-        end_line: end.map(|end| end.line.get()),
-        end_column: end.map(|end| end.column.get()),
-    })
+    Some(Uncompilable::raised_at(
+        db,
+        file,
+        Some(crate::sourcemap::content_digest(source.as_bytes())),
+        error.class.name().to_owned(),
+        error.message,
+        error.range,
+    ))
 }
 
-/// the [`Unparsed`] of a `.by` that is not utf-8, which python raises a `SyntaxError` for, at its
+/// the [`Uncompilable`] of a `.by` that is not utf-8, which python raises a `SyntaxError` for, at its
 /// first byte that is no part of a utf-8 character, worded as python's codec words why, or `None`
 /// for one that cannot be read at all
-fn undecodable(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
+fn undecodable(db: &ProjectDatabase, file: File) -> Option<Uncompilable> {
     let bytes = std::fs::read(file.path(db).as_system_path()?.as_std_path()).ok()?;
     let error = std::str::from_utf8(&bytes).err()?;
     let at = error.valid_up_to();
@@ -557,8 +651,8 @@ fn undecodable(db: &ProjectDatabase, file: File) -> Option<Unparsed> {
     let line_start = memchr::memrchr(b'\n', &bytes[..at]).map_or(0, |newline| newline + 1);
     let line = memchr::memchr_iter(b'\n', &bytes[..at]).count() + 1;
     let column = at - line_start + 1;
-    Some(Unparsed {
-        digest: crate::sourcemap::content_digest(&bytes),
+    Some(Uncompilable {
+        digest: Some(crate::sourcemap::content_digest(&bytes)),
         class: "SyntaxError".to_owned(),
         message: format!(
             "(unicode error) 'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: \

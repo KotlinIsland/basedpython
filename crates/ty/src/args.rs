@@ -351,6 +351,10 @@ pub(crate) enum Command {
     /// Collect the project's tests with pytest, as `by run pytest --collect-only` collects
     /// them, and write them as json.
     ///
+    /// An error `by check` reports stops no collection, and a `.by` module that cannot be
+    /// transpiled is collected as pytest collects a module python cannot compile. It prints what
+    /// pytest prints.
+    ///
     /// The language server runs this to draw its test tree. Collecting imports every test
     /// module and `conftest`, which runs the project's code.
     #[clap(hide = true, name = "collect-tests")]

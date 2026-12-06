@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::Result;
 use lsp_server::ErrorCode;
 use lsp_types::{
-    LspNotificationMethod, MessageDirection, Notification, TextDocumentContentChangeEvent,
-    TextDocumentContentChangeWholeDocument, Uri,
+    LspNotificationMethod, LspRequestMethod, MessageDirection, Notification, Request,
+    TextDocumentContentChangeEvent, TextDocumentContentChangeWholeDocument, Uri,
 };
 use ruff_db::system::SystemPath;
 use serde_json::{Value, json};
@@ -24,6 +24,29 @@ use crate::test_cases::with_pytest_environment;
 use crate::{Arrival, AwaitResponseError, TestServer, TestServerBuilder};
 
 enum TestItemsChanged {}
+
+enum TestCollectionOutput {}
+
+impl Request for TestCollectionOutput {
+    type Params = Value;
+    type Result = Option<Value>;
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/testCollectionOutput");
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+}
+
+/// `by/testCollectionOutput`
+fn collection_output(server: &mut TestServer) -> Value {
+    server
+        .send_request_await::<TestCollectionOutput>(Value::Null)
+        .unwrap_or(Value::Null)
+}
+
+/// `by/testCollectionOutput` of the project of `uri`
+fn collection_output_of(server: &mut TestServer, uri: &Uri) -> Value {
+    server
+        .send_request_await::<TestCollectionOutput>(json!({ "uri": uri }))
+        .unwrap_or(Value::Null)
+}
 
 impl Notification for TestItemsChanged {
     type Params = Value;
@@ -35,8 +58,8 @@ impl Notification for TestItemsChanged {
 /// a stand-in for `by`: each `by collect-tests` is a line of `collections` beside it, and writes
 /// `answer.<n>.json` for the `n`th, or `answer.json`. with a `spawn` beside it, it first starts a
 /// process that outlives it, whose pid it writes to `spawned.<n>`, with a `generate` beside it,
-/// it writes the same `gen_cases.py` into the project each time, and while there is a `hold`
-/// beside it, it waits
+/// it writes the same `gen_cases.py` into the project each time, while there is a `hold`
+/// beside it, it waits, and with a `speak` beside it, it runs it as it ends
 const COLLECT_STUB: &str = r#"#!/bin/sh
 here="$(dirname "$0")"
 out=""
@@ -63,6 +86,9 @@ if [ -f "$here/answer.$n.json" ]; then
     cp "$here/answer.$n.json" "$out"
 else
     cp "$here/answer.json" "$out"
+fi
+if [ -f "$here/speak" ]; then
+    . "$here/speak"
 fi
 "#;
 
@@ -754,6 +780,20 @@ fn an_untrusted_workspace_is_never_collected() -> Result<()> {
         .expect("an answer");
     assert_eq!(read["collecting"], json!(false));
     assert!(collections(&server).is_empty());
+    // what the collection's output says is why there is none
+    let output = collection_output(&mut server);
+    assert_eq!(
+        output,
+        json!({
+            "command": null,
+            "cwd": server.file_path("project").as_str(),
+            "exitCode": null,
+            "durationMs": null,
+            "startedAt": null,
+            "output": format!("{}\n", read["collectionUnavailable"].as_str().unwrap_or_default()),
+            "cut": false,
+        })
+    );
     Ok(())
 }
 
@@ -1901,4 +1941,154 @@ fn an_edit_right_after_a_first_answer_of_one_file_is_told_of() -> Result<()> {
 /// longer than the server waits after a change before it collects
 fn test_collection_debounce() -> Duration {
     Duration::from_millis(600)
+}
+
+/// `by/testCollectionOutput` is what the last collection wrote on its standard output and error,
+/// in the order it wrote it, with the command the server ran, where, how it ended, how long it
+/// took and when it started
+#[test]
+fn the_collection_output_is_what_it_wrote_in_order() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("by/speak"),
+        "echo one\necho two >&2\necho three\necho four >&2\n",
+    )?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    let output = collection_output(&mut server);
+    assert_eq!(output["output"], "one\ntwo\nthree\nfour\n", "{output:#}");
+    assert_eq!(output["cut"], false);
+    assert_eq!(output["exitCode"], 0);
+    assert_eq!(output["cwd"], server.file_path("project").as_str());
+    assert!(output["durationMs"].is_u64(), "{output:#}");
+    let started = output["startedAt"].as_str().unwrap_or_default();
+    assert!(
+        started.parse::<jiff::Timestamp>().is_ok(),
+        "not rfc 3339: {output:#}"
+    );
+    let command: Vec<&str> = output["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(command.first(), Some(&server.file_path("by/by").as_str()));
+    assert_eq!(command.get(1..3), Some(&["collect-tests", "--out"][..]));
+    assert_eq!(command.get(4), Some(&"--until-stdin-closes"));
+    Ok(())
+}
+
+/// before any collection has finished, `by/testCollectionOutput` answers `null`, and after a
+/// collection that found nothing to collect it answers what that one wrote
+#[test]
+fn the_collection_output_is_null_before_any_collection() -> Result<()> {
+    let builder = builder(
+        &json!({ "unavailable": "pytest stopped before it collected anything: unrecognized arguments: --nope" }),
+        None,
+    )?
+    .with_file(SystemPath::new("by/hold"), "")?
+    .with_file(
+        SystemPath::new("by/speak"),
+        "echo 'ERROR: usage: pytest [options] [file_or_dir] [file_or_dir] [...]' >&2\n\
+         echo 'pytest: error: unrecognized arguments: --nope' >&2\n",
+    )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let coming = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+    assert_eq!(collection_output(&mut server), Value::Null);
+
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    server.await_notification::<TestItemsChanged>();
+    let all = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert!(all["collectionUnavailable"].is_string(), "{all:#}");
+    let output = collection_output(&mut server);
+    assert_eq!(
+        output["output"],
+        "ERROR: usage: pytest [options] [file_or_dir] [file_or_dir] [...]\n\
+         pytest: error: unrecognized arguments: --nope\n",
+        "{output:#}"
+    );
+    Ok(())
+}
+
+/// each project's collection wrote what it wrote: the client names the project by a file or a
+/// directory of it, the first project is the one without, and a file of no project has none
+#[test]
+fn the_collection_output_is_of_the_project_named() -> Result<()> {
+    let builder = builder(&json!({"items": [], "errors": []}), None)?
+        .with_workspace(SystemPath::new("other"), None)?
+        .with_file(
+            SystemPath::new("other/pyproject.toml"),
+            "[tool.pytest.ini_options]\n\n[tool.ty.environment]\npython = \"../project/env\"\n",
+        )?
+        .with_file(
+            SystemPath::new("other/tests/test_b.py"),
+            "def test_b():\n    pass\n",
+        )?
+        .with_file(SystemPath::new("by/hold"), "")?
+        .with_file(
+            SystemPath::new("by/speak"),
+            "echo \"collected $(basename \"$PWD\")\"\n",
+        )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let project = server.file_uri("project/tests/test_a.py");
+    let other = server.file_uri("other");
+    let outside = server.file_uri("by/by");
+    let coming = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+
+    let mut outputs = (Value::Null, Value::Null);
+    for _ in 0..200 {
+        outputs = (
+            collection_output_of(&mut server, &project),
+            collection_output_of(&mut server, &other),
+        );
+        if !outputs.0.is_null() && !outputs.1.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(outputs.0["output"], "collected project\n", "{outputs:#?}");
+    assert_eq!(outputs.1["output"], "collected other\n", "{outputs:#?}");
+    // the roots sort as `other` before `project`
+    assert_eq!(collection_output(&mut server), outputs.1);
+    assert_eq!(collection_output_of(&mut server, &outside), Value::Null);
+    while server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_millis(500)))
+        .is_ok()
+    {}
+    Ok(())
+}
+
+/// of more than the server keeps of a collection's output, the first 16 KiB and the last 240 KiB
+/// are kept, with a line between them saying how many bytes were cut
+#[test]
+fn the_collection_output_keeps_its_start_and_its_end() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(
+        SystemPath::new("by/speak"),
+        "echo first\nhead -c 400000 /dev/zero | tr '\\0' 'x'\necho\necho last\n",
+    )?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    let output = collection_output(&mut server);
+    assert_eq!(output["cut"], true, "{output:#}");
+    let text = output["output"].as_str().unwrap_or_default();
+    let written = "first\n".len() + 400_000 + "\nlast\n".len();
+    let cut = written - 16 * 1024 - 240 * 1024;
+    let head = format!("first\n{}", "x".repeat(16 * 1024 - "first\n".len()));
+    let tail = format!("{}\nlast\n", "x".repeat(240 * 1024 - "\nlast\n".len()));
+    assert_eq!(text, format!("{head}\n… {cut} bytes cut …\n{tail}"));
+    Ok(())
 }

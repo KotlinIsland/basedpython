@@ -357,13 +357,17 @@ pub(crate) struct InPlaceRun {
 /// check and transpile the project around the working directory into the run cache for `target`
 /// to run out of in place, on the interpreter `python_flag` names or discovery finds, its modules
 /// compiled to extensions too when `compiled`. `Err` is the exit status of a project that cannot
-/// run, having said why
+/// run, having said why. under [`CheckGate::ParseErrorsOnly`] that is never one whose modules
+/// could not all be transpiled: each that could not is a module of the program that raises, as it
+/// is imported, the error python raises for a module it cannot compile, see
+/// [`by_stage::emit::Uncompilable`]
 pub(crate) fn stage_in_place(
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     python_flag: Option<&Path>,
     compiled: bool,
     run_target: RunTarget<'_>,
+    gate: CheckGate,
 ) -> anyhow::Result<Result<InPlaceRun, ExitStatus>> {
     let cache_root = run_cache::cache_root(user_cache_dir().as_deref())?;
     let PreparedRun {
@@ -389,13 +393,12 @@ pub(crate) fn stage_in_place(
     // to import
     let mut layout = RuntimeLayout::unshipped();
     let mut requirements = by_transforms::RuntimeRequirements::default();
-    let status = render_check_and_transpile(
+    let emitted = by_stage::emit::check_and_transpile(
         &db,
         &handles,
-        OutputFormat::Full,
         &mut Emit {
             config: &config,
-            gate: CheckGate::AllErrors,
+            gate,
             rebuilder: &rebuilder,
             requirements: &mut requirements,
             runtime: Some(&mut layout),
@@ -410,9 +413,25 @@ pub(crate) fn stage_in_place(
             Ok(())
         },
     )?;
-    if !matches!(status, ExitStatus::Success) {
+    if !emitted.diagnostics.is_empty() {
+        render_diagnostics(&db, &emitted.diagnostics)?;
+    }
+    let status = transpile_status(&emitted);
+    if gate == CheckGate::AllErrors && !matches!(status, ExitStatus::Success) {
         return Ok(Err(status));
     }
+    // a stub that is not transpiled is never imported either
+    let uncompilable: BTreeMap<String, serde_json::Value> = emitted
+        .not_emitted
+        .iter()
+        .filter(|module| module.by_path.extension() != Some(OsStr::new("byi")))
+        .map(|module| {
+            Ok((
+                module.by_path.display().to_string(),
+                serde_json::to_value(&module.uncompilable)?,
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
     let start = match &entry {
         Some(Entry::Script(script)) => RunStart::Script(script.file.clone()),
         Some(Entry::Module(_)) | None => RunStart::Module,
@@ -466,6 +485,7 @@ pub(crate) fn stage_in_place(
             by: &std::env::current_exe()
                 .context("could not find the `by` executable a program runs to transpile again")?,
             extensions: &extensions,
+            uncompilable: &uncompilable,
         },
     )?;
     // the stamps the run worked out for itself, `BUILT_AT` among them, are left out: they are
@@ -805,6 +825,7 @@ pub(crate) fn cmd_run(
         python_flag,
         compiled,
         RunTarget::Module(module),
+        CheckGate::AllErrors,
     )? {
         Ok(run) => run,
         Err(status) => return Ok(status),
@@ -3338,7 +3359,7 @@ def pytest_collect_file(file_path, parent):
     # for it: named on the command line, or matching the project's `python_files`. its node id
     # is the `.by`'s, `tests/test_calc.by::test_add`
     __tracebackhide__ = True
-    if not _by_runner.is_by_module(file_path):
+    if not _by_runner.is_program_module(file_path):
         return None
     if not parent.session.isinitpath(file_path) and not path_matches_patterns(
         pathlib.Path(_stands_for(file_path)), parent.config.getini("python_files")
@@ -3358,7 +3379,7 @@ class _ByDoctests:
         if (
             not parent.config.option.doctestmodules
             or file_path.name == "__main__.by"
-            or not _by_runner.is_by_module(file_path)
+            or not _by_runner.is_program_module(file_path)
         ):
             return None
         return _ByDoctestModule.from_parent(parent, path=file_path)
@@ -3483,7 +3504,9 @@ class _ByPackages:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collect_directory(self, path, parent):
-        if (path / "__init__.py").is_file() or not _by_runner.is_by_module(path / "__init__.by"):
+        if (path / "__init__.py").is_file() or not _by_runner.is_program_module(
+            path / "__init__.by"
+        ):
             return None
         return _ByPackage.from_parent(parent, path=path)
 
@@ -3575,7 +3598,7 @@ def _import_packages_as_the_program_does():
         if (
             _pytest.pathlib.ImportMode(mode) is _pytest.pathlib.ImportMode.importlib
             and path.name == "__init__.by"
-            and _by_runner.is_by_module(path)
+            and _by_runner.is_program_module(path)
         ):
             path = path.parent
         return import_path(path, mode=mode, **options)
@@ -3655,7 +3678,9 @@ def _load_by_conftests(pluginmanager):
         found = pluginmanager._dirpath2confmods[directory]
         for parent in reversed((directory, *directory.parents)):
             conftest = parent / "conftest.by"
-            if not pluginmanager._is_in_confcutdir(parent) or not _by_runner.is_by_module(conftest):
+            if not pluginmanager._is_in_confcutdir(parent) or not _by_runner.is_program_module(
+                conftest
+            ):
                 continue
             # loaded already when the search of another directory found it
             module = pluginmanager.get_plugin(_stands_for(conftest))
@@ -8806,6 +8831,9 @@ struct RunProject<'a> {
     by: &'a Path,
     /// the modules `--compiled` built extensions of
     extensions: &'a [CompiledModule],
+    /// each `.by` module that could not be transpiled, by its path, with what importing it raises,
+    /// see [`by_stage::emit::Uncompilable`]
+    uncompilable: &'a BTreeMap<String, serde_json::Value>,
 }
 
 /// the text of `_by_project.py`: the project's root and what [`RunProject`] holds
@@ -8850,6 +8878,7 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
          ROOTS = {}\n\
          BY = {}\n\
          EXTENSIONS = {}\n\
+         UNCOMPILABLE = {}\n\
          BUILD_MANIFEST = {}\n",
         serde_json::to_string(&root.display().to_string())?,
         paths(&mut project.packages.iter())?,
@@ -8862,8 +8891,43 @@ fn project_module(root: &Path, project: &RunProject<'_>) -> anyhow::Result<Strin
         paths(&mut project.roots.iter())?,
         serde_json::to_string(&project.by.display().to_string())?,
         serde_json::to_string(&extensions)?,
+        python_literal(&serde_json::to_value(project.uncompilable)?)?,
         serde_json::to_string(ty_module_resolver::BUILD_MANIFEST)?,
     ))
+}
+
+/// `value` as a python literal, which json's is but for `null`, `true` and `false`
+fn python_literal(value: &serde_json::Value) -> anyhow::Result<String> {
+    Ok(match value {
+        serde_json::Value::Null => "None".to_owned(),
+        serde_json::Value::Bool(true) => "True".to_owned(),
+        serde_json::Value::Bool(false) => "False".to_owned(),
+        serde_json::Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(python_literal)
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .join(", ")
+        ),
+        serde_json::Value::Object(entries) => format!(
+            "{{{}}}",
+            entries
+                .iter()
+                .map(|(key, value)| {
+                    Ok(format!(
+                        "{}: {}",
+                        serde_json::to_string(key)?,
+                        python_literal(value)?
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?
+                .join(", ")
+        ),
+        serde_json::Value::Number(_) | serde_json::Value::String(_) => {
+            serde_json::to_string(value)?
+        }
+    })
 }
 
 /// where a run directory's `sitecustomize` is, in the directory a program run in place puts at the
@@ -9590,7 +9654,7 @@ _SHA256 = _sha256_maker()
 
 from _by_project import (
     BUILD_MANIFEST, BY, DIRECTORIES, EXTENSIONS, EXTRA_PATHS, LEFT_OUT, MODULES, PACKAGES, ROOT,
-    ROOTS, RUNTIME_PACKAGES, TOP_LEVEL,
+    ROOTS, RUNTIME_PACKAGES, TOP_LEVEL, UNCOMPILABLE,
 )
 from _by_sourcemap import BY_CODE, COLUMNS, DIGESTS, FUNCTIONS, SOURCEMAP
 
@@ -9730,9 +9794,11 @@ _RUNTIME_MODULE = "_by_runtime"
 # each `.by` module `by run --compiled` built an extension of, with the name it was built for,
 # the extension and the digest of the `.by` it was built from
 _BY_EXTENSIONS = {_by_key(by_path): built for by_path, built in EXTENSIONS.items()}
-# each module of the program saved since the run started with a source that does not parse, which
-# `by` answered so of, with the digest of what it held and where the parser found the error
-_UNPARSED = {}
+# each module of the program python cannot compile, with the digest of what it held and the error
+# importing it raises: one the run could not transpile, which `by collect-tests` runs a program
+# without, and one saved since the run started with a source that does not parse, which `by`
+# answered so of
+_UNCOMPILABLE = {_by_key(by_path): error for by_path, error in UNCOMPILABLE.items()}
 
 # entries a check has found no longer the files they were transpiled from. a `.by` can be
 # saved over at any moment of a run, so one that matched is checked again before a module
@@ -9945,7 +10011,9 @@ def _program_stack(stack, evalue, checked):
     if (
         isinstance(evalue, SyntaxError)
         and evalue.filename is not None
-        and (_by_key(evalue.filename) in _BY_SOURCES or _by_key(evalue.filename) in _UNPARSED)
+        and (
+            _by_key(evalue.filename) in _BY_SOURCES or _by_key(evalue.filename) in _UNCOMPILABLE
+        )
         and all(
             isinstance(frame, traceback.FrameSummary)
             and os.path.realpath(frame.filename) == _RUNNER
@@ -10651,11 +10719,11 @@ def _is_module_file(by_path):
     # since the run started, which `by` is asked about as an import of it asks
     if not os.path.isfile(by_path) or _by_key(by_path) in _LEFT_OUT:
         return False
-    if is_by_module(by_path) or _unparsed(by_path):
+    if is_program_module(by_path):
         return True
     directory = _real_directory(os.path.dirname(os.path.abspath(by_path)))
     # one `by` finds does not parse is a module python finds and cannot import
-    return _laid_out_directory(directory) and (_added(by_path) or _unparsed(by_path))
+    return _laid_out_directory(directory) and (_added(by_path) or _uncompilable(by_path))
 
 
 def _is_left_out(path):
@@ -10816,8 +10884,8 @@ class _ByModuleLoader(_bootstrap_external.FileLoader, _bootstrap_external.Source
         key = _current_key(self.path)
         # a `.by` saved since the run started whose source no longer parses: python raises its
         # `SyntaxError` as it imports or reloads a `.py` that does not
-        if _unparsed(self.path):
-            raise _syntax_error(self.path)
+        if _uncompilable(self.path):
+            raise _compile_error(self.path)
         compile_source = _in_place_compiler(fullname, self.path)
         try:
             code = _by_code(key, compile_source, self.path)
@@ -10862,8 +10930,14 @@ def _in_place_compiler(fullname, by_path):
 
 
 def is_by_module(path):
-    """Whether `path` is a `.by` module of the program."""
+    """Whether `path` is a `.by` module of the program it has a transpile of."""
     return _by_key(path) in _BY_SOURCES
+
+
+def is_program_module(path):
+    """Whether `path` is a `.by` module of the program: one it has a transpile of, or one python
+    cannot compile, which raises the error python raises for that as it is imported."""
+    return is_by_module(path) or _uncompilable(path)
 
 
 # what compiled each `.by` module of the program the last time it was loaded, by its key
@@ -10880,7 +10954,7 @@ def compiled_with(path):
 def is_project_module(path):
     """Whether `path` is a module of the program's in the project, a `.by` or one of python's."""
     key = _by_key(path)
-    return key in _BY_SOURCES or key in _MODULES or _unparsed(path)
+    return key in _BY_SOURCES or key in _MODULES or _uncompilable(path)
 
 
 def transpile_of(path):
@@ -10982,7 +11056,7 @@ def is_package_in_place(path):
     one with an `__init__.by`, or a directory the checker reads as a package without an
     initializer. A directory with an initializer of python's own is python's to answer for."""
     real = _by_key(path)
-    return _by_key(os.path.join(real, "__init__.by")) in _BY_SOURCES or real in _BY_PACKAGES
+    return is_program_module(os.path.join(real, "__init__.by")) or real in _BY_PACKAGES
 
 
 class _ByDirectoryPackageLoader(_bootstrap_external.FileLoader, _bootstrap_external.SourceLoader):
@@ -11034,42 +11108,63 @@ class _ByExtensionLoader(_ByModuleLoader):
         _imp.exec_dynamic(module)
 
 
-class _ByUnparsedLoader(_ByModuleLoader):
-    """The loader of a module of a program run in place whose source does not parse, which the run
-    did not transpile: as python's loader of a `.py` that does not parse, it raises the
-    `SyntaxError` the parser found in it, at its place in the `.by`."""
+class _ByUncompilableLoader(_ByModuleLoader):
+    """The loader of a module of a program run in place python cannot compile, which the run has
+    no transpile of: as python's loader of a `.py` it cannot compile, it raises the error that
+    says why, at its place in the `.by`."""
 
     def get_code(self, fullname):
-        raise _syntax_error(self.path)
+        # no frame of python's own loader is in what pytest reports of an error it raises either
+        __tracebackhide__ = True
+        raise _compile_error(self.path)
 
 
-def _syntax_error(path):
-    # the exception python raises for the `.by` at `path`, whose source does not parse: a
-    # `SyntaxError`, or the `IndentationError` or `TabError` it is
-    error = _UNPARSED[_by_key(path)]
+def _compile_error(path):
+    # the exception python raises for the `.by` at `path`, which it cannot compile: a
+    # `SyntaxError`, or the `IndentationError` or `TabError` it is, and for one that cannot be read
+    # what reading it raises
+    __tracebackhide__ = True
+    error = _UNCOMPILABLE[_by_key(path)]
+    if error["digest"] is None:
+        try:
+            _open(path, "rb").close()
+        except OSError as unreadable:
+            return unreadable
+    exception = getattr(builtins, error["class"])
+    if not issubclass(exception, SyntaxError):
+        return exception(error["message"])
     line = error["line"]
     text = (_source_line(path, line) or None) if line is not None else None
     location = (path, line, error["column"], text)
     if sys.version_info >= (3, 10):
         location += (error["end_line"], error["end_column"])
-    return getattr(builtins, error["class"])(error["message"], location)
+    return exception(error["message"], location)
 
 
-def _unparsed(path):
-    # whether the `.by` at `path` is a module of the program whose source does not parse, while it
-    # holds what it did when the run found that. one saved since is asked of `by` as one added is
-    error = _UNPARSED.get(_by_key(path))
-    return error is not None and _digest_matches(path, error["digest"])
+def _uncompilable(path):
+    # whether the `.by` at `path` is a module of the program python cannot compile, while it holds
+    # what it did when that was found, or, for one that could not be read, while it cannot be. one
+    # saved since is asked of `by` as one added is
+    error = _UNCOMPILABLE.get(_by_key(path))
+    if error is None:
+        return False
+    if error["digest"] is None:
+        try:
+            _open(path, "rb").close()
+        except OSError:
+            return True
+        return False
+    return _digest_matches(path, error["digest"])
 
 
 def _by_module_loader(fullname, path):
     """The loader of the `.by` module at `path` of a program run in place, imported as `fullname`:
     its extension, when `by run --compiled` built one for that name of the `.by` as it is, and
     otherwise its transpile. A module saved since runs its transpile, which `_ByModuleLoader`
-    has `by` make again, until a run builds the extension of it as it is then. One whose source
-    does not parse raises the `SyntaxError` python raises for it."""
-    if _by_key(path) not in _BY_SOURCES and _unparsed(path):
-        return _ByUnparsedLoader(fullname, path)
+    has `by` make again, until a run builds the extension of it as it is then. One python cannot
+    compile raises the error python raises for it."""
+    if _by_key(path) not in _BY_SOURCES and _uncompilable(path):
+        return _ByUncompilableLoader(fullname, path)
     built = _BY_EXTENSIONS.get(_by_key(path))
     if built is not None and built[0] == fullname and _digest_matches(path, built[2]):
         return _ByExtensionLoader(fullname, path, built[1])
@@ -11105,12 +11200,12 @@ def module_spec_at(fullname, path):
     """The spec of the module of the program run in place at `path`, imported as `fullname`: a
     `.by` module, or a package of the program by its directory. `None` for any other path."""
     path = os.fspath(path)
-    if is_by_module(path):
+    if is_program_module(path):
         return _by_module_spec(fullname, path)
     if not os.path.isdir(path) or not is_package_in_place(path):
         return None
     initializer = os.path.join(path, "__init__.by")
-    if is_by_module(initializer):
+    if is_program_module(initializer):
         return _by_module_spec(fullname, initializer, path)
     return _directory_package_spec(fullname, path)
 
@@ -11159,8 +11254,8 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         # again
         if os.path.isfile(found) and (
             _by_key(found) in _BY_SOURCES
-            or _unparsed(found)
-            or (tail in listed and (_added(found) or _unparsed(found)))
+            or _uncompilable(found)
+            or (tail in listed and (_added(found) or _uncompilable(found)))
         ):
             return _by_module_spec(fullname, os.path.join(package_dir, "__init__.by"), package_dir)
         if spec is not None and spec.loader is not None and spec.submodule_search_locations:
@@ -11173,8 +11268,8 @@ class _ByDirectoryFinder(_bootstrap_external.FileFinder):
         module = os.path.join(self._by_real, tail + ".by")
         if os.path.isfile(module) and (
             module in _BY_SOURCES
-            or _unparsed(module)
-            or (tail + ".by" in listed and (_added(module) or _unparsed(module)))
+            or _uncompilable(module)
+            or (tail + ".by" in listed and (_added(module) or _uncompilable(module)))
         ):
             return _by_module_spec(fullname, os.path.join(self.path, tail + ".by"))
         return spec
@@ -11248,7 +11343,7 @@ def _laid_out(path):
     # out: one of `MODULES`, a `.by` added since the run started that `by` answered is
     # one, or another file added since that `by` answers the build would lay out
     key = _by_key(path or "")
-    if key in _MODULES or key in _BY_SOURCES or _unparsed(path or ""):
+    if key in _MODULES or key in _BY_SOURCES or _uncompilable(path or ""):
         return True
     if key.endswith(".by") or not os.path.isfile(key):
         return False
@@ -11547,7 +11642,7 @@ def _retranspiled(by_path, key):
     autoreloader starts one for each save, loads each of them in turn."""
     real = _by_key(by_path)
     attempt = (real, _held(by_path))
-    if _unparsed(by_path):
+    if _uncompilable(by_path):
         return key
     if attempt not in _UNTRANSPILABLE:
         # each named to `by` as the module was found, which a link out of the project can make
@@ -11559,7 +11654,7 @@ def _retranspiled(by_path, key):
                     other == real
                     or other_key in _STALE
                     or _matches(other_key, other)
-                    or _unparsed(other)
+                    or _uncompilable(other)
                 ):
                     continue
                 saved = (other, _held(other))
@@ -11571,7 +11666,7 @@ def _retranspiled(by_path, key):
         if new is not None and new != key:
             return new
         # one whose source does not parse raises its `SyntaxError` as it is imported
-        if _unparsed(by_path):
+        if _uncompilable(by_path):
             return key
     failure = _UNTRANSPILABLE.get(attempt, "")
     if key is not None:
@@ -11605,7 +11700,7 @@ def _ask_by(asked, paths):
     for index, attempt in enumerate(asked):
         answer = answers[index] if answers is not None else None
         if answer is not None and "unparsed" in answer:
-            _UNPARSED[attempt[0]] = answer["unparsed"]
+            _UNCOMPILABLE[attempt[0]] = answer["unparsed"]
             # why, should the file be saved again before it is imported
             _UNTRANSPILABLE[attempt] = (
                 f"{answer['unparsed']['class']}: {answer['unparsed']['message']}"

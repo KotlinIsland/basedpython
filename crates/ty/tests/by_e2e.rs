@@ -29430,14 +29430,15 @@ fn the_server_says_why_pytest_cannot_collect() {
     assert_eq!(answer["files"][0]["tests"][0]["id"], "test_a", "{answer:#}");
 }
 
-/// pytest collects as `by run pytest` runs: an error `by check` reports in a `.py` module stops
-/// neither, and one in a `.by` module stops both, which the answer says
+/// an error `by check` reports stops no collection: one in a `.py` module stops neither the
+/// collection nor `by run pytest`, and one in a `.by` module stops `by run pytest`, which runs
+/// nothing of a project that does not check, and not the collection
 #[test]
 #[expect(
     clippy::print_stderr,
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
-fn the_server_collects_what_by_run_runs() {
+fn the_server_collects_a_project_with_an_error_by_check_reports() {
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
     if !imports(&python, "pytest") {
         eprintln!("skipping: {python} cannot import pytest");
@@ -29472,22 +29473,349 @@ fn the_server_collects_what_by_run_runs() {
 
         let mut server = LspServer::start(dir.path(), cache.path());
         let answer = server.settled_test_items(&serde_json::json!({}));
+        let output = server.request("by/testCollectionOutput", &serde_json::Value::Null);
         server.shutdown();
-        if runs {
-            assert!(ran.status.success(), "{}", output_text(&ran.stderr));
-            assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
-            assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
-        } else {
-            assert!(!ran.status.success());
-            assert!(
-                answer["collectionUnavailable"]
-                    .as_str()
-                    .is_some_and(|reason| reason.starts_with("a `.by` module of the project")),
-                "{answer:#}"
-            );
-            assert_eq!(answer["files"][0]["source"], "static", "{answer:#}");
-        }
+        assert_eq!(ran.status.success(), runs, "{}", output_text(&ran.stderr));
+        assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+        assert_eq!(answer["files"][0]["source"], "pytest", "{answer:#}");
+        let test = file.rsplit(['/', '.']).nth(1).unwrap_or_default();
+        let id = format!("{file}::{test}");
+        assert_eq!(
+            collected_ids(dir.path(), &answer),
+            [id.as_str()],
+            "{answer:#}"
+        );
+        // what the collection wrote: what `by` reports of the `.by` module, and pytest's listing
+        let text = output["output"].as_str().unwrap_or_default();
+        assert_eq!(
+            text.contains("error[invalid-assignment]"),
+            !runs,
+            "{output:#}"
+        );
+        assert!(
+            text.contains(&format!("{id}\n\n1 test collected in ")),
+            "{output:#}"
+        );
+        assert_eq!(output["exitCode"], 0, "{output:#}");
     }
+}
+
+/// a `.by` module that cannot be transpiled is collected as pytest collects a `.py` python cannot
+/// compile: a test module that does not parse is an error of its own file, at the line of the
+/// error, a module that imports one fails to import it, with the `SyntaxError` at its place in the
+/// `.by`, and a module whose transpile `by` refused raises a `SyntaxError` that says why. a module
+/// that imports one only where a test runs collects, and one pytest never imports is in no file of
+/// the answer
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_a_module_that_cannot_be_transpiled_as_one_python_cannot_compile() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "testpaths = [\"tests\"]\n");
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("tests/test_ok.by", "def test_ok():\n    pass\n");
+    write("tests/test_bad.by", "def test_bad(:\n    pass\n");
+    write("tests/helper.by", "\ndef f(:\n    pass\n");
+    write(
+        "tests/test_imports.by",
+        "import helper\n\nF = helper.f\n\n\ndef test_imports():\n    pass\n",
+    );
+    write(
+        "tests/test_lazy.by",
+        "from helper import f\n\n\ndef test_lazy():\n    f()\n",
+    );
+    write(
+        "tests/test_refused.by",
+        "from typing import Optional\n\nx = Some(3)\nprint(x!)\n\n\ndef test_refused():\n    pass\n",
+    );
+    write("docs/example.by", "def broken(:\n    pass\n");
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(answer.get("collectionUnavailable"), None, "{answer:#}");
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        [
+            "tests/test_lazy.by::test_lazy",
+            "tests/test_ok.by::test_ok",
+            "tests/test_bad.by::<error \"test_bad.by\">",
+            "tests/test_imports.by::<error \"test_imports.by\">",
+            "tests/test_refused.by::<error \"test_refused.by\">",
+        ],
+        "{answer:#}"
+    );
+    let error = |name: &str| {
+        answer["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|file| file["uri"].as_str().is_some_and(|uri| uri.ends_with(name)))
+            .map(|file| file["tests"][0].clone())
+            .unwrap_or_else(|| panic!("no {name}: {answer:#}"))
+    };
+    let bad = error("test_bad.by");
+    assert_eq!(bad["range"]["start"]["line"], 0, "{bad:#}");
+    assert_eq!(
+        bad["summary"], "SyntaxError: Expected a parameter or the end of the parameter list",
+        "{bad:#}"
+    );
+    let imports = error("test_imports.by");
+    assert_eq!(imports["range"]["start"]["line"], 2, "{imports:#}");
+    assert_eq!(
+        imports["summary"], "SyntaxError: Expected a parameter or the end of the parameter list",
+        "{imports:#}"
+    );
+    assert!(
+        imports["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("tests/helper.by\", line 2")),
+        "{imports:#}"
+    );
+    let refused = error("test_refused.by");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.starts_with("SyntaxError: this module binds `Optional`")),
+        "{refused:#}"
+    );
+}
+
+/// a `conftest.by` that cannot be transpiled stops pytest before it collects anything, as a
+/// `conftest.py` python cannot compile does, rather than being collected without
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_nothing_past_a_conftest_that_cannot_be_transpiled() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::write(
+        dir.path().join("tests/conftest.by"),
+        "collect_ignore = [\"test_slow.by\"]\n\n\ndef broken(:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_slow.by"),
+        "def test_slow():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    let unavailable = answer["collectionUnavailable"].as_str().unwrap_or_default();
+    assert!(
+        unavailable.starts_with(
+            "pytest stopped before it collected anything: ImportError while loading conftest"
+        ) && unavailable.contains("tests/conftest.by\", line 4")
+            && unavailable
+                .ends_with("SyntaxError: Expected a parameter or the end of the parameter list"),
+        "{answer:#}"
+    );
+}
+
+/// the test modules of a package whose `__init__.by` cannot be transpiled fail to import, as
+/// those of a package whose `__init__.py` python cannot compile do, rather than being imported
+/// as modules of no package
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_collects_no_test_of_a_package_whose_initializer_cannot_be_transpiled() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::create_dir_all(dir.path().join("tests/pkg")).unwrap();
+    fs::write(
+        dir.path().join("tests/pkg/__init__.by"),
+        "VALUE = 1\n\n\ndef broken(:\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/pkg/test_x.by"),
+        "def test_x():\n    pass\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    server.shutdown();
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        ["tests/pkg/test_x.by::<error \"test_x.by\">"],
+        "{answer:#}"
+    );
+    let error = &answer["files"][0]["tests"][0];
+    assert_eq!(
+        error["summary"], "SyntaxError: Expected a parameter or the end of the parameter list",
+        "{error:#}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("tests/pkg/__init__.by\", line 4")),
+        "{error:#}"
+    );
+}
+
+/// `by/testCollectionOutput` after a collection is what it wrote: `by`'s own staging output first,
+/// then what pytest and the project's code wrote on standard output and error, in the order it was
+/// written, and pytest's report of what it collected, the errors among it, as a run of pytest
+/// ends with it
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_gives_what_the_collection_wrote() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    // pytest captures nothing of what the code it imports writes
+    collection_project(dir.path(), &python, "addopts = \"-s\"\n");
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import sys\n\n\
+         print(\"conftest out 1\")\n\
+         print(\"conftest err 2\", file=sys.stderr)\n\
+         print(\"conftest out 3\")\n\
+         print(\"conftest err 4\", file=sys.stderr)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_a.by"),
+        "let x: int = \"not an int\"\n\n\ndef test_a():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_broken.py"),
+        "import missing_module_of_the_collection_test\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    server.settled_test_items(&serde_json::json!({}));
+    let output = server.request("by/testCollectionOutput", &serde_json::Value::Null);
+    server.shutdown();
+    let text = output["output"].as_str().unwrap_or_default();
+    let mut at = 0;
+    for written in [
+        "error[invalid-assignment]",
+        "conftest out 1",
+        "conftest err 2",
+        "conftest out 3",
+        "conftest err 4",
+        "tests/test_a.by::test_a",
+        "ERROR collecting tests/test_broken.py",
+        "ModuleNotFoundError: No module named 'missing_module_of_the_collection_test'",
+        "short test summary info",
+        "1 test collected, 1 error",
+    ] {
+        let found = text[at..]
+            .find(written)
+            .unwrap_or_else(|| panic!("no {written:?} after {at}:\n{text}"));
+        at += found + written.len();
+    }
+    assert_eq!(output["exitCode"], 0, "{output:#}");
+    assert_eq!(output["cut"], false, "{output:#}");
+    assert_eq!(output["command"][1], "collect-tests", "{output:#}");
+    assert_eq!(
+        output["cwd"],
+        dunce::canonicalize(dir.path())
+            .unwrap()
+            .display()
+            .to_string(),
+        "{output:#}"
+    );
+}
+
+/// a terminal reporter a plugin put in place of pytest's writes what it writes as the session
+/// finishes, which it never does in a collection: nothing of pytest's report of what was collected
+/// is written for it, and nothing of by's own
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn the_server_writes_no_report_for_a_terminal_reporter_of_a_plugin() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    collection_project(dir.path(), &python, "");
+    fs::write(
+        dir.path().join("conftest.py"),
+        "import sys\n\nimport pytest\n\n\n\
+         class Reporter:\n    \
+             def write_line(self, line, **options):\n        \
+                 sys.stdout.write(line + \"\\n\")\n\n\n\
+         @pytest.hookimpl(trylast=True)\n\
+         def pytest_configure(config):\n    \
+             config.pluginmanager.unregister(name=\"terminalreporter\")\n    \
+             config.pluginmanager.register(Reporter(), \"terminalreporter\")\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_a.by"),
+        "def test_a():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_broken.py"),
+        "raise ValueError(\"boom\")\n",
+    )
+    .unwrap();
+
+    let mut server = LspServer::start(dir.path(), cache.path());
+    let answer = server.settled_test_items(&serde_json::json!({}));
+    let output = server.request("by/testCollectionOutput", &serde_json::Value::Null);
+    server.shutdown();
+    assert_eq!(
+        collected_ids(dir.path(), &answer),
+        [
+            "tests/test_a.by::test_a",
+            "tests/test_broken.py::<error \"test_broken.py\">"
+        ],
+        "{answer:#}"
+    );
+    let text = output["output"].as_str().unwrap_or_default();
+    assert!(
+        !text.contains("Traceback") && !text.contains("collected"),
+        "{output:#}"
+    );
 }
 
 /// nothing is sent about the tests before the first answer, which is put together from the
@@ -29850,6 +30178,7 @@ fn says_what_stopped_pytest(pytest: &str, conftest: Option<&str>, reason: &str) 
 
     let mut server = LspServer::start(dir.path(), cache.path());
     let answer = server.settled_test_items(&serde_json::json!({}));
+    let output = server.request("by/testCollectionOutput", &serde_json::Value::Null);
     server.shutdown();
     assert!(
         answer["collectionUnavailable"]
@@ -29857,6 +30186,15 @@ fn says_what_stopped_pytest(pytest: &str, conftest: Option<&str>, reason: &str) 
             .is_some_and(|unavailable| unavailable.starts_with(reason)),
         "{answer:#}"
     );
+    // what stopped pytest is in what the collection wrote, as pytest wrote it
+    if let Some(stopped) = reason.strip_prefix("pytest stopped before it collected anything: ") {
+        assert!(
+            output["output"]
+                .as_str()
+                .is_some_and(|output| output.contains(stopped)),
+            "{output:#}"
+        );
+    }
     assert_eq!(answer["errors"], serde_json::json!([]), "{answer:#}");
     assert_eq!(
         collected_ids(dir.path(), &answer),

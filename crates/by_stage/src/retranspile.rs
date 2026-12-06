@@ -278,7 +278,7 @@ pub struct Refusal {
 pub struct UnparsedModule {
     /// the file asked about, as it was named
     source: PathBuf,
-    unparsed: crate::emit::Unparsed,
+    unparsed: crate::emit::Uncompilable,
     /// the parser's error, one line, as a refusal carries the checker's, see
     /// [`Retranspile::refusing_unparsed`]
     #[serde(skip)]

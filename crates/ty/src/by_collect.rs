@@ -2,17 +2,29 @@
 //! server, which draws its test tree from them
 //!
 //! the project is staged as `by run` stages it, so pytest imports its `.by` modules where they are,
-//! and collects them under their `.by` paths. collecting imports every test module and `conftest`,
-//! which runs the project's code: the server never asks for it in a workspace the client does not
-//! trust
+//! and collects them under their `.by` paths, but for what `by check` reports, which stops a `by
+//! run` and not a collection: a `.by` module that cannot be read, parsed or transpiled is still a
+//! module of the program, which raises, as it is imported, the error python raises for a module
+//! it cannot compile, so pytest collects the project as it collects the python equivalent, and
+//! reports what fails to import as its own errors. collecting imports every test module and
+//! `conftest`, which runs the project's code: the server never asks for it in a workspace the
+//! client does not trust
 //!
 //! what it writes is always one json object, at the path it was given:
 //!
-//! - `{"unavailable": "<why>"}` when pytest cannot be run: a `.by` module of the project does not
-//!   check, so `by run` runs none of it, the interpreter cannot import pytest, its pytest is too
-//!   old for by's plugin, or pytest stopped before it collected anything
+//! - `{"unavailable": "<why>"}` when pytest cannot be run: the interpreter cannot be found or
+//!   cannot import pytest, its pytest is too old for by's plugin, or pytest stopped before it
+//!   collected anything
 //! - otherwise `{"items": [...], "errors": [...]}`, read by `ty_server`'s test collection, see
 //!   [`BY_COLLECT_SRC`]
+//!
+//! it exits with `0` whenever it wrote one, whatever pytest found, and otherwise as `by` exits for
+//! an error of its own
+//!
+//! what it prints, on its standard output and error, is what a run of pytest would: `by`'s own
+//! staging output, what pytest and the project's code write as pytest collects, unbuffered so
+//! that the two streams keep their order where they are one, and pytest's report of what it
+//! collected. why pytest cannot be run is printed too
 //!
 //! nothing is written back into the project: pytest's cache goes to a directory of the run's own,
 //! beside the file it writes, and so does coverage.py's data file, the reports and logs pytest and
@@ -28,6 +40,7 @@ use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
+use by_stage::emit::CheckGate;
 
 use crate::ExitStatus;
 use crate::args::LoweringArgs;
@@ -38,10 +51,11 @@ use crate::by_commands::{
 /// the module of the run directory the collection runs as `__main__`
 pub(crate) const BY_COLLECT_FILENAME: &str = "_by_collect.py";
 
-/// `by collect-tests`: stage the project around the working directory as `by run` does and have
-/// pytest collect its tests, writing what it found to `out`. with `until_stdin_closes`, it leads a
-/// process group of its own, which closing its standard input ends whole, pytest and what pytest
-/// started included: that is how a collection ends with the language server that asked for it
+/// `by collect-tests`: stage the project around the working directory as `by run` does, but for
+/// what `by check` reports, and have pytest collect its tests, writing what it found to `out`.
+/// with `until_stdin_closes`, it leads a process group of its own, which closing its standard
+/// input ends whole, pytest and what pytest started included: that is how a collection ends with
+/// the language server that asked for it
 pub(crate) fn cmd_collect_tests(
     out: &Path,
     python: Option<&Path>,
@@ -88,15 +102,12 @@ pub(crate) fn cmd_collect_tests(
         python,
         false,
         RunTarget::Module(Some(COLLECT_MODULE)),
+        CheckGate::ParseErrorsOnly,
     ) {
         Ok(Ok(run)) => run,
-        Ok(Err(_)) => {
-            return unavailable(
-                out,
-                "a `.by` module of the project does not pass `by check`, and pytest collects \
-                 the tests only as `by run pytest` runs them, once every one does",
-            );
-        }
+        // `by` refused to run the collection's own module, having said why, which is no fault of
+        // the project's: staging refuses nothing of it for what `by check` reports
+        Ok(Err(status)) => return Ok(status),
         Err(error) => return unavailable(out, &format!("{error:#}")),
     };
 
@@ -121,10 +132,12 @@ pub(crate) fn cmd_collect_tests(
         ))
         .env_remove(ty_static::EnvVars::BY_TEST_REPORTER)
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        // what python writes on standard output reaches it as it is written, in order with what
+        // it writes on standard error, which is not buffered
+        .env("PYTHONUNBUFFERED", "1")
         .env("COVERAGE_FILE", scratch.path().join(".coverage"))
         .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .stdin(Stdio::null());
     let child = command.spawn().with_context(|| {
         format!(
             "could not run `{}`, the interpreter from {}",
@@ -207,8 +220,14 @@ mod process_group {
 /// the module the runner runs, [`BY_COLLECT_FILENAME`] without its extension
 const COLLECT_MODULE: &str = "_by_collect";
 
-/// write that pytest cannot be run, and why
+/// write that pytest cannot be run, and why, which is also said on standard error, where what the
+/// collection writes is read
+#[expect(
+    clippy::print_stderr,
+    reason = "why nothing was collected is part of what the collection writes"
+)]
 fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
+    eprintln!("the tests cannot be collected: {reason}");
     let answer = serde_json::json!({ "unavailable": reason });
     std::fs::write(out, serde_json::to_vec(&answer)?)
         .with_context(|| format!("could not write {}", out.display()))?;
@@ -254,9 +273,10 @@ fn unavailable(out: &Path, reason: &str) -> anyhow::Result<ExitStatus> {
 /// that failed to import, is written as `unavailable`, with pytest's error first
 ///
 /// once pytest has collected, the interpreter ends at once, so nothing pytest or a plugin does as
-/// a session finishes or is unconfigured runs. what they write before that is switched off before
-/// it is opened: the junit report, the log file, the `--debug` trace, pytest-cov's measurement,
-/// pytest-reportlog's log and pytest-html's report
+/// a session finishes or is unconfigured runs, but for what pytest's terminal reporter writes of
+/// its own then, its report of the errors, the warnings and the count of what was collected. what
+/// they write before that is switched off before it is opened: the junit report, the log file,
+/// the `--debug` trace, pytest-cov's measurement, pytest-reportlog's log and pytest-html's report
 pub(crate) const BY_COLLECT_SRC: &str = r#"# generated by `by collect-tests` — the tests pytest collects, as json
 import json
 import os
@@ -278,6 +298,12 @@ def _write(out, answer):
     os.replace(partial, out)
 
 
+def _unavailable(out, reason):
+    # pytest cannot be run, for `reason`, which is said where what the collection writes is read
+    sys.stderr.write(f"the tests cannot be collected: {reason}\n")
+    _write(out, {"unavailable": reason})
+
+
 _OUT = sys.argv[1]
 
 try:
@@ -287,16 +313,14 @@ try:
     from _pytest.config import ConftestImportFailure as _ConftestImportFailure
     from _pytest.pathlib import ImportPathMismatchError as _ImportPathMismatchError
 except ImportError as error:
-    _write(_OUT, {"unavailable": f"pytest cannot be imported: {error}"})
+    _unavailable(_OUT, f"pytest cannot be imported: {error}")
     sys.exit(0)
 
 if getattr(pytest, "version_tuple", (0,)) < _OLDEST_PYTEST:
-    _write(
+    _unavailable(
         _OUT,
-        {
-            "unavailable": f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
-            f"and this is pytest {pytest.__version__}"
-        },
+        f"`by run` runs pytest {'.'.join(map(str, _OLDEST_PYTEST))} or later, "
+        f"and this is pytest {pytest.__version__}",
     )
     sys.exit(0)
 
@@ -349,6 +373,7 @@ class _Collection:
         # id, see `pytest_make_collect_report`
         self._summaries = {}
         self._rootpath = ""
+        self._config = None
         # the parser of pytest's arguments, and the usage error it raised
         self._parser = None
         self.usage_error = None
@@ -388,6 +413,7 @@ class _Collection:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_configure(self, config):
+        self._config = config
         self._rootpath = str(config.rootpath)
         # read by the `pytest_configure` of the junit and logging plugins, pytest-reportlog and
         # pytest-html, which open or truncate their files there, and run after this
@@ -539,15 +565,46 @@ class _Collection:
 
     def end(self):
         # the session is never finished: what pytest and its plugins do as a session ends, write
-        # a report or remove the snapshots no test used, is not for a run that ran no test
+        # a report or remove the snapshots no test used, is not for a run that ran no test. what
+        # pytest's own terminal reporter writes then is written all the same, as it is pytest's
+        # report of what it collected
+        answer = self.answer(None)
+        _summarize(self._config)
+        sys.stdout.flush()
         sys.stderr.flush()
-        _write(_OUT, self.answer(None))
+        _write(_OUT, answer)
         os._exit(0)
 
     def answer(self, code):
         if self.collecting:
             return {"items": self.items, "errors": self.errors}
         return self.stopped("".join(self.stderr.written), code)
+
+
+def _summarize(config):
+    # what pytest's terminal reporter writes as a session finishes that is its own and not a
+    # plugin's: the errors, the warnings and the short summary, which `--no-summary` leaves out,
+    # and then the count of what was collected. a reporter a plugin put in its place is the
+    # plugin's, which writes what it writes as the session finishes, which it never does here
+    from _pytest.terminal import TerminalReporter
+
+    reporter = None if config is None else config.pluginmanager.get_plugin("terminalreporter")
+    if not isinstance(reporter, TerminalReporter):
+        return
+    try:
+        reporter.write_line("")
+        if not reporter.no_summary:
+            # its implementation of `pytest_terminal_summary`, a wrapper around the plugins'
+            summary = reporter.pytest_terminal_summary()
+            try:
+                next(summary)
+                next(summary)
+            except StopIteration:
+                pass
+        reporter.summary_stats()
+    except Exception:
+        # the report is pytest's, and what was collected is written whatever becomes of it
+        pass
 
 
 def _crash(longrepr):
