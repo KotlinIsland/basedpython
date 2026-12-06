@@ -861,7 +861,11 @@ impl Checker<'_> {
         | Refusal::Duplicate { tag, .. } = &refused.why
             && !matches!(
                 tag,
-                DjangoTag::Block | DjangoTag::Extends | DjangoTag::Filter
+                DjangoTag::Block
+                    | DjangoTag::Extends
+                    | DjangoTag::Filter
+                    | DjangoTag::For
+                    | DjangoTag::If
             )
         {
             return None;
@@ -3378,6 +3382,57 @@ mod tests {
             compiled(
                 "{{ user.books.0|default:_('a b')|upper }}{{ 'a b'|upper }}{{ 1.5e3 }}{{ -1 }}\
                  {{ title|default:\"it's\" }}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_for_that_is_not_written_for_x_in_y_is_reported() {
+        assert_eq!(
+            compiled("{% for book %}x{% endfor %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `for` is written `for x in y` [{% for book %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% for a, in books %}x{% endfor %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `for` takes names to loop over, separated \
+                 by commas [a,]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_condition_if_cannot_read_is_reported() {
+        assert_eq!(
+            compiled("{% if a and %}x{% endif %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: this condition is not one `if` can read \
+                 [if a and]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% if a %}x{% elif b c %}y{% endif %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: this condition is not one `if` can read \
+                 [elif b c]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% if a %}x{% else b %}y{% endif %}").diagnostics(),
+            ["invalid-template-tag-arguments Error: `else` takes no argument [{% else b %}]"]
+        );
+    }
+
+    #[test]
+    fn a_for_and_an_if_django_reads_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% for a, b in books reversed %}{% endfor %}\
+                 {% if not a or b in c and d is not e %}{% elif a >= 1 %}{% endif %}"
             )
             .diagnostics(),
             Vec::<String>::new()

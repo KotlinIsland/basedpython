@@ -412,8 +412,7 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks the arguments of Django's own template tags against what each
-    /// tag's compile function takes: a `{% block %}` with no name or with two,
-    /// an `{% extends %}` with no template or with two.
+    /// tag's compile function takes.
     ///
     /// ## Why is this bad?
     /// Django raises `TemplateSyntaxError` when it compiles the template, so the
@@ -423,11 +422,17 @@ declare_lint! {
     /// the project registers under the same name reads its arguments its own
     /// way, and is not checked.
     ///
+    /// Only what a tag's compile function refuses is reported, never what its
+    /// arguments are worth when the template renders: a variable that isn't
+    /// there, a route that doesn't exist, a format `{% now %}` can't use.
+    ///
     /// ## Examples
     /// ```django
     /// {% block %}{% endblock %}             {# error: `block` takes a name #}
     /// {% extends "a.html" "b.html" %}       {# error: `extends` takes one template #}
     /// {% filter escape %}{% endfilter %}    {# error: `filter` does not take `escape` #}
+    /// {% for book %}{% endfor %}            {# error: `for` is written `for x in y` #}
+    /// {% if a and %}{% endif %}             {# error: not a condition `if` can read #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
         summary: "detects arguments one of django's own template tags does not take",
