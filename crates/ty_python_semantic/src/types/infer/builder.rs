@@ -5013,6 +5013,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // (single target, no unpackings). That means it's a valid syntactic form
                     // for a legacy TypeVar creation; check for that.
                     let callable_type = self.infer_callee(&call_expr.func, TypeContext::default());
+                    self.check_direct_fixture_call(call_expr);
                     // basedpython `x = a?.f()`: as in `infer_call_expression`, the call is a link
                     // of the chain, so it calls the present-receiver callable and the chain's
                     // `None` rides out to the call's own type
@@ -13106,6 +13107,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             TypeContext::default()
         };
         let callable_type = self.infer_callee(&call_expression.func, callee_tcx);
+        self.check_direct_fixture_call(call_expression);
 
         // basedpython `a?.b()`: the `?.` short-circuit covers the call too, matching the
         // `None if a is None else a.b()` lowering, so call the present-receiver callable and

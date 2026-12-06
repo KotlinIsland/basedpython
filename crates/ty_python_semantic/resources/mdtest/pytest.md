@@ -12194,6 +12194,232 @@ import pytest
 def test_mode(mode, level) -> None: ...
 ```
 
+## A fixture is requested, not called
+
+What `@pytest.fixture` gives back fails the test whenever it is called, with an exception
+`except Exception` does not catch. A call of a name every binding of which that may reach it holds a
+fixture is reported where the call certainly runs, in a test or a fixture, whether the decorator is
+applied as one or by calling it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: Any = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: Any = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_called.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def user() -> str:
+    return "alice"
+
+def _make() -> str:
+    return "made"
+
+made = pytest.fixture()(_make)
+
+def test_user() -> None:
+    # snapshot: direct-fixture-call
+    value = user()
+
+def test_made() -> None:
+    made()  # error: [direct-fixture-call] "Fixture `made` is called directly"
+
+@pytest.fixture
+def uses_user() -> str:
+    return user()  # error: [direct-fixture-call]
+
+def test_uses_user(uses_user) -> None: ...
+```
+
+```snapshot
+error[direct-fixture-call]: Fixture `user` is called directly
+  --> src/test_called.py:14:13
+   |
+14 |     value = user()
+   |             ^^^^^^
+   |
+  ::: src/test_called.py:4:5
+   |
+ 4 | def user() -> str:
+   |     ---- `user` is declared a fixture here
+info: pytest fails the test whenever a fixture is called; a test or fixture gets its value by requesting it as a parameter
+```
+
+A fixture `name=` gives another name is named by the name pytest finds it under:
+
+`test_renamed.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="account")
+def make_account() -> str:
+    return "alice"
+
+def test_account() -> None:
+    make_account()  # error: [direct-fixture-call] "Fixture `account` is called directly, through `make_account`"
+```
+
+A call that may not run, or whose failure pytest may not report, is not reported: one a `try` or a
+`with` guards, whose handlers or context manager may catch what the call raises, one a condition
+guards, one in a function that is neither a test nor a fixture, or in a `lambda`, which nothing may
+call, and one in a test pytest may skip or expect to fail:
+
+`test_may_not_fail.py`:
+
+```py
+import contextlib
+import pytest
+
+@pytest.fixture
+def user() -> str:
+    return "alice"
+
+def test_caught() -> None:
+    try:
+        user()  # ok
+    except BaseException:
+        pass
+
+def test_suppressed() -> None:
+    with contextlib.suppress(BaseException):
+        user()  # ok
+
+def test_unreached() -> None:
+    if False:
+        user()  # ok
+
+def helper() -> str:
+    return user()  # ok
+
+def test_lambda() -> None:
+    call = lambda: user()  # ok
+
+@pytest.mark.skip
+def test_marked_skip() -> None:
+    user()  # ok
+
+@pytest.mark.skipif(True, reason="")
+def test_marked_skipif() -> None:
+    user()  # ok
+
+@pytest.mark.xfail(strict=True)
+def test_xfail() -> None:
+    user()  # ok
+
+if __name__ == "__main__":
+    user()  # ok
+```
+
+A name that may hold something else where it is called is not reported, and neither is a fixture
+that is named without being called:
+
+`test_not_called.py`:
+
+```py
+import pytest
+
+def flag() -> bool:
+    return True
+
+def plain() -> str:
+    return "plain"
+
+if flag():
+    @pytest.fixture
+    def maybe() -> str:
+        return "fixture"
+
+else:
+    maybe = plain
+
+def test_maybe() -> None:
+    maybe()  # ok
+
+@pytest.fixture
+def user() -> str:
+    return "alice"
+
+def test_named() -> None:
+    assert user  # ok
+```
+
 ## A parametrized name is one the test uses
 
 pytest checks each name a `parametrize` mark passes against the names the test uses: those it asks

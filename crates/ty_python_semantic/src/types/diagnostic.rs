@@ -239,6 +239,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&FIXTURE_SCOPE_MISMATCH);
     registry.register_lint(&CYCLIC_FIXTURE_DEPENDENCY);
     registry.register_lint(&MISSING_REQUEST_PARAM);
+    registry.register_lint(&DIRECT_FIXTURE_CALL);
     registry.register_lint(&UNANNOTATED_MODEL_FIELD);
     registry.register_lint(&ESCAPING_LOCAL);
     registry.register_lint(&UNDECLARED_RAISE);
@@ -2591,6 +2592,51 @@ declare_lint! {
     /// ```
     pub(crate) static MISSING_REQUEST_PARAM = {
         summary: "detects `request.param` read where pytest passes no parameter",
+        status: LintStatus::stable("0.0.6"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for calls of a name that certainly holds a pytest fixture: every binding of it that
+    /// may reach the call is a function `@pytest.fixture` decorates, or the result of applying the
+    /// decorator by calling it.
+    ///
+    /// A call is reported only where it certainly fails a test: in the body of a test or a
+    /// fixture, where it runs whenever the function runs on past what comes before it, outside any
+    /// `try` and any `with`, whose handlers or context manager may catch what it raises, and where
+    /// pytest may neither skip the test nor expect it to fail, as `missing-request-param` reads a
+    /// `request.param`. A call in any other function, which may never be called, is not.
+    ///
+    /// ## Why is this bad?
+    /// What `@pytest.fixture` gives back fails the test whenever it is called, with
+    /// `Failed: Fixture "user" called directly`, an exception `except Exception` does not catch. A
+    /// test or a fixture gets a fixture's value by requesting it as a parameter.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.fixture
+    /// def user() -> str:
+    ///     return "alice"
+    ///
+    /// def test_user():
+    ///     name = user()  # error: [direct-fixture-call]
+    ///     assert name == "alice"
+    /// ```
+    ///
+    /// Use instead:
+    ///
+    /// ```py
+    /// def test_user(user):
+    ///     assert user == "alice"
+    /// ```
+    pub(crate) static DIRECT_FIXTURE_CALL = {
+        summary: "detects calls of a pytest fixture",
         status: LintStatus::stable("0.0.6"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

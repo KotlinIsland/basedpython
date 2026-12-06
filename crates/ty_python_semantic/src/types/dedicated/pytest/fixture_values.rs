@@ -228,9 +228,22 @@ pub(super) fn named_value<'db>(
 
 /// whether an exception the expression at `expression`, evaluated in `scope` on the `request` of
 /// `function`, raises certainly fails the tests that run it: it is evaluated whenever the function
-/// runs on past what comes before it, outside any `try` and any `with`, and pytest may neither skip
-/// the test nor expect it to fail (see the module docs)
+/// runs (see [`evaluated_whenever_run`]), and pytest may neither skip the test nor expect it to
+/// fail (see the module docs)
 pub(super) fn fails_where_evaluated<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    scope: ScopeId<'db>,
+    expression: TextRange,
+) -> bool {
+    evaluated_whenever_run(db, function, scope, expression)
+        && !may_be_expected_to_fail(db, function)
+}
+
+/// whether the expression at `expression`, in `scope`, is evaluated whenever `function` runs on
+/// past what comes before it: in the function's own body, outside any `try` and any `with`, and
+/// after nothing that may return. this reads only the function's syntax
+pub(super) fn evaluated_whenever_run<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     scope: ScopeId<'db>,
@@ -255,10 +268,7 @@ pub(super) fn fails_where_evaluated<'db>(
     for before in &node.body[..position] {
         returns.visit_stmt(before);
     }
-    if returns.found || !runs_unconditionally(statement, expression) {
-        return false;
-    }
-    !may_be_expected_to_fail(db, function)
+    !returns.found && runs_unconditionally(statement, expression)
 }
 
 /// whether `statement`, a statement of a function's body, evaluates the expression at `target`

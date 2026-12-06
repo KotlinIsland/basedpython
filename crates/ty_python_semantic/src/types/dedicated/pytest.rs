@@ -28,7 +28,7 @@ use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
+use ty_python_core::scope::{NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::place::known_module_symbol;
@@ -215,6 +215,79 @@ pub(in crate::types) fn is_own_name<'db>(
     fixtures::fixture_declaration(db, function.definition(db))
         .as_ref()
         .is_some_and(|declaration| declaration.is_named(function.name(db), name))
+}
+
+/// a call of a fixture that certainly fails the test that makes it (see [`direct_fixture_call`])
+pub(in crate::types) struct DirectFixtureCall<'db> {
+    /// the fixture called, of the bindings that may reach the call the first
+    pub(in crate::types) fixture: Definition<'db>,
+    /// the name pytest certainly finds the fixture under, where it is known
+    pub(in crate::types) name: Option<Name>,
+}
+
+/// the call at `call` of `callee`, in `scope`, where the name certainly holds a fixture and the
+/// call certainly fails the test that runs it: every binding of the name that may reach the call
+/// binds what pytest's fixture decorator gives back, which fails with `Failed` whenever it is
+/// called, an exception `except Exception` does not catch:
+///
+/// ```py
+/// @pytest.fixture
+/// def user() -> str: ...
+///
+/// def test_user():
+///     user()  # Failed: Fixture "user" called directly
+/// ```
+///
+/// the call is made in the body of a test or a fixture pytest runs, wherever that runs on past what
+/// comes before it, outside any `try` and any `with`, and the test may not be skipped or expected
+/// to fail (see [`fixture_values::fails_where_evaluated`]). a call in a helper, a lambda or a
+/// function nested in a test, or at a module's top level, may never run. a binding of a class body
+/// is not read, as pytest finds a method fixture through the class, and neither is
+/// pytest-asyncio's decorator, which wraps pytest's
+pub(in crate::types) fn direct_fixture_call<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    callee: &ast::ExprName,
+    call: TextRange,
+) -> Option<DirectFixtureCall<'db>> {
+    let ty_python_core::scope::NodeWithScopeKind::Function(function) = scope.node(db) else {
+        return None;
+    };
+    // what reaches the name is asked last: it may ask which bindings of the scope may run, which
+    // may infer the very expression the call is in
+    let file = scope.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let definition = semantic_index(db, file).expect_single_definition(db, function.node(&module));
+    let function = infer_definition_types(db, definition).function_type(definition)?;
+    if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest)
+        || !fixture_values::evaluated_whenever_run(db, function, scope, call)
+    {
+        return None;
+    }
+    let definitions = marks::reaching_definitions(db, file, callee)?;
+    let declaration = |definition: &Definition<'db>| {
+        if definition.scope(db).node(db).scope_kind() == ScopeKind::Class {
+            return None;
+        }
+        fixtures::fixture_declaration(db, *definition)
+            .as_ref()
+            .filter(|declaration| !declaration.is_for_asyncio())
+    };
+    let first = *definitions.first()?;
+    if !definitions
+        .iter()
+        .all(|definition| declaration(definition).is_some())
+        || !fixture_values::fails_where_evaluated(db, function, scope, call)
+    {
+        return None;
+    }
+    let name = declaration(&first)
+        .and_then(|declaration| declaration.certain_name(&callee.id))
+        .cloned();
+    Some(DirectFixtureCall {
+        fixture: first,
+        name,
+    })
 }
 
 /// the fixtures a fixture request resolves to

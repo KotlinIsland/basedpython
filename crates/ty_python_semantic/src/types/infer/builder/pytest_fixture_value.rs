@@ -1,9 +1,12 @@
+use ruff_db::diagnostic::{Annotation, Span};
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
+use ruff_text_size::Ranged;
 
 use crate::types::context::LintDiagnosticGuardBuilder;
 use crate::types::dedicated::pytest;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
-use crate::types::diagnostic::UNKNOWN_FIXTURE;
+use crate::types::diagnostic::{DIRECT_FIXTURE_CALL, UNKNOWN_FIXTURE};
 use crate::types::infer::builder::TypeInferenceBuilder;
 use crate::types::{FunctionType, Type};
 
@@ -61,5 +64,48 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                  `AttributeError: 'TopRequest' object has no attribute 'param'`",
             );
         }
+    }
+
+    /// basedpython: reports a call of a name that certainly holds a pytest fixture, where it
+    /// certainly fails the test that makes it (see [`pytest::direct_fixture_call`])
+    pub(super) fn check_direct_fixture_call(&self, call_expression: &ast::ExprCall) {
+        let db = self.db();
+        if !self.context.should_check_file() {
+            return;
+        }
+        let ast::Expr::Name(callee) = &*call_expression.func else {
+            return;
+        };
+        let Some(call) =
+            pytest::direct_fixture_call(db, self.scope(), callee, call_expression.range())
+        else {
+            return;
+        };
+        let Some(builder) = self
+            .context
+            .report_lint(&DIRECT_FIXTURE_CALL, call_expression)
+        else {
+            return;
+        };
+        let mut diagnostic = match &call.name {
+            Some(name) if *name != callee.id => builder.into_diagnostic(format_args!(
+                "Fixture `{name}` is called directly, through `{}`",
+                callee.id
+            )),
+            _ => {
+                builder.into_diagnostic(format_args!("Fixture `{}` is called directly", callee.id))
+            }
+        };
+        let fixture_module =
+            parsed_module(db, call.fixture.program_file(db).python_file(db)).load(db);
+        let declared = call.name.as_ref().unwrap_or(&callee.id);
+        diagnostic.annotate(
+            Annotation::secondary(Span::from(call.fixture.focus_range(db, &fixture_module)))
+                .message(format_args!("`{declared}` is declared a fixture here")),
+        );
+        diagnostic.info(
+            "pytest fails the test whenever a fixture is called; \
+             a test or fixture gets its value by requesting it as a parameter",
+        );
     }
 }

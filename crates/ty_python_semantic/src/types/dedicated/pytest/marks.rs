@@ -454,7 +454,14 @@ pub(super) fn module_definitions<'db>(
 
 /// the definitions of `scope` that the checker takes never to run but that may run at runtime, with
 /// the names they bind, sorted by name
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+///
+/// whether a binding is reachable may infer a condition, which may ask what reaches a name read in
+/// it. none is the fixpoint's start
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
 fn unreachable_runtime_definitions<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
