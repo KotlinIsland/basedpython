@@ -18,6 +18,7 @@ basedpython supports django models. the type checker understands django's unanno
 - `Author(name="Alice", birthday=None)` constructor checks correctly
 - all constructor parameters are optional (django enforces constraints at save time, not construction)
 - foreign key fields, foreign key attnames, the automatic `id` and `pk` are all constructor keywords: `Book(author_id=1)`, `Book(author=author_instance)` and `Author(id=1)`
+- a property with a setter is a constructor keyword too, taking what its setter takes, as django assigns a keyword that names no field to the property of that name: `Author(full_name="Ada Lovelace")`. a property without a setter raises when django assigns it, and a `cached_property` is no property, so both are reported
 - reverse accessors: `author.book_set` resolves to `RelatedManager[Book]`
     - a relation to `"self"` or to the model's own name gives the model its own reverse accessor, so `ForeignKey("self", related_name="children")` gives `node.children`. one declared on an abstract model relates each concrete model inheriting it to itself. a symmetrical many-to-many relation to the model, which `ManyToManyField("self")` is unless `symmetrical=False`, has none
     - an `"app_label.Model"` reference names the model itself when the label is its own. the label is the model's `Meta.app_label`, or else the label of the app holding its module, which only the app registry knows, so without a `Meta.app_label` the accessor may be there

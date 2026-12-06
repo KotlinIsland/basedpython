@@ -1342,6 +1342,57 @@ Author(nom="typo")
 Book(contributors=[author])
 ```
 
+## Constructor keywords for properties
+
+`Model.__init__` assigns a keyword that names no field to the property of that name, so a property
+with a setter is a constructor parameter, taking what its setter takes. A property without a setter
+raises `AttributeError` when django assigns it, and a `cached_property` or a method is no property.
+
+```py
+from functools import cached_property
+
+from django.db import models
+
+class Named:
+    @property
+    def nick(self) -> str:
+        return ""
+
+    @nick.setter
+    def nick(self, value: str) -> None: ...
+
+class Person(Named, models.Model):
+    name = models.CharField(max_length=100)
+
+    @property
+    def full(self) -> str:
+        return self.name
+
+    @full.setter
+    def full(self, value: str) -> None:
+        self.name = value
+
+    @property
+    def shout(self) -> str:
+        return self.name.upper()
+
+    @cached_property
+    def initials(self) -> str:
+        return self.name[:1]
+
+Person(full="Ada Lovelace")  # ok
+Person(nick="ada")  # ok
+
+# error: [invalid-argument-type]
+Person(full=1)
+
+# error: [unknown-argument] "Argument `shout` does not match any known parameter"
+Person(shout="ADA")
+
+# error: [unknown-argument] "Argument `initials` does not match any known parameter"
+Person(initials="A")
+```
+
 ## Field names
 
 The `name` parameter overrides the name of the attribute. Django installs the field under that name,

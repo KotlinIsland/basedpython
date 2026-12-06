@@ -40,7 +40,9 @@ use crate::place::{
 };
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
-use crate::types::attribute_write::{DescriptorSetterDomain, descriptor_setter_domain};
+use crate::types::attribute_write::{
+    DescriptorSetterDomain, attribute_write_requirement, descriptor_setter_domain,
+};
 use crate::types::call::{Argument, ArgumentParameter, CallArguments};
 use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
 use crate::types::creation::{
@@ -6345,9 +6347,10 @@ pub(in crate::types) fn synthesized_member_names<'db>(
 
 /// extra keyword parameters django's `Model.__init__` accepts beyond the
 /// names of the fields the model declares: the automatic `id`, the `pk` alias,
-/// the `<field>_id` attnames, and the parent links with their attnames. each
-/// takes what assigning the attribute does. all optional and none-able —
-/// requiredness is a `save` concern
+/// the `<field>_id` attnames, the parent links with their attnames, and the
+/// properties with a setter. each takes what assigning the attribute does. all
+/// optional, and all but the properties none-able — requiredness is a `save`
+/// concern
 pub(in crate::types) fn extra_constructor_parameters<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -6398,7 +6401,64 @@ pub(in crate::types) fn extra_constructor_parameters<'db>(
             extras.push((name, optional(ty)));
         }
     }
+    extras.extend(property_constructor_parameters(db, env, class));
     extras
+}
+
+/// the properties `Model.__init__` sets from the keywords left over once the fields have taken
+/// theirs: the names `_meta._property_names` gives, each the first a class of the mro binds,
+/// where what it binds is a `property`. each takes what assigning the property does. one without
+/// a setter is no parameter: django's `setattr` raises `AttributeError` for it
+///
+/// django reads the classes as they run, so a class a stub declares is read from the class the
+/// stub describes in the runtime module, and one without such a class adds no name
+fn property_constructor_parameters<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Vec<(Name, Type<'db>)> {
+    let instance = Type::instance(db, env, class.default_specialization(db));
+    let mut parameters = Vec::new();
+    let mut seen = FxHashSet::default();
+    for base in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
+        let Some(literal) = base.class_literal(db).as_static() else {
+            continue;
+        };
+        let body = literal.body_scope(db);
+        let (body, body_env) = if body.file(db).is_stub(db) {
+            let Some(runtime) = runtime_class_body(db, literal.definition(db)) else {
+                continue;
+            };
+            (runtime, ProgramEnvironment::from_scope(runtime))
+        } else {
+            (body, env.clone())
+        };
+        let property = KnownClass::Property.to_instance(db, &body_env);
+        let table = place_table(db, body);
+        let use_def = use_def_map(db, body);
+        for (symbol, bindings) in use_def.all_end_of_scope_symbol_bindings() {
+            let name = table.symbol(symbol).name();
+            let Some(ty) = place_from_bindings(db, &body_env, bindings)
+                .place
+                .ignore_possibly_undefined()
+            else {
+                continue;
+            };
+            if !seen.insert(name.clone()) || !ty.is_subtype_of(db, &body_env, property) {
+                continue;
+            }
+            if let Type::PropertyInstance(property) = ty
+                && property.setter(db).is_none()
+            {
+                continue;
+            }
+            let write = attribute_write_requirement(db, env, instance, name, None)
+                .write_type(db, env)
+                .unwrap_or_else(Type::unknown);
+            parameters.push((name.clone(), write));
+        }
+    }
+    parameters
 }
 
 // ---------------------------------------------------------------------------
