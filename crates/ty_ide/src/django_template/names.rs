@@ -1522,6 +1522,7 @@ INSTALLED_APPS = ['django.contrib.admin', 'blog']
             "f'{BASE_DIR}/{SUB}'",
             "f'{BASE_DIR!s}' '/templates'",
             "f'{os.path.join(BASE_DIR, SUB)}'",
+            "f\"{''}{BASE_DIR}/templates\"",
         ] {
             assert_eq!(check(&engines(directory), views), REPORTED, "{directory}");
         }
@@ -1535,6 +1536,7 @@ INSTALLED_APPS = ['django.contrib.admin', 'blog']
             "f\"{os.environ['ROOT']}/templates\"",
             "f\"{BASE_DIR / 'tem/'}plates\"",
             "f'{SUB}'",
+            "f'{SUB}{BASE_DIR}'",
         ] {
             assert_eq!(
                 check(&engines(directory), views),

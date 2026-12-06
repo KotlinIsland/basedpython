@@ -41,6 +41,7 @@ use ty_python_semantic::types::ide_support::{
 use ty_python_semantic::types::{KnownClass, Type};
 
 use super::definitions;
+use super::settings::{self, FormatPart};
 
 /// the directory name django's app-directories template loader looks in
 const TEMPLATE_DIRECTORY: &str = "templates";
@@ -2554,6 +2555,22 @@ impl PathEvaluator {
                 Some(self.path(&attribute.value)?.parent()?.to_path_buf())
             }
             Expr::Call(call) => self.call(call),
+            // `f"{BASE_DIR}/templates"`
+            Expr::FString(fstring) => {
+                let mut text = String::new();
+                for part in settings::format_parts(fstring)? {
+                    match part {
+                        FormatPart::Text(part) => text.push_str(part),
+                        FormatPart::Interpolated(Expr::StringLiteral(literal)) => {
+                            text.push_str(literal.value.to_str());
+                        }
+                        FormatPart::Interpolated(expr) => {
+                            text.push_str(&settings::path_text(self.path(expr)?)?);
+                        }
+                    }
+                }
+                Some(self.root.join(text))
+            }
             _ => None,
         }
     }
@@ -4436,8 +4453,8 @@ mod tests {
 
     use super::{
         RegistrationKind, context_for_template, context_processor_variables,
-        django_is_authoritative, registrations, static_files, tag_libraries, template_files,
-        url_names,
+        django_is_authoritative, registrations, settings_are_authoritative, static_files,
+        tag_libraries, template_files, url_names,
     };
 
     /// a project of python sources, with a throwaway template to anchor the
@@ -5661,6 +5678,49 @@ mod tests {
         );
 
         assert!(templates(&test).contains(&"site/banner.html -> /shared/site/banner.html".into()));
+    }
+
+    #[test]
+    fn a_directory_may_be_written_as_an_f_string() {
+        for directory in [
+            "f\"{BASE_DIR / 'shared'}\"",
+            "f\"{BASE_DIR / 'sha'}red\"",
+            "f'{\"/shared\"!s}'",
+        ] {
+            let test = configured(
+                &format!("TEMPLATES = [{{'DIRS': [{directory}]}}]"),
+                &[("shared/site/banner.html", "")],
+            );
+
+            assert!(
+                templates(&test).contains(&"site/banner.html -> /shared/site/banner.html".into()),
+                "{directory}"
+            );
+            assert!(
+                settings_are_authoritative(&test.db, test.db.project()),
+                "{directory}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_f_string_directory_whose_text_cannot_be_read_is_not_read() {
+        // `!r` quotes the text, and pathlib writes `BASE_DIR / 'shared/'` without
+        // the separator `os.path.join` keeps
+        for directory in [
+            "f\"{BASE_DIR / 'shared'!r}\"",
+            "f\"{BASE_DIR / 'shared/'}\"",
+        ] {
+            let test = configured(
+                &format!("TEMPLATES = [{{'DIRS': [{directory}]}}]"),
+                &[("shared/site/banner.html", "")],
+            );
+
+            assert!(
+                !settings_are_authoritative(&test.db, test.db.project()),
+                "{directory}"
+            );
+        }
     }
 
     #[test]

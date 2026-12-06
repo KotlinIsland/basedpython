@@ -110,37 +110,17 @@ fn value(db: &dyn Db, file: File, expr: &Expr, reads: &mut Reads) -> Value {
             })
             .collect::<Option<Box<[_]>>>()
             .map_or(Value::Opaque, Value::Dict),
-        Expr::FString(fstring) => fstring
-            .value
-            .iter()
-            .flat_map(|part| match part {
-                ast::FStringPartRef::Literal(literal) => {
-                    vec![Some(Value::Str(literal.value.to_compact_string()))]
-                }
-                ast::FStringPartRef::FString(fstring) => fstring
-                    .elements
-                    .iter()
-                    .map(|element| match element {
-                        ast::InterpolatedStringElement::Literal(literal) => {
-                            Some(Value::Str(literal.value.to_compact_string()))
-                        }
-                        // `format(value, "")`, which is `str(value)` for a string and a path
-                        ast::InterpolatedStringElement::Interpolation(interpolation)
-                            if interpolation.debug_text.is_none()
-                                && interpolation.format_spec.is_none()
-                                && matches!(
-                                    interpolation.conversion,
-                                    ast::ConversionFlag::None | ast::ConversionFlag::Str
-                                ) =>
-                        {
-                            Some(convert(&interpolation.expression))
-                        }
-                        ast::InterpolatedStringElement::Interpolation(_) => None,
+        Expr::FString(fstring) => format_parts(fstring).map_or(Value::Opaque, |parts| {
+            Value::Format(
+                parts
+                    .into_iter()
+                    .map(|part| match part {
+                        FormatPart::Text(text) => Value::Str(text.to_compact_string()),
+                        FormatPart::Interpolated(expr) => convert(expr),
                     })
                     .collect(),
-            })
-            .collect::<Option<Box<[_]>>>()
-            .map_or(Value::Opaque, Value::Format),
+            )
+        }),
         Expr::BinOp(binary) if binary.op == ast::Operator::Add => Value::Concat(
             Box::new(convert(&binary.left)),
             Box::new(convert(&binary.right)),
@@ -487,8 +467,8 @@ impl<'db> Settings<'db> {
                 .texts(file, value)?
                 .into_iter()
                 .map(|text| {
-                    let path = SystemPathBuf::from(text);
-                    path.is_absolute().then_some(path)
+                    let path = SystemPathBuf::from(text.text);
+                    (text.absolute || path.is_absolute()).then_some(path)
                 })
                 .collect(),
             Value::Join(base, segments) => {
@@ -549,19 +529,24 @@ impl<'db> Settings<'db> {
 
     /// every text `value` may be where it is interpolated into an f-string
     ///
-    /// a string is its own text, and a path is the text `str()` gives it. that is
-    /// read only where pathlib and `os.path` give the same one: pathlib drops a
-    /// trailing separator, a doubled one and a `.` segment, which `os.path` keeps
-    fn texts(&mut self, file: File, value: &Value) -> Option<Vec<String>> {
+    /// a string is its own text, and a path is the text `str()` gives it, read as
+    /// [`path_text`] reads it
+    fn texts(&mut self, file: File, value: &Value) -> Option<Vec<Text>> {
         match value {
-            Value::Str(text) => Some(vec![text.to_string()]),
+            Value::Str(text) => Some(vec![Text {
+                absolute: SystemPath::new(text.as_str()).is_absolute(),
+                text: text.to_string(),
+            }]),
             Value::Format(parts) => {
-                let mut texts = vec![String::new()];
+                let mut texts = vec![Text {
+                    text: String::new(),
+                    absolute: false,
+                }];
                 for part in parts {
                     let parts = self.texts(file, part)?;
                     texts = texts
                         .iter()
-                        .flat_map(|text| parts.iter().map(move |part| format!("{text}{part}")))
+                        .flat_map(|text| parts.iter().map(move |part| text.followed_by(part)))
                         .collect();
                 }
                 Some(texts)
@@ -588,13 +573,92 @@ impl<'db> Settings<'db> {
                 .paths(file, value)?
                 .into_iter()
                 .map(|path| {
-                    let folded: SystemPathBuf = path.components().collect();
-                    (folded.as_str() == path.as_str()).then(|| path.into_string())
+                    Some(Text {
+                        absolute: path.as_utf8_path().has_root(),
+                        text: path_text(path)?,
+                    })
                 })
                 .collect(),
             _ => None,
         }
     }
+}
+
+/// a text an f-string may be, or a part of one
+struct Text {
+    text: String,
+    /// whether the text starts with the text of a rooted path, so that it is
+    /// absolute whatever follows. for an empty text it is undecided, and the next
+    /// part decides it
+    ///
+    /// this is carried along beside reading the finished text because a path
+    /// [`Settings::paths`] reads is rooted in the file system the project's files
+    /// are known in, which needn't spell it as the host does: the in-memory one
+    /// roots a path at a `\` with no drive on windows. a text whose parts are only
+    /// absolute together, as `f"{DRIVE}\\templates"` is, is still read off the
+    /// finished text
+    absolute: bool,
+}
+
+impl Text {
+    fn followed_by(&self, next: &Text) -> Text {
+        Text {
+            text: format!("{}{}", self.text, next.text),
+            absolute: if self.text.is_empty() {
+                next.absolute
+            } else {
+                self.absolute
+            },
+        }
+    }
+}
+
+/// a part of an f-string
+pub(super) enum FormatPart<'a> {
+    Text(&'a str),
+    /// an expression interpolated as `format(value, "")`, which is `str(value)`
+    /// for a string and a path
+    Interpolated(&'a Expr),
+}
+
+/// the parts of an f-string, or `None` where an expression is interpolated with a
+/// conversion other than `!s`, a format spec or as `=`
+pub(super) fn format_parts(fstring: &ast::ExprFString) -> Option<Vec<FormatPart<'_>>> {
+    let mut parts = Vec::new();
+    for part in &fstring.value {
+        match part {
+            ast::FStringPartRef::Literal(literal) => parts.push(FormatPart::Text(&literal.value)),
+            ast::FStringPartRef::FString(fstring) => {
+                for element in &fstring.elements {
+                    parts.push(match element {
+                        ast::InterpolatedStringElement::Literal(literal) => {
+                            FormatPart::Text(&literal.value)
+                        }
+                        ast::InterpolatedStringElement::Interpolation(interpolation)
+                            if interpolation.debug_text.is_none()
+                                && interpolation.format_spec.is_none()
+                                && matches!(
+                                    interpolation.conversion,
+                                    ast::ConversionFlag::None | ast::ConversionFlag::Str
+                                ) =>
+                        {
+                            FormatPart::Interpolated(&interpolation.expression)
+                        }
+                        ast::InterpolatedStringElement::Interpolation(_) => return None,
+                    });
+                }
+            }
+        }
+    }
+    Some(parts)
+}
+
+/// the text `str()` gives a path, where pathlib and `os.path` give the same one:
+/// pathlib drops a trailing separator, a doubled one and a `.` segment, which
+/// `os.path` keeps
+pub(super) fn path_text(path: SystemPathBuf) -> Option<String> {
+    let folded: SystemPathBuf = path.components().collect();
+    (folded.as_str() == path.as_str()).then(|| path.into_string())
 }
 
 /// every settings module a script of the project names, or `None` where one can't be found
