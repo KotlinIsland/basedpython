@@ -188,6 +188,7 @@ expression: initialization_result
       }
     },
     "experimental": {
+      "collectTests": true,
       "repl": {
         "events": true,
         "inPlace": true,

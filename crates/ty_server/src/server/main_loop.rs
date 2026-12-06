@@ -7,7 +7,7 @@ use crate::session::test_collection;
 use crate::session::{ClientOptions, Session, SuspendedWorkspaceDiagnosticRequest};
 use anyhow::anyhow;
 use crossbeam::channel::TrySendError;
-use lsp_server::{ErrorCode, Message, Request, ResponseError};
+use lsp_server::{ErrorCode, Message, Request, RequestId, ResponseError};
 use lsp_types::Notification;
 use lsp_types::Uri;
 use ruff_db::system::SystemPathBuf;
@@ -230,6 +230,46 @@ impl Server {
 
                     Action::TestItemsChanged(uri) => {
                         test_collection::send_test_items_changed(&client, uri);
+                    }
+
+                    // answered as cancelled already
+                    Action::AnswerCollectTests { id, .. }
+                        if !self.session.request_queue().incoming().is_pending(&id) => {}
+
+                    Action::AnswerCollectTests { id, .. }
+                        if self.session.is_shutdown_requested() =>
+                    {
+                        client.respond_err(
+                            id,
+                            ResponseError {
+                                code: ErrorCode::ServerCancelled as i32,
+                                message: "the server is shutting down".to_owned(),
+                                data: None,
+                            },
+                        );
+                    }
+
+                    Action::AnswerCollectTests { id, keys } => {
+                        match scheduler.dispatch(
+                            api::answer_collect_tests(id.clone(), keys),
+                            &mut self.session,
+                            &client,
+                        ) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(())) => {
+                                client.respond_err(
+                                    id,
+                                    ResponseError {
+                                        code: ErrorCode::RequestFailed as i32,
+                                        message: "ty is busy: too many queued requests".to_owned(),
+                                        data: None,
+                                    },
+                                );
+                            }
+                            Err(TrySendError::Disconnected(())) => {
+                                anyhow::bail!("Worker pool disconnected")
+                            }
+                        }
                     }
 
                     Action::RescanProjects => {
@@ -576,6 +616,13 @@ pub(crate) enum Action {
     /// tell the client the answer to `by/testItems` changed, for the file or for the whole
     /// project, after the answers queued before it, see `session::test_collection`
     TestItemsChanged(Option<Uri>),
+
+    /// answer the `by/collectTests` request `id` about the projects registered under `keys`,
+    /// whose collections have finished, see `requests::collect_tests`
+    AnswerCollectTests {
+        id: RequestId,
+        keys: Vec<SystemPathBuf>,
+    },
 
     /// Re-read the file system, after the server itself changed something in it.
     RescanProjects,

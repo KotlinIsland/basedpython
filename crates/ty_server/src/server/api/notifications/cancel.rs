@@ -20,6 +20,7 @@ impl SyncNotificationHandler for CancelNotificationHandler {
             lsp_types::Id::String(id) => id.into(),
         };
 
+        session.forget_collect_tests(&id, client);
         client.cancel(session, id);
 
         Ok(())

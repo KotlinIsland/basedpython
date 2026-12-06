@@ -96,7 +96,8 @@ pub(crate) struct TestItemsResponse {
     /// none when no project holds it. For a whole-project request, only the files that hold some,
     /// or that failed to collect.
     files: Vec<TestFile>,
-    /// Whether a collection is coming, after which the client is sent `by/testItemsChanged`.
+    /// Whether a collection the answer is not from yet is due or running, after which the client
+    /// is sent `by/testItemsChanged`.
     collecting: bool,
     /// Why pytest cannot collect the tests, which are then read from the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,12 +211,37 @@ impl BackgroundRequestHandler for TestItemsHandler {
         client: &Client,
         params: TestItemsParams,
     ) {
+        let answered = answer(&snapshot, params);
+        answered.respond(id, &snapshot, client, |response| response);
+    }
+}
+
+/// an answer, and what follows its response
+pub(super) struct Answered {
+    response: TestItemsResponse,
+    /// each project whose collection the answer says is coming, with its generation
+    coming: Vec<(SystemPathBuf, u64)>,
+    /// whether the client is to be told to ask about the whole project again
+    tell: bool,
+}
+
+impl Answered {
+    /// sends the response to the request `id`, which `wrap` makes of the answer, and then notes
+    /// each collection the answer said was coming: the client is told once one has ended, after
+    /// the answer, however soon it ends
+    pub(super) fn respond<R: serde::Serialize>(
+        self,
+        id: &RequestId,
+        snapshot: &SessionSnapshot,
+        client: &Client,
+        wrap: impl FnOnce(TestItemsResponse) -> R,
+    ) {
         let Answered {
             response,
             coming,
             mut tell,
-        } = answer(&snapshot, params);
-        client.respond(id, Ok(response));
+        } = self;
+        client.respond(id, Ok(wrap(response)));
         let collections = snapshot.test_collections();
         collections.answered(Instant::now());
         for (key, generation) in coming {
@@ -227,15 +253,6 @@ impl BackgroundRequestHandler for TestItemsHandler {
     }
 }
 
-/// an answer, and what follows its response
-struct Answered {
-    response: TestItemsResponse,
-    /// each project whose collection the answer says is coming, with its generation
-    coming: Vec<(SystemPathBuf, u64)>,
-    /// whether the client is to be told to ask about the whole project again
-    tell: bool,
-}
-
 impl RetriableRequestHandler for TestItemsHandler {}
 
 /// the answer to `params`
@@ -243,8 +260,9 @@ impl RetriableRequestHandler for TestItemsHandler {}
 /// the tests are taken from where a whole-project request asks, or from where the client's
 /// setting says when it does not say, and the server keeps them so until a whole-project request
 /// asks otherwise: one that moves them to pytest's collection has every project collected again,
-/// as nothing is collected while they are read from the text, and one that moves them to the text
-/// ends every collection. a request for one file answers it from where it asks, and moves nothing,
+/// as nothing is collected while they are read from the text but what a `by/collectTests` waits
+/// for, and one that moves them to the text ends every collection but those. a request for one
+/// file answers it from where it asks, and moves nothing,
 /// but for one that asks for pytest's collection while the tests are read from the text, which
 /// moves them as a whole-project request would, since the file needs a collection
 fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
@@ -273,7 +291,7 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
                             collections.schedule(key, Instant::now());
                         }
                     }
-                    TestCollection::Static => tell |= collections.cancel_all(),
+                    TestCollection::Static => tell |= collections.cancel_unrequested(),
                 }
             }
             wanted
@@ -335,7 +353,8 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         };
     }
 
-    let known = every_file(snapshot, encoding, &mut source, &mut answer);
+    let projects: Vec<_> = snapshot.projects_with_keys().collect();
+    let known = every_file(&projects, encoding, &mut source, &mut answer);
     // what the client now knows of every file
     collections.answered_known(snapshot.revision(), known);
     Answered {
@@ -343,6 +362,59 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         coming,
         tell,
     }
+}
+
+/// the answer to `by/collectTests` for the projects registered under `keys`, whose collections
+/// have finished: every file of each, as a whole-project request answers it, from the last
+/// collection of each project, wherever the tests are taken from otherwise, but for a workspace
+/// the client does not trust, which is read from the text. `None` when none of them is a project
+/// of the session any more
+pub(super) fn collected_answer(
+    snapshot: &SessionSnapshot,
+    keys: &[SystemPathBuf],
+) -> Option<Answered> {
+    let projects: Vec<_> = snapshot
+        .projects_with_keys()
+        .filter(|(key, _)| keys.iter().any(|asked| asked.as_path() == *key))
+        .collect();
+    if projects.is_empty() {
+        return None;
+    }
+    let collections = snapshot.test_collections();
+    let trusted = snapshot.is_workspace_trusted();
+    let mut coming = Vec::new();
+    let mut source = |key: &SystemPath| -> Source {
+        if !trusted {
+            return Source::Static;
+        }
+        let source = Source::of(collections.view(key));
+        if let Source::Pytest {
+            coming: Some(generation),
+            ..
+        } = &source
+        {
+            coming.push((key.to_path_buf(), *generation));
+        }
+        source
+    };
+    let mut answer = Answer::default();
+    if !trusted {
+        answer.collection_unavailable = Some(UNTRUSTED.to_owned());
+    }
+    // what the client knows, which an edit is looked at against, stays what `by/testItems` last
+    // answered: while the tests are read from the text this answer is not what it answers, and
+    // otherwise the news the collection ended, sent before this answer, has the client ask it
+    every_file(
+        &projects,
+        snapshot.position_encoding(),
+        &mut source,
+        &mut answer,
+    );
+    Some(Answered {
+        response: answer.into_response(),
+        coming,
+        tell: false,
+    })
 }
 
 /// the project that holds the file of `uri`, as the session registers it, its database and the
@@ -411,17 +483,17 @@ fn known_file(
     }
 }
 
-/// puts every file of every project that holds a test or failed to collect into `answer`, with the
-/// tests of each project from where `source` says: pytest's files in the order of their first
-/// items, after the project's they are of, and then the files read from the text by their uris.
-/// says what the answer tells the client of each file
+/// puts every file of each of `projects`, by the roots the session registers them under, that
+/// holds a test or failed to collect into `answer`, with the tests of each project from where
+/// `source` says: pytest's files in the order of their first items, after the project's they are
+/// of, and then the files read from the text by their uris. says what the answer tells the client
+/// of each file
 fn every_file(
-    snapshot: &SessionSnapshot,
+    projects: &[(&SystemPath, &ProjectDatabase)],
     encoding: PositionEncoding,
     source: &mut dyn FnMut(&SystemPath) -> Source,
     answer: &mut Answer,
 ) -> Known {
-    let projects: Vec<(&SystemPath, &ProjectDatabase)> = snapshot.projects_with_keys().collect();
     // the tests of every file are read before the collections are looked at, so the answer is
     // from the last collection that finished while they were read
     let mut read: Vec<FxHashMap<File, Vec<TestItem>>> = projects
@@ -533,11 +605,9 @@ fn every_file(
 enum Source {
     /// read from the text
     Static,
-    /// read from the text, as pytest cannot collect them, for this reason
-    Unavailable(String),
     /// pytest's collection: the last one, `None` before the first has finished, when the tests are
-    /// read from the text, the generation of the collection it is, and the generation of the one
-    /// coming, if one is
+    /// read from the text, as they are when it could not collect them, the generation of the
+    /// collection it is, and the generation of the one coming, if one is
     Pytest {
         result: Option<Arc<Collected>>,
         settled: u64,
@@ -547,13 +617,10 @@ enum Source {
 
 impl Source {
     fn of(view: ProjectView) -> Source {
-        match view.result.as_deref() {
-            Some(Collected::Unavailable(reason)) => Source::Unavailable(reason.clone()),
-            _ => Source::Pytest {
-                result: view.result,
-                settled: view.settled,
-                coming: view.coming,
-            },
+        Source::Pytest {
+            result: view.result,
+            settled: view.settled,
+            coming: view.coming,
         }
     }
 
@@ -561,7 +628,7 @@ impl Source {
     fn collection(&self) -> Option<u64> {
         match self {
             Source::Pytest { settled, .. } => self.found().map(|_| *settled),
-            Source::Static | Source::Unavailable(_) => None,
+            Source::Static => None,
         }
     }
 
@@ -572,7 +639,19 @@ impl Source {
                 Some(Collected::Found(found)) => Some(found),
                 Some(Collected::Unavailable(_)) | None => None,
             },
-            Source::Static | Source::Unavailable(_) => None,
+            Source::Static => None,
+        }
+    }
+
+    /// why pytest could not collect the tests, when they are taken from its collection and the
+    /// last one could not
+    fn unavailable(&self) -> Option<&str> {
+        match self {
+            Source::Pytest { result, .. } => match result.as_deref() {
+                Some(Collected::Unavailable(reason)) => Some(reason),
+                Some(Collected::Found(_)) | None => None,
+            },
+            Source::Static => None,
         }
     }
 }
@@ -588,13 +667,12 @@ struct Answer {
 
 impl Answer {
     fn note(&mut self, source: &Source) {
-        match source {
-            Source::Static => {}
-            Source::Unavailable(reason) => {
-                self.collection_unavailable
-                    .get_or_insert_with(|| reason.clone());
-            }
-            Source::Pytest { coming, .. } => self.collecting |= coming.is_some(),
+        if let Source::Pytest { coming, .. } = source {
+            self.collecting |= coming.is_some();
+        }
+        if let Some(reason) = source.unavailable() {
+            self.collection_unavailable
+                .get_or_insert_with(|| reason.to_owned());
         }
     }
 
@@ -1242,8 +1320,9 @@ fn known_answer(snapshot: &SessionSnapshot) -> Known {
     let pytest = snapshot.is_workspace_trusted()
         && collections.wanted(snapshot.global_settings().test_collection())
             == TestCollection::Pytest;
+    let projects: Vec<_> = snapshot.projects_with_keys().collect();
     every_file(
-        snapshot,
+        &projects,
         snapshot.position_encoding(),
         &mut |key| {
             if pytest {

@@ -23,6 +23,7 @@ mod classified_references;
 mod code_action;
 mod code_action_resolve;
 mod code_lens;
+mod collect_tests;
 mod command_line;
 mod complete_statement;
 pub(super) mod completion;
@@ -110,6 +111,10 @@ pub(super) use classified_references::ClassifiedReferencesRequestHandler;
 pub(super) use code_action::CodeActionRequestHandler;
 pub(super) use code_action_resolve::CodeActionResolveRequestHandler;
 pub(super) use code_lens::CodeLensRequestHandler;
+pub(super) use collect_tests::CollectTestsHandler;
+pub(in crate::server) use collect_tests::{
+    answer as answer_collect_tests, start as start_collect_tests,
+};
 pub(super) use command_line::CommandLineHandler;
 pub(super) use complete_statement::CompleteStatementRequestHandler;
 pub(super) use completion::CompletionRequestHandler;

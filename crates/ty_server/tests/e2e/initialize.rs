@@ -175,6 +175,7 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
                 "profile": true,
             },
             "testItemsChanged": true,
+            "collectTests": true,
         }))
     );
 

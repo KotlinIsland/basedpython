@@ -263,6 +263,7 @@ fn the_server_says_it_tells_when_the_tests_change() -> Result<()> {
         .and_then(|result| result.capabilities.experimental.clone())
         .unwrap_or_default();
     assert_eq!(experimental["testItemsChanged"], json!(true));
+    assert_eq!(experimental["collectTests"], json!(true));
     Ok(())
 }
 
@@ -1667,6 +1668,7 @@ fn a_collection_that_writes_the_same_module_again_settles() -> Result<()> {
         until_collected(&mut server, count);
     }
     assert_eq!(collections(&server), ["collect", "collect"]);
+    drain_news(&mut server);
     Ok(())
 }
 
@@ -1702,6 +1704,7 @@ fn a_directory_added_and_removed_asks_for_no_collection() -> Result<()> {
     std::thread::sleep(test_collection_debounce());
     until_collected(&mut server, 2);
     assert_eq!(collections(&server), ["collect", "collect"]);
+    drain_news(&mut server);
     Ok(())
 }
 
@@ -2090,5 +2093,479 @@ fn the_collection_output_keeps_its_start_and_its_end() -> Result<()> {
     let head = format!("first\n{}", "x".repeat(16 * 1024 - "first\n".len()));
     let tail = format!("{}\nlast\n", "x".repeat(240 * 1024 - "\nlast\n".len()));
     assert_eq!(text, format!("{head}\n… {cut} bytes cut …\n{tail}"));
+    Ok(())
+}
+
+/// a collection that changes nothing still tells the client it has ended, so that a client that
+/// was told one was coming, by any answer, sees it end
+#[test]
+fn a_collection_that_changes_nothing_tells_the_client_it_ended() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+
+    server.save_text_document("project/tests/test_a.py");
+    let told = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection ended");
+    assert_eq!(told, json!({}));
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// after a collection that could not collect, the tests are read from the text, and an answer
+/// still says when another collection is coming, and the client is told once it has come
+#[test]
+fn an_answer_after_an_unavailable_collection_says_one_is_coming() -> Result<()> {
+    let builder = builder(&json!({"unavailable": "pytest cannot be imported"}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.2.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let unavailable = settled(&mut server, &json!({}));
+    assert!(
+        unavailable["collectionUnavailable"].is_string(),
+        "{unavailable:#}"
+    );
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    server
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
+        .expect("an answer");
+    let coming = server
+        .send_request_await::<TestItems>(json!({ "testCollection": "pytest" }))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+    assert!(coming["collectionUnavailable"].is_string(), "{coming:#}");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection has come");
+    let collected = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(collected["collecting"], json!(false), "{collected:#}");
+    assert_eq!(
+        collected.get("collectionUnavailable"),
+        None,
+        "{collected:#}"
+    );
+    assert_eq!(collected["files"][0]["source"], "pytest", "{collected:#}");
+    Ok(())
+}
+
+enum CollectTests {}
+
+impl Request for CollectTests {
+    type Params = Value;
+    type Result = Option<Value>;
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/collectTests");
+    const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
+}
+
+/// the answer to the `by/collectTests` request `id`, once the collection it started has finished
+fn collect_tests_answer(server: &mut TestServer, id: &lsp_server::RequestId) -> Value {
+    server
+        .try_await_response::<CollectTests>(id, Some(Duration::from_secs(30)))
+        .unwrap_or_else(|error| panic!("an answer: {error:?}"))
+        .unwrap_or(Value::Null)
+}
+
+/// `by/collectTests` with `params`, answered once the collection it started has finished
+fn collect_tests(server: &mut TestServer, params: &Value) -> Value {
+    let id = server.send_request::<CollectTests>(params.clone());
+    collect_tests_answer(server, &id)
+}
+
+/// `by/collectTests` collects the project again though the last collection is current, and
+/// answers with the tests as that collection has them, once it has finished. the client is told
+/// it has ended, as of any collection, before the answer
+#[test]
+fn a_request_collects_the_project_again() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let all = settled(&mut server, &json!({}));
+    let first = collection_output(&mut server)["startedAt"].clone();
+
+    let before = server.arrivals().len();
+    let id = server.send_request::<CollectTests>(json!({}));
+    let again = collect_tests_answer(&mut server, &id);
+    let arrivals = &server.arrivals()[before..];
+    let told = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
+    let first_told = arrivals.iter().position(|arrival| *arrival == told);
+    let answered = arrivals
+        .iter()
+        .position(|arrival| *arrival == Arrival::Response(id.clone()));
+    assert!(
+        first_told.is_some_and(|told| answered.is_some_and(|answered| told < answered)),
+        "the news the collection ended comes before the answer: {arrivals:?}"
+    );
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    assert_eq!(again["files"], all["files"], "{again:#}");
+    assert_eq!(again["collecting"], json!(false), "{again:#}");
+    assert_eq!(again["errors"], json!([]), "{again:#}");
+    let second = collection_output(&mut server)["startedAt"].clone();
+    assert!(second.is_string() && second != first, "{first} {second}");
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection ended");
+
+    let uri = server.file_uri("project/tests/test_a.py");
+    let again = collect_tests(&mut server, &json!({ "uri": uri }));
+    assert_eq!(again["files"], all["files"], "{again:#}");
+    assert_eq!(collections(&server), ["collect", "collect", "collect"]);
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// a request while a collection runs ends it and starts another, which it answers from, so the
+/// answer is of the project as it was when the client asked
+#[test]
+fn a_request_while_a_collection_runs_starts_another() -> Result<()> {
+    let builder = builder(&json!({"items": [], "errors": []}), None)?
+        .with_file(SystemPath::new("by/hold"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.2.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    wait_for(&server, "by/collections");
+
+    let id = server.send_request::<CollectTests>(json!({}));
+    let started = std::time::Instant::now();
+    while collections(&server).len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    let again = collect_tests_answer(&mut server, &id);
+    assert_eq!(again["files"][0]["source"], "pytest", "{again:#}");
+    assert_eq!(
+        ids(&again["files"][0]["tests"])[1],
+        "function check_two",
+        "the answer is from the second collection: {again:#}"
+    );
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// while the tests are read from the text, `by/collectTests` has pytest collect the project once,
+/// and answers with what it collected, but `by/testItems` goes on reading the text, and nothing
+/// else is collected
+#[test]
+fn a_request_collects_once_while_the_tests_are_read_from_the_text() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let read = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+
+    let collected = collect_tests(&mut server, &json!({}));
+    assert_eq!(collected["files"][0]["source"], "pytest", "{collected:#}");
+    assert_eq!(
+        ids(&collected["files"][0]["tests"])[1],
+        "function check_two",
+        "{collected:#}"
+    );
+    assert_eq!(collections(&server), ["collect"]);
+    assert_eq!(collection_output(&mut server)["exitCode"], 0);
+
+    let read = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert_eq!(read["collecting"], json!(false), "{read:#}");
+    drain_news(&mut server);
+
+    // an edit after the save is looked at a debounce after it, and so after any collection the
+    // save asked for would have started, which the time between them gives a head start
+    server.open_text_document("project/tests/test_a.py", TEST_A, 1);
+    server.save_text_document("project/tests/test_a.py");
+    std::thread::sleep(Duration::from_millis(200));
+    edit(
+        &mut server,
+        "project/tests/test_a.py",
+        &format!("{TEST_A}\n\ndef test_added():\n    pass\n"),
+        2,
+    );
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told of the edit");
+    let read = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert_eq!(collections(&server), ["collect"]);
+    Ok(())
+}
+
+/// `by/collectTests` for a `uri` no project holds collects nothing, and answers `null`
+#[test]
+fn a_request_for_no_project_collects_nothing() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let outside = server.file_uri("by/by");
+    assert_eq!(
+        collect_tests(&mut server, &json!({ "uri": outside })),
+        Value::Null
+    );
+    assert!(collections(&server).is_empty());
+    Ok(())
+}
+
+/// in a workspace the client does not trust, `by/collectTests` collects nothing, and answers with
+/// the tests read from the text and why
+#[test]
+fn a_request_in_an_untrusted_workspace_collects_nothing() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"untrustedWorkspace": true})))?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let read = collect_tests(&mut server, &json!({}));
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    assert!(read["collectionUnavailable"].is_string(), "{read:#}");
+    assert!(collections(&server).is_empty());
+    Ok(())
+}
+
+/// a request waiting for its collection as the server shuts down is answered that the collection
+/// was ended, with every process it started
+#[test]
+fn a_request_waiting_as_the_server_shuts_down_is_answered() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(SystemPath::new("by/hold"), "")?
+        .with_file(SystemPath::new("by/spawn"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let id = server.send_request::<CollectTests>(json!({}));
+    let spawned = wait_for(&server, "by/spawned.1");
+
+    let shutdown = server.send_request::<lsp_types::ShutdownRequest>(());
+    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+        Err(AwaitResponseError::RequestFailed(error)) => {
+            assert_eq!(error.code, ErrorCode::ServerCancelled as i32, "{error:?}");
+        }
+        other => panic!("the request is answered that it was ended: {other:?}"),
+    }
+    server.await_response::<lsp_types::ShutdownRequest>(&shutdown);
+    server.send_notification::<lsp_types::ExitNotification>(());
+    assert!(!still_running(&spawned), "the collection's process");
+    Ok(())
+}
+
+/// a request the client cancels is answered `RequestCanceled`. while the tests are taken from
+/// pytest's collection, the collection it started goes on, and `by/testItems` answers from it once
+/// it has finished
+#[test]
+fn a_request_cancelled_leaves_its_collection_to_finish() -> Result<()> {
+    let builder = builder(&json!({"items": [], "errors": []}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.2.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+    drain_news(&mut server);
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    let id = server.send_request::<CollectTests>(json!({}));
+    let started = std::time::Instant::now();
+    while collections(&server).len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.cancel(&id);
+    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+        Err(AwaitResponseError::RequestFailed(error)) => {
+            assert_eq!(error.code, ErrorCode::RequestCanceled as i32, "{error:?}");
+        }
+        other => panic!("the request is answered that it was cancelled: {other:?}"),
+    }
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection ended");
+    let collected = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(collected["collecting"], json!(false), "{collected:#}");
+    assert_eq!(
+        ids(&collected["files"][0]["tests"])[1],
+        "function check_two",
+        "{collected:#}"
+    );
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// while the tests are read from the text, a request the client cancels ends the collection it
+/// started, which nothing waits for any more, and leaves nothing to keep a later collection
+/// running once the tests are taken to the text again
+#[test]
+fn a_request_cancelled_while_the_tests_are_read_from_the_text_ends_its_collection() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?
+        .with_file(SystemPath::new("by/hold"), "")?
+        .with_file(SystemPath::new("by/spawn"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+
+    let id = server.send_request::<CollectTests>(json!({}));
+    let requested = wait_for(&server, "by/spawned.1");
+    server.cancel(&id);
+    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+        Err(AwaitResponseError::RequestFailed(error)) => {
+            assert_eq!(error.code, ErrorCode::RequestCanceled as i32, "{error:?}");
+        }
+        other => panic!("the request is answered that it was cancelled: {other:?}"),
+    }
+    assert!(
+        !still_running(&requested),
+        "the cancelled request's collection"
+    );
+
+    let coming = server
+        .send_request_await::<TestItems>(json!({ "testCollection": "pytest" }))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+    let moved = wait_for(&server, "by/spawned.2");
+    server
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
+        .expect("an answer");
+    assert!(!still_running(&moved), "the collection the move asked for");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// a request goes on waiting as the tests are taken to pytest's collection and back to the text:
+/// the collection the move asks for takes the place of the one it asked for, keeps running as
+/// the tests go back to the text, and the request is answered from it
+#[test]
+fn a_request_waits_across_a_move_to_pytest_s_collection_and_back() -> Result<()> {
+    let builder = builder(
+        &json!({"items": [], "errors": []}),
+        Some(json!({"testCollection": "static"})),
+    )?
+    .with_file(SystemPath::new("by/hold"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.2.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+
+    let id = server.send_request::<CollectTests>(json!({}));
+    wait_for(&server, "by/collections");
+    server
+        .send_request_await::<TestItems>(json!({ "testCollection": "pytest" }))
+        .expect("an answer");
+    let started = std::time::Instant::now();
+    while collections(&server).len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let read = server
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
+        .expect("an answer");
+    assert_eq!(read["files"][0]["source"], "static", "{read:#}");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+
+    let collected = collect_tests_answer(&mut server, &id);
+    assert_eq!(
+        ids(&collected["files"][0]["tests"])[1],
+        "function check_two",
+        "the answer is from the collection the move asked for: {collected:#}"
+    );
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// a `uri` names the one project to collect, the one whose root is the closest above it, and
+/// without one every project is collected
+#[test]
+fn a_request_collects_the_project_named_or_every_project() -> Result<()> {
+    let builder = builder(&json!({"items": [], "errors": []}), None)?
+        .with_workspace(SystemPath::new("other"), None)?
+        .with_file(
+            SystemPath::new("other/pyproject.toml"),
+            "[tool.pytest.ini_options]\n\n[tool.ty.environment]\npython = \"../project/env\"\n",
+        )?
+        .with_file(
+            SystemPath::new("other/tests/test_b.py"),
+            "def test_b():\n    pass\n",
+        )?
+        .with_file(
+            SystemPath::new("by/speak"),
+            "basename \"$PWD\" >> \"$here/projects\"\n",
+        )?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let projects = |server: &TestServer| -> Vec<String> {
+        let mut projects: Vec<String> =
+            std::fs::read_to_string(server.file_path("by/projects").as_std_path())
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        projects.sort();
+        projects
+    };
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    let started = std::time::Instant::now();
+    while projects(&server).len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drain_news(&mut server);
+
+    let other = server.file_uri("other/tests/test_b.py");
+    let answer = collect_tests(&mut server, &json!({ "uri": other }));
+    assert!(answer["files"].is_array(), "{answer:#}");
+    assert_eq!(projects(&server), ["other", "other", "project"]);
+
+    let answer = collect_tests(&mut server, &json!({}));
+    assert!(answer["files"].is_array(), "{answer:#}");
+    assert_eq!(
+        projects(&server),
+        ["other", "other", "other", "project", "project"]
+    );
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// parameters that are not an object are refused, as an object with a field it does not take is
+#[test]
+fn a_request_with_parameters_that_are_not_an_object_is_refused() -> Result<()> {
+    let builder = builder(&json!({}), Some(json!({"testCollection": "static"})))?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    for params in [json!([]), json!({ "foo": 1 })] {
+        let id = server.send_request::<CollectTests>(params.clone());
+        match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+            Err(AwaitResponseError::RequestFailed(error)) => {
+                assert_eq!(
+                    error.code,
+                    ErrorCode::InvalidParams as i32,
+                    "{params} {error:?}"
+                );
+            }
+            other => panic!("{params} is refused: {other:?}"),
+        }
+    }
+    assert!(collections(&server).is_empty());
     Ok(())
 }

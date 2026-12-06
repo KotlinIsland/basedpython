@@ -30,7 +30,9 @@ pub(crate) use diagnostics::{
     publish_settings_diagnostics,
 };
 pub(crate) use requests::SuspendedWorkspaceRequestKind;
-pub(in crate::server) use requests::{check_edited_test_items, warm_django_structure};
+pub(in crate::server) use requests::{
+    answer_collect_tests, check_edited_test_items, warm_django_structure,
+};
 use ruff_db::panic::PanicError;
 
 /// Processes a request from the client to the server.
@@ -182,6 +184,14 @@ pub(super) fn request(req: server::Request) -> Task {
         requests::TestCollectionOutputHandler::METHOD => background_request_task::<
             requests::TestCollectionOutputHandler,
         >(req, BackgroundSchedule::Worker),
+        // asked for on the main loop, and answered once the collections it asks for have
+        // finished, see `requests::collect_tests`
+        requests::CollectTestsHandler::METHOD => cast_request::<requests::CollectTestsHandler>(req)
+            .map(|(id, params)| {
+                Task::sync(move |session, client| {
+                    requests::start_collect_tests(session, client, id, params);
+                })
+            }),
         requests::RunModulesHandler::METHOD => {
             background_request_task::<requests::RunModulesHandler>(req, BackgroundSchedule::Worker)
         }

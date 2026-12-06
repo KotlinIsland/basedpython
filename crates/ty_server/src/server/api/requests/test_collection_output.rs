@@ -8,7 +8,7 @@
 
 use lsp_types::{LspRequestMethod, MessageDirection, Request, Uri};
 use ruff_db::system::{SystemPath, SystemPathBuf};
-use ty_project::Db as _;
+use ty_project::{Db as _, ProjectDatabase};
 
 use super::test_items::UNTRUSTED;
 use crate::server::api::traits::{
@@ -91,7 +91,11 @@ impl BackgroundRequestHandler for TestCollectionOutputHandler {
         params: Option<TestCollectionOutputParams>,
     ) -> crate::server::Result<Option<TestCollectionOutput>> {
         let uri = params.and_then(|params| params.uri);
-        let Some(key) = project_key(snapshot, uri.as_ref()) else {
+        let key = match &uri {
+            Some(uri) => project_key(snapshot.projects_with_keys(), uri),
+            None => snapshot.projects_with_keys().next().map(|(key, _)| key),
+        };
+        let Some(key) = key else {
             return Ok(None);
         };
         let collections = snapshot.test_collections();
@@ -109,13 +113,12 @@ impl BackgroundRequestHandler for TestCollectionOutputHandler {
     }
 }
 
-/// the root the session registers the project of `uri` under: the project whose root is the
-/// closest above the file or directory of `uri`, or the first project without one
-fn project_key<'a>(snapshot: &'a SessionSnapshot, uri: Option<&Uri>) -> Option<&'a SystemPath> {
-    let mut projects = snapshot.projects_with_keys();
-    let Some(uri) = uri else {
-        return projects.next().map(|(key, _)| key);
-    };
+/// the root the session registers the project of `uri` under, of `projects`, each with its root:
+/// the project whose root is the closest above the file or directory of `uri`
+pub(super) fn project_key<'a>(
+    projects: impl Iterator<Item = (&'a SystemPath, &'a ProjectDatabase)>,
+    uri: &Uri,
+) -> Option<&'a SystemPath> {
     let path = SystemPathBuf::from_path_buf(uri.to_file_path().ok()?).ok()?;
     projects
         .filter(|(_, db)| path.starts_with(db.project().root(*db)))

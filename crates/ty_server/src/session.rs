@@ -605,6 +605,37 @@ impl Session {
                 == TestCollection::Pytest
     }
 
+    /// each project, with the root the session registers it under
+    pub(crate) fn projects_with_keys(
+        &self,
+    ) -> impl Iterator<Item = (&SystemPath, &ProjectDatabase)> {
+        self.projects
+            .iter()
+            .map(|(key, project)| (key.as_path(), &project.db))
+    }
+
+    /// asks for a collection of each project registered under one of `keys` at once, for the
+    /// `by/collectTests` request `id`, which is answered once each has finished, whatever the
+    /// tests are taken from. in a workspace the client does not trust nothing is collected, and
+    /// the request is answered at once
+    pub(crate) fn collect_tests_now(
+        &self,
+        keys: Vec<SystemPathBuf>,
+        id: RequestId,
+        client: &Client,
+    ) {
+        if self.is_workspace_trusted() {
+            self.test_collections.collect_now(
+                keys,
+                id,
+                std::time::Instant::now(),
+                client.main_loop_sender(),
+            );
+        } else {
+            client.queue_action(Action::AnswerCollectTests { id, keys });
+        }
+    }
+
     /// asks for a collection of the project registered under `key` once changes stop coming,
     /// when the session collects tests at all
     fn schedule_test_collection(&self, key: &SystemPath) {
@@ -675,18 +706,19 @@ impl Session {
                 })
             })
         };
-        let due = self.test_collections.take_due(now, &holds_module);
-        if due.is_empty() {
-            return;
+        // while the tests are read from the text, only a collection a `by/collectTests` waits
+        // for runs
+        let taken = self
+            .test_collections
+            .take_due(now, &holds_module, self.collects_tests());
+        if taken.ended_what_was_coming {
+            client.queue_action(Action::TestItemsChanged(None));
         }
-        if !self.collects_tests() {
-            if self.test_collections.cancel_all() {
-                client.queue_action(Action::TestItemsChanged(None));
-            }
-            return;
-        }
-        for starting in due {
+        let mut let_go = false;
+        for starting in taken.starting {
             let Some(project) = self.projects.get(&starting.key) else {
+                // asked for against a snapshot of a project the session has let go of since
+                let_go = true;
                 continue;
             };
             let Some(by) = self.by.executable.clone() else {
@@ -704,6 +736,21 @@ impl Session {
                 python: chosen_environment(db),
             };
             self.test_collections.start(starting, launch, client);
+        }
+        if let_go {
+            self.test_collections
+                .retain_projects(&self.projects.keys().cloned().collect());
+        }
+    }
+
+    /// forgets the `by/collectTests` request `id`, which the client cancelled, see
+    /// [`TestCollections::forget_request`]
+    pub(crate) fn forget_collect_tests(&self, id: &RequestId, client: &Client) {
+        if self
+            .test_collections
+            .forget_request(id, self.collects_tests())
+        {
+            client.queue_action(Action::TestItemsChanged(None));
         }
     }
 

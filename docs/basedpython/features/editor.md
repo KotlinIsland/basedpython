@@ -2345,16 +2345,28 @@ for, and pytest-xdist distributes nothing while tests are collected, so a `-n` t
 passes is left as it is
 
 a request never waits for a collection. it answers from the last one to have finished once the
-files' text is read, with `collecting` `true` while another is coming, and before the first has
-finished it reads every file's tests from the text. the server sends `by/testItemsChanged` once a
-collection changed the answer, after each answer that said one was coming, once it has come, and
-once an edit, saved or not, changed it, as an edit of a file pytest collected makes the file
+files' text is read, and before the first has finished it reads every file's tests from the text.
+`collecting` is `true` from the moment a collection of a project the answer is of is asked for,
+as it waits out a burst of changes and as it runs, until it has finished and the answer is from
+it, whatever the last one found, one that could not collect, which `collectionUnavailable` tells,
+among it. a directory added asks for a collection only if it still holds a module of the project
+once the collection is due, and `collecting` counts that collection from then on. while the tests
+are read from the text it is `false`, as nothing an answer is from is collected
+
+the server sends `by/testItemsChanged` once a collection has finished, whether it changed the
+answer or not, so a client an answer told one was coming always sees it end, and once more after
+an answer that said one was coming, when it finished before that answer was sent, once a
+collection an answer said was coming will not come, as one the tests being taken to the text
+ended, and once an
+edit, saved or not, changed the answer, as an edit of a file pytest collected makes the file
 `unsaved` and puts its tests at the declarations its text has: with the `uri` of the file when
 the tests of that file were all that changed, and with none when the client should ask about the
-whole project again. a client is sent it only once it has been answered about the tests, never
-before its first answer, nor before the answer to a request that caused it. `initialize` says
-the server sends it, and takes `testCollection` in a request, with `testItemsChanged` `true`
-under `experimental`
+whole project again, as after a collection that changed nothing. asking again asks for no
+collection, so a client that asks each time it is told is told nothing more. a client is sent it
+only once it has been answered about the tests, never before its first answer, nor before the
+answer to a `by/testItems` that caused it. the one a collection `by/collectTests` waits for sends
+as it ends comes before that request's answer (see [collecting again](#collecting-again)). `initialize` says the server sends it, and takes
+`testCollection` in a request, with `testItemsChanged` `true` under `experimental`
 
 each file says where its tests are from as its `source`: `pytest`, or `static`, read from the
 text by the server, which runs nothing. a file is one or the other, never both:
@@ -2540,19 +2552,83 @@ the answer is `null` before any collection of the project has finished, and is n
 `by/testItems`
 
 the client setting `testCollection` chooses where the tests are from: `"pytest"`, the default,
-or `"static"`, which collects nothing. a request's own `testCollection` comes before the setting,
+or `"static"`, which collects nothing but on request (see [collecting again](#collecting-again)).
+a request's own `testCollection` comes before the setting,
 and the tests stay where the latest request for every file took them from: from where it asked,
 or from where the setting says when it did not ask. what the server collects and what it tells the
 client of follow them, so a request for `"pytest"` has every project collected and kept
 collected, and a later one that takes them to the text, asking for `"static"` or not asking while
-the setting is `"static"`, ends every collection and has nothing collected until one takes them to
-pytest's collection again. before the first request the setting says where they are from. a
-request with a `uri` answers that file from where it asks, or from where the tests are when it
-does not ask, and moves nothing, but for one that asks for `"pytest"` while the tests are read
-from the text, which needs a collection and takes them to pytest's collection as a request for
-every file would. so in a session whose setting is `"static"`, a request for one file asking for
-`"pytest"` and a request for every file asking for nothing take the tests back and forth, and
-each ends the collection the other started
+the setting is `"static"`, ends every collection but one a `by/collectTests` waits for, and has
+nothing collected until one takes them to pytest's collection again, but on request. before the
+first request the setting says where they are
+from. a request with a `uri` answers that file from where it asks, or from where the tests are
+when it does not ask, and moves nothing, but for one that asks for `"pytest"` while the tests are
+read from the text, which needs a collection and takes them to pytest's collection as a request
+for every file would. so in a session whose setting is `"static"`, a request for one file asking
+for `"pytest"` and a request for every file asking for nothing take the tests back and forth, and
+each ends the collection the other started. the server never changes the setting
+
+### collecting again
+
+`by/collectTests` has pytest collect the tests again at once, as for a change the server does
+not see, such as a package installed in the environment, and answers once that collection has
+finished. its `uri`, a file or a directory, names the project whose root is the closest above it,
+as for `by/testCollectionOutput`. without it, with `null` or `{}` as the parameters, or with no
+parameters at all, every project is collected, where `by/testCollectionOutput` answers about the
+first. any other field, or parameters that are not an object, such as `[]`, are refused with
+`InvalidParams`:
+
+```json
+{"uri": "file:///p/tests/test_calc.by"}
+```
+
+the answer is what `by/testItems` answers for every file of the project, or of every project, with
+the tests as pytest's collection has them, wherever the tests are taken from otherwise, and `null`
+for a `uri` no project holds, for which nothing is collected:
+
+```json
+{
+  "files": [
+    {
+      "uri": "file:///p/tests/test_calc.by",
+      "runner": "pytest",
+      "source": "pytest",
+      "tests": [{"kind": "function", "id": "test_add", "name": "test_add", "unittest": false, "children": []}]
+    }
+  ],
+  "collecting": false,
+  "errors": []
+}
+```
+
+- the collection starts at once, and ends the one running for the project, as a change does, with
+    every process it started, so the answer is of the project as it was when the client asked:
+    the request is answered once that collection, or one that took its place, has finished. a
+    collection a change asks for after the request takes its place, as does the one a second
+    request asks for, and each request is then answered from that one
+- the request waits for as long as the collection runs, with no time limit: one whose collection
+    never ends is answered only once the client cancels it, or the server shuts down
+- `collecting` is `true` in an answer of `by/testItems` until the collection has finished, and the
+    client is sent `by/testItemsChanged` as it finishes, as for any collection, before the answer
+    to the request. the answer's own `collecting` says whether another is coming already
+- while the tests are read from the text, it is the one collection that runs, and it moves
+    nothing: `by/testItems` goes on reading the text, with `collecting` `false`, the answer is where
+    what it collected is told, and `by/testCollectionOutput` answers what it wrote. the tests being
+    taken to the text, as by a request for `"static"`, leave it running while the request waits
+    for it
+- when pytest cannot collect, the answer reads every file's tests from the text and says why as
+    `collectionUnavailable`, as `by/testItems` does. in a workspace the client does not trust
+    nothing is collected, and the request is answered at once in the same way
+- a client that cancels the request is answered with the error `RequestCanceled`, as for any
+    request, and the request waits for nothing from then on. while the tests are taken from
+    pytest's collection, the collection goes on, and `by/testItems` answers from it once it has
+    finished. while they are read from the text, it is ended, unless another request waits for it
+- the server shutting down ends the collection, and answers the request with the error
+    `ServerCancelled`. when the server has too many requests queued to put the answer together
+    once the collection has finished, it answers with the error `RequestFailed`, and the
+    collection is kept, as for any other: `by/testItems` answers from it
+
+`initialize` says the server answers it with `collectTests` `true` under `experimental`
 
 ### the autouse fixtures of a test
 
