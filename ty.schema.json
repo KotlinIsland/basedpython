@@ -1958,9 +1958,19 @@
             }
           ]
         },
+        "invalid-template-filter-arguments": {
+          "title": "detects a django template filter given an argument it does not take, or not given one it needs",
+          "description": "## What it does\nChecks that a filter in a Django template is given the argument its\nfunction takes: none where the function has no parameter for one, and one\nwhere that parameter has no default.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nWhat a filter takes is read from the function registered under its name,\nin Django's `defaultfilters` or in a tag library of the project or of an\ninstalled package. A filter whose function is wrapped by a decorator other\nthan Django's `stringfilter`, or whose library is not read in full, is not\nchecked. What the argument is worth is never checked.\n\n## Examples\n```django\n{{ title|upper:\"x\" }}          {# error: `upper` takes no argument #}\n{{ title|default }}            {# error: `default` needs an argument #}\n{{ title|truncatewords:3 }}    {# ok #}\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-template-tag-arguments": {
           "title": "detects arguments one of django's own template tags does not take",
-          "description": "## What it does\nChecks the arguments of Django's own template tags against what each\ntag's compile function takes: a `{% block %}` with no name or with two,\nan `{% extends %}` with no template or with two.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nA tag is Django's own by the library that registers it. One a library of\nthe project registers under the same name reads its arguments its own\nway, and is not checked.\n\n## Examples\n```django\n{% block %}{% endblock %}             {# error: `block` takes a name #}\n{% extends \"a.html\" \"b.html\" %}       {# error: `extends` takes one template #}\n```",
+          "description": "## What it does\nChecks the arguments of Django's own template tags against what each\ntag's compile function takes: a `{% block %}` with no name or with two,\nan `{% extends %}` with no template or with two.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nA tag is Django's own by the library that registers it. One a library of\nthe project registers under the same name reads its arguments its own\nway, and is not checked.\n\n## Examples\n```django\n{% block %}{% endblock %}             {# error: `block` takes a name #}\n{% extends \"a.html\" \"b.html\" %}       {# error: `extends` takes one template #}\n{% filter escape %}{% endfilter %}    {# error: `filter` does not take `escape` #}\n```",
           "default": "error",
           "oneOf": [
             {

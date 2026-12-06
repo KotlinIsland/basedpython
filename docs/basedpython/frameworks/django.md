@@ -409,13 +409,15 @@ django template files get their own language support in the editor — completio
 a template django would refuse to compile is reported where the mistake is written, rather than when a request first loads it:
 
 ```django
-{% block title %}{{ title }}{% endblock header %}
+{% block title %}{{ title|default }}{% endblock header %}
+{# error: filter `default` needs an argument #}
 {# error: this closes nothing: the block open here is `title` #}
 ```
 
 - an `{% endblock %}` naming another block, a block name used twice in one template, a `{% block %}` or an `{% extends %}` without its one argument, and an `{% extends %}` that is not the first tag, is written twice or is inside another tag
+- a filter given an argument its function has no parameter for, or not given one it needs, in a `{{ }}`, in a tag's arguments and in `{% filter %}`, which also refuses `escape` and `safe`. what a filter takes is read from the function registered under its name, django's or a library's
 
-each of these is what django raises `TemplateSyntaxError` for, read from the function django registers for the tag. a template is read only where the settings say one of django's own engines compiles it, and only as far as a tag with a parser of its own or a library that cannot be read in full: what follows one may be read by it in a way nothing here knows
+each of these is what django raises `TemplateSyntaxError` for, read from the function django registers for the tag or the filter. a template is read only where the settings say one of django's own engines compiles it, and only as far as a tag with a parser of its own or a library that cannot be read in full: what follows one may be read by it in a way nothing here knows
 
 ## running tests
 

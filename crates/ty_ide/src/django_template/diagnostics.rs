@@ -22,6 +22,7 @@ use ruff_text_size::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use ty_project::Db;
 use ty_python_semantic::UNUSED_IGNORE_COMMENT;
+use ty_python_semantic::django_template::INVALID_TEMPLATE_FILTER_ARGUMENTS;
 use ty_python_semantic::django_template::{
     DUPLICATE_TEMPLATE_BLOCK, INVALID_ROUTE_ARGUMENTS, INVALID_TEMPLATE_TAG_ARGUMENTS,
     MISPLACED_TEMPLATE_TAG, TEMPLATE_MEMBER_ALTERS_DATA, TEMPLATE_MEMBER_NEEDS_ARGUMENTS,
@@ -102,6 +103,7 @@ const TEMPLATE_LINTS: &[&LintMetadata] = &[
     &DUPLICATE_TEMPLATE_BLOCK,
     &MISPLACED_TEMPLATE_TAG,
     &INVALID_TEMPLATE_TAG_ARGUMENTS,
+    &INVALID_TEMPLATE_FILTER_ARGUMENTS,
 ];
 
 /// the rules [`Checker::refused`] reports under, beside the ones older checks decide
@@ -109,6 +111,7 @@ const COMPILE_LINTS: &[&LintMetadata] = &[
     &DUPLICATE_TEMPLATE_BLOCK,
     &MISPLACED_TEMPLATE_TAG,
     &INVALID_TEMPLATE_TAG_ARGUMENTS,
+    &INVALID_TEMPLATE_FILTER_ARGUMENTS,
 ];
 
 /// everything wrong with `file`, read as a django template
@@ -853,7 +856,10 @@ impl Checker<'_> {
         if let Refusal::Arguments { tag, .. }
         | Refusal::EndNames { tag, .. }
         | Refusal::Duplicate { tag, .. } = &refused.why
-            && !matches!(tag, DjangoTag::Block | DjangoTag::Extends)
+            && !matches!(
+                tag,
+                DjangoTag::Block | DjangoTag::Extends | DjangoTag::Filter
+            )
         {
             return None;
         }
@@ -865,6 +871,7 @@ impl Checker<'_> {
                 &MISPLACED_TEMPLATE_TAG
             }
             Refusal::Arguments { .. } => &INVALID_TEMPLATE_TAG_ARGUMENTS,
+            Refusal::FilterArguments { .. } => &INVALID_TEMPLATE_FILTER_ARGUMENTS,
             _ => return None,
         })
     }
@@ -3159,6 +3166,74 @@ mod tests {
             )
             .diagnostics(),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_filter_given_an_argument_it_does_not_take_is_reported() {
+        assert_eq!(
+            compiled("{{ title|upper:'a' }}").diagnostics(),
+            ["invalid-template-filter-arguments Error: filter `upper` takes no argument [upper]"]
+        );
+    }
+
+    #[test]
+    fn a_filter_not_given_the_argument_it_needs_is_reported() {
+        assert_eq!(
+            compiled("{{ title|default }}{% if title|default %}x{% endif %}").diagnostics(),
+            [
+                "invalid-template-filter-arguments Error: filter `default` needs an argument \
+                 [default]",
+                "invalid-template-filter-arguments Error: filter `default` needs an argument \
+                 [default]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_given_what_its_function_takes_is_not_reported() {
+        assert_eq!(
+            compiled(
+                "{{ price|floatformat }}{{ price|floatformat:2 }}{{ title|default:'a'|upper }}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_filter_of_a_library_is_read_from_its_function() {
+        assert_eq!(
+            compiled("{% load shop_tags %}{{ x|price }}{{ x|price:'usd' }}{{ x|plain:1 }}")
+                .diagnostics(),
+            ["invalid-template-filter-arguments Error: filter `plain` takes no argument [plain]"]
+        );
+    }
+
+    #[test]
+    fn a_filter_wrapped_by_a_decorator_that_is_not_djangos_is_not_checked() {
+        // what `cached` hands `register.filter` may take anything
+        assert_eq!(
+            compiled("{% load shop_tags %}{{ x|wrapped:1 }}{{ x|wrapped }}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_filter_tag_checks_its_filters_and_refuses_escape() {
+        assert_eq!(
+            compiled("{% filter upper|escape %}x{% endfilter %}").diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `filter` does not take `escape`: use \
+                 `autoescape` [escape]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% filter default %}x{% endfilter %}").diagnostics(),
+            [
+                "invalid-template-filter-arguments Error: filter `default` needs an argument \
+                 [default]"
+            ]
         );
     }
 }

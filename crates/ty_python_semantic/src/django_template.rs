@@ -29,6 +29,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&DUPLICATE_TEMPLATE_BLOCK);
     registry.register_lint(&MISPLACED_TEMPLATE_TAG);
     registry.register_lint(&INVALID_TEMPLATE_TAG_ARGUMENTS);
+    registry.register_lint(&INVALID_TEMPLATE_FILTER_ARGUMENTS);
     registry.register_lint(&TEMPLATE_MEMBER_NEEDS_ARGUMENTS);
     registry.register_lint(&TEMPLATE_MEMBER_ALTERS_DATA);
     registry.register_lint(&INVALID_ROUTE_HANDLER);
@@ -418,9 +419,39 @@ declare_lint! {
     /// ```django
     /// {% block %}{% endblock %}             {# error: `block` takes a name #}
     /// {% extends "a.html" "b.html" %}       {# error: `extends` takes one template #}
+    /// {% filter escape %}{% endfilter %}    {# error: `filter` does not take `escape` #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
         summary: "detects arguments one of django's own template tags does not take",
+        status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks that a filter in a Django template is given the argument its
+    /// function takes: none where the function has no parameter for one, and one
+    /// where that parameter has no default.
+    ///
+    /// ## Why is this bad?
+    /// Django raises `TemplateSyntaxError` when it compiles the template, so the
+    /// page does not render at all.
+    ///
+    /// What a filter takes is read from the function registered under its name,
+    /// in Django's `defaultfilters` or in a tag library of the project or of an
+    /// installed package. A filter whose function is wrapped by a decorator other
+    /// than Django's `stringfilter`, or whose library is not read in full, is not
+    /// checked. What the argument is worth is never checked.
+    ///
+    /// ## Examples
+    /// ```django
+    /// {{ title|upper:"x" }}          {# error: `upper` takes no argument #}
+    /// {{ title|default }}            {# error: `default` needs an argument #}
+    /// {{ title|truncatewords:3 }}    {# ok #}
+    /// ```
+    pub static INVALID_TEMPLATE_FILTER_ARGUMENTS = {
+        summary: "detects a django template filter given an argument it does not take, or not given one it needs",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
     }
