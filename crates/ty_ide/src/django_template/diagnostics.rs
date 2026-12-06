@@ -22,6 +22,7 @@ use ruff_text_size::{TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use ty_project::Db;
 use ty_python_semantic::UNUSED_IGNORE_COMMENT;
+use ty_python_semantic::django_template::INVALID_TEMPLATE_EXPRESSION;
 use ty_python_semantic::django_template::INVALID_TEMPLATE_FILTER_ARGUMENTS;
 use ty_python_semantic::django_template::{
     DUPLICATE_TEMPLATE_BLOCK, INVALID_ROUTE_ARGUMENTS, INVALID_TEMPLATE_TAG_ARGUMENTS,
@@ -104,6 +105,7 @@ const TEMPLATE_LINTS: &[&LintMetadata] = &[
     &MISPLACED_TEMPLATE_TAG,
     &INVALID_TEMPLATE_TAG_ARGUMENTS,
     &INVALID_TEMPLATE_FILTER_ARGUMENTS,
+    &INVALID_TEMPLATE_EXPRESSION,
 ];
 
 /// the rules [`Checker::refused`] reports under, beside the ones older checks decide
@@ -112,6 +114,7 @@ const COMPILE_LINTS: &[&LintMetadata] = &[
     &MISPLACED_TEMPLATE_TAG,
     &INVALID_TEMPLATE_TAG_ARGUMENTS,
     &INVALID_TEMPLATE_FILTER_ARGUMENTS,
+    &INVALID_TEMPLATE_EXPRESSION,
 ];
 
 /// everything wrong with `file`, read as a django template
@@ -872,6 +875,7 @@ impl Checker<'_> {
             }
             Refusal::Arguments { .. } => &INVALID_TEMPLATE_TAG_ARGUMENTS,
             Refusal::FilterArguments { .. } => &INVALID_TEMPLATE_FILTER_ARGUMENTS,
+            Refusal::Expression(_) => &INVALID_TEMPLATE_EXPRESSION,
             Refusal::Unexpected { command, .. } => {
                 if command.starts_with(END_TAG_PREFIX) {
                     let reported = closes_a_block(self.db, command)
@@ -902,7 +906,6 @@ impl Checker<'_> {
                 }
                 &UNCLOSED_TEMPLATE_BLOCK
             }
-            _ => return None,
         })
     }
 
@@ -3322,6 +3325,62 @@ mod tests {
         assert_eq!(
             compiled("{% if a %}\n<p>hi</p>\n").diagnostics(),
             ["unclosed-template-block Error: unclosed `if` [{% if a %}]"]
+        );
+    }
+
+    #[test]
+    fn a_variable_or_a_tag_with_nothing_in_it_is_reported() {
+        assert_eq!(
+            compiled("{{ }}{% %}").diagnostics(),
+            [
+                "invalid-template-expression Error: empty `{{ }}` [{{ }}]",
+                "invalid-template-expression Error: empty `{% %}` [{% %}]",
+            ]
+        );
+    }
+
+    #[test]
+    fn text_django_cannot_read_after_a_variable_is_reported() {
+        assert_eq!(
+            compiled("{{ user name }}").diagnostics(),
+            ["invalid-template-expression Error: `name` cannot follow `user` [name]"]
+        );
+        assert_eq!(
+            compiled("{% if title|upper! %}x{% endif %}").diagnostics(),
+            ["invalid-template-expression Error: `!` cannot follow `title|upper` [!]"]
+        );
+    }
+
+    #[test]
+    fn a_name_starting_with_an_underscore_is_reported() {
+        assert_eq!(
+            compiled("{{ _private }}{{ user._meta }}").diagnostics(),
+            [
+                "invalid-template-expression Error: `_private`: a variable or an attribute \
+                 cannot start with an underscore [_private]",
+                "invalid-template-expression Error: `user._meta`: a variable or an attribute \
+                 cannot start with an underscore [user._meta]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_string_that_is_never_closed_is_reported() {
+        assert_eq!(
+            compiled("{{ \"none }}").diagnostics(),
+            ["invalid-template-expression Error: `\"none` is not a variable or a literal [\"none]"]
+        );
+    }
+
+    #[test]
+    fn an_expression_django_reads_is_not_reported() {
+        assert_eq!(
+            compiled(
+                "{{ user.books.0|default:_('a b')|upper }}{{ 'a b'|upper }}{{ 1.5e3 }}{{ -1 }}\
+                 {{ title|default:\"it's\" }}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
         );
     }
 }

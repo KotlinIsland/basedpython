@@ -30,6 +30,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&MISPLACED_TEMPLATE_TAG);
     registry.register_lint(&INVALID_TEMPLATE_TAG_ARGUMENTS);
     registry.register_lint(&INVALID_TEMPLATE_FILTER_ARGUMENTS);
+    registry.register_lint(&INVALID_TEMPLATE_EXPRESSION);
     registry.register_lint(&TEMPLATE_MEMBER_NEEDS_ARGUMENTS);
     registry.register_lint(&TEMPLATE_MEMBER_ALTERS_DATA);
     registry.register_lint(&INVALID_ROUTE_HANDLER);
@@ -459,6 +460,34 @@ declare_lint! {
     /// ```
     pub static INVALID_TEMPLATE_FILTER_ARGUMENTS = {
         summary: "detects a django template filter given an argument it does not take, or not given one it needs",
+        status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a `{{ }}` or a tag's argument that Django cannot read as a
+    /// variable or a literal followed by its filters, and for a `{{ }}` or a
+    /// `{% %}` with nothing in it.
+    ///
+    /// ## Why is this bad?
+    /// Django raises `TemplateSyntaxError` when it compiles the template, so the
+    /// page does not render at all.
+    ///
+    /// A variable is a run of names joined by dots, none of which starts with an
+    /// underscore, and a string is closed by the quote that opened it. Anything
+    /// left over after the last filter is refused.
+    ///
+    /// ## Examples
+    /// ```django
+    /// {{ }}                      {# error: nothing to render #}
+    /// {{ user name }}            {# error: `name` cannot follow `user` #}
+    /// {{ user._meta }}           {# error: an attribute cannot start with `_` #}
+    /// {{ title|default:"none }}  {# error: the string is never closed #}
+    /// ```
+    pub static INVALID_TEMPLATE_EXPRESSION = {
+        summary: "detects a django template expression django cannot read",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
     }

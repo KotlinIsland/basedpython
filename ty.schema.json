@@ -1958,6 +1958,16 @@
             }
           ]
         },
+        "invalid-template-expression": {
+          "title": "detects a django template expression django cannot read",
+          "description": "## What it does\nChecks for a `{{ }}` or a tag's argument that Django cannot read as a\nvariable or a literal followed by its filters, and for a `{{ }}` or a\n`{% %}` with nothing in it.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nA variable is a run of names joined by dots, none of which starts with an\nunderscore, and a string is closed by the quote that opened it. Anything\nleft over after the last filter is refused.\n\n## Examples\n```django\n{{ }}                      {# error: nothing to render #}\n{{ user name }}            {# error: `name` cannot follow `user` #}\n{{ user._meta }}           {# error: an attribute cannot start with `_` #}\n{{ title|default:\"none }}  {# error: the string is never closed #}\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-template-filter-arguments": {
           "title": "detects a django template filter given an argument it does not take, or not given one it needs",
           "description": "## What it does\nChecks that a filter in a Django template is given the argument its\nfunction takes: none where the function has no parameter for one, and one\nwhere that parameter has no default.\n\n## Why is this bad?\nDjango raises `TemplateSyntaxError` when it compiles the template, so the\npage does not render at all.\n\nWhat a filter takes is read from the function registered under its name,\nin Django's `defaultfilters` or in a tag library of the project or of an\ninstalled package. A filter whose function is wrapped by a decorator other\nthan Django's `stringfilter`, or whose library is not read in full, is not\nchecked. What the argument is worth is never checked.\n\n## Examples\n```django\n{{ title|upper:\"x\" }}          {# error: `upper` takes no argument #}\n{{ title|default }}            {# error: `default` needs an argument #}\n{{ title|truncatewords:3 }}    {# ok #}\n```",
