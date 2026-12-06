@@ -27,7 +27,7 @@ use ty_python_semantic::lint::{LintId, LintMetadata};
 use ty_python_semantic::types::ide_support::{ClassLineage, class_lineage};
 use ty_python_semantic::{HasType, SemanticModel};
 
-use super::project::{callee_name, defined_as, mentions};
+use super::project::defined_as;
 use super::settings::{self, Settings};
 use super::templates::{self, Bound};
 use super::url_arguments::{Given, Takes, complaint};
@@ -231,17 +231,6 @@ const URL_CHARACTERS: [char; 2] = ['/', '.'];
 
 /// everything wrong with the django names `file` writes out
 pub(crate) fn diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    let mut named: Vec<&str> = TEMPLATE_SITES.iter().map(|site| site.name).collect();
-    named.push(TEMPLATE_NAME);
-    named.push(PATTERN_NAME);
-    named.extend(LOGIN_SITES.iter().map(|site| site.name));
-    named.push(LOGIN_URL);
-    named.extend(LOGIN_SETTINGS);
-    named.extend(ROUTE_SITES.iter().map(|site| site.name));
-    if !mentions(db, file, &named) {
-        return Vec::new();
-    }
-
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
     let mut checker = Checker {
         db,
@@ -276,17 +265,21 @@ impl Checker<'_> {
         self.found.push(diagnostic);
     }
 
-    /// whether `func` is the callable django defines as `name` in `module`
-    fn calls(&self, func: &Expr, module: &str, name: &str) -> bool {
-        callee_name(func).is_some_and(|callee| callee == name)
-            && defined_as(self.db, self.file, func)
-                .is_some_and(|defined| (defined.0.as_str(), defined.1.as_str()) == (module, name))
+    /// whether `callee`, where a callee is defined, is the callable django defines as `name` in
+    /// `module`. a callee is told by where what it names is defined, whatever it is called where
+    /// it is called: `reverse as r`, `urls.reverse`
+    fn is(callee: Option<&(CompactString, CompactString)>, module: &str, name: &str) -> bool {
+        callee.is_some_and(|defined| (defined.0.as_str(), defined.1.as_str()) == (module, name))
     }
 
-    fn template_call(&mut self, call: &ast::ExprCall) {
+    fn template_call(
+        &mut self,
+        call: &ast::ExprCall,
+        callee: Option<&(CompactString, CompactString)>,
+    ) {
         let Some(site) = TEMPLATE_SITES
             .iter()
-            .find(|site| self.calls(&call.func, site.module, site.name))
+            .find(|site| Self::is(callee, site.module, site.name))
         else {
             return;
         };
@@ -301,10 +294,14 @@ impl Checker<'_> {
     }
 
     /// `reverse("blog:detail", kwargs={"pk": 1})`, `redirect("home")`
-    fn route_call(&mut self, call: &ast::ExprCall) {
+    fn route_call(
+        &mut self,
+        call: &ast::ExprCall,
+        callee: Option<&(CompactString, CompactString)>,
+    ) {
         let Some(site) = ROUTE_SITES
             .iter()
-            .find(|site| self.calls(&call.func, site.module, site.name))
+            .find(|site| Self::is(callee, site.module, site.name))
         else {
             return;
         };
@@ -395,10 +392,14 @@ impl Checker<'_> {
     }
 
     /// `login_required(login_url="login")`, `redirect_to_login(next, "login")`
-    fn login_call(&mut self, call: &ast::ExprCall) {
+    fn login_call(
+        &mut self,
+        call: &ast::ExprCall,
+        callee: Option<&(CompactString, CompactString)>,
+    ) {
         let Some(site) = LOGIN_SITES
             .iter()
-            .find(|site| self.calls(&call.func, site.module, site.name))
+            .find(|site| Self::is(callee, site.module, site.name))
         else {
             return;
         };
@@ -538,13 +539,14 @@ impl Checker<'_> {
 
     /// `View.as_view(template_name="blog/post.html")`, `RedirectView.as_view(pattern_name="home")`,
     /// `LoginRequiredView.as_view(login_url="login")`
-    fn as_view_call(&mut self, call: &ast::ExprCall) {
+    fn as_view_call(
+        &mut self,
+        call: &ast::ExprCall,
+        callee: Option<&(CompactString, CompactString)>,
+    ) {
         let Expr::Attribute(method) = &*call.func else {
             return;
         };
-        if method.attr.as_str() != AS_VIEW.1 {
-            return;
-        }
         let template = call
             .arguments
             .find_keyword(TEMPLATE_NAME)
@@ -565,8 +567,7 @@ impl Checker<'_> {
             .and_then(|url| url.value.as_string_literal_expr())
             .filter(|_| redirects_to_login(&call.arguments));
         if (template.is_none() && pattern.is_none() && login.is_none())
-            || defined_as(self.db, self.file, &call.func)
-                .is_none_or(|defined| (defined.0.as_str(), defined.1.as_str()) != AS_VIEW)
+            || !Self::is(callee, AS_VIEW.0, AS_VIEW.1)
         {
             return;
         }
@@ -859,10 +860,11 @@ impl<'ast> Visitor<'ast> for Checker<'_> {
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Call(call) = expr {
-            self.template_call(call);
-            self.as_view_call(call);
-            self.route_call(call);
-            self.login_call(call);
+            let callee = defined_as(self.db, self.file, &call.func);
+            self.template_call(call, callee.as_ref());
+            self.as_view_call(call, callee.as_ref());
+            self.route_call(call, callee.as_ref());
+            self.login_call(call, callee.as_ref());
         }
 
         walk_expr(self, expr);
@@ -2350,6 +2352,46 @@ class ShopConfig(AppConfig):
         assert_eq!(
             test.python_diagnostics("project/settings.py"),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_callee_imported_under_another_name_is_told_by_what_it_is() {
+        let test = routed(
+            URLS,
+            "
+            import django.urls as urls_module
+            from django import shortcuts
+            from django.shortcuts import render as draw
+            from django.urls import reverse as r
+
+            from blog.helpers import back
+
+
+            def view(request):
+                r('nope_as')
+                urls_module.reverse('nope_module_as')
+                shortcuts.redirect('nope_module')
+                back('nope_reexported')
+                r('home')
+                return draw(request, 'blog/nope.html')
+            ",
+            &[(
+                "blog/helpers.py",
+                "
+                from django.urls import reverse as back
+                ",
+            )],
+        );
+        assert_eq!(
+            test.python_diagnostics("blog/views.py"),
+            [
+                "unresolved-route Error: no route named `nope_as` [nope_as]",
+                "unresolved-route Error: no route named `nope_module_as` [nope_module_as]",
+                "unresolved-route Error: no route named `nope_module` [nope_module]",
+                "unresolved-route Error: no route named `nope_reexported` [nope_reexported]",
+                "unresolved-template Error: no template named `blog/nope.html` [blog/nope.html]",
+            ]
         );
     }
 
