@@ -908,6 +908,18 @@ impl Checker<'_> {
             // where the file isn't read to its end, an unknown filter is the
             // older check's
             Refusal::UnknownFilter(_) => return None,
+            Refusal::UnknownLibrary(_) => {
+                // a name the index reads as a load is the older check's
+                if self
+                    .index
+                    .loads()
+                    .iter()
+                    .any(|load| load.range == refused.range)
+                {
+                    return None;
+                }
+                &UNKNOWN_TEMPLATE_LIBRARY
+            }
             Refusal::EndNames { .. } => &UNMATCHED_TEMPLATE_CLOSE,
             Refusal::Duplicate { .. } => &DUPLICATE_TEMPLATE_BLOCK,
             Refusal::ExtendsNotFirst | Refusal::ExtendsTwice | Refusal::ExtendsNested => {
@@ -3433,6 +3445,34 @@ mod tests {
                 "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
                 "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_load_of_a_word_that_is_no_library_name_is_reported() {
+        // `load` splits its arguments on spaces, so a string is no library's name
+        for (template, word) in [
+            ("{% load \"t u\" %}", "\"t"),
+            ("{% load 1 %}", "1"),
+            ("{% load 'a %}", "'a"),
+            ("{% load calls 'a' %}", "'a'"),
+            ("{% load greet from 'calls' %}", "'calls'"),
+        ] {
+            assert_eq!(
+                compiled(template).diagnostics(),
+                [format!(
+                    "unknown-template-library Error: no tag library named `{word}` [{word}]"
+                )],
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_load_of_a_library_that_is_not_there_is_reported_once() {
+        assert_eq!(
+            compiled("{% load nope %}").diagnostics(),
+            ["unknown-template-library Error: no tag library named `nope` [nope]"]
         );
     }
 

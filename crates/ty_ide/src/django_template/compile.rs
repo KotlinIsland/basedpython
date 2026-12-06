@@ -65,6 +65,8 @@ pub(super) enum Refusal {
     LibraryArguments(String),
     /// a filter nothing loaded registers, `Parser.find_filter`'s
     UnknownFilter(CompactString),
+    /// a library `{% load %}` names that no library has the name of
+    UnknownLibrary(CompactString),
     /// a filter given an argument its function has no parameter for, or not
     /// given one it needs
     FilterArguments {
@@ -111,6 +113,7 @@ impl Refusal {
             Self::ExtendsTwice => "a template can have only one `extends`".to_string(),
             Self::ExtendsNested => "`extends` cannot be inside another tag".to_string(),
             Self::UnknownFilter(name) => format!("no template filter named `{name}`"),
+            Self::UnknownLibrary(name) => format!("no tag library named `{name}`"),
             Self::Arguments { message, .. }
             | Self::LibraryArguments(message)
             | Self::Expression(message) => message.clone(),
@@ -1045,15 +1048,22 @@ impl<'s, 'db> Compiler<'s, 'db> {
     }
 
     /// the library a `{% load %}` names, where one library has the name and it
-    /// could be read
-    fn library(&self, name: &str) -> Result<&'db Definitions, Stop> {
+    /// could be read, and `find_library`'s refusal where none has it
+    fn library(&mut self, name: &Bit<'_>) -> Result<&'db Definitions, Stop> {
         let mut named = project::tag_libraries(self.db, self.project)
             .iter()
-            .filter(|library| library.name == name);
+            .filter(|library| library.name == name.text);
 
         match (named.next(), named.next()) {
             (Some(library), None) => {
                 definitions::definitions(self.db, library.file).ok_or(Stop::Unread)
+            }
+            (None, _) => {
+                self.refuse(
+                    name.range,
+                    Refusal::UnknownLibrary(name.text.to_compact_string()),
+                );
+                Err(Stop::Unread)
             }
             _ => Err(Stop::Unread),
         }
@@ -1372,7 +1382,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
                     && !names.is_empty()
                     && from.is("from")
                 {
-                    let definitions = self.library(&library.text)?;
+                    let definitions = self.library(library)?;
                     for name in names {
                         if definitions.tag(&name.text).is_none()
                             && definitions.filter(&name.text).is_none()
@@ -1392,7 +1402,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
                     });
                 } else {
                     for library in &bits[1..] {
-                        let definitions = self.library(&library.text)?;
+                        let definitions = self.library(library)?;
                         self.scope.add(definitions, |_| true);
                     }
                 }
