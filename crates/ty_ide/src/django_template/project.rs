@@ -40,6 +40,8 @@ use ty_python_semantic::types::ide_support::{
 };
 use ty_python_semantic::types::{KnownClass, Type};
 
+use super::definitions;
+
 /// the directory name django's app-directories template loader looks in
 const TEMPLATE_DIRECTORY: &str = "templates";
 
@@ -1905,6 +1907,9 @@ fn is_templatetags_module(db: &dyn Db, file: File) -> bool {
 }
 
 /// the tags and filters one `templatetags` module registers
+///
+/// a module binding its own `Library()` is read as [`definitions::reading`] reads it,
+/// every registration found taken whether or not the rest of the library could be read
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn registrations_in_file(db: &dyn Db, file: File) -> Box<[Registration]> {
     let Some(library) = file
@@ -1916,16 +1921,47 @@ fn registrations_in_file(db: &dyn Db, file: File) -> Box<[Registration]> {
     };
     let library = library.to_compact_string();
 
+    let reading = definitions::reading(db, file);
+    let read = reading.iter().flat_map(|reading| {
+        reading.registered.iter().map(|registered| Registration {
+            name: registered.name.clone(),
+            kind: match registered.kind {
+                definitions::Kind::Filter => RegistrationKind::Filter,
+                definitions::Kind::Tag { block } => RegistrationKind::Tag { block },
+            },
+            library: library.clone(),
+            file,
+            range: registered.range,
+            documentation: registered.documentation.clone(),
+            django: false,
+            always_loaded: false,
+        })
+    });
+    if reading.is_some_and(|reading| !reading.unread) {
+        return read.collect();
+    }
+
+    // where the library isn't read to its end, or another module binds it, the
+    // older reading stays, with what was read added to it
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
     let mut visitor = RegistrationVisitor {
         file,
-        library,
+        library: library.clone(),
         registers: library_names(parsed.suite()),
         found: Vec::new(),
     };
     visitor.visit_body(parsed.suite());
 
-    visitor.found.into_boxed_slice()
+    let mut found = visitor.found;
+    for registration in read {
+        if !found
+            .iter()
+            .any(|known| known.name == registration.name && known.kind == registration.kind)
+        {
+            found.push(registration);
+        }
+    }
+    found.into_boxed_slice()
 }
 
 /// the names the module binds a `template.Library()` to
@@ -3004,7 +3040,11 @@ pub(super) fn module_name(db: &dyn Db, file: File) -> Option<CompactString> {
 }
 
 /// every definition `expr` resolves to, import aliases followed to their source
-fn definitions_of<'db>(db: &'db dyn Db, file: File, expr: &Expr) -> Vec<ResolvedDefinition<'db>> {
+pub(super) fn definitions_of<'db>(
+    db: &'db dyn Db,
+    file: File,
+    expr: &Expr,
+) -> Vec<ResolvedDefinition<'db>> {
     let model = SemanticModel::new(db, db.program_file(file));
 
     match expr {
@@ -4369,7 +4409,7 @@ fn string_literal(expr: &Expr) -> Option<CompactString> {
 }
 
 /// the first paragraph of a body's docstring
-fn docstring_summary(body: &[Stmt]) -> Option<Box<str>> {
+pub(super) fn docstring_summary(body: &[Stmt]) -> Option<Box<str>> {
     let Stmt::Expr(first) = body.first()? else {
         return None;
     };

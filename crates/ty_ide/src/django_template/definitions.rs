@@ -1,22 +1,24 @@
 //! what a tag library registers, read for what django's compiler does with it
 //!
-//! the registrations [`super::project`] collects are for suggestions: a name too
-//! few costs a completion. saying that django refuses a template takes the
-//! opposite, everything a library registers and how each of them reads the
-//! template, or the knowledge that the library could not be read. so a library is
-//! read here through every use it makes of its `Library()`: a registration
-//! written as a decorator on a function, or as a call that names what it
-//! registers, is read, and any other use of the object makes the whole library
-//! unknown
+//! a library is read here through every use it makes of its `Library()`: a
+//! registration written as a decorator on a function, or as a call of one of
+//! `Library`'s methods in any of the forms its signature takes, is read, and any
+//! other use of the object leaves the library unread. what is read serves two
+//! readers. the project registry ([`super::project`]) takes every name found, for
+//! suggestions, where a name too few costs a completion. saying that django
+//! refuses a template ([`super::compile`]) takes the opposite, everything a
+//! library registers and how each of them reads the template, so it takes a
+//! library only where nothing in it was left unread
 
 use compact_str::{CompactString, ToCompactString};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_text_size::{Ranged, TextRange};
 use ty_project::Db;
 
-use super::project::{defined_as, module_name};
+use super::project::{defined_as, definitions_of, docstring_summary, module_name};
 
 /// the class a tag library is an instance of
 const LIBRARY: (&str, &str) = ("django.template.library", "Library");
@@ -72,8 +74,7 @@ pub(super) struct Parameters {
 impl Parameters {
     /// the parameters of `function` registered by `method`, or `None` where
     /// the registration raises when the library is imported
-    fn of(function: &ast::StmtFunctionDef, method: Method, context: bool) -> Option<Self> {
-        let parameters = &function.parameters;
+    fn of(parameters: &ast::Parameters, method: Method, context: bool) -> Option<Self> {
         let all = || parameters.posonlyargs.iter().chain(&parameters.args);
         let mut positional: Vec<&str> = all().map(|parameter| parameter.name().as_str()).collect();
 
@@ -123,6 +124,20 @@ pub(super) struct Takes {
     pub(super) most: usize,
 }
 
+impl Takes {
+    fn of(parameters: &ast::Parameters) -> Self {
+        let positional = || parameters.posonlyargs.iter().chain(&parameters.args);
+        let most = positional().count();
+        Self {
+            fewest: most
+                - positional()
+                    .filter(|parameter| parameter.default.is_some())
+                    .count(),
+            most,
+        }
+    }
+}
+
 /// everything one library registers
 ///
 /// a name is `None` where what it is registered as can't be told: registered
@@ -158,9 +173,48 @@ impl Definitions {
     }
 }
 
-/// everything the library `file` registers, or `None` where it can't all be read
+/// whether a registration is of a filter or a tag
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
+pub(super) enum Kind {
+    Filter,
+    /// `block` for a `simple_block_tag`, which reads up to the tag ending it
+    Tag {
+        block: bool,
+    },
+}
+
+/// one registration a library makes
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) struct Registered {
+    pub(super) name: CompactString,
+    pub(super) kind: Kind,
+    /// how a tag reads the template, `None` where that can't be told
+    tag: Option<Tag>,
+    /// what a filter takes, `None` where that can't be told
+    takes: Option<Takes>,
+    /// in the library's module, the name of the function registered where the
+    /// module defines it, or else the expression handing it over
+    pub(super) range: TextRange,
+    /// the first paragraph of the registered function's docstring
+    pub(super) documentation: Option<Box<str>>,
+}
+
+/// what reading a library came to
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) struct Reading {
+    /// the dotted name of the library's module
+    module: CompactString,
+    /// each registration found, in the order the module makes them
+    pub(super) registered: Box<[Registered]>,
+    /// whether the library is used in a way that isn't a registration read here,
+    /// which may register anything
+    pub(super) unread: bool,
+}
+
+/// what the library `file` registers, as far as it can be read, or `None` where
+/// the module binds no one `Library()`
 #[salsa::tracked(returns(as_ref), heap_size=ruff_memory_usage::heap_size)]
-pub(super) fn definitions(db: &dyn Db, file: File) -> Option<Definitions> {
+pub(super) fn reading(db: &dyn Db, file: File) -> Option<Reading> {
     let module = module_name(db, file)?;
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
 
@@ -187,18 +241,40 @@ pub(super) fn definitions(db: &dyn Db, file: File) -> Option<Definitions> {
         assignment,
         conditional: 0,
         unread: false,
-        tags: Vec::new(),
-        filters: Vec::new(),
+        registered: Vec::new(),
     };
     reader.visit_body(parsed.suite());
-    if reader.unread {
+
+    Some(Reading {
+        module,
+        registered: reader.registered.into_boxed_slice(),
+        unread: reader.unread,
+    })
+}
+
+/// everything the library `file` registers, or `None` where it can't all be read
+#[salsa::tracked(returns(as_ref), heap_size=ruff_memory_usage::heap_size)]
+pub(super) fn definitions(db: &dyn Db, file: File) -> Option<Definitions> {
+    let reading = reading(db, file)?;
+    if reading.unread {
         return None;
     }
+    let (filters, tags): (Vec<&Registered>, Vec<&Registered>) = reading
+        .registered
+        .iter()
+        .partition(|registered| registered.kind == Kind::Filter);
 
     Some(Definitions {
-        module,
-        tags: settled(reader.tags),
-        filters: settled(reader.filters),
+        module: reading.module.clone(),
+        tags: settled(
+            tags.into_iter()
+                .map(|registered| (registered.name.clone(), registered.tag.clone())),
+        ),
+        filters: settled(
+            filters
+                .into_iter()
+                .map(|registered| (registered.name.clone(), registered.takes)),
+        ),
     })
 }
 
@@ -235,7 +311,9 @@ pub(super) fn templatetag_words(db: &dyn Db, defaulttags: File) -> Option<Box<[C
 }
 
 /// one entry per name, known only where the name is registered once and always
-fn settled<T>(found: Vec<(CompactString, Option<T>)>) -> Box<[(CompactString, Option<T>)]> {
+fn settled<T>(
+    found: impl IntoIterator<Item = (CompactString, Option<T>)>,
+) -> Box<[(CompactString, Option<T>)]> {
     let mut settled: Vec<(CompactString, Option<T>)> = Vec::new();
     for (name, form) in found {
         match settled.iter_mut().find(|(existing, _)| *existing == name) {
@@ -256,15 +334,16 @@ struct Reader<'a> {
     conditional: usize,
     /// whether the library was used in a way that isn't a registration read here
     unread: bool,
-    tags: Vec<(CompactString, Option<Tag>)>,
-    filters: Vec<(CompactString, Option<Takes>)>,
+    registered: Vec<Registered>,
 }
 
 /// which of `Library`'s methods a registration goes through
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
     Filter,
+    FilterFunction,
     Tag,
+    TagFunction,
     SimpleTag,
     InclusionTag,
     SimpleBlockTag,
@@ -274,7 +353,9 @@ impl Method {
     fn of(name: &str) -> Option<Self> {
         Some(match name {
             "filter" => Self::Filter,
+            "filter_function" => Self::FilterFunction,
             "tag" => Self::Tag,
+            "tag_function" => Self::TagFunction,
             "simple_tag" => Self::SimpleTag,
             "inclusion_tag" => Self::InclusionTag,
             "simple_block_tag" => Self::SimpleBlockTag,
@@ -282,36 +363,109 @@ impl Method {
         })
     }
 
-    /// how many positional arguments the method takes before the function, and
-    /// whether the first of them is the name registered
-    fn positional(self) -> (usize, bool) {
+    /// the parameters the method's signature names after `self`, in order
+    fn parameters(self) -> &'static [&'static str] {
         match self {
-            Self::Filter | Self::Tag => (1, true),
-            Self::InclusionTag => (1, false),
-            Self::SimpleTag | Self::SimpleBlockTag => (0, false),
+            Self::Filter => &["name", "filter_func"],
+            Self::Tag => &["name", "compile_function"],
+            Self::FilterFunction | Self::TagFunction => &["func"],
+            Self::SimpleTag => &["func", "takes_context", "name"],
+            Self::SimpleBlockTag => &["func", "takes_context", "name", "end_name"],
+            Self::InclusionTag => &["filename", "func", "takes_context", "name"],
         }
     }
 
-    /// the keyword arguments that say nothing about the name or the function
+    /// the keyword arguments its `**flags` takes, which say nothing about the
+    /// name or the function
     fn flags(self) -> &'static [&'static str] {
         match self {
-            Self::Filter => &["is_safe", "needs_autoescape", "expects_localtime"],
-            Self::Tag => &[],
-            Self::SimpleTag | Self::SimpleBlockTag => &[],
-            Self::InclusionTag => &["filename"],
+            Self::Filter | Self::FilterFunction => {
+                &["is_safe", "needs_autoescape", "expects_localtime"]
+            }
+            _ => &[],
+        }
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            Self::Filter | Self::FilterFunction => Kind::Filter,
+            Self::SimpleBlockTag => Kind::Tag { block: true },
+            Self::Tag | Self::TagFunction | Self::SimpleTag | Self::InclusionTag => {
+                Kind::Tag { block: false }
+            }
         }
     }
 }
 
-/// a call of one of the library's methods, as far as its arguments say
-struct Registration {
+/// the registration a use of one of the library's methods makes once it is
+/// handed a function
+struct Pending {
     method: Method,
-    /// the name the arguments give, where they give one
+    /// the name the arguments give, `None` where it is the function's `__name__`
     name: Option<CompactString>,
     /// `end_name=`, for a `simple_block_tag`
     end: Option<CompactString>,
     /// `takes_context=`, `None` where it isn't written as `True`, `False` or `None`
     context: Option<bool>,
+}
+
+/// what a use of one of the library's methods does, as `Library` reads its arguments
+enum Use<'e> {
+    /// it returns a decorator registering what it is handed
+    Decorator(Pending),
+    /// it registers the function `Expr` evaluates to
+    Registers(Pending, &'e Expr),
+    /// what it does isn't read: it may register anything, or raise
+    Unread,
+}
+
+/// a function a registration is handed
+struct Handed {
+    /// its `__name__`, `None` where a decorator may have changed it
+    name: Option<CompactString>,
+    /// its parameters, `None` where they aren't what django reads: it is wrapped
+    /// by a decorator other than django's `stringfilter`
+    parameters: Option<ast::Parameters>,
+    /// in the library's module, its name where the module defines it, or else
+    /// the expression handing it over
+    range: TextRange,
+    documentation: Option<Box<str>>,
+}
+
+impl Handed {
+    /// whether `callable()` certainly holds for it
+    fn is_callable(&self) -> bool {
+        self.name.is_some()
+    }
+}
+
+/// the arguments of `call` bound to `method`'s parameters, in the order
+/// [`Method::parameters`] names them, or `None` where they can't be bound: a
+/// starred argument, one too many, or a keyword the method doesn't take
+fn bind(method: Method, call: &ast::ExprCall) -> Option<Vec<Option<&Expr>>> {
+    let parameters = method.parameters();
+    let mut bound: Vec<Option<&Expr>> = vec![None; parameters.len()];
+    if call.arguments.args.len() > parameters.len() {
+        return None;
+    }
+    for (slot, argument) in bound.iter_mut().zip(&call.arguments.args) {
+        if argument.is_starred_expr() {
+            return None;
+        }
+        *slot = Some(argument);
+    }
+    for keyword in &call.arguments.keywords {
+        let name = keyword.arg.as_ref()?.as_str();
+        if let Some(index) = parameters.iter().position(|parameter| *parameter == name) {
+            if bound[index].is_some() {
+                return None;
+            }
+            bound[index] = Some(&keyword.value);
+        } else if !method.flags().contains(&name) {
+            return None;
+        }
+    }
+    Some(bound)
 }
 
 impl<'a> Reader<'a> {
@@ -328,98 +482,207 @@ impl<'a> Reader<'a> {
             .flatten()
     }
 
-    /// the registration `expr` writes: `register.filter` or `register.filter(...)`
-    ///
-    /// `function` says how many positional arguments name a function rather than
-    /// what the decorator form takes. `None` where the arguments aren't written
-    /// out, which leaves what is registered unknown
-    fn registration(&self, expr: &Expr, function: usize) -> Option<Registration> {
+    /// whether `expr` uses one of the library's methods, as a decorator or a call
+    fn registers_with(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(call) => self.method(&call.func).is_some(),
+            expr => self.method(expr).is_some(),
+        }
+    }
+
+    /// what `expr`, `register.filter` or a call of it, does: `Library`'s methods
+    /// tell a decorator use from a registration by which of their arguments are
+    /// given, and by whether the first of them is callable
+    fn use_of<'e>(&self, expr: &'e Expr) -> Use<'e> {
         let Expr::Call(call) = expr else {
-            return Some(Registration {
-                method: self.method(expr)?,
-                name: None,
-                end: None,
-                context: Some(false),
-            });
+            // `@register.filter`: the method is handed the function itself, which
+            // `inclusion_tag` takes for its template's name
+            return match self.method(expr) {
+                Some(Method::InclusionTag) | None => Use::Unread,
+                Some(method) => Use::Decorator(Pending {
+                    method,
+                    name: None,
+                    end: None,
+                    context: Some(false),
+                }),
+            };
         };
-        let method = self.method(&call.func)?;
-        let (positional, names) = method.positional();
+        let Some(method) = self.method(&call.func) else {
+            return Use::Unread;
+        };
+        let Some(bound) = bind(method, call) else {
+            return Use::Unread;
+        };
+        let argument = |parameter: &str| {
+            method
+                .parameters()
+                .iter()
+                .position(|known| *known == parameter)
+                .and_then(|index| bound[index])
+        };
+        let callable = |expr: &Expr| self.handed(expr).is_some_and(|handed| handed.is_callable());
+        let mut pending = Pending {
+            method,
+            name: None,
+            end: None,
+            context: Some(false),
+        };
 
-        if call.arguments.args.len() != positional + function
-            && !(function == 0 && call.arguments.args.is_empty())
-        {
-            return None;
-        }
-
-        let mut name = None;
-        let mut end = None;
-        let mut context = Some(false);
-        if names && let Some(first) = call.arguments.args.first() {
-            name = Some(string(first)?);
-        }
-        for keyword in &call.arguments.keywords {
-            match keyword.arg.as_ref()?.as_str() {
-                "name" if name.is_none() => name = Some(string(&keyword.value)?),
-                "end_name" if method == Method::SimpleBlockTag => {
-                    end = Some(string(&keyword.value)?);
+        match method {
+            Method::Filter | Method::Tag => {
+                let function = argument(if method == Method::Filter {
+                    "filter_func"
+                } else {
+                    "compile_function"
+                });
+                match (argument("name"), function) {
+                    (None, None) => Use::Decorator(pending),
+                    (Some(name), None) => {
+                        if let Some(name) = string(name) {
+                            pending.name = Some(name);
+                            Use::Decorator(pending)
+                        } else if callable(name) {
+                            Use::Registers(pending, name)
+                        } else {
+                            Use::Unread
+                        }
+                    }
+                    (Some(name), Some(function)) => match string(name) {
+                        Some(name) => {
+                            pending.name = Some(name);
+                            Use::Registers(pending, function)
+                        }
+                        None => Use::Unread,
+                    },
+                    // `ValueError`
+                    (None, Some(_)) => Use::Unread,
                 }
-                "takes_context"
-                    if matches!(
-                        method,
-                        Method::SimpleTag | Method::InclusionTag | Method::SimpleBlockTag
-                    ) =>
-                {
-                    context = match &keyword.value {
+            }
+            Method::FilterFunction | Method::TagFunction => match argument("func") {
+                Some(function) => Use::Registers(pending, function),
+                None => Use::Unread,
+            },
+            Method::SimpleTag | Method::SimpleBlockTag | Method::InclusionTag => {
+                if method == Method::InclusionTag && argument("filename").is_none() {
+                    return Use::Unread;
+                }
+                // `name or func.__name__`
+                match argument("name") {
+                    None | Some(Expr::NoneLiteral(_)) => {}
+                    Some(name) => match string(name) {
+                        Some(name) => pending.name = Some(name).filter(|name| !name.is_empty()),
+                        None => return Use::Unread,
+                    },
+                }
+                if let Some(context) = argument("takes_context") {
+                    pending.context = match context {
                         Expr::BooleanLiteral(literal) => Some(literal.value),
                         Expr::NoneLiteral(_) => Some(false),
                         _ => None,
                     };
                 }
-                flag if method.flags().contains(&flag) => {}
-                _ => return None,
+                match argument("end_name") {
+                    None | Some(Expr::NoneLiteral(_)) => {}
+                    Some(end) => match string(end) {
+                        Some(end) => pending.end = Some(end),
+                        None => return Use::Unread,
+                    },
+                }
+                match argument("func") {
+                    // `inclusion_tag` returns its decorator whatever `func` is
+                    _ if method == Method::InclusionTag => Use::Decorator(pending),
+                    None | Some(Expr::NoneLiteral(_)) => Use::Decorator(pending),
+                    Some(function) if callable(function) => Use::Registers(pending, function),
+                    // `ValueError` where it isn't callable
+                    Some(_) => Use::Unread,
+                }
             }
         }
-
-        Some(Registration {
-            method,
-            name,
-            end,
-            context,
-        })
     }
 
-    /// `function` is the function the registration is handed, where it is one
-    /// whose parameters are what django reads
+    /// the function `expr` evaluates to, where it is a lambda or names a
+    /// function whose definition can be found
+    fn handed(&self, expr: &Expr) -> Option<Handed> {
+        match expr {
+            Expr::Lambda(lambda) => Some(Handed {
+                name: Some(CompactString::const_new("<lambda>")),
+                parameters: Some(lambda.parameters.as_deref().cloned().unwrap_or_default()),
+                range: lambda.range(),
+                documentation: None,
+            }),
+            Expr::Name(_) | Expr::Attribute(_) => {
+                let [resolved] = &definitions_of(self.db, self.file, expr)[..] else {
+                    return None;
+                };
+                let definition = resolved.definition()?;
+                let defining = definition.file(self.db);
+                let parsed =
+                    parsed_module(self.db, self.db.program_file(defining).python_file(self.db))
+                        .load(self.db);
+                let function = definition.kind(self.db).as_function()?.node(&parsed);
+                // django's `stringfilter` keeps the name and reaches the function
+                // through `__wrapped__`, and each of `Library`'s methods hands back
+                // the function it registers
+                let transparent = function.decorator_list.iter().all(|decorator| {
+                    (defining == self.file && self.registers_with(&decorator.expression))
+                        || defined_as(self.db, defining, &decorator.expression).is_some_and(
+                            |(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER,
+                        )
+                });
+                Some(Handed {
+                    name: transparent.then(|| function.name.id.to_compact_string()),
+                    parameters: transparent.then(|| (*function.parameters).clone()),
+                    range: if defining == self.file {
+                        function.name.range()
+                    } else {
+                        expr.range()
+                    },
+                    documentation: docstring_summary(&function.body),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// record what `pending` registers once handed `handed`, where `takes` says
+    /// whether a filter's arguments are read off the function's parameters
     fn register(
         &mut self,
-        registration: Registration,
-        name: &str,
-        takes: Option<Takes>,
-        function: Option<&ast::StmtFunctionDef>,
+        pending: Pending,
+        handed: Option<&Handed>,
+        range: TextRange,
+        takes: bool,
     ) {
         let certain = self.conditional == 0;
-        let name = registration
+        let Some(name) = pending
             .name
-            .unwrap_or_else(|| name.to_compact_string());
+            .or_else(|| handed.and_then(|handed| handed.name.clone()))
+        else {
+            self.unread = true;
+            return;
+        };
+        let parameters = handed.and_then(|handed| handed.parameters.as_ref());
 
-        let tag = match registration.method {
-            Method::Filter => {
-                self.filters.push((name, takes.filter(|_| certain)));
-                return;
+        let kind = pending.method.kind();
+        let (tag, takes) = match pending.method {
+            Method::Filter | Method::FilterFunction => {
+                (None, parameters.filter(|_| takes).map(Takes::of))
             }
-            Method::Tag => Some(Tag::Compiled),
+            Method::Tag | Method::TagFunction => (Some(Tag::Compiled), None),
             method => {
                 // `Err` where the registration raises when the library is imported,
                 // its function lacking the `context` or the `content` django hands it
-                let parameters = match (registration.context, function) {
-                    (Some(context), Some(function)) => Parameters::of(function, method, context)
-                        .map(Some)
-                        .ok_or(()),
+                let parameters = match (pending.context, parameters) {
+                    (Some(context), Some(parameters)) => {
+                        Parameters::of(parameters, method, context)
+                            .map(Some)
+                            .ok_or(())
+                    }
                     _ => Ok(None),
                 };
-                parameters.ok().map(|parameters| match method {
+                let tag = parameters.ok().map(|parameters| match method {
                     Method::SimpleBlockTag => Tag::Block {
-                        end: registration
+                        end: pending
                             .end
                             .unwrap_or_else(|| compact_str::format_compact!("end{name}")),
                         parameters,
@@ -428,10 +691,19 @@ impl<'a> Reader<'a> {
                         assigns: method == Method::SimpleTag,
                         parameters,
                     },
-                })
+                });
+                (tag, None)
             }
         };
-        self.tags.push((name, tag.filter(|_| certain)));
+
+        self.registered.push(Registered {
+            name,
+            kind,
+            tag: tag.filter(|_| certain),
+            takes: takes.filter(|_| certain),
+            range: handed.map_or(range, |handed| handed.range),
+            documentation: handed.and_then(|handed| handed.documentation.clone()),
+        });
     }
 
     /// read the decorators of a function, each a registration or a wrapper
@@ -441,48 +713,77 @@ impl<'a> Reader<'a> {
 
         // innermost first, the order python applies them in
         for decorator in function.decorator_list.iter().rev() {
-            let registers = match &decorator.expression {
-                Expr::Call(call) => self.method(&call.func),
-                expr => self.method(expr),
-            };
-            if registers.is_none() {
+            if !self.registers_with(&decorator.expression) {
                 transparent &= defined_as(self.db, self.file, &decorator.expression)
                     .is_some_and(|(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER);
                 self.visit_decorator(decorator);
                 continue;
             }
-            match self.registration(&decorator.expression, 0) {
+            match self.use_of(&decorator.expression) {
                 // a registration that isn't given a name takes the `__name__` of what
                 // it is handed, which a wrapper below it may have changed
-                Some(registration) if registration.name.is_some() || transparent => {
-                    registrations.push(registration);
+                Use::Decorator(pending) if pending.name.is_some() || transparent => {
+                    registrations.push(pending);
                 }
                 _ => self.unread = true,
             }
+            if let Expr::Call(call) = &decorator.expression {
+                self.visit_arguments(&call.arguments);
+            }
         }
 
-        let parameters = &function.parameters;
-        let positional = || parameters.posonlyargs.iter().chain(&parameters.args);
-        let most = positional().count();
-        let takes = transparent.then(|| Takes {
-            fewest: most
-                - positional()
-                    .filter(|parameter| parameter.default.is_some())
-                    .count(),
-            most,
-        });
-
+        let handed = Handed {
+            name: transparent.then(|| function.name.id.to_compact_string()),
+            parameters: transparent.then(|| (*function.parameters).clone()),
+            range: function.name.range(),
+            documentation: docstring_summary(&function.body),
+        };
         // a function registered under two names carries only the last of them as
         // its `_filter_name`, which `{% filter %}` reads
-        let takes = takes.filter(|_| registrations.len() == 1);
-        for registration in registrations {
-            self.register(
-                registration,
-                function.name.as_str(),
-                takes,
-                transparent.then_some(function),
-            );
+        let takes = registrations.len() == 1;
+        for pending in registrations.into_iter().rev() {
+            self.register(pending, Some(&handed), function.name.range(), takes);
         }
+    }
+
+    /// read a use of one of the library's methods outside a decorator:
+    /// `register.filter("name", function)`, or the decorator one returns handed a
+    /// function, `register.simple_tag(name="name")(function)`
+    fn call(&mut self, expr: &'a Expr) -> bool {
+        let Expr::Call(call) = expr else {
+            return false;
+        };
+        let (pending, function, arguments) = if self.method(&call.func).is_some() {
+            let Use::Registers(pending, function) = self.use_of(expr) else {
+                self.unread = true;
+                return true;
+            };
+            (pending, function, &call.arguments)
+        } else if let Expr::Call(inner) = &*call.func
+            && self.method(&inner.func).is_some()
+        {
+            let Use::Decorator(pending) = self.use_of(&call.func) else {
+                self.unread = true;
+                return true;
+            };
+            let ([function], []) = (&*call.arguments.args, &*call.arguments.keywords) else {
+                self.unread = true;
+                return true;
+            };
+            if function.is_starred_expr() {
+                self.unread = true;
+                return true;
+            }
+            self.visit_arguments(&call.arguments);
+            (pending, function, &inner.arguments)
+        } else {
+            return false;
+        };
+
+        let handed = self.handed(function);
+        self.register(pending, handed.as_ref(), function.range(), true);
+        self.visit_arguments(arguments);
+        true
     }
 }
 
@@ -501,25 +802,6 @@ impl<'a> Visitor<'a> for Reader<'a> {
                 self.visit_body(&function.body);
                 self.conditional -= 1;
             }
-            // `register.filter("name", function)`, written as a statement
-            Stmt::Expr(statement)
-                if let Expr::Call(call) = &*statement.value
-                    && self.method(&call.func).is_some() =>
-            {
-                match self.registration(&statement.value, 1) {
-                    Some(registration)
-                        if matches!(registration.method, Method::Filter | Method::Tag)
-                            && registration.name.is_some()
-                            && !call.arguments.args.is_empty() =>
-                    {
-                        self.register(registration, "", None, None);
-                        for argument in call.arguments.args.iter().skip(1) {
-                            self.visit_expr(argument);
-                        }
-                    }
-                    _ => self.unread = true,
-                }
-            }
             Stmt::ClassDef(_)
             | Stmt::If(_)
             | Stmt::Try(_)
@@ -536,6 +818,9 @@ impl<'a> Visitor<'a> for Reader<'a> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if self.call(expr) {
+            return;
+        }
         if let Expr::Name(name) = expr
             && name.id.as_str() == self.library
         {

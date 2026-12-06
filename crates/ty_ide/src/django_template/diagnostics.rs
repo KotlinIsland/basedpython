@@ -3007,6 +3007,37 @@ mod tests {
                     ",
                 ),
                 (
+                    "shop/templatetags/calls.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    def shout(value): ...
+
+                    def pair(value, arg): ...
+
+                    def do_called(parser, token): ...
+
+                    def greet(name): ...
+
+                    def boxed(content): ...
+
+                    def card(title): ...
+
+                    register.filter('shout', shout)
+                    register.filter(pair)
+                    register.filter(name='kw', filter_func=shout)
+                    register.filter('lam', lambda value, arg=1: value)
+                    register.filter_function(greet)
+                    register.tag('called', do_called)
+                    register.simple_tag(greet, name='hi')
+                    register.simple_tag(name='later')(greet)
+                    register.inclusion_tag('shop/base.html')(card)
+                    register.simple_block_tag(boxed, name='boxx')
+                    ",
+                ),
+                (
                     "shop/templates/shop/base.html",
                     "{% block a %}{% endblock %}",
                 ),
@@ -3719,6 +3750,34 @@ mod tests {
         assert_eq!(
             compiled("{% load cards %}{% greet punctuation='?' %}").diagnostics(),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn what_a_library_registers_by_calling_its_methods_is_read() {
+        assert_eq!(
+            compiled(
+                "{% load calls %}\
+                 {{ x|shout }}{{ x|pair:1 }}{{ x|kw }}{{ x|lam }}{{ x|lam:2 }}{{ x|greet }}\
+                 {% called %}{% hi 'a' %}{% later 'a' %}{% card 't' %}{% boxx %}x{% endboxx %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn arguments_a_registration_by_call_does_not_take_are_reported() {
+        assert_eq!(
+            compiled("{% load calls %}{{ x|shout:1 }}{{ x|pair }}{% hi %}{% card %}").diagnostics(),
+            [
+                "invalid-template-filter-arguments Error: filter `shout` takes no argument \
+                 [shout]",
+                "invalid-template-filter-arguments Error: filter `pair` needs an argument [pair]",
+                "invalid-template-tag-arguments Error: `hi` needs a value for `name` [{% hi %}]",
+                "invalid-template-tag-arguments Error: `card` needs a value for `title` \
+                 [{% card %}]",
+            ]
         );
     }
 
