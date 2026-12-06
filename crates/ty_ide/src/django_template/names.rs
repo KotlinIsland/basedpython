@@ -1492,6 +1492,59 @@ INSTALLED_APPS = ['django.contrib.admin', 'blog']
     }
 
     #[test]
+    fn a_directory_written_as_an_f_string_is_read_where_each_part_can_be() {
+        let views = "
+            from django.template.loader import get_template
+
+
+            def view(request):
+                get_template('base.html')  # only `DIRS` holds it
+                get_template('blog/nope.html')
+            ";
+        let engines = |directory: &str| {
+            settings_with(&format!(
+                "
+                SUB = 'templates'
+                TEMPLATES = [
+                    {{
+                        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                        'DIRS': [{directory}],
+                        'APP_DIRS': True,
+                    }},
+                ]
+                "
+            ))
+        };
+
+        for directory in [
+            "f'{BASE_DIR}/templates'",
+            "f\"{BASE_DIR / 'templates'}\"",
+            "f'{BASE_DIR}/{SUB}'",
+            "f'{BASE_DIR!s}' '/templates'",
+            "f'{os.path.join(BASE_DIR, SUB)}'",
+        ] {
+            assert_eq!(check(&engines(directory), views), REPORTED, "{directory}");
+        }
+
+        // `repr()` and a format spec give other text, and the text of a path is
+        // left unread where pathlib and `os.path` would write it apart: pathlib
+        // makes `/templates` of the last, `os.path` `/tem/plates`
+        for directory in [
+            "f'{BASE_DIR!r}/templates'",
+            "f'{BASE_DIR:>4}/templates'",
+            "f\"{os.environ['ROOT']}/templates\"",
+            "f\"{BASE_DIR / 'tem/'}plates\"",
+            "f'{SUB}'",
+        ] {
+            assert_eq!(
+                check(&engines(directory), views),
+                Vec::<String>::new(),
+                "{directory}"
+            );
+        }
+    }
+
+    #[test]
     fn nothing_is_reported_where_a_directory_django_searches_cannot_be_named() {
         let reported: Vec<_> = [
             (

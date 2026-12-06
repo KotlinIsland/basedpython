@@ -60,6 +60,8 @@ pub(super) enum Value {
     Dict(Items),
     /// `left + right`
     Concat(Box<Value>, Box<Value>),
+    /// an f-string: the text of each part, one after another
+    Format(Box<[Value]>),
     Name(CompactString),
     /// `__file__`
     File,
@@ -108,6 +110,37 @@ fn value(db: &dyn Db, file: File, expr: &Expr, reads: &mut Reads) -> Value {
             })
             .collect::<Option<Box<[_]>>>()
             .map_or(Value::Opaque, Value::Dict),
+        Expr::FString(fstring) => fstring
+            .value
+            .iter()
+            .flat_map(|part| match part {
+                ast::FStringPartRef::Literal(literal) => {
+                    vec![Some(Value::Str(literal.value.to_compact_string()))]
+                }
+                ast::FStringPartRef::FString(fstring) => fstring
+                    .elements
+                    .iter()
+                    .map(|element| match element {
+                        ast::InterpolatedStringElement::Literal(literal) => {
+                            Some(Value::Str(literal.value.to_compact_string()))
+                        }
+                        // `format(value, "")`, which is `str(value)` for a string and a path
+                        ast::InterpolatedStringElement::Interpolation(interpolation)
+                            if interpolation.debug_text.is_none()
+                                && interpolation.format_spec.is_none()
+                                && matches!(
+                                    interpolation.conversion,
+                                    ast::ConversionFlag::None | ast::ConversionFlag::Str
+                                ) =>
+                        {
+                            Some(convert(&interpolation.expression))
+                        }
+                        ast::InterpolatedStringElement::Interpolation(_) => None,
+                    })
+                    .collect(),
+            })
+            .collect::<Option<Box<[_]>>>()
+            .map_or(Value::Opaque, Value::Format),
         Expr::BinOp(binary) if binary.op == ast::Operator::Add => Value::Concat(
             Box::new(convert(&binary.left)),
             Box::new(convert(&binary.right)),
@@ -450,6 +483,14 @@ impl<'db> Settings<'db> {
                 let path = SystemPathBuf::from(path.as_str());
                 path.is_absolute().then(|| vec![path])
             }
+            Value::Format(_) => self
+                .texts(file, value)?
+                .into_iter()
+                .map(|text| {
+                    let path = SystemPathBuf::from(text);
+                    path.is_absolute().then_some(path)
+                })
+                .collect(),
             Value::Join(base, segments) => {
                 let mut paths = self.paths(file, base)?;
                 for segment in segments {
@@ -502,6 +543,55 @@ impl<'db> Settings<'db> {
                 }
                 Some(paths)
             }),
+            _ => None,
+        }
+    }
+
+    /// every text `value` may be where it is interpolated into an f-string
+    ///
+    /// a string is its own text, and a path is the text `str()` gives it. that is
+    /// read only where pathlib and `os.path` give the same one: pathlib drops a
+    /// trailing separator, a doubled one and a `.` segment, which `os.path` keeps
+    fn texts(&mut self, file: File, value: &Value) -> Option<Vec<String>> {
+        match value {
+            Value::Str(text) => Some(vec![text.to_string()]),
+            Value::Format(parts) => {
+                let mut texts = vec![String::new()];
+                for part in parts {
+                    let parts = self.texts(file, part)?;
+                    texts = texts
+                        .iter()
+                        .flat_map(|text| parts.iter().map(move |part| format!("{text}{part}")))
+                        .collect();
+                }
+                Some(texts)
+            }
+            Value::Name(name) => self.reading(file, name, None, |settings| {
+                let bindings = settings.bindings(file, name, false)?;
+                if bindings.is_empty() {
+                    return None;
+                }
+                let mut texts = Vec::new();
+                for (file, binding) in bindings {
+                    let Binding::Value(value) = binding else {
+                        return None;
+                    };
+                    texts.extend(settings.texts(file, value)?);
+                }
+                Some(texts)
+            }),
+            Value::File
+            | Value::Join(..)
+            | Value::Ancestor(..)
+            | Value::Normal(_)
+            | Value::Real(_) => self
+                .paths(file, value)?
+                .into_iter()
+                .map(|path| {
+                    let folded: SystemPathBuf = path.components().collect();
+                    (folded.as_str() == path.as_str()).then(|| path.into_string())
+                })
+                .collect(),
             _ => None,
         }
     }
