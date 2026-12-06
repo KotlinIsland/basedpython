@@ -2516,6 +2516,79 @@ Post.posts.counted().order_by("nn")
 Author().post_set.annotate(n=Count("tags")).order_by("nn")
 ```
 
+## Annotation names a model's fields have
+
+`annotate()` and `alias()` refuse to add an expression under the name of one of the fields
+`Options.get_fields()` lists for the model, or the attname of one: its own fields, its parents', the
+automatic `id`, and the relations other models declare to it under their query names. `pk` is none
+of them, nor is a property, a reverse accessor, or a relation whose related name hides it. A name an
+earlier call added may be given again.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="posts")
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="+", related_query_name="edited")
+
+    @property
+    def headline(self) -> str:
+        return self.title
+```
+
+`annotate.py`:
+
+```py
+from django.db.models import Count, F, Value
+from main import Author, Post
+
+# error: [invalid-field-lookup] "The annotation `title` conflicts with a field of model `Post`"
+Post.objects.annotate(title=F("author__name"))
+# error: [invalid-field-lookup] "The annotation `author_id` conflicts with a field of model `Post`"
+Post.objects.alias(author_id=Value(1))
+# error: [invalid-field-lookup] "The annotation `id` conflicts with a field of model `Post`"
+Post.objects.filter(title="x").annotate(id=Value(1))
+# error: [invalid-field-lookup] "The annotation `posts` conflicts with a field of model `Author`"
+Author.objects.annotate(posts=Count("posts"))
+
+Post.objects.annotate(pk=Value(1))  # ok
+Post.objects.annotate(headline=Value("x"))  # ok
+Author.objects.annotate(edited=Count("edited"))  # ok
+Post.objects.annotate(n=Count("id")).annotate(n=Count("id"))  # ok
+```
+
+After `values()` or `values_list()` django refuses the names of the columns selected instead, and a
+queryset of such rows is not checked:
+
+`values.py`:
+
+```py
+from django.db.models import Value
+from main import Post
+
+Post.objects.values().annotate(title=Value("x"))  # ok
+```
+
 ## The field names of a `ModelAdmin`'s options
 
 django's admin checks resolve the names in a registered `ModelAdmin`'s options against the model it

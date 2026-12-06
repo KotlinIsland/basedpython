@@ -13646,6 +13646,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+            django::QuerysetMethodKind::Annotate => {
+                // `QuerySet._annotate` refuses a name of the model's fields only while the
+                // rows are the model's: after `values()` it refuses the names selected
+                let Some(model) = models.first() else {
+                    return;
+                };
+                if !django::rows_are_models(db, env, bound_method.self_instance(db)) {
+                    return;
+                }
+                for keyword in &call_expression.arguments.keywords {
+                    let Some(arg) = &keyword.arg else {
+                        continue;
+                    };
+                    let name = arg.as_str();
+                    if !models.iter().all(|model| {
+                        django::names_listed_field(db, env, *model, name) == Some(true)
+                    }) {
+                        continue;
+                    }
+                    if let Some(builder) = self
+                        .context
+                        .report_lint(&INVALID_FIELD_LOOKUP, keyword.range())
+                    {
+                        builder.into_diagnostic(format_args!(
+                            "The annotation `{name}` conflicts with a field of model `{}`",
+                            model.name(db)
+                        ));
+                    }
+                }
+            }
             django::QuerysetMethodKind::PrefetchRelated => {
                 // a queryset may already carry lookups that store attributes on its rows
                 // (`Prefetch(..., to_attr=...)`), which a later lookup of that name is

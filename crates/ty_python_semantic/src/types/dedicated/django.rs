@@ -6109,8 +6109,13 @@ fn labelled_reverse_accessor<'db>(
 /// what a lookup segment that names no field of a model can still name: a
 /// relation another model declares to it
 enum ReverseRelation<'db> {
-    /// a relation `source` declares; the lookup continues on `source`
-    Known(StaticClassLiteral<'db>),
+    /// a relation `source` declares; the lookup continues on `source`. `listed` is whether
+    /// `Options.get_fields()` lists it, which leaves a hidden relation out, `false` too where
+    /// whether it is hidden can't be read
+    Known {
+        source: StaticClassLiteral<'db>,
+        listed: bool,
+    },
     /// a relation in the model's own module might be named so, but which model
     /// it points at, or what its name is, can't be told
     Undetermined,
@@ -6202,7 +6207,13 @@ fn reverse_relation<'db>(
                             == Some(name) =>
                 {
                     match known_model.class(db, relation.source) {
-                        Some(source) => return ReverseRelation::Known(source),
+                        Some(source) => {
+                            return ReverseRelation::Known {
+                                source,
+                                // a related name that hides the relation names no accessor
+                                listed: relation.accessor_name.is_some(),
+                            };
+                        }
                         None => undetermined = true,
                     }
                 }
@@ -6588,6 +6599,8 @@ pub(in crate::types) enum QuerysetMethodKind {
     SelectRelated,
     /// positional `*args` are attribute paths, or `Prefetch` objects, `prefetch_related` follows
     PrefetchRelated,
+    /// `**kwargs` name the expressions `annotate()` and `alias()` add
+    Annotate,
 }
 
 fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
@@ -6601,6 +6614,7 @@ fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
         | "aearliest" | "alatest" | "distinct" => Some(QuerysetMethodKind::FieldNames),
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
         "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
+        "annotate" | "alias" => Some(QuerysetMethodKind::Annotate),
         _ => None,
     }
 }
@@ -6983,7 +6997,69 @@ pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str)
         QuerysetMethodKind::Create
         | QuerysetMethodKind::Update
         | QuerysetMethodKind::BulkUpdate
-        | QuerysetMethodKind::PrefetchRelated => AddedNamesRead::None,
+        | QuerysetMethodKind::PrefetchRelated
+        | QuerysetMethodKind::Annotate => AddedNamesRead::None,
+    }
+}
+
+/// whether a queryset or manager instance hands back rows of its model: whether the queryset,
+/// or the one a manager's `get_queryset()` returns, is a `QuerySet[M, M]`
+///
+/// a queryset's rows are of its model until `values()` or `values_list()` sets its `_fields`,
+/// and each of those types its rows otherwise
+pub(in crate::types) fn rows_are_models<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    self_instance: Type<'db>,
+) -> bool {
+    let row_is_model = |queryset: Type<'db>| {
+        let (queryset, _) = split_added_names(db, env, queryset);
+        let class = nominal_class(db, env, queryset)?;
+        let base = class
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .find(|base| base.is_known(db, KnownClass::DjangoQuerySet))?;
+        let ClassType::Generic(alias) = base else {
+            return Some(false);
+        };
+        let [model, row] = alias.specialization(db).types(db) else {
+            return Some(false);
+        };
+        Some(!model.is_dynamic() && model.erase_restriction(db) == row.erase_restriction(db))
+    };
+    row_is_model(self_instance).unwrap_or_else(|| {
+        manager_queryset(db, env, self_instance)
+            .and_then(row_is_model)
+            .unwrap_or(false)
+    })
+}
+
+/// whether `name` is the name or the attname of a field `Options.get_fields()` lists for `model`,
+/// the names `QuerySet._annotate` refuses an annotation: `None` where that can't be told
+///
+/// it lists the model's forward fields, those of its parents and the links to them among them,
+/// and the relations other models declare to it under their query names, a hidden one left out.
+/// `pk` names a field without being one
+pub(in crate::types) fn names_listed_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<bool> {
+    let known = known(db, env, model)?;
+    let fields = model.fields(db, None, CodeGeneratorKind::Django);
+    if fields.contains_key(name) {
+        return Some(true);
+    }
+    match synthesized_value(db, env, known, model, fields, name) {
+        Some(SynthesizedValue::Column(_) | SynthesizedValue::ParentLink(_)) => return Some(true),
+        Some(SynthesizedValue::PossibleParentLink) => return None,
+        Some(SynthesizedValue::KeyAlias(_)) | None => {}
+    }
+    match reverse_relation(db, env, model, name) {
+        ReverseRelation::Known { listed, .. } => listed.then_some(true),
+        ReverseRelation::Undetermined => None,
+        ReverseRelation::None => Some(false),
     }
 }
 
@@ -7376,7 +7452,7 @@ impl<'db> LookupField<'db> {
             return Self::Field(field);
         }
         match reverse_relation(db, env, model, name) {
-            ReverseRelation::Known(source) => Self::Reverse { source },
+            ReverseRelation::Known { source, .. } => Self::Reverse { source },
             ReverseRelation::Undetermined => Self::Undetermined,
             ReverseRelation::None => Self::Unknown,
         }
@@ -8008,7 +8084,7 @@ pub(in crate::types) fn resolve_update_kwarg<'db>(
             field.attname_of.as_deref().unwrap_or(key),
         )),
         None => match reverse_relation(db, env, model, key) {
-            ReverseRelation::Known(_) => not_concrete(),
+            ReverseRelation::Known { .. } => not_concrete(),
             ReverseRelation::Undetermined => {
                 UpdateTarget::Field(FieldResolution::Resolved { operand: None })
             }
