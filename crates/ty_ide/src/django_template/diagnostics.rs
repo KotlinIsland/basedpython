@@ -230,6 +230,10 @@ impl Checker<'_> {
     /// elsewhere is a guess, and a guess is not something to report.
     fn unclosed_blocks(&mut self) {
         self.decides(&[&UNCLOSED_TEMPLATE_BLOCK]);
+        // the compiler's refusals say which blocks django finds unclosed
+        if self.compiled_whole() {
+            return;
+        }
 
         let unclosed: Vec<_> = self
             .index
@@ -259,6 +263,9 @@ impl Checker<'_> {
     /// since nothing here knows whether `{% modal %}` opens a block at all.
     fn unmatched_closes(&mut self) {
         self.decides(&[&UNMATCHED_TEMPLATE_CLOSE]);
+        if self.compiled_whole() {
+            return;
+        }
 
         let strays: Vec<_> = self
             .index
@@ -854,7 +861,7 @@ impl Checker<'_> {
                 }
                 continue;
             }
-            if let Some(lint) = self.rule_of(refused)
+            if let Some(lint) = self.rule_of(refused, compiled.whole)
                 && let Some(diagnostic) = self.report(lint, refused.range, refused.why.message())
                 && let Some(help) = refused.why.help()
             {
@@ -894,8 +901,9 @@ impl Checker<'_> {
     }
 
     /// the rule a refusal is reported under, or `None` where an older check
-    /// reports the same thing
-    fn rule_of(&self, refused: &Refused) -> Option<&'static LintMetadata> {
+    /// reports the same thing, which it does only where the compiler didn't read
+    /// the template to its end
+    fn rule_of(&self, refused: &Refused, whole: bool) -> Option<&'static LintMetadata> {
         Some(match &refused.why {
             // where the file isn't read to its end, an unknown filter is the
             // older check's
@@ -912,7 +920,8 @@ impl Checker<'_> {
             Refusal::Expression(_) => &INVALID_TEMPLATE_EXPRESSION,
             Refusal::Unexpected { command, .. } => {
                 if command.starts_with(END_TAG_PREFIX) {
-                    let reported = closes_a_block(self.db, command)
+                    let reported = !whole
+                        && closes_a_block(self.db, command)
                         && self
                             .index
                             .strays()
@@ -930,11 +939,12 @@ impl Checker<'_> {
                 }
             }
             Refusal::Unclosed { .. } => {
-                let reported = self.index.spans().iter().any(|block| {
-                    block.open_range == refused.range
-                        && !block.closed
-                        && opens_a_block(self.db, &block.name)
-                });
+                let reported = !whole
+                    && self.index.spans().iter().any(|block| {
+                        block.open_range == refused.range
+                            && !block.closed
+                            && opens_a_block(self.db, &block.name)
+                    });
                 if reported {
                     return None;
                 }
@@ -3094,6 +3104,7 @@ mod tests {
                     register.simple_tag(name='later')(greet)
                     register.inclusion_tag('shop/base.html')(card)
                     register.simple_block_tag(boxed, name='boxx')
+                    register.simple_block_tag(end_name='stop')(boxed)
                     ",
                 ),
                 (
@@ -3421,6 +3432,34 @@ mod tests {
             [
                 "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
                 "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
+            ]
+        );
+    }
+
+    #[test]
+    fn blocks_are_paired_the_way_django_pairs_them() {
+        // a named `verbatim` ends only at the `endverbatim` naming it, `{% empty c %}`
+        // ends the loop without being its `empty`, a tag broken across lines is
+        // text, and a block tag ends at its `end_name`
+        assert_eq!(
+            compiled(
+                "{% verbatim v %}{% endverbatim %}{% endverbatim v %}\
+                 {% if a\n%}x\
+                 {% load calls %}{% boxed %}x{% stop %}\
+                 {% for a in b %}x{% empty c %}y"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_block_tag_closed_by_a_name_other_than_its_end_name_is_reported() {
+        assert_eq!(
+            compiled("{% load calls %}{% boxed %}x{% endboxed %}").diagnostics(),
+            [
+                "unclosed-template-block Error: unclosed `boxed` [{% boxed %}]",
+                "unmatched-template-close Error: `endboxed` closes nothing [{% endboxed %}]",
             ]
         );
     }
