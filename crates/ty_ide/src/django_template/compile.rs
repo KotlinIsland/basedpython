@@ -27,7 +27,7 @@ use ruff_text_size::{TextRange, TextSize};
 use rustc_hash::FxHashMap;
 use ty_project::{Db, Project};
 
-use super::definitions::{self, Definitions, Tag, Takes};
+use super::definitions::{self, Definitions, Parameters, Tag, Takes};
 use super::project::{self, DEFAULT_BUILTIN_MODULES};
 
 /// something django raises `TemplateSyntaxError` for, and where
@@ -60,6 +60,9 @@ pub(super) enum Refusal {
         tag: DjangoTag,
         message: String,
     },
+    /// arguments a `simple_tag`, an `inclusion_tag` or a `simple_block_tag`
+    /// does not take, read from the parameters of its function
+    LibraryArguments(String),
     /// a filter given an argument its function has no parameter for, or not
     /// given one it needs
     FilterArguments {
@@ -105,7 +108,9 @@ impl Refusal {
             Self::ExtendsNotFirst => "`extends` must be the first tag of the template".to_string(),
             Self::ExtendsTwice => "a template can have only one `extends`".to_string(),
             Self::ExtendsNested => "`extends` cannot be inside another tag".to_string(),
-            Self::Arguments { message, .. } | Self::Expression(message) => message.clone(),
+            Self::Arguments { message, .. }
+            | Self::LibraryArguments(message)
+            | Self::Expression(message) => message.clone(),
             Self::FilterArguments { name, takes, given } => {
                 if given > &takes.most {
                     format!("filter `{name}` takes no argument")
@@ -503,30 +508,36 @@ impl DjangoTag {
 }
 
 /// what the compiler does with a tag
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Form {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form<'db> {
     Django(DjangoTag),
-    /// the tag's own token and nothing else
-    Simple,
-    /// everything up to the tag named
-    Block(CompactString),
+    /// a `simple_tag` or an `inclusion_tag`: the tag's own token and nothing else
+    Simple {
+        assigns: bool,
+        parameters: Option<&'db Parameters>,
+    },
+    /// a `simple_block_tag`: everything up to the tag named
+    Block {
+        end: &'db str,
+        parameters: Option<&'db Parameters>,
+    },
     /// a compile function nothing here follows, or more than one registration
     Unknown,
 }
 
 /// `Parser.tags` and `Parser.filters`: what each name means where the parser is
 #[derive(Debug, Default)]
-struct Scope {
-    tags: FxHashMap<CompactString, Form>,
+struct Scope<'db> {
+    tags: FxHashMap<CompactString, Form<'db>>,
     /// `None` where the filter's function couldn't be read
     filters: FxHashMap<CompactString, Option<Takes>>,
     /// django's `defaulttags`, which says what `{% templatetag %}` takes
     defaulttags: Option<File>,
 }
 
-impl Scope {
+impl<'db> Scope<'db> {
     /// the libraries every template starts with
-    fn builtin(db: &dyn Db, project: Project) -> Option<Self> {
+    fn builtin(db: &'db dyn Db, project: Project) -> Option<Self> {
         let libraries = project::tag_libraries(db, project);
         let mut scope = Scope::default();
         let mut others = Vec::new();
@@ -583,7 +594,7 @@ impl Scope {
     }
 
     /// `Parser.add_library`, for the names of the library `takes` picks
-    fn add(&mut self, definitions: &Definitions, takes: impl Fn(&str) -> bool) {
+    fn add(&mut self, definitions: &'db Definitions, takes: impl Fn(&str) -> bool) {
         for (name, tag) in definitions.tags() {
             if takes(name) {
                 self.tags.insert(
@@ -600,12 +611,21 @@ impl Scope {
     }
 }
 
-fn form_of(module: &str, name: &str, tag: Option<&Tag>) -> Form {
+fn form_of<'db>(module: &str, name: &str, tag: Option<&'db Tag>) -> Form<'db> {
     match tag {
         None => Form::Unknown,
         Some(Tag::Compiled) => DjangoTag::of(module, name).map_or(Form::Unknown, Form::Django),
-        Some(Tag::Simple) => Form::Simple,
-        Some(Tag::Block { end }) => Form::Block(end.clone()),
+        Some(Tag::Simple {
+            assigns,
+            parameters,
+        }) => Form::Simple {
+            assigns: *assigns,
+            parameters: parameters.as_ref(),
+        },
+        Some(Tag::Block { end, parameters }) => Form::Block {
+            end,
+            parameters: parameters.as_ref(),
+        },
     }
 }
 
@@ -689,7 +709,7 @@ struct Compiler<'s, 'db> {
     source: &'s str,
     tokens: Vec<Token>,
     position: usize,
-    scope: Scope,
+    scope: Scope<'db>,
     /// what each `Parser.parse` on the way down is to stop at, and the tag that
     /// asked for it
     waiting: Vec<(Until, Option<Token>)>,
@@ -717,6 +737,10 @@ impl<'s, 'db> Compiler<'s, 'db> {
                 message: message.into(),
             },
         );
+    }
+
+    fn refuse_library(&mut self, range: TextRange, message: String) {
+        self.refuse(range, Refusal::LibraryArguments(message));
     }
 
     /// the first word of a block token, the name django looks its function up by
@@ -790,7 +814,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
                         return Stop::At(self.position);
                     }
 
-                    let Some(form) = self.scope.tags.get(command).cloned() else {
+                    let Some(&form) = self.scope.tags.get(command) else {
                         if around.iter().any(|(until, _)| until.takes(command)) {
                             return Stop::Outer;
                         }
@@ -810,7 +834,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
                     };
 
                     self.position += 1;
-                    match self.tag(&form, token, nontext) {
+                    match self.tag(form, token, nontext) {
                         Ok(()) => nontext = true,
                         // the token it stopped at is read again: this parse or one
                         // around it is waiting for it
@@ -869,13 +893,137 @@ impl<'s, 'db> Compiler<'s, 'db> {
         Err(Stop::End)
     }
 
-    fn tag(&mut self, form: &Form, token: Token, nontext: bool) -> Result<(), Stop> {
+    fn tag(&mut self, form: Form<'db>, token: Token, nontext: bool) -> Result<(), Stop> {
         match form {
             Form::Unknown => Err(Stop::Unread),
-            Form::Simple => Ok(()),
-            Form::Block(end) => self.body(token, Until::Word(end.clone())).map(drop),
-            Form::Django(tag) => self.django(*tag, token, nontext),
+            Form::Simple {
+                assigns,
+                parameters,
+            } => {
+                let bits = self.split(token)?;
+                let arguments = if assigns {
+                    without_target(&bits[1..])
+                } else {
+                    &bits[1..]
+                };
+                let _: Result<(), Unsure> = self.parse_bits(token, arguments, parameters);
+                Ok(())
+            }
+            Form::Block { end, parameters } => {
+                let bits = self.split(token)?;
+                self.body(token, Until::Word(end.to_compact_string()))?;
+                let _: Result<(), Unsure> =
+                    self.parse_bits(token, without_target(&bits[1..]), parameters);
+                Ok(())
+            }
+            Form::Django(tag) => self.django(tag, token, nontext),
         }
+    }
+
+    /// `parse_bits`: the arguments of a `simple_tag`, an `inclusion_tag` or a
+    /// `simple_block_tag` against the parameters of its function, or where those
+    /// can't be read, only as far as each argument is compiled
+    fn parse_bits(
+        &mut self,
+        token: Token,
+        bits: &[Bit<'s>],
+        parameters: Option<&Parameters>,
+    ) -> Result<(), Unsure> {
+        let tag = self.name(token);
+        let mut unhandled: Vec<&str> = parameters
+            .map(|parameters| {
+                parameters
+                    .positional
+                    .iter()
+                    .map(CompactString::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut unhandled_keywords: Vec<&str> = parameters
+            .map(|parameters| {
+                parameters
+                    .required
+                    .iter()
+                    .map(CompactString::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut keywords: Vec<&str> = Vec::new();
+
+        for bit in bits {
+            let (is_keyword, value) = keyword(bit)?;
+            if !is_keyword {
+                self.filter(bit);
+                let Some(parameters) = parameters else {
+                    continue;
+                };
+                if !keywords.is_empty() {
+                    self.refuse_library(
+                        bit.range,
+                        format!("`{tag}` takes no positional argument after a keyword argument"),
+                    );
+                    return Ok(());
+                }
+                if unhandled.is_empty() {
+                    if !parameters.varargs {
+                        self.refuse_library(
+                            bit.range,
+                            format!("`{tag}` is given too many positional arguments"),
+                        );
+                        return Ok(());
+                    }
+                } else {
+                    unhandled.remove(0);
+                }
+                continue;
+            }
+
+            self.filter_expression(&value.text, Place::of(&value));
+            let Some(parameters) = parameters else {
+                continue;
+            };
+            let name = &bit.text[..bit.text.len() - value.text.len() - 1];
+            if !parameters.positional.iter().any(|known| known == name)
+                && !parameters.keyword_only.iter().any(|known| known == name)
+                && !parameters.varkw
+            {
+                self.refuse_library(
+                    bit.range,
+                    format!("`{tag}` takes no keyword argument `{name}`"),
+                );
+                return Ok(());
+            }
+            if keywords.contains(&name) {
+                self.refuse_library(bit.range, format!("`{tag}` is given `{name}` twice"));
+                return Ok(());
+            }
+            keywords.push(name);
+            if let Some(index) = unhandled.iter().position(|unhandled| *unhandled == name) {
+                unhandled.remove(index);
+            } else if let Some(index) = unhandled_keywords
+                .iter()
+                .position(|unhandled| *unhandled == name)
+            {
+                unhandled_keywords.remove(index);
+            }
+        }
+
+        let Some(parameters) = parameters else {
+            return Ok(());
+        };
+        // the last of those left are taken for the ones with a default, whichever
+        // they are
+        unhandled.truncate(unhandled.len().saturating_sub(parameters.defaults));
+        unhandled.extend(unhandled_keywords);
+        if !unhandled.is_empty() {
+            let missing = unhandled
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.refuse_library(token.range, format!("`{tag}` needs a value for {missing}"));
+        }
+        Ok(())
     }
 
     /// the library a `{% load %}` names, where one library has the name and it
@@ -1865,11 +2013,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
         };
         self.filter(name);
 
-        let arguments = match arguments {
-            [rest @ .., word, _] if word.is("as") => rest,
-            all => all,
-        };
-        for argument in arguments {
+        for argument in without_target(arguments) {
             let (_, value) = keyword(argument)?;
             self.filter_expression(&value.text, Place::of(&value));
         }
@@ -2066,6 +2210,14 @@ enum Read {
     Compiled(Vec<(CompactString, TextRange)>),
     Refused,
     Unsure,
+}
+
+/// the arguments of a tag that may end in `as name`, without it
+fn without_target<'b, 's>(bits: &'b [Bit<'s>]) -> &'b [Bit<'s>] {
+    match bits {
+        [rest @ .., word, _] if word.is("as") => rest,
+        all => all,
+    }
 }
 
 /// whether a template name is one `construct_relative_path` rewrites against

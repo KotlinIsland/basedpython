@@ -413,7 +413,9 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks the arguments of Django's own template tags against what each
-    /// tag's compile function takes.
+    /// tag's compile function takes, and the arguments of a tag a library
+    /// registers with `simple_tag`, `inclusion_tag` or `simple_block_tag` against
+    /// the parameters of its function.
     ///
     /// ## Why is this bad?
     /// Django raises `TemplateSyntaxError` when it compiles the template, so the
@@ -422,6 +424,13 @@ declare_lint! {
     /// A tag is Django's own by the library that registers it. One a library of
     /// the project registers under the same name reads its arguments its own
     /// way, and is not checked.
+    ///
+    /// A `simple_tag` is checked the way Django's `parse_bits` checks it: too
+    /// many positional arguments, a keyword argument the function has no
+    /// parameter for or that is given twice, a positional argument after a
+    /// keyword one, and a parameter without a default that is given nothing. A
+    /// tag whose function is wrapped by a decorator, or whose library is not read
+    /// in full, is not checked.
     ///
     /// Only what a tag's compile function refuses is reported, never what its
     /// arguments are worth when the template renders: a variable that isn't
@@ -439,9 +448,10 @@ declare_lint! {
     /// {% widthratio a b %}                  {# error: `widthratio` takes three values #}
     /// {% load nope from i18n %}             {# error: `i18n` has no `nope` #}
     /// {% translate %}                       {# error: nothing to translate #}
+    /// {% greet "a" "b" "c" %}               {# error: too many for `greet(name, punctuation)` #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
-        summary: "detects arguments one of django's own template tags does not take",
+        summary: "detects arguments a django template tag does not take",
         status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
     }

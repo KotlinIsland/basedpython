@@ -422,6 +422,7 @@ a template django would refuse to compile is reported where the mistake is writt
 - a `{% with %}` that binds nothing, and what `{% include %}` and `{% url %}` do not take after their first argument
 - the arguments of `now`, `firstof`, `cycle`, `resetcycle`, `templatetag`, `autoescape`, `widthratio`, `regroup`, `lorem`, `partialdef` and `load ... from`
 - the arguments of the tags of django's `i18n`, `static`, `l10n`, `tz` and `cache` libraries, and anything but text and variables inside a `{% blocktranslate %}`
+- the arguments of a tag a library of the project or of a package registers with `simple_tag`, `inclusion_tag` or `simple_block_tag`, read from the parameters of its function the way django reads them: too many positional arguments, a keyword argument it has no parameter for or is given twice, a positional argument after a keyword one, and a parameter without a default given nothing
 
 each of these is what django raises `TemplateSyntaxError` for, read from the function django registers for the tag or the filter. a template is read only where the settings say one of django's own engines compiles it, and only as far as a tag with a parser of its own or a library that cannot be read in full: what follows one may be read by it in a way nothing here knows
 

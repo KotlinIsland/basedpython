@@ -860,7 +860,9 @@ impl Checker<'_> {
             Refusal::ExtendsNotFirst | Refusal::ExtendsTwice | Refusal::ExtendsNested => {
                 &MISPLACED_TEMPLATE_TAG
             }
-            Refusal::Arguments { .. } => &INVALID_TEMPLATE_TAG_ARGUMENTS,
+            Refusal::Arguments { .. } | Refusal::LibraryArguments(_) => {
+                &INVALID_TEMPLATE_TAG_ARGUMENTS
+            }
             Refusal::FilterArguments { .. } => &INVALID_TEMPLATE_FILTER_ARGUMENTS,
             Refusal::Expression(_) => &INVALID_TEMPLATE_EXPRESSION,
             Refusal::Unexpected { command, .. } => {
@@ -2964,6 +2966,36 @@ mod tests {
                     ",
                 ),
                 (
+                    "shop/templatetags/cards.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    @register.simple_tag
+                    def greet(name, punctuation='!'): ...
+
+                    @register.simple_tag(takes_context=True)
+                    def badge(context, label, *labels, size=1, **options): ...
+
+                    @register.simple_tag
+                    def stamp(*, ink): ...
+
+                    @register.inclusion_tag('shop/base.html')
+                    def card(title): ...
+
+                    @register.simple_block_tag
+                    def panel(content, title): ...
+
+                    @register.simple_tag(name='cached')
+                    @cached
+                    def cached_greet(name): ...
+
+                    @register.simple_tag(takes_context=True)
+                    def broken(label): ...
+                    ",
+                ),
+                (
                     "shop/templatetags/odd.py",
                     "
                     from django import template
@@ -3623,6 +3655,91 @@ mod tests {
                  {% cache 500 sidebar user using='pages' %}{% endcache %}"
             )
             .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn arguments_a_simple_tag_of_a_library_does_not_take_are_reported() {
+        let reported =
+            |template: &str| compiled(&format!("{{% load cards %}}{template}")).diagnostics();
+        let arguments =
+            |message: &str| vec![format!("invalid-template-tag-arguments Error: {message}")];
+
+        assert_eq!(
+            reported("{% greet 'a' '!' 'b' %}"),
+            arguments("`greet` is given too many positional arguments ['b']")
+        );
+        assert_eq!(
+            reported("{% greet %}"),
+            arguments("`greet` needs a value for `name` [{% greet %}]")
+        );
+        assert_eq!(
+            reported("{% greet nope=1 %}"),
+            arguments("`greet` takes no keyword argument `nope` [nope=1]")
+        );
+        assert_eq!(
+            reported("{% greet name='a' name='b' %}"),
+            arguments("`greet` is given `name` twice [name='b']")
+        );
+        assert_eq!(
+            reported("{% greet name='a' '!' %}"),
+            arguments("`greet` takes no positional argument after a keyword argument ['!']")
+        );
+        assert_eq!(
+            reported("{% stamp %}"),
+            arguments("`stamp` needs a value for `ink` [{% stamp %}]")
+        );
+        // an `inclusion_tag` takes no `as name`, which is two more arguments to it
+        assert_eq!(
+            reported("{% card 't' as c %}"),
+            arguments("`card` is given too many positional arguments [as]")
+        );
+        assert_eq!(
+            reported("{% panel %}x{% endpanel %}"),
+            arguments("`panel` needs a value for `title` [{% panel %}]")
+        );
+    }
+
+    #[test]
+    fn arguments_a_simple_tag_of_a_library_takes_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% load cards %}\
+                 {% greet 'a' %}{% greet 'a' '?' as g %}{% greet name='a' punctuation='?' %}\
+                 {% badge 'a' 'b' 'c' size=2 color='red' %}{% stamp ink='blue' %}\
+                 {% card 't' %}{% panel 't' as p %}x{% endpanel %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+        // `parse_bits` takes the last of the positional parameters left for the
+        // ones with a default, so django compiles this and the call fails when
+        // the template renders
+        assert_eq!(
+            compiled("{% load cards %}{% greet punctuation='?' %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_simple_tag_whose_function_is_wrapped_is_checked_only_for_its_expressions() {
+        assert_eq!(
+            compiled("{% load cards %}{% cached 1 2 3 %}{% cached _x %}").diagnostics(),
+            [
+                "invalid-template-expression Error: `_x`: a variable or an attribute cannot start \
+                 with an underscore [_x]"
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_after_a_simple_tag_whose_registration_raises_is_read() {
+        // `broken` takes the context without a parameter for it, which raises
+        // when the library is imported
+        assert_eq!(
+            compiled("{% load cards %}{% broken 'a' %}{% block a %}x{% endblock b %}")
+                .diagnostics(),
             Vec::<String>::new()
         );
     }

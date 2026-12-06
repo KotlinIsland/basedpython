@@ -37,9 +37,80 @@ pub(super) enum Tag {
     /// whatever it likes of what follows
     Compiled,
     /// `simple_tag` or `inclusion_tag`: the tag's own token and nothing else
-    Simple,
+    Simple {
+        /// whether `as name` may end the tag, which a `simple_tag` takes and an
+        /// `inclusion_tag` doesn't
+        assigns: bool,
+        /// `None` where they aren't read: the function is wrapped by a decorator
+        /// other than django's `stringfilter`, or `takes_context` isn't a literal
+        parameters: Option<Parameters>,
+    },
     /// `simple_block_tag`: everything up to the tag that ends it
-    Block { end: CompactString },
+    Block {
+        end: CompactString,
+        /// as a `simple_tag`'s
+        parameters: Option<Parameters>,
+    },
+}
+
+/// what `parse_bits` checks the arguments of a `simple_tag`, an `inclusion_tag`
+/// or a `simple_block_tag` against: `getfullargspec` of the function, less the
+/// `context` and the `content` django hands it itself
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(super) struct Parameters {
+    pub(super) positional: Box<[CompactString]>,
+    /// how many positional parameters have a default, `context` and `content`
+    /// counted
+    pub(super) defaults: usize,
+    pub(super) varargs: bool,
+    pub(super) keyword_only: Box<[CompactString]>,
+    /// the keyword-only parameters without a default
+    pub(super) required: Box<[CompactString]>,
+    pub(super) varkw: bool,
+}
+
+impl Parameters {
+    /// the parameters of `function` registered by `method`, or `None` where
+    /// the registration raises when the library is imported
+    fn of(function: &ast::StmtFunctionDef, method: Method, context: bool) -> Option<Self> {
+        let parameters = &function.parameters;
+        let all = || parameters.posonlyargs.iter().chain(&parameters.args);
+        let mut positional: Vec<&str> = all().map(|parameter| parameter.name().as_str()).collect();
+
+        let mut take = |index: usize, name: &str| {
+            (positional.get(index) == Some(&name)).then(|| positional.remove(index))
+        };
+        match (method, context) {
+            (Method::SimpleBlockTag, true) => {
+                take(1, "content")?;
+                take(0, "context")?;
+            }
+            (Method::SimpleBlockTag, false) => {
+                take(0, "content")?;
+            }
+            (_, true) => {
+                take(0, "context")?;
+            }
+            (_, false) => {}
+        }
+
+        let keyword_only = || parameters.kwonlyargs.iter();
+        Some(Self {
+            positional: positional.into_iter().map(CompactString::from).collect(),
+            defaults: all()
+                .filter(|parameter| parameter.default.is_some())
+                .count(),
+            varargs: parameters.vararg.is_some(),
+            keyword_only: keyword_only()
+                .map(|parameter| parameter.name().to_compact_string())
+                .collect(),
+            required: keyword_only()
+                .filter(|parameter| parameter.default.is_none())
+                .map(|parameter| parameter.name().to_compact_string())
+                .collect(),
+            varkw: parameters.kwarg.is_some(),
+        })
+    }
 }
 
 /// how many arguments a filter's function takes, the value it filters included
@@ -226,8 +297,8 @@ impl Method {
         match self {
             Self::Filter => &["is_safe", "needs_autoescape", "expects_localtime"],
             Self::Tag => &[],
-            Self::SimpleTag | Self::SimpleBlockTag => &["takes_context"],
-            Self::InclusionTag => &["takes_context", "filename"],
+            Self::SimpleTag | Self::SimpleBlockTag => &[],
+            Self::InclusionTag => &["filename"],
         }
     }
 }
@@ -239,6 +310,8 @@ struct Registration {
     name: Option<CompactString>,
     /// `end_name=`, for a `simple_block_tag`
     end: Option<CompactString>,
+    /// `takes_context=`, `None` where it isn't written as `True`, `False` or `None`
+    context: Option<bool>,
 }
 
 impl<'a> Reader<'a> {
@@ -266,6 +339,7 @@ impl<'a> Reader<'a> {
                 method: self.method(expr)?,
                 name: None,
                 end: None,
+                context: Some(false),
             });
         };
         let method = self.method(&call.func)?;
@@ -279,6 +353,7 @@ impl<'a> Reader<'a> {
 
         let mut name = None;
         let mut end = None;
+        let mut context = Some(false);
         if names && let Some(first) = call.arguments.args.first() {
             name = Some(string(first)?);
         }
@@ -288,15 +363,40 @@ impl<'a> Reader<'a> {
                 "end_name" if method == Method::SimpleBlockTag => {
                     end = Some(string(&keyword.value)?);
                 }
+                "takes_context"
+                    if matches!(
+                        method,
+                        Method::SimpleTag | Method::InclusionTag | Method::SimpleBlockTag
+                    ) =>
+                {
+                    context = match &keyword.value {
+                        Expr::BooleanLiteral(literal) => Some(literal.value),
+                        Expr::NoneLiteral(_) => Some(false),
+                        _ => None,
+                    };
+                }
                 flag if method.flags().contains(&flag) => {}
                 _ => return None,
             }
         }
 
-        Some(Registration { method, name, end })
+        Some(Registration {
+            method,
+            name,
+            end,
+            context,
+        })
     }
 
-    fn register(&mut self, registration: Registration, name: &str, takes: Option<Takes>) {
+    /// `function` is the function the registration is handed, where it is one
+    /// whose parameters are what django reads
+    fn register(
+        &mut self,
+        registration: Registration,
+        name: &str,
+        takes: Option<Takes>,
+        function: Option<&ast::StmtFunctionDef>,
+    ) {
         let certain = self.conditional == 0;
         let name = registration
             .name
@@ -307,15 +407,31 @@ impl<'a> Reader<'a> {
                 self.filters.push((name, takes.filter(|_| certain)));
                 return;
             }
-            Method::Tag => Tag::Compiled,
-            Method::SimpleTag | Method::InclusionTag => Tag::Simple,
-            Method::SimpleBlockTag => Tag::Block {
-                end: registration
-                    .end
-                    .unwrap_or_else(|| compact_str::format_compact!("end{name}")),
-            },
+            Method::Tag => Some(Tag::Compiled),
+            method => {
+                // `Err` where the registration raises when the library is imported,
+                // its function lacking the `context` or the `content` django hands it
+                let parameters = match (registration.context, function) {
+                    (Some(context), Some(function)) => Parameters::of(function, method, context)
+                        .map(Some)
+                        .ok_or(()),
+                    _ => Ok(None),
+                };
+                parameters.ok().map(|parameters| match method {
+                    Method::SimpleBlockTag => Tag::Block {
+                        end: registration
+                            .end
+                            .unwrap_or_else(|| compact_str::format_compact!("end{name}")),
+                        parameters,
+                    },
+                    _ => Tag::Simple {
+                        assigns: method == Method::SimpleTag,
+                        parameters,
+                    },
+                })
+            }
         };
-        self.tags.push((name, certain.then_some(tag)));
+        self.tags.push((name, tag.filter(|_| certain)));
     }
 
     /// read the decorators of a function, each a registration or a wrapper
@@ -360,7 +476,12 @@ impl<'a> Reader<'a> {
         // its `_filter_name`, which `{% filter %}` reads
         let takes = takes.filter(|_| registrations.len() == 1);
         for registration in registrations {
-            self.register(registration, function.name.as_str(), takes);
+            self.register(
+                registration,
+                function.name.as_str(),
+                takes,
+                transparent.then_some(function),
+            );
         }
     }
 }
@@ -391,7 +512,7 @@ impl<'a> Visitor<'a> for Reader<'a> {
                             && registration.name.is_some()
                             && !call.arguments.args.is_empty() =>
                     {
-                        self.register(registration, "", None);
+                        self.register(registration, "", None, None);
                         for argument in call.arguments.args.iter().skip(1) {
                             self.visit_expr(argument);
                         }
