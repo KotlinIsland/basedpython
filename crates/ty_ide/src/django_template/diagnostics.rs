@@ -229,6 +229,11 @@ impl Checker<'_> {
     /// open one because the file happens to hold a matching `{% end… %}`
     /// elsewhere is a guess, and a guess is not something to report.
     fn unclosed_blocks(&mut self) {
+        // what django compiles is the file only where the settings say how it is
+        // loaded: an engine's own loaders may hand django other text
+        if !self.settings_known {
+            return;
+        }
         self.decides(&[&UNCLOSED_TEMPLATE_BLOCK]);
         // the compiler's refusals say which blocks django finds unclosed
         if self.compiled_whole() {
@@ -262,6 +267,9 @@ impl Checker<'_> {
     /// `{% endmodal %}` belonging to a project's own block tag is left alone,
     /// since nothing here knows whether `{% modal %}` opens a block at all.
     fn unmatched_closes(&mut self) {
+        if !self.settings_known {
+            return;
+        }
         self.decides(&[&UNMATCHED_TEMPLATE_CLOSE]);
         if self.compiled_whole() {
             return;
@@ -2693,6 +2701,55 @@ mod tests {
                 "{% load nope %}{% extends 'blog/nope.html' %}{% iff x %}{{ x|nope }}\n",
             ),
         ]);
+
+        assert!(test.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn a_template_an_engines_own_loaders_serve_is_not_paired() {
+        // the loader may rewrite the file before django compiles it, so the text
+        // here says nothing about which blocks django finds open or closed
+        let test = TemplateTest::with_site_packages(
+            &[
+                (
+                    "manage.py",
+                    "
+                    import os
+
+                    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')
+                    ",
+                ),
+                ("project/__init__.py", ""),
+                (
+                    "project/settings.py",
+                    "
+                    INSTALLED_APPS = ['blog']
+
+                    TEMPLATES = [{'OPTIONS': {'loaders': ['project.loaders.Loader']}}]
+                    ",
+                ),
+                ("blog/__init__.py", ""),
+                (
+                    "blog/templates/blog/post.html",
+                    "{% block a %}{% endblock z %}{% endwith %}{% if x %}\n",
+                ),
+            ],
+            &[("django/__init__.py", "")],
+        );
+
+        assert!(test.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn a_template_of_a_project_whose_settings_cannot_be_read_is_not_paired() {
+        // no `manage.py`, so nothing says how a template is loaded
+        let test = TemplateTest::with_site_packages(
+            &[
+                ("blog/__init__.py", ""),
+                ("blog/templates/blog/post.html", "{% endwith %}{% if x %}\n"),
+            ],
+            &[("django/__init__.py", "")],
+        );
 
         assert!(test.diagnostics().is_empty());
     }

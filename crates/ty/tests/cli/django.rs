@@ -168,19 +168,19 @@ fn a_template_is_never_read_as_python() -> anyhow::Result<()> {
 #[test]
 fn a_template_named_on_the_command_line_is_still_not_read_as_python() -> anyhow::Result<()> {
     // a path passed explicitly is otherwise taken to be something ty can analyze,
-    // whatever its extension
+    // whatever its extension. with only the template checked no settings module is
+    // found from the checked files, so the template rules stay quiet too
     let case = django_project(&[("blog/templates/blog/post.html", "{% for book in books %}\n")])?;
 
     assert_cmd_snapshot!(
         case.command()
             .arg("--output-format=concise")
             .arg("blog/templates/blog/post.html"),
-        @r"
-    success: false
-    exit_code: 1
+        @"
+    success: true
+    exit_code: 0
     ----- stdout -----
-    blog/templates/blog/post.html:1:1: error[unclosed-template-block] unclosed `for`
-    Found 1 diagnostic
+    All checks passed!
 
     ----- stderr -----
     WARN No python files found under the given path(s)
