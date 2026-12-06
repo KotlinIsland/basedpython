@@ -39,7 +39,7 @@ use ty_python_semantic::types::ide_support::{
 use crate::code_action::{FileEdit, QuickFix};
 
 use super::TEMPLATE_DIRECTORY;
-use super::compile::{self, Refusal, Refused};
+use super::compile::{self, Compiled, Refusal, Refused};
 use super::completion::{load_edit_for, loaded_libraries};
 use super::index::{END_TAG_PREFIX, TemplateIndex};
 use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
@@ -75,6 +75,8 @@ struct Checker<'a> {
     /// every check reads something the settings decide, so nothing at all is
     /// decided about this file without them
     settings_known: bool,
+    /// what django's compiler, read here, makes of the file, where it reads it
+    compiled: Option<Compiled>,
     suppressions: Suppressions,
     /// the rules whose check reached a conclusion for this file
     ///
@@ -143,11 +145,13 @@ pub(crate) fn diagnostics(
         loaded,
         libraries_known,
         settings_known,
+        compiled: None,
         suppressions: Suppressions::of(index, source),
         decided: Vec::new(),
         found: Vec::new(),
     };
 
+    checker.compiled = checker.compile();
     checker.unclosed_blocks();
     checker.unmatched_closes();
     checker.unknown_libraries();
@@ -311,6 +315,15 @@ impl Checker<'_> {
     // ---- 4, 5, 6. a tag or filter that is unknown or not loaded -------------
 
     fn unknown_names(&mut self) {
+        if self.compiled_whole() {
+            // the compiler's refusals say which names django doesn't know
+            self.decides(&[
+                &UNKNOWN_TEMPLATE_TAG,
+                &UNKNOWN_TEMPLATE_FILTER,
+                &UNLOADED_TEMPLATE_LIBRARY,
+            ]);
+            return;
+        }
         if !self.libraries_known {
             return;
         }
@@ -351,21 +364,23 @@ impl Checker<'_> {
             match self.provider(&name, filter) {
                 Provider::Loaded => {}
                 Provider::NotLoaded(library) => self.unloaded(&name, filter, &library, range),
-                Provider::Unknown => {
-                    let lint = if filter {
-                        &UNKNOWN_TEMPLATE_FILTER
-                    } else {
-                        &UNKNOWN_TEMPLATE_TAG
-                    };
-                    let kind = if filter { "filter" } else { "tag" };
-                    self.report(
-                        lint,
-                        range,
-                        format_args!("no template {kind} named `{name}`"),
-                    );
-                }
+                Provider::Unknown => self.unknown(&name, filter, range),
             }
         }
+    }
+
+    fn unknown(&mut self, name: &str, filter: bool, range: TextRange) {
+        let lint = if filter {
+            &UNKNOWN_TEMPLATE_FILTER
+        } else {
+            &UNKNOWN_TEMPLATE_TAG
+        };
+        let kind = if filter { "filter" } else { "tag" };
+        self.report(
+            lint,
+            range,
+            format_args!("no template {kind} named `{name}`"),
+        );
     }
 
     /// report a tag or filter whose library the template hasn't loaded, with the
@@ -821,9 +836,39 @@ impl Checker<'_> {
         // one they say nothing in
         self.decides(COMPILE_LINTS);
 
+        let Some(compiled) = self.compiled.take() else {
+            return;
+        };
+
+        for refused in &compiled.refused {
+            if compiled.whole
+                && let Some((name, filter)) = unknown_name(refused)
+            {
+                match self.provider(name, filter) {
+                    Provider::NotLoaded(library) => {
+                        self.unloaded(name, filter, &library, refused.range);
+                    }
+                    Provider::Loaded | Provider::Unknown => {
+                        self.unknown(name, filter, refused.range);
+                    }
+                }
+                continue;
+            }
+            if let Some(lint) = self.rule_of(refused)
+                && let Some(diagnostic) = self.report(lint, refused.range, refused.why.message())
+                && let Some(help) = refused.why.help()
+            {
+                diagnostic.help(help);
+            }
+        }
+    }
+
+    /// what django's compiler makes of the file, where django compiles it and
+    /// the tags and filters every template starts with can be read
+    fn compile(&self) -> Option<Compiled> {
         let project = self.db.project();
         if !self.settings_known || !project::django_is_authoritative(self.db, project) {
-            return;
+            return None;
         }
         let compiles = self
             .file
@@ -835,26 +880,26 @@ impl Checker<'_> {
                 })
             });
         if !compiles {
-            return;
+            return None;
         }
-        let Some(compiled) = compile::compile(self.db, project, self.source) else {
-            return;
-        };
+        compile::compile(self.db, project, self.source)
+    }
 
-        for refused in &compiled {
-            if let Some(lint) = self.rule_of(refused)
-                && let Some(diagnostic) = self.report(lint, refused.range, refused.why.message())
-                && let Some(help) = refused.why.help()
-            {
-                diagnostic.help(help);
-            }
-        }
+    /// whether the compiler read the file to its end, which makes its reading
+    /// the one the older checks defer to
+    fn compiled_whole(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(|compiled| compiled.whole)
     }
 
     /// the rule a refusal is reported under, or `None` where an older check
     /// reports the same thing
     fn rule_of(&self, refused: &Refused) -> Option<&'static LintMetadata> {
         Some(match &refused.why {
+            // where the file isn't read to its end, an unknown filter is the
+            // older check's
+            Refusal::UnknownFilter(_) => return None,
             Refusal::EndNames { .. } => &UNMATCHED_TEMPLATE_CLOSE,
             Refusal::Duplicate { .. } => &DUPLICATE_TEMPLATE_BLOCK,
             Refusal::ExtendsNotFirst | Refusal::ExtendsTwice | Refusal::ExtendsNested => {
@@ -1273,6 +1318,20 @@ fn end_of_value(source: &str, tokens: &[Token], index: usize) -> usize {
 /// own list, so that a branch written under the wrong tag is left to django to
 /// complain about rather than reported as a tag that doesn't exist.
 const BRANCH_TAGS: &[&str] = &["elif", "else", "empty", "plural"];
+
+/// the tag or filter a refusal says nothing loaded registers, and whether it is
+/// a filter
+fn unknown_name(refused: &Refused) -> Option<(&str, bool)> {
+    match &refused.why {
+        Refusal::UnknownFilter(name) => Some((name, true)),
+        Refusal::Unexpected { command, .. }
+            if !command.starts_with(END_TAG_PREFIX) && !BRANCH_TAGS.contains(&command.as_str()) =>
+        {
+            Some((command, false))
+        }
+        _ => None,
+    }
+}
 
 /// whether `name` is a tag django knows opens a block
 fn opens_a_block(db: &dyn Db, name: &str) -> bool {
@@ -3316,6 +3375,74 @@ mod tests {
             [
                 "invalid-template-filter-arguments Error: filter `default` needs an argument \
                  [default]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_nothing_registers_is_reported_where_django_compiles_one() {
+        assert_eq!(
+            compiled("{% filter nope %}x{% endfilter %}{{ x|1 }}{% if x|nope %}y{% endif %}")
+                .diagnostics(),
+            [
+                "unknown-template-filter Error: no template filter named `nope` [nope]",
+                "unknown-template-filter Error: no template filter named `1` [1]",
+                "unknown-template-filter Error: no template filter named `nope` [nope]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_filter_in_an_argument_django_does_not_compile_is_not_reported() {
+        assert_eq!(
+            compiled("{% now 'Y'|nope %}{% block x|y %}x{% endblock %}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_filter_of_a_library_not_loaded_is_reported_with_its_load() {
+        assert_eq!(
+            compiled("{{ x|plain }}").diagnostics(),
+            [
+                "unloaded-template-library Error: filter `plain` needs `{% load shop_tags %}` \
+                 [plain]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tag_nothing_registers_is_reported_where_django_compiles_the_template() {
+        assert_eq!(
+            compiled(
+                "{% if x %}{% nope %}{% endif %}{% load calls %}{% boxx %}{% nope %}{% endboxx %}"
+            )
+            .diagnostics(),
+            [
+                "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
+                "unknown-template-tag Error: no template tag named `nope` [{% nope %}]",
+            ]
+        );
+    }
+
+    #[test]
+    fn names_after_a_library_that_cannot_be_read_in_full_are_left_to_the_older_check() {
+        // `odd` stops the compiler, and the older check looks for a filter in
+        // every tag's arguments
+        assert_eq!(
+            compiled("{% load odd %}{% now 'Y'|nope %}").diagnostics(),
+            ["unknown-template-filter Error: no template filter named `nope` [nope]"]
+        );
+    }
+
+    #[test]
+    fn names_in_a_template_holding_a_word_beyond_ascii_are_left_to_the_older_check() {
+        // django's `\w` takes `é`, and the compiler leaves a word holding it alone
+        assert_eq!(
+            compiled("{{ x|é }}{{ y|nope }}").diagnostics(),
+            [
+                "unknown-template-filter Error: no template filter named `é` [é]",
+                "unknown-template-filter Error: no template filter named `nope` [nope]"
             ]
         );
     }

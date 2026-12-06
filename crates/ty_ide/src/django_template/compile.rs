@@ -63,6 +63,8 @@ pub(super) enum Refusal {
     /// arguments a `simple_tag`, an `inclusion_tag` or a `simple_block_tag`
     /// does not take, read from the parameters of its function
     LibraryArguments(String),
+    /// a filter nothing loaded registers, `Parser.find_filter`'s
+    UnknownFilter(CompactString),
     /// a filter given an argument its function has no parameter for, or not
     /// given one it needs
     FilterArguments {
@@ -108,6 +110,7 @@ impl Refusal {
             Self::ExtendsNotFirst => "`extends` must be the first tag of the template".to_string(),
             Self::ExtendsTwice => "a template can have only one `extends`".to_string(),
             Self::ExtendsNested => "`extends` cannot be inside another tag".to_string(),
+            Self::UnknownFilter(name) => format!("no template filter named `{name}`"),
             Self::Arguments { message, .. }
             | Self::LibraryArguments(message)
             | Self::Expression(message) => message.clone(),
@@ -159,7 +162,7 @@ impl Refusal {
 /// compile `source` the way django would, for what it refuses as far as the
 /// template could be read, or `None` where the tags and filters every template
 /// starts with can't be read
-pub(super) fn compile(db: &dyn Db, project: Project, source: &str) -> Option<Vec<Refused>> {
+pub(super) fn compile(db: &dyn Db, project: Project, source: &str) -> Option<Compiled> {
     let scope = Scope::builtin(db, project)?;
     let mut compiler = Compiler {
         db,
@@ -173,11 +176,23 @@ pub(super) fn compile(db: &dyn Db, project: Project, source: &str) -> Option<Vec
         partials: Vec::new(),
         cycles: Some(Cycles::default()),
         extends: false,
+        unread: false,
         refused: Vec::new(),
     };
 
-    compiler.parse(Until::Nothing, None);
-    Some(compiler.refused)
+    let stop = compiler.parse(Until::Nothing, None);
+    Some(Compiled {
+        refused: compiler.refused,
+        whole: stop != Stop::Unread && !compiler.unread,
+    })
+}
+
+/// what compiling a template came to
+pub(super) struct Compiled {
+    pub(super) refused: Vec<Refused>,
+    /// whether the template was read to its end, so that what wasn't refused is
+    /// what django compiles
+    pub(super) whole: bool,
 }
 
 // ---- django's lexer ---------------------------------------------------------
@@ -721,6 +736,9 @@ struct Compiler<'s, 'db> {
     cycles: Option<Cycles>,
     /// whether an `{% extends %}` was read
     extends: bool,
+    /// whether a word was left alone for holding a character python's `\w` may or
+    /// may not take
+    unread: bool,
     refused: Vec<Refused>,
 }
 
@@ -951,7 +969,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
         let mut keywords: Vec<&str> = Vec::new();
 
         for bit in bits {
-            let (is_keyword, value) = keyword(bit)?;
+            let (is_keyword, value) = self.keyword(bit)?;
             if !is_keyword {
                 self.filter(bit);
                 let Some(parameters) = parameters else {
@@ -1066,7 +1084,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
                         self.filter(timeout);
                         let vary = match vary {
                             [rest @ .., last] if last.text.starts_with("using=") => {
-                                if let Ok((true, cache)) = keyword(last) {
+                                if let Ok((true, cache)) = self.keyword(last) {
                                     self.filter_expression(&cache.text, Place::of(&cache));
                                 }
                                 rest
@@ -2014,7 +2032,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
         self.filter(name);
 
         for argument in without_target(arguments) {
-            let (_, value) = keyword(argument)?;
+            let (_, value) = self.keyword(argument)?;
             self.filter_expression(&value.text, Place::of(&value));
         }
         Ok(())
@@ -2048,7 +2066,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
         let Some(first) = bits.first() else {
             return Ok(read);
         };
-        let keywords = keyword(first)?.0;
+        let keywords = self.keyword(first)?.0;
         let legacy = legacy && matches!(*bits, [_, word, _, ..] if word.is("as"));
         if !keywords && !legacy {
             return Ok(read);
@@ -2056,7 +2074,7 @@ impl<'s, 'db> Compiler<'s, 'db> {
 
         while let Some(first) = bits.first() {
             if keywords {
-                let (true, value) = keyword(first)? else {
+                let (true, value) = self.keyword(first)? else {
                     return Ok(read);
                 };
                 *bits = &bits[1..];
@@ -2102,7 +2120,20 @@ impl<'s, 'db> Compiler<'s, 'db> {
         }
     }
 
+    /// [`keyword`], noting a word left alone
+    fn keyword<'b>(&mut self, bit: &'b Bit<'_>) -> Result<(bool, Bit<'b>), Unsure> {
+        keyword(bit).inspect_err(|Unsure| self.unread = true)
+    }
+
     fn read_expression(&mut self, text: &str, place: Place) -> Read {
+        let read = self.read_expression_as_django(text, place);
+        if matches!(read, Read::Unsure) {
+            self.unread = true;
+        }
+        read
+    }
+
+    fn read_expression_as_django(&mut self, text: &str, place: Place) -> Read {
         let bytes = text.as_bytes();
         let mut filters = Vec::new();
 
@@ -2168,9 +2199,12 @@ impl<'s, 'db> Compiler<'s, 'db> {
             }
 
             let range = place.range(start, end);
-            // a filter nothing registers is `Parser.find_filter`'s to refuse, and
-            // one whose function wasn't read takes what it is given
-            if let Some(Some(takes)) = self.scope.filters.get(name).copied()
+            // a filter whose function wasn't read takes what it is given
+            let Some(takes) = self.scope.filters.get(name).copied() else {
+                self.refuse(range, Refusal::UnknownFilter(name.to_compact_string()));
+                return Read::Refused;
+            };
+            if let Some(takes) = takes
                 && (given < takes.fewest || given > takes.most)
             {
                 self.refuse(
