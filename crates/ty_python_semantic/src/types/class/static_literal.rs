@@ -3397,6 +3397,10 @@ impl<'db> StaticClassLiteral<'db> {
                         own_fields
                             .fields
                             .iter()
+                            .filter(move |(name, _)| {
+                                field_policy != CodeGeneratorKind::Django
+                                    || django::has_declared_field(db, self, class, name)
+                            })
                             .map(|(name, field)| (name.clone(), field.clone())),
                     )
                 }
@@ -3907,15 +3911,22 @@ impl<'db> StaticClassLiteral<'db> {
             // field order is anchored to the first binding in the class body
             let mut first_order = None;
             let mut last_definition = None;
+            let mut binds_field = false;
             for binding in bindings.clone() {
                 if let DefinitionState::Defined(definition) = binding.binding {
                     first_order.get_or_insert(binding.binding_order);
                     last_definition = Some(definition);
+                    binds_field |= !django::binds_other_than_field(db, env, definition, &module);
                 }
             }
             let (Some(order), Some(definition)) = (first_order, last_definition) else {
                 continue;
             };
+            // a binding of an inherited field's name is read as the field's declared type, but
+            // what django reads is the value, which `username = None` removes the field with
+            if !binds_field {
+                continue;
+            }
             let Some(ty) = place_from_bindings(db, env, bindings)
                 .place
                 .ignore_possibly_undefined()

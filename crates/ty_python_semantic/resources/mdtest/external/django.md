@@ -5880,6 +5880,177 @@ def _(book1: Book1, book2: Book2):
     reveal_type(book2.title)  # revealed: str
 ```
 
+### A field a child removes
+
+django copies an abstract model's fields to a model inheriting it only where neither the model's
+body nor a class before the abstract model in its mro binds the name, so `title = None` removes the
+inherited field: the model has no `title` to look up or construct with, and may annotate one.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main", "removals", "concrete", "users", "declared"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models import Value
+
+class Titled(models.Model):
+    title = models.CharField(max_length=100)
+    kept = models.CharField(max_length=100)
+
+    class Meta:
+        abstract = True
+
+class Untitled(Titled):
+    title = None
+
+Untitled.objects.annotate(title=Value("x"))  # ok
+Untitled(kept="x")  # ok
+
+# error: [invalid-field-lookup] "Model `Untitled` has no field `title`"
+Untitled.objects.filter(title="x")
+
+# error: [unknown-argument] "Argument `title` does not match any known parameter"
+Untitled(title="x")
+
+# error: [invalid-field-lookup] "The annotation `kept` conflicts with a field of model `Untitled`"
+Untitled.objects.annotate(kept=Value("x"))
+```
+
+A method of the model's, an attribute of a class before the abstract model in its mro, and the same
+removal in an abstract model in between do the same. A bare annotation binds nothing, so it doesn't.
+
+`removals.py`:
+
+```py
+from django.db import models
+
+from main import Titled
+
+class Undated:
+    title = None
+
+class Method(Titled):
+    def title(self) -> str:  # error: [incompatible-attribute-override]
+        return ""
+
+class MixinFirst(Undated, Titled):
+    pass
+
+class MixinAfter(Titled, Undated):
+    pass
+
+class Annotated(Titled):
+    title: str  # error: [incompatible-mutable-override]
+
+class AbstractUntitled(Titled):
+    title = None
+
+    class Meta(Titled.Meta):
+        abstract = True
+
+class Grandchild(AbstractUntitled):
+    pass
+
+class Retitled(AbstractUntitled):
+    title = models.CharField(max_length=100)
+
+# error: [invalid-field-lookup] "Model `Method` has no field `title`"
+Method.objects.filter(title="x")
+
+# error: [invalid-field-lookup] "Model `MixinFirst` has no field `title`"
+MixinFirst.objects.filter(title="x")
+
+# error: [invalid-field-lookup] "Model `Grandchild` has no field `title`"
+Grandchild.objects.filter(title="x")
+
+MixinAfter.objects.filter(title="x")  # ok
+Annotated.objects.filter(title="x")  # ok
+Retitled.objects.filter(title="x")  # ok
+```
+
+A concrete parent's field is not copied but reached through the link to the parent, so binding its
+name in the child removes nothing.
+
+`concrete.py`:
+
+```py
+from django.db import models
+
+from main import Titled
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+
+class Repost(Post):
+    title = None
+
+class PostThenTitled(Post, Titled):
+    pass
+
+Repost.objects.filter(title="x")  # ok
+Repost(title="x")  # ok
+PostThenTitled.objects.filter(title="x")  # ok
+```
+
+A user model removing a field of `AbstractUser`'s, or one `AbstractUser` copies from
+`AbstractBaseUser`, does the same, though django-stubs declare those fields with no value.
+
+`users.py`:
+
+```py
+from django.contrib.auth.models import AbstractUser
+
+class EmailUser(AbstractUser):
+    username = None
+    last_login = None
+
+class User(AbstractUser):
+    pass
+
+EmailUser(password="x")  # ok
+User(username="x", last_login=None)  # ok
+
+# error: [invalid-field-lookup] "Model `EmailUser` has no field `username`"
+EmailUser.objects.filter(username="x")
+
+# error: [unknown-argument] "Argument `last_login` does not match any known parameter"
+EmailUser(last_login=None)
+```
+
+What is removed is told by the value bound, not the type the name is declared with: an inherited
+field declared on the attribute is still removed by a value that isn't a field.
+
+`declared.py`:
+
+```py
+from django.db import models
+
+class Declared(models.Model):
+    title: "models.CharField[str, str]" = models.CharField(max_length=100)
+
+    class Meta:
+        abstract = True
+
+class Undeclared(Declared):
+    title = None  # error: [invalid-assignment]
+
+# error: [invalid-field-lookup] "Model `Undeclared` has no field `title`"
+Undeclared.objects.filter(title="x")
+```
+
 ## Many-to-many reverse accessors
 
 The reverse side of a `ManyToManyField` is synthesized like a foreign-key reverse accessor, but as a

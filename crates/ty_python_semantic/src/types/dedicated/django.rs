@@ -337,6 +337,32 @@ pub(in crate::types) fn is_field_instance(
     instance_static_class(db, env, ty).is_some_and(|class| is_field_class(db, class))
 }
 
+/// whether the binding `definition` in a model's body certainly binds something other than a field:
+/// an assignment to the name alone whose value is not one, as `username = None` is, whatever the
+/// name is declared as where it is inherited
+pub(in crate::types) fn binds_other_than_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    module: &ParsedModuleRef,
+) -> bool {
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment)
+            if assignment.unpack().is_none()
+                && matches!(assignment.target(module), ast::Expr::Name(_)) =>
+        {
+            assignment.value(module)
+        }
+        DefinitionKind::AnnotatedAssignment(assignment) => match assignment.value(module) {
+            Some(value) => value,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let ty = definition_expression_type(db, definition, value);
+    !ty.has_dynamic(db, env) && !is_field_instance(db, env, ty)
+}
+
 fn is_relation_field_instance(db: &dyn Db, env: &ProgramEnvironment<'_>, ty: Type<'_>) -> bool {
     instance_static_class(db, env, ty).is_some_and(|class| is_relation_field_class(db, class))
 }
@@ -4019,7 +4045,17 @@ fn creation_parent_link<'db>(
 }
 
 /// the fields and parent links django gives `model` as its own
-#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+///
+/// the field listing of a model reads these, and reading the fields of a model's body may read the
+/// fields of another model, so the fixpoint starts from knowing none of them, and not all
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| LocalFields {
+        incomplete: true,
+        ..LocalFields::default()
+    },
+    heap_size = ruff_memory_usage::heap_size,
+)]
 fn local_fields<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> LocalFields<'db> {
     let _reading = ReadingGuard::enter(db, model.program_file(db).program(db));
     if !is_model(db, model) || model.is_known(db, KnownClass::DjangoModel) {
@@ -4192,6 +4228,90 @@ fn local_fields<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> LocalFi
         links: links.into_boxed_slice(),
         incomplete,
     }
+}
+
+/// whether `model` has the field `name` that `declaring`, a model in its mro, declares in its body,
+/// `false` only where django certainly doesn't give it
+///
+/// a concrete model's fields reach the models inheriting from it through the links multi-table
+/// inheritance adds. an abstract model's reach only the models `ModelBase` copies them to, and it
+/// doesn't copy one whose name the inheriting model's body binds (`title = None`), or that a class
+/// before the abstract parent in its mro holds ([`copies_from_abstract_parent`]). such a field is
+/// `model`'s where `model`, or a concrete model it inherits from, may have it as its own
+pub(in crate::types) fn has_declared_field<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    declaring: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    if model == declaring || !is_model(db, model) {
+        return true;
+    }
+    let (Some(model), Some(declaring)) = (creation_class(db, model), creation_class(db, declaring))
+    else {
+        return true;
+    };
+    if model_abstractness(db, declaring) != Some(true) {
+        return true;
+    }
+    std::iter::once(Some(model))
+        .chain(mro_after(db, model))
+        .any(|class| {
+            // a class that can't be resolved may be a concrete model holding it
+            let Some(class) = class else {
+                return true;
+            };
+            is_model(db, class)
+                && (class == model || model_abstractness(db, class) != Some(true))
+                && may_have_as_own(db, class, declaring, name)
+        })
+}
+
+/// whether `model` may have the field `name` of the abstract model `declaring` as its own, `false`
+/// where django certainly doesn't copy it to `model`
+///
+/// [`local_fields`] lists what is copied from a parent whose fields it knows. a parent whose
+/// creation the reading of `model`'s statement can't tell has completed, or one that may have the
+/// field without listing it, may still give it, unless `model` certainly doesn't copy that name
+fn may_have_as_own<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    declaring: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    if let Some((field, _)) = local_fields(db, model).fields.get(name) {
+        return field
+            .first_declaration
+            .is_none_or(|definition| definition.scope(db) == declaring.body_scope(db));
+    }
+    let parents: Vec<_> = direct_model_bases(db, model).collect();
+    let gives = |parent: StaticClassLiteral<'db>| {
+        if abstractness_for(db, model, parent) == Some(false) {
+            return false;
+        }
+        if parent != declaring
+            && !mro_after(db, parent)
+                .into_iter()
+                .any(|class| class.is_none_or(|class| class == declaring))
+        {
+            return false;
+        }
+        match local_fields_for(db, model, parent) {
+            None => true,
+            Some(fields) => {
+                !fields.fields.contains_key(name) && may_have_as_own(db, parent, declaring, name)
+            }
+        }
+    };
+    parents.iter().any(|parent| gives(*parent))
+        && copies_from_abstract_parent(
+            db,
+            &creation_env(db, model),
+            model,
+            &parents,
+            &mro_after(db, model),
+            name,
+        ) != Some(false)
 }
 
 /// the models other than `Model` among the bases a class statement lists for
