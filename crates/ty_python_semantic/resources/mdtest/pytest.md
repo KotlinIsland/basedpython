@@ -427,6 +427,10 @@ if not TYPE_CHECKING:
     def runtime_only() -> int:
         return 1
 
+    @pytest.fixture(name="renamed_at_runtime")
+    def make_renamed() -> int:
+        return 1
+
 if sys.version_info >= (3, 99):
     @pytest.fixture
     def later_python() -> int:
@@ -437,12 +441,61 @@ if sys.version_info[:2] < (3, 8):
     def earlier_python() -> int:
         return 1
 
-def test_runtime(declared, runtime_only, later_python) -> None:  # no diagnostic
+def test_runtime(declared, runtime_only, renamed_at_runtime, later_python) -> None:  # no diagnostic
     ...
 
 # error: [unknown-fixture] "No fixture named `earlier_python` is defined"
 def test_earlier(earlier_python) -> None: ...
 def test_other(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+A test class's fixtures are read the same way:
+
+`test_runtime_only_class.py`:
+
+```py
+from typing import TYPE_CHECKING
+import pytest
+
+class TestGroup:
+    if not TYPE_CHECKING:
+        @pytest.fixture
+        def class_runtime(self) -> int:
+            return 1
+
+        @pytest.fixture(name="class_renamed")
+        def make_class_renamed(self) -> int:
+            return 1
+
+    def test_runtime(self, class_runtime, class_renamed) -> None:  # no diagnostic
+        ...
+
+    # error: [unknown-fixture] "No fixture named `other` is defined"
+    def test_other(self, other) -> None: ...
+```
+
+The checker reads no name a decorator gives that is not spelled out where it does not reach, so such
+a fixture may have any name, and no name the tests beside it request is reported:
+
+`runtime_computed/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING
+import pytest
+
+RUNTIME_NAME = "computed_at_runtime"
+
+if not TYPE_CHECKING:
+    @pytest.fixture(name=RUNTIME_NAME)
+    def make_computed_at_runtime() -> int:
+        return 1
+```
+
+`runtime_computed/test_computed.py`:
+
+```py
+def test_it(computed_at_runtime, anything) -> None:  # no diagnostic
     ...
 ```
 
@@ -19499,6 +19552,146 @@ def test_it(mocker, class_mocker, other_mocker) -> None:
 
 def test_renamed(renamed) -> None:  # error: [unknown-fixture] "No fixture named `renamed` is defined"
     ...
+```
+
+### A plugin's fixture is found by the name its decorator gives, however the plugin holds it
+
+A fixture is requested by the name its decorator gives it, which the plugin may bind under another:
+an import, a re-export, a star import or an alias of the fixture, or a decorator whose `name` is not
+written as a string.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming/fixtures.py`:
+
+```py
+import pytest
+
+NAME = "computed_elsewhere"
+
+@pytest.fixture(name="imported")
+def make_imported() -> int:
+    return 1
+
+@pytest.fixture(name="reexported")
+def make_reexported() -> str:
+    return ""
+
+@pytest.fixture(name=NAME)
+def make_computed_elsewhere() -> bytes:
+    return b""
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming/reexport.py`:
+
+```py
+from pytest_naming.fixtures import make_reexported as again
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming/starred.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="starred")
+def make_starred() -> set[int]:
+    return set()
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming/plugin.py`:
+
+```py
+import pytest
+from pytest_naming.fixtures import make_imported as imported_here, make_computed_elsewhere
+from pytest_naming.reexport import again
+from pytest_naming.starred import *
+
+NAME = "computed"
+
+@pytest.fixture(name=NAME)
+def make_computed() -> list[int]:
+    return []
+
+@pytest.fixture(name=f"spelled")
+def make_spelled() -> list[str]:
+    return []
+
+@pytest.fixture(name="literal")
+def make_literal() -> dict[str, int]:
+    return {}
+
+alias = make_literal
+```
+
+`/.venv/<path-to-site-packages>/pytest_naming-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+naming = pytest_naming.plugin
+```
+
+`test_naming.py`:
+
+```py
+def test_it(imported, reexported, computed_elsewhere, starred, computed, spelled, literal) -> None:
+    reveal_type(imported)  # revealed: int
+    reveal_type(reexported)  # revealed: str
+    reveal_type(computed_elsewhere)  # revealed: bytes
+    reveal_type(starred)  # revealed: set[int]
+    reveal_type(computed)  # revealed: list[int]
+    reveal_type(spelled)  # revealed: list[str]
+    reveal_type(literal)  # revealed: dict[str, int]
+
+# error: [unknown-fixture] "No fixture named `imported_here` is defined"
+def test_imported_as(imported_here) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `again` is defined"
+def test_reexported_as(again) -> None: ...
+
+# error: [unknown-fixture] "No fixture named `alias` is defined"
+def test_alias(alias) -> None: ...
 ```
 
 ### A name no plugin provides is reported

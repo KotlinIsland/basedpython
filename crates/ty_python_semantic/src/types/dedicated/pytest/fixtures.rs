@@ -62,10 +62,12 @@ use ty_python_core::ast_ids::try_scoped_use_id;
 use ty_python_core::definition::{
     Definition, DefinitionKind, DefinitionState, ParameterDefinitionNodeKind,
 };
+use ty_python_core::place::PlaceTable;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::symbol::{ScopedSymbolId, Symbol};
 use ty_python_core::{
-    Program, ProgramFile, Truthiness, global_scope, place_table, semantic_index, use_def_map,
+    Program, ProgramFile, Truthiness, UseDefMap, global_scope, place_table, semantic_index,
+    use_def_map,
 };
 
 use super::is_available_definition;
@@ -81,6 +83,8 @@ use crate::types::{
     definition_expression_type, may_exist_at_runtime,
 };
 use crate::{Db, FxIndexMap, FxIndexSet};
+
+mod names;
 
 /// Resolves pytest fixtures requested by `parameter`.
 ///
@@ -367,10 +371,110 @@ fn binds_unread_fixture<'db>(
     name: &Name,
     search_scope: FixtureSearchScope<'db>,
 ) -> bool {
-    search_scope.scopes(db).any(|scope| {
-        let unread = unread_fixtures(db, scope);
-        unread.names.contains(name) || unread.patterns.iter().any(|pattern| pattern.matches(name))
-    })
+    search_scope
+        .scopes(db)
+        .any(|scope| scope_binds_unread_fixture(db, scope, name.clone()))
+}
+
+/// returns whether [`unread_fixtures`] finds that `scope` may expose a fixture it does not
+/// recognise as `name`, asking only the bindings that may: those of `name` itself, those whose
+/// fixture an f-string names, which may be a pattern `name` matches (see
+/// [`f_string_named_patterns`]), and those the checker does not reach that are `name`'s or whose
+/// decorator spells it
+///
+/// as for [`unread_fixtures`], no fixture is the fixpoint's start
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _, _| false,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn scope_binds_unread_fixture<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: Name) -> bool {
+    if let Some(symbol) = place_table(db, scope).symbol_id(&name) {
+        let resolution = DefinitionResolution::from_bindings(
+            db,
+            use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+        );
+        for definition in resolution.definitions().iter().copied() {
+            match unread_definition(db, definition, &name) {
+                UnreadDefinition::Pattern { pattern, .. } if pattern.matches(&name) => {
+                    return true;
+                }
+                UnreadDefinition::Unread(UnreadBinding::OwnName | UnreadBinding::AnyName) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if f_string_named_patterns(db, scope)
+        .iter()
+        .any(|pattern| pattern.matches(&name))
+    {
+        return true;
+    }
+
+    // a binding the checker does not reach exposes its own name, or one a string literal in its
+    // decorator spells, as `runtime_only_declaration` reads no other
+    let scope_names = names::scope_names(db, scope);
+    if runtime_only_definitions(db, scope)
+        .iter()
+        .filter(|(symbol, _)| *symbol == name || scope_names.may_give_literally(symbol, &name))
+        .any(|(symbol, definition)| {
+            matches!(
+                runtime_only_binding(db, symbol, *definition),
+                (exposed, UnreadBinding::OwnName) if exposed == name
+            )
+        })
+    {
+        return true;
+    }
+
+    scope.node(db).scope_kind().is_module() && {
+        let declared = &unbound_fixtures(db, scope.program_file(db)).unread;
+        declared.names.contains(&name)
+            || declared
+                .patterns
+                .iter()
+                .any(|pattern| pattern.matches(&name))
+    }
+}
+
+/// the patterns [`unread_fixtures`] finds the fixtures of `scope` whose decorator names them by an
+/// f-string may be named by, read once for every name a lookup asks for
+///
+/// as for [`unread_fixtures`], reading a declaration may meet a lookup in a cycle, which starts
+/// from none
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn f_string_named_patterns<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[NamePattern]> {
+    let table = place_table(db, scope);
+    let use_def = use_def_map(db, scope);
+    let mut patterns = Vec::new();
+    for symbol in names::scope_names(db, scope).f_string_named() {
+        let Some(symbol_id) = table.symbol_id(symbol) else {
+            continue;
+        };
+        let resolution = DefinitionResolution::from_bindings(
+            db,
+            use_def.end_of_scope_symbol_bindings(symbol_id),
+        );
+        for definition in resolution.definitions().iter().copied() {
+            if let UnreadDefinition::Pattern { pattern, .. } =
+                unread_definition(db, definition, symbol)
+            {
+                patterns.push(pattern.clone());
+            }
+        }
+    }
+    patterns.into_boxed_slice()
 }
 
 /// Returns whether a plugin may provide a fixture of any name, so that one no plugin is found to
@@ -921,7 +1025,8 @@ fn makes_no_fixture<'db>(db: &'db dyn Db, file: ProgramFile<'db>, callee: Type<'
 }
 
 /// the bindings of a module's scope that expose a fixture as `name`, with only the exposures that
-/// may exist at runtime
+/// may exist at runtime: the candidates [`fixture_name_candidates`] finds, of which only the
+/// bindings whose syntax may give the name are read (see [`names`])
 ///
 /// answering infers each such fixture, and under inferred signatures a fixture's body asks which
 /// fixture its parameters resolve to, so fixtures of one module that request each other meet in a
@@ -941,23 +1046,114 @@ fn module_fixture_candidates<'db>(
     scope: ScopeId<'db>,
     name: Name,
 ) -> Box<[FixtureNameCandidate<'db>]> {
-    fixture_name_candidates(db, scope)
+    let file = scope.program_file(db);
+    // a stub's binding exposes what its runtime module's does, which its own syntax does not show
+    if file.file(db).is_stub(db) {
+        return fixture_name_candidates(db, scope)
+            .iter()
+            .filter_map(|candidate| candidate_named(db, candidate, &name))
+            .collect();
+    }
+
+    // the candidates `fixture_name_candidates` finds, in the same order, of only the symbols whose
+    // syntax may expose a fixture as `name`: `name` itself, the ones a string literal gives it, and
+    // the ones whose name only inference reads, which are read once for every name
+    let table = place_table(db, scope);
+    let use_def = use_def_map(db, scope);
+    let index = names::module_fixture_names(db, file);
+    let written = unbound_fixtures(db, file)
+        .written
         .iter()
-        .filter_map(|candidate| {
-            let exposures: Box<[FixtureExposure<'db>]> = candidate
-                .exposures
-                .iter()
-                .filter(|exposure| {
-                    exposure.name == name && exposure_may_exist_at_runtime(db, exposure)
-                })
-                .cloned()
-                .collect();
-            (!exposures.is_empty()).then(|| FixtureNameCandidate {
-                name: candidate.name.clone(),
-                exposures,
-            })
+        .filter(|(written, _)| *written == name)
+        .map(|(written, fixture)| FixtureNameCandidate {
+            name: written.clone(),
+            exposures: Box::new([FixtureExposure {
+                name: written.clone(),
+                local_binding: *fixture,
+                fixture: *fixture,
+                source_binding: None,
+            }]),
+        })
+        .filter_map(|candidate| candidate_named(db, &candidate, &name));
+    let named = std::iter::once(&name)
+        .chain(index.literally_giving(&name))
+        .filter(|symbol| !index.is_computed(symbol))
+        .filter_map(|symbol| table.symbol_id(symbol))
+        .filter_map(|symbol| {
+            let candidate = symbol_fixture_candidate(db, table, use_def, symbol);
+            Some((symbol.as_u32(), candidate_named(db, &candidate, &name)?))
+        });
+    let computed = computed_name_candidates(db, scope)
+        .iter()
+        .filter_map(|(symbol, candidate)| Some((*symbol, candidate_named(db, candidate, &name)?)));
+    let mut bound: Vec<_> = named.chain(computed).collect();
+    bound.sort_unstable_by_key(|(symbol, _)| *symbol);
+    bound.dedup_by_key(|(symbol, _)| *symbol);
+    written
+        .chain(bound.into_iter().map(|(_, candidate)| candidate))
+        .collect()
+}
+
+/// the candidate [`fixture_name_candidates`] makes of the end-of-scope bindings of `symbol`
+fn symbol_fixture_candidate<'db>(
+    db: &'db dyn Db,
+    table: &'db PlaceTable,
+    use_def: &'db UseDefMap<'db>,
+    symbol: ScopedSymbolId,
+) -> FixtureNameCandidate<'db> {
+    let name = table.symbol(symbol).name();
+    let resolution =
+        DefinitionResolution::from_bindings(db, use_def.end_of_scope_symbol_bindings(symbol));
+    FixtureNameCandidate {
+        name: name.clone(),
+        exposures: fixture_exposures_from_symbol_definitions(db, name, resolution.definitions())
+            .into_boxed_slice(),
+    }
+}
+
+/// the candidates [`fixture_name_candidates`] makes of the symbols of the module scope `scope`
+/// whose fixtures may be given a name only inference reads (see [`names`]), which every lookup of
+/// the scope asks, each with the index of its symbol, which orders them as that function does
+///
+/// as for [`fixture_name_candidates`], no candidates is the fixpoint's start
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn computed_name_candidates<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> Box<[(u32, FixtureNameCandidate<'db>)]> {
+    let table = place_table(db, scope);
+    let use_def = use_def_map(db, scope);
+    names::module_fixture_names(db, scope.program_file(db))
+        .computed()
+        .iter()
+        .filter_map(|symbol| table.symbol_id(symbol))
+        .map(|symbol| {
+            let candidate = symbol_fixture_candidate(db, table, use_def, symbol);
+            (symbol.as_u32(), candidate)
         })
         .collect()
+}
+
+/// `candidate` with only its exposures as `name` that may exist at runtime, `None` without any
+fn candidate_named<'db>(
+    db: &'db dyn Db,
+    candidate: &FixtureNameCandidate<'db>,
+    name: &Name,
+) -> Option<FixtureNameCandidate<'db>> {
+    let exposures: Box<[FixtureExposure<'db>]> = candidate
+        .exposures
+        .iter()
+        .filter(|exposure| exposure.name == *name && exposure_may_exist_at_runtime(db, exposure))
+        .cloned()
+        .collect();
+    (!exposures.is_empty()).then(|| FixtureNameCandidate {
+        name: candidate.name.clone(),
+        exposures,
+    })
 }
 
 /// returns whether the value `definition` binds may be an object pytest takes for a fixture, as
@@ -1745,34 +1941,19 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
         let name = table.symbol(symbol_id).name();
         let resolution = DefinitionResolution::from_bindings(db, bindings);
         for definition in resolution.definitions().iter().copied() {
-            // pytest never sees what only a type checker runs
-            if is_type_checking_only(db, definition) {
-                continue;
-            }
-            let declaration = fixture_declaration(db, definition).as_ref();
-            match declaration.map(|declaration| &declaration.name) {
-                Some(FixtureName::Unknown) => {
+            match unread_definition(db, definition, name) {
+                UnreadDefinition::Read | UnreadDefinition::Unread(UnreadBinding::NotAFixture) => {}
+                UnreadDefinition::Unnamed { autouse } => {
                     any_name = true;
-                    may_be_autouse |=
-                        declaration.is_some_and(|declaration| declaration.autouse != Autouse::No);
-                    continue;
+                    may_be_autouse |= autouse;
                 }
-                Some(FixtureName::Pattern(pattern)) => {
+                UnreadDefinition::Pattern { pattern, autouse } => {
                     if !patterns.contains(pattern) {
                         patterns.push(pattern.clone());
                     }
-                    may_be_autouse |=
-                        declaration.is_some_and(|declaration| declaration.autouse != Autouse::No);
-                    continue;
+                    may_be_autouse |= autouse;
                 }
-                _ => {}
-            }
-            if !exposures_contributed_by_definition(db, definition, name).is_empty() {
-                continue;
-            }
-            match unread_binding(db, definition) {
-                UnreadBinding::NotAFixture => {}
-                UnreadBinding::OwnName => {
+                UnreadDefinition::Unread(UnreadBinding::OwnName) => {
                     tracing::debug!(
                         "`{name}` in `{}` may be a pytest fixture of its name",
                         definition.file(db).path(db)
@@ -1780,7 +1961,7 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
                     names.push(name.clone());
                     may_be_autouse = true;
                 }
-                UnreadBinding::AnyName => {
+                UnreadDefinition::Unread(UnreadBinding::AnyName) => {
                     may_be_autouse = true;
                     tracing::debug!(
                         "`{name}` in `{}` may be a pytest fixture of any name",
@@ -1843,6 +2024,46 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
     }
 }
 
+/// what one end-of-scope binding of `name` contributes to [`UnreadFixtures`]
+enum UnreadDefinition<'db> {
+    /// nothing: pytest never sees it, or it is recognised as a declaration or an alias of one
+    Read,
+    /// a declaration whose fixture's name is not known, and whether it may be autouse
+    Unnamed { autouse: bool },
+    /// a declaration whose fixture's name is only known to match a pattern, and whether it may be
+    /// autouse
+    Pattern {
+        pattern: &'db NamePattern,
+        autouse: bool,
+    },
+    /// a binding not recognised as a declaration, and what it may expose
+    Unread(UnreadBinding),
+}
+
+/// what the end-of-scope binding `definition` of `name` contributes to [`UnreadFixtures`]
+fn unread_definition<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    name: &Name,
+) -> UnreadDefinition<'db> {
+    // pytest never sees what only a type checker runs
+    if is_type_checking_only(db, definition) {
+        return UnreadDefinition::Read;
+    }
+    if let Some(declaration) = fixture_declaration(db, definition) {
+        let autouse = declaration.autouse != Autouse::No;
+        match &declaration.name {
+            FixtureName::Unknown => return UnreadDefinition::Unnamed { autouse },
+            FixtureName::Pattern(pattern) => return UnreadDefinition::Pattern { pattern, autouse },
+            FixtureName::Default | FixtureName::Explicit { .. } => {}
+        }
+    }
+    if !exposures_contributed_by_definition(db, definition, name).is_empty() {
+        return UnreadDefinition::Read;
+    }
+    UnreadDefinition::Unread(unread_binding(db, definition))
+}
+
 /// the bindings of `scope` that may run although the checker never reaches them, with what each
 /// may expose
 ///
@@ -1864,55 +2085,84 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
 /// what such a binding holds is never inferred, since the checker infers nothing it does not
 /// reach: a declaration exposes the name its decorator gives, and any other binding what its kind
 /// of definition allows (see [`unread_binding_by_kind`])
-fn runtime_only_bindings<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Vec<(Name, UnreadBinding)> {
+fn runtime_only_bindings<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> impl Iterator<Item = (Name, UnreadBinding)> {
+    runtime_only_definitions(db, scope)
+        .iter()
+        .map(move |(name, definition)| runtime_only_binding(db, name, *definition))
+}
+
+/// the definitions [`runtime_only_bindings`] reads, each with its symbol's name: reading what one
+/// may expose follows its decorators and imports, which a lookup does only for the definitions
+/// that may expose the name it looks up
+///
+/// deciding whether a binding may run reads the conditions it is under, which may meet a lookup
+/// in a cycle, and that starts from none
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn runtime_only_definitions<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> Box<[(Name, Definition<'db>)]> {
     let file = scope.program_file(db);
     let index = semantic_index(db, file);
-    let module = parsed_module(db, file.python_file(db)).load(db);
     let table = place_table(db, scope);
+    let module = parsed_module(db, file.python_file(db)).load(db);
     let file_scope = scope.file_scope_id(db);
     let body = match scope.node(db) {
         NodeWithScopeKind::Module => module.suite(),
         NodeWithScopeKind::Class(class) => &class.node(&module).body,
-        _ => return Vec::new(),
+        _ => return Box::default(),
     };
-    let mut bindings = Vec::new();
-    for (_, definition, _) in use_def_map(db, scope).definitions_with_usage() {
-        let Some(symbol) = definition.place(db).as_symbol() else {
-            continue;
-        };
-        let range = definition.full_range(db, &module).range();
-        if index.is_in_type_checking_block(file_scope, range)
-            || is_range_reachable(db, index, file_scope, range)
-            || !may_run_at_runtime(body, range, file.python_version(db), &|expression| {
-                super::nodes::runtime_name(db, scope, expression)
-            })
-        {
-            continue;
-        }
-        let name = table.symbol(symbol).name();
-        let binding = match definition.kind(db) {
-            DefinitionKind::Function(function) => {
-                match runtime_only_declaration(db, file, &function.node(&module).decorator_list) {
-                    None => UnreadBinding::NotAFixture,
-                    Some(FixtureName::Default) => UnreadBinding::OwnName,
-                    Some(FixtureName::Explicit { name, .. }) => {
-                        bindings.push((name, UnreadBinding::OwnName));
-                        continue;
-                    }
-                    Some(FixtureName::Pattern(_) | FixtureName::Unknown) => UnreadBinding::AnyName,
-                }
-            }
-            // a value read off an import of the standard library's holds no fixture
-            DefinitionKind::Assignment(assignment)
-                if runtime_only_value_holds_no_fixture(db, file, assignment.value(&module)) =>
+    use_def_map(db, scope)
+        .definitions_with_usage()
+        .filter_map(|(_, definition, _)| {
+            let symbol = definition.place(db).as_symbol()?;
+            let range = definition.full_range(db, &module).range();
+            if index.is_in_type_checking_block(file_scope, range)
+                || is_range_reachable(db, index, file_scope, range)
+                || !may_run_at_runtime(body, range, file.python_version(db), &|expression| {
+                    super::nodes::runtime_name(db, scope, expression)
+                })
             {
-                UnreadBinding::NotAFixture
+                return None;
             }
-            _ => unread_binding_by_kind(db, definition),
-        };
-        bindings.push((name.clone(), binding));
-    }
-    bindings
+            Some((table.symbol(symbol).name().clone(), definition))
+        })
+        .collect()
+}
+
+/// what one of the [`runtime_only_definitions`] may expose, and the name it may expose it as
+fn runtime_only_binding<'db>(
+    db: &'db dyn Db,
+    name: &Name,
+    definition: Definition<'db>,
+) -> (Name, UnreadBinding) {
+    let file = definition.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let binding = match definition.kind(db) {
+        DefinitionKind::Function(function) => {
+            match runtime_only_declaration(db, file, &function.node(&module).decorator_list) {
+                None => UnreadBinding::NotAFixture,
+                Some(FixtureName::Default) => UnreadBinding::OwnName,
+                Some(FixtureName::Explicit { name, .. }) => return (name, UnreadBinding::OwnName),
+                Some(FixtureName::Pattern(_) | FixtureName::Unknown) => UnreadBinding::AnyName,
+            }
+        }
+        // a value read off an import of the standard library's holds no fixture
+        DefinitionKind::Assignment(assignment)
+            if runtime_only_value_holds_no_fixture(db, file, assignment.value(&module)) =>
+        {
+            UnreadBinding::NotAFixture
+        }
+        _ => unread_binding_by_kind(db, definition),
+    };
+    (name.clone(), binding)
 }
 
 /// returns whether the statement at `range` among `body`, a module's or a class's statements, may
@@ -2186,6 +2436,9 @@ fn runtime_only_value_holds_no_fixture(
 /// a fixture decorator, bare or called with no function, declares one by the name it gives. a
 /// decorator imported from the standard library, pluggy or pytest's own modules other than the
 /// fixture decorator makes none, and any other may make one of any name
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it, and a name
+/// read other than from a string literal must also be asked for by [`scope_binds_unread_fixture`]
 fn runtime_only_declaration(
     db: &dyn Db,
     file: ProgramFile<'_>,
@@ -2953,6 +3206,8 @@ fn select_fixtures<'a, 'db: 'a>(
 /// class TestGroup:
 ///     resource = staticmethod(make_resource)  # the fixture `make_resource`, under `resource`
 /// ```
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 fn unwrap_static_method<'a>(
     db: &dyn Db,
     definition: Definition<'_>,
@@ -2979,6 +3234,8 @@ fn unwrap_static_method<'a>(
 /// reading the decorators may compare the function's signature, and a return type recovered from
 /// the body asks what the fixtures its parameters request provide, which may ask what the tests of
 /// a node use and so which plugin bindings hold fixtures. no declaration is the fixpoint's start
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| None,
@@ -3078,6 +3335,8 @@ struct FixtureApplication<'ast> {
 ///
 /// Only the import of the decorator is inferred. Inferring the assigned value would evaluate calls
 /// in code that a fixture lookup has no reason to infer.
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 fn fixture_application<'db, 'ast>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
@@ -3176,6 +3435,8 @@ fn imported_value<'db>(
 }
 
 /// Reads a fixture decorator's `name` argument from its literal.
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
     let Some(keyword) = arguments.find_keyword("name") else {
         return FixtureName::Default;
@@ -3303,6 +3564,8 @@ fn exposure_may_exist_at_runtime<'db>(db: &'db dyn Db, exposure: &FixtureExposur
 
 /// Returns fixture exposures contributed by a symbol definition, without inferring what it binds:
 /// [`exposure_may_exist_at_runtime`] answers the part that needs it.
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 fn exposures_contributed_by_definition<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
@@ -3596,6 +3859,8 @@ fn fixture_autouse<'db>(
 }
 
 /// Classifies the `name` argument to a fixture decorator.
+///
+/// a new shape this reads must also be read by [`names`], which narrows lookups by it
 fn fixture_name_from_arguments<'db>(
     db: &'db dyn Db,
     arguments: &ast::Arguments,
@@ -3704,7 +3969,8 @@ mod tests {
     use ruff_python_trivia::textwrap::dedent;
     use ruff_text_size::Ranged;
     use ty_python_core::definition::Definition;
-    use ty_python_core::{global_scope, semantic_index};
+    use ty_python_core::scope::ScopeKind;
+    use ty_python_core::{global_scope, place_table, semantic_index};
 
     use super::super::closure::fixture_closure;
     use super::super::plugins::{AwaitedFixtures, UnreadablePlugin, session_plugins};
@@ -6801,6 +7067,519 @@ resource = None
             );
             assert_eq!(fixture_closure_of(&test, "test_use"), None, "{conftest}");
         }
+    }
+
+    /// asserts that, in every module and class scope of `path`, the narrowed lookups answer as the
+    /// full scans do, for every name a scope binds, every name a full scan exposes, and `probes`.
+    /// returns, sorted, the names the module scope's lookup finds and the names a scope may bind
+    /// to a fixture it does not recognise
+    fn assert_narrowed_lookups_match(
+        db: &TestDb,
+        path: &str,
+        probes: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let file = db.program_file(system_path_to_file(db, path).expect("the file exists"));
+        let scopes: Vec<_> = semantic_index(db, file)
+            .scope_ids()
+            .filter(|scope| {
+                let kind = scope.node(db).scope_kind();
+                kind.is_module() || kind == ScopeKind::Class
+            })
+            .collect();
+        let mut names: Vec<Name> = probes.iter().map(|probe| Name::new(*probe)).collect();
+        for scope in &scopes {
+            names.extend(
+                place_table(db, *scope)
+                    .symbols()
+                    .map(|symbol| symbol.name().clone()),
+            );
+            names.extend(
+                super::exposed_names(db, super::FixtureSearchScope::Scope(*scope)).cloned(),
+            );
+            names.extend(unread_fixtures(db, *scope).names.iter().cloned());
+        }
+        names.sort_unstable();
+        names.dedup();
+
+        let module_scope = global_scope(db, file);
+        let mut found = Vec::new();
+        let mut unread_found = Vec::new();
+        for name in names {
+            let narrowed = super::module_fixture_candidates(db, module_scope, name.clone());
+            let every: Vec<_> = super::fixture_name_candidates(db, module_scope)
+                .iter()
+                .filter_map(|candidate| super::candidate_named(db, candidate, &name))
+                .collect();
+            assert_eq!(narrowed, &*every, "the fixtures of `{path}` named `{name}`");
+            if !narrowed.is_empty() {
+                found.push(name.to_string());
+            }
+
+            let mut binds_anywhere = false;
+            for scope in &scopes {
+                let unread = unread_fixtures(db, *scope);
+                let binds = super::scope_binds_unread_fixture(db, *scope, name.clone());
+                assert_eq!(
+                    binds,
+                    unread.names.contains(&name)
+                        || unread.patterns.iter().any(|pattern| pattern.matches(&name)),
+                    "an unread fixture of `{path}` named `{name}`"
+                );
+                binds_anywhere |= binds;
+            }
+            if binds_anywhere {
+                unread_found.push(name.to_string());
+            }
+        }
+        (found, unread_found)
+    }
+
+    /// basedpython: a lookup reads only the bindings whose syntax may give the name it looks up,
+    /// and finds exactly what reading every binding of the scope finds: fixtures renamed by a
+    /// literal or a computed `name`, through imports, re-exports, star imports and aliases, and
+    /// bindings it does not recognise, whose fixtures an f-string may name by a pattern
+    #[test]
+    fn a_lookup_finds_what_every_binding_of_the_scope_gives() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/fixtures.py",
+                    r#"
+                    import pytest
+
+                    NAME = "computed"
+
+                    @pytest.fixture(name="imported")
+                    def make_imported(): ...
+
+                    @pytest.fixture(name="chained")
+                    def make_chained(): ...
+
+                    @pytest.fixture(name=NAME)
+                    def computed_elsewhere(): ...
+
+                    @pytest.fixture
+                    def plain_fixture(): ...
+                    "#,
+                ),
+                (
+                    "/src/reexport.py",
+                    "from fixtures import make_chained as again",
+                ),
+                (
+                    "/src/starred.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="starred")
+                    def make_starred(): ...
+
+                    @pytest.fixture
+                    def star_plain(): ...
+                    "#,
+                ),
+                (
+                    "/src/deep.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="through_star")
+                    def make_deep(): ...
+                    "#,
+                ),
+                ("/src/restarred.py", "from deep import *"),
+                (
+                    "/src/plugin.py",
+                    r#"
+                    from typing import TYPE_CHECKING
+                    import pytest
+                    from fixtures import make_imported as imported_here
+                    from fixtures import computed_elsewhere, plain_fixture
+                    from reexport import again
+                    from starred import *
+                    from restarred import make_deep
+
+                    NAME = "computed_here"
+
+                    @pytest.fixture(name=NAME)
+                    def make_computed(): ...
+
+                    @pytest.fixture(name=f"spelled")
+                    def make_spelled(): ...
+
+                    @pytest.fixture(name=f"_{NAME.upper()}_runner")
+                    def make_patterned(): ...
+
+                    @pytest.fixture(name="literal")
+                    def make_literal(): ...
+
+                    zz_alias = make_literal
+
+                    def plain(): ...
+
+                    if TYPE_CHECKING:
+                        pass
+                    else:
+                        @pytest.fixture(name="old_name")
+                        def old_implementation(): ...
+
+                        legacy = plain()
+
+                    value = plain()
+
+                    class Holder:
+                        @pytest.fixture(name=f"_{NAME.lower()}_method")
+                        def make_method(self): ...
+
+                        held = plain()
+                    "#,
+                ),
+                ("/src/conftest.py", r#"pytest_plugins = ["plugin"]"#),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        );
+        let (found, unread) = assert_narrowed_lookups_match(
+            &test.db,
+            "/src/plugin.py",
+            &[
+                "_COMPUTED_HERE_runner",
+                "_computed_here_method",
+                "_x_runner",
+                "nosuch",
+            ],
+        );
+        assert_eq!(
+            found,
+            [
+                "chained",
+                "computed",
+                "computed_here",
+                "imported",
+                "literal",
+                "plain_fixture",
+                "spelled",
+                "star_plain",
+                "starred",
+                "through_star",
+            ]
+        );
+        assert_eq!(
+            unread,
+            [
+                "_COMPUTED_HERE_runner",
+                "_computed_here_method",
+                "_x_runner",
+                "held",
+                "value",
+            ]
+        );
+    }
+
+    /// basedpython: each shape of declaration, alias and binding pytest may register a fixture
+    /// through is found by a lookup exactly as by reading every binding of the scope
+    #[test]
+    fn a_lookup_finds_what_every_shape_of_declaration_gives() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/helpers.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="helper_named")
+                    def make_helper(): ...
+
+                    @pytest.fixture(name="tried_named")
+                    def make_tried(): ...
+                    "#,
+                ),
+                (
+                    "/src/plugin.py",
+                    r#"
+                    import functools
+                    import random
+                    from typing import TYPE_CHECKING, Final
+                    import pytest
+                    from helpers import make_helper as helper_alias
+
+                    try:
+                        from helpers import make_tried
+                    except ImportError:
+                        make_tried = None
+
+                    FINAL_NAME: Final = "final_named"
+
+                    class Names:
+                        ATTRIBUTE = "attribute_named"
+
+                    def make(): ...
+
+                    marked = pytest.fixture(name="marked_named")
+
+                    @marked
+                    def through_marker(): ...
+
+                    renaming = functools.partial(pytest.fixture, name="partial_named")
+
+                    @renaming
+                    def through_partial(): ...
+
+                    @pytest.fixture(**{"name": "kwargs_named"})
+                    def through_kwargs(): ...
+
+                    def factory(name):
+                        return pytest.fixture(name=name)
+
+                    @factory("factory_named")
+                    def through_factory(): ...
+
+                    @pytest.fixture(name=FINAL_NAME)
+                    def through_final(): ...
+
+                    @pytest.fixture(name=Names.ATTRIBUTE)
+                    def through_attribute(): ...
+
+                    @pytest.fixture(name="yes" if TYPE_CHECKING else "no")
+                    def through_condition(): ...
+
+                    @pytest.fixture(name="con" "cat")
+                    def through_concatenation(): ...
+
+                    @pytest.fixture(name="plus" + "sum")
+                    def through_sum(): ...
+
+                    applied = pytest.fixture(name="applied_named")(make)
+                    called = pytest.fixture(make, name="called_named")
+                    annotated: object = pytest.fixture(name="annotated_named")(make)
+
+                    if walrus := pytest.fixture(name="walrus_named")(make):
+                        pass
+
+                    for looped in [pytest.fixture(name="loop_named")(make)]:
+                        pass
+
+                    def other_decorator(function):
+                        return function
+
+                    @other_decorator
+                    @pytest.fixture(name="below_named")
+                    def decorated_below(): ...
+
+                    @pytest.fixture(name="above_named")
+                    @other_decorator
+                    def decorated_above(): ...
+
+                    @pytest.fixture(name="deleted_named")
+                    def deleted(): ...
+
+                    del deleted
+
+                    @pytest.fixture(name="first_binding")
+                    def rebound(): ...
+
+                    @pytest.fixture(name="second_binding")
+                    def rebound(): ...
+
+                    if random.random():
+                        @pytest.fixture(name="one_branch")
+                        def branched(): ...
+                    else:
+                        @pytest.fixture(name="other_branch")
+                        def branched(): ...
+
+                    globals()["written"] = pytest.fixture(make)
+                    globals()["written_as"] = pytest.fixture(make, name="written_named")
+
+                    if not TYPE_CHECKING:
+                        @pytest.fixture(name=FINAL_NAME + "_at_runtime")
+                        def computed_at_runtime(): ...
+
+                        @pytest.fixture(name="literal_at_runtime")
+                        def make_literal_at_runtime(): ...
+
+                        @pytest.fixture(name=f"spelled_at_runtime")
+                        def make_spelled_at_runtime(): ...
+
+                    class Holder:
+                        @staticmethod
+                        @pytest.fixture(name="static_named")
+                        def static(): ...
+
+                        if not TYPE_CHECKING:
+                            @pytest.fixture(name="class_runtime_named")
+                            def class_runtime(self): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        );
+        let (found, unread) = assert_narrowed_lookups_match(
+            &test.db,
+            "/src/plugin.py",
+            &[
+                "final_named_at_runtime",
+                "yes",
+                "no",
+                "concat",
+                "plussum",
+                "nosuch",
+            ],
+        );
+        assert_eq!(
+            found,
+            [
+                "above_named",
+                "applied_named",
+                "called_named",
+                "concat",
+                "final_named",
+                "helper_named",
+                "one_branch",
+                "other_branch",
+                "plussum",
+                "second_binding",
+                "through_kwargs",
+                "tried_named",
+                "yes"
+            ]
+        );
+        assert_eq!(
+            unread,
+            [
+                "annotated",
+                "class_runtime_named",
+                "decorated_below",
+                "literal_at_runtime",
+                "looped",
+                "marked",
+                "renaming",
+                "spelled_at_runtime",
+                "through_factory",
+                "through_marker",
+                "through_partial",
+                "walrus",
+                "written",
+                "written_named",
+            ]
+        );
+    }
+
+    /// basedpython: an import of a stub is read as an import of its runtime module, whose
+    /// decorator gives the fixture its name
+    #[test]
+    fn a_lookup_reads_the_runtime_module_of_an_imported_stub() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                ("/src/helpers.pyi", "def make_resource() -> int: ..."),
+                (
+                    "/src/helpers.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="from_runtime")
+                    def make_resource() -> int:
+                        return 1
+                    "#,
+                ),
+                ("/src/plugin.py", "from helpers import make_resource"),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        );
+        let (found, unread) =
+            assert_narrowed_lookups_match(&test.db, "/src/plugin.py", &["nosuch"]);
+        assert_eq!(found, ["from_runtime"]);
+        assert_eq!(unread, Vec::<String>::new());
+    }
+
+    /// basedpython: modules that star-import each other, and aliases of each other, give their
+    /// fixtures the names their declarations do
+    #[test]
+    fn a_lookup_follows_imports_that_meet_in_a_cycle() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/first.py",
+                    r#"
+                    from second import *
+                    import pytest
+
+                    @pytest.fixture(name="from_first")
+                    def make_first(): ...
+
+                    first_alias = second_alias
+                    "#,
+                ),
+                (
+                    "/src/second.py",
+                    r#"
+                    from first import *
+                    import pytest
+
+                    @pytest.fixture(name="from_second")
+                    def make_second(): ...
+
+                    second_alias = first_alias
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        );
+        let (found, unread) = assert_narrowed_lookups_match(&test.db, "/src/first.py", &["nosuch"]);
+        assert_eq!(found, ["from_first", "from_second"]);
+        assert_eq!(unread, ["first_alias", "second_alias"]);
+    }
+
+    /// basedpython: the names a plugin's bindings give are read again when the plugin changes
+    #[test]
+    fn a_lookup_follows_an_edit_of_the_name_a_plugin_gives() {
+        let mut test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/src/plugin.py",
+                    r#"
+                    import pytest
+
+                    @pytest.fixture(name="first")
+                    def make(): ...
+                    "#,
+                ),
+                ("/src/test_example.py", "def test_use(): ..."),
+            ],
+        );
+        let probes = ["first", "second", "third"];
+        let (found, _) = assert_narrowed_lookups_match(&test.db, "/src/plugin.py", &probes);
+        assert_eq!(found, ["first"]);
+
+        test.write_file(
+            "/src/plugin.py",
+            r#"
+            import pytest
+
+            NAME = "second"
+
+            @pytest.fixture(name=NAME)
+            def make(): ...
+            "#,
+        );
+        let (found, _) = assert_narrowed_lookups_match(&test.db, "/src/plugin.py", &probes);
+        assert_eq!(found, ["second"]);
+
+        test.write_file(
+            "/src/plugin.py",
+            r#"
+            import pytest
+
+            @pytest.fixture(name="third")
+            def make(): ...
+            "#,
+        );
+        let (found, _) = assert_narrowed_lookups_match(&test.db, "/src/plugin.py", &probes);
+        assert_eq!(found, ["third"]);
     }
 
     struct PytestTestCase {
