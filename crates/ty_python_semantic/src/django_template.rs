@@ -353,7 +353,8 @@ declare_lint! {
 
 declare_lint! {
     /// ## What it does
-    /// Checks for a `{% block %}` whose name the template has already used.
+    /// Checks for a `{% block %}` or a `{% partialdef %}` whose name the template
+    /// has already used.
     ///
     /// ## Why is this bad?
     /// Django raises `TemplateSyntaxError` when it compiles the template, so the
@@ -435,6 +436,8 @@ declare_lint! {
     /// {% if a and %}{% endif %}             {# error: not a condition `if` can read #}
     /// {% with book %}{% endwith %}          {# error: `with` needs a `name=value` #}
     /// {% include "a.html" only only %}      {# error: `include` takes `only` once #}
+    /// {% widthratio a b %}                  {# error: `widthratio` takes three values #}
+    /// {% load nope from i18n %}             {# error: `i18n` has no `nope` #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
         summary: "detects arguments one of django's own template tags does not take",

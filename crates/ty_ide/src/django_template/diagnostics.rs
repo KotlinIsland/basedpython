@@ -869,6 +869,18 @@ impl Checker<'_> {
                     | DjangoTag::With
                     | DjangoTag::Include
                     | DjangoTag::Url
+                    | DjangoTag::Autoescape
+                    | DjangoTag::Cycle
+                    | DjangoTag::Firstof
+                    | DjangoTag::Load
+                    | DjangoTag::Lorem
+                    | DjangoTag::Now
+                    | DjangoTag::Partial
+                    | DjangoTag::Partialdef
+                    | DjangoTag::Regroup
+                    | DjangoTag::Resetcycle
+                    | DjangoTag::Templatetag
+                    | DjangoTag::Widthratio
             )
         {
             return None;
@@ -3477,6 +3489,95 @@ mod tests {
             compiled(
                 "{% with a=1 b=c.d %}{% endwith %}{% with c as d %}{% endwith %}\
                  {% include 'shop/base.html' with a=1 only %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn arguments_a_tag_of_djangos_does_not_take_are_reported() {
+        let reported = |template: &str| compiled(template).diagnostics();
+        let arguments =
+            |message: &str| vec![format!("invalid-template-tag-arguments Error: {message}")];
+
+        assert_eq!(
+            reported("{% now %}"),
+            arguments("`now` takes one argument, the format [{% now %}]")
+        );
+        assert_eq!(
+            reported("{% firstof %}"),
+            arguments("`firstof` needs at least one value [{% firstof %}]")
+        );
+        assert_eq!(
+            reported("{% cycle %}"),
+            arguments("`cycle` needs at least one value [{% cycle %}]")
+        );
+        assert_eq!(
+            reported("{% resetcycle %}"),
+            arguments("no `cycle` above to reset [{% resetcycle %}]")
+        );
+        assert_eq!(
+            reported("{% templatetag nope %}"),
+            arguments("`templatetag` takes no `nope` [nope]")
+        );
+        assert_eq!(
+            reported("{% autoescape maybe %}x{% endautoescape %}"),
+            arguments("`autoescape` takes `on` or `off` [{% autoescape maybe %}]")
+        );
+        assert_eq!(
+            reported("{% widthratio a b %}"),
+            arguments(
+                "`widthratio` takes three values: this, the maximum and the width \
+                 [{% widthratio a b %}]"
+            )
+        );
+        assert_eq!(
+            reported("{% regroup books by author %}"),
+            arguments(
+                "`regroup` is written `regroup list by attribute as name` \
+                 [{% regroup books by author %}]"
+            )
+        );
+        assert_eq!(
+            reported("{% lorem 1 2 3 %}"),
+            arguments("`lorem` takes a count, `w`, `p` or `b`, and `random` [{% lorem 1 2 3 %}]")
+        );
+        assert_eq!(
+            reported("{% load nope from i18n %}"),
+            arguments("`i18n` has no tag or filter named `nope` [nope]")
+        );
+    }
+
+    #[test]
+    fn a_partial_named_twice_or_closed_under_another_name_is_reported() {
+        assert_eq!(
+            compiled("{% partialdef a %}x{% endpartialdef b %}").diagnostics(),
+            [
+                "unmatched-template-close Error: this closes nothing: the partial open here is \
+                 `a` [{% endpartialdef b %}]"
+            ]
+        );
+        assert_eq!(
+            compiled("{% partialdef a %}{% endpartialdef %}{% partialdef a %}{% endpartialdef %}")
+                .diagnostics(),
+            [
+                "duplicate-template-block Error: partial `a` is defined more than once \
+                 [{% partialdef a %}]"
+            ]
+        );
+    }
+
+    #[test]
+    fn arguments_a_tag_of_djangos_takes_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% now 'Y' %}{% now 'Y' as year %}{% firstof a b 'c' %}\
+                 {% cycle 'a' 'b' as row %}{% resetcycle row %}{% templatetag openblock %}\
+                 {% autoescape off %}{% endautoescape %}{% widthratio a b 100 %}\
+                 {% regroup books by author as groups %}{% lorem 3 p random %}\
+                 {% load translate from i18n %}\
+                 {% partialdef a inline %}{% endpartialdef a %}"
             )
             .diagnostics(),
             Vec::<String>::new()
