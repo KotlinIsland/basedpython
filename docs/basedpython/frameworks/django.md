@@ -421,6 +421,7 @@ a template django would refuse to compile is reported where the mistake is writt
 - a `{% for %}` that is not written `for x in y`, and a condition `{% if %}` or `{% elif %}` cannot read
 - a `{% with %}` that binds nothing, and what `{% include %}` and `{% url %}` do not take after their first argument
 - the arguments of `now`, `firstof`, `cycle`, `resetcycle`, `templatetag`, `autoescape`, `widthratio`, `regroup`, `lorem`, `partialdef` and `load ... from`
+- the arguments of the tags of django's `i18n`, `static`, `l10n`, `tz` and `cache` libraries, and anything but text and variables inside a `{% blocktranslate %}`
 
 each of these is what django raises `TemplateSyntaxError` for, read from the function django registers for the tag or the filter. a template is read only where the settings say one of django's own engines compiles it, and only as far as a tag with a parser of its own or a library that cannot be read in full: what follows one may be read by it in a way nothing here knows
 

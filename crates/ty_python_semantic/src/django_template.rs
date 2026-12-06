@@ -438,6 +438,7 @@ declare_lint! {
     /// {% include "a.html" only only %}      {# error: `include` takes `only` once #}
     /// {% widthratio a b %}                  {# error: `widthratio` takes three values #}
     /// {% load nope from i18n %}             {# error: `i18n` has no `nope` #}
+    /// {% translate %}                       {# error: nothing to translate #}
     /// ```
     pub static INVALID_TEMPLATE_TAG_ARGUMENTS = {
         summary: "detects arguments one of django's own template tags does not take",

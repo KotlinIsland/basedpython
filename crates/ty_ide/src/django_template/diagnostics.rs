@@ -39,7 +39,7 @@ use ty_python_semantic::types::ide_support::{
 use crate::code_action::{FileEdit, QuickFix};
 
 use super::TEMPLATE_DIRECTORY;
-use super::compile::{self, DjangoTag, Refusal, Refused};
+use super::compile::{self, Refusal, Refused};
 use super::completion::{load_edit_for, loaded_libraries};
 use super::index::{END_TAG_PREFIX, TemplateIndex};
 use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
@@ -854,38 +854,6 @@ impl Checker<'_> {
     /// the rule a refusal is reported under, or `None` where an older check
     /// reports the same thing
     fn rule_of(&self, refused: &Refused) -> Option<&'static LintMetadata> {
-        // the other tags are read for what follows them, and what they refuse
-        // isn't reported
-        if let Refusal::Arguments { tag, .. }
-        | Refusal::EndNames { tag, .. }
-        | Refusal::Duplicate { tag, .. } = &refused.why
-            && !matches!(
-                tag,
-                DjangoTag::Block
-                    | DjangoTag::Extends
-                    | DjangoTag::Filter
-                    | DjangoTag::For
-                    | DjangoTag::If
-                    | DjangoTag::With
-                    | DjangoTag::Include
-                    | DjangoTag::Url
-                    | DjangoTag::Autoescape
-                    | DjangoTag::Cycle
-                    | DjangoTag::Firstof
-                    | DjangoTag::Load
-                    | DjangoTag::Lorem
-                    | DjangoTag::Now
-                    | DjangoTag::Partial
-                    | DjangoTag::Partialdef
-                    | DjangoTag::Regroup
-                    | DjangoTag::Resetcycle
-                    | DjangoTag::Templatetag
-                    | DjangoTag::Widthratio
-            )
-        {
-            return None;
-        }
-
         Some(match &refused.why {
             Refusal::EndNames { .. } => &UNMATCHED_TEMPLATE_CLOSE,
             Refusal::Duplicate { .. } => &DUPLICATE_TEMPLATE_BLOCK,
@@ -3578,6 +3546,81 @@ mod tests {
                  {% regroup books by author as groups %}{% lorem 3 p random %}\
                  {% load translate from i18n %}\
                  {% partialdef a inline %}{% endpartialdef a %}"
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn arguments_a_tag_of_djangos_libraries_does_not_take_are_reported() {
+        let reported = |template: &str| compiled(template).diagnostics();
+        let arguments =
+            |message: &str| vec![format!("invalid-template-tag-arguments Error: {message}")];
+
+        assert_eq!(
+            reported("{% load i18n %}{% translate %}"),
+            arguments("`translate` needs the text to translate [{% translate %}]")
+        );
+        assert_eq!(
+            reported("{% load i18n %}{% trans 'a' noop noop %}"),
+            arguments("`trans` takes `noop` once [noop]")
+        );
+        assert_eq!(
+            reported("{% load i18n %}{% translate 'a' nope %}"),
+            arguments("`translate` takes `noop`, `context` and `as`, not `nope` [nope]")
+        );
+        assert_eq!(
+            reported(
+                "{% load i18n %}{% blocktranslate %}a{% if b %}{% endif %}{% endblocktranslate %}"
+            ),
+            arguments("`blocktranslate` takes text and variables, and no other tag [{% if b %}]")
+        );
+        assert_eq!(
+            reported("{% load i18n %}{% blocktranslate count n=a %}x{% endblocktranslate %}"),
+            arguments(
+                "`blocktranslate` with `count` needs a `{% plural %}` before this \
+                 [{% endblocktranslate %}]"
+            )
+        );
+        assert_eq!(
+            reported("{% load i18n %}{% get_current_language lang %}"),
+            arguments(
+                "`get_current_language` is written `get_current_language as name` \
+                 [{% get_current_language lang %}]"
+            )
+        );
+        assert_eq!(
+            reported("{% load static %}{% static %}"),
+            arguments("`static` needs the path of a file [{% static %}]")
+        );
+        assert_eq!(
+            reported("{% load l10n %}{% localize maybe %}x{% endlocalize %}"),
+            arguments("`localize` takes `on` or `off` [{% localize maybe %}]")
+        );
+        assert_eq!(
+            reported("{% load tz %}{% timezone %}x{% endtimezone %}"),
+            arguments("`timezone` takes one argument [{% timezone %}]")
+        );
+        assert_eq!(
+            reported("{% load cache %}{% cache 500 %}x{% endcache %}"),
+            arguments("`cache` needs a timeout and a name for what it caches [{% cache 500 %}]")
+        );
+    }
+
+    #[test]
+    fn arguments_a_tag_of_djangos_libraries_takes_are_not_reported() {
+        assert_eq!(
+            compiled(
+                "{% load i18n static l10n tz cache %}\
+                 {% translate 'a' context 'b' as c %}\
+                 {% blocktranslate count n=a trimmed %}one{% plural %}{{ n }} many{% endblocktranslate %}\
+                 {% blocktrans with a=b %}{{ a|upper:1 }}{% endblocktrans %}\
+                 {% get_current_language as lang %}{% language 'en' %}{% endlanguage %}\
+                 {% static path as url %}\
+                 {% localize on %}{% endlocalize %}{% localtime off %}{% endlocaltime %}\
+                 {% timezone zone %}{% endtimezone %}{% get_current_timezone as zone %}\
+                 {% cache 500 sidebar user using='pages' %}{% endcache %}"
             )
             .diagnostics(),
             Vec::<String>::new()
