@@ -71,6 +71,7 @@ use ty_python_core::{
 };
 
 use super::is_available_definition;
+use super::nodes::{module_hook_scopes, with_registered};
 use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
@@ -234,7 +235,34 @@ pub(super) fn plugin_fixtures<'db>(
             return PluginFixtures::Undetermined;
         }
     }
+    if plugins_registered_at_runtime_may_provide(db, request_file, name, requester) {
+        return PluginFixtures::Undetermined;
+    }
     PluginFixtures::Missing
+}
+
+/// whether a plugin that a `conftest.py` applying to `request_file`, or a plugin of its session,
+/// registers while pytest runs may provide a fixture of `name`, as one a `pytest_configure` gives
+/// `config.pluginmanager.register` does (see [`with_registered`]). pytest reads the fixtures of a
+/// plugin as it is registered, at any time, so where it is registered among the rest is not known
+fn plugins_registered_at_runtime_may_provide<'db>(
+    db: &'db dyn Db,
+    request_file: ProgramFile<'db>,
+    name: &Name,
+    requester: Option<Definition<'db>>,
+) -> bool {
+    let Some(scopes) = with_registered(db, module_hook_scopes(db, request_file)) else {
+        return true;
+    };
+    scopes.into_iter().any(|scope| {
+        let PluginScope::Class(_) = scope else {
+            return false;
+        };
+        let search_scope = scope.search_scope(db);
+        binds_unread_fixture(db, name, search_scope)
+            || may_provide_any_fixture(db, search_scope)
+            || !fixtures_in_plugin_group(db, name, requester, &[scope]).is_empty()
+    })
 }
 
 /// the fixtures a module, or the classes a method is defined in, provide under a name
@@ -2705,6 +2733,9 @@ pub(super) struct FixtureDeclaration<'db> {
     for_asyncio: bool,
     // Whether pytest asks for it on behalf of every test it serves.
     autouse: Autouse,
+    // the scope pytest caches its value for, which bounds the scopes of the fixtures it may ask
+    // for
+    scope: DeclaredScope,
 }
 
 /// whether a fixture's decorator makes it autouse, so that every test the fixture serves asks for
@@ -2747,6 +2778,58 @@ impl FixtureDeclaration<'_> {
     pub(super) fn autouse(&self) -> Autouse {
         self.autouse
     }
+
+    /// returns the scope the fixture is declared with, `None` when that is not known exactly
+    pub(super) fn scope(&self) -> Option<FixtureScope> {
+        match self.scope {
+            DeclaredScope::Known(scope) => Some(scope),
+            DeclaredScope::Unknown => None,
+        }
+    }
+}
+
+/// a scope pytest caches a fixture's value for, narrowest first (`_pytest.scope.Scope`)
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, get_size2::GetSize)]
+pub(in crate::types) enum FixtureScope {
+    Function,
+    Class,
+    Module,
+    Package,
+    Session,
+}
+
+impl FixtureScope {
+    /// the scope a `scope` argument spells, as `Scope.from_user` reads it
+    fn from_user(scope: &str) -> Option<Self> {
+        Some(match scope {
+            "function" => Self::Function,
+            "class" => Self::Class,
+            "module" => Self::Module,
+            "package" => Self::Package,
+            "session" => Self::Session,
+            _ => return None,
+        })
+    }
+
+    /// the scope as pytest spells it
+    pub(in crate::types) fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Class => "class",
+            Self::Module => "module",
+            Self::Package => "package",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// the scope a fixture's decorator declares
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize)]
+enum DeclaredScope {
+    Known(FixtureScope),
+    /// a callable decides it as pytest registers the fixture, or the argument is a value whose
+    /// type is not one string literal
+    Unknown,
 }
 
 /// A fixture made available through one Python binding.
@@ -3256,6 +3339,7 @@ pub(super) fn fixture_declaration<'db>(
                 name: application.name,
                 for_asyncio: application.for_asyncio,
                 autouse: application.autouse,
+                scope: application.scope,
             });
         }
         _ => return None,
@@ -3302,11 +3386,15 @@ pub(super) fn fixture_declaration<'db>(
     let autouse = arguments.map_or(Autouse::No, |arguments| {
         fixture_autouse(arguments, 0, &expression_type)
     });
+    let scope = arguments.map_or(DeclaredScope::Known(FixtureScope::Function), |arguments| {
+        fixture_scope(db, arguments, 0, &expression_type)
+    });
     Some(FixtureDeclaration {
         definition,
         name,
         for_asyncio: known == KnownFunction::PytestAsyncioFixture,
         autouse,
+        scope,
     })
 }
 
@@ -3319,6 +3407,7 @@ struct FixtureApplication<'ast> {
     /// whether the decorator is pytest-asyncio's
     for_asyncio: bool,
     autouse: Autouse,
+    scope: DeclaredScope,
 }
 
 /// Recognizes the fixture decorator called on a function in the value of an assignment, as
@@ -3361,6 +3450,7 @@ fn fixture_application<'db, 'ast>(
             function,
             for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
             autouse: fixture_autouse(&marker.arguments, 0, &|_| None),
+            scope: fixture_scope(db, &marker.arguments, 0, &|_| None),
         });
     }
 
@@ -3371,6 +3461,7 @@ fn fixture_application<'db, 'ast>(
         function,
         for_asyncio: decorator == KnownFunction::PytestAsyncioFixture,
         autouse: fixture_autouse(&call.arguments, 1, &|_| None),
+        scope: fixture_scope(db, &call.arguments, 1, &|_| None),
     })
 }
 
@@ -3856,6 +3947,37 @@ fn fixture_autouse<'db>(
         Some(false) => Autouse::No,
         None => Autouse::Unknown,
     }
+}
+
+/// classifies the `scope` argument of a call of a fixture decorator that passes `function_arguments`
+/// positional arguments, as [`fixture_autouse`] reads `autouse`. a scope is known only where the
+/// argument's type is one string literal pytest takes for a scope: a callable decides the scope as
+/// pytest registers the fixture
+fn fixture_scope<'db>(
+    db: &'db dyn Db,
+    arguments: &ast::Arguments,
+    function_arguments: usize,
+    expression_type: &impl Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> DeclaredScope {
+    if arguments.args.len() > function_arguments
+        || arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+    {
+        return DeclaredScope::Unknown;
+    }
+    let Some(keyword) = arguments.find_keyword("scope") else {
+        return DeclaredScope::Known(FixtureScope::Function);
+    };
+    let scope = match &keyword.value {
+        ast::Expr::StringLiteral(literal) => FixtureScope::from_user(literal.value.to_str()),
+        value => expression_type(value)
+            .and_then(Type::as_string_literal)
+            .and_then(|literal| FixtureScope::from_user(literal.value(db))),
+    };
+    scope.map_or(DeclaredScope::Unknown, DeclaredScope::Known)
 }
 
 /// Classifies the `name` argument to a fixture decorator.

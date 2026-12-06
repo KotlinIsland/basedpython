@@ -93,7 +93,7 @@ use crate::types::diagnostic::{
     INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
     INVALID_TYPE_VARIABLE_CONSTRAINTS, INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION,
     MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
-    MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE,
+    MISSING_ATTRIBUTE, MISSING_REQUEST_PARAM, MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE,
     NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST,
     NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
@@ -17279,6 +17279,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let request_param = if attr.as_str() == "param"
             && let ast::Expr::Name(receiver) = value.as_ref()
         {
+            if self.context.should_check_file()
+                && let Some(function) = pytest::missing_request_param(
+                    db,
+                    env,
+                    self.scope(),
+                    attribute,
+                    receiver,
+                    value_type,
+                )
+                && let Some(builder) = self.context.report_lint(&MISSING_REQUEST_PARAM, attribute)
+            {
+                self.report_missing_request_param(builder, function);
+            }
             pytest::request_param_type(db, env, self.program_file(), receiver, value_type)
         } else {
             None

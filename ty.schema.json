@@ -1018,6 +1018,16 @@
             }
           ]
         },
+        "cyclic-fixture-dependency": {
+          "title": "detects pytest fixtures that request each other in a cycle",
+          "description": "## What it does\nChecks for pytest fixtures that request each other in a cycle, and for a fixture that\nrequests its own name with no fixture of that name further out for it to override.\n\nA fixture that requests its own name is given the fixture of that name it overrides: one\nin a `conftest.py` further out, or a plugin's. That is not a cycle. pytest counts the\nfixtures of a name that are being set up already, so a request of a name whose every\nfixture is being set up already is refused, however the fixtures in between are reached.\n\nRequests are looked up as pytest looks them up for every test that may use the fixture.\npytest blames the request that leads back to the first fixture of the cycle a test asks\nfor, which depends on the test, so every request on the cycle is reported. A request that\nleads into a cycle from outside it is not. A request that something other than a fixture\nmay supply, such as a `parametrize` mark or a `pytest_generate_tests` hook, a plugin's\nfixture, and a fixture whose parameters are not known are never taken to be part of one.\nThere is no fixture of a name further out only where a request of the name would be\nreported as `unknown-fixture`: a plugin that a `conftest.py` registers as pytest runs, or\none that cannot be read, may provide one.\n\nA fixture no test uses is checked too, as a function nothing calls is: it fails whenever a\ntest comes to use it.\n\n## Why is this bad?\nNone of the fixtures can be set up. pytest fails every test that uses one of them with a\n\"recursive dependency\" error as it sets the test up.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef ping(pong): ...  # error: [cyclic-fixture-dependency]\n\n@pytest.fixture\ndef pong(ping): ...  # error: [cyclic-fixture-dependency]\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "cyclic-type-alias-definition": {
           "title": "detects cyclic type alias definitions",
           "description": "## What it does\n\nChecks for circular type alias definitions.\n\n## Why is it bad?\n\nRecursive aliases are valid when recursive references occur inside another type, such as\n`list[Tree]`. An alias cannot expand directly to itself or include itself as a union member. This\napplies to implicit type aliases, aliases annotated with `TypeAlias`, `type` statements, and aliases\ncreated with `TypeAliasType`.\n\n## Examples\n\n```toml\n[environment]\npython-version = \"3.12\"\n```\n\n```python\nfrom typing import TypeAlias, TypeAliasType, Union\n\ntype Itself = Itself  # error\n\ntype A = B  # error\ntype B = A  # error\n\ntype IntOr = int | IntOr  # error\n\nCycle = TypeAliasType(\"Cycle\", \"Cycle\")  # error\n\nLegacyCycle: TypeAlias = \"int | LegacyCycle\"  # error\n\nImplicitCycle = Union[int, \"ImplicitCycle\"]  # error\nvalue: ImplicitCycle\n\ntype Tree = int | list[Tree]  # valid recursive alias\n```",
@@ -1191,6 +1201,16 @@
         "final-without-value": {
           "title": "detects `Final` declarations without a value",
           "description": "## What it does\n\nChecks for `Final` symbols that are declared without a value and are never assigned a value in their\nscope.\n\n## Why is this bad?\n\nA `Final` symbol must be initialized with a value at the time of declaration or in a subsequent\nassignment. At module or function scope, the assignment must occur in the same scope. In a class\nbody, the assignment may occur in `__init__`. Protocol members are declarations of an interface and\ndo not require a value. `Final` declarations in stub files can also omit the value.\n\n## Examples\n\n```python\nfrom typing import Final\n\n# `Final` symbol without a value\nMY_CONSTANT: Final[int]  # error\n\n# OK: `Final` symbol with a value\nINITIALIZED_CONSTANT: Final[int] = 1\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
+        "fixture-scope-mismatch": {
+          "title": "detects a pytest fixture requesting a fixture of a narrower scope",
+          "description": "## What it does\nChecks for a pytest fixture that requests a fixture of a narrower scope than its own, such\nas a `session` fixture requesting a `function` one. The request is looked up as pytest\nlooks it up for every test that may use the fixture, so a fixture that overrides the one\nthe declaration sees counts for the tests that see the override, and every fixture the\nrequest may resolve to has to be narrower.\n\nA scope is read only where it is written as one string literal, or as a value whose type\nis one. A scope a callable decides is not known until pytest registers the fixture. A\nfixture that a `parametrize` mark passes a parameter indirectly is set up with the mark's\nscope instead, which may be narrower, and is not checked, and neither is a fixture of a\nmodule that is neither a test module nor a `conftest.py`, whose tests may be anywhere.\n\nA fixture no test uses is checked too, as a function nothing calls is: it fails whenever a\ntest comes to use it.\n\n## Why is this bad?\nA fixture is set up once for its whole scope, so it cannot use a value that pytest makes\nafresh for a narrower one. pytest fails every test that uses the fixture with a\n`ScopeMismatch` as it sets the fixture up.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef user() -> str:\n    return \"alice\"\n\n@pytest.fixture(scope=\"session\")\ndef database(user: str) -> None:  # error: [fixture-scope-mismatch]\n    ...\n```",
           "default": "error",
           "oneOf": [
             {
@@ -2401,6 +2421,16 @@
         "missing-override-decorator": {
           "title": "detects methods that override a superclass member without an `@override` annotation",
           "description": "## What it does\n\nChecks for methods that override a method or attribute in a superclass but are not decorated with\n`@override`.\n\nThis rule is disabled by default. Enable it to opt in to strict `@override` enforcement for a\nproject.\n\n## Exemptions\n\nOverriding `__init__`, `__new__`, `__init_subclass__`, or `__post_init__` does not require\n`@override`, even if the method is explicitly declared by a superclass.\n\n## Why is this bad?\n\nWithout an `@override` annotation, refactors can silently change whether a method is an override.\nRequiring `@override` on every override lets ty report when an intended override stops overriding\nanything, and when a method unexpectedly starts overriding a superclass member.\n\n## Example\n\n```toml\n[environment]\npython-version = \"3.12\"\n```\n\n```python\nfrom typing import override\n\n\nclass Parent:\n    def method(self) -> int:\n        return 1\n\n\nclass Child(Parent):\n    # when the rule is enabled\n    def method(self) -> int:  # error\n        return 2\n\n\nclass ExplicitChild(Parent):\n    @override\n    def method(self) -> int:  # fine\n        return 2\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
+        "missing-request-param": {
+          "title": "detects `request.param` read where pytest passes no parameter",
+          "description": "## What it does\nChecks for `request.param` read off the `request` pytest gives a test, or a fixture that\npytest never passes a parameter: one that declares no `params`, and that no `parametrize`\nmark of any test passes a parameter with `indirect`.\n\nA fixture is checked only where every test of the project that may parametrize it is read,\nas for the type of `request.param`, so a fixture of a module that is neither a test module\nnor a `conftest.py`, whose tests may be anywhere, is not. A read is reported only where it\ncertainly fails the test: it runs whenever the function runs on past what comes before it,\noutside any `try` and any `with`, which a check such as `hasattr(request, \"param\")` would\nhave it be in, and pytest may neither skip the test nor expect it to fail, as a `skip`,\n`skipif` or `xfail` mark has it do. A fixture is reported only where no test that may use\nit may be skipped or expected to fail.\n\n## Why is this bad?\npytest sets `request.param` only for a fixture it passes a parameter. The read raises\n`AttributeError: 'SubRequest' object has no attribute 'param'`, which fails every test\nthat uses the fixture as pytest sets it up.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef number(request) -> int:\n    return request.param  # error: [missing-request-param]\n```",
           "default": "error",
           "oneOf": [
             {

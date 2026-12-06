@@ -1103,7 +1103,8 @@ request for that name:
 import pytest
 
 @pytest.fixture
-def own(own) -> int:  # error: [unknown-fixture] "No fixture named `own` is defined"
+# error: [cyclic-fixture-dependency] "Fixture `own` requests itself, with no fixture of that name further out for it to override"
+def own(own) -> int:
     return 1
 
 class TestShadow:
@@ -1137,6 +1138,672 @@ class TestDecorated:
     @pytest.mark.parametrize("value", [1])
     def test_decorated(self, value):
         pass
+```
+
+## A fixture requests only fixtures of its own scope or a wider one
+
+pytest fails every test that uses a fixture which requests a fixture of a narrower scope, with a
+`ScopeMismatch`. The request is reported at the parameter, naming each fixture it resolves to for
+the tests that may use the fixture: here a test of `indirect/test_indirect.py`, which may look any
+fixture up through `request`, is given that module's `per_test`. A fixture of the same scope or a
+wider one, and `request`, may be requested from any scope:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: Any = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: Any = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def per_test() -> int:
+    return 1
+
+@pytest.fixture(scope="module")
+def per_module() -> int:
+    return 1
+
+@pytest.fixture(scope="session")
+# snapshot: fixture-scope-mismatch
+def shared(per_test) -> int:
+    return per_test
+
+@pytest.fixture(scope="session")
+# error: [fixture-scope-mismatch] "`session`-scoped fixture `shared_path` requests `tmp_path`, a `function`-scoped fixture"
+def shared_path(tmp_path) -> bytes:
+    return tmp_path
+
+@pytest.fixture(scope="class")
+def per_class(per_module) -> int:  # ok
+    return per_module
+
+@pytest.fixture(scope="session")
+def shared_request(request) -> int:  # ok
+    return 1
+```
+
+```snapshot
+error[fixture-scope-mismatch]: `session`-scoped fixture `shared` requests `per_test`, a `function`-scoped fixture
+  --> src/conftest.py:13:12
+   |
+13 | def shared(per_test) -> int:
+   |            ^^^^^^^^
+   |
+  ::: src/conftest.py:4:5
+   |
+ 4 | def per_test() -> int:
+   |     -------- `per_test` is defined here with scope `function`
+   |
+  ::: src/indirect/test_indirect.py:4:5
+   |
+ 4 | def per_test() -> int:
+   |     -------- `per_test` is defined here with scope `function`
+info: pytest fails every test that uses the fixture with a `ScopeMismatch`: a fixture can only request fixtures of its own scope or a wider one
+```
+
+`test_scopes.py`:
+
+```py
+def test_shared(shared, shared_path, per_class, shared_request) -> None: ...
+```
+
+A scope is read where its type is a single scope name. A scope pytest asks a callable for, or one
+whose type is a wider `str`, is not known until pytest runs, and leaves the requests unreported:
+
+`dynamic/conftest.py`:
+
+```py
+from typing import Final
+
+import pytest
+
+SCOPE: Final = "session"
+
+def pick() -> str:
+    return "session"
+
+@pytest.fixture
+def per_test() -> int:
+    return 1
+
+@pytest.fixture(scope=SCOPE)
+def through_final(per_test) -> int:  # error: [fixture-scope-mismatch]
+    return per_test
+
+@pytest.fixture(scope=pick())
+def through_call(per_test) -> int:  # ok
+    return per_test
+
+@pytest.fixture(scope=lambda fixture_name, config: "session")
+def through_callable(per_test) -> int:  # ok
+    return per_test
+```
+
+`dynamic/test_dynamic.py`:
+
+```py
+def test_dynamic(through_final, through_call, through_callable) -> None: ...
+```
+
+A request is resolved as pytest resolves it for the tests that may use the fixture, so an override
+in a `conftest.py` further in decides the scope the request meets. A request that meets a narrower
+fixture for some of those tests and not for others is not reported, and neither is one whose
+override in a `conftest.py` widens a plugin's fixture:
+
+`layers/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(scope="session")
+def database() -> str:
+    return "shared"
+
+@pytest.fixture(scope="session")
+def asks_database(database) -> str:  # ok
+    return database
+
+@pytest.fixture(scope="session")
+def tmp_path() -> str:
+    return "shared"
+
+@pytest.fixture(scope="session")
+def asks_tmp_path(tmp_path) -> str:  # ok
+    return tmp_path
+```
+
+`layers/test_layers.py`:
+
+```py
+def test_layers(asks_database, asks_tmp_path) -> None: ...
+```
+
+`layers/strict/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def database() -> str:
+    return "per test"
+
+@pytest.fixture(scope="session")
+# error: [fixture-scope-mismatch] "`session`-scoped fixture `migrated` requests `database`, a `function`-scoped fixture"
+def migrated(database) -> str:
+    return database
+```
+
+`layers/strict/test_strict.py`:
+
+```py
+def test_strict(migrated, asks_database) -> None: ...
+```
+
+A `parametrize` mark that passes the requesting fixture a parameter indirectly may give it the
+narrower scope it declares with `scope`, so a fixture any test passes a parameter that way is not
+reported:
+
+`indirect/test_indirect.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def per_test() -> int:
+    return 1
+
+@pytest.fixture(scope="session")
+def configured(request, per_test) -> int:  # ok
+    return request.param + per_test
+
+@pytest.mark.parametrize("configured", [1], indirect=True, scope="function")
+def test_configured(configured) -> None: ...
+```
+
+## Fixtures that request each other in a cycle
+
+pytest fails every test that uses a fixture whose requests lead back to it with a recursive
+dependency error. pytest blames the request that closes the cycle as the test entered it, which
+differs from test to test, so every request on the cycle is reported. A fixture that only leads into
+a cycle is not:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: Any = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: Any = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_cycle.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# snapshot: cyclic-fixture-dependency
+def ping(pong) -> int:
+    return 1
+
+@pytest.fixture
+def pong(ping) -> int:  # error: [cyclic-fixture-dependency] "Fixture `pong` requests `ping`, which requests `pong` in turn"
+    return 2
+
+@pytest.fixture
+def first(second) -> int:  # error: [cyclic-fixture-dependency] "Fixture `first` requests `second`, which leads back to `first`"
+    return 1
+
+@pytest.fixture
+def second(third) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def third(first) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def leads_in(ping) -> int:  # ok
+    return 1
+
+def test_cycle(ping, first, leads_in) -> None: ...
+```
+
+```snapshot
+error[cyclic-fixture-dependency]: Fixture `ping` requests `pong`, which requests `ping` in turn
+ --> src/test_cycle.py:5:10
+  |
+5 | def ping(pong) -> int:
+  |          ^^^^
+info: pytest fails every test that uses the fixture with a recursive dependency error
+```
+
+A long cycle is shown by its ends:
+
+`test_long_cycle.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# snapshot: cyclic-fixture-dependency
+def link0(link1) -> int:
+    return 1
+
+@pytest.fixture
+def link1(link2) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link2(link3) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link3(link4) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link4(link5) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link5(link6) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link6(link7) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link7(link8) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+@pytest.fixture
+def link8(link0) -> int:  # error: [cyclic-fixture-dependency]
+    return 1
+
+def test_long_cycle(link0) -> None: ...
+```
+
+```snapshot
+error[cyclic-fixture-dependency]: Fixture `link0` requests `link1`, which leads back to `link0`
+ --> src/test_long_cycle.py:5:11
+  |
+5 | def link0(link1) -> int:
+  |           ^^^^^
+info: the requests run `link0` -> `link1` -> `link2` -> ... 4 more ... -> `link7` -> `link8` -> `link0`
+info: pytest fails every test that uses the fixture with a recursive dependency error
+```
+
+A fixture that requests its own name is handed the fixture of that name further out, which it
+overrides. Only with none further out is the request a cycle:
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+```
+
+`test_own_name.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value(value) -> int:  # ok
+    return value + 1
+
+@pytest.fixture
+# error: [cyclic-fixture-dependency] "Fixture `selfish` requests itself, with no fixture of that name further out for it to override"
+def selfish(selfish) -> int:
+    return 1
+
+def test_own_name(value, selfish) -> None: ...
+```
+
+A name a `parametrize` mark passes directly sets up no fixture of that name, so a fixture of that
+name requesting itself never runs for that test:
+
+`test_parametrized_own_name.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def passed(passed) -> int:  # ok
+    return passed
+
+@pytest.mark.parametrize("passed", [1])
+def test_passed(passed) -> None: ...
+```
+
+A conftest fixture that overrides a plugin's fixture of its name may request it too:
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`plugin/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path(tmp_path) -> bytes:  # ok
+    return tmp_path
+```
+
+`plugin/test_plugin.py`:
+
+```py
+def test_plugin(tmp_path) -> None: ...
+```
+
+A conftest fixture's requests resolve against each test that uses it, so a request is a cycle only
+where it is one for every module whose tests may use the fixture. Here `config` meets the `app` of
+`test_app.py` in a cycle, and the `app` of `test_other.py` without one, so only `app`'s request is
+reported:
+
+`layers/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def config(app) -> str:  # ok
+    return "config"
+```
+
+`layers/test_app.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def app(config) -> str:  # error: [cyclic-fixture-dependency] "Fixture `app` requests `config`, which requests `app` in turn"
+    return "app"
+
+def test_app(app) -> None: ...
+```
+
+`layers/test_other.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def app() -> str:
+    return "app"
+
+def test_config(config) -> None: ...
+```
+
+## A plugin registered as pytest runs may provide fixtures
+
+pytest reads the fixtures of a plugin a `conftest.py` registers with the plugin manager as it is
+registered, so a fixture that plugin's class declares may be found for a request, or be overridden
+by a fixture of its name. Where it stands among the other plugins is not known, so a request of such
+a name is neither an unknown fixture nor a cycle. A name the registered plugin does not provide is
+looked up as before:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    pluginmanager: PytestPluginManager
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`registered_plugin.py`:
+
+```py
+import pytest
+
+class Plugin:
+    @pytest.fixture
+    def registered(self) -> int:
+        return 1
+```
+
+`conftest.py`:
+
+```py
+import registered_plugin
+
+def pytest_configure(config):
+    config.pluginmanager.register(registered_plugin.Plugin())
+```
+
+`test_registered.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def registered(registered) -> int:  # ok
+    return registered + 1
+
+def test_registered(registered) -> None: ...
+def test_missing(missing) -> None: ...  # error: [unknown-fixture]
 ```
 
 ## The receiver of a fixture method is not a request
@@ -11319,6 +11986,212 @@ import pytest
 
 @pytest.mark.parametrize("other", [1], indirect=True)
 def test_sub(other) -> None: ...
+```
+
+## `request.param` of a fixture pytest passes no parameter
+
+pytest sets `request.param` only for a fixture it passes a parameter, through its `params` or a
+`parametrize` mark that passes it indirectly. A fixture with neither fails every test that uses it
+with an `AttributeError` where it reads `request.param`, and so does a test, which pytest never
+passes a parameter:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: Any = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: Any = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`test_missing.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number(request) -> int:
+    # snapshot: missing-request-param
+    return request.param
+
+def test_number(number) -> None: ...
+def test_reads(request) -> None:
+    request.param  # error: [missing-request-param] "`request.param` is read, but pytest passes test `test_reads` no parameter"
+```
+
+```snapshot
+error[missing-request-param]: `request.param` is read, but pytest passes fixture `number` no parameter
+ --> src/test_missing.py:6:12
+  |
+6 |     return request.param
+  |            ^^^^^^^^^^^^^
+info: it declares no `params`, and no `parametrize` mark passes it one with `indirect`
+info: pytest fails every test that uses it with `AttributeError: 'SubRequest' object has no attribute 'param'`
+```
+
+A fixture with `params`, even empty ones, which have pytest skip the test, or one that any mark
+passes a parameter indirectly, is not reported. A mark passes the parameter only to the tests it
+marks, but a fixture is checked as a whole:
+
+`test_passed.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1])
+def declared(request) -> int:
+    return request.param  # ok
+
+@pytest.fixture(params=[])
+def empty(request) -> int:
+    return request.param  # ok
+
+@pytest.fixture
+def indirect(request) -> int:
+    return request.param  # ok
+
+def test_declared(declared, empty) -> None: ...
+@pytest.mark.parametrize("indirect", [1], indirect=True)
+def test_indirect(indirect) -> None: ...
+def test_unparametrized(indirect) -> None: ...
+```
+
+A read is reported only where it certainly runs: one a condition or a `try` guards is not, nor one
+under a `with`, whose context manager may swallow the error:
+
+`test_guarded.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def guarded(request) -> int:
+    if hasattr(request, "param"):
+        return request.param  # ok
+    return 0
+
+@pytest.fixture
+def caught(request) -> int:
+    try:
+        return request.param  # ok
+    except AttributeError:
+        return 0
+
+def test_guarded(guarded, caught) -> None: ...
+```
+
+Nor is a read in a test pytest may skip, or in a fixture only such tests use, as the test is skipped
+before the read runs:
+
+`test_skipped.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def needs_param(request) -> int:
+    return request.param  # ok
+
+@pytest.mark.skip(reason="later")
+def test_skip(needs_param) -> None: ...
+@pytest.mark.skipif(True, reason="later")
+def test_skipif(request) -> None:
+    request.param  # ok
+```
+
+A fixture of a `conftest.py` is checked against the tests of every module below it, so a mark in a
+test module may pass it its parameter:
+
+`layers/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def mode(request) -> str:
+    return request.param  # ok
+
+@pytest.fixture
+def level(request) -> int:
+    return request.param  # error: [missing-request-param]
+```
+
+`layers/test_layers.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("mode", ["fast"], indirect=True)
+def test_mode(mode, level) -> None: ...
 ```
 
 ## A parametrized name is one the test uses
@@ -22026,9 +22899,9 @@ def test_use(test_data) -> None:  # no diagnostic
 ### A binding of a fixture that requests it
 
 A binding that holds a fixture object may be a fixture of its own name, even when the fixture it
-holds requests it, which pytest reports at runtime as a recursive dependency. Its type depends on
-the fixture's, which depends on the fixture's body, where the request is looked up. The test module
-comes first, so that it is checked first and asks for the binding from inside that body:
+holds requests it, which pytest refuses as a recursive dependency, reported at the request. Its type
+depends on the fixture's, which depends on the fixture's body, where the request is looked up. The
+test module comes first, so that it is checked first and asks for the binding from inside that body:
 
 ```toml
 [environment]
@@ -22088,7 +22961,7 @@ def test_alias(alias, requests_alias) -> None:  # no diagnostic
 import pytest
 
 @pytest.fixture
-def requests_alias(alias):
+def requests_alias(alias):  # error: [cyclic-fixture-dependency]
     return alias
 
 alias = requests_alias

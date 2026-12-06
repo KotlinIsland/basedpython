@@ -236,6 +236,9 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_PARAMETRIZE);
     registry.register_lint(&MARKED_FIXTURE);
     registry.register_lint(&UNKNOWN_MARK);
+    registry.register_lint(&FIXTURE_SCOPE_MISMATCH);
+    registry.register_lint(&CYCLIC_FIXTURE_DEPENDENCY);
+    registry.register_lint(&MISSING_REQUEST_PARAM);
     registry.register_lint(&UNANNOTATED_MODEL_FIELD);
     registry.register_lint(&ESCAPING_LOCAL);
     registry.register_lint(&UNDECLARED_RAISE);
@@ -2463,6 +2466,132 @@ declare_lint! {
     pub(crate) static UNKNOWN_MARK = {
         summary: "detects a pytest mark pytest refuses by its name",
         status: LintStatus::stable("0.0.4"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a pytest fixture that requests a fixture of a narrower scope than its own, such
+    /// as a `session` fixture requesting a `function` one. The request is looked up as pytest
+    /// looks it up for every test that may use the fixture, so a fixture that overrides the one
+    /// the declaration sees counts for the tests that see the override, and every fixture the
+    /// request may resolve to has to be narrower.
+    ///
+    /// A scope is read only where it is written as one string literal, or as a value whose type
+    /// is one. A scope a callable decides is not known until pytest registers the fixture. A
+    /// fixture that a `parametrize` mark passes a parameter indirectly is set up with the mark's
+    /// scope instead, which may be narrower, and is not checked, and neither is a fixture of a
+    /// module that is neither a test module nor a `conftest.py`, whose tests may be anywhere.
+    ///
+    /// A fixture no test uses is checked too, as a function nothing calls is: it fails whenever a
+    /// test comes to use it.
+    ///
+    /// ## Why is this bad?
+    /// A fixture is set up once for its whole scope, so it cannot use a value that pytest makes
+    /// afresh for a narrower one. pytest fails every test that uses the fixture with a
+    /// `ScopeMismatch` as it sets the fixture up.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.fixture
+    /// def user() -> str:
+    ///     return "alice"
+    ///
+    /// @pytest.fixture(scope="session")
+    /// def database(user: str) -> None:  # error: [fixture-scope-mismatch]
+    ///     ...
+    /// ```
+    pub(crate) static FIXTURE_SCOPE_MISMATCH = {
+        summary: "detects a pytest fixture requesting a fixture of a narrower scope",
+        status: LintStatus::stable("0.0.6"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for pytest fixtures that request each other in a cycle, and for a fixture that
+    /// requests its own name with no fixture of that name further out for it to override.
+    ///
+    /// A fixture that requests its own name is given the fixture of that name it overrides: one
+    /// in a `conftest.py` further out, or a plugin's. That is not a cycle. pytest counts the
+    /// fixtures of a name that are being set up already, so a request of a name whose every
+    /// fixture is being set up already is refused, however the fixtures in between are reached.
+    ///
+    /// Requests are looked up as pytest looks them up for every test that may use the fixture.
+    /// pytest blames the request that leads back to the first fixture of the cycle a test asks
+    /// for, which depends on the test, so every request on the cycle is reported. A request that
+    /// leads into a cycle from outside it is not. A request that something other than a fixture
+    /// may supply, such as a `parametrize` mark or a `pytest_generate_tests` hook, a plugin's
+    /// fixture, and a fixture whose parameters are not known are never taken to be part of one.
+    /// There is no fixture of a name further out only where a request of the name would be
+    /// reported as `unknown-fixture`: a plugin that a `conftest.py` registers as pytest runs, or
+    /// one that cannot be read, may provide one.
+    ///
+    /// A fixture no test uses is checked too, as a function nothing calls is: it fails whenever a
+    /// test comes to use it.
+    ///
+    /// ## Why is this bad?
+    /// None of the fixtures can be set up. pytest fails every test that uses one of them with a
+    /// "recursive dependency" error as it sets the test up.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.fixture
+    /// def ping(pong): ...  # error: [cyclic-fixture-dependency]
+    ///
+    /// @pytest.fixture
+    /// def pong(ping): ...  # error: [cyclic-fixture-dependency]
+    /// ```
+    pub(crate) static CYCLIC_FIXTURE_DEPENDENCY = {
+        summary: "detects pytest fixtures that request each other in a cycle",
+        status: LintStatus::stable("0.0.6"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for `request.param` read off the `request` pytest gives a test, or a fixture that
+    /// pytest never passes a parameter: one that declares no `params`, and that no `parametrize`
+    /// mark of any test passes a parameter with `indirect`.
+    ///
+    /// A fixture is checked only where every test of the project that may parametrize it is read,
+    /// as for the type of `request.param`, so a fixture of a module that is neither a test module
+    /// nor a `conftest.py`, whose tests may be anywhere, is not. A read is reported only where it
+    /// certainly fails the test: it runs whenever the function runs on past what comes before it,
+    /// outside any `try` and any `with`, which a check such as `hasattr(request, "param")` would
+    /// have it be in, and pytest may neither skip the test nor expect it to fail, as a `skip`,
+    /// `skipif` or `xfail` mark has it do. A fixture is reported only where no test that may use
+    /// it may be skipped or expected to fail.
+    ///
+    /// ## Why is this bad?
+    /// pytest sets `request.param` only for a fixture it passes a parameter. The read raises
+    /// `AttributeError: 'SubRequest' object has no attribute 'param'`, which fails every test
+    /// that uses the fixture as pytest sets it up.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.fixture
+    /// def number(request) -> int:
+    ///     return request.param  # error: [missing-request-param]
+    /// ```
+    pub(crate) static MISSING_REQUEST_PARAM = {
+        summary: "detects `request.param` read where pytest passes no parameter",
+        status: LintStatus::stable("0.0.6"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

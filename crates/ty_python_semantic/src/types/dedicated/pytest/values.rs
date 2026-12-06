@@ -158,7 +158,7 @@ pub(super) struct NodeMarks<'db> {
 ///
 /// reading the nodes infers the bindings of the modules that collect the test, a star import's
 /// among them, which may be a fixture whose type is recovered from a body that reads
-/// `request.param` (see [`request_param_values`]). the fixpoint starts from a test with no nodes,
+/// `request.param` (see [`request_params`]). the fixpoint starts from a test with no nodes,
 /// whose names are left to its fixtures
 #[salsa::tracked(
     returns(deref),
@@ -546,6 +546,10 @@ fn test_direct_values<'db>(
 /// what pytest may pass the fixture `fixture` declares as `request.param`, `None` where that is not
 /// all read (see the module docs)
 ///
+/// what is read says too whether pytest passes the fixture a parameter at all: whether it declares
+/// `params`, and whether a `parametrize` mark of a test passes it one indirectly, which also has
+/// pytest set it up with the mark's scope
+///
 /// pytest registers a fixture under the name of each binding that holds it, so the names it may be
 /// passed under are its own and those the modules that import its module bind it to. the modules
 /// read are those of the project that may pass one of those names indirectly, or may declare or bind
@@ -557,14 +561,14 @@ fn test_direct_values<'db>(
 /// reads, and the modules read here may hold the fixture through a star import, which infers it.
 /// the fixpoint starts from a `request.param` that is not read
 #[salsa::tracked(
-    returns(as_deref),
+    returns(as_ref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn request_param_values<'db>(
+pub(super) fn request_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
-) -> Option<Box<[PassedValue<'db>]>> {
+) -> Option<RequestParams<'db>> {
     let file = fixture.program_file(db);
     let program = file.program(db);
     // a plugin's fixture serves the tests of any project that installs it
@@ -580,7 +584,10 @@ pub(super) fn request_param_values<'db>(
     let own_name = declaration.certain_name(binding_name)?;
     let names = fixture_names(db, program, fixture, binding_name, own_name)?;
     let mut values: FxIndexSet<PassedValue<'db>> = FxIndexSet::default();
-    match fixture_params(db, fixture)? {
+    let params = fixture_params(db, fixture)?;
+    let declared = matches!(params, DeclaredParams::Values(_));
+    let mut indirect = false;
+    match params {
         DeclaredParams::Values(params) => values.extend(params),
         // a fixture asking for the one it overrides is handed what that one's `params` pass
         DeclaredParams::None
@@ -674,13 +681,47 @@ pub(super) fn request_param_values<'db>(
                 for passed in marks.marks.iter().flat_map(|mark| &mark.names) {
                     // a mark whose `indirect` or values are not read may pass the name anything
                     if found_as.contains(&&passed.name) && passed.indirect? {
+                        indirect = true;
                         values.extend(passed.values.as_deref()?.iter().copied());
                     }
                 }
             }
         }
     }
-    (!values.is_empty()).then(|| values.into_iter().collect())
+    Some(RequestParams {
+        declared,
+        indirect,
+        values: values.into_iter().collect(),
+    })
+}
+
+/// what pytest passes a fixture as `request.param` (see [`request_params`])
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct RequestParams<'db> {
+    /// whether the fixture declares `params`
+    declared: bool,
+    /// whether a `parametrize` mark of a test passes it a parameter indirectly
+    indirect: bool,
+    /// every value pytest may pass it
+    values: Box<[PassedValue<'db>]>,
+}
+
+impl<'db> RequestParams<'db> {
+    /// every value pytest may pass the fixture, `None` where it passes none
+    pub(super) fn values(&self) -> Option<&[PassedValue<'db>]> {
+        (!self.values.is_empty()).then_some(&*self.values)
+    }
+
+    /// whether pytest never passes the fixture a parameter: it declares no `params`, and no
+    /// `parametrize` mark passes it one indirectly
+    pub(super) fn is_never_passed(&self) -> bool {
+        !self.declared && !self.indirect
+    }
+
+    /// whether a `parametrize` mark of a test passes the fixture a parameter indirectly
+    pub(super) fn is_passed_indirectly(&self) -> bool {
+        self.indirect
+    }
 }
 
 /// the names pytest may find the fixture `fixture` declares under: the name its declaration gives

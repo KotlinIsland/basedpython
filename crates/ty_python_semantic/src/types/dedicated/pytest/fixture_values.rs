@@ -25,21 +25,25 @@ use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast};
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::definition::Definition;
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::semantic_index;
 
 use super::chains::may_ask_for;
 use super::closure::fixture_closure;
 use super::fixtures::fixture_declaration;
-use super::nodes::{NodeTests, fixture_may_be_used, fixture_nodes, module_collection, test_nodes};
+use super::nodes::{
+    NodeTests, fixture_may_be_used, fixture_nodes, may_be_skipped, module_collection, test_nodes,
+};
 use super::values::{ParamsDeclaration, direct_values, params_declaration};
 use super::{
     FixtureLookup, FixtureResolution, UnknownFixture, literal_requests, lookup_fixture,
-    marks_may_be_unread, may_be_xfailed, missing_under, parametrized_names, passed_type,
-    resolution_of, values,
+    marks_may_be_unread, may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names,
+    passed_type, resolution_of, values,
 };
 use crate::Db;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::infer::infer_definition_types;
 use crate::types::{FunctionType, ProgramEnvironment, Type};
 
 /// what pytest gives a call of `FixtureRequest.getfixturevalue` that names a fixture with a string
@@ -83,7 +87,7 @@ pub(in crate::types) fn fixture_value_request<'db>(
     });
     let unknown = value
         .failure
-        .filter(|_| fails_where_called(db, function, scope, call));
+        .filter(|_| fails_where_evaluated(db, function, scope, call.range()));
     Some(FixtureValueRequest {
         range,
         name,
@@ -222,13 +226,15 @@ pub(super) fn named_value<'db>(
     NamedValue { ty, failure }
 }
 
-/// whether a failure of `call`, made in `scope` on the `request` of `function`, certainly fails
-/// the tests that run it (see the module docs)
-fn fails_where_called<'db>(
+/// whether an exception the expression at `expression`, evaluated in `scope` on the `request` of
+/// `function`, raises certainly fails the tests that run it: it is evaluated whenever the function
+/// runs on past what comes before it, outside any `try` and any `with`, and pytest may neither skip
+/// the test nor expect it to fail (see the module docs)
+pub(super) fn fails_where_evaluated<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     scope: ScopeId<'db>,
-    call: &ast::ExprCall,
+    expression: TextRange,
 ) -> bool {
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
@@ -239,28 +245,28 @@ fn fails_where_called<'db>(
     let Some(position) = node
         .body
         .iter()
-        .position(|statement| statement.range().contains_range(call.range()))
+        .position(|statement| statement.range().contains_range(expression))
     else {
         return false;
     };
     let statement = &node.body[position];
-    // what comes before may return before the call runs
+    // what comes before may return before the expression is evaluated
     let mut returns = Returns::default();
     for before in &node.body[..position] {
         returns.visit_stmt(before);
     }
-    if returns.found || !runs_unconditionally(statement, call.range()) {
+    if returns.found || !runs_unconditionally(statement, expression) {
         return false;
     }
     !may_be_expected_to_fail(db, function)
 }
 
-/// whether `statement`, a statement of a function's body, evaluates the call at `call` whenever it
-/// runs: an expression, an assignment or a `return`, where the call is no operand a condition
-/// decides on. an `assert` runs nothing under `python -O`
-fn runs_unconditionally(statement: &ast::Stmt, call: TextRange) -> bool {
+/// whether `statement`, a statement of a function's body, evaluates the expression at `target`
+/// whenever it runs: an expression, an assignment or a `return`, where the expression is no operand
+/// a condition decides on. an `assert` runs nothing under `python -O`
+fn runs_unconditionally(statement: &ast::Stmt, target: TextRange) -> bool {
     let mut finder = Unconditional {
-        call,
+        target,
         conditional: false,
         found: None,
     };
@@ -293,12 +299,12 @@ fn runs_unconditionally(statement: &ast::Stmt, call: TextRange) -> bool {
     finder.found == Some(true)
 }
 
-/// finds whether a call is evaluated whenever the expression around it is
+/// finds whether an expression is evaluated whenever the expression around it is
 struct Unconditional {
-    call: TextRange,
+    target: TextRange,
     /// whether what is visited is evaluated only on a condition
     conditional: bool,
-    /// whether the call is evaluated whenever, once it is found
+    /// whether the expression is evaluated whenever, once it is found
     found: Option<bool>,
 }
 
@@ -312,11 +318,11 @@ impl Unconditional {
 
 impl<'ast> Visitor<'ast> for Unconditional {
     fn visit_expr(&mut self, expression: &'ast ast::Expr) {
-        if self.found.is_some() || !expression.range().contains_range(self.call) {
+        if self.found.is_some() || !expression.range().contains_range(self.target) {
             return;
         }
         match expression {
-            ast::Expr::Call(call) if call.range() == self.call => {
+            expression if expression.range() == self.target => {
                 self.found = Some(!self.conditional);
             }
             ast::Expr::BoolOp(bool_op) => {
@@ -369,18 +375,24 @@ impl<'ast> StatementVisitor<'ast> for Returns {
 }
 
 /// whether pytest may expect a test that runs `function`, a test or a fixture, to fail, or may not
-/// run it: an `xfail` mark may apply to it, or its marks are not all read. for a fixture, no test
-/// may use it, or a test of a node that may does
+/// run it: an `xfail` mark may apply to it, pytest may skip it (see [`may_be_skipped`]), or its
+/// marks are not all read. for a fixture, no test may use it, or a test that may use it is one of
+/// those. a `skipif` mark skips on a condition read at runtime, so any skip mark counts
 fn may_be_expected_to_fail<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
     let definition = function.definition(db);
     match function_framework_role(db, function) {
         Some(FunctionFrameworkRole::PytestTest) => {
             test_nodes(db, definition).iter().any(|(node, _)| {
-                may_be_xfailed(db, node, definition) || marks_may_be_unread(db, node, definition)
+                may_be_xfailed(db, node, definition)
+                    || may_be_skipped(db, node, definition)
+                    || marks_may_be_unread(db, node, definition)
             })
         }
         // a fixture no test may use is never set up
         Some(FunctionFrameworkRole::PytestFixture) => {
+            let name = fixture_declaration(db, definition)
+                .as_ref()
+                .and_then(|declaration| declaration.certain_name(function.name(db)).cloned());
             !fixture_may_be_used(db, definition)
                 || fixture_nodes(db, definition).iter().any(|(node, _)| {
                     module_collection(db, node.module)
@@ -388,9 +400,25 @@ fn may_be_expected_to_fail<'db>(db: &'db dyn Db, function: FunctionType<'db>) ->
                         .iter()
                         .filter(|tests| tests.node() == node)
                         .flat_map(NodeTests::tests)
-                        .any(|test| may_be_xfailed(db, node, test))
+                        // whether a test may use the fixture is asked last, as that infers the
+                        // test's decorators
+                        .any(|test| {
+                            (may_be_xfailed(db, node, test) || may_be_skipped(db, node, test))
+                                && test_may_use(db, test, name.as_ref())
+                        })
                 })
         }
         Some(FunctionFrameworkRole::Composable) | None => true,
     }
+}
+
+/// whether the test `test` may use the fixture pytest finds under `name`, which is any where the
+/// name is not known
+fn test_may_use<'db>(db: &'db dyn Db, test: Definition<'db>, name: Option<&Name>) -> bool {
+    let Some(name) = name else {
+        return true;
+    };
+    infer_definition_types(db, test)
+        .function_type(test)
+        .is_none_or(|test| may_use_fixture_name(db, test, name))
 }

@@ -104,7 +104,7 @@ pub(super) struct CollectionNode<'db> {
 }
 
 /// the names a `parametrize` mark of a test may pass to it directly
-#[derive(Debug, Clone, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct DirectNames {
     /// any name
     any: bool,
@@ -3214,7 +3214,11 @@ fn literal_paths<'db>(
 /// pytest gives it that may skip it (see [`test_applied_marks`] and [`super::mark_may_skip`]), or
 /// as importing its module, or a package it is in, may skip the whole module (see
 /// [`module_skips`])
-fn may_be_skipped<'db>(db: &'db dyn Db, node: &CollectionNode<'db>, test: Definition<'db>) -> bool {
+pub(super) fn may_be_skipped<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    test: Definition<'db>,
+) -> bool {
     test_applied_marks(db, node, test).may_skip
         || module_skips(db, node.module)
         || package_skips(db, node.module)

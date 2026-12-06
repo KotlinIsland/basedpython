@@ -17,11 +17,12 @@ use crate::{
         dedicated::{pytest, role::FunctionFrameworkRole},
         diagnostic::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
-            FINAL_ON_NON_METHOD, INEFFECTIVE_PRIVATE, INVALID_ARGUMENT_TYPE, INVALID_FIXTURE_TYPE,
-            INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef,
-            MISSING_ATTRIBUTE, REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD,
-            STATIC_ASSERT_ERROR, TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE,
-            TYPE_ASSERTION_FAILURE, UNKNOWN_FIXTURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
+            FINAL_ON_NON_METHOD, FIXTURE_SCOPE_MISMATCH, INEFFECTIVE_PRIVATE,
+            INVALID_ARGUMENT_TYPE, INVALID_FIXTURE_TYPE, INVALID_PARAMETER_DEFAULT,
+            INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef, MISSING_ATTRIBUTE,
+            REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD, STATIC_ASSERT_ERROR,
+            TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE, TYPE_ASSERTION_FAILURE,
+            UNKNOWN_FIXTURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
             add_type_expression_reference_link, check_runtime_checkable_argument,
             is_invalid_typed_dict_literal, report_bad_argument_to_get_protocol_members,
             report_bad_argument_to_protocol_interface, report_bool_as_int,
@@ -90,7 +91,7 @@ use ty_python_core::{
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::helpers::{MemberVisibility, ReturnGuardForm, is_stub_body, return_guards};
 use ruff_python_ast::{self as ast, find_node::covering_node};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 fn parameters_have_defaults(parameters: &ast::Parameters) -> bool {
     parameters
@@ -1020,6 +1021,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 continue;
             };
 
+            self.check_fixture_request(function, name, range);
+
             if let Some((node, class)) = pytest::missing_under(db, function, name)
                 && !*marks_unread
                     .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
@@ -1070,6 +1073,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 pytest::FixtureResolution::Undetermined => {}
                 pytest::FixtureResolution::Missing => {
+                    // a fixture asking for its own name with nothing of it to override asks for
+                    // itself, which pytest refuses as a recursive dependency rather than a fixture
+                    // it does not find (see `pytest::report_fixture_cycles`)
+                    if pytest::is_own_name(db, function, name)
+                        && pytest::requests_may_be_recursive(db, function)
+                    {
+                        continue;
+                    }
                     // a mark the checker does not read may pass the name
                     if !*marks_unread
                         .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
@@ -1084,6 +1095,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+        }
+    }
+
+    /// checks what pytest refuses of a fixture's request of `name`, made by the parameter at
+    /// `range`, as it sets the fixture up: a fixture of a narrower scope. a request that leads back
+    /// to the fixture is checked once the file is inferred (see `pytest::report_fixture_cycles`)
+    fn check_fixture_request(&self, function: FunctionType<'db>, name: &Name, range: TextRange) {
+        let db = self.db();
+        if let Some(mismatch) = pytest::scope_mismatch(db, function, name)
+            && let Some(builder) = self.context.report_lint(&FIXTURE_SCOPE_MISMATCH, range)
+        {
+            let requesting = mismatch.requesting.as_str();
+            let function_name = function.name(db);
+            let mut diagnostic = match &*mismatch.requested {
+                [(_, first), rest @ ..] if rest.iter().all(|(_, scope)| scope == first) => builder
+                    .into_diagnostic(format_args!(
+                        "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
+                         a `{}`-scoped fixture",
+                        first.as_str(),
+                    )),
+                _ => builder.into_diagnostic(format_args!(
+                    "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
+                     a fixture of a narrower scope",
+                )),
+            };
+            for (fixture, scope) in &mismatch.requested {
+                let fixture_module =
+                    parsed_module(db, fixture.program_file(db).python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(fixture.focus_range(db, &fixture_module)))
+                        .message(format_args!(
+                            "`{name}` is defined here with scope `{}`",
+                            scope.as_str()
+                        )),
+                );
+            }
+            diagnostic.info(
+                "pytest fails every test that uses the fixture with a `ScopeMismatch`: \
+                 a fixture can only request fixtures of its own scope or a wider one",
+            );
         }
     }
 

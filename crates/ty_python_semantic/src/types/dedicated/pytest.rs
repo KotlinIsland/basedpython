@@ -22,6 +22,7 @@ use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::parsed_module;
 use ruff_db::system::SystemPath;
 use ruff_python_ast::name::Name;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{self as ast, HasNodeIndex};
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -34,7 +35,8 @@ use crate::place::known_module_symbol;
 use crate::types::context::{InferContext, LintDiagnosticGuardBuilder};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
-    INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics, UNKNOWN_FIXTURE, UNKNOWN_MARK,
+    CYCLIC_FIXTURE_DEPENDENCY, INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics,
+    UNKNOWN_FIXTURE, UNKNOWN_MARK,
 };
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
@@ -203,6 +205,18 @@ pub(in crate::types) fn is_fixture_request<'db>(
         && !parametrized_names(db, function).may_pass(name)
 }
 
+/// whether `function` is a fixture certainly named `name`, so that a request of `name` it makes
+/// asks for the fixture it overrides
+pub(in crate::types) fn is_own_name<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    fixtures::fixture_declaration(db, function.definition(db))
+        .as_ref()
+        .is_some_and(|declaration| declaration.is_named(function.name(db), name))
+}
+
 /// the fixtures a fixture request resolves to
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(in crate::types) enum FixtureLookup<'db> {
@@ -271,6 +285,58 @@ pub(in crate::types) fn missing_under<'db>(
         .missing_under
         .as_ref()?;
     node_id(db, node)
+}
+
+/// a fixture's request of a fixture of a narrower scope than its own
+pub(in crate::types) struct ScopeMismatch<'db> {
+    /// the scope of the fixture making the request
+    pub(in crate::types) requesting: fixtures::FixtureScope,
+    /// each fixture the request may resolve to, with its scope
+    pub(in crate::types) requested: Box<[(Definition<'db>, fixtures::FixtureScope)]>,
+}
+
+/// the `ScopeMismatch` pytest raises for the request of `name` that `function`, a fixture, makes,
+/// where it raises one whenever it sets `function` up
+///
+/// pytest compares the scope it sets the requesting fixture up with to the scope of the fixture
+/// it gives the request (`SubRequest._check_scope`), and refuses one narrower. it sets a fixture up
+/// with the scope it is declared with, unless a `parametrize` mark of a test passes the fixture a
+/// parameter indirectly, which sets it up with the mark's scope: the one the mark gives, or the
+/// narrowest of the fixtures of the names it passes. a scope is read only where it is written as
+/// one literal, or has the type of one: a callable decides the scope as pytest registers the
+/// fixture. every fixture the request may resolve to (see [`lookup_fixture`]) has to be narrower
+pub(in crate::types) fn scope_mismatch<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Option<ScopeMismatch<'db>> {
+    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
+        return None;
+    }
+    let definition = function.definition(db);
+    let requesting = fixtures::fixture_declaration(db, definition)
+        .as_ref()?
+        .scope()?;
+    let FixtureLookup::Found(found) = lookup_fixture(db, function, name) else {
+        return None;
+    };
+    let mut requested = Vec::new();
+    for (fixture, _) in found {
+        let scope = fixtures::fixture_declaration(db, *fixture)
+            .as_ref()?
+            .scope()?;
+        if scope >= requesting {
+            return None;
+        }
+        requested.push((*fixture, scope));
+    }
+    if requested.is_empty() || values::request_params(db, definition)?.is_passed_indirectly() {
+        return None;
+    }
+    Some(ScopeMismatch {
+        requesting,
+        requested: requested.into_boxed_slice(),
+    })
 }
 
 /// the id pytest spells `node` by, the module's path then the names it finds the classes by, and
@@ -2583,16 +2649,15 @@ pub(in crate::types) fn parametrized_values<'db>(
     )
 }
 
-/// the type of `request.param`, read off `receiver`, of type `receiver_type`, in `file`: the union
-/// of what pytest may pass the fixture as its parameter, where `receiver` is the `request`
-/// parameter pytest gives a fixture and that is all read (see [`values`]). `None` anywhere else
-pub(in crate::types) fn request_param_type<'db>(
+/// the function, a test or a fixture, whose `request` parameter `receiver`, of type
+/// `receiver_type`, read in `file`, certainly is: the `FixtureRequest` pytest makes for it
+fn request_owner<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: ProgramFile<'db>,
     receiver: &ast::ExprName,
     receiver_type: Type<'db>,
-) -> Option<Type<'db>> {
+) -> Option<FunctionType<'db>> {
     if receiver.id != "request" {
         return None;
     }
@@ -2614,19 +2679,64 @@ pub(in crate::types) fn request_param_type<'db>(
         return None;
     };
     let module = parsed_module(db, parameter.python_file(db)).load(db);
-    let fixture = semantic_index(db, parameter.program_file(db))
+    let definition = semantic_index(db, parameter.program_file(db))
         .expect_single_definition(db, function.node(&module));
-    let function = infer_definition_types(db, fixture).function_type(fixture)?;
-    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture)
-        || !matches!(
+    let function = infer_definition_types(db, definition).function_type(definition)?;
+    (function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest)
+        && matches!(
             lookup_fixture(db, function, &receiver.id),
             FixtureLookup::Request
-        )
+        ))
+    .then_some(function)
+}
+
+/// the type of `request.param`, read off `receiver`, of type `receiver_type`, in `file`: the union
+/// of what pytest may pass the fixture as its parameter, where `receiver` is the `request`
+/// parameter pytest gives a fixture and that is all read (see [`values`]). `None` anywhere else
+pub(in crate::types) fn request_param_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    receiver: &ast::ExprName,
+    receiver_type: Type<'db>,
+) -> Option<Type<'db>> {
+    let function = request_owner(db, env, file, receiver, receiver_type)?;
+    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
+        return None;
+    }
+    let values = values::request_params(db, function.definition(db))?.values()?;
+    passed_type(db, env, values.iter().map(|value| value.ty))
+}
+
+/// the function, a test or a fixture, whose `request` the `request.param` at `attribute`, read off
+/// `receiver`, of type `receiver_type`, in `scope`, is read off, where pytest never passes it a
+/// parameter and the `AttributeError` the read raises certainly fails the test that runs it
+///
+/// pytest sets `param` on the `request` it makes for a fixture only when it passes the fixture a
+/// parameter (`SubRequest.__init__`): one of its `params`, or a value a `parametrize` mark passes
+/// it indirectly. it never sets it on the one it makes for a test. whether a fixture is passed one
+/// is read as the type of `request.param` is (see [`values::request_params`]), and where the read
+/// certainly fails as for `getfixturevalue` (see [`fixture_values::fails_where_evaluated`])
+pub(in crate::types) fn missing_request_param<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    attribute: &ast::ExprAttribute,
+    receiver: &ast::ExprName,
+    receiver_type: Type<'db>,
+) -> Option<FunctionType<'db>> {
+    if attribute.attr.as_str() != "param" {
+        return None;
+    }
+    let file = scope.program_file(db);
+    let function = request_owner(db, env, file, receiver, receiver_type)?;
+    if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestFixture)
+        && !values::request_params(db, function.definition(db))?.is_never_passed()
     {
         return None;
     }
-    let values = values::request_param_values(db, fixture)?;
-    passed_type(db, env, values.iter().map(|value| value.ty))
+    fixture_values::fails_where_evaluated(db, function, scope, attribute.range())
+        .then_some(function)
 }
 
 /// parse `@pytest.mark.parametrize` argnames — a comma-separated string or a
@@ -2800,6 +2910,7 @@ mod values;
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
 pub use cases::TestCase;
+pub(in crate::types) use chains::requests_may_be_recursive;
 pub use closure::AutouseFixture;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
@@ -3105,6 +3216,135 @@ pub(in crate::types) fn report_unknown_fixture_strings(
         }
     }
     diagnostics.extend(&context.finish().diagnostics);
+}
+
+/// reports in `file` each request a fixture makes that leads back to it, as
+/// `cyclic-fixture-dependency` (see [`chains::recursive_request`]). the requests are read once the
+/// file is inferred, as reading them infers every fixture the tests that may use the fixture may
+/// set up, which may be inferring the very fixture that asks
+pub(in crate::types) fn report_fixture_cycles(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    diagnostics: &mut TypeCheckDiagnostics,
+) {
+    struct Functions<'ast> {
+        found: Vec<&'ast ast::StmtFunctionDef>,
+    }
+
+    impl<'ast> StatementVisitor<'ast> for Functions<'ast> {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            if let ast::Stmt::FunctionDef(function) = statement {
+                self.found.push(function);
+            }
+            walk_stmt(self, statement);
+        }
+    }
+
+    if !is_test_file(db, file) || is_installed(db, file) {
+        return;
+    }
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let mut functions = Functions { found: Vec::new() };
+    functions.visit_body(parsed.suite());
+    if functions.found.is_empty() {
+        return;
+    }
+    let index = semantic_index(db, file);
+    let env = ProgramEnvironment::from_file(file);
+    let context = InferContext::new(
+        db,
+        &env,
+        global_scope(db, file),
+        file.file(db),
+        file,
+        &parsed,
+    );
+    for node in functions.found {
+        let definition = index.expect_single_definition(db, node);
+        let Some(function) = infer_definition_types(db, definition).function_type(definition)
+        else {
+            continue;
+        };
+        if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
+            continue;
+        }
+        let callable = function.signature(db);
+        let Some(signature) = callable.iter().last() else {
+            continue;
+        };
+        for parameter in signature.parameters() {
+            if parameter.is_variadic() || parameter.is_keyword_variadic() {
+                continue;
+            }
+            let Some(name) = parameter.name() else {
+                continue;
+            };
+            if parametrized_values(db, function, name).is_some()
+                || !is_fixture_request(db, function, name)
+            {
+                continue;
+            }
+            let Some(range) = parameter
+                .definition()
+                .map(|definition| definition.focus_range(db, &parsed).range())
+            else {
+                continue;
+            };
+            let Some(cycle) = chains::recursive_request(db, function, name) else {
+                continue;
+            };
+            // a fixture is found only through bindings that may run, which ty may take for
+            // unreachable
+            let Some(builder) = context.report_lint_in_any_code(&CYCLIC_FIXTURE_DEPENDENCY, range)
+            else {
+                continue;
+            };
+            let mut diagnostic = match &*cycle {
+                [own, again] if own == again => builder.into_diagnostic(format_args!(
+                    "Fixture `{own}` requests itself, with no fixture of that name further out \
+                     for it to override",
+                )),
+                [own, requested, own_again] if own == own_again => {
+                    builder.into_diagnostic(format_args!(
+                        "Fixture `{own}` requests `{requested}`, which requests `{own}` in turn",
+                    ))
+                }
+                [own, requested, ..] => builder.into_diagnostic(format_args!(
+                    "Fixture `{own}` requests `{requested}`, which leads back to `{own}`",
+                )),
+                _ => continue,
+            };
+            if cycle.len() > 3 {
+                diagnostic.info(format_args!("the requests run {}", cycle_text(&cycle)));
+            }
+            diagnostic.info(
+                "pytest fails every test that uses the fixture with a recursive dependency error",
+            );
+        }
+    }
+    diagnostics.extend(&context.finish().diagnostics);
+}
+
+/// the fixtures a cycle of requests runs through, `a` -> `b` -> `a`, with the middle of a long one
+/// left out
+fn cycle_text(cycle: &[Name]) -> String {
+    const SHOWN_AT_EACH_END: usize = 3;
+    let quoted = |names: &[Name]| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    };
+    if cycle.len() <= 2 * SHOWN_AT_EACH_END + 1 {
+        return quoted(cycle);
+    }
+    format!(
+        "{} -> ... {} more ... -> {}",
+        quoted(&cycle[..SHOWN_AT_EACH_END]),
+        cycle.len() - 2 * SHOWN_AT_EACH_END,
+        quoted(&cycle[cycle.len() - SHOWN_AT_EACH_END..]),
+    )
 }
 
 /// where pytest finds no fixture of a name a test asks for

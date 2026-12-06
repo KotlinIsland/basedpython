@@ -19,20 +19,33 @@
 //! @pytest.fixture
 //! def chain(helper): return "s"
 //! ```
+//!
+//! a request with every fixture of its name being set up already has no level left, and pytest
+//! refuses it as a recursive dependency (see [`recursive_request`])
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
+use ty_python_core::{ProgramFile, SemanticIndex, global_scope, place_table, semantic_index};
 
-use super::nodes::CollectionNode;
-use super::{FixtureLookup, lookup_in_scopes, overridden_fixture, searched_conftests};
-use crate::Db;
+use super::arguments::fixture_argument_names;
+use super::fixtures::{
+    FixtureSearchScope, enclosing_classes, exposed_names, fixture_declaration, fixture_function,
+};
+use super::nodes::{CollectionNode, DirectNames, fixture_nodes};
+use super::{
+    FixtureLookup, Requester, is_installed, is_test_file, lookup_in_scopes,
+    may_be_supplied_otherwise, overridden_fixture, searched_conftests,
+};
+use crate::types::FunctionType;
 use crate::types::ProgramEnvironment;
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::definition_resolution::visible_definitions_for_name;
+use crate::types::infer::original_class_type;
+use crate::{Db, FxIndexMap, FxIndexSet};
 
 /// the names the fixture `fixture` declares may ask pytest for as it is set up: each name its `def`
 /// declares a parameter by, and each name it passes `request.getfixturevalue` as a string. `None`
@@ -207,4 +220,496 @@ pub(super) fn may_ask_for<'db>(
         }
     }
     false
+}
+
+/// the fixtures `fixture` runs through when it asks for `name`, back to itself, where pytest refuses
+/// that request as a recursive dependency however a test that may use the fixture comes to set it
+/// up: the names of the fixtures in turn, starting at `fixture`'s own and ending at it again, which
+/// is only its own name, twice, where it asks for itself with nothing of its name further out to
+/// override
+///
+/// pytest gives a request of a name the fixture of that name one level further out for each one
+/// being set up already (see the module docs), and refuses it where there is none. a set of
+/// fixtures each of which asks for its own name with nothing further out, or asks for a name whose
+/// every fixture is in the set, never finishes being set up: whichever of them would finish first
+/// waits on another of them, as a name that is set up already is one of them. so a test that sets
+/// one up fails with that error, at the request that leads back to the fixture of the set it asked
+/// for first. which that is depends on the test, so every request on a cycle of the set is
+/// reported, and a request that only leads into the set from outside is not
+///
+/// this holds for the tests collected under every node that may use the fixture, or where none
+/// does, for one collected where it is declared, as [`super::lookup_fixture`] looks a request up. a
+/// request whose fixtures are not all read, such as one a mark or a hook may parametrize, a
+/// plugin's fixture or a fixture whose parameters are not known, takes no part in the set. a
+/// fixture of a module that is neither a test module nor a `conftest.py` serves tests that may
+/// override what it asks for, and is not read
+pub(super) fn recursive_request<'db>(
+    db: &'db dyn Db,
+    fixture: FunctionType<'db>,
+    name: &Name,
+) -> Option<Box<[Name]>> {
+    // pytest makes `request` itself, and sets nothing up for it
+    if name == "request" || !requests_may_be_recursive(db, fixture) {
+        return None;
+    }
+    let definition = fixture.definition(db);
+    let file = definition.program_file(db);
+    let mut nodes: Vec<(CollectionNode<'db>, DirectNames)> = fixture_nodes(db, definition).to_vec();
+    if nodes.is_empty() {
+        let classes: Box<[Definition<'db>]> = enclosing_classes(db, definition).collect();
+        nodes.push((
+            CollectionNode {
+                module: file,
+                bindings: classes.clone(),
+                classes,
+                open: false,
+            },
+            DirectNames::default(),
+        ));
+    }
+    let mut cycle = None;
+    for (node, direct) in nodes {
+        let graph = request_graph(db, RequestNode::new(db, node, direct));
+        let found = graph.cycle(definition, name)?;
+        cycle.get_or_insert(found);
+    }
+    cycle
+}
+
+/// whether the requests of `fixture` are read for a cycle (see [`recursive_request`]): it is a
+/// fixture of a test module or a `conftest.py` of the project
+pub(in crate::types) fn requests_may_be_recursive<'db>(
+    db: &'db dyn Db,
+    fixture: FunctionType<'db>,
+) -> bool {
+    let file = fixture.definition(db).program_file(db);
+    function_framework_role(db, fixture) == Some(FunctionFrameworkRole::PytestFixture)
+        && is_test_file(db, file)
+        && !is_installed(db, file)
+}
+
+/// a node pytest collects tests under, with the names the `parametrize` marks of its tests may pass
+/// directly, which shadow every fixture of those names
+#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+struct RequestNode<'db> {
+    #[returns(ref)]
+    node: CollectionNode<'db>,
+    #[returns(ref)]
+    direct: DirectNames,
+}
+
+/// what a fixture's request of a name may be given for the tests of one node
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+enum Answer {
+    /// one of the fixtures at these positions of the graph
+    Fixtures(Box<[usize]>),
+    /// none: every fixture of the name is being set up already, which pytest refuses
+    Recursive,
+}
+
+/// a request a fixture makes, with what it may be given, `None` where that is not read
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize)]
+struct Request {
+    name: Name,
+    answer: Option<Answer>,
+}
+
+/// every fixture the tests of one node may set up, by every name the node's classes, its module and
+/// its conftests expose a fixture under, and every fixture those ask for in turn, each with its
+/// requests as pytest answers them for those tests, and whether it never finishes being set up
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct RequestGraph<'db> {
+    fixtures: Box<[Definition<'db>]>,
+    /// each fixture's position in `fixtures`, ordered by the fixture, to find it by
+    positions: Box<[(Definition<'db>, usize)]>,
+    /// the name pytest certainly finds each fixture under
+    names: Box<[Option<Name>]>,
+    requests: Box<[Box<[Request]>]>,
+    never_finishing: Box<[bool]>,
+}
+
+/// the request graph of the tests of `node`, read once for every fixture they may set up
+///
+/// reading a request may infer a fixture's decorators and parameters, which may ask what the tests
+/// of a node use. an empty graph, where no request is a cycle, is the fixpoint's start
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| RequestGraph::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn request_graph<'db>(db: &'db dyn Db, node: RequestNode<'db>) -> RequestGraph<'db> {
+    GraphBuilder::new(db, node.node(db), node.direct(db)).build()
+}
+
+impl<'db> RequestGraph<'db> {
+    fn position(&self, fixture: Definition<'db>) -> Option<usize> {
+        let found = self
+            .positions
+            .binary_search_by(|(candidate, _)| candidate.cmp(&fixture))
+            .ok()?;
+        Some(self.positions[found].1)
+    }
+
+    /// whether a request is one pytest refuses, or one whose every answer never finishes
+    fn refuses(&self, request: &Request) -> bool {
+        match &request.answer {
+            Some(Answer::Recursive) => true,
+            Some(Answer::Fixtures(asked)) => {
+                !asked.is_empty() && asked.iter().all(|asked| self.never_finishing[*asked])
+            }
+            None => false,
+        }
+    }
+
+    /// the cycle of requests `fixture`'s request of `name` takes part in, as
+    /// [`recursive_request`] describes it
+    fn cycle(&self, fixture: Definition<'db>, name: &Name) -> Option<Box<[Name]>> {
+        let start = self.position(fixture)?;
+        if !self.never_finishing[start] {
+            return None;
+        }
+        let own_name = self.names[start].clone()?;
+        let request = self.requests[start]
+            .iter()
+            .find(|request| request.name == *name)?;
+        if !self.refuses(request) {
+            return None;
+        }
+        let asked = match request.answer.as_ref()? {
+            Answer::Recursive => return Some(Box::new([own_name.clone(), own_name])),
+            Answer::Fixtures(asked) => asked,
+        };
+        // a search from what the request is given back to `fixture`, along requests every answer
+        // of which never finishes, each fixture reached with the fixture and the request it is
+        // reached through
+        let mut reached: Vec<Option<Option<(usize, usize)>>> = vec![None; self.fixtures.len()];
+        let mut queue = std::collections::VecDeque::new();
+        for asked in asked {
+            if reached[*asked].is_none() {
+                reached[*asked] = Some(None);
+                queue.push_back(*asked);
+            }
+        }
+        while let Some(current) = queue.pop_front() {
+            if current == start {
+                break;
+            }
+            for (index, request) in self.requests[current].iter().enumerate() {
+                let Some(Answer::Fixtures(next)) = &request.answer else {
+                    continue;
+                };
+                if !self.refuses(request) {
+                    continue;
+                }
+                for next in next {
+                    if reached[*next].is_none() {
+                        reached[*next] = Some(Some((current, index)));
+                        queue.push_back(*next);
+                    }
+                }
+            }
+        }
+        let mut back = Vec::new();
+        let mut current = start;
+        while let Some((previous, index)) = reached[current]? {
+            back.push(self.requests[previous][index].name.clone());
+            current = previous;
+        }
+        let mut names = vec![own_name, name.clone()];
+        names.extend(back.into_iter().rev());
+        Some(names.into_boxed_slice())
+    }
+}
+
+/// what a request is read to be given, as the graph is built
+enum ReadAnswer<'db> {
+    /// one of these fixtures
+    Fixtures(Vec<Definition<'db>>),
+    /// none, as every fixture of the name is being set up already
+    Recursive,
+    /// what is not read
+    Unread,
+}
+
+impl<'db> ReadAnswer<'db> {
+    fn from_levels(levels: Option<Vec<Definition<'db>>>) -> Self {
+        levels.map_or(Self::Unread, Self::Fixtures)
+    }
+}
+
+/// a request a fixture makes, as the graph is built
+struct ReadRequest<'db> {
+    name: Name,
+    answer: ReadAnswer<'db>,
+}
+
+/// reads the request graph of one node (see [`request_graph`])
+struct GraphBuilder<'a, 'db> {
+    db: &'db dyn Db,
+    env: ProgramEnvironment<'db>,
+    node: &'a CollectionNode<'db>,
+    direct: &'a DirectNames,
+    modules: Vec<(ProgramFile<'db>, bool)>,
+    fixtures: FxIndexMap<Definition<'db>, Vec<ReadRequest<'db>>>,
+    /// what a request of each name made by a fixture not of that name is given, read once
+    levels: FxHashMap<Name, Option<Vec<Definition<'db>>>>,
+}
+
+impl<'a, 'db> GraphBuilder<'a, 'db> {
+    fn new(db: &'db dyn Db, node: &'a CollectionNode<'db>, direct: &'a DirectNames) -> Self {
+        Self {
+            db,
+            env: ProgramEnvironment::from_file(node.module),
+            node,
+            direct,
+            modules: std::iter::once((node.module, true))
+                .chain(searched_conftests(db, node.module).iter().copied())
+                .collect(),
+            fixtures: FxIndexMap::default(),
+            levels: FxHashMap::default(),
+        }
+    }
+
+    fn build(mut self) -> RequestGraph<'db> {
+        let db = self.db;
+        let mut scopes: Vec<FixtureSearchScope<'db>> = self
+            .node
+            .classes
+            .iter()
+            .filter_map(|class| original_class_type(db, *class))
+            .map(FixtureSearchScope::Class)
+            .collect();
+        scopes.extend(
+            self.modules
+                .iter()
+                .map(|(module, _)| FixtureSearchScope::Scope(global_scope(db, *module))),
+        );
+        let mut exposed: FxIndexSet<Name> = FxIndexSet::default();
+        for scope in scopes {
+            exposed.extend(exposed_names(db, scope).cloned());
+        }
+        let mut pending: Vec<Definition<'db>> = Vec::new();
+        for name in &exposed {
+            if let Some(found) = self.every_level(name) {
+                pending.extend(found);
+            }
+        }
+        while let Some(fixture) = pending.pop() {
+            if self.fixtures.contains_key(&fixture) {
+                continue;
+            }
+            let requests = self.read_requests(fixture);
+            for request in &requests {
+                if let ReadAnswer::Fixtures(asked) = &request.answer {
+                    pending.extend(asked.iter().copied());
+                }
+            }
+            self.fixtures.insert(fixture, requests);
+        }
+        self.finish()
+    }
+
+    /// the name pytest certainly finds `fixture` under
+    fn fixture_name(&self, fixture: Definition<'db>) -> Option<Name> {
+        let symbol = fixture.place(self.db).as_symbol()?;
+        let binding_name = place_table(self.db, fixture.scope(self.db))
+            .symbol(symbol)
+            .name();
+        fixture_declaration(self.db, fixture)
+            .as_ref()?
+            .certain_name(binding_name)
+            .cloned()
+    }
+
+    /// the requests `fixture` makes, each with what it may be given: none for a fixture of an
+    /// installed plugin, or one whose parameters are not known
+    fn read_requests(&mut self, fixture: Definition<'db>) -> Vec<ReadRequest<'db>> {
+        if is_installed(self.db, fixture.program_file(self.db)) {
+            return Vec::new();
+        }
+        let Some(names) = fixture_function(self.db, fixture)
+            .and_then(|function| fixture_argument_names(self.db, function))
+        else {
+            return Vec::new();
+        };
+        let own_name = self.fixture_name(fixture);
+        names
+            .iter()
+            // pytest makes `request` itself, and sets nothing up for it
+            .filter(|name| *name != "request")
+            .map(|name| ReadRequest {
+                name: name.clone(),
+                answer: if own_name.as_ref() == Some(name) {
+                    self.overridden(fixture, name)
+                } else {
+                    ReadAnswer::from_levels(self.every_level(name))
+                },
+            })
+            .collect()
+    }
+
+    /// what `fixture`, which pytest finds under `name`, is given when it asks for `name` itself:
+    /// the fixtures one level further out than it, none where there is certainly none, and what is
+    /// not read where that is not known, as where a mark may pass the name directly, which pytest
+    /// then sets no fixture of up
+    fn overridden(&self, fixture: Definition<'db>, name: &Name) -> ReadAnswer<'db> {
+        if may_be_supplied_otherwise(
+            self.db,
+            &self.env,
+            self.node.module,
+            &self.node.classes,
+            &self.modules,
+            name,
+            &Requester::Fixture(self.direct),
+        ) {
+            return ReadAnswer::Unread;
+        }
+        match overridden_fixture(self.db, self.node, fixture, name) {
+            Some(FixtureLookup::Found(found)) => {
+                ReadAnswer::Fixtures(found.iter().map(|(fixture, _)| *fixture).collect())
+            }
+            Some(FixtureLookup::Missing) => ReadAnswer::Recursive,
+            Some(FixtureLookup::Request | FixtureLookup::Undetermined) | None => ReadAnswer::Unread,
+        }
+    }
+
+    /// every fixture of `name` the node's tests find, at every level, which a request of it may be
+    /// given as more of them are being set up already, `None` where they are not all read
+    fn every_level(&mut self, name: &Name) -> Option<Vec<Definition<'db>>> {
+        if let Some(levels) = self.levels.get(name) {
+            return levels.clone();
+        }
+        let levels = self.read_levels(name);
+        self.levels.insert(name.clone(), levels.clone());
+        levels
+    }
+
+    fn read_levels(&self, name: &Name) -> Option<Vec<Definition<'db>>> {
+        let FixtureLookup::Found(nearest) = lookup_in_scopes(
+            self.db,
+            &self.env,
+            self.node.module,
+            &self.node.classes,
+            &self.modules,
+            0,
+            None,
+            name,
+            Some(&Requester::Fixture(self.direct)),
+        ) else {
+            return None;
+        };
+        let mut levels: Vec<Definition<'db>> = Vec::new();
+        let mut pending: Vec<Definition<'db>> =
+            nearest.iter().map(|(fixture, _)| *fixture).collect();
+        while let Some(level) = pending.pop() {
+            if levels.contains(&level) {
+                continue;
+            }
+            levels.push(level);
+            match overridden_fixture(self.db, self.node, level, name)? {
+                FixtureLookup::Found(found) => {
+                    pending.extend(found.iter().map(|(fixture, _)| *fixture));
+                }
+                FixtureLookup::Missing => {}
+                FixtureLookup::Request | FixtureLookup::Undetermined => return None,
+            }
+        }
+        Some(levels)
+    }
+
+    /// puts the graph together, and finds the fixtures that never finish being set up: the
+    /// largest set of them each of which makes a request pytest refuses, or one whose every answer
+    /// is in the set. the rest finish: a fixture finishes once each of its requests is given a
+    /// fixture that finishes, or is not read. that is found from the requests that are settled
+    /// already, each fixture that finishes settling the requests that may be given it, so every
+    /// request is looked at once for each fixture it may be given
+    fn finish(self) -> RequestGraph<'db> {
+        let fixtures: Box<[Definition<'db>]> = self.fixtures.keys().copied().collect();
+        let names: Box<[Option<Name>]> = fixtures
+            .iter()
+            .map(|fixture| self.fixture_name(*fixture))
+            .collect();
+        let requests: Box<[Box<[Request]>]> = self
+            .fixtures
+            .values()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .map(|request| Request {
+                        name: request.name.clone(),
+                        answer: match &request.answer {
+                            ReadAnswer::Recursive => Some(Answer::Recursive),
+                            ReadAnswer::Unread => None,
+                            ReadAnswer::Fixtures(found) => Some(Answer::Fixtures(
+                                found
+                                    .iter()
+                                    .filter_map(|fixture| self.fixtures.get_index_of(fixture))
+                                    .collect(),
+                            )),
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // the requests not settled yet of each fixture, and the requests each fixture may be given
+        // to, as a fixture and the position of its request
+        let mut unsettled: Vec<usize> = vec![0; fixtures.len()];
+        let mut settled: Vec<Vec<bool>> = Vec::with_capacity(fixtures.len());
+        let mut given_to: Vec<Vec<(usize, usize)>> = vec![Vec::new(); fixtures.len()];
+        let mut finished: Vec<bool> = vec![false; fixtures.len()];
+        let mut ready: Vec<usize> = Vec::new();
+        for (fixture, fixture_requests) in requests.iter().enumerate() {
+            let mut fixture_settled = Vec::with_capacity(fixture_requests.len());
+            for (index, request) in fixture_requests.iter().enumerate() {
+                let is_settled = match &request.answer {
+                    None => true,
+                    Some(Answer::Recursive) => false,
+                    Some(Answer::Fixtures(asked)) => {
+                        for asked in asked {
+                            given_to[*asked].push((fixture, index));
+                        }
+                        asked.is_empty()
+                    }
+                };
+                if !is_settled {
+                    unsettled[fixture] += 1;
+                }
+                fixture_settled.push(is_settled);
+            }
+            settled.push(fixture_settled);
+            if unsettled[fixture] == 0 {
+                finished[fixture] = true;
+                ready.push(fixture);
+            }
+        }
+        while let Some(fixture) = ready.pop() {
+            for (asking, index) in &given_to[fixture] {
+                if settled[*asking][*index] {
+                    continue;
+                }
+                settled[*asking][*index] = true;
+                unsettled[*asking] -= 1;
+                if unsettled[*asking] == 0 && !finished[*asking] {
+                    finished[*asking] = true;
+                    ready.push(*asking);
+                }
+            }
+        }
+
+        let mut positions: Vec<(Definition<'db>, usize)> = fixtures
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(position, fixture)| (fixture, position))
+            .collect();
+        positions.sort_unstable();
+        RequestGraph {
+            fixtures,
+            positions: positions.into_boxed_slice(),
+            names,
+            requests,
+            never_finishing: finished.iter().map(|finished| !finished).collect(),
+        }
+    }
 }
