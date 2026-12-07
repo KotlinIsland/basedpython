@@ -44,7 +44,7 @@ use crate::types::attribute_write::{
     DescriptorSetterDomain, attribute_write_requirement, descriptor_setter_domain,
 };
 use crate::types::call::{Argument, ArgumentParameter, CallArguments};
-use crate::types::class::{CodeGeneratorKind, Field, FieldKind};
+use crate::types::class::{CodeGeneratorKind, Field, FieldKind, Override, solved_specialization};
 use crate::types::creation::{
     self, CertainlyRunIndex, RunList, Statement, binding_type_in, class_statement,
     definition_reading,
@@ -64,7 +64,7 @@ use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType,
     GenericAlias, GenericContext, IntersectionBuilder, IntersectionType, KnownClass,
     KnownInstanceType, PropertyInstanceType, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType,
-    Type, TypeVarBoundOrConstraints, TypeVarKind, UnionType, binding_type,
+    Type, TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, UnionType, binding_type,
     definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
@@ -2975,6 +2975,364 @@ pub(in crate::types) fn implicitly_generic_base<'db>(
             generic_context.specialize(db, parameters)
         })),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// generic views and model forms over the model django reads off the class
+//
+// django-stubs declare django's generic views and model forms generic over the model they serve,
+// and django code writes them without the argument, since django's classes take no subscript as
+// the class is made. django itself reads the model off the class: a view's `get_queryset` returns
+// its `queryset`, or else a queryset of its `model`, an edit view's `get_form_class` its
+// `form_class`, or else the model form `modelform_factory` makes, and `ModelFormMetaclass` reads
+// `Meta.model`. a `ModelAdmin` is left alone: the model it serves is whichever model any module
+// registers it for
+//
+//     class PostDetail(DetailView):
+//         model = Post
+//
+// is read as `class PostDetail(DetailView[Post])`. where what django reads can't be told, or a
+// `get_queryset` or `get_form_class` of the class's own replaces django's, the base is left as
+// written
+// ---------------------------------------------------------------------------
+
+/// how django reads the type argument of one of the classes a view or a form derives from
+#[derive(Clone, Copy)]
+enum ModelReading {
+    /// `SingleObjectMixin.get_queryset` and `MultipleObjectMixin.get_queryset`: `queryset` where
+    /// it isn't `None`, or else `model`
+    Queryset,
+    /// `ModelFormMetaclass`: `model` of the class's `Meta`
+    FormMeta,
+    /// `FormMixin.get_form_class`: `form_class`, and where that is unset in a `ModelFormMixin`,
+    /// the form `modelform_factory` makes of the model the view reads
+    FormClass,
+}
+
+/// the classes django reads a type argument of through, by where they are declared, each generic
+/// over that one argument
+const MODEL_READERS: [(&str, &str, ModelReading); 4] = [
+    (
+        "django.views.generic.detail",
+        "SingleObjectMixin",
+        ModelReading::Queryset,
+    ),
+    (
+        "django.views.generic.list",
+        "MultipleObjectMixin",
+        ModelReading::Queryset,
+    ),
+    (
+        "django.forms.models",
+        "BaseModelForm",
+        ModelReading::FormMeta,
+    ),
+    (
+        "django.views.generic.edit",
+        "FormMixin",
+        ModelReading::FormClass,
+    ),
+];
+
+/// the view class whose `get_form_class` makes a model form where no form class is given
+const MODEL_FORM_MIXIN: (&str, &str) = ("django.views.generic.edit", "ModelFormMixin");
+
+/// the class the form `modelform_factory` makes derives from
+const MODEL_FORM: (&str, &str) = ("django.forms.models", "ModelForm");
+
+/// each base `class`'s header writes without type arguments that django reads its type arguments
+/// for, with its position and the base subscripted with what django reads off `class`. `bases`
+/// are the bases the header writes, as they are inherited
+pub(in crate::types) fn bases_of_read_model<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    bases: &[Type<'db>],
+) -> Vec<(usize, Type<'db>)> {
+    // most classes write no generic class without type arguments, so this is asked first
+    if !bases.iter().any(
+        |base| matches!(base, Type::ClassLiteral(literal) if literal.generic_context(db).is_some()),
+    ) {
+        return Vec::new();
+    }
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    let mut solved = Vec::new();
+    for (index, base) in bases.iter().enumerate() {
+        let Type::ClassLiteral(ClassLiteral::Static(literal)) = *base else {
+            continue;
+        };
+        let Some(generic_context) = literal.generic_context(db) else {
+            continue;
+        };
+        let reading = Reading {
+            db,
+            env,
+            class,
+            bases: &bases[..=index],
+            declaring: literal.identity_specialization(db),
+        };
+        let overrides: Vec<Override<'db>> = reading
+            .declaring
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .filter_map(|ancestor| {
+                let (_, _, how) = MODEL_READERS
+                    .iter()
+                    .find(|(module, name, _)| is_class_named(db, ancestor, module, name))?;
+                let argument = reading.argument(*how)?;
+                let read = ancestor
+                    .class_literal(db)
+                    .as_static()?
+                    .apply_specialization(db, |generic_context| {
+                        generic_context.specialize(db, vec![argument])
+                    });
+                Some(Override {
+                    declared: Type::instance(db, env, ancestor),
+                    written: Type::instance(db, env, read),
+                    fit: TypeVarVariance::Invariant,
+                })
+            })
+            .collect();
+        if let Some(specialization) =
+            solved_specialization(db, env, class, generic_context, &overrides)
+        {
+            solved.push((
+                index,
+                Type::from(literal.apply_specialization(db, |_| specialization)),
+            ));
+        }
+    }
+    solved
+}
+
+/// what django reads off a class through one base its header writes without type arguments
+struct Reading<'a, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    /// the bases the header writes up to the one read through, which are looked in after the
+    /// class's own body, in order, each up to the first of django's own classes it derives from
+    bases: &'a [Type<'db>],
+    /// the base read through, specialized by its own type parameters
+    declaring: ClassType<'db>,
+}
+
+impl<'db> Reading<'_, 'db> {
+    /// what django reads the way `how` says, as the instance type it is the type argument of,
+    /// where it reads one class
+    fn argument(&self, how: ModelReading) -> Option<Type<'db>> {
+        let (db, env) = (self.db, self.env);
+        let class = match how {
+            ModelReading::FormClass => self.form_class()?,
+            ModelReading::Queryset | ModelReading::FormMeta => {
+                self.model(how)?.default_specialization(db)
+            }
+        };
+        Some(Type::instance(db, env, class))
+    }
+
+    /// the model django reads the way `how` says, where it reads one model class
+    fn model(&self, how: ModelReading) -> Option<StaticClassLiteral<'db>> {
+        let (db, env) = (self.db, self.env);
+        match how {
+            ModelReading::Queryset => {
+                // a `get_queryset` of the project's own returns whatever it likes
+                if self.read("get_queryset").ok()?.is_some() {
+                    return None;
+                }
+                let model = self.read("model").ok()?.filter(|model| !model.is_none(db));
+                match self
+                    .read("queryset")
+                    .ok()?
+                    .filter(|queryset| !queryset.is_none(db))
+                {
+                    Some(queryset) => {
+                        let read = queryset_or_manager_model(db, env, queryset)?;
+                        // `model` is declared as a class of the queryset's model, so one naming
+                        // another model leaves the base as written
+                        match model {
+                            Some(model) => (model_class(db, model)? == read).then_some(read),
+                            None => Some(read),
+                        }
+                    }
+                    None => model_class(db, model?),
+                }
+            }
+            ModelReading::FormMeta => {
+                let Type::ClassLiteral(meta) = self.read("Meta").ok()?? else {
+                    return None;
+                };
+                let model = Type::ClassLiteral(meta)
+                    .member(db, env, "model")
+                    .place
+                    .ignore_possibly_undefined()?;
+                model_class(db, model)
+            }
+            ModelReading::FormClass => None,
+        }
+    }
+
+    /// the form class `FormMixin.get_form_class` returns: `form_class`, or where that is unset in
+    /// a `ModelFormMixin`, a `ModelForm` of the model the view reads
+    fn form_class(&self) -> Option<ClassType<'db>> {
+        let db = self.db;
+        // a `get_form_class` of the project's own returns whatever it likes
+        if self.read("get_form_class").ok()?.is_some() {
+            return None;
+        }
+        match self
+            .read("form_class")
+            .ok()?
+            .filter(|form| !form.is_none(db))
+        {
+            Some(Type::ClassLiteral(ClassLiteral::Static(form)))
+                if form.generic_context(db).is_none() =>
+            {
+                Some(form.default_specialization(db))
+            }
+            Some(_) => None,
+            None => {
+                let makes_model_form = self
+                    .declaring
+                    .iter_mro(db)
+                    .filter_map(ClassBase::into_class)
+                    .any(|ancestor| {
+                        is_class_named(db, ancestor, MODEL_FORM_MIXIN.0, MODEL_FORM_MIXIN.1)
+                    });
+                if !makes_model_form {
+                    return None;
+                }
+                let model = self.model(ModelReading::Queryset)?;
+                let model = Type::instance(db, self.env, model.default_specialization(db));
+                Some(
+                    self.model_form()?
+                        .apply_specialization(db, |generic_context| {
+                            generic_context.specialize(db, vec![model])
+                        }),
+                )
+            }
+        }
+    }
+
+    /// django's `ModelForm`, as the module declaring the class finds it
+    fn model_form(&self) -> Option<StaticClassLiteral<'db>> {
+        let db = self.db;
+        let program_file = self.class.program_file(db);
+        let module = resolve_module(
+            db,
+            program_file.as_importing_file(db),
+            &ModuleName::new(MODEL_FORM.0)?,
+        )?
+        .file(db)?;
+        let globals = ProgramFile::new(db, module, program_file.program(db));
+        match imported_symbol(
+            db,
+            self.env,
+            ModuleGlobals::File(globals),
+            MODEL_FORM.1,
+            None,
+        )
+        .place
+        .ignore_possibly_undefined()?
+        {
+            Type::ClassLiteral(ClassLiteral::Static(form)) => Some(form),
+            _ => None,
+        }
+    }
+
+    fn read(&self, name: &str) -> Result<Option<Type<'db>>, Unreadable> {
+        read_attribute(self.db, self.env, self.class, self.bases, name)
+    }
+}
+
+/// the model class `ty` is, where it is one written out
+fn model_class<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<StaticClassLiteral<'db>> {
+    match ty {
+        Type::ClassLiteral(ClassLiteral::Static(model))
+            if model.generic_context(db).is_none() && is_model(db, model) =>
+        {
+            Some(model)
+        }
+        _ => None,
+    }
+}
+
+/// a binding of a name django reads that can't be read: one that may not run, bindings that
+/// disagree, or a base whose mro isn't known
+struct Unreadable;
+
+/// the value django reads as `getattr(cls, name)`: `class`'s own binding of `name`, or else the
+/// first of `bases`, in order, whose mro binds it before reaching one of django's own classes,
+/// which declare what django reads without a value of the project's. `None` where nothing before
+/// django's classes binds `name`
+fn read_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    bases: &[Type<'db>],
+    name: &str,
+) -> Result<Option<Type<'db>>, Unreadable> {
+    if let Some(bound) = own_binding(db, env, class, name)? {
+        return Ok(Some(bound));
+    }
+    for base in bases {
+        let base = match base {
+            Type::ClassLiteral(literal) => literal.default_specialization(db),
+            Type::GenericAlias(alias) => ClassType::Generic(*alias),
+            _ => return Err(Unreadable),
+        };
+        for ancestor in base.iter_mro(db) {
+            let ClassBase::Class(ancestor) = ancestor else {
+                // `typing.Generic` and `Protocol` bind nothing django reads
+                if matches!(ancestor, ClassBase::Generic | ClassBase::Protocol) {
+                    continue;
+                }
+                return Err(Unreadable);
+            };
+            let Some(literal) = ancestor.class_literal(db).as_static() else {
+                return Err(Unreadable);
+            };
+            let is_djangos = file_to_module(db, literal.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.name(db).as_str().starts_with("django."));
+            if is_djangos || literal.is_known(db, KnownClass::Object) {
+                break;
+            }
+            if let Some(bound) = own_binding(db, env, literal, name)? {
+                return Ok(Some(bound));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// what `class`'s own body binds `name` to once it has run, `None` where it doesn't bind it
+fn own_binding<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Result<Option<Type<'db>>, Unreadable> {
+    let body_scope = class.body_scope(db);
+    let Some(symbol) = place_table(db, body_scope).symbol_id(name) else {
+        return Ok(None);
+    };
+    let use_def = use_def_map(db, body_scope);
+    let mut bound = None;
+    let mut unbound = false;
+    for binding in use_def.end_of_scope_symbol_bindings(symbol) {
+        let DefinitionState::Defined(definition) = binding.binding else {
+            unbound = true;
+            continue;
+        };
+        let candidate = binding_type_in(db, env, definition);
+        if bound.is_some_and(|bound| bound != candidate) {
+            return Err(Unreadable);
+        }
+        bound = Some(candidate);
+    }
+    match bound {
+        Some(_) if unbound => Err(Unreadable),
+        bound => Ok(bound),
+    }
 }
 
 // ---------------------------------------------------------------------------

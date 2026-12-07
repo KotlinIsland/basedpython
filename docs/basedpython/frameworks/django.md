@@ -165,6 +165,23 @@ a view or serializer that *does* write its type argument keeps it — the substi
 
 `.data` and `.validated_data` stay `Any` on purpose — see below
 
+### generic views and model forms
+
+`django-stubs` declares django's generic views and `ModelForm` generic over the model, but writing `DetailView[Post]` raises on plain django, which gives its classes no `__class_getitem__`. a base written without its type argument is read at the model django reads off the class:
+
+- a `DetailView`, `ListView`, `UpdateView`, `CreateView` or `DeleteView`, at the `queryset` its `get_queryset()` reads, or else the `model`. an edit view's form is its `form_class`, or else the `ModelForm` of the model that `modelform_factory()` makes
+- a `ModelForm`, at the `model` of its `Meta`, which may be inherited, as `ModelFormMetaclass` reads it
+
+```python
+class PostDetail(DetailView):
+    model = Post
+
+    def get_context_data(self, **kwargs):
+        self.object              # Post, was Unknown
+```
+
+where django's answer can't be read off the class, the base stays as it is written: a `get_queryset()` or `get_form_class()` of the class's own, a `queryset` and a `model` naming different models, and a form with no `Meta.model`. a `ModelAdmin` is left as written too, since the model it serves is whichever model any module registers it for. in a `.by` file the model is the type checker's alone: the transpiled class keeps its base as written
+
 ### settings
 
 `django.conf.settings` answers every name through `__getattr__`, so the stubs can only say `Any`. your settings module is ordinary python sitting in your project, and `manage.py` says which module it is, so a setting the module assigns is read off it:

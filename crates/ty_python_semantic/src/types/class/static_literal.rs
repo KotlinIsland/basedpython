@@ -924,6 +924,11 @@ impl<'db> StaticClassLiteral<'db> {
             if let Some((index, base)) = django::implicitly_generic_base(db, class, &bases) {
                 bases[index] = base;
             }
+            // a generic view or model form written without its model is read at
+            // the one django reads off the class
+            for (index, base) in django::bases_of_read_model(db, class, &bases) {
+                bases[index] = base;
+            }
 
             // basedpython `protocol Foo` parses to a class with a synthetic
             // `protocol_class` decorator. inject the `Protocol` base so ty treats the class

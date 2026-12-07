@@ -446,6 +446,305 @@ def labelled[B: Box](boxes: models.QuerySet[B]) -> models.QuerySet[B]:
     return boxes.filter(crate.lable == "x")
 ```
 
+## A generic view that doesn't name its model
+
+a generic view whose base is written without its type argument is read at the model django's
+`get_queryset()` reads off the class: `queryset` where it is set, or else `model`. that is the
+spelling plain django accepts, as django's own classes have no `__class_getitem__`:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+```
+
+`main/views.py`:
+
+```py
+from django.views.generic import DetailView, ListView
+
+from main.models import Author, Post
+
+class PostDetail(DetailView):
+    model = Post
+
+    def heading(self) -> str:
+        reveal_type(self.object)  # revealed: Post
+        # error: [missing-attribute] "Object of type `Post` has no attribute `titel`"
+        return self.object.titel
+
+class RecentPosts(ListView):
+    queryset = Post.objects.order_by("-pk")
+
+class PostModel:
+    model = Post
+
+class MixedInDetail(PostModel, DetailView): ...
+
+def _(detail: PostDetail, recent: RecentPosts, mixed: MixedInDetail):
+    reveal_type(detail.get_object())  # revealed: Post
+    reveal_type(recent.get_queryset())  # revealed: QuerySet[Post, Post]
+    reveal_type(mixed.get_object())  # revealed: Post
+```
+
+a subclass of such a view inherits the model it was read at:
+
+`main/subclasses.py`:
+
+```py
+from main.views import PostDetail
+
+class PostDetailWithAuthor(PostDetail): ...
+
+def _(detail: PostDetailWithAuthor):
+    reveal_type(detail.get_object())  # revealed: Post
+```
+
+where django's answer can't be read off the class, the base stays as it is written: a
+`get_queryset()` of the class's own returns whatever it likes, and a `queryset` of one model with a
+`model` naming another leaves which one the view serves to the code that uses them:
+
+`main/unread.py`:
+
+```py
+from django.views.generic import DetailView, ListView
+
+from main.models import Author, Post
+
+# error: [missing-type-argument]
+class AuthorPosts(DetailView):
+    model = Post
+
+    def get_queryset(self):
+        return Author.objects.all()
+
+# error: [missing-type-argument]
+class Mismatched(ListView):
+    model = Author
+    queryset = Post.objects.all()
+
+# error: [missing-type-argument]
+class Unread(DetailView): ...
+```
+
+## An edit view that doesn't name its model or form
+
+an edit view's form is the `form_class` it sets, or else the `ModelForm` of its model that
+`modelform_factory()` makes:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+```
+
+`main/views.py`:
+
+```py
+from django import forms
+from django.views.generic import CreateView, UpdateView
+
+from main.models import Post
+
+class PostForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        fields = ["title"]
+
+class EditPost(UpdateView):
+    model = Post
+    fields = ["title"]
+
+class NewPost(CreateView):
+    model = Post
+    form_class = PostForm
+
+def _(edit: EditPost, new: NewPost):
+    reveal_type(edit.get_form())  # revealed: ModelForm[Post]
+    reveal_type(edit.get_object())  # revealed: Post
+    reveal_type(new.get_form())  # revealed: PostForm
+    reveal_type(new.object)  # revealed: Post | None
+```
+
+a `get_form_class()` of the view's own returns whatever form it likes, so the form isn't read, and
+these stubs give it no default:
+
+`main/own.py`:
+
+```py
+from django.views.generic import UpdateView
+
+from main.models import Post
+from main.views import PostForm
+
+# error: [missing-type-argument]
+class OwnFormClass(UpdateView):
+    model = Post
+
+    def get_form_class(self):
+        return PostForm
+```
+
+## A model form that doesn't name its model
+
+a model form whose base is written without its type argument is read at the `model` of its `Meta`,
+which `ModelFormMetaclass` reads with `getattr`, so a `Meta` the form inherits is read too:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+```
+
+`main/forms.py`:
+
+```py
+from django import forms
+
+from main.models import Post
+
+class PostForm(forms.ModelForm):
+    class Meta:
+        model = Post
+        fields = ["title"]
+
+class PostMeta:
+    class Meta:
+        model = Post
+        fields = ["title"]
+
+class MixedInForm(PostMeta, forms.ModelForm): ...
+
+def _(form: PostForm, mixed: MixedInForm):
+    reveal_type(form.instance)  # revealed: Post
+    reveal_type(form.save())  # revealed: Post
+    reveal_type(mixed.instance)  # revealed: Post
+    # error: [missing-attribute] "Object of type `Post` has no attribute `titel`"
+    form.instance.titel
+```
+
+a form with no `Meta` to read stays as it is written:
+
+`main/unread.py`:
+
+```py
+from django import forms
+
+# error: [missing-type-argument]
+class NoMeta(forms.ModelForm): ...
+```
+
+## A generic view that doesn't name its model in a `.by` file
+
+the model a `.by` file's view is read at is the type checker's alone: the transpiled class keeps its
+base as written, since a subscript of django's class raises on plain django. a generic subclass of a
+view stays generic, and its own subclass is read at its model:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```by
+from django.db import models
+from django.views.generic import DetailView
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+
+class PostDetail(DetailView):
+    model = Post
+
+class Titled[M: Post](DetailView[M]):
+    def title(self) -> str:
+        return self.get_object().title
+
+class TitledPost(Titled):
+    queryset = Post.objects.filter(title__startswith="a")
+
+def _(detail: PostDetail, titled: TitledPost):
+    reveal_type(detail.get_object())  # revealed: Post
+    reveal_type(titled.get_object())  # revealed: Post
+```
+
 ## Field descriptor reads
 
 Unannotated field assignments get their descriptor specialization pinned at the constructor call

@@ -132,6 +132,24 @@ pub(crate) fn inferred_base_specialization<'db>(
             }
         }
     }
+    solved_specialization(db, env, class, generic_context, &overrides)
+}
+
+/// the specialization of `generic_context`, a base `class` inherits, that every one of
+/// `overrides` fits
+///
+/// every type parameter an override constrains takes what the overrides solve it to, and every
+/// other one its default. `None` unless some override constrains a type parameter, every type
+/// parameter without a default is solved, each solution is a type the class header could write,
+/// nothing gradual and no type variable but the class's own, and every override fits the base at
+/// that specialization
+pub(crate) fn solved_specialization<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    generic_context: GenericContext<'db>,
+    overrides: &[Override<'db>],
+) -> Option<Specialization<'db>> {
     if overrides.is_empty() {
         return None;
     }
@@ -142,7 +160,7 @@ pub(crate) fn inferred_base_specialization<'db>(
         declared,
         written,
         fit,
-    } in &overrides
+    } in overrides
     {
         // a member that cannot fit the declaration at any specialization is the override
         // check's to report, against the base as it is written
@@ -252,10 +270,10 @@ fn is_subscriptable_at_runtime<'db>(
 
 /// one thing an override says about the base's type parameters: `written` has to relate to
 /// `declared` the way `fit` says — exactly, as a subtype, or as a supertype
-struct Override<'db> {
-    declared: Type<'db>,
-    written: Type<'db>,
-    fit: TypeVarVariance,
+pub(crate) struct Override<'db> {
+    pub(crate) declared: Type<'db>,
+    pub(crate) written: Type<'db>,
+    pub(crate) fit: TypeVarVariance,
 }
 
 /// a member `class` writes in its own body that can override one it inherits, not yet typed
