@@ -2353,19 +2353,40 @@ among it. a directory added asks for a collection only if it still holds a modul
 once the collection is due, and `collecting` counts that collection from then on. while the tests
 are read from the text it is `false`, as nothing an answer is from is collected
 
-the server sends `by/testItemsChanged` once a collection has finished, whether it changed the
-answer or not, so a client an answer told one was coming always sees it end, and once more after
-an answer that said one was coming, when it finished before that answer was sent, once a
-collection an answer said was coming will not come, as one the tests being taken to the text
-ended, and once an
-edit, saved or not, changed the answer, as an edit of a file pytest collected makes the file
-`unsaved` and puts its tests at the declarations its text has: with the `uri` of the file when
-the tests of that file were all that changed, and with none when the client should ask about the
-whole project again, as after a collection that changed nothing. asking again asks for no
-collection, so a client that asks each time it is told is told nothing more. a client is sent it
-only once it has been answered about the tests, never before its first answer, nor before the
-answer to a `by/testItems` that caused it. the one a collection `by/collectTests` waits for sends
-as it ends comes before that request's answer (see [collecting again](#collecting-again)). `initialize` says the server sends it, and takes
+`by/testItemsChanged` tells the client that the answer to `by/testItems` may have changed, its
+`collecting` among it: for the file of its `uri`, or, with none, for every file. the server sends
+it:
+
+- as a project's `collecting` turns from `false` to `true`, which an answer about the project's
+    files has as its own, and one about every file has while any project's is: once a collection
+    of it becomes due while the tests are taken from pytest's collection, as a save, a change on
+    disk, a workspace folder added or a `by/collectTests` asks for one, or once one only a
+    directory added asked for starts. it is not sent again while one stays coming: a collection
+    asked for again as one waits out a burst of changes, or one that takes the place of the one
+    running, sends nothing as it is asked for. nor is it sent for a
+    collection a `by/testItems` asks for, as one taking the tests to pytest's collection does,
+    whose answer says it is coming, but for a project that answer is not of, as a request for one
+    file takes every project to pytest's collection. it is sent once more after an answer that
+    said no collection was coming, when one became due, or finished, before that answer was sent
+- once a collection has finished, whether it changed the answer or not, so a client an answer
+    told one was coming always sees it end, and once more after an answer that said one was
+    coming, when it finished before that answer was sent
+- once a collection an answer said was coming will not come, as one the tests being taken to
+    the text ended
+- once an edit, saved or not, changed the answer, as an edit of a file pytest collected makes the
+    file `unsaved` and puts its tests at the declarations its text has
+
+it has the `uri` of the file when the tests of that file were all that changed, and none when the
+client should ask about the whole project again, as when a collection becomes due, or after one
+that changed nothing. while the tests are read from the text, `collecting` stays `false`, so a
+collection a `by/collectTests` asks for then is told of only as it ends. asking again asks for no
+collection, so a client that asks each time it is told is told nothing more: for a save, it is
+told a collection is coming, is answered with `collecting` `true`, is told the collection has
+ended, and is answered with `collecting` `false`. a client is sent it only once it has been
+answered about the tests, never before its first answer, nor before the answer to a
+`by/testItems` that caused it. the one sent as a collection a `by/collectTests` waits for is
+asked for, and the one sent as it ends, come before that request's answer (see
+[collecting again](#collecting-again)). `initialize` says the server sends it, and takes
 `testCollection` in a request, with `testItemsChanged` `true` under `experimental`
 
 each file says where its tests are from as its `source`: `pytest`, or `static`, read from the
@@ -2609,11 +2630,13 @@ for a `uri` no project holds, for which nothing is collected:
 - the request waits for as long as the collection runs, with no time limit: one whose collection
     never ends is answered only once the client cancels it, or the server shuts down
 - `collecting` is `true` in an answer of `by/testItems` until the collection has finished, and the
-    client is sent `by/testItemsChanged` as it finishes, as for any collection, before the answer
-    to the request. the answer's own `collecting` says whether another is coming already
+    client is sent `by/testItemsChanged` as the collection is asked for, when none was coming, and
+    as it finishes, as for any collection, both before the answer to the request. the answer's own
+    `collecting` says whether another is coming already
 - while the tests are read from the text, it is the one collection that runs, and it moves
-    nothing: `by/testItems` goes on reading the text, with `collecting` `false`, the answer is where
-    what it collected is told, and `by/testCollectionOutput` answers what it wrote. the tests being
+    nothing: `by/testItems` goes on reading the text, with `collecting` `false`, so the client is
+    sent `by/testItemsChanged` only as the collection finishes, the answer is where what it
+    collected is told, and `by/testCollectionOutput` answers what it wrote. the tests being
     taken to the text, as by a request for `"static"`, leave it running while the request waits
     for it
 - when pytest cannot collect, the answer reads every file's tests from the text and says why as

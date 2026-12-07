@@ -625,67 +625,82 @@ impl Session {
         client: &Client,
     ) {
         if self.is_workspace_trusted() {
-            self.test_collections.collect_now(
+            let began = self.test_collections.collect_now(
                 keys,
                 id,
                 std::time::Instant::now(),
                 client.main_loop_sender(),
+                self.collects_tests(),
             );
+            self.tell_collecting(began, client);
         } else {
             client.queue_action(Action::AnswerCollectTests { id, keys });
         }
     }
 
-    /// asks for a collection of the project registered under `key` once changes stop coming,
-    /// when the session collects tests at all
-    fn schedule_test_collection(&self, key: &SystemPath) {
-        if self.collects_tests() {
-            self.test_collections
-                .schedule(key, std::time::Instant::now() + test_collection::DEBOUNCE);
+    /// tells the client a project's `collecting` turned true, when it `began` to, once the
+    /// client has been answered about the tests
+    fn tell_collecting(&self, began: bool, client: &Client) {
+        if began && self.test_collections.is_answered() {
+            client.queue_action(Action::TestItemsChanged(None));
         }
     }
 
-    /// asks for a collection of every project at once, as they are set up
-    fn schedule_test_collections(&self) {
+    /// asks for a collection of every project at once, as they are set up, when the session
+    /// collects tests at all
+    fn schedule_test_collections(&self, client: &Client) {
         let keys: std::collections::BTreeSet<SystemPathBuf> =
             self.projects.keys().cloned().collect();
         self.test_collections.retain_projects(&keys);
         if !self.collects_tests() {
+            self.test_collections.stop_collecting();
             return;
         }
+        let mut began = false;
         for key in &keys {
-            self.test_collections
+            began |= self
+                .test_collections
                 .schedule(key, std::time::Instant::now());
         }
+        self.tell_collecting(began, client);
     }
 
     /// the file at `path` was saved: the tests of its project, which it may change, are
-    /// collected again
-    pub(crate) fn test_file_saved(&self, path: &SystemPath) {
-        for (key, project) in &self.projects {
-            let db = &project.db;
-            if path.starts_with(db.project().root(db)) {
-                self.schedule_test_collection(key);
-            }
-        }
-    }
-
-    /// `changes` reached the disk: the tests of each project they may change the tests of are
-    /// collected again
-    pub(crate) fn test_files_changed(&self, changes: &[ChangeEvent]) {
+    /// collected again once changes stop coming, when the session collects tests at all
+    pub(crate) fn test_file_saved(&self, path: &SystemPath, client: &Client) {
         if !self.collects_tests() {
             return;
         }
         let at = std::time::Instant::now() + test_collection::DEBOUNCE;
+        let mut began = false;
+        for (key, project) in &self.projects {
+            let db = &project.db;
+            if path.starts_with(db.project().root(db)) {
+                began |= self.test_collections.schedule(key, at);
+            }
+        }
+        self.tell_collecting(began, client);
+    }
+
+    /// `changes` reached the disk: the tests of each project they may change the tests of are
+    /// collected again
+    pub(crate) fn test_files_changed(&self, changes: &[ChangeEvent], client: &Client) {
+        if !self.collects_tests() {
+            return;
+        }
+        let at = std::time::Instant::now() + test_collection::DEBOUNCE;
+        let mut began = false;
         for (key, project) in &self.projects {
             let db = &project.db;
             let root = db.project().root(db);
             let is_module = |path: &SystemPath| {
                 is_python_source(path) && db.project().is_file_included(db, path).is_included()
             };
-            self.test_collections
+            began |= self
+                .test_collections
                 .files_changed(key, root, changes, &is_module, at);
         }
+        self.tell_collecting(began, client);
     }
 
     /// starts each test collection that is due, and asks for the answer to be looked at for an
@@ -714,6 +729,7 @@ impl Session {
         if taken.ended_what_was_coming {
             client.queue_action(Action::TestItemsChanged(None));
         }
+        self.tell_collecting(taken.began, client);
         let mut let_go = false;
         for starting in taken.starting {
             let Some(project) = self.projects.get(&starting.key) else {
@@ -1204,7 +1220,7 @@ impl Session {
         // after the projects are set up, so a document opened before its folder was added is
         // opened in the folder's project as a `didOpen` that comes now would open it
         self.synchronize_open_documents(client);
-        self.schedule_test_collections();
+        self.schedule_test_collections(client);
 
         self.watch_projects(client);
         self.register_capabilities(client);

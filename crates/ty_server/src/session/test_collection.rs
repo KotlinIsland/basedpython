@@ -21,7 +21,9 @@
 //!
 //! a request never waits for one: it answers from the last collection, and says one is coming.
 //! the client is told once any collection has ended, through the main loop, after the answer that
-//! said one was coming
+//! said one was coming, and as a project's `collecting` turns true, which it does once a
+//! collection of it is coming while the session collects, and not again until none is. one a
+//! request asks for is told of by its answer, but for a project the answer is not of
 //!
 //! `by/collectTests` asks for one at once, which ends the one running, and is answered once it,
 //! or a later one, has finished, after the news it ended. while a request waits for a collection,
@@ -55,8 +57,8 @@ use crate::session::client::Client;
 /// how long a collection waits after the last change that asked for it
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// `by/testItemsChanged`: the answer to `by/testItems` changed, for the file `uri`, or for the
-/// whole project when there is none
+/// `by/testItemsChanged`: the answer to `by/testItems` may have changed, its `collecting` among it,
+/// for the file `uri`, or for the whole project when there is none
 enum TestItemsChangedNotification {}
 
 impl Notification for TestItemsChangedNotification {
@@ -264,8 +266,33 @@ struct ProjectCollection {
     owed: Option<u64>,
     /// the generation of the last collection that finished
     settled: u64,
+    /// whether the project is collecting as an answer has it: a collection of it is coming while
+    /// the session takes the tests from pytest's collection
+    collecting: bool,
     /// a hash of the text of each file a change on disk was last looked at for, see [`text_hash`]
     seen: FxHashMap<SystemPathBuf, u64>,
+}
+
+impl ProjectCollection {
+    /// the generation of the collection coming, if one is: the one due, unless only directories
+    /// added asked for it, or the one running
+    fn coming(&self) -> Option<u64> {
+        self.due
+            .as_ref()
+            .filter(|due| due.is_coming())
+            .map(|due| due.generation)
+            .or(self.running.as_ref().map(|running| running.generation))
+    }
+
+    /// a collection is coming while the session collects: says whether `collecting` turned true
+    fn begin_collecting(&mut self) -> bool {
+        !std::mem::replace(&mut self.collecting, true)
+    }
+
+    /// keeps `collecting` only while a collection is still coming
+    fn settle_collecting(&mut self) {
+        self.collecting &= self.coming().is_some();
+    }
 }
 
 #[derive(Debug)]
@@ -470,6 +497,9 @@ pub(crate) struct TakenDue {
     /// whether a collection a request answered was coming was ended, which the client is then to
     /// be told has come, as none will
     pub(crate) ended_what_was_coming: bool,
+    /// whether a project's `collecting` turned true as its collection started, as one only
+    /// directories added asked for does
+    pub(crate) began: bool,
 }
 
 /// how a collection is run: by whom, where and on what
@@ -547,13 +577,24 @@ impl TestCollections {
         ProjectView {
             result: project.result.clone(),
             settled: project.settled,
-            coming: project
-                .due
-                .as_ref()
-                .filter(|due| due.is_coming())
-                .map(|due| due.generation)
-                .or(project.running.as_ref().map(|running| running.generation)),
+            coming: project.coming(),
         }
+    }
+
+    /// a request answered that no collection of the project registered under `key` was coming,
+    /// from the collection `settled`, and the answer was queued: says whether the client is to be
+    /// told now, as one has become coming since, or has finished already
+    pub(crate) fn answered_idle(&self, key: &SystemPath, settled: u64) -> bool {
+        self.state()
+            .projects
+            .get(key)
+            .is_some_and(|project| project.collecting || project.settled > settled)
+    }
+
+    /// whether a client has been answered about the tests, which nothing is sent about until it
+    /// has
+    pub(crate) fn is_answered(&self) -> bool {
+        self.state().answered
     }
 
     /// a request answered that the collection `generation` of the project registered under `key`
@@ -583,8 +624,9 @@ impl TestCollections {
 
     /// asks for a collection of the project registered under `key` at `at`, in place of any
     /// asked for already, which a `by/collectTests` waiting for that one then waits for instead. a
-    /// change asks [`DEBOUNCE`] after it happened
-    pub(crate) fn schedule(&self, key: &SystemPath, at: Instant) {
+    /// change asks [`DEBOUNCE`] after it happened. it is asked for only while the session
+    /// collects: says whether the project's `collecting` turned true
+    pub(crate) fn schedule(&self, key: &SystemPath, at: Instant) -> bool {
         let mut state = self.state();
         state.generation += 1;
         let generation = state.generation;
@@ -594,20 +636,24 @@ impl TestCollections {
             generation,
             added: None,
         });
+        project.begin_collecting()
     }
 
     /// asks for a collection of each project registered under one of `keys` at `now`, in place
     /// of any asked for already, for the `by/collectTests` request `id`, which is answered through
-    /// `sender` once each has finished, or a later one has
+    /// `sender` once each has finished, or a later one has. says whether a project's `collecting`
+    /// turned true, which it does only while the session `collects`
     pub(crate) fn collect_now(
         &self,
         keys: Vec<SystemPathBuf>,
         id: RequestId,
         now: Instant,
         sender: MainLoopSender,
-    ) {
+        collects: bool,
+    ) -> bool {
         let mut state = self.state();
         let mut pending = BTreeMap::new();
+        let mut began = false;
         for key in &keys {
             state.generation += 1;
             let generation = state.generation;
@@ -617,6 +663,9 @@ impl TestCollections {
                 generation,
                 added: None,
             });
+            if collects {
+                began |= project.begin_collecting();
+            }
             pending.insert(key.clone(), generation);
         }
         state.waiting.push(Waiting {
@@ -625,6 +674,7 @@ impl TestCollections {
             pending,
             sender,
         });
+        began
     }
 
     /// asks for a collection of the project registered under `key` at `at` for the directories
@@ -653,7 +703,7 @@ impl TestCollections {
     }
 
     /// asks for a collection of the project registered under `key` at once, when it has none and
-    /// none is coming
+    /// none is coming, while the session collects, for a request whose answer is of the project
     pub(crate) fn ensure(&self, key: &SystemPath, now: Instant) {
         let idle = self.state().projects.get(key).is_none_or(|project| {
             project.result.is_none() && project.running.is_none() && project.due.is_none()
@@ -665,7 +715,8 @@ impl TestCollections {
 
     /// `changes` reached the disk: asks for a collection of the project registered under `key`,
     /// whose root is `root` and whose modules `is_module` says are, at `at`, when they may change
-    /// what pytest collects from it
+    /// what pytest collects from it, while the session collects: says whether the project's
+    /// `collecting` turned true
     pub(crate) fn files_changed(
         &self,
         key: &SystemPath,
@@ -673,7 +724,7 @@ impl TestCollections {
         changes: &[ChangeEvent],
         is_module: &dyn Fn(&SystemPath) -> bool,
         at: Instant,
-    ) {
+    ) -> bool {
         let mut collect = false;
         let mut added = Vec::new();
         // each change is looked at, as each notes the text it saw
@@ -685,10 +736,12 @@ impl TestCollections {
             }
         }
         if collect {
-            self.schedule(key, at);
-        } else if !added.is_empty() {
+            return self.schedule(key, at);
+        }
+        if !added.is_empty() {
             self.schedule_for_added(key, added, at);
         }
+        false
     }
 
     /// what a change on disk asks of the project registered under `key`, whose root is `root` and
@@ -785,6 +838,12 @@ impl TestCollections {
             .projects
             .get(key)
             .is_some_and(|project| project.collected_paths.contains(path))
+    }
+
+    /// the session takes the tests from the text from now on, where no project is collecting as
+    /// an answer has it, whatever is still due or running
+    pub(crate) fn stop_collecting(&self) {
+        stop_collecting(&mut self.state());
     }
 
     /// forgets the projects not among `keys`, ending their collections. a `by/collectTests` that
@@ -955,6 +1014,7 @@ impl TestCollections {
         } = &mut *state;
         let mut starting = Vec::new();
         let mut unrequested = false;
+        let mut began = false;
         for (key, project) in projects {
             let Some(due) = project.due.take_if(|due| due.at <= now) else {
                 continue;
@@ -974,6 +1034,9 @@ impl TestCollections {
                 generation: due.generation,
                 processes: None,
             });
+            if collects {
+                began |= project.begin_collecting();
+            }
             starting.push(Starting {
                 key: key.clone(),
                 generation: due.generation,
@@ -983,14 +1046,18 @@ impl TestCollections {
         TakenDue {
             starting,
             ended_what_was_coming,
+            began,
         }
     }
 
-    /// ends every collection running that no `by/collectTests` waits for, and forgets those due.
-    /// says whether a request answered that one of them was coming, which the client is then to
-    /// be told has come, as none will
+    /// the tests are taken to the text: ends every collection running that no `by/collectTests`
+    /// waits for, and forgets those due, and no project is collecting from then on, as an answer
+    /// has it. says whether a request answered that one of them was coming, which the client is
+    /// then to be told has come, as none will
     pub(crate) fn cancel_unrequested(&self) -> bool {
-        end_unrequested(&mut self.state())
+        let mut state = self.state();
+        stop_collecting(&mut state);
+        end_unrequested(&mut state)
     }
 
     /// forgets the `by/collectTests` request `id`, which the client cancelled, and unless the
@@ -1016,6 +1083,7 @@ impl TestCollections {
         for project in state.projects.values_mut() {
             project.due = None;
             project.running = None;
+            project.collecting = false;
             owed |= project.owed.take().is_some();
         }
         let waiting = std::mem::take(&mut state.waiting);
@@ -1228,6 +1296,7 @@ impl TestCollections {
             return;
         }
         project.running = None;
+        project.settle_collecting();
         let change = change(project.result.as_deref(), &collected);
         let owed = project.owed.is_some_and(|owed| owed <= generation);
         if owed {
@@ -1257,6 +1326,14 @@ impl TestCollections {
     }
 }
 
+/// has no project of `state` collecting, as an answer has it, see
+/// [`TestCollections::stop_collecting`]
+fn stop_collecting(state: &mut State) {
+    for project in state.projects.values_mut() {
+        project.collecting = false;
+    }
+}
+
 /// ends every collection of `state` running that no `by/collectTests` waits for, and forgets those
 /// due. says whether a request answered that one of them was coming, when none as late as it is
 /// running or due any more
@@ -1274,6 +1351,7 @@ fn end_unrequested(state: &mut State) -> bool {
             .running
             .take()
             .filter(|running| is_requested(waiting, key, running.generation));
+        project.settle_collecting();
         let coming = project
             .running
             .as_ref()
@@ -1979,6 +2057,130 @@ mod tests {
         assert!(collections.answered_coming(key, coming));
     }
 
+    /// a project's `collecting` turns true once a collection of it is coming while the session
+    /// collects, and not again while one stays coming: a collection asked for again as one waits,
+    /// one that takes the place of the one running, or one that starts as another finishes. it
+    /// turns false once none is coming, and the tests taken to the text turn it false whatever is
+    /// coming, where a `by/collectTests` collection never turns it true
+    #[test]
+    fn collecting_turns_true_once_while_a_collection_is_coming() {
+        let key = SystemPath::new("/p");
+        let (sender, _events) = crossbeam::channel::unbounded();
+        let collections = TestCollections::default();
+        let take = |collects| collections.take_due(Instant::now(), &|_, _| true, collects);
+        let found = || (Collected::Found(Found::default()), ran(key));
+        let collecting = || collections.state().projects[key].collecting;
+
+        // asked for again as it waits, and as it runs
+        assert!(collections.schedule(key, Instant::now()));
+        assert!(!collections.schedule(key, Instant::now()));
+        let [first] = &take(true).starting[..] else {
+            panic!("one collection is due");
+        };
+        assert!(!collections.schedule(key, Instant::now()));
+        let taken = take(true);
+        assert!(!taken.began);
+        let [second] = &taken.starting[..] else {
+            panic!("one collection is due");
+        };
+        collections.finish(key, first.generation, found(), &sender);
+        assert!(collecting());
+        collections.finish(key, second.generation, found(), &sender);
+        assert!(!collecting());
+
+        // one due behind the one that finishes
+        assert!(collections.schedule(key, Instant::now()));
+        let [third] = &take(true).starting[..] else {
+            panic!("one collection is due");
+        };
+        assert!(!collections.schedule(key, Instant::now()));
+        collections.finish(key, third.generation, found(), &sender);
+        assert!(collecting());
+        let taken = take(true);
+        assert!(!taken.began);
+        let [fourth] = &taken.starting[..] else {
+            panic!("one collection is due");
+        };
+        collections.finish(key, fourth.generation, found(), &sender);
+        assert!(!collecting());
+
+        // asked for only by a directory added, which is coming once it starts
+        let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let added = SystemPathBuf::from_path_buf(directory.path().to_path_buf())
+            .unwrap_or_else(|path| panic!("a path of the system: {}", path.display()));
+        collections.schedule_for_added(key, vec![added], Instant::now());
+        assert!(!collecting());
+        let taken = take(true);
+        assert!(taken.began);
+        let [fifth] = &taken.starting[..] else {
+            panic!("one collection is due");
+        };
+        collections.finish(key, fifth.generation, found(), &sender);
+        assert!(!collecting());
+
+        // while the tests are read from the text, and as they are taken to pytest's collection and
+        // back
+        assert!(!collections.collect_now(
+            vec![key.to_path_buf()],
+            RequestId::from(1),
+            Instant::now(),
+            sender.clone(),
+            false,
+        ));
+        let taken = take(false);
+        assert!(!taken.began);
+        assert_eq!(taken.starting.len(), 1);
+        assert!(!collecting());
+        assert!(collections.schedule(key, Instant::now()));
+        assert!(!collections.cancel_unrequested());
+        assert!(!collecting());
+        collections.cancel_all();
+
+        // a `by/collectTests` while the session collects, and the setting taking the tests to the
+        // text
+        assert!(collections.collect_now(
+            vec![key.to_path_buf()],
+            RequestId::from(2),
+            Instant::now(),
+            sender,
+            true,
+        ));
+        collections.stop_collecting();
+        assert!(!collecting());
+    }
+
+    /// a request that answered no collection was coming is told of one that became coming before
+    /// the answer was noted, and of one that has finished by then, though that one sent no news
+    /// as it ended before the client's first answer
+    #[test]
+    fn what_was_not_coming_and_came_is_told_of() {
+        let key = SystemPath::new("/p");
+        let (sender, events) = crossbeam::channel::unbounded();
+        let collections = TestCollections::default();
+        let found = || (Collected::Found(Found::default()), ran(key));
+        let start = || {
+            let [starting] = &collections
+                .take_due(Instant::now(), &|_, _| false, true)
+                .starting[..]
+            else {
+                panic!("one collection is due");
+            };
+            starting.generation
+        };
+        collections.schedule(key, Instant::now());
+        collections.finish(key, start(), found(), &sender);
+        let view = collections.view(key);
+        assert_eq!(view.coming, None);
+        assert!(!collections.answered_idle(key, view.settled));
+
+        collections.schedule(key, Instant::now());
+        assert!(collections.answered_idle(key, view.settled));
+        collections.finish(key, start(), found(), &sender);
+        assert_eq!(events.try_iter().count(), 0);
+        assert!(collections.answered_idle(key, view.settled));
+        assert!(!collections.answered_idle(key, collections.view(key).settled));
+    }
+
     /// a collection `by/collectTests` waits for runs while the tests are read from the text, where
     /// no other does, outlives the tests being taken to the text, and has the request answered
     /// once it, or one that replaced it, has finished, or at once when its project goes. a
@@ -2014,6 +2216,7 @@ mod tests {
             RequestId::from(1),
             Instant::now(),
             sender.clone(),
+            false,
         );
         let taken = collections
             .take_due(Instant::now(), &|_, _| false, false)
@@ -2044,6 +2247,7 @@ mod tests {
             RequestId::from(2),
             Instant::now(),
             sender.clone(),
+            false,
         );
         collections.retain_projects(&BTreeSet::new());
         assert_eq!(answered(), ["2"]);
@@ -2056,6 +2260,7 @@ mod tests {
                 RequestId::from(id),
                 Instant::now(),
                 sender.clone(),
+                collects,
             );
             let taken = collections
                 .take_due(Instant::now(), &|_, _| false, collects)
@@ -2079,6 +2284,7 @@ mod tests {
             RequestId::from(3),
             Instant::now(),
             sender,
+            false,
         );
         collections.cancel_all();
         assert_eq!(answered(), ["3 ended"]);

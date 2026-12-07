@@ -5,9 +5,9 @@
 //! configuration, its plugins and hooks such as `pytest_generate_tests` and
 //! `pytest_collection_modifyitems` make of a project. A request never waits for a collection: it
 //! answers from the last one, with `collecting` while another is coming, and the client is sent
-//! `by/testItemsChanged` once it has come. Before the first has come, the files are read from the
-//! text. A file whose text differs from the text it was collected from is marked `unsaved`, and
-//! still answered from what was collected.
+//! `by/testItemsChanged` as one is asked for and once it has come. Before the first has come,
+//! the files are read from the text. A file whose text differs from the text it was collected
+//! from is marked `unsaved`, and still answered from what was collected.
 //!
 //! Collecting imports every test module, and importing a module runs whatever it does at the top
 //! level, so in a workspace the client does not trust, when the client asks for it with
@@ -202,9 +202,10 @@ impl BackgroundRequestHandler for TestItemsHandler {
     }
 
     /// answers, and then notes each collection the answer said was coming: the client is told
-    /// once it has come, after the answer, however soon it comes. nothing is sent about the tests
-    /// before the response to the request that caused it, or before the first answer, which is
-    /// put together from the collections that have finished
+    /// once it has come, after the answer, however soon it comes, and of one that has become
+    /// coming since the answer said none was. nothing is sent about the tests before the response
+    /// to the request that caused it, or before the first answer, which is put together from the
+    /// collections that have finished
     fn handle_request(
         id: &RequestId,
         snapshot: SessionSnapshot,
@@ -219,16 +220,63 @@ impl BackgroundRequestHandler for TestItemsHandler {
 /// an answer, and what follows its response
 pub(super) struct Answered {
     response: TestItemsResponse,
-    /// each project whose collection the answer says is coming, with its generation
-    coming: Vec<(SystemPathBuf, u64)>,
+    /// what the answer says of the collections of each project it takes from pytest's collection
+    coming: Vec<(SystemPathBuf, Said)>,
     /// whether the client is to be told to ask about the whole project again
     tell: bool,
 }
 
+/// what an answer says of the collections of a project
+enum Said {
+    /// the collection of this generation is coming
+    Coming(u64),
+    /// none is coming, and the answer is from the collection of this generation
+    Idle(u64),
+}
+
+impl Said {
+    /// what an answer from `source` says, when it is taken from pytest's collection
+    fn of(source: &Source) -> Option<Said> {
+        match source {
+            Source::Pytest {
+                coming: Some(generation),
+                ..
+            } => Some(Said::Coming(*generation)),
+            Source::Pytest {
+                coming: None,
+                settled,
+                ..
+            } => Some(Said::Idle(*settled)),
+            Source::Static => None,
+        }
+    }
+}
+
 impl Answered {
+    /// the answer `response` of a request that asked for a collection of each project of `began`,
+    /// whose `collecting` turned true as it did. the answer says so of the projects it is of, and
+    /// the client is told of any other, as a request for one file asks for a collection of every
+    /// project
+    fn asked(
+        response: TestItemsResponse,
+        coming: Vec<(SystemPathBuf, Said)>,
+        tell: bool,
+        began: &[SystemPathBuf],
+    ) -> Self {
+        let unseen = began
+            .iter()
+            .any(|key| coming.iter().all(|(answered, _)| answered != key));
+        Answered {
+            response,
+            coming,
+            tell: tell || unseen,
+        }
+    }
+
     /// sends the response to the request `id`, which `wrap` makes of the answer, and then notes
     /// each collection the answer said was coming: the client is told once one has ended, after
-    /// the answer, however soon it ends
+    /// the answer, however soon it ends, and at once of a project the answer said none was coming
+    /// for, when one has become coming since, or has come
     pub(super) fn respond<R: serde::Serialize>(
         self,
         id: &RequestId,
@@ -244,8 +292,11 @@ impl Answered {
         client.respond(id, Ok(wrap(response)));
         let collections = snapshot.test_collections();
         collections.answered(Instant::now());
-        for (key, generation) in coming {
-            tell |= collections.answered_coming(&key, generation);
+        for (key, said) in coming {
+            tell |= match said {
+                Said::Coming(generation) => collections.answered_coming(&key, generation),
+                Said::Idle(settled) => collections.answered_idle(&key, settled),
+            };
         }
         if tell {
             client.queue_action(Action::TestItemsChanged(None));
@@ -272,6 +323,7 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
     let setting = snapshot.global_settings().test_collection();
     let mut coming = Vec::new();
     let mut tell = false;
+    let mut began = Vec::new();
     let moves = match (&params.uri, params.test_collection) {
         (None, requested) => Some(requested),
         (Some(_), Some(TestCollection::Pytest))
@@ -288,7 +340,9 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
                 match wanted {
                     TestCollection::Pytest => {
                         for (key, _) in snapshot.projects_with_keys() {
-                            collections.schedule(key, Instant::now());
+                            if collections.schedule(key, Instant::now()) {
+                                began.push(key.to_path_buf());
+                            }
                         }
                     }
                     TestCollection::Static => tell |= collections.cancel_unrequested(),
@@ -307,12 +361,8 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
         }
         collections.ensure(key, Instant::now());
         let source = Source::of(collections.view(key));
-        if let Source::Pytest {
-            coming: Some(generation),
-            ..
-        } = &source
-        {
-            coming.push((key.to_path_buf(), *generation));
+        if let Some(said) = Said::of(&source) {
+            coming.push((key.to_path_buf(), said));
         }
         source
     };
@@ -324,11 +374,7 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
     if let Some(uri) = params.uri {
         // a file no project holds is no project's test file, and in no file of the answer
         let Some((key, db, file)) = held(snapshot, &uri) else {
-            return Answered {
-                response: answer.into_response(),
-                coming,
-                tell,
-            };
+            return Answered::asked(answer.into_response(), coming, tell, &began);
         };
         // read before the collection is looked at, which may finish meanwhile
         let read = test_items(db, file, encoding);
@@ -346,22 +392,14 @@ fn answer(snapshot: &SessionSnapshot, params: TestItemsParams) -> Answered {
             known_file(db, file, &test_file, &source),
         );
         answer.files.push(test_file);
-        return Answered {
-            response: answer.into_response(),
-            coming,
-            tell,
-        };
+        return Answered::asked(answer.into_response(), coming, tell, &began);
     }
 
     let projects: Vec<_> = snapshot.projects_with_keys().collect();
     let known = every_file(&projects, encoding, &mut source, &mut answer);
     // what the client now knows of every file
     collections.answered_known(snapshot.revision(), known);
-    Answered {
-        response: answer.into_response(),
-        coming,
-        tell,
-    }
+    Answered::asked(answer.into_response(), coming, tell, &began)
 }
 
 /// the answer to `by/collectTests` for the projects registered under `keys`, whose collections
@@ -388,12 +426,8 @@ pub(super) fn collected_answer(
             return Source::Static;
         }
         let source = Source::of(collections.view(key));
-        if let Source::Pytest {
-            coming: Some(generation),
-            ..
-        } = &source
-        {
-            coming.push((key.to_path_buf(), *generation));
+        if let Some(said) = Said::of(&source) {
+            coming.push((key.to_path_buf(), said));
         }
         source
     };

@@ -50,7 +50,7 @@ pub(crate) fn apply(session: &mut Session, client: &Client, changes: &[ChangeEve
     session.update_file_watcher(client);
 
     // what pytest collects is read from the disk, whatever the session answers from
-    session.test_files_changed(changes);
+    session.test_files_changed(changes, client);
 
     if !changed {
         tracing::debug!("The changes changed nothing the session answers from");

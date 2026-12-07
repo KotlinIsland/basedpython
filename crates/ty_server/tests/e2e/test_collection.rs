@@ -178,21 +178,19 @@ fn collected(builder: &TestServerBuilder) -> Value {
     })
 }
 
-/// the answer to `params` once no collection is coming: asked again after the client is told
-/// the one that was coming has come
+/// the answer to `params` once no collection is coming: asked again each time the client is told
+/// the tests may have changed, while the answer says one is coming
 fn settled(server: &mut TestServer, params: &Value) -> Value {
-    let answer = server
-        .send_request_await::<TestItems>(params.clone())
-        .expect("an answer");
-    if answer["collecting"] != json!(true) {
-        return answer;
+    for _ in 0..10 {
+        let answer = server
+            .send_request_await::<TestItems>(params.clone())
+            .expect("an answer");
+        if answer["collecting"] != json!(true) {
+            return answer;
+        }
+        server.await_notification::<TestItemsChanged>();
     }
-    server.await_notification::<TestItemsChanged>();
-    let answer = server
-        .send_request_await::<TestItems>(params.clone())
-        .expect("an answer");
-    assert_eq!(answer["collecting"], json!(false), "{answer:#}");
-    answer
+    panic!("no answer said the collections had come");
 }
 
 /// each item of `items`, as `kind id @ line`, its children indented under it
@@ -647,9 +645,15 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
         ids(&unsaved["files"][0]["tests"]),
         ids(&before["files"][0]["tests"])
     );
+    // the news of the first collection and of the edit, which may still be coming
+    drain_news(&mut server);
 
     server.write_file("project/tests/test_a.py", &edited)?;
     server.save_text_document("project/tests/test_a.py");
+    let coming = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told a collection is coming");
+    assert_eq!(coming, json!({}));
     let changed = server
         .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
         .expect("the client is told the file's tests changed");
@@ -1221,6 +1225,8 @@ fn a_save_collects_the_files_that_import_the_file_saved() -> Result<()> {
     server.write_file("project/tests/test_a.py", &renamed)?;
     server.open_text_document("project/tests/test_a.py", &renamed, 1);
     server.save_text_document("project/tests/test_a.py");
+    // the collection coming, and then come
+    whole_project_news(&mut server);
     whole_project_news(&mut server);
 
     let all = settled(&mut server, &json!({}));
@@ -1238,6 +1244,9 @@ fn a_save_collects_the_files_that_import_the_file_saved() -> Result<()> {
         ],
         "{all:#}"
     );
+    // the news of the file open in the client, `unsaved` until the collection came, which is
+    // looked at a debounce after the last change
+    drain_news(&mut server);
     Ok(())
 }
 
@@ -1546,6 +1555,8 @@ fn an_error_of_a_parametrize_mark_is_at_the_mark() -> Result<()> {
         None,
         "{edited:#}"
     );
+    // the news of the edit, which is looked at a debounce after it
+    drain_news(&mut server);
     Ok(())
 }
 
@@ -1741,6 +1752,10 @@ fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
         "project/tests/test_b.py",
         lsp_types::FileChangeType::Changed,
     );
+    let coming = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told a collection is coming");
+    assert_eq!(coming, json!({}));
     let uri = server.file_uri("project/tests/test_a.py");
     let started = std::time::Instant::now();
     loop {
@@ -1794,6 +1809,68 @@ fn a_request_for_one_file_moves_the_session_only_to_a_collection() -> Result<()>
         .expect("an answer");
     assert_eq!(alone["files"][0]["source"], "pytest", "{alone:#}");
     assert_eq!(collections(&server), ["collect"]);
+    Ok(())
+}
+
+/// a collection a request asks for, as one taking the tests to pytest's collection does, is told
+/// of by the answer, which says it is coming. the client is told of it only for a project the
+/// answer is not of, after the answer, as a request for one file takes every project to pytest's
+/// collection
+#[test]
+fn a_collection_a_request_asks_for_is_told_of_by_its_answer() -> Result<()> {
+    let builder = builder(
+        &json!({"items": [], "errors": []}),
+        Some(json!({"testCollection": "static"})),
+    )?
+    .with_workspace(SystemPath::new("other"), None)?
+    .with_file(
+        SystemPath::new("other/pyproject.toml"),
+        "[tool.pytest.ini_options]\n\n[tool.ty.environment]\npython = \"../project/env\"\n",
+    )?
+    .with_file(
+        SystemPath::new("other/tests/test_b.py"),
+        "def test_b():\n    pass\n",
+    )?
+    .with_file(SystemPath::new("by/hold"), "")?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+
+    let every = server
+        .send_request_await::<TestItems>(json!({ "testCollection": "pytest" }))
+        .expect("an answer");
+    assert_eq!(every["collecting"], json!(true), "{every:#}");
+    no_news(&mut server);
+    server
+        .send_request_await::<TestItems>(json!({ "testCollection": "static" }))
+        .expect("an answer");
+    drain_news(&mut server);
+
+    let uri = server.file_uri("project/tests/test_a.py");
+    let before = server.arrivals().len();
+    let id = server.send_request::<TestItems>(json!({ "uri": uri, "testCollection": "pytest" }));
+    let alone = server.await_response::<TestItems>(&id).expect("an answer");
+    assert_eq!(alone["collecting"], json!(true), "{alone:#}");
+    let told = server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the other project is collecting");
+    assert_eq!(told, json!({}));
+    no_news(&mut server);
+    let news = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
+    let arrivals: Vec<&Arrival> = server.arrivals()[before..]
+        .iter()
+        .filter(|arrival| **arrival == news || **arrival == Arrival::Response(id.clone()))
+        .collect();
+    assert_eq!(
+        arrivals,
+        [&Arrival::Response(id.clone()), &news],
+        "{arrivals:?}"
+    );
+
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    settled(&mut server, &json!({}));
+    drain_news(&mut server);
     Ok(())
 }
 
@@ -1899,6 +1976,9 @@ fn an_edit_is_told_of_after_any_collection() -> Result<()> {
 
     std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
     server.save_text_document("project/tests/test_a.py");
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told a collection is coming");
     let started = std::time::Instant::now();
     while collections(&server).len() < 3 {
         assert!(started.elapsed() < Duration::from_secs(30), "no collection");
@@ -2105,13 +2185,150 @@ fn a_collection_that_changes_nothing_tells_the_client_it_ended() -> Result<()> {
     write(&builder, "by/answer.json", &answer)?;
     let mut server = builder.build().wait_until_workspaces_are_initialized();
     settled(&mut server, &json!({}));
+    drain_news(&mut server);
 
     server.save_text_document("project/tests/test_a.py");
+    for told in ["is coming", "ended"] {
+        let told = server
+            .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+            .unwrap_or_else(|error| panic!("the client is told the collection {told}: {error:?}"));
+        assert_eq!(told, json!({}));
+    }
+    assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// waits for the client to be told the tests may have changed, and asks about every file again,
+/// as a client that asks each time it is told does: says whether the answer has `collecting`
+fn answer_news(server: &mut TestServer) -> bool {
     let told = server
         .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
-        .expect("the client is told the collection ended");
-    assert_eq!(told, json!({}));
+        .expect("the client is told the tests may have changed");
+    assert_eq!(told, json!({}), "news of the whole project");
+    let answer = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    answer["collecting"] == json!(true)
+}
+
+/// the client is told nothing more for a while
+fn no_news(server: &mut TestServer) {
+    let told = server.try_await_notification::<TestItemsChanged>(Some(Duration::from_millis(700)));
+    assert!(told.is_err(), "no news: {told:?}");
+}
+
+/// a save tells the client a collection is coming as it asks for one, before the collection has
+/// ended, and again once it has ended: a client that asks again each time it is told sees
+/// `collecting` turn true and back, and is told nothing more, as asking asks for no collection
+#[test]
+fn a_save_tells_the_client_a_collection_is_coming() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+    drain_news(&mut server);
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    server.save_text_document("project/tests/test_a.py");
+    assert!(answer_news(&mut server), "the collection is coming");
+    no_news(&mut server);
+
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    assert!(!answer_news(&mut server), "the collection has ended");
+    no_news(&mut server);
     assert_eq!(collections(&server), ["collect", "collect"]);
+    Ok(())
+}
+
+/// a client that has not been answered about the tests is told nothing of a collection coming:
+/// its first answer says so
+#[test]
+fn a_collection_coming_before_the_first_answer_tells_the_client_nothing() -> Result<()> {
+    let builder = builder(&json!({}), None)?.with_file(SystemPath::new("by/hold"), "")?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    server.save_text_document("project/tests/test_a.py");
+    no_news(&mut server);
+
+    let coming = server
+        .send_request_await::<TestItems>(json!({}))
+        .expect("an answer");
+    assert_eq!(coming["collecting"], json!(true), "{coming:#}");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    assert!(!answer_news(&mut server), "the collection has ended");
+    drain_news(&mut server);
+    Ok(())
+}
+
+/// a collection asked for again while one is coming, as a burst of saves does as it waits, or one
+/// that takes the place of the one running, tells the client nothing as it is asked for:
+/// `collecting` stays true until the last of them has ended
+#[test]
+fn a_collection_asked_for_again_while_one_is_coming_tells_the_client_once() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+    drain_news(&mut server);
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    server.save_text_document("project/tests/test_a.py");
+    server.save_text_document("project/tests/test_a.py");
+    assert!(answer_news(&mut server), "the collection is coming");
+    let started = std::time::Instant::now();
+    while collections(&server).len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    server.save_text_document("project/tests/test_a.py");
+    while collections(&server).len() < 3 {
+        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    no_news(&mut server);
+
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    assert!(!answer_news(&mut server), "the collections have ended");
+    no_news(&mut server);
+    assert_eq!(collections(&server), ["collect", "collect", "collect"]);
+    Ok(())
+}
+
+/// `by/collectTests` from no collection coming tells the client one is coming as it asks for it,
+/// and that it has ended, both before its answer
+#[test]
+fn a_request_tells_the_client_a_collection_is_coming_before_its_answer() -> Result<()> {
+    let builder = builder(&json!({}), None)?;
+    let answer = collected(&builder);
+    write(&builder, "by/answer.json", &answer)?;
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    settled(&mut server, &json!({}));
+    drain_news(&mut server);
+
+    std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
+    let before = server.arrivals().len();
+    let id = server.send_request::<CollectTests>(json!({}));
+    assert!(answer_news(&mut server), "the collection is coming");
+    std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
+    let collected = collect_tests_answer(&mut server, &id);
+    assert_eq!(collected["collecting"], json!(false), "{collected:#}");
+
+    let told = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
+    let arrivals: Vec<&Arrival> = server.arrivals()[before..]
+        .iter()
+        .filter(|arrival| **arrival == told || **arrival == Arrival::Response(id.clone()))
+        .collect();
+    assert_eq!(
+        arrivals,
+        [&told, &told, &Arrival::Response(id.clone())],
+        "{arrivals:?}"
+    );
+    assert!(!answer_news(&mut server), "the collection has ended");
+    no_news(&mut server);
     Ok(())
 }
 
@@ -2268,7 +2485,21 @@ fn a_request_collects_once_while_the_tests_are_read_from_the_text() -> Result<()
         .expect("an answer");
     assert_eq!(read["files"][0]["source"], "static", "{read:#}");
 
-    let collected = collect_tests(&mut server, &json!({}));
+    // no answer of `by/testItems` says the collection is coming, so the client is told only that
+    // it ended
+    let before = server.arrivals().len();
+    let id = server.send_request::<CollectTests>(json!({}));
+    let collected = collect_tests_answer(&mut server, &id);
+    let told = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
+    let arrivals: Vec<&Arrival> = server.arrivals()[before..]
+        .iter()
+        .filter(|arrival| **arrival == told || **arrival == Arrival::Response(id.clone()))
+        .collect();
+    assert_eq!(
+        arrivals,
+        [&told, &Arrival::Response(id.clone())],
+        "{arrivals:?}"
+    );
     assert_eq!(collected["files"][0]["source"], "pytest", "{collected:#}");
     assert_eq!(
         ids(&collected["files"][0]["tests"])[1],
@@ -2378,6 +2609,9 @@ fn a_request_cancelled_leaves_its_collection_to_finish() -> Result<()> {
 
     std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
     let id = server.send_request::<CollectTests>(json!({}));
+    server
+        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .expect("the client is told the collection is coming");
     let started = std::time::Instant::now();
     while collections(&server).len() < 2 {
         assert!(started.elapsed() < Duration::from_secs(30), "no collection");

@@ -28,7 +28,7 @@ impl SyncNotificationHandler for DidSaveTextDocumentHandler {
         publish_all_document_diagnostics(session, client);
 
         if let DocumentKey::File(path) = DocumentKey::from_uri(&params.text_document.uri) {
-            session.test_file_saved(&path);
+            session.test_file_saved(&path, client);
         }
 
         Ok(())
