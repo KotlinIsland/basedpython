@@ -2,6 +2,76 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.6
+
+```sh
+uv add --dev "basedpython>=0.0.6"
+```
+
+### django
+
+- a [template or route named in python](https://kotlinisland.github.io/basedpython/frameworks/django/#template-and-route-names)
+    that django would not find is reported where it is written, as `unresolved-template` and
+    `unresolved-route`: a template given to `render()`, `get_template()`, a `TemplateResponse` or a
+    view's `template_name`, a route given to `reverse()`, `redirect()` or `resolve_url()`, a
+    `RedirectView`'s `pattern_name` and a login url of `django.contrib.auth`, its settings
+    included. the arguments a route is reversed with are checked against its pattern and every
+    pattern it is included under. each call is told by the function it calls, whatever it is
+    imported as, and a name is reported only where everything django would search is written out
+- a template django would refuse to compile is reported where the mistake is written: an
+    `{% endblock %}` naming another block, a block named twice, an `{% else %}`, `{% elif %}` or
+    `{% empty %}` out of place, arguments a filter or a tag does not take, django's own, its
+    `i18n`, `static`, `l10n`, `tz` and `cache` libraries' and a library's `simple_tag`,
+    `inclusion_tag` and `simple_block_tag`, an expression django cannot read, and a `{% load %}`
+    of a word no library has the name of. blocks are paired, and an unknown tag or filter is
+    looked for, the way django's own parser does it
+- a tag library's tags and filters are read whether it registers them as decorators or by calling
+    `Library`'s methods, as `register.filter("shout", shout)` does
+- a template directory written as an f-string, as `f"{BASE_DIR}/templates"`, is read
+- the field names of `select_related()`, `prefetch_related()`, `distinct()`, `update()`,
+    `bulk_update()`, `save(update_fields=...)`, `refresh_from_db(fields=...)`, a model's
+    `Meta.indexes`, `Meta.unique_together` and `Meta.constraints`, and a `ModelAdmin`'s options are
+    checked as django checks them
+- a queryset carries the names `annotate()`, `alias()` and `values()` add to it, and a filtered
+    relation's, so `order_by()`, a lookup or `values()` naming one is accepted, and an annotation
+    named as a field of the model is reported
+- `pk`, the automatic `id` and a foreign key's `<name>_id` take what their field takes, in a
+    lookup, `create()`, the constructor and an assignment, and a property with a setter is a
+    constructor keyword
+- a field an abstract model's child removes, as `username = None`, is not a field of the child
+- a queryset method a class of the project overrides is left alone, through a manager and a
+    related manager too
+
+### pytest
+
+- each value a `parametrize` mark passes is typed as the value of a binding of its own, and
+    checked against an annotated parameter as an assignment to the annotation is, so `[1, 2]`
+    passed to a `list[float]` is accepted
+- a fixture is looked up by asking only the bindings whose syntax may give it the requested name,
+    which makes a cold go to definition on a fixture such as `monkeypatch` much faster
+- a fixture pytest fails a test for as it sets it up is reported: `fixture-scope-mismatch` where
+    a fixture requests one of a narrower scope, `cyclic-fixture-dependency` at each request of a
+    cycle of fixtures, and `missing-request-param` where `request.param` is read and nothing passes
+    the fixture a parameter
+- a call of a fixture, which fails the test, is reported as `direct-fixture-call` where it
+    certainly runs
+
+### editor
+
+- the [tests of a project](https://kotlinisland.github.io/basedpython/features/editor/#the-tests-pytest-collects)
+    are collected while `by check` reports errors, and a `.by` module that cannot be read, parsed
+    or transpiled is collected as pytest collects a `.py` python cannot compile
+- [`by/collectTests`](https://kotlinisland.github.io/basedpython/features/editor/#collecting-again)
+    collects a project's tests again on request, `collecting` is `true` from the moment a
+    collection is due until its result is served, and `by/testItemsChanged` is sent as a
+    collection becomes due and whenever one ends
+
+### other changes
+
+- the package requires python 3.9, and has its own summary, keywords and classifiers
+- the runner keeps a module spec when run as a script, so python 3.15 no longer warns
+    `Module globals is missing a __spec__.loader` when pytest formats a collection error
+
 ## 0.0.5
 
 ```sh
