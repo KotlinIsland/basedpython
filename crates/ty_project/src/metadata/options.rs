@@ -20,8 +20,8 @@ use ruff_db::diagnostic::render::{
     ConciseRenderer, FullRenderer, GithubRenderer, GitlabRenderer, Renderer, SarifRenderer,
 };
 use ruff_db::diagnostic::{
-    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, FileResolver, Severity, Span,
-    SubDiagnostic, SubDiagnosticSeverity,
+    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, FileResolver, ISSUE_TRACKER_URL,
+    Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredFileSystem;
@@ -1985,8 +1985,10 @@ fn build_include_filter(
         );
         Box::new(diagnostic.sub(SubDiagnostic::new(
             SubDiagnosticSeverity::Info,
-            "Please open an issue on the ty repository \
-            and share the patterns that caused the error.",
+            format_args!(
+                "Please open an issue at {ISSUE_TRACKER_URL}/new \
+                and share the patterns that caused the error.",
+            ),
         )))
     })
 }
@@ -2061,8 +2063,10 @@ fn build_exclude_filter(
         );
         Box::new(diagnostic.sub(SubDiagnostic::new(
             SubDiagnosticSeverity::Info,
-            "Please open an issue on the ty repository \
-            and share the patterns that caused the error.",
+            format_args!(
+                "Please open an issue at {ISSUE_TRACKER_URL}/new \
+                and share the patterns that caused the error.",
+            ),
         )))
     })?;
 
@@ -3771,8 +3775,10 @@ fn build_module_glob_set(
 
         Some(Box::new(diagnostic.sub(SubDiagnostic::new(
             SubDiagnosticSeverity::Info,
-            "Please open an issue on the ty repository \
-            and share the patterns that caused the error.",
+            format_args!(
+                "Please open an issue at {ISSUE_TRACKER_URL}/new \
+                and share the patterns that caused the error.",
+            ),
         ))))
     })
 }

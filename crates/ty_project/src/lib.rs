@@ -1378,7 +1378,7 @@ where
             match error.payload.downcast_ref::<salsa::Cancelled>() {
                 None => {
                     // Add a diagnostic (by not early returning) for
-                    // any non Salsa panic (a bug in ty)
+                    // any non Salsa panic (a bug in by)
                 }
                 Some(salsa::Cancelled::PropagatedPanic) => {
                     // Add a diagnostic for propagated Salsa panics. That is, query `A`
@@ -1473,6 +1473,37 @@ mod tests {
         assert_eq!(diagnostic.id(), DiagnosticId::Panic);
         let message = diagnostic.headline_message();
         assert!(message.contains("when transpiling"), "{message}");
+        Ok(())
+    }
+
+    /// a panic is a bug in by, so the report sends the user to basedpython's issue tracker
+    #[test]
+    fn a_panic_report_points_at_the_basedpython_issue_tracker() -> ruff_db::system::Result<()> {
+        let project = ProjectMetadata::new("test", SystemPathBuf::from("/"));
+        let mut db = TestDb::new(project);
+        db.write_file("test.py", "")?;
+        let file = system_path_to_file(&db, "test.py").unwrap();
+
+        let caught = catch_panic(&db, file, PanicActivity::Checking, || {
+            std::panic::resume_unwind(Box::new("a bug"))
+        });
+
+        let diagnostic = caught.expect_err("the panic is reported");
+        let subs: Vec<String> = diagnostic
+            .sub_diagnostics()
+            .iter()
+            .take(2)
+            .map(|sub| sub.concise_message().to_string())
+            .collect();
+        assert_eq!(
+            subs,
+            [
+                "This indicates a bug in by.",
+                "If you could open an issue at \
+                https://github.com/KotlinIsland/basedpython/issues/new?title=%5Bpanic%5D, \
+                we'd be very appreciative!",
+            ]
+        );
         Ok(())
     }
 

@@ -18,6 +18,10 @@ use crate::files::File;
 pub mod render;
 mod stylesheet;
 
+/// basedpython's issue tracker: the issues of the `repository` this crate inherits from the
+/// workspace
+pub const ISSUE_TRACKER_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
+
 /// A collection of information that can be rendered into a diagnostic.
 ///
 /// A diagnostic is a collection of information gathered by a tool intended
@@ -100,18 +104,18 @@ impl Diagnostic {
         diag
     }
 
-    /// Adds sub diagnostics that tell the user that this is a bug in ty
+    /// Adds sub diagnostics that tell the user that this is a bug in by
     /// and asks them to open an issue on GitHub.
     pub fn add_bug_sub_diagnostics(&mut self, url_encoded_title: &str) {
         self.sub(SubDiagnostic::new(
             SubDiagnosticSeverity::Info,
-            "This indicates a bug in ty.",
+            "This indicates a bug in by.",
         ));
 
         self.sub(SubDiagnostic::new(
             SubDiagnosticSeverity::Info,
             format_args!(
-                "If you could open an issue at https://github.com/astral-sh/ty/issues/new?title={url_encoded_title}, we'd be very appreciative!"
+                "If you could open an issue at {ISSUE_TRACKER_URL}/new?title={url_encoded_title}, we'd be very appreciative!"
             ),
         ));
         self.sub(SubDiagnostic::new(

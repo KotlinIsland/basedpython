@@ -234,7 +234,7 @@ impl OutputFormat {
 /// crates/ty_python_semantic/resources/mdtest/mro.md:465 Fixing the diagnostics caused a fatal error:
 ///        error[internal-error]: Applying fixes introduced a syntax error. Reverting changes.
 ///        --> src/mdtest_snippet.py:1:1
-///        info: This indicates a bug in ty.
+///        info: This indicates a bug in by.
 /// ```
 struct Indented<T>(T);
 
