@@ -504,7 +504,7 @@ fn django_endpoints(db: &dyn Db) -> Vec<Endpoint> {
         Some(root) => vec![db.program_file(root)],
         None => db
             .project()
-            .files(db)
+            .source_files(db)
             .iter()
             .map(|file| db.program_file(file))
             .filter(|file| binds_urlpatterns(db, *file))

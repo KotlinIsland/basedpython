@@ -60,17 +60,27 @@ impl IndexedFiles {
 
     /// Permanently freezes the project's file-set input without cloning the indexed files.
     pub(super) fn freeze(db: &mut dyn Db, project: Project) {
-        let state = {
-            let files = project.file_set(db);
-            std::mem::replace(&mut *files.state.lock(), State::Lazy)
-        };
-
+        let files = project.file_set(db).take();
         project
             .set_file_set(db)
             .with_durability(Durability::NEVER_CHANGE)
-            .to(Self {
-                state: Mutex::new(state),
-            });
+            .to(files);
+    }
+
+    /// the same as [`Self::freeze`], for the files of [`Project::source_files`]
+    pub(super) fn freeze_source(db: &mut dyn Db, project: Project) {
+        let files = project.source_file_set(db).take();
+        project
+            .set_source_file_set(db)
+            .with_durability(Durability::NEVER_CHANGE)
+            .to(files);
+    }
+
+    /// moves the state out of `self`, leaving it lazy
+    fn take(&self) -> Self {
+        Self {
+            state: Mutex::new(std::mem::replace(&mut *self.state.lock(), State::Lazy)),
+        }
     }
 
     /// Returns a mutable view on the index that allows cheap in-place mutations.

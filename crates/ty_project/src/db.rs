@@ -1249,8 +1249,8 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use ruff_db::Db as _;
-    use ruff_db::files::{FileRootKind, system_path_to_file};
-    use ruff_db::system::{DbWithWritableSystem as _, SystemPathBuf, TestSystem};
+    use ruff_db::files::{File, FileRootKind, system_path_to_file};
+    use ruff_db::system::{DbWithWritableSystem as _, MemoryFileSystem, SystemPathBuf, TestSystem};
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_trivia::textwrap::dedent;
     use salsa::plumbing::current_revision;
@@ -1258,7 +1258,7 @@ mod tests {
     use ty_python_semantic::Db as _;
 
     use crate::db::testing::TestDb;
-    use crate::watch::ChangeEvent;
+    use crate::watch::{ChangeEvent, CreatedKind, DeletedKind};
     use crate::{Db, ProjectDatabase, ProjectMetadata};
 
     #[test]
@@ -1456,6 +1456,92 @@ mod tests {
         assert_eq!(
             venv_root.kind_at_time_of_creation(&db),
             FileRootKind::SearchPath
+        );
+
+        Ok(())
+    }
+
+    fn sorted_paths(db: &ProjectDatabase, files: impl IntoIterator<Item = File>) -> Vec<String> {
+        let mut paths: Vec<String> = files
+            .into_iter()
+            .map(|file| file.path(db).to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// a project of two files and a directory its configuration excludes
+    fn project_with_an_excluded_directory() -> anyhow::Result<(MemoryFileSystem, ProjectDatabase)> {
+        let system = TestSystem::default();
+        let fs = system.memory_file_system().clone();
+        let root = SystemPathBuf::from("/project");
+        fs.write_files_all([
+            (
+                root.join("pyproject.toml"),
+                "[project]\nname = \"p\"\n\n[tool.ty.src]\nexclude = [\"generated\"]\n",
+            ),
+            (root.join("manage.py"), ""),
+            (root.join("app/views.py"), ""),
+            (root.join("generated/out.py"), ""),
+        ])?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let db = ProjectDatabase::fallible(metadata, system)?;
+        Ok((fs, db))
+    }
+
+    #[test]
+    fn source_files_are_the_whole_project_whatever_the_check_paths() -> anyhow::Result<()> {
+        let (_, mut db) = project_with_an_excluded_directory()?;
+        let project = db.project();
+        let whole = sorted_paths(&db, project.files(&db).iter());
+        assert_eq!(whole, ["/project/app/views.py", "/project/manage.py"]);
+        assert_eq!(sorted_paths(&db, project.source_files(&db).iter()), whole);
+
+        project.set_included_paths(&mut db, vec![SystemPathBuf::from("/project/app/views.py")]);
+
+        assert_eq!(
+            sorted_paths(&db, project.files(&db).iter()),
+            ["/project/app/views.py"]
+        );
+        assert_eq!(sorted_paths(&db, project.source_files(&db).iter()), whole);
+
+        Ok(())
+    }
+
+    #[test]
+    fn source_files_follow_files_made_and_removed_outside_the_check_paths() -> anyhow::Result<()> {
+        let (fs, mut db) = project_with_an_excluded_directory()?;
+        let project = db.project();
+        project.set_included_paths(&mut db, vec![SystemPathBuf::from("/project/app/views.py")]);
+        project.source_files(&db);
+
+        // an edit can't change which files are the project's, so the walk is kept
+        fs.write_file_all("/project/manage.py", "import os\n")?;
+        db.apply_changes(&[ChangeEvent::file_content_changed(SystemPathBuf::from(
+            "/project/manage.py",
+        ))]);
+        assert!(!project.source_file_set(&db).is_lazy());
+
+        let urls = SystemPathBuf::from("/project/app/urls.py");
+        fs.write_file_all(&urls, "")?;
+        db.apply_changes(&[ChangeEvent::Created {
+            path: urls,
+            kind: CreatedKind::File,
+        }]);
+        let manage = SystemPathBuf::from("/project/manage.py");
+        fs.remove_file(&manage)?;
+        db.apply_changes(&[ChangeEvent::Deleted {
+            path: manage,
+            kind: DeletedKind::File,
+        }]);
+
+        assert_eq!(
+            sorted_paths(&db, project.source_files(&db).iter()),
+            ["/project/app/urls.py", "/project/app/views.py"]
+        );
+        assert_eq!(
+            sorted_paths(&db, project.files(&db).iter()),
+            ["/project/app/views.py"]
         );
 
         Ok(())

@@ -451,6 +451,9 @@ impl Complaint {
 
 #[cfg(test)]
 mod tests {
+    use ruff_db::system::SystemPathBuf;
+    use ty_project::Db as _;
+
     use crate::django_template::tests::TemplateTest;
 
     /// a django project whose url tree can be walked in full
@@ -619,6 +622,28 @@ mod tests {
                 def detail(request, id: int): ...
                 ",
             ),
+            [
+                "invalid-route-handler Error: `detail` takes no argument named `pk` \
+                 [views.detail]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_route_is_reported_when_the_paths_checked_leave_out_the_settings() {
+        // `ty check blog/urls.py` reports on that file alone, and the settings module
+        // the url tree is walked from is still the one `manage.py` names
+        let mut test = project(
+            &urls_for("<int:pk>/", "detail"),
+            "
+            def detail(request, id: int): ...
+            ",
+        );
+        let project = test.db.project();
+        project.set_included_paths(&mut test.db, vec![SystemPathBuf::from("/src/blog/urls.py")]);
+
+        assert_eq!(
+            test.python_diagnostics("blog/urls.py"),
             [
                 "invalid-route-handler Error: `detail` takes no argument named `pk` \
                  [views.detail]"

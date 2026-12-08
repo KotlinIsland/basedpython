@@ -168,8 +168,8 @@ fn a_template_is_never_read_as_python() -> anyhow::Result<()> {
 #[test]
 fn a_template_named_on_the_command_line_is_still_not_read_as_python() -> anyhow::Result<()> {
     // a path passed explicitly is otherwise taken to be something ty can analyze,
-    // whatever its extension. with only the template checked no settings module is
-    // found from the checked files, so the template rules stay quiet too
+    // whatever its extension. it is checked as a template instead, under the
+    // settings the project's `manage.py` names though that is not among the paths
     let case = django_project(&[("blog/templates/blog/post.html", "{% for book in books %}\n")])?;
 
     assert_cmd_snapshot!(
@@ -177,10 +177,11 @@ fn a_template_named_on_the_command_line_is_still_not_read_as_python() -> anyhow:
             .arg("--output-format=concise")
             .arg("blog/templates/blog/post.html"),
         @"
-    success: true
-    exit_code: 0
+    success: false
+    exit_code: 1
     ----- stdout -----
-    All checks passed!
+    blog/templates/blog/post.html:1:1: error[unclosed-template-block] unclosed `for`
+    Found 1 diagnostic
 
     ----- stderr -----
     WARN No python files found under the given path(s)
@@ -402,8 +403,6 @@ fn a_setting_has_the_type_the_settings_module_gives_it() -> anyhow::Result<()> {
         )],
     )?;
 
-    // no path is named: naming one narrows the project to it, and the settings
-    // module is then no more part of the project than any other file it excludes
     assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @r"
     success: false
     exit_code: 1
@@ -418,6 +417,88 @@ fn a_setting_has_the_type_the_settings_module_gives_it() -> anyhow::Result<()> {
 
     ----- stderr -----
     ");
+
+    Ok(())
+}
+
+#[test]
+fn a_file_named_on_the_command_line_reads_the_whole_projects_settings() -> anyhow::Result<()> {
+    // the paths choose which files are reported on, not what the program is: the
+    // settings module is named by `manage.py`, which is not among the checked files
+    let case = django_project(&[(
+        "blog/reads_settings.py",
+        "
+        from django.conf import settings
+
+        reveal_type(settings.ROOT_URLCONF)
+        ",
+    )])?;
+
+    write_installed(
+        &case,
+        &[(
+            "django/conf/__init__.py",
+            "from typing import Any\n\
+             \n\
+             class LazySettings:\n\
+             \x20   def __getattr__(self, name: str) -> Any: ...\n\
+             \n\
+             settings = LazySettings()\n",
+        )],
+    )?;
+
+    assert_cmd_snapshot!(
+        case.command()
+            .arg("--output-format=concise")
+            .arg("blog/reads_settings.py"),
+        @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    blog/reads_settings.py:4:1: warning[undefined-reveal] `reveal_type` used without importing it
+    blog/reads_settings.py:4:13: info[revealed-type] Revealed type: `str`
+    Found 2 diagnostics
+
+    ----- stderr -----
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn a_route_is_checked_when_only_its_urlconf_is_named_on_the_command_line() -> anyhow::Result<()> {
+    // the url tree is walked from the `ROOT_URLCONF` of the settings module, which
+    // is not among the checked files
+    let case = django_project(&[(
+        "blog/urls.py",
+        r#"
+        from django.urls import path
+
+        from blog import views
+
+        app_name = "blog"
+
+        urlpatterns = [
+            path("<int:missing>/", views.index, name="broken"),
+        ]
+        "#,
+    )])?;
+
+    assert_cmd_snapshot!(
+        case.command()
+            .arg("--output-format=concise")
+            .arg("blog/urls.py"),
+        @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    blog/urls.py:9:28: error[invalid-route-handler] `index` takes no argument named `missing`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    "
+    );
 
     Ok(())
 }

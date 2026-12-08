@@ -208,7 +208,7 @@ fn named_outside(db: &dyn Db, project: Project) -> NamedOutside {
     let mut added = Vec::new();
     let mut anywhere = false;
 
-    for file in &project.files(db) {
+    for file in &project.source_files(db) {
         let found = named_outside_in(db, file);
         changed.extend(found.changed.iter().copied());
         added.extend(found.added.iter().cloned());

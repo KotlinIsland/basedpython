@@ -34,8 +34,12 @@ pub(crate) struct ProjectFilesFilter<'a> {
 
 impl<'a> ProjectFilesFilter<'a> {
     pub(crate) fn from_project(db: &'a dyn Db, project: Project) -> Self {
+        Self::of_scope(db, project, WalkScope::Checked)
+    }
+
+    fn of_scope(db: &'a dyn Db, project: Project, scope: WalkScope) -> Self {
         Self {
-            included_paths: project.included_paths_or_root(db),
+            included_paths: scope.roots(db, project),
             src_filter: &project.settings(db).src().files,
             force_exclude: project.force_exclude(db),
         }
@@ -127,18 +131,48 @@ enum CheckPathMatch {
     Full,
 }
 
+/// which of a project's files a walk collects
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkScope {
+    /// the files under the paths the current run checks (see [`Project::files`])
+    Checked,
+    /// every file of the project, whatever paths the current run checks (see
+    /// [`Project::source_files`])
+    Source,
+}
+
+impl WalkScope {
+    fn roots(self, db: &dyn Db, project: Project) -> &[SystemPathBuf] {
+        match self {
+            WalkScope::Checked => project.included_paths_or_root(db),
+            WalkScope::Source => std::slice::from_ref(&project.metadata(db).root),
+        }
+    }
+}
+
 pub(crate) struct ProjectFilesWalker {
     /// If set, the walker only visits paths that lead to one of these paths.
     ///
     /// Otherwise, the visitor walks all paths recursively, except paths that are excluded or
     /// not included by the project.
     incremental_paths: Option<BTreeSet<SystemPathBuf>>,
+
+    scope: WalkScope,
 }
 
 impl ProjectFilesWalker {
     pub(crate) fn full() -> Self {
         Self {
             incremental_paths: None,
+            scope: WalkScope::Checked,
+        }
+    }
+
+    /// a walker of every file of the project, whatever paths the current run checks
+    pub(crate) fn source() -> Self {
+        Self {
+            incremental_paths: None,
+            scope: WalkScope::Source,
         }
     }
 
@@ -146,6 +180,7 @@ impl ProjectFilesWalker {
     pub(crate) fn incremental(paths: impl IntoIterator<Item = SystemPathBuf>) -> Self {
         Self {
             incremental_paths: Some(deduplicate_nested_paths(paths).collect()),
+            scope: WalkScope::Checked,
         }
     }
 
@@ -160,7 +195,7 @@ impl ProjectFilesWalker {
     /// Queries that read the collected files' contents record those dependencies themselves.
     pub(crate) fn collect_vec(self, db: &dyn Db) -> (Vec<IndexedFile>, Vec<Diagnostic>) {
         let project = db.project();
-        let root_paths = project.included_paths_or_root(db);
+        let root_paths = self.scope.roots(db, project);
 
         let walker = if let Some(incremental_paths) = &self.incremental_paths {
             if incremental_paths.is_empty() {
@@ -181,7 +216,7 @@ impl ProjectFilesWalker {
             return (Vec::new(), Vec::new());
         };
 
-        let filter = ProjectFilesFilter::from_project(db, project);
+        let filter = ProjectFilesFilter::of_scope(db, project, self.scope);
         let exclude_scripts = project.settings(db).src().exclude_scripts;
         let files = std::sync::Mutex::new(Vec::new());
         let diagnostics = std::sync::Mutex::new(Vec::new());

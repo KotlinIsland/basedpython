@@ -1218,7 +1218,7 @@ fn function_templates(db: &dyn Db, function: Definition<'_>) -> Vec<String> {
 fn project_modules(db: &dyn Db) -> ProjectModules {
     let mut modules: Vec<(String, File)> = db
         .project()
-        .files(db)
+        .source_files(db)
         .iter()
         .filter(|file| !is_stub(db, *file))
         .filter_map(|file| Some((module_name_of(db, file)?, file)))

@@ -165,7 +165,7 @@ impl Code<'_> {
             if !self.read.insert(file) {
                 continue;
             }
-            let own = self.project.files(self.db).contains(file);
+            let own = self.project.source_files(self.db).contains(file);
             if !own {
                 let found = overrides_in_file(self.db, file);
                 if found.urlconf_unknown {
@@ -203,7 +203,7 @@ impl Code<'_> {
                 };
                 // the project's own modules are read with the project, and what
                 // they import is not a middleware's code
-                if !self.project.files(self.db).contains(next) {
+                if !self.project.source_files(self.db).contains(next) {
                     self.unread.push(next);
                 }
             }

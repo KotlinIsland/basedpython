@@ -808,7 +808,7 @@ pub(crate) fn tag_libraries(db: &dyn Db, project: Project) -> Box<[Library]> {
 
     // the project's own, wherever in it they sit. these come first so that an app
     // that is both the project's and installed is reported as the project's
-    for file in &project.files(db) {
+    for file in &project.source_files(db) {
         if !is_stub(db, file) && is_templatetags_module(db, file) {
             found.extend(library(db, file, LibrarySource::Project, false));
         }
@@ -1555,7 +1555,7 @@ pub(crate) struct BoundName {
 pub(crate) fn bound_names(db: &dyn Db, names: &[&str]) -> Vec<BoundName> {
     let mut found = Vec::new();
 
-    for file in &db.project().files(db) {
+    for file in &db.project().source_files(db) {
         if is_stub(db, file) || !mentions(db, file, names) {
             continue;
         }
@@ -1627,7 +1627,7 @@ where
 {
     let mut found = Vec::new();
 
-    for file in &project.files(db) {
+    for file in &project.source_files(db) {
         // a stub declares types, never a url pattern or a rendered template
         if is_stub(db, file) {
             continue;
@@ -2379,7 +2379,7 @@ pub(super) fn enclosing_settings_file(db: &dyn Db, project: Project, file: File)
 /// have to land on the same file twice running.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn settings_naming(db: &dyn Db, project: Project) -> Box<[SettingsNaming]> {
-    settings_source::settings_namings(db, &project.files(db)).into_boxed_slice()
+    settings_source::settings_namings(db, &project.source_files(db)).into_boxed_slice()
 }
 
 /// reads a settings module's assignments into the settings that matter here
@@ -4055,7 +4055,7 @@ impl<'ast> Visitor<'ast> for DjangoClassVisitor<'_> {
 #[salsa::tracked(returns(copy))]
 fn project_uses_django(db: &dyn Db, project: Project) -> bool {
     project
-        .files(db)
+        .source_files(db)
         .iter()
         .any(|file| file_names_django(db, file))
 }
@@ -4179,7 +4179,7 @@ pub(crate) fn admin_registrations(db: &dyn Db, project: Project) -> AdminRegistr
     let mut registered = Vec::new();
     let mut complete = true;
 
-    for file in &project.files(db) {
+    for file in &project.source_files(db) {
         // a stub declares types, never a registration django runs
         if is_stub(db, file) {
             continue;

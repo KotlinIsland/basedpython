@@ -711,7 +711,7 @@ pub(super) fn overrides(db: &dyn Db, project: Project) -> Overrides {
     let mut settings_modules = Vec::new();
     let mut urlconfs = Vec::new();
 
-    for file in &project.files(db) {
+    for file in &project.source_files(db) {
         let found = overrides_in_file(db, file);
         merged.templates |= found.templates;
         merged.middleware |= found.middleware;

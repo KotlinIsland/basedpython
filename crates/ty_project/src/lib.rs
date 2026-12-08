@@ -84,6 +84,13 @@ pub struct Project {
     #[returns(ref)]
     file_set: IndexedFiles,
 
+    /// the files of the project as its configuration makes it, whatever paths the current run
+    /// was restricted to (see [`Self::source_files`]). indexed, lazily, only while check paths
+    /// narrow `file_set`, since otherwise the two are one set
+    #[default]
+    #[returns(ref)]
+    source_file_set: IndexedFiles,
+
     /// The metadata describing the project, including the unresolved options.
     ///
     /// We box the metadata here because it's a fairly large type and
@@ -300,6 +307,7 @@ impl Project {
         .durability(Durability::MEDIUM)
         .open_fileset_durability(Durability::LOW)
         .file_set_durability(Durability::LOW)
+        .source_file_set_durability(Durability::LOW)
         .new(db)
     }
 
@@ -357,6 +365,7 @@ impl Project {
             .to(force_exclude);
 
         IndexedFiles::freeze(db, self);
+        IndexedFiles::freeze_source(db, self);
     }
 
     #[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
@@ -977,6 +986,51 @@ impl Project {
         }
     }
 
+    /// the files of the project as its root and `src` configuration make it, whatever paths the
+    /// current run was restricted to
+    ///
+    /// `ty check <paths>` chooses which files are reported on, not what the program is. a
+    /// reading of the whole program, like the settings module a django project's `manage.py`
+    /// names, has to see every file plain `ty check` sees, or a file's diagnostics would depend
+    /// on which other files were named beside it. this is [`Self::files`] when no check paths
+    /// narrow the project, and otherwise a walk of its own, made the first time it is asked for
+    pub fn source_files(self, db: &dyn Db) -> Indexed<'_> {
+        if self.included_paths_list(db).is_empty() {
+            return self.files(db);
+        }
+
+        match self.source_file_set(db).get() {
+            Index::Lazy(vacant) => {
+                let _entered =
+                    tracing::debug_span!("Project::index_source_files", project = %self.name(db))
+                        .entered();
+                let start = ruff_db::Instant::now();
+
+                // a walk's diagnostics are the checked files' to report, and the files the check
+                // paths leave out are no file's to report on
+                let (files, _) = ProjectFilesWalker::source().collect_vec(db);
+
+                tracing::info!(
+                    "Indexed {} source file(s) in {:.3}s",
+                    files.len(),
+                    start.elapsed().as_secs_f64()
+                );
+                vacant.set(files, Vec::new())
+            }
+            Index::Indexed(indexed) => indexed,
+        }
+    }
+
+    /// returns whether the files of [`Self::source_files`] had been indexed apart from the
+    /// checked files, and so are walked again when next asked for
+    fn forget_source_files(self, db: &mut dyn Db) -> bool {
+        if self.source_file_set(db).is_lazy() {
+            return false;
+        }
+        self.set_source_file_set(db).to(IndexedFiles::lazy());
+        true
+    }
+
     /// Returns all scripts in the project, including explicitly opened scripts.
     ///
     /// Scripts are identified solely by the presence of a PEP 723 script metadata block.
@@ -1003,8 +1057,9 @@ impl Project {
     fn reload_files(self, db: &mut dyn Db) -> bool {
         tracing::debug!("Reloading files for project `{}`", self.name(db));
 
+        let forgot_source = self.forget_source_files(db);
         if self.file_set(db).is_lazy() {
-            return false;
+            return forgot_source;
         }
         // Force a re-index of the files in the next revision.
         self.set_file_set(db).to(IndexedFiles::lazy());

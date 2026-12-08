@@ -158,6 +158,11 @@ impl ProjectDatabase {
         let mut removed_paths = BTreeSet::default();
         let mut reload_project = false;
         let mut reload_project_files = false;
+        // the files the check paths leave out are never walked again here, so the project's
+        // whole set (`Project::source_files`) is walked afresh after anything that may add a file
+        // to it or take one away
+        let mut forget_source_files = false;
+        let exclude_scripts = project.settings(self).src().exclude_scripts;
         let mut refresh_program_settings = false;
         // TODO: This should be removed once the incremental checker is ported
         // over to the `ignore` crate, since the `ignore` crate will respect
@@ -198,6 +203,7 @@ impl ProjectDatabase {
                 if configuration_paths.is_configuration(path, &project_root) {
                     result.database_changed |= File::sync_path(self, path);
                     reload_project = true;
+                    forget_source_files = true;
 
                     continue;
                 }
@@ -213,6 +219,7 @@ impl ProjectDatabase {
                     )
                 {
                     result.database_changed |= File::sync_path(self, path);
+                    forget_source_files = true;
                     if let Some(directory) = path.parent()
                         && !is_within_build_output(self.system(), directory, &walk_roots)
                         && project.is_directory_included(self, directory)
@@ -239,12 +246,14 @@ impl ProjectDatabase {
                 {
                     result.database_changed |= File::sync_path(self, path);
                     reload_project_files = true;
+                    forget_source_files = true;
 
                     continue;
                 }
 
                 if is_ignore_file(path) && project.settings(self).src().respect_ignore_files {
                     result.database_changed |= File::sync_path(self, path);
+                    forget_source_files = true;
                     if let Some(directory) = path.parent() {
                         if project
                             .included_paths_or_root(self)
@@ -291,6 +300,19 @@ impl ProjectDatabase {
                     refresh_program_settings = true;
                 }
             }
+
+            // an edit changes which files are the project's only by making a file a script or no
+            // longer one, which matters where scripts are excluded
+            forget_source_files |= match change {
+                ChangeEvent::Changed { .. } => exclude_scripts,
+                ChangeEvent::Opened(_)
+                | ChangeEvent::Created { .. }
+                | ChangeEvent::Deleted { .. }
+                | ChangeEvent::Rescan => true,
+                ChangeEvent::CreatedVirtual(_)
+                | ChangeEvent::ChangedVirtual(_)
+                | ChangeEvent::DeletedVirtual(_) => false,
+            };
 
             match change {
                 ChangeEvent::Changed { path, .. }
@@ -511,6 +533,10 @@ impl ProjectDatabase {
                     result.database_changed |= project.update_environment_error(self, &error);
                 }
             }
+        }
+
+        if forget_source_files {
+            result.database_changed |= project.forget_source_files(self);
         }
 
         result.database_changed |= project.remove_files_under(self, removed_paths);
