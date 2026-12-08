@@ -289,12 +289,20 @@ impl ty_project::ProjectChecker for DjangoChecker {
         django_template_diagnostics(db, file)
     }
 
+    // the two below read the whole project, whatever paths the run checks, so asking first is
+    // what keeps a project without django from walking it to check one file
     fn check_python_file(&self, db: &dyn Db, file: ProgramFile<'_>) -> Vec<Diagnostic> {
+        if !project::has_django(db, db.project()) {
+            return Vec::new();
+        }
         let env = &ProgramEnvironment::from_file(file);
         django_python_diagnostics(db, env, file.file(db))
     }
 
     fn django_settings_file(&self, db: &dyn Db) -> Option<File> {
+        if !project::has_django(db, db.project()) {
+            return None;
+        }
         *project::settings_file(db, db.project())
     }
 }
