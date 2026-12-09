@@ -154,7 +154,10 @@ impl ClassSubscripts<'_> {
                 None
             }
         };
-        if form == Some(SpecialFormType::Literal) {
+        if matches!(
+            form,
+            Some(SpecialFormType::Literal | SpecialFormType::Range)
+        ) {
             return;
         }
         match subscript.slice.as_ref() {

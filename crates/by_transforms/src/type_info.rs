@@ -402,7 +402,8 @@ pub(crate) trait TypeInfo {
     fn is_callable_form(&self, expr: &Expr) -> bool;
 
     /// the typing form a subscript of `value` is, however it is spelled, whose subscript is
-    /// written apart from any other's: `typing.Annotated` or `typing.Literal`, or neither, as
+    /// written apart from any other's: `typing.Annotated`, `typing.Literal` or
+    /// `ty_extensions.Range`, or none of them, as
     /// every path that reaches `value` reads it — see [`SemanticModel::typing_form_paths`]. a
     /// pass that writes the subscript reports a conflict, which no one spelling is right for
     fn subscript_reading(&self, value: &Expr) -> Reading<Option<SpecialFormType>>;
