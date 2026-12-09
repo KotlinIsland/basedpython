@@ -17,6 +17,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::{
@@ -190,8 +191,6 @@ pub(in crate::types) struct FieldString<'db> {
     /// whether what the reading refuses is an error: django drops an entry of a model form's
     /// `Meta.exclude` it can't resolve, for one
     pub(in crate::types) checked: bool,
-    /// the values of the other entries of the list it is in
-    pub(in crate::types) siblings: Box<[Box<str>]>,
 }
 
 /// a field string read against one model
@@ -657,40 +656,38 @@ struct Strings<'a, 'db> {
     models: SmallVec<[StaticClassLiteral<'db>; 1]>,
     reading: FieldReading<'db>,
     checked: bool,
+    only: Option<TextRange>,
 }
 
 impl<'db> Strings<'_, 'db> {
     fn of(self, literals: &[&ast::ExprStringLiteral]) -> Vec<FieldString<'db>> {
-        let values: Vec<&str> = literals
-            .iter()
-            .map(|literal| literal.value.to_str())
-            .collect();
         literals
             .iter()
-            .enumerate()
-            .map(|(index, literal)| FieldString {
+            .filter(|literal| is_wanted(self.only, literal))
+            .map(|literal| FieldString {
                 site: self.site,
                 owner: Name::new(self.owner),
                 literal: literal.range(),
-                value: values[index].into(),
+                value: literal.value.to_str().into(),
                 text_start: text_start(literal),
                 models: self.models.clone(),
                 reading: self.reading,
                 checked: self.checked,
-                siblings: values
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index)
-                    .map(|(_, value)| Box::from(*value))
-                    .collect(),
             })
             .collect()
     }
 }
 
-/// the field strings of `class`'s body binding `name` to `value`. `enclosing` is the class whose
-/// body `class` is declared in, which a nested `Meta` is read for, and `call_class` answers the
-/// class an element of an index or constraint list calls
+/// whether `literal` is one of the strings asked for: `only` the literal at that range, or all
+fn is_wanted(only: Option<TextRange>, literal: &ast::ExprStringLiteral) -> bool {
+    only.is_none_or(|only| only == literal.range())
+}
+
+/// the field strings of `class`'s body binding `name` to `value`, or `only` the one whose literal
+/// is at that range. `enclosing` is the class whose body `class` is declared in, which a nested
+/// `Meta` is read for, and `call_class` answers the class an element of an index or constraint
+/// list calls
+#[expect(clippy::too_many_arguments)]
 pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -699,6 +696,7 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     name: &'a str,
     value: &'a ast::Expr,
     call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
+    only: Option<TextRange>,
 ) -> Vec<FieldString<'db>> {
     let strings = |site, models: SmallVec<_>, reading, checked| Strings {
         site,
@@ -706,6 +704,7 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
         models,
         reading,
         checked,
+        only,
     };
     let one = |model| SmallVec::from_elem(model, 1);
 
@@ -1071,13 +1070,15 @@ fn crud_view_strings<'a, 'db>(
 /// the field strings of a call of `bound_method`, where it calls a queryset method of django's:
 /// the field names `order_by()` and the like take, the keys of a dict unpacked into the
 /// keywords of `filter()` and the like, and the names of the `F()` expressions any of them is
-/// given. `expression_type` answers the type of an expression of the call
+/// given. `expression_type` answers the type of an expression of the call. with `only`, just the
+/// string whose literal is at that range
 pub(in crate::types) fn queryset_call_field_strings<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     bound_method: BoundMethodType<'db>,
     call: &ast::ExprCall,
     expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    only: Option<TextRange>,
 ) -> Vec<FieldString<'db>> {
     let Some((method_name, kind)) = django_queryset_method(db, env, bound_method) else {
         return Vec::new();
@@ -1100,6 +1101,7 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
         models: models.clone(),
         reading,
         checked: true,
+        only,
     };
 
     let mut found = Vec::new();
@@ -1110,6 +1112,7 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 .args
                 .iter()
                 .filter_map(ast::Expr::as_string_literal_expr)
+                .filter(|literal| is_wanted(only, literal))
                 .filter(|literal| {
                     let name = literal.value.to_str();
                     !is_added(name.strip_prefix('-').unwrap_or(name))
@@ -1129,6 +1132,7 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 .filter_map(|keyword| keyword.value.as_dict_expr())
                 .flat_map(|dict| &dict.items)
                 .filter_map(|item| item.key.as_ref()?.as_string_literal_expr())
+                .filter(|literal| is_wanted(only, literal))
                 .filter(|literal| {
                     let key = literal.value.to_str();
                     !is_method_own_keyword(method_name.as_str(), key) && !is_added(key)
@@ -1198,6 +1202,9 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 };
                 expressions.visit_expr(part);
                 literals.extend(expressions.found.into_iter().filter(|literal| {
+                    if !is_wanted(only, literal) {
+                        return false;
+                    }
                     let path = literal.value.to_str();
                     let root = path.split_once("__").map_or(path, |(root, _)| root);
                     !own_names.contains(&root)
@@ -1282,20 +1289,19 @@ fn is_django_f(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
 // ---------------------------------------------------------------------------
 
 /// the names a segment of `string` read on `model` may be completed to, each with its field's
-/// type, in the order the model declares them. `first` says the segment is the first of its
-/// path, where the names the list's other entries give are left out
+/// type, in the order the model declares them, leaving out `taken`
 pub(in crate::types) fn field_candidates<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     string: &FieldString<'db>,
     model: StaticClassLiteral<'db>,
-    first: bool,
+    taken: &FxHashSet<&str>,
 ) -> Vec<(Name, Type<'db>)> {
     let fields = model.fields(db, None, CodeGeneratorKind::Django);
     fields
         .iter()
         .filter(|(name, field)| {
-            if first && string.siblings.iter().any(|sibling| **sibling == ***name) {
+            if taken.contains(name.as_str()) {
                 return false;
             }
             match string.reading {

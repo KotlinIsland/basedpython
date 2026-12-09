@@ -4832,6 +4832,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             name.id.as_str(),
             value,
             call_class,
+            None,
         );
         self.report_django_field_strings(&strings);
     }
@@ -13444,6 +13445,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             bound_method,
             call_expression,
             &expression_type,
+            None,
         );
         self.report_django_field_strings(&strings);
 

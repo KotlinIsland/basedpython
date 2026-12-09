@@ -11,6 +11,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{self as ast, AnyNodeRef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::FxHashSet;
 use ty_python_core::semantic_index;
 
 use super::definitions_for_attribute_in_class_hierarchy;
@@ -28,7 +29,8 @@ pub struct DjangoFieldStringAt<'db> {
     pub uses: &'static str,
     /// the field the segment names on each model the string is read against, where it names one
     pub targets: Vec<DjangoFieldTarget<'db>>,
-    /// the fields the segment may be completed to, of the model the path before it reaches
+    /// the fields the segment may be completed to, of the model the path before it reaches.
+    /// only [`django_field_string_completions_at`] gives them
     pub candidates: Vec<DjangoFieldCandidate<'db>>,
 }
 
@@ -58,9 +60,28 @@ pub fn django_field_string_at<'db>(
     model: &SemanticModel<'db>,
     offset: TextSize,
 ) -> Option<DjangoFieldStringAt<'db>> {
+    field_string_reading(model, offset, false)
+}
+
+/// [`django_field_string_at`], with the fields the segment at `offset` may be completed to
+pub fn django_field_string_completions_at<'db>(
+    model: &SemanticModel<'db>,
+    offset: TextSize,
+) -> Option<DjangoFieldStringAt<'db>> {
+    field_string_reading(model, offset, true)
+}
+
+fn field_string_reading<'db>(
+    model: &SemanticModel<'db>,
+    offset: TextSize,
+    with_candidates: bool,
+) -> Option<DjangoFieldStringAt<'db>> {
     let db = model.db();
     let env = model.program_environment();
-    let string = field_string_at(model, offset)?;
+    let (string, siblings) = field_string_at(model, offset, with_candidates)?;
+    // the names the other entries of its list give are left out of a first segment
+    let siblings: FxHashSet<&str> = siblings.iter().map(|sibling| &**sibling).collect();
+    let no_siblings = FxHashSet::default();
     // a position on the string's prefix or opening quotes is before its value
     let within = offset.checked_sub(string.text_start?)?.to_usize();
     if within > string.value.len() {
@@ -89,8 +110,9 @@ pub fn django_field_string_at<'db>(
         {
             targets.push(target);
         }
-        if !matches!(names, Some(django::SegmentNames::Lookup)) {
-            for (name, ty) in django::field_candidates(db, &env, &string, segment_model, first) {
+        if with_candidates && !matches!(names, Some(django::SegmentNames::Lookup)) {
+            let taken = if first { &siblings } else { &no_siblings };
+            for (name, ty) in django::field_candidates(db, &env, &string, segment_model, taken) {
                 if !candidates.iter().any(|candidate| candidate.name == name) {
                     candidates.push(DjangoFieldCandidate { name, ty });
                 }
@@ -155,8 +177,13 @@ fn target<'db>(
 }
 
 /// the field string whose literal holds `offset`, found by asking the code around the literal
-/// for the strings it reads
-fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<FieldString<'db>> {
+/// for the strings it reads, and, `with_siblings`, the values of the other strings of the list,
+/// call or dict it is an entry of
+fn field_string_at<'db>(
+    model: &SemanticModel<'db>,
+    offset: TextSize,
+    with_siblings: bool,
+) -> Option<(FieldString<'db>, Vec<Box<str>>)> {
     let db = model.db();
     let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
     // a position outside a string has no need of the tree walk
@@ -176,10 +203,35 @@ fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<
             AnyNodeRef::ExprStringLiteral(literal) => Some((index, *literal)),
             _ => None,
         })?;
-    let find = |strings: Vec<FieldString<'db>>| {
-        strings
+    let only = Some(literal.range());
+    let siblings = || {
+        if !with_siblings {
+            return Vec::new();
+        }
+        let entries: Vec<&ast::Expr> = match ancestors.get(index + 1) {
+            Some(AnyNodeRef::ExprList(list)) => list.elts.iter().collect(),
+            Some(AnyNodeRef::ExprTuple(tuple)) => tuple.elts.iter().collect(),
+            Some(AnyNodeRef::ExprSet(set)) => set.elts.iter().collect(),
+            Some(AnyNodeRef::Arguments(arguments)) => arguments.args.iter().collect(),
+            Some(AnyNodeRef::ExprDict(dict)) => dict
+                .items
+                .iter()
+                .filter_map(|item| item.key.as_ref())
+                .collect(),
+            _ => Vec::new(),
+        };
+        entries
             .into_iter()
-            .find(|string| string.literal == literal.range())
+            .filter_map(ast::Expr::as_string_literal_expr)
+            .filter(|entry| entry.range() != literal.range())
+            .map(|entry| Box::from(entry.value.to_str()))
+            .collect()
+    };
+    let find = |strings: Vec<FieldString<'db>>| {
+        let string = strings
+            .into_iter()
+            .find(|string| string.literal == literal.range())?;
+        Some((string, siblings()))
     };
     let env = model.program_environment();
     let expression_type = |expression: &ast::Expr| expression.inferred_type(model);
@@ -205,6 +257,7 @@ fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<
                         method,
                         call,
                         &expression_type,
+                        only,
                     )) {
                         return Some(string);
                     }
@@ -221,6 +274,7 @@ fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<
                     outwards.as_slice(),
                     name,
                     value,
+                    only,
                 ));
             }
             AnyNodeRef::StmtAnnAssign(ast::StmtAnnAssign {
@@ -238,6 +292,7 @@ fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<
                     outwards.as_slice(),
                     name,
                     value,
+                    only,
                 ));
             }
             // a string reaches no code beyond the statement holding it
@@ -256,6 +311,7 @@ fn class_attribute_strings<'db>(
     outwards: &[AnyNodeRef<'_>],
     name: &ast::ExprName,
     value: &ast::Expr,
+    only: Option<TextRange>,
 ) -> Vec<FieldString<'db>> {
     let db = model.db();
     let (class, at) = class;
@@ -279,6 +335,7 @@ fn class_attribute_strings<'db>(
         name.id.as_str(),
         value,
         call_class,
+        only,
     )
 }
 

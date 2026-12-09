@@ -78,6 +78,7 @@ mod django_fields;
 
 pub use django_fields::{
     DjangoFieldCandidate, DjangoFieldStringAt, DjangoFieldTarget, django_field_string_at,
+    django_field_string_completions_at,
 };
 
 mod data_flow;

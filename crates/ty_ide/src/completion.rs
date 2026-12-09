@@ -32,8 +32,9 @@ use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, Member
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
     ValueUse, call_result_assignable_to, class_binds_member, context_sensitive_members,
-    declared_assignment_type, django_field_string_at, expected_return_type, extension_members,
-    is_awaitable, is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
+    declared_assignment_type, django_field_string_completions_at, expected_return_type,
+    extension_members, is_awaitable, is_known_assignable_to, overridable_members,
+    takes_no_arguments, value_supports,
 };
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
@@ -111,7 +112,7 @@ pub fn completion<'db>(
 
         // a string naming a django model's fields offers nothing but the fields of the model
         // the path before the cursor reaches
-        if let Some(field) = django_field_string_at(&model, offset) {
+        if let Some(field) = django_field_string_completions_at(&model, offset) {
             let typed = TextRange::new(field.range.start(), offset.max(field.range.start()));
             let mut completions = Completions::new(
                 db,
@@ -12938,6 +12939,53 @@ def q():
         assert_snapshot!(builder.build().snapshot(), @"
         author
         published
+        ");
+    }
+
+    #[test]
+    fn django_field_string_leaves_out_only_what_its_own_group_names() {
+        // each `unique_together` group is checked on its own, so a field another group names
+        // may still be named in this one
+        let builder = crate::goto_definition::test::django_lookup_builder("")
+            .with_django_settings()
+            // django checks the options of a model `ModelBase` registers
+            .site_packages(
+                "django/db/models/base.pyi",
+                "from typing import Any, ClassVar\n\
+                 from typing_extensions import Self\n\
+                 from django.db.models.manager import Manager\n\
+                 \n\
+                 class ModelBase(type): ...\n\
+                 \n\
+                 class Model(metaclass=ModelBase):\n\
+                 \x20   objects: ClassVar[Manager[Self]]\n\
+                 \x20   pk: Any",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+            )
+            .source("settings.py", "INSTALLED_APPS = ['shelves']\n")
+            .source("shelves/__init__.py", "")
+            .source(
+                "shelves/models.py",
+                r#"
+from django.db import models
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+    row = models.CharField(max_length=10)
+    spot = models.CharField(max_length=10)
+
+    class Meta:
+        unique_together = [("place", "row"), ("spot", "<CURSOR>")]
+"#,
+            )
+            .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        place
+        row
         ");
     }
 
