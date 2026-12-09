@@ -1746,17 +1746,29 @@ fn lower_generator(
     ))
 }
 
-/// a nested function has no interpreted twin to hold its computed defaults, so the
-/// environment it carries holds them and the boundary fills them itself. the function the
-/// call reaches is the one this is said of, which for a generator is the one that builds
-/// its suspended frame
-fn hold_computed_defaults_on_the_environment(
+/// a nested function has no interpreted twin, so a call only the twin could answer is
+/// answered by the environment it carries or not compiled at all: the environment holds
+/// its computed defaults and the boundary fills them itself, while a required parameter
+/// after a defaulted one is the twin's to refuse a call without. the function the call
+/// reaches is the one this is said of, which for a generator is the one that builds its
+/// suspended frame
+fn defaults_without_a_twin(
     builder: &mut FunctionBuilder,
     receiver: Option<Receiver<'_>>,
     language: Language,
+    required_after_a_default: bool,
     computed_defaults: &[usize],
 ) -> Lowered<()> {
-    if !matches!(receiver, Some(Receiver::Implicit(_))) || computed_defaults.is_empty() {
+    if !matches!(receiver, Some(Receiver::Implicit(_))) {
+        return Ok(());
+    }
+    if required_after_a_default {
+        return Err(Decline::new(
+            "a required parameter after a defaulted one is the interpreted definition's to \
+             refuse a call without, and a nested function has none",
+        ));
+    }
+    if computed_defaults.is_empty() {
         return Ok(());
     }
     if !language.defaults_evaluated_at_the_def() {
@@ -1803,6 +1815,7 @@ fn lower_generator_constructor(
         &[],
     )?;
     takes_the_first_iterator(nested, &mut signed);
+    let required_after_a_default = signed.required_after_a_default();
     let Signature {
         params,
         defaults,
@@ -1826,10 +1839,11 @@ fn lower_generator_constructor(
     builder.variadic(vararg, kwarg);
     builder.binding_kinds(posonly, kwonly);
     builder.deferring(deferring);
-    hold_computed_defaults_on_the_environment(
+    defaults_without_a_twin(
         &mut builder,
         receiver,
         language,
+        required_after_a_default,
         &computed_defaults,
     )?;
     builder.computed_defaults(computed_defaults);
@@ -8802,18 +8816,11 @@ fn lower_function_with_receiver(
     builder.variadic(vararg, kwarg);
     builder.binding_kinds(posonly, kwonly);
     builder.deferring(deferring);
-    // the interpreted definition is who raises for one of these left out, and a nested function
-    // has none
-    if matches!(receiver, Some(Receiver::Implicit(_))) && required_after_a_default {
-        return Err(Decline::new(
-            "a required parameter after a defaulted one is the interpreted definition's to \
-             refuse a call without, and a nested function has none",
-        ));
-    }
-    hold_computed_defaults_on_the_environment(
+    defaults_without_a_twin(
         &mut builder,
         receiver,
         unit.language,
+        required_after_a_default,
         &computed_defaults,
     )?;
     builder.computed_defaults(computed_defaults);

@@ -9899,6 +9899,46 @@ data class B(A):
 }
 
 #[test]
+fn a_nested_function_with_a_required_parameter_after_a_defaulted_one_declines_in_every_form() {
+    // the interpreted definition is what refuses a call leaving `b` out, and a nested
+    // function has none. a generator, a coroutine and an async generator are reached
+    // through the function that builds their suspended frame, which is held to the rule
+    // the plain function is
+    let reasons = declines(
+        "\
+from collections.abc import AsyncIterator, Iterator
+
+def plain() -> object:
+    def g(a: int = 1, b: int) -> int:
+        return a + b
+    return g
+
+def counts() -> object:
+    def g(a: int = 1, b: int) -> Iterator[int]:
+        yield a + b
+    return g
+
+def awaits() -> object:
+    async def g(a: int = 1, b: int) -> int:
+        return a + b
+    return g
+
+def yields_async() -> object:
+    async def g(a: int = 1, b: int) -> AsyncIterator[int]:
+        yield a + b
+    return g
+",
+    );
+    for outer in ["plain", "counts", "awaits", "yields_async"] {
+        assert!(
+            reasons.iter().any(|(name, reason)| name == outer
+                && reason.contains("a required parameter after a defaulted one")),
+            "{outer}: {reasons:?}"
+        );
+    }
+}
+
+#[test]
 fn a_dunder_with_no_slot_of_its_own_is_not_declined_for_one() {
     // `PyNumberMethods` has no complex field, so `complex(x)` finds `__complex__` by
     // name — the method table is all it ever needed

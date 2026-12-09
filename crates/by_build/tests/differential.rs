@@ -14780,6 +14780,87 @@ def yields_async() -> Callable[..., AsyncIterator[int]]:
 }
 
 #[test]
+fn a_nested_generator_refuses_a_call_leaving_out_a_required_parameter_after_a_defaulted_one() {
+    // the interpreted definition is what refuses a call leaving `b` out, and a nested
+    // function has none, so each frame making one of these closures is left interpreted,
+    // as it is for a nested plain function. a generator's definition refuses when the
+    // generator first resumes rather than when it is called
+    agree_leaving(
+        "nestedgenrequired",
+        "\
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from typing import Any
+
+
+def drained(f: Callable[..., Any], *args: object, **kwargs: object) -> object:
+    try:
+        made = f(*args, **kwargs)
+    except TypeError as e:
+        return f'call: {e}'
+    try:
+        return list(made)
+    except TypeError as e:
+        return f'resume: {e}'
+
+
+def driven(f: Callable[..., Any], *args: object, **kwargs: object) -> object:
+    try:
+        made = f(*args, **kwargs)
+    except TypeError as e:
+        return f'call: {e}'
+    try:
+        made.send(None)
+    except StopIteration as stop:
+        return stop.value
+    except TypeError as e:
+        return f'resume: {e}'
+    return 'suspended'
+
+
+def counts() -> Callable[..., Iterator[int]]:
+    def g(a: int = 1, b: int) -> Iterator[int]:
+        yield a + b
+
+    return g
+
+
+def awaits() -> Callable[..., Coroutine[object, object, int]]:
+    async def g(a: int = 1, b: int) -> int:
+        return a + b
+
+    return g
+
+
+def yields_async() -> Callable[..., AsyncIterator[int]]:
+    async def g(a: int = 1, b: int) -> AsyncIterator[int]:
+        yield a + b
+
+    return g
+
+
+def plain() -> Callable[..., int]:
+    def g(a: int = 1, b: int) -> int:
+        return a + b
+
+    return g
+",
+        &[
+            "m.drained(m.counts())",
+            "m.drained(m.counts(), 2)",
+            "m.drained(m.counts(), b=5)",
+            "m.drained(m.counts(), 2, 5)",
+            "m.driven(m.awaits())",
+            "m.driven(m.awaits(), b=5)",
+            "m.driven(lambda *a, **k: m.yields_async()(*a, **k).__anext__())",
+            "m.driven(lambda *a, **k: m.yields_async()(*a, **k).__anext__(), b=5)",
+            "m.drained(lambda *a, **k: [m.plain()(*a, **k)])",
+            "m.drained(lambda *a, **k: [m.plain()(*a, **k)], b=5)",
+        ],
+        &["counts", "awaits", "yields_async", "plain"],
+    );
+}
+
+#[test]
 fn a_def_in_a_loop_whose_default_is_computed_is_declined() {
     // a frame allocates its environment once, so two passes of the loop would put their
     // defaults in one field and the first closure would find the second's object. python
