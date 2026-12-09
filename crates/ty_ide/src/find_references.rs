@@ -283,6 +283,48 @@ def q():
     }
 
     #[test]
+    fn references_django_field_strings_in_another_file() {
+        // a file naming the field only as a segment of a longer string is searched too
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+"#,
+        )
+        .source(
+            "blog/views.py",
+            r#"
+from blog.queries import Shelf
+
+def v():
+    Shelf.objects.filter(**{"place__icontains": "a"})
+    Shelf.objects.order_by("-place__lower")
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.references(), @r#"
+        info[references]: Found 3 references
+         --> src/blog/queries.by:7:5
+          |
+        7 |     place = models.CharField(max_length=10)
+          |     -----
+          |
+         ::: src/blog/views.py:5:30
+          |
+        5 |     Shelf.objects.filter(**{"place__icontains": "a"})
+          |                              -----
+        6 |     Shelf.objects.order_by("-place__lower")
+          |                              -----
+        "#);
+    }
+
+    #[test]
     fn references_do_not_mix_global_and_nonlocal_comprehension_walruses() {
         let test = cursor_test(
             "

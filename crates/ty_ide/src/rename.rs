@@ -731,6 +731,41 @@ def q():
         "#);
     }
 
+    #[test]
+    fn rename_django_field_rewrites_the_strings_of_another_file() {
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+"#,
+        )
+        .source(
+            "blog/views.py",
+            r#"
+from blog.queries import Shelf
+
+def v():
+    Shelf.objects.filter(**{"place__icontains": "a"})
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 2 locations)
+         --> src/blog/queries.by:5:5
+          |
+        5 |     place = models.CharField(max_length=10)
+          |     ^^^^^
+          |
+         ::: src/blog/views.py:5:30
+          |
+        5 |     Shelf.objects.filter(**{"place__icontains": "a"})
+          |                              -----
+        "#);
+    }
+
     /// basedpython: an `extension` method's call sites. `references` found them
     /// all along; rename edited only the `def` and reported success, which left
     /// every call broken.

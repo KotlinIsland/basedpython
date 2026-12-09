@@ -12,6 +12,7 @@
 
 use crate::goto::{ClassCallName, Definitions, GotoTarget};
 use crate::{Db, ReferenceKind, ReferenceTarget};
+use memchr::memmem::Finder;
 use rayon::prelude::*;
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -188,7 +189,7 @@ pub(crate) fn references_to_each(
     let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
     let matchers: Vec<_> = searches
         .iter()
-        .map(|search| NameMatcher::new(search.target_text.as_str()))
+        .map(|search| FilePrefilter::new(db, search))
         .collect();
     let in_other_files = files
         .into_par_iter()
@@ -343,13 +344,13 @@ fn references_for_search(
                 .collect()
         };
         let minimum_job_len = minimum_parallel_job_len(files.len(), MAX_MIN_FILES_PER_PARALLEL_JOB);
-        let matchers: Vec<_> = search.names().map(NameMatcher::new).collect();
+        let prefilter = FilePrefilter::new(db, search);
         let other_references = files
             .into_par_iter()
             .with_min_len(minimum_job_len)
             .map_with_db(db, |db, other_file| {
                 let source = ruff_db::source::source_text(db, other_file);
-                if !matchers.iter().any(|matcher| matcher.may_match(&source)) {
+                if !prefilter.may_match(&source) {
                     return Vec::new();
                 }
 
@@ -656,6 +657,53 @@ impl<'db> FixtureReferenceTarget<'db> {
             name: name.clone(),
             resolution,
         }
+    }
+}
+
+/// what a file's source must hold for a search to find anything in it
+struct FilePrefilter<'a> {
+    names: Vec<NameMatcher<'a>>,
+    /// the target's name as a segment of a django field string, where one may name it
+    field_segment: Option<Finder<'a>>,
+}
+
+impl<'a> FilePrefilter<'a> {
+    fn new(db: &dyn Db, search: &'a LocalReferenceSearch<'_>) -> Self {
+        // a django field string names an attribute of a class: a model's field, a form's
+        // declared field, an admin's method
+        let may_be_field = search
+            .target_definitions
+            .iter()
+            .filter_map(ResolvedDefinition::definition)
+            .any(|definition| {
+                definition.place(db).is_member() || definition.scope(db).scope(db).kind().is_class()
+            });
+        Self {
+            names: search.names().map(NameMatcher::new).collect(),
+            field_segment: (may_be_field && !search.target_text.is_empty())
+                .then(|| Finder::new(search.target_text.as_str())),
+        }
+    }
+
+    fn may_match(&self, source: &str) -> bool {
+        if self.names.iter().any(|matcher| matcher.may_match(source)) {
+            return true;
+        }
+        // django splits a field string on `__`, so a segment may sit against it, as `title`
+        // does in `"book__title__icontains"`
+        let Some(finder) = &self.field_segment else {
+            return false;
+        };
+        let bytes = source.as_bytes();
+        let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        finder.find_iter(bytes).any(|start| {
+            let end = start + finder.needle().len();
+            let before = &bytes[..start];
+            let after = &bytes[end..];
+            (before.last().is_none_or(|byte| !is_identifier(*byte)) || before.ends_with(b"__"))
+                && (after.first().is_none_or(|byte| !is_identifier(*byte))
+                    || after.starts_with(b"__"))
+        })
     }
 }
 
