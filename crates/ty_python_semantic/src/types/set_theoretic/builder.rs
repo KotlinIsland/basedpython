@@ -2069,6 +2069,23 @@ fn with_union_recursion(ty: Type<'_>, recursively_defined: RecursivelyDefined) -
     }
 }
 
+/// basedpython: the values of `pieces` other than those of `excluded`. `excluded` here is one
+/// value, so no piece it leaves is unrepresentable
+fn pieces_without(pieces: &[IntInterval], excluded: IntInterval) -> Vec<IntInterval> {
+    pieces
+        .iter()
+        .flat_map(|piece| piece.uncovered_by(&[excluded]))
+        .collect()
+}
+
+/// basedpython: the values of `pieces` that `kept` holds
+fn pieces_within(pieces: &[IntInterval], kept: IntInterval) -> Vec<IntInterval> {
+    pieces
+        .iter()
+        .filter_map(|piece| piece.intersection(kept))
+        .collect()
+}
+
 /// Controls expansion without making ordinary intersection construction fallible.
 trait IntersectionLimits {
     type Break;
@@ -2856,6 +2873,10 @@ impl<'db> InnerIntersectionBuilder<'db> {
     /// most two pieces of it for each, so that `Range[0, 10] & ~Literal[5]` is
     /// `Range[0, 5] | Range[6, 10]`. the rest of the intersection applies to every piece.
     ///
+    /// a truthiness guard is applied the same way, as 0 is the only falsy int: `AlwaysTruthy`
+    /// (or `~AlwaysFalsy`) cuts 0 out of the range, and `AlwaysFalsy` (or `~AlwaysTruthy`) keeps
+    /// only 0. every piece then answers the guard, so the guard is dropped
+    ///
     /// a negative is left standing when a piece it leaves holds only ints no `i64` can bound
     /// from the other side, as `Range[0, None] & ~Range[0, 2**63]` does
     fn split_int_range(
@@ -2864,7 +2885,8 @@ impl<'db> InnerIntersectionBuilder<'db> {
         env: &ProgramEnvironment<'db>,
         expanded: &[StaticClassLiteral<'db>],
     ) -> Option<Type<'db>> {
-        if self.negative.is_empty() {
+        let is_guard = |ty: &Type<'db>| matches!(ty, Type::AlwaysTruthy | Type::AlwaysFalsy);
+        if self.negative.is_empty() && !self.positive.iter().any(is_guard) {
             return None;
         }
         let (index, literal, interval) =
@@ -2877,23 +2899,40 @@ impl<'db> InnerIntersectionBuilder<'db> {
                     }
                     _ => None,
                 })?;
+        let zero = IntInterval::single(0);
         let mut pieces = vec![interval];
+        let mut cut_guards = false;
+        for positive in &self.positive {
+            match positive {
+                Type::AlwaysTruthy => pieces = pieces_without(&pieces, zero),
+                Type::AlwaysFalsy => pieces = pieces_within(&pieces, zero),
+                _ => continue,
+            }
+            cut_guards = true;
+        }
         let mut cut = SmallVec::<[usize; 2]>::new();
         for (negative_index, negative) in self.negative.iter().enumerate() {
-            let Some(excluded) = IntInterval::of_type(db, *negative) else {
-                continue;
+            let remaining = match negative {
+                Type::AlwaysFalsy => pieces_without(&pieces, zero),
+                Type::AlwaysTruthy => pieces_within(&pieces, zero),
+                negative => {
+                    let Some(excluded) = IntInterval::of_type(db, *negative) else {
+                        continue;
+                    };
+                    let remaining: Option<Vec<[Option<IntInterval>; 2]>> = pieces
+                        .iter()
+                        .map(|piece| piece.difference(excluded))
+                        .collect();
+                    let Some(remaining) = remaining else {
+                        continue;
+                    };
+                    remaining.into_iter().flatten().flatten().collect()
+                }
             };
-            let remaining: Option<Vec<[Option<IntInterval>; 2]>> = pieces
-                .iter()
-                .map(|piece| piece.difference(excluded))
-                .collect();
-            if let Some(remaining) = remaining {
-                let remaining = remaining.into_iter().flatten().flatten().collect();
-                pieces = remaining;
-                cut.push(negative_index);
-            }
+            pieces = remaining;
+            cut.push(negative_index);
         }
-        if cut.is_empty() {
+        if cut.is_empty() && !cut_guards {
             return None;
         }
         Some(UnionType::from_elements(
@@ -2902,6 +2941,7 @@ impl<'db> InnerIntersectionBuilder<'db> {
             pieces.into_iter().map(|piece| {
                 let mut branch = self.clone();
                 branch.positive.swap_remove_index(index);
+                branch.positive.retain(|positive| !is_guard(positive));
                 branch.negative.swap_remove_indices(&cut);
                 branch.add_positive(
                     db,

@@ -487,6 +487,30 @@ def f(a: Intersection[int, Not[Range[0, 10]]]):
     reveal_type(a)  # revealed: int & ~Range[0, 10]
 ```
 
+### `AlwaysTruthy` and `AlwaysFalsy`
+
+0 is the only falsy int, so a range's truthy values are the range without 0, and its falsy values
+are `Literal[0]` or none:
+
+```py
+from ty_extensions import AlwaysFalsy, AlwaysTruthy, Intersection, Not, Range
+
+def f(
+    a: Intersection[Range[0, 10], AlwaysTruthy],
+    b: Intersection[Range[-5, 5], AlwaysTruthy],
+    c: Intersection[Range[0, 10], AlwaysFalsy],
+    d: Intersection[Range[1, 10], AlwaysFalsy],
+    e: Intersection[Range[-5, 5], Not[AlwaysFalsy]],
+    g: Intersection[Range[-5, 5], Not[AlwaysTruthy]],
+):
+    reveal_type(a)  # revealed: Range[1, 10]
+    reveal_type(b)  # revealed: Range[-5, 0] | Range[1, 5]
+    reveal_type(c)  # revealed: Literal[0]
+    reveal_type(d)  # revealed: Never
+    reveal_type(e)  # revealed: Range[-5, 0] | Range[1, 5]
+    reveal_type(g)  # revealed: Literal[0]
+```
+
 ## Truthiness
 
 A range is always truthy when 0 is outside it:
@@ -498,6 +522,18 @@ def f(a: Range[1, 10], b: Range[None, 0], c: Range[0, 10]):
     reveal_type(bool(a))  # revealed: Literal[True]
     reveal_type(bool(b))  # revealed: Literal[True]
     reveal_type(bool(c))  # revealed: bool
+```
+
+So a truthiness check narrows a range to its truthy and falsy values:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 10]):
+    if x:
+        reveal_type(x)  # revealed: Range[1, 10]
+    else:
+        reveal_type(x)  # revealed: Literal[0]
 ```
 
 ## Promotion
