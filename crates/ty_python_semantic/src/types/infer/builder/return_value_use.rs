@@ -11,14 +11,16 @@
 //! declarations say so with `@ignorable_return_value`, and a member of a class
 //! that says so says otherwise with `@must_use_return_value`. pytest documents
 //! calling `request.getfixturevalue(...)` to set a fixture up, which its
-//! declaration does not say.
+//! declaration does not say, and django marks the methods that change the
+//! database (`create()`, `update()`, `delete()`) with `alters_data`, which no
+//! stub can say.
 
 use ruff_python_ast as ast;
 use ty_python_core::semantic_index;
 
 use crate::Db;
 use crate::types::class::{ClassLiteral, ClassType, StaticClassLiteral};
-use crate::types::dedicated::pytest;
+use crate::types::dedicated::{django, pytest};
 use crate::types::diagnostic::UNUSED_RETURN_VALUE;
 use crate::types::function::{FunctionDecorators, FunctionType, KnownFunction};
 use crate::types::infer::{TypeInferenceBuilder, nearest_enclosing_class};
@@ -162,6 +164,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let callee = self.expression_type(&call.func);
         if callee_result_is_ignorable(db, callee)
             || pytest::is_getfixturevalue(db, self.program_environment(), callee)
+            || django::alters_data_call(db, self.program_environment(), callee)
         {
             return;
         }

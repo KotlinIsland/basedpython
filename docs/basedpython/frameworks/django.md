@@ -45,6 +45,7 @@ basedpython supports django models. the type checker understands django's unanno
 ### queries
 
 - queryset API: `filter()`, `get()`, `exclude()`, `create()`, `all()` are typed
+- a call to a method django marks `alters_data = True` is made for what it changes, so discarding its result is not an [unused return value](../features/unused-return-value.md): `Item.objects.create(...)`, `get_or_create()`, `update()`, `delete()`, `bulk_create()` and a model form's `save()` on a line of their own aren't reported, while `filter()`, `count()` and `exists()` still are. the mark covers only the methods django's own classes declare, and an override of one
 - lookup kwargs are validated: `filter(name__startswith="x")` checks that `name` is a field and `startswith` is a valid lookup for strings
 - relation traversal in lookups: `filter(author__birthday__lt=date(2000, 1, 1))` follows foreign keys and checks field types
 - reverse relations in lookups: `Author.objects.filter(book__title="x")` spans the relation `Book.author` declares, under django's query name for it — the `related_query_name`, else the related name (`related_name` or `Meta.default_related_name`), else the declaring model's name in lower case — and a typo after it is reported against `Book`

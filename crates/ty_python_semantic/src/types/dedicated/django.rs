@@ -9980,7 +9980,9 @@ pub(in crate::types) fn is_drf_specialized_method(name: &str) -> bool {
 ///
 /// django's template variable resolution refuses to call one of these and
 /// renders `string_if_invalid` instead, so a template that names one silently
-/// renders nothing.
+/// renders nothing. the same mark is django's record of the methods called for
+/// what they change rather than for what they answer, so a statement that
+/// discards the result of one is not reported as an unused result
 ///
 /// the mark is written on the function object (`save.alters_data = True`,
 /// `django/db/models/base.py`), which is a form no stub can express and
@@ -10067,6 +10069,27 @@ pub(in crate::types) fn refuses_template_call<'db>(
         || has_base(db, class, KnownClass::DjangoQuerySet);
 
     marks_its_methods && declared_by_django(db, class, name)
+}
+
+/// whether `callee` is a method django marks `alters_data = True`, bound to one
+/// of django's classes that carries the mark, as [`refuses_template_call`]
+/// decides it
+///
+/// `Item.objects.create(name="x")` on a line of its own makes the row it was
+/// called for, and `queryset.update(price=2)` or `queryset.delete()` change the
+/// rows, whatever is done with the count they answer
+pub(in crate::types) fn alters_data_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+) -> bool {
+    let Type::BoundMethod(bound) = callee else {
+        return false;
+    };
+    let Some(function) = bound.function(db) else {
+        return false;
+    };
+    refuses_template_call(db, env, bound.self_instance(db), function.name(db), callee)
 }
 
 /// whether a class of django's own in `class`'s mro declares `name` itself
