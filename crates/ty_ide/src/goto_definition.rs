@@ -4604,6 +4604,65 @@ class Doc(models.Model):
     }
 
     #[test]
+    fn django_field_string_answers_at_every_position_of_its_literal() {
+        // a string's prefix and quotes are no part of its value, and answer nothing
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by(r"-title", """author__name""", u"publ<CURSOR>ished")
+"#,
+        );
+        let file = test.program_file(test.cursor.file);
+        let env = ty_python_semantic::ProgramEnvironment::from_file(file);
+        let source = test.cursor.source.as_str();
+        let start = source.find("order_by(").unwrap() + "order_by(".len();
+        let end = source.rfind(')').unwrap();
+        let mut rows = [
+            ("source", String::new()),
+            ("hover", String::new()),
+            ("definition", String::new()),
+            ("completion", String::new()),
+        ];
+        for offset in start..end {
+            let at = ruff_text_size::TextSize::try_from(offset).unwrap();
+            let answered = [
+                true,
+                crate::hover(&test.db, file, at).is_some(),
+                goto_definition(&test.db, file, at).is_some(),
+                !crate::completion(
+                    &test.db,
+                    &env,
+                    &crate::CompletionSettings::default(),
+                    crate::CompletionCapabilities::default(),
+                    file,
+                    at,
+                )
+                .is_empty(),
+            ];
+            for ((name, row), answered) in rows.iter_mut().zip(answered) {
+                row.push(match (*name, answered) {
+                    ("source", _) => char::from(source.as_bytes()[offset]),
+                    (_, true) => '^',
+                    (_, false) => ' ',
+                });
+            }
+        }
+        let table: Vec<String> = rows
+            .iter()
+            .map(|(name, row)| format!("{name:>10} |{}", row.trim_end()))
+            .collect();
+
+        assert_snapshot!(table.join("\n"), @r#"
+            source |r"-title", """author__name""", u"published"
+             hover |   ^^^^^^ ^   ^^^^^^^ ^^^^^   ^  ^^^^^^^^^^
+        definition |   ^^^^^^     ^^^^^^^ ^^^^^      ^^^^^^^^^^
+        completion |^  ^^^^^^ ^^  ^^^^^^^ ^^^^^   ^^ ^^^^^^^^^^
+        "#);
+    }
+
+    #[test]
     fn goto_definition_django_field_string() {
         let test = django_lookup_test(
             r#"

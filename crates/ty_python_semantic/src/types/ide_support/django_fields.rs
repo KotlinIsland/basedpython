@@ -61,8 +61,8 @@ pub fn django_field_string_at<'db>(
     let db = model.db();
     let env = model.program_environment();
     let string = field_string_at(model, offset)?;
-    let start = string.text_start?;
-    let within = (offset - start).to_usize();
+    // a position on the string's prefix or opening quotes is before its value
+    let within = offset.checked_sub(string.text_start?)?.to_usize();
     if within > string.value.len() {
         return None;
     }
