@@ -247,6 +247,7 @@ development = [
   { "error traces" = "development/error-traces.md" },
   { "how transpilation works" = "development/how-transpilation-works.md" },
   { "module api enforcement" = "development/module-api-design.md" },
+  { "range types" = "development/range-types-design.md" },
   { "reverse transforms" = "development/reverse-transforms.md" },
   { "sourcemaps" = "development/sourcemaps.md" },
   { "type functions" = "development/type-def-design.md" },
