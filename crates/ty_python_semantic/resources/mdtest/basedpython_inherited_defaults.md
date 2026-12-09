@@ -169,6 +169,18 @@ class B(A):
     override def f(self, a): ...
 ```
 
+nor is a complex with a negative zero part: python writes `0j * -1.0` as `(-0+0j)`, but reads
+`(-0+0j)` back as `-0 + 0j`, which is `0j`
+
+```by
+class A:
+    def f(self, a = 0j * -1.0): ...
+
+class B(A):
+    # error: [incompatible-method-override] "Definition is incompatible with `A.f`"
+    override def f(self, a): ...
+```
+
 ## a default reaching across modules
 
 `base.by`:

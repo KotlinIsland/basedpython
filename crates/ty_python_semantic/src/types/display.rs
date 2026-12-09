@@ -994,6 +994,18 @@ impl<'db> Type<'db> {
             {
                 return None;
             }
+            // a complex is spelled as a sum, `(-0+1j)` or `-1j`, which python evaluates by
+            // adding or negating parts: a negative zero real part becomes a positive one, and
+            // negating `1j` makes its zero real part negative. a value with a part like that has
+            // no spelling that reads back as itself
+            LiteralValueTypeKind::Complex(value)
+                if [value.re(db), value.im(db)]
+                    .iter()
+                    .any(|part| *part == 0.0 && part.is_sign_negative())
+                    || (value.re(db) == 0.0 && value.im(db) < 0.0) =>
+            {
+                return None;
+            }
             _ => {}
         }
         Some(self.display_value(db, env)?.to_string())
@@ -2643,12 +2655,34 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                 }
                 LiteralValueTypeKind::Float(v) => write!(f.with_type(self.ty), "{v}"),
                 LiteralValueTypeKind::Complex(c) => {
+                    // the parts are joined the way python's `repr` joins them: `(3-1j)`, and
+                    // `(-0+1j)` for a negative zero real part, which only a positive zero leaves
+                    // out
                     let re = c.re(self.db);
                     let im = c.im(self.db);
-                    if re == 0.0 {
-                        write!(f.with_type(self.ty), "{im}j")
+                    let im_text = if im.is_nan() {
+                        "nan".to_string()
                     } else {
-                        write!(f.with_type(self.ty), "({re}+{im}j)")
+                        im.abs().to_string()
+                    };
+                    if re == 0.0 && re.is_sign_positive() {
+                        if im.is_sign_negative() && !im.is_nan() {
+                            write!(f.with_type(self.ty), "-{im_text}j")
+                        } else {
+                            write!(f.with_type(self.ty), "{im_text}j")
+                        }
+                    } else {
+                        let re_text = if re.is_nan() {
+                            "nan".to_string()
+                        } else {
+                            re.to_string()
+                        };
+                        let sign = if im.is_sign_negative() && !im.is_nan() {
+                            '-'
+                        } else {
+                            '+'
+                        };
+                        write!(f.with_type(self.ty), "({re_text}{sign}{im_text}j)")
                     }
                 }
             },
