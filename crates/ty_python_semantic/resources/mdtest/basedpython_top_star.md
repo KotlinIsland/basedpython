@@ -57,6 +57,54 @@ def _(a: list[*], b: Top[list[Any]]):
     reveal_type(b)  # revealed: list[*]
 ```
 
+## in a `.py` file
+
+a `.py` file can't write `X[*]`, but its types display in the same form:
+
+```py
+from ty_extensions import Top
+from typing import Any
+
+def _(a: Top[list[Any]], b: Top[dict[str, Any]]):
+    reveal_type(a)  # revealed: list[*]
+    reveal_type(b)  # revealed: dict[str, *]
+```
+
+## where the projection can't spell the type
+
+`*` stands for a whole argument, so an argument that only contains a dynamic type keeps the
+`Top[...]` form: `list[list[Any]]` would be a different, gradual type
+
+```py
+from ty_extensions import Top
+from typing import Any
+
+def _(a: Top[list[list[Any]]], b: Top[dict[str, list[Any]]], c: Top[list[int | Any]]):
+    reveal_type(a)  # revealed: Top[list[list[Any]]]
+    reveal_type(b)  # revealed: Top[dict[str, list[Any]]]
+    reveal_type(c)  # revealed: Top[list[int | Any]]
+```
+
+a type parameter list has no `*` spelling for a variadic parameter:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from ty_extensions import Top
+from typing import Any
+
+class V[*Ts]:
+    def m(self, *args: *Ts) -> tuple[*Ts]:
+        return args
+
+def _(a: Top[V[*tuple[Any, ...]]], b: V[*tuple[Any, ...]]):
+    reveal_type(a)  # revealed: Top[V[*tuple[Any, ...]]]
+    reveal_type(b)  # revealed: V[*tuple[Any, ...]]
+```
+
 ## star nested in union
 
 `*` can appear as one branch of a type-position union. The whole subscript is top-materialized:
@@ -230,3 +278,36 @@ def _(a: list[dict[int, Top]]):
 ```
 
 Bare `Top` / `Bottom` outside any subscript still errors as today (one argument required).
+
+## `isinstance` narrowing
+
+with `strict-generic-narrowing`, the default under the `strict` preset, an `isinstance` check
+against a generic class narrows a value that carries no type arguments for it to the class's
+projection:
+
+```toml
+[analysis]
+strict-generic-narrowing = true
+```
+
+```by
+class Box[T]:
+    def __init__(self, item: T):
+        self.item = item
+
+def _(x: object):
+    if isinstance(x, list):
+        reveal_type(x)  # revealed: list[*]
+    if isinstance(x, Box):
+        reveal_type(x)  # revealed: Box[*]
+```
+
+the narrowed value is the projection, so it is checked against a variable's projection as a
+parameter's is:
+
+```by
+def _(p: object):
+    if isinstance(p, dict):
+        x: dict[*, *] = p  # ok
+        y: dict[str, *] = p  # error: [invalid-assignment] "Object of type `dict[*, *]` is not assignable to `dict[str, *]`"
+```

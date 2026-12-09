@@ -1013,7 +1013,7 @@ class ConstrainedCovariant[T: (int, str)]:
 
 def _(x: object):
     if isinstance(x, ConstrainedCovariant):
-        reveal_type(x)  # revealed: Top[ConstrainedCovariant[Unknown]]
+        reveal_type(x)  # revealed: ConstrainedCovariant[*]
         reveal_type(x.get())  # revealed: int | str
 ```
 
@@ -1086,7 +1086,7 @@ class Invariant[T]:
 
 def _(x: object):
     if isinstance(x, Invariant):
-        reveal_type(x)  # revealed: Top[Invariant[Unknown]]
+        reveal_type(x)  # revealed: Invariant[*]
         reveal_type(x.get())  # revealed: object
         # error: [invalid-argument-type] "Argument to bound method `Invariant.push` is incorrect: Expected `Never`, found `Literal[42]`"
         x.push(42)
@@ -1104,7 +1104,7 @@ class InvariantWithAny[T: int]:
 
 def _(x: object):
     if isinstance(x, InvariantWithAny):
-        reveal_type(x)  # revealed: Top[InvariantWithAny[Unknown]]
+        reveal_type(x)  # revealed: InvariantWithAny[*]
         reveal_type(x.a)  # revealed: int
         reveal_type(x.b)  # revealed: Any
 ```
@@ -1140,9 +1140,9 @@ Though if the types involved are not disjoint bases, we necessarily keep a more 
 ```py
 def _(x: Invariant[int] | Covariant[str]):
     if isinstance(x, Invariant):
-        reveal_type(x)  # revealed: Invariant[int] | (Covariant[str] & Top[Invariant[Unknown]])
+        reveal_type(x)  # revealed: Invariant[int] | (Covariant[str] & Invariant[*])
     else:
-        reveal_type(x)  # revealed: Covariant[str] & ~Top[Invariant[Unknown]]
+        reveal_type(x)  # revealed: Covariant[str] & ~Invariant[*]
 ```
 
 The built-in `tuple` stores its variable-length shape separately from its generic type argument.
@@ -1176,7 +1176,7 @@ def _(x: type[object], y: type[object], z: type[object]):
     if issubclass(y, Contravariant):
         reveal_type(y)  # revealed: type[Contravariant[Never]]
     if issubclass(z, Invariant):
-        reveal_type(z)  # revealed: type[Top[Invariant[Unknown]]]
+        reveal_type(z)  # revealed: type[Invariant[*]]
 ```
 
 Negative `issubclass()` narrowing also excludes every specialization of a bounded generic.
@@ -1255,7 +1255,7 @@ def _(x: object):
         x.push(42)
         x.push("foo")
     else:
-        reveal_type(x)  # revealed: ~Top[Invariant[Unknown]]
+        reveal_type(x)  # revealed: ~Invariant[*]
 ```
 
 Narrowing already specialized generics preserves their concrete type arguments:
@@ -1520,7 +1520,7 @@ Narrowing from `object` via `isinstance(.., list)`:
 ```py
 def _(xs: object):
     if isinstance(xs, list):
-        reveal_type(xs)  # revealed: Top[list[Unknown]]
+        reveal_type(xs)  # revealed: list[*]
         for x in xs:
             reveal_type(x)  # revealed: object
 
@@ -1529,7 +1529,7 @@ def _(xs: object):
         xs.append(1)
 
     else:
-        reveal_type(xs)  # revealed: ~Top[list[Unknown]]
+        reveal_type(xs)  # revealed: ~list[*]
 ```
 
 Narrowing from `Item | list[Item]` via `isinstance(.., list)`:
@@ -1556,11 +1556,11 @@ class OpenItem: ...
 
 def _(xs: OpenItem | list[OpenItem]):
     if isinstance(xs, list):
-        reveal_type(xs)  # revealed: (OpenItem & Top[list[Unknown]]) | list[OpenItem]
+        reveal_type(xs)  # revealed: (OpenItem & list[*]) | list[OpenItem]
         for x in xs:
             reveal_type(x)  # revealed: object
     else:
-        reveal_type(xs)  # revealed: OpenItem & ~Top[list[Unknown]]
+        reveal_type(xs)  # revealed: OpenItem & ~list[*]
 ```
 
 #### Exhaustiveness checking
@@ -1585,10 +1585,10 @@ class Box[T]:
 
 def narrow_box[T: str](value: Box[T] | T) -> Box[T]:
     if isinstance(value, Box):
-        reveal_type(value)  # revealed: Box[T@narrow_box] | (T@narrow_box & Top[Box[Unknown]])
+        reveal_type(value)  # revealed: Box[T@narrow_box] | (T@narrow_box & Box[*])
         return value  # error: [invalid-explicit-return]
 
-    reveal_type(value)  # revealed: T@narrow_box & ~Top[Box[Unknown]]
+    reveal_type(value)  # revealed: T@narrow_box & ~Box[*]
     raise TypeError
 ```
 
@@ -1662,7 +1662,7 @@ def _(xs: object):
         xs.append("foo")
 
     else:
-        reveal_type(xs)  # revealed: ~Top[list[Unknown]]
+        reveal_type(xs)  # revealed: ~list[*]
 ```
 
 Narrowing from `Item | list[Item]` via `isinstance(.., list)`:
@@ -1693,7 +1693,7 @@ def _(xs: OpenItem | list[OpenItem]):
         for x in xs:
             reveal_type(x)  # revealed: Unknown | OpenItem
     else:
-        reveal_type(xs)  # revealed: OpenItem & ~Top[list[Unknown]]
+        reveal_type(xs)  # revealed: OpenItem & ~list[*]
 ```
 
 #### Exhaustiveness checking
@@ -1721,7 +1721,7 @@ def narrow_box[T: str](value: Box[T] | T) -> Box[T]:
         reveal_type(value)  # revealed: Box[T@narrow_box] | (T@narrow_box & Box[Unknown])
         return value
 
-    reveal_type(value)  # revealed: T@narrow_box & ~Top[Box[Unknown]]
+    reveal_type(value)  # revealed: T@narrow_box & ~Box[*]
     raise TypeError
 ```
 

@@ -1217,8 +1217,9 @@ Whether ty should use strict narrowing for unspecialized generic classes in
 `isinstance()` and `issubclass()` checks, `match` class patterns, and `TypeIs` checks.
 
 When enabled, ty narrows to the top materialization of the class. For example,
-`isinstance(value, list)` narrows a value of type `object` to `Top[list[Unknown]]`,
-representing the (infinite) union of all possible `list` specializations. Iterating
+`isinstance(value, list)` narrows a value of type `object` to `list[*]` (the top
+materialization `Top[list[Unknown]]`), representing the (infinite) union of all possible
+`list` specializations. Iterating
 over the list would yield values of type `object`.
 
 When disabled, ty uses gradual generic narrowing, preserving compatible type
@@ -1228,9 +1229,9 @@ If no specialization is available, the same check narrows a value of type `objec
 to `list[Unknown]`; items of any type can then be appended to the list. Class
 patterns such as `case list():` follow the same behavior.
 
-Defaults to `false`.
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
 
-**Default value**: `false`
+**Default value**: `true`
 
 **Type**: `bool`
 
@@ -1240,16 +1241,16 @@ Defaults to `false`.
 
     ```toml
     [tool.ty.analysis]
-    # Use the top materialization when narrowing to an unspecialized generic class
-    strict-generic-narrowing = true
+    # Narrow an unspecialized generic class to its `Unknown` specialization
+    strict-generic-narrowing = false
     ```
 
 === "ty.toml"
 
     ```toml
     [analysis]
-    # Use the top materialization when narrowing to an unspecialized generic class
-    strict-generic-narrowing = true
+    # Narrow an unspecialized generic class to its `Unknown` specialization
+    strict-generic-narrowing = false
     ```
 
 ---
@@ -3422,8 +3423,9 @@ Whether ty should use strict narrowing for unspecialized generic classes in
 `isinstance()` and `issubclass()` checks, `match` class patterns, and `TypeIs` checks.
 
 When enabled, ty narrows to the top materialization of the class. For example,
-`isinstance(value, list)` narrows a value of type `object` to `Top[list[Unknown]]`,
-representing the (infinite) union of all possible `list` specializations. Iterating
+`isinstance(value, list)` narrows a value of type `object` to `list[*]` (the top
+materialization `Top[list[Unknown]]`), representing the (infinite) union of all possible
+`list` specializations. Iterating
 over the list would yield values of type `object`.
 
 When disabled, ty uses gradual generic narrowing, preserving compatible type
@@ -3433,9 +3435,9 @@ If no specialization is available, the same check narrows a value of type `objec
 to `list[Unknown]`; items of any type can then be appended to the list. Class
 patterns such as `case list():` follow the same behavior.
 
-Defaults to `false`.
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
 
-**Default value**: `false`
+**Default value**: `true`
 
 **Type**: `bool`
 
@@ -3448,8 +3450,8 @@ Defaults to `false`.
     include = ["src"]
 
     [tool.ty.overrides.analysis]
-    # Use the top materialization when narrowing to an unspecialized generic class
-    strict-generic-narrowing = true
+    # Narrow an unspecialized generic class to its `Unknown` specialization
+    strict-generic-narrowing = false
     ```
 
 === "ty.toml"
@@ -3459,8 +3461,8 @@ Defaults to `false`.
     include = ["src"]
 
     [overrides.analysis]
-    # Use the top materialization when narrowing to an unspecialized generic class
-    strict-generic-narrowing = true
+    # Narrow an unspecialized generic class to its `Unknown` specialization
+    strict-generic-narrowing = false
     ```
 
 ---

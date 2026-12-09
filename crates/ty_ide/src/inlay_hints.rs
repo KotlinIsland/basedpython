@@ -12527,41 +12527,19 @@ Source with applied edits:
         from ty_extensions import Top
 
         def f(xyxy: Top[list[Any]]):
-            x[: Top[list[Any]]] = xyxy
+            x[: list[*]] = xyxy
 
         ---------------------------------------------
-        info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/ty_extensions/__init__.pyi:LL:1
-           |
-        LL | Top: _SpecialForm
-           | ^^^
-        info: Source
-          --> main2.py:LL:9
-           |
-        LL |     x[: Top[list[Any]]] = xyxy
-           |         ^^^
-
         info[inlay-hint-location]: Inlay Hint Target
           --> stdlib/builtins.byi:LL:7
            |
         LL | class list[in out Element](MutableSequence[Element]):
            |       ^^^^
         info: Source
-          --> main2.py:LL:13
+          --> main2.py:LL:9
            |
-        LL |     x[: Top[list[Any]]] = xyxy
-           |             ^^^^
-
-        info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing.byi:LL:7
-           |
-        LL | class Any:
-           |       ^^^
-        info: Source
-          --> main2.py:LL:18
-           |
-        LL |     x[: Top[list[Any]]] = xyxy
-           |                  ^^^
+        LL |     x[: list[*]] = xyxy
+           |         ^^^^
         ");
     }
 

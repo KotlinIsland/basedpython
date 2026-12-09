@@ -4430,7 +4430,7 @@ def inline(value: Callable[[], T | tuple[list[Any]]]) -> T:
     raise NotImplementedError
 
 def unrestricted(value: Callable[[], Unrestricted | str]) -> None:
-    # revealed: (Unrestricted@unrestricted & ~tuple[Top[list[Any]]]) | str
+    # revealed: (Unrestricted@unrestricted & ~tuple[list[*]]) | str
     reveal_type(inline(value))
 
 def disjoint(value: Callable[[], Disjoint | str]) -> None:

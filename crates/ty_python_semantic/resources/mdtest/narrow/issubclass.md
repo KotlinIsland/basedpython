@@ -391,8 +391,8 @@ Without a known specialization, narrowing to a generic class uses the top materi
 ```py
 def _(cls: type) -> None:
     if issubclass(cls, list):
-        reveal_type(cls)  # revealed: type[Top[list[Unknown]]]
-        reveal_type(cls())  # revealed: Top[list[Unknown]]
+        reveal_type(cls)  # revealed: type[list[*]]
+        reveal_type(cls())  # revealed: list[*]
 ```
 
 When narrowing from a generic superclass to a generic subclass, we intersect with the top
@@ -403,7 +403,7 @@ from typing import Sequence
 
 def narrow_sequence_to_list(cls: type[Sequence[int]]) -> None:
     if issubclass(cls, list):
-        reveal_type(cls)  # revealed: type[Sequence[int]] & type[Top[list[Unknown]]]
+        reveal_type(cls)  # revealed: type[Sequence[int]] & type[list[*]]
         reveal_type(cls())  # revealed: Top[list[Unknown & int]]
 ```
 

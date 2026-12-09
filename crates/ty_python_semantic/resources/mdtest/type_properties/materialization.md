@@ -48,7 +48,7 @@ The invariant position cannot simplify, and is represented with the `Top` specia
 
 ```py
 def _(top_list: Top[list[Any]]):
-    reveal_type(top_list)  # revealed: Top[list[Any]]
+    reveal_type(top_list)  # revealed: list[*]
 ```
 
 ### Bottom materialization
@@ -974,9 +974,9 @@ def materialized_list_classes(
     top: type[Top[list[Any]]],
     bottom: type[Bottom[list[Any]]],
 ) -> None:
-    reveal_type(top)  # revealed: type[Top[list[Any]]]
+    reveal_type(top)  # revealed: type[list[*]]
     reveal_type(bottom)  # revealed: type[Bottom[list[Any]]]
-    reveal_type(top())  # revealed: Top[list[Any]]
+    reveal_type(top())  # revealed: list[*]
     reveal_type(bottom())  # revealed: Bottom[list[Any]]
 ```
 
@@ -1004,11 +1004,11 @@ def aliased_materialized_list_classes(
     aliased_top: type[TopList],
     aliased_bottom: type[BottomList],
 ) -> None:
-    reveal_type(generic_top)  # revealed: type[Top[list[Any]]]
+    reveal_type(generic_top)  # revealed: type[list[*]]
     reveal_type(generic_bottom)  # revealed: type[Bottom[list[Any]]]
-    reveal_type(aliased_top)  # revealed: type[Top[list[Any]]]
+    reveal_type(aliased_top)  # revealed: type[list[*]]
     reveal_type(aliased_bottom)  # revealed: type[Bottom[list[Any]]]
-    reveal_type(aliased_top())  # revealed: Top[list[Any]]
+    reveal_type(aliased_top())  # revealed: list[*]
     reveal_type(aliased_bottom())  # revealed: Bottom[list[Any]]
 ```
 
@@ -1085,7 +1085,7 @@ class GenericContravariant(Generic[T_contra]):
     pass
 
 def _(top: Top[GenericInvariant[Any]], bottom: Bottom[GenericInvariant[Any]]):
-    reveal_type(top)  # revealed: Top[GenericInvariant[Any]]
+    reveal_type(top)  # revealed: GenericInvariant[*]
     reveal_type(bottom)  # revealed: Bottom[GenericInvariant[Any]]
 
 static_assert(is_equivalent_to(Top[GenericCovariant[Any]], GenericCovariant[object]))
@@ -1130,7 +1130,7 @@ type ContravariantCallable = Callable[[GenericContravariant[Any]], None]
 
 def invariant(top: Top[InvariantCallable], bottom: Bottom[InvariantCallable]) -> None:
     reveal_type(top)  # revealed: (Bottom[GenericInvariant[Any]], /) -> None
-    reveal_type(bottom)  # revealed: (Top[GenericInvariant[Any]], /) -> None
+    reveal_type(bottom)  # revealed: (GenericInvariant[*], /) -> None
 
 def covariant(top: Top[CovariantCallable], bottom: Bottom[CovariantCallable]) -> None:
     reveal_type(top)  # revealed: (GenericCovariant[Never], /) -> None
@@ -1139,6 +1139,40 @@ def covariant(top: Top[CovariantCallable], bottom: Bottom[CovariantCallable]) ->
 def contravariant(top: Top[ContravariantCallable], bottom: Bottom[ContravariantCallable]) -> None:
     reveal_type(top)  # revealed: (GenericContravariant[object], /) -> None
     reveal_type(bottom)  # revealed: (GenericContravariant[Never], /) -> None
+```
+
+## Variadic generic type parameters
+
+A gradual-length pack such as `*tuple[Any, ...]` stands for packs of every length, so no single pack
+is below all of them. The top materialization of a class whose `TypeVarTuple` is contravariant
+therefore keeps the pack, as it does for an invariant type parameter:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import Any, Callable
+from ty_extensions import Top
+
+class Sink[*Ts]:
+    def __init__(self, f: Callable[[*Ts], None]) -> None:
+        self.f = f
+
+    def send(self, *args: *Ts) -> None:
+        self.f(*args)
+
+class Source[*Ts]:
+    def get(self) -> tuple[*Ts]:
+        raise NotImplementedError
+
+def _(sink: Top[Sink[*tuple[Any, ...]]], source: Top[Source[*tuple[Any, ...]]]) -> None:
+    reveal_type(sink)  # revealed: Top[Sink[*tuple[Any, ...]]]
+    reveal_type(source)  # revealed: Source[*tuple[object, ...]]
+
+def _(one: Sink[int], two: Sink[int, str]) -> None:
+    sinks: list[Top[Sink[*tuple[Any, ...]]]] = [one, two]
 ```
 
 ## Bounded generic type parameters
@@ -1218,8 +1252,8 @@ def bounded_invariant(
 ) -> None:
     reveal_type(top.value)  # revealed: int
     reveal_type(top.unrelated)  # revealed: Any
-    reveal_type(top.get)  # revealed: bound method Top[BoundedInvariant[Any]].get() -> int
-    reveal_type(top.put)  # revealed: bound method Top[BoundedInvariant[Any]].put(value: Never)
+    reveal_type(top.get)  # revealed: bound method BoundedInvariant[*].get() -> int
+    reveal_type(top.put)  # revealed: bound method BoundedInvariant[*].put(value: Never)
 
     reveal_type(bottom.unrelated)  # revealed: Any
     reveal_type(bottom.get)  # revealed: bound method Bottom[BoundedInvariant[Any]].get() -> Never
@@ -1287,7 +1321,7 @@ def constrained_covariant(
     top: Top[ConstrainedCovariant[Any]],
     bottom: Bottom[ConstrainedCovariant[Any]],
 ) -> None:
-    reveal_type(top)  # revealed: Top[ConstrainedCovariant[Any]]
+    reveal_type(top)  # revealed: ConstrainedCovariant[*]
     reveal_type(bottom)  # revealed: Bottom[ConstrainedCovariant[Any]]
 
 static_assert(is_subtype_of(ConstrainedCovariant[int], Top[ConstrainedCovariant[Any]]))
@@ -1316,7 +1350,7 @@ def constrained_contravariant(
     top: Top[ConstrainedContravariant[Any]],
     bottom: Bottom[ConstrainedContravariant[Any]],
 ) -> None:
-    reveal_type(top)  # revealed: Top[ConstrainedContravariant[Any]]
+    reveal_type(top)  # revealed: ConstrainedContravariant[*]
     reveal_type(bottom)  # revealed: Bottom[ConstrainedContravariant[Any]]
 
 static_assert(is_subtype_of(ConstrainedContravariant[int], Top[ConstrainedContravariant[Any]]))
@@ -1351,8 +1385,8 @@ def constrained_invariant(
 ) -> None:
     reveal_type(top.value)  # revealed: int | str
     reveal_type(top.unrelated)  # revealed: Any
-    reveal_type(top.get)  # revealed: bound method Top[ConstrainedInvariant[Any]].get() -> int | str
-    reveal_type(top.put)  # revealed: bound method Top[ConstrainedInvariant[Any]].put(value: Never)
+    reveal_type(top.get)  # revealed: bound method ConstrainedInvariant[*].get() -> int | str
+    reveal_type(top.put)  # revealed: bound method ConstrainedInvariant[*].put(value: Never)
 
     reveal_type(bottom.unrelated)  # revealed: Any
     reveal_type(bottom.get)  # revealed: bound method Bottom[ConstrainedInvariant[Any]].get() -> Never
@@ -1438,7 +1472,7 @@ class GradualConstrainedContravariant[T: (int, Any)]:
     def put(self, value: T) -> None: ...
 
 def gradual_constraints(value: Top[GradualConstrainedCovariant[Any]]) -> None:
-    reveal_type(value)  # revealed: Top[GradualConstrainedCovariant[Any]]
+    reveal_type(value)  # revealed: GradualConstrainedCovariant[*]
     reveal_type(value.get())  # revealed: object
 
 static_assert(is_subtype_of(GradualConstrainedCovariant[int], Top[GradualConstrainedCovariant[Any]]))
@@ -1504,10 +1538,10 @@ def mixed_constrained(
     top: Top[MixedConstrained[Any, Any]],
     bottom: Bottom[MixedConstrained[Any, Any]],
 ) -> None:
-    reveal_type(top)  # revealed: Top[MixedConstrained[Any, Any]]
+    reveal_type(top)  # revealed: MixedConstrained[*, *]
     reveal_type(bottom)  # revealed: Bottom[MixedConstrained[Any, Any]]
     reveal_type(top.value)  # revealed: int | str
-    reveal_type(top.items)  # revealed: Top[list[Any]]
+    reveal_type(top.items)  # revealed: list[*]
     reveal_type(bottom.items)  # revealed: Bottom[list[Any]]
     reveal_type(bottom.value)  # revealed: Never
 
@@ -1659,7 +1693,7 @@ Both branches retain the requested materialization polarity.
 
 ```py
 def recursive_materializations(top: Top[Recursive], bottom: Bottom[Recursive]) -> None:
-    reveal_type(top)  # revealed: Covariant[Top[Recursive]] | Top[Invariant[Any]]
+    reveal_type(top)  # revealed: Covariant[Top[Recursive]] | Invariant[*]
     reveal_type(bottom)  # revealed: Covariant[Bottom[Recursive]] | Bottom[Invariant[Any]]
 ```
 
@@ -2053,8 +2087,8 @@ class Invariant[T]:
     attr: T
 
 def capybara(top: Top[Invariant[Any]], bottom: Bottom[Invariant[Any]]) -> None:
-    reveal_type(top.get)  # revealed: bound method Top[Invariant[Any]].get() -> object
-    reveal_type(top.push)  # revealed: bound method Top[Invariant[Any]].push(obj: Never)
+    reveal_type(top.get)  # revealed: bound method Invariant[*].get() -> object
+    reveal_type(top.push)  # revealed: bound method Invariant[*].push(obj: Never)
 
     reveal_type(bottom.get)  # revealed: bound method Bottom[Invariant[Any]].get() -> Never
     reveal_type(bottom.push)  # revealed: bound method Bottom[Invariant[Any]].push(obj: object)
@@ -2063,7 +2097,7 @@ def capybara(top: Top[Invariant[Any]], bottom: Bottom[Invariant[Any]]) -> None:
     reveal_type(bottom.attr)  # revealed: Never
 
 def slice_list(top: Top[list[Any]], bottom: Bottom[list[Any]]) -> None:
-    reveal_type(top[:])  # revealed: Top[list[Any]]
+    reveal_type(top[:])  # revealed: list[*]
     reveal_type(bottom[:])  # revealed: Bottom[list[Any]]
 
 class Mixed[T, U]:
@@ -3220,9 +3254,9 @@ def annotated_generic_protocol_classes(
     aliased_top: type[Top[MutableAlias[Any]]],
     aliased_bottom: type[Bottom[MutableAlias[Any]]],
 ) -> None:
-    reveal_type(top)  # revealed: type[Top[GenericMutable[Any]]]
+    reveal_type(top)  # revealed: type[GenericMutable[*]]
     reveal_type(bottom)  # revealed: type[Bottom[GenericMutable[Any]]]
-    reveal_type(aliased_top)  # revealed: type[Top[GenericMutable[Any]]]
+    reveal_type(aliased_top)  # revealed: type[GenericMutable[*]]
     reveal_type(aliased_bottom)  # revealed: type[Bottom[GenericMutable[Any]]]
 ```
 
@@ -3308,7 +3342,7 @@ def nested_specialization(
     top_leaf: Top[Leaf[Any]],
     bottom_leaf: Bottom[Leaf[Any]],
 ) -> None:
-    reveal_type(holder.outer)  # revealed: Top[Outer[Any]]
+    reveal_type(holder.outer)  # revealed: Outer[*]
     holder.outer.leaf = bottom_leaf
     holder.outer.leaf = top_leaf  # error: [invalid-assignment]
 ```

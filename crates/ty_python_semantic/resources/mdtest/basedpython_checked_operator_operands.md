@@ -35,7 +35,7 @@ so testing the class is enough to get the annotation back
 ```py
 class Total:
     def __add__(self, other: list[int]) -> int:
-        reveal_type(other)  # revealed: list[int] | ~Top[list[Unknown]]
+        reveal_type(other)  # revealed: list[int] | ~list[*]
         if isinstance(other, list):
             reveal_type(other)  # revealed: list[int]
             return sum(other)

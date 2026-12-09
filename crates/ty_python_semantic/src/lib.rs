@@ -467,7 +467,7 @@ impl AnalysisSettings {
             } else {
                 ReturnTypeInference::Never
             },
-            strict_generic_narrowing: false,
+            strict_generic_narrowing: basedpython,
             strict_equality_semantics: false,
             respect_type_ignore_comments: true,
             allowed_unresolved_imports: ModuleGlobSet::empty(),

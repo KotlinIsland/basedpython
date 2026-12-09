@@ -180,6 +180,56 @@ fn ty_compatible_infers_a_raising_literal_operation_as_its_return_type() -> anyh
     Ok(())
 }
 
+/// `isinstance` narrows to the top materialization of a generic class, and to its `Unknown`
+/// specialization under `ty-compatible`
+#[test]
+fn ty_compatible_disables_strict_generic_narrowing() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from typing import reveal_type
+
+            def f(x: object):
+                if isinstance(x, list):
+                    reveal_type(x)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:6:21
+      |
+    6 |         reveal_type(x)
+      |                     ^ `list[*]`
+    info: Declared type: `object`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:6:21
+      |
+    6 |         reveal_type(x)
+      |                     ^ `list[Unknown]`
+    info: Declared type: `object`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// The `analysis` table still wins over the preset it started from
 #[test]
 fn analysis_beats_the_preset() -> anyhow::Result<()> {

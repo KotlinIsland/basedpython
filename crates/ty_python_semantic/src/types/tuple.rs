@@ -2958,6 +2958,19 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
         ))
     }
 
+    /// Whether this tuple's length is a gradual choice, as in `tuple[Any, ...]` or
+    /// `tuple[int, *tuple[Any, ...]]`, which can stand for a tuple of any length.
+    pub(crate) fn has_gradual_length(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        match self {
+            Tuple::Fixed(_) => false,
+            Tuple::Variable(tuple) => tuple.variable().gradual_element_type(db, env).is_some(),
+        }
+    }
+
     pub(crate) fn homogeneous_element_type(
         &self,
         db: &'db dyn Db,

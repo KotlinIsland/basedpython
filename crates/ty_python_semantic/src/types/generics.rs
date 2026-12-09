@@ -2180,6 +2180,19 @@ impl<'db> Specialization<'db> {
                     } else {
                         materialization_kind.flip()
                     };
+                    // a pack of gradual length, as in `*tuple[Any, ...]`, stands for tuples of
+                    // every length, so its bottom is `Never` and no tuple stands for it. like an
+                    // invariant argument, the specialization keeps the pack and stays materialized
+                    if effective_materialization_kind == MaterializationKind::Bottom
+                        && bound_typevar.is_typevartuple(db)
+                        && vartype
+                            .exact_tuple_instance_spec(db)
+                            .is_some_and(|tuple| tuple.has_gradual_length(db, env))
+                    {
+                        has_unsimplified_dynamic_typevar = true;
+                        return vartype;
+                    }
+
                     let materialized = match effective_materialization_kind {
                         MaterializationKind::Top => *top_materialization,
                         MaterializationKind::Bottom => {

@@ -4801,8 +4801,8 @@ def _(
     tuple_upper: Callable[[tuple[Any, ...]], None],
     callable_upper: Callable[[Callable[[Any], int]], None],
 ):
-    reveal_type(infer(any_value, list_upper))  # revealed: Top[list[Any]] & Any
-    reveal_type(infer(unknown_value, list_upper))  # revealed: Top[list[Any]] & Unknown
+    reveal_type(infer(any_value, list_upper))  # revealed: list[*] & Any
+    reveal_type(infer(unknown_value, list_upper))  # revealed: list[*] & Unknown
     reveal_type(infer(any_value, tuple_upper))  # revealed: tuple[object, ...] & Any
     reveal_type(infer(any_value, callable_upper))  # revealed: ((Never, /) -> int) & Any
 ```
@@ -5983,7 +5983,7 @@ def inline[T = bytes](value: Callable[[], T | tuple[list[Any]]]) -> T:
     raise NotImplementedError
 
 def unrestricted[U](value: Callable[[], U | str]) -> None:
-    reveal_type(inline(value))  # revealed: (U@unrestricted & ~tuple[Top[list[Any]]]) | str
+    reveal_type(inline(value))  # revealed: (U@unrestricted & ~tuple[list[*]]) | str
 
 def disjoint[U: int](value: Callable[[], U | str]) -> None:
     reveal_type(inline(value))  # revealed: U@disjoint | str

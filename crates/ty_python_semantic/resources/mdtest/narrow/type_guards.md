@@ -797,13 +797,13 @@ def _(obj: object):
     if is_list(obj):
         reveal_type(obj)  # revealed: list[Unknown]
     else:
-        reveal_type(obj)  # revealed: ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: ~list[*]
 
     # For comparison, `isinstance` narrowing behaves in the same way:
     if isinstance(obj, list):
         reveal_type(obj)  # revealed: list[Unknown]
     else:
-        reveal_type(obj)  # revealed: ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: ~list[*]
 
 def _(obj: Unrelated | list[int]):
     if is_list(obj):
@@ -821,13 +821,13 @@ def _(obj: Overlapping | list[int]):
     if is_list(obj):
         reveal_type(obj)  # revealed: (Overlapping & list[Unknown]) | list[int]
     else:
-        reveal_type(obj)  # revealed: Overlapping & ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: Overlapping & ~list[*]
 
     # For comparison, `isinstance` narrowing behaves in the same way:
     if isinstance(obj, list):
         reveal_type(obj)  # revealed: (Overlapping & list[Unknown]) | list[int]
     else:
-        reveal_type(obj)  # revealed: Overlapping & ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: Overlapping & ~list[*]
 
 # Regression test from https://github.com/astral-sh/ty/issues/4394
 def _(value: int | list) -> int:
@@ -1013,15 +1013,15 @@ def is_list(value: object) -> TypeIs[list]:
 
 def _(obj: object):
     if is_list(obj):
-        reveal_type(obj)  # revealed: Top[list[Unknown]]
+        reveal_type(obj)  # revealed: list[*]
     else:
-        reveal_type(obj)  # revealed: ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: ~list[*]
 
     # For comparison, `isinstance` narrowing behaves in the same way:
     if isinstance(obj, list):
-        reveal_type(obj)  # revealed: Top[list[Unknown]]
+        reveal_type(obj)  # revealed: list[*]
     else:
-        reveal_type(obj)  # revealed: ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: ~list[*]
 
 def _(obj: Unrelated | list[int]):
     if is_list(obj):
@@ -1037,15 +1037,15 @@ def _(obj: Unrelated | list[int]):
 
 def _(obj: Overlapping | list[int]):
     if is_list(obj):
-        reveal_type(obj)  # revealed: (Overlapping & Top[list[Unknown]]) | list[int]
+        reveal_type(obj)  # revealed: (Overlapping & list[*]) | list[int]
     else:
-        reveal_type(obj)  # revealed: Overlapping & ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: Overlapping & ~list[*]
 
     # For comparison, `isinstance` narrowing behaves in the same way:
     if isinstance(obj, list):
-        reveal_type(obj)  # revealed: (Overlapping & Top[list[Unknown]]) | list[int]
+        reveal_type(obj)  # revealed: (Overlapping & list[*]) | list[int]
     else:
-        reveal_type(obj)  # revealed: Overlapping & ~Top[list[Unknown]]
+        reveal_type(obj)  # revealed: Overlapping & ~list[*]
 
 # Regression test from https://github.com/astral-sh/ty/issues/4394
 def _(value: int | list) -> int:

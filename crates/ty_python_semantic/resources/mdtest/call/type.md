@@ -123,12 +123,12 @@ type Meta[T] = type[T]
 type Gradual = list[Any] | Meta[Gradual]
 
 def materialized_classes(top: Top[Gradual], bottom: Bottom[Gradual], plain: Gradual):
-    reveal_type(type(top))  # revealed: type[Top[list[Any]] | type]
+    reveal_type(type(top))  # revealed: type[list[*] | type]
     reveal_type(type(bottom))  # revealed: type[Bottom[list[Any]] | type]
     reveal_type(type(plain))  # revealed: type[list[Any] | type]
-    reveal_type(top.__class__)  # revealed: type[Top[list[Any]] | type]
+    reveal_type(top.__class__)  # revealed: type[list[*] | type]
     reveal_type(bottom.__class__)  # revealed: type[Bottom[list[Any]] | type]
-    reveal_type(type(top))  # revealed: type[Top[list[Any]] | type]
+    reveal_type(type(top))  # revealed: type[list[*] | type]
 ```
 
 ### Classes with an aliased recursive type-variable bound

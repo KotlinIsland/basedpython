@@ -733,7 +733,7 @@ class Child[T](Co[T]):
 type Dynamic = Any
 
 def alias(value: Co[Dynamic] & Top[Child[Any]]) -> str:
-    reveal_type(value)  # revealed: Co[Dynamic] & Top[Child[Any]]
+    reveal_type(value)  # revealed: Co[Dynamic] & Child[*]
     reveal_type(value.get())  # revealed: Any
     return value.get()
 ```

@@ -19,12 +19,33 @@ generic like `list[Any]`, the materialization stays as `Top[list[Any]]` (no
 single concrete type subsumes every `list[T]`). for covariant positions, `Any`
 collapses to `object`; for contravariant, to `Never`
 
-`reveal_type` shows the original surface form in `.by` files:
+`reveal_type` shows the projection in `.py` files too, though only a `.by` file
+can write it:
 
 ```by
 def _(a: list[*]):
     reveal_type(a)               # revealed: list[*]
 ```
+
+## narrowing
+
+an `isinstance` check against a generic class, with no type arguments to carry
+over from the narrowed value, narrows to the class's projection:
+
+```by
+class Box[T]:
+    def __init__(self, item: T):
+        self.item = item
+
+def _(x: object):
+    if isinstance(x, list):
+        reveal_type(x)           # revealed: list[*]
+    if isinstance(x, Box):
+        reveal_type(x)           # revealed: Box[*]
+```
+
+under the `ty-compatible` preset, or with `strict-generic-narrowing = false`, it
+narrows to `list[Unknown]` instead
 
 ## scope
 

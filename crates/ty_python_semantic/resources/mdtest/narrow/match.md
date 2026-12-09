@@ -287,7 +287,7 @@ def narrow_sequence_to_list(value: Sequence[int]) -> None:
         case list():
             reveal_type(value)  # revealed: list[int]
         case _:
-            reveal_type(value)  # revealed: Sequence[int] & ~Top[list[Unknown]]
+            reveal_type(value)  # revealed: Sequence[int] & ~list[*]
 ```
 
 ### Strict mode
@@ -318,7 +318,7 @@ def narrow_sequence_to_list(value: Sequence[int]) -> None:
 
             value.append(1)  # error: [invalid-argument-type] "Expected `Never`, found `Literal[1]`"
         case _:
-            reveal_type(value)  # revealed: Sequence[int] & ~Top[list[Unknown]]
+            reveal_type(value)  # revealed: Sequence[int] & ~list[*]
 ```
 
 ## Generic patterns ignore type parameter defaults
@@ -2673,7 +2673,7 @@ def after_dict(value: Movie | Any) -> None:
     match value:
         case dict():
             return
-    reveal_type(value)  # revealed: Any & ~Movie & ~Top[dict[Unknown, Unknown]]
+    reveal_type(value)  # revealed: Any & ~Movie & ~dict[*, *]
 ```
 
 ## Required `TypedDict` keys

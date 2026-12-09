@@ -448,12 +448,17 @@ impl std::ops::Deref for MdtestRuleSelection {
 ///
 /// So is `precise-raising-literal-operations`: the files inherited from ty reveal `1 / 0` as
 /// `float`.
+///
+/// So is `strict-generic-narrowing`: the files inherited from ty spell its answers out
+/// with an explicit `[analysis]` table wherever they test it, and assume the gradual answer
+/// everywhere else.
 fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
     AnalysisSettings {
         sound_types: false,
         checked_operator_operands: false,
         float_literal_types: false,
         precise_raising_literal_operations: false,
+        strict_generic_narrowing: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }

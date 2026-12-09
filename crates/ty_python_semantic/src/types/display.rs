@@ -3362,6 +3362,10 @@ impl<'db> GenericAlias<'db> {
     }
 }
 
+fn is_star_projected_argument(ty: Type<'_>) -> bool {
+    matches!(ty, Type::Dynamic(DynamicType::Any | DynamicType::Unknown))
+}
+
 pub(crate) struct DisplayGenericAlias<'env, 'db> {
     origin: ClassLiteral<'db>,
     specialization: Specialization<'db>,
@@ -3415,15 +3419,30 @@ impl<'db> FmtDetailed<'db> for DisplayGenericAlias<'_, 'db> {
                 return f.write_char(']');
             }
 
-            // basedpython surface syntax: `Top[X[..., Any, ...]]` renders as
-            // `X[..., *, ...]` — each invariant typevar that was materialized
-            // from `Any`/`Unknown` shows as `*`, concrete typevars render
-            // normally. So `Top[dict[str, Any]]` displays as `dict[str, *]`
-            if basedpython_display_enabled()
-                && matches!(
-                    self.specialization.materialization_kind(self.db),
-                    Some(MaterializationKind::Top)
-                )
+            // `Top[X[..., Any, ...]]` renders as the star projection `X[..., *, ...]`: an
+            // argument the materialization left as `Any`/`Unknown` shows as `*`, so
+            // `Top[dict[str, Any]]` displays as `dict[str, *]`. the projection only spells
+            // arguments that are a bare `*` or hold no dynamic type at all — `Top[list[list[Any]]]`
+            // is not `list[list[Any]]` — and has no spelling for a pack, so anything else keeps
+            // its `Top[...]`. a `.py` file can't write the projection, so there it is not
+            // offered as an annotation
+            if matches!(
+                self.specialization.materialization_kind(self.db),
+                Some(MaterializationKind::Top)
+            ) && self
+                .specialization
+                .generic_context(self.db)
+                .variables(self.db)
+                .all(|typevar| {
+                    !typevar.is_typevartuple(self.db)
+                        && !typevar.is_paramspec(self.db)
+                        && !typevar.is_keyword_variadic(self.db)
+                })
+                && self
+                    .specialization
+                    .types(self.db)
+                    .iter()
+                    .all(|ty| is_star_projected_argument(*ty) || !ty.has_dynamic(self.db, env))
             {
                 self.origin
                     .display_with(self.db, env, self.settings.clone())
@@ -3434,7 +3453,10 @@ impl<'db> FmtDetailed<'db> for DisplayGenericAlias<'_, 'db> {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    if matches!(ty, Type::Dynamic(DynamicType::Any | DynamicType::Unknown)) {
+                    if is_star_projected_argument(*ty) {
+                        if !basedpython_display_enabled() {
+                            f.set_invalid_type_annotation();
+                        }
                         f.write_char('*')?;
                     } else {
                         ty.display_with(self.db, env, self.settings.clone())

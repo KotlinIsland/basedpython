@@ -2830,8 +2830,9 @@ pub struct AnalysisOptions {
     /// `isinstance()` and `issubclass()` checks, `match` class patterns, and `TypeIs` checks.
     ///
     /// When enabled, ty narrows to the top materialization of the class. For example,
-    /// `isinstance(value, list)` narrows a value of type `object` to `Top[list[Unknown]]`,
-    /// representing the (infinite) union of all possible `list` specializations. Iterating
+    /// `isinstance(value, list)` narrows a value of type `object` to `list[*]` (the top
+    /// materialization `Top[list[Unknown]]`), representing the (infinite) union of all possible
+    /// `list` specializations. Iterating
     /// over the list would yield values of type `object`.
     ///
     /// When disabled, ty uses gradual generic narrowing, preserving compatible type
@@ -2841,13 +2842,13 @@ pub struct AnalysisOptions {
     /// to `list[Unknown]`; items of any type can then be appended to the list. Class
     /// patterns such as `case list():` follow the same behavior.
     ///
-    /// Defaults to `false`.
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
     #[option(
-        default = r#"false"#,
+        default = r#"true"#,
         value_type = "bool",
         example = r#"
-            # Use the top materialization when narrowing to an unspecialized generic class
-            strict-generic-narrowing = true
+            # Narrow an unspecialized generic class to its `Unknown` specialization
+            strict-generic-narrowing = false
         "#
     )]
     pub strict_generic_narrowing: Option<bool>,

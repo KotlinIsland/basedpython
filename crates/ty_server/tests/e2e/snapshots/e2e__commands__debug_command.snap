@@ -215,7 +215,7 @@ Settings: Settings {
     },
     analysis: AnalysisSettings {
         return_type_inference: Always,
-        strict_generic_narrowing: false,
+        strict_generic_narrowing: true,
         strict_equality_semantics: false,
         respect_type_ignore_comments: true,
         allowed_unresolved_imports: ModuleGlobSet {
