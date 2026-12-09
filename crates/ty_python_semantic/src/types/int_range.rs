@@ -349,6 +349,25 @@ impl IntervalSet {
         self.members.splice(first..end, [merged]);
     }
 
+    /// the values both sets hold. a piece is a literal when it holds one value
+    pub(crate) fn overlap(&self, other: &Self) -> Self {
+        let mut overlap = Self::default();
+        for member in &self.members {
+            let start = other
+                .members
+                .partition_point(|candidate| candidate.wide_upper() < member.wide_lower());
+            for candidate in other.members[start..]
+                .iter()
+                .take_while(|candidate| candidate.wide_lower() <= member.wide_upper())
+            {
+                if let Some(piece) = member.interval.intersection(candidate.interval) {
+                    overlap.insert(piece, member.position.min(candidate.position));
+                }
+            }
+        }
+        overlap
+    }
+
     /// the earliest position of a member sharing a value with `interval`
     fn earliest_overlapping(&self, interval: IntInterval) -> Option<usize> {
         let start = self

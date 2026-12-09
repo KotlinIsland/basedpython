@@ -150,6 +150,71 @@ fn has_unrelated_nominal_bound<'db>(
     })
 }
 
+/// basedpython: join `(T & ~A) | (T & ~B)`, whose negative parts differ only in their int
+/// literals and ranges, into `T & ~C`, where `C` is the overlap of those int sets: a value
+/// outside either set is outside their overlap. so `int & ~Range[None, 10] | int & ~Range[10,
+/// None]` is `int`, and `int & ~Range[0, 10] | int & ~Range[5, 15]` is `int & ~Range[5, 10]`
+///
+/// the parts are compared by identity and the int sets by arithmetic, with no relation query,
+/// so this holds in cycle recovery too
+fn join_int_set_exclusions<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+) -> Option<Type<'db>> {
+    let (Type::Intersection(left), Type::Intersection(right)) = (left, right) else {
+        return None;
+    };
+    if !left.positive(db).set_eq(right.positive(db)) {
+        return None;
+    }
+    let split = |intersection: IntersectionType<'db>| {
+        let mut ints = Vec::new();
+        let mut others = SmallVec::<[Type<'db>; 2]>::new();
+        for negative in intersection.negative(db) {
+            match IntInterval::of_type(db, *negative) {
+                Some(interval) => ints.push((interval, *negative)),
+                None => others.push(*negative),
+            }
+        }
+        (ints, others)
+    };
+    let (left_ints, left_others) = split(left);
+    let (right_ints, right_others) = split(right);
+    if (left_ints.is_empty() && right_ints.is_empty())
+        || left_others.len() != right_others.len()
+        || !left_others.iter().all(|other| right_others.contains(other))
+    {
+        return None;
+    }
+
+    let canonical = |ints: &[(IntInterval, Type<'db>)]| {
+        let mut set = IntervalSet::default();
+        for (position, (interval, _)) in ints.iter().enumerate() {
+            set.insert(*interval, position);
+        }
+        set
+    };
+    let overlap = canonical(&left_ints).overlap(&canonical(&right_ints));
+
+    let mut joined =
+        IntersectionBuilder::new(db, env).positive_elements(left.positive(db).iter().copied());
+    for other in left_others {
+        joined.add_negative_in_place(other);
+    }
+    for interval in overlap.intervals() {
+        // an excluded literal or range that both sides wrote keeps its own flags
+        let excluded = left_ints
+            .iter()
+            .chain(&right_ints)
+            .find_map(|(written, ty)| (*written == interval).then_some(*ty))
+            .unwrap_or_else(|| interval.to_type(db, false));
+        joined.add_negative_in_place(excluded);
+    }
+    Some(joined.build())
+}
+
 /// Fold `(T & ~A) | (T & ~B)` to `T` when `A` and `B` are disjoint.
 ///
 /// The common part can itself contain exclusions. For example,
@@ -1797,6 +1862,15 @@ impl<'db> UnionBuilder<'db> {
                 reductions.to_remove.push(i);
                 ty = merged_type;
                 continue;
+            }
+
+            // basedpython: the joined intersection can absorb, or be absorbed by, the other
+            // members, including the positive part it can become
+            if let Some(joined) = join_int_set_exclusions(db, &self.env, ty, element_type) {
+                reductions.to_remove.push(i);
+                reductions.apply(self, None);
+                self.add_in_place_impl(joined, seen_aliases);
+                return;
             }
 
             // Fold `(T & ~AlwaysTruthy) | (T & ~AlwaysFalsy)` to `T`.

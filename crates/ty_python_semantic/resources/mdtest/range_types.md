@@ -354,6 +354,38 @@ def _(literals_2: Literal[0, 1], flag: bool):
     reveal_type(literals_8192 if flag else -5)  # revealed: Range[-5, 8192]
 ```
 
+### Joining intersections
+
+Two intersections with the same positive part, whose negative parts differ only in their int
+literals and ranges, join into one that leaves out only the values both leave out:
+
+```py
+from typing import Literal
+from ty_extensions import Intersection, Not, Range
+
+def f(
+    a: Intersection[int, Not[Range[None, 10]]] | Intersection[int, Not[Range[10, None]]],
+    b: Intersection[int, Not[Range[0, 10]]] | Intersection[int, Not[Range[5, 15]]],
+    c: Intersection[int, Not[Literal[5]]] | Intersection[int, Not[Range[0, 3]]],
+    d: Intersection[int, Not[Range[0, 10]], Not[Literal[20]]] | Intersection[int, Not[Range[5, 15]]],
+):
+    reveal_type(a)  # revealed: int
+    reveal_type(b)  # revealed: int & ~Range[5, 10]
+    reveal_type(c)  # revealed: int
+    reveal_type(d)  # revealed: int & ~Range[5, 10]
+```
+
+The joined intersection can absorb other members of the union:
+
+```py
+from ty_extensions import Intersection, Not, Range
+
+def f(
+    a: Range[0, 5] | Intersection[int, Not[Range[None, 10]]] | Intersection[int, Not[Range[10, None]]],
+):
+    reveal_type(a)  # revealed: int
+```
+
 ## Disjointness
 
 ```py
