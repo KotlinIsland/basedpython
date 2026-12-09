@@ -4223,6 +4223,17 @@ impl std::error::Error for ToSettingsError {}
 
 #[cfg(feature = "schemars")]
 mod schema {
+    impl super::Options {
+        /// the json schema of everything the options may hold, the one `ty.schema.json` is
+        /// generated from: a configuration file's whole contents, or a `pyproject.toml`'s table of
+        /// them
+        pub fn root_schema() -> schemars::Schema {
+            schemars::generate::SchemaSettings::draft07()
+                .into_generator()
+                .into_root_schema_for::<Self>()
+        }
+    }
+
     impl schemars::JsonSchema for super::Rules {
         fn schema_name() -> std::borrow::Cow<'static, str> {
             std::borrow::Cow::Borrowed("Rules")

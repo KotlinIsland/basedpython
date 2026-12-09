@@ -15,7 +15,7 @@ use ty_python_semantic::PythonVersionWithSource;
 use ty_python_semantic::dependency::DependencyMetadata;
 
 use crate::metadata::options::{AnalysisOptionsContext, Options, OptionsContext, SettingsDefaults};
-use crate::metadata::pyproject::Tool;
+use crate::metadata::pyproject::{OptionsTable, Tool};
 use crate::metadata::value::RelativePathBuf;
 use crate::uv::{DependencyMetadataError, UvMetadata, add_uv_setting_info, script_environment};
 use crate::{Db, ProjectMetadata};
@@ -305,13 +305,12 @@ fn script_metadata(db: &dyn Db, file: File) -> Option<Box<Result<ScriptMetadata,
     };
 
     if let Some(tool) = metadata.tool.as_mut() {
-        for options in [tool.basedpython.as_mut(), tool.ty.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            options.order_rule_selectors(db.lint_registry());
+        for table in OptionsTable::PRECEDENCE {
+            if let Some(options) = tool.table_mut(table) {
+                options.order_rule_selectors(db.lint_registry());
+            }
         }
-        metadata.options = tool.basedpython.take().combine(tool.ty.take());
+        metadata.options = OptionsTable::combine(|table| tool.table_mut(table).take());
     }
 
     Some(Box::new(Ok(metadata)))

@@ -64,6 +64,7 @@ mod move_members;
 mod move_symbol;
 mod mro;
 mod on_type_formatting;
+mod options_schema;
 mod overridable_members;
 mod override_members;
 mod pasted_imports;
@@ -160,6 +161,7 @@ pub(super) use move_members::{
 pub(super) use move_symbol::{MoveSymbolRequestHandler, PrepareMoveSymbolRequestHandler};
 pub(super) use mro::MroRequestHandler;
 pub(super) use on_type_formatting::OnTypeFormattingRequestHandler;
+pub(super) use options_schema::OptionsSchemaHandler;
 pub(super) use overridable_members::OverridableMembersRequestHandler;
 pub(super) use override_members::OverrideMembersRequestHandler;
 pub(super) use pasted_imports::PastedImportsRequestHandler;

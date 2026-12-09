@@ -159,6 +159,10 @@ pub(super) fn request(req: server::Request) -> Task {
         requests::RulesHandler::METHOD => {
             background_request_task::<requests::RulesHandler>(req, BackgroundSchedule::Worker)
         }
+        // what the options may hold, which no project changes
+        requests::OptionsSchemaHandler::METHOD => background_request_task::<
+            requests::OptionsSchemaHandler,
+        >(req, BackgroundSchedule::Worker),
         // the kinds of inlay hint, each with an example drawn in a database of its own, with no
         // document behind it
         requests::InlayHintCatalogHandler::METHOD => background_request_task::<

@@ -31,7 +31,7 @@ ty_python_core = { workspace = true }
 ty_combine = { workspace = true }
 ty_ide = { workspace = true }
 ty_module_resolver = { workspace = true }
-ty_project = { workspace = true }
+ty_project = { workspace = true, features = ["schemars"] }
 ty_python_semantic = { workspace = true }
 ty_static = { workspace = true }
 
@@ -69,6 +69,9 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 ruff_python_trivia = { workspace = true }
+# the options `by` is built with, `junit` among them, which `by/optionsSchema`'s answer and the
+# `ty.schema.json` its tests compare it with both depend on
+ty_project = { workspace = true, features = ["junit"] }
 
 insta = { workspace = true, features = ["filters", "json"] }
 regex = { workspace = true }

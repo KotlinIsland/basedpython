@@ -1280,6 +1280,52 @@ a removed rule is left out. `by/explainRule` gives a rule's whole
 documentation, and the linter's rules, `F401` among them, are `buff`'s. rules
 have no categories
 
+## options
+
+an editor that edits a project's [configuration](../configuration.md) as a
+form, a field to each option, asks `by/optionsSchema`, with no parameters, for
+what the options may hold. the answer's `schema` is a draft-07 json schema of
+them, the one published as `ty.schema.json`: its `properties` are the top-level
+options, most of them groups such as `environment` and `rules`, each option with
+its type, its description and, for a choice, its values, and the types they
+share are `definitions` its `$ref`s point to. `rules` lists every rule with its
+documentation. `tables` are the `pyproject.toml` tables the options are read
+from, in precedence order. cut down to one rule, it reads:
+
+```json
+{
+  "schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "Options",
+    "type": "object",
+    "properties": {
+      "rules": { "anyOf": [{ "$ref": "#/definitions/Rules" }, { "type": "null" }] }
+    },
+    "definitions": {
+      "Rules": {
+        "type": "object",
+        "properties": {
+          "unresolved-reference": {
+            "title": "detects references to names that are not defined",
+            "default": "error",
+            "oneOf": [{ "$ref": "#/definitions/Level" }]
+          }
+        }
+      }
+    }
+  },
+  "tables": ["tool.basedpython", "tool.ty"]
+}
+```
+
+where both tables set an option, the first table's value is the one taken, and
+so is its level for a rule both set, but a list both set, `extra-paths` say, is
+joined, the second table's entries before the first's. a `basedpython.toml` or
+`ty.toml` holds the same options at its top level, and one beside the
+`pyproject.toml` takes the place of both its tables. the schema is generated
+from the options of the `by` answering, so it is never behind it, and a
+parameter it does not know is ignored
+
 ## a console's input
 
 a console running [`by repl`](repl.md) asks `by/inputStatus`, with the text

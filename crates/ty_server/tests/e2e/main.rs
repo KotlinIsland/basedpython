@@ -69,6 +69,7 @@ mod move_symbol;
 mod named_text;
 mod notebook;
 mod on_type_formatting;
+mod options_schema;
 mod override_members;
 mod pasted_imports;
 mod program_model;
