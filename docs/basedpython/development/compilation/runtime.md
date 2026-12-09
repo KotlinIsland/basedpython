@@ -846,6 +846,35 @@ a `property` holding a class or an instance the module replaced cannot keep it, 
 class holds a copy holding the replacement instead, which does not have the name a class
 body gave the original
 
+a value with no known way into what it holds — a `functools.partial`, a lock, an instance
+of a class from another module, a `property` subclass — is kept as the body made it, in a
+class body and in an attribute the module body put on the class afterwards alike. it agrees
+with every other holder of it, and one that holds a class of the module through what it
+cannot be walked into names the interpreted class:
+
+```python
+import functools
+
+
+class Target:
+    pass
+
+
+class Box:
+    pass
+
+
+make = functools.partial(dict, kind=Target)
+Box.make = make
+
+Box.make is make  # both: True
+Box.make.keywords["kind"] is Target  # python: True; compiled: False
+```
+
+so is an instance of one of the module's classes that the emitted layout cannot hold, such
+as one built through `__new__` whose `__init__` never ran: it is not moved, and a class it
+was put on holds the instance of the interpreted class, as the module's own name does
+
 ### what the body wrote over a definition's name
 
 installing a definition is only right while its name still holds what the definition

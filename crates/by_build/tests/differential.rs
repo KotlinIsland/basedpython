@@ -27472,8 +27472,8 @@ Holder.wrapper = Holder(leaf)
 /// worst answer of the three available. a field the layout treats as always defined has no
 /// presence byte and no check at any read, so one left unwritten does not raise — an
 /// unwritten tagged integer reads back as `0`. so an instance that cannot be moved
-/// *completely* is not moved at all, and the attribute goes on being absent, which is the
-/// loud failure it already gave.
+/// *completely* is not moved at all, and the class goes on holding the very instance the
+/// body built, as the module's own name for it does.
 #[test]
 fn an_instance_the_layout_cannot_hold_is_left_where_the_body_built_it() {
     // two refusals, one for each thing the layout has no answer for.
@@ -27532,13 +27532,13 @@ Tagged.raised = raised
         &python,
         &dir,
         "import by_diff_twinunmoved as m\n\
-         print(hasattr(m.Loose, 'bare'), hasattr(m.Tagged, 'raised'))\n\
+         print(m.Loose.__dict__['bare'] is m.bare, m.Tagged.__dict__['raised'] is m.raised)\n\
          print(type(m.bare) is m.Loose, type(m.raised) is m.Tagged)\n\
          print(type(m.Loose.__init__).__name__, type(m.Tagged.tag).__name__)\n",
     );
     assert_eq!(
         out,
-        "False False\n\
+        "True True\n\
          False False\n\
          wrapper_descriptor method_descriptor"
     );
@@ -54207,6 +54207,77 @@ True True AttributeError: property 'y' of 'Sub' object has no setter
 AttributeError: property 'shown' of 'Plain' object has no setter ten g
 True True
 True
+True",
+    );
+}
+
+#[test]
+fn a_value_put_on_a_compiled_class_after_its_statement_is_kept_whatever_its_shape() {
+    // each value here is put on a compiled class after its `class` statement, under a name
+    // no base answers, and none has contents the runtime knows how to walk: a `property`
+    // subclass, a lock, a sentinel, a compiled pattern, and a dict holding one of them. the
+    // class holds each as the very object the module made, as python's does. `b` puts `a`'s
+    // `property` subclass on a class of its own
+    let Some(project) = AgreeingProject::new(
+        "adoptedunwalkable",
+        &[
+            (
+                "a",
+                "\
+import re
+import threading
+
+class MyProp(property):
+    pass
+
+class Fresh:
+    def m(self) -> int:
+        return 1
+
+LOCK = threading.Lock()
+SENTINEL = object()
+PATTERN = re.compile(\"a+\")
+TABLE = {\"k\": MyProp(lambda s: 6)}
+
+Fresh.p = MyProp(lambda s: 5)
+Fresh.lock = LOCK
+Fresh.sentinel = SENTINEL
+Fresh.pattern = PATTERN
+Fresh.table = TABLE
+",
+            ),
+            (
+                "b",
+                "\
+from a import MyProp
+
+class Later:
+    def m(self) -> int:
+        return 2
+
+Later.q = MyProp(lambda s: 7)
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b
+print('p' in a.Fresh.__dict__, a.Fresh().p, type(a.Fresh.__dict__['p']).__name__)
+print(a.Fresh.lock is a.LOCK, a.Fresh.sentinel is a.SENTINEL, a.Fresh.pattern is a.PATTERN)
+print(a.Fresh.table is a.TABLE, a.Fresh.pattern.match('aa').group())
+print('q' in b.Later.__dict__, b.Later().q)
+compiled = 'method_descriptor' if native else 'function'
+print(type(a.Fresh.m).__name__ == type(b.Later.m).__name__ == compiled)
+",
+        "\
+True 5 MyProp
+True True True
+True aa
+True 7
 True",
     );
 }

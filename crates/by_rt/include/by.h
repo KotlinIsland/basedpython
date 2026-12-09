@@ -7961,15 +7961,20 @@ static int By_AdoptMethodTwins(PyObject *source, PyObject *target) {
  * `isinstance` says is not the `ParseResultBytes` under that name. so a value that is
  * itself a twin is replaced by the type standing in for it, which is what makes the
  * carried attribute agree with the namespace, and every other value goes through
- * `By_SettledValue` — carried where every twin in it could be moved, and refused where one
- * could not. that is what lets a class keep the methods a factory installed on it after
- * the `class` statement: `multiprocessing.managers` installs sixteen closures on
- * `SyncManager` that way, and a rule that only tested for a twin refused all of them.
- * a value that refuses is still carried as it stands where a base of the type answers the
- * name, as `By_CarryRewrittenMembers` carries one: left out, the name would be answered
- * by the base, and `S.x = property(...)` over a field the base lays out would go unseen.
- * a descriptor of a twin's own is the exception, since it reads a layout the type does
- * not have
+ * `By_SettledValue`, which moves every twin it can reach. that is what lets a class keep
+ * the methods a factory installed on it after the `class` statement:
+ * `multiprocessing.managers` installs sixteen closures on `SyncManager` that way, and a
+ * rule that only tested for a twin refused all of them.
+ *
+ * a value that refuses to settle is still the one the body chose, and is carried as it
+ * stands, as `By_CarryRewrittenMembers` and a class constant carry one. most refusals are
+ * of a shape with no known route to its contents — `C.lock = threading.Lock()`, an
+ * `object()` sentinel, a `property` subclass — and left out, the name would be answered
+ * by nothing or by a base, which is no answer the body gave. a value that does hold a twin
+ * where it cannot be moved answers about it through every other holder of it as well, so
+ * leaving it out would add a wrong answer rather than take one away. the one exception is
+ * a descriptor of a twin's own where a base of the type answers the name: it reads a
+ * layout the type does not have, and the base's answer is the one over a field it lays out
  *
  * a dunder is never carried. a name written into `tp_dict` does not fill a type slot,
  * so an adopted `__ge__` would answer `a.__ge__(b)` while `a >= b` still went to the
@@ -8039,10 +8044,8 @@ static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
                     Py_DECREF(names);
                     return -1;
                 }
-                /* left behind, the name would be answered by whatever a base of the type
-                 * holds under it, which is no answer the module body gave */
-                if (_PyType_Lookup((PyTypeObject *)type, key) == NULL
-                    || By_ReadsATwinLayout(value, twins)) {
+                if (_PyType_Lookup((PyTypeObject *)type, key) != NULL
+                    && By_ReadsATwinLayout(value, twins)) {
                     continue;
                 }
                 carried = Py_NewRef(value);
