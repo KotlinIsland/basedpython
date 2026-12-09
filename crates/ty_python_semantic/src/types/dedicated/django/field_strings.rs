@@ -1148,38 +1148,77 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
             | QuerysetMethodKind::Update
             | QuerysetMethodKind::Annotate
     ) {
-        let mut expressions = Expressions {
-            db,
-            env,
-            expression_type,
-            found: Vec::new(),
-        };
-        for argument in call.arguments.iter_source_order() {
-            expressions.visit_expr(argument.value());
-        }
-        let own_keywords: Vec<&str> = call
+        // `annotate()`, `alias()` and `values()` add their keywords one by one, the positional
+        // arguments first, so an `F()` sees the names of the keywords before its own
+        let adds_names = kind == QuerysetMethodKind::Annotate || method_name.as_str() == "values";
+        let arguments = call
             .arguments
-            .keywords
+            .args
             .iter()
-            .filter_map(|keyword| Some(keyword.arg.as_ref()?.as_str()))
-            .collect();
-        let literals: Vec<&ast::ExprStringLiteral> = expressions
-            .found
-            .into_iter()
-            .filter(|literal| {
-                let path = literal.value.to_str();
-                let root = path.split_once("__").map_or(path, |(root, _)| root);
-                !own_keywords.contains(&root)
-                    && !resolves_added_name(
-                        db,
-                        env,
-                        names,
-                        super::AddedNamesRead::All,
-                        &models,
-                        path,
-                    )
-            })
-            .collect();
+            .map(|argument| (argument, None))
+            .chain(
+                call.arguments
+                    .keywords
+                    .iter()
+                    .map(|keyword| (&keyword.value, Some(keyword))),
+            );
+        let mut own_names: Vec<&str> = Vec::new();
+        let mut literals: Vec<&ast::ExprStringLiteral> = Vec::new();
+        'arguments: for (value, keyword) in arguments {
+            // each part of the argument, with the name it adds: `None` where it may add any,
+            // which a later `F()` may read
+            let parts: Vec<(&ast::Expr, Option<Option<&str>>)> = match keyword {
+                None => vec![(value, Some(None))],
+                Some(ast::Keyword { arg: Some(arg), .. }) => {
+                    vec![(value, Some(Some(arg.as_str())))]
+                }
+                // the items of an unpacked dict display are added in their order too
+                Some(ast::Keyword { arg: None, .. }) => match value.as_dict_expr() {
+                    Some(dict) => dict
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let key = item
+                                .key
+                                .as_ref()
+                                .and_then(ast::Expr::as_string_literal_expr)
+                                .map(|key| Some(key.value.to_str()));
+                            (&item.value, key)
+                        })
+                        .collect(),
+                    None => vec![(value, None)],
+                },
+            };
+            for (part, adds) in parts {
+                let mut expressions = Expressions {
+                    db,
+                    env,
+                    expression_type,
+                    found: Vec::new(),
+                };
+                expressions.visit_expr(part);
+                literals.extend(expressions.found.into_iter().filter(|literal| {
+                    let path = literal.value.to_str();
+                    let root = path.split_once("__").map_or(path, |(root, _)| root);
+                    !own_names.contains(&root)
+                        && !resolves_added_name(
+                            db,
+                            env,
+                            names,
+                            super::AddedNamesRead::All,
+                            &models,
+                            path,
+                        )
+                }));
+                if adds_names {
+                    match adds {
+                        Some(Some(name)) => own_names.push(name),
+                        Some(None) => {}
+                        None => break 'arguments,
+                    }
+                }
+            }
+        }
         for literal in literals {
             found.extend(strings(FieldSite::Expression, FieldReading::Lookup).of(&[literal]));
         }

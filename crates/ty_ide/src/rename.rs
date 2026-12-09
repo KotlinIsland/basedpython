@@ -732,6 +732,34 @@ def q():
     }
 
     #[test]
+    fn rename_django_field_rewrites_an_f_named_like_the_keyword_it_is_given_to() {
+        // `update()`'s keywords are fields it sets, not names an `F()` reads
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+
+def q():
+    Shelf.objects.update(place=models.F("place"))
+"#,
+        );
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 2 locations)
+         --> src/blog/queries.by:5:5
+          |
+        5 |     place = models.CharField(max_length=10)
+          |     ^^^^^
+        6 |
+        7 | def q():
+        8 |     Shelf.objects.update(place=models.F("place"))
+          |                                          -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
         // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
         // only with it

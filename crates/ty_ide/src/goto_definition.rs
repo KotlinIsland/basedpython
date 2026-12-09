@@ -4493,6 +4493,7 @@ def show(request):
             .site_packages(
                 "django/db/models/__init__.pyi",
                 "from django.db.models.base import Model as Model\n\
+                 from django.db.models.expressions import F as F\n\
                  from django.db.models.fields import CharField as CharField, DateField as DateField\n\
                  from django.db.models.fields.json import JSONField as JSONField\n\
                  from django.db.models.fields.related import CASCADE as CASCADE, ForeignKey as ForeignKey\n\
@@ -4521,7 +4522,13 @@ def show(request):
                  \x20   def exclude(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
                  \x20   def get(self, *args: Any, **kwargs: Any) -> _M: ...\n\
                  \x20   def order_by(self, *field_names: str) -> QuerySet[_M, _M]: ...\n\
+                 \x20   def update(self, **kwargs: Any) -> int: ...\n\
                  \x20   async def aget(self, *args: Any, **kwargs: Any) -> _M: ...",
+            )
+            .site_packages(
+                "django/db/models/expressions.pyi",
+                "class F:\n\
+                 \x20   def __init__(self, name: str) -> None: ...",
             )
             .site_packages(
                 "django/db/models/query.pyi",

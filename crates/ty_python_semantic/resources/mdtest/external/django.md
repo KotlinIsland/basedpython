@@ -2850,6 +2850,48 @@ Book.objects.filter(title__in=Subquery(Author.objects.filter(name=OuterRef("titl
 Book.objects.filter(title__in=Subquery(Author.objects.filter(name=F("titel")).values("name")))
 ```
 
+`annotate()`, `alias()` and `values()` add their keywords one by one, so an `F()` reads only the
+names of the keywords before its own. the keywords of the other methods are lookups and assignments,
+which add no name:
+
+`own_keywords.py`:
+
+```py
+from django.db.models import F
+
+from mdtest_snippet import Book
+
+Book.objects.annotate(shout=F("title"), echo=F("shout"))  # ok
+Book.objects.annotate(**{"shout": F("title"), "echo": F("shout")})  # ok
+Book.objects.update(note=F("note"))  # ok
+Book.objects.filter(author=F("author"))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `shout`"
+Book.objects.annotate(echo=F("shout"), shout=F("title"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `shout`"
+Book.objects.values(echo=F("shout"), shout=F("title"))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.filter(author=F("author__nme"))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.update(author=F("author__nme"))
+```
+
+a dict that isn't written out may add any name, which an `F()` after it may read:
+
+`unpacked.py`:
+
+```py
+from django.db.models import F
+
+from mdtest_snippet import Book
+
+def annotate(added: dict[str, F]):
+    return Book.objects.annotate(**added, echo=F("shout"))  # ok
+```
+
 ## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
 
 `bulk_update()` reads each of its field names with `Options.get_field` and raises for one that isn't
