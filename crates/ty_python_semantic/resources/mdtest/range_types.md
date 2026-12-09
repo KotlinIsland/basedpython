@@ -427,3 +427,18 @@ j: f"v{Range[0, 10]}" = "v50"
 # error: [invalid-assignment]
 k: f"v{Range[0, 10]}" = "v-1"
 ```
+
+## Checked casts
+
+A range target is checked at runtime by the value's class and its ends, so it needs no
+`erased-cast-argument`:
+
+```by
+from ty_extensions import Range
+
+def f(a: object):
+    b = a cast! Range[0, 10]
+    reveal_type(b)  # revealed: Range[0, 10]
+    c = a cast? Range[None, 0]
+    reveal_type(c)  # revealed: Range[None, 0] | None
+```

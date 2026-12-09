@@ -51,7 +51,9 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::operand::Operand;
-use super::parametric_is::{Place, PredicateRuntime, ProbeStrictness, build_predicate};
+use super::parametric_is::{
+    Place, PredicateRuntime, ProbeStrictness, build_predicate, int_range_test,
+};
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
@@ -187,18 +189,33 @@ impl<'a> CastLower<'a> {
             // a `Literal` is a set of values, not a class: `isinstance` against
             // one raises, and testing the values' class would accept every other
             // value of it. the check is membership
-            Some(CastCheck::Members(members)) => (
-                helper.as_predicate(),
-                vec![
+            Some(CastCheck::Members(members)) => {
+                let mut fragments = vec![
                     Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
-                    Fragment::Lit(format!(" {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ")),
-                    Fragment::Code(format!(
-                        "({}{})",
-                        members.join(", "),
-                        if members.len() == 1 { "," } else { "" },
-                    )),
-                ],
-            ),
+                    Fragment::Lit(format!(" {CAST_VALUE_PARAM}: ")),
+                ];
+                let mut tests = Vec::new();
+                if !members.values.is_empty() {
+                    tests.push(vec![
+                        Fragment::Lit(format!("{CAST_VALUE_PARAM} in ")),
+                        Fragment::Code(format!(
+                            "({}{})",
+                            members.values.join(", "),
+                            if members.values.len() == 1 { "," } else { "" },
+                        )),
+                    ]);
+                }
+                for &(lower, upper) in &members.int_ranges {
+                    tests.push(int_range_test(self.written, &value_ref, lower, upper));
+                }
+                for (index, test) in tests.into_iter().enumerate() {
+                    if index > 0 {
+                        fragments.push(Fragment::Lit(" or ".to_owned()));
+                    }
+                    fragments.extend(test);
+                }
+                (helper.as_predicate(), fragments)
+            }
             _ => (helper, vec![Fragment::Operand(Operand::element(type_arg))]),
         }
     }
@@ -433,6 +450,29 @@ mod tests {
             "got:\n{out}"
         );
         assert!(!out.contains("isinstance"), "got:\n{out}");
+    }
+
+    /// a range holds exact ints, so a `bool` or an `int` subclass between its ends is refused
+    #[test]
+    fn range_target_checks_class_and_ends() {
+        let out = check(
+            "from ty_extensions import Range\n\ndef f(a: object):\n    b = a cast! Range[0, 10]\n    c = a cast? Range[None, -1] | Range[5, None]\n",
+        );
+        assert!(
+            out.contains(
+                "b = _checked_cast_pred(a, lambda _by_cast_value: \
+                 (type(_by_cast_value) is int and 0 <= _by_cast_value <= 9))"
+            ),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "c = _try_cast_pred(a, lambda _by_cast_value: \
+                 ((type(_by_cast_value) is int and _by_cast_value <= -2) or \
+                 (type(_by_cast_value) is int and 5 <= _by_cast_value)))"
+            ),
+            "got:\n{out}"
+        );
     }
 
     #[test]

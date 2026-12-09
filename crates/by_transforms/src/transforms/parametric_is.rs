@@ -461,6 +461,12 @@ pub(crate) fn fragments_for_plan(
                 Fragment::Lit(")".to_owned()),
             ]
         }
+        // a range holds exact ints only, so the class guard keeps out a `bool` and an instance
+        // of a subclass of `int`, whichever value it compares as
+        ParametricIsPlan::IntRange { lower, upper } => {
+            needs.references_value = true;
+            int_range_test(written, value_ref, lower, upper)
+        }
         // a value satisfies a union as soon as one arm holds
         ParametricIsPlan::Union(arms) => {
             let mut frags = vec![Fragment::Lit("(".to_owned())];
@@ -487,6 +493,33 @@ pub(crate) fn fragments_for_plan(
             frags
         }
     }
+}
+
+/// `(type(value) is int and lower <= value <= upper)`, the test of a range target, with an open
+/// end left out of the comparison
+pub(crate) fn int_range_test(
+    written: WrittenNames,
+    value_ref: &dyn Fn(Place) -> Fragment,
+    lower: Option<i64>,
+    upper: Option<i64>,
+) -> Vec<Fragment> {
+    let mut frags = vec![
+        Fragment::Lit(format!("({}(", written.builtin("type"))),
+        value_ref(Place::Argument),
+        Fragment::Lit(format!(") is {}", written.builtin("int"))),
+    ];
+    if lower.is_some() || upper.is_some() {
+        frags.push(Fragment::Lit(" and ".to_owned()));
+        if let Some(lower) = lower {
+            frags.push(Fragment::Lit(format!("{lower} <= ")));
+        }
+        frags.push(value_ref(Place::Compared));
+        if let Some(upper) = upper {
+            frags.push(Fragment::Lit(format!(" <= {upper}")));
+        }
+    }
+    frags.push(Fragment::Lit(")".to_owned()));
+    frags
 }
 
 /// how a plan's target is written: its own spelling, or the source the target
@@ -1762,6 +1795,25 @@ mod tests {
         assert!(
             out.contains("return _parametric_is(x, dict[str, int], (0, 0))"),
             "builtin dict target probes: {out}"
+        );
+    }
+
+    #[test]
+    fn range_rhs_checks_class_and_ends() {
+        let out = out(indoc! {"
+            from ty_extensions import Range
+
+            def f(x: object) -> None:
+                print(x is Range[0, 10])
+                print(x is Range[None, 9])
+        "});
+        assert!(
+            out.contains("print((type(x) is int and 0 <= x <= 9))"),
+            "a closed range compares both ends: {out}"
+        );
+        assert!(
+            out.contains("print((type(x) is int and x <= 8))"),
+            "an open end is left out: {out}"
         );
     }
 

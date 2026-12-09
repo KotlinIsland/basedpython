@@ -1894,6 +1894,13 @@ pub enum ParametricIsPlan {
     /// a template literal type: the value must be a `str` matching this
     /// regular expression, which spells the same language `matches_str` decides
     Pattern(String),
+    /// basedpython: `type(value) is int and <lower> <= value <= <upper>` — a range target,
+    /// `Range[0, 10]`, which holds exactly the ints between its inclusive ends. an open end is
+    /// left out of the test
+    IntRange {
+        lower: Option<i64>,
+        upper: Option<i64>,
+    },
     /// the target is an interface something in scope visibly *conforms* to, so
     /// the conformance registry answers the test. a conforming type is not a
     /// subclass, so `isinstance` could never see the relationship
@@ -1943,7 +1950,8 @@ impl ParametricIsPlan {
             | Self::Equality { .. }
             | Self::Identity(_)
             | Self::Subclass(_)
-            | Self::Pattern(_) => true,
+            | Self::Pattern(_)
+            | Self::IntRange { .. } => true,
             Self::Union(arms) => arms.iter().all(Self::narrows_negatively),
             // a cell holds whatever it was given, and a value that records no arguments isn't one
             // of `list[int]` as far as a test can tell, in the cell as in place
@@ -2002,6 +2010,7 @@ impl ParametricIsPlan {
             | Self::IsCallable
             | Self::IsNone
             | Self::Pattern(_)
+            | Self::IntRange { .. }
             | Self::Unresolved => Vec::new(),
         }
     }
@@ -2033,6 +2042,7 @@ impl ParametricIsPlan {
             | Self::Identity(_)
             | Self::Subclass(_)
             | Self::Pattern(_)
+            | Self::IntRange { .. }
             | Self::Unresolved => Vec::new(),
         }
     }
@@ -2865,7 +2875,15 @@ fn literal_target_plan<'db>(
             Some(pattern) => ParametricIsPlan::Pattern(pattern),
             None => unspellable,
         },
-        LiteralValueTypeKind::IntRange(_) => unspellable,
+        // a range is the exact ints between its ends, which the class guard and two
+        // comparisons decide
+        LiteralValueTypeKind::IntRange(range) => {
+            let interval = range.interval(db);
+            ParametricIsPlan::IntRange {
+                lower: interval.lower(),
+                upper: interval.upper(),
+            }
+        }
         LiteralValueTypeKind::Bool(value) => {
             equality("bool", (if value { "True" } else { "False" }).to_owned())
         }

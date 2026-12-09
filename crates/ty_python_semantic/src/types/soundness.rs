@@ -123,22 +123,31 @@ pub enum CastCheck {
     /// residue exists, so the checked cast degrades to an unchecked
     /// `typing.cast` rather than a crashing `isinstance`
     Unchecked,
-    /// basedpython: a `Literal` target, checked by *membership* — the strings
-    /// are the python spellings of the admissible values. a `Literal` is a set
-    /// of values rather than a class, so `isinstance` cannot test one at all
-    /// (`isinstance(v, Literal["a"])` raises), and promoting it to the values'
-    /// class would accept every other value of that class
-    Members(Vec<String>),
+    /// basedpython: a `Literal` target, checked by *membership*. a `Literal` is
+    /// a set of values rather than a class, so `isinstance` cannot test one at
+    /// all (`isinstance(v, Literal["a"])` raises), and promoting it to the
+    /// values' class would accept every other value of that class
+    Members(LiteralMembers),
 }
 
-/// basedpython: the python spellings of the values a `Literal` target admits,
-/// when every arm of `ty` is a literal whose value has one.
+/// basedpython: the values a `Literal` or `Range` target admits, as a checked cast tests them
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiteralMembers {
+    /// the python spellings of the single values, tested with `in`
+    pub values: Vec<String>,
+    /// the inclusive ends of each range, tested with `type(v) is int and lower <= v <= upper`,
+    /// where an open end is left out
+    pub int_ranges: Vec<(Option<i64>, Option<i64>)>,
+}
+
+/// basedpython: the values a `Literal` or `Range` target admits, when every arm
+/// of `ty` is a literal whose value has a spelling or a range.
 ///
 /// An enum member is deliberately excluded: its spelling depends on the enum's
 /// name being bound in the emitting module, which the shallow `isinstance`
 /// against the enum class already covers.
-fn literal_members<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<String>> {
-    fn collect<'db>(db: &'db dyn Db, ty: Type<'db>, out: &mut Vec<String>) -> bool {
+fn literal_members<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<LiteralMembers> {
+    fn collect<'db>(db: &'db dyn Db, ty: Type<'db>, out: &mut LiteralMembers) -> bool {
         match ty {
             Type::TypeAlias(alias) => collect(db, alias.value_type(db), out),
             Type::Union(union) => union
@@ -146,20 +155,28 @@ fn literal_members<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<String>> {
                 .iter()
                 .all(|element| collect(db, *element, out)),
             _ if ty.is_none(db) => {
-                out.push("None".to_owned());
+                out.values.push("None".to_owned());
                 true
             }
             Type::LiteralValue(literal) => match literal.kind() {
                 LiteralValueTypeKind::Bool(value) => {
-                    out.push(if value { "True" } else { "False" }.to_owned());
+                    out.values
+                        .push(if value { "True" } else { "False" }.to_owned());
                     true
                 }
                 LiteralValueTypeKind::Int(value) => {
-                    out.push(value.as_i64().to_string());
+                    out.values.push(value.as_i64().to_string());
+                    true
+                }
+                // a range holds exact ints, which no `in` over spelled values can test without
+                // also admitting `True` for `1`
+                LiteralValueTypeKind::IntRange(range) => {
+                    let interval = range.interval(db);
+                    out.int_ranges.push((interval.lower(), interval.upper()));
                     true
                 }
                 LiteralValueTypeKind::String(value) => {
-                    out.push(python_string_literal(value.value(db)));
+                    out.values.push(python_string_literal(value.value(db)));
                     true
                 }
                 // a bytes literal only has a faithful spelling when every byte
@@ -167,19 +184,27 @@ fn literal_members<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<String>> {
                 // not carry, and falls back to the ordinary plan
                 LiteralValueTypeKind::Bytes(value) => match str::from_utf8(value.value(db)) {
                     Ok(text) if text.is_ascii() => {
-                        out.push(format!("b{}", python_string_literal(text)));
+                        out.values.push(format!("b{}", python_string_literal(text)));
                         true
                     }
                     _ => false,
                 },
-                _ => false,
+                LiteralValueTypeKind::Enum(_)
+                | LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Float(_)
+                | LiteralValueTypeKind::Complex(_)
+                | LiteralValueTypeKind::Template(_) => false,
             },
             _ => false,
         }
     }
 
-    let mut members = Vec::new();
-    (collect(db, ty, &mut members) && !members.is_empty()).then_some(members)
+    let mut members = LiteralMembers {
+        values: Vec::new(),
+        int_ranges: Vec::new(),
+    };
+    (collect(db, ty, &mut members) && !(members.values.is_empty() && members.int_ranges.is_empty()))
+        .then_some(members)
 }
 
 /// a python string literal spelling `value`, double-quoted, with the characters
