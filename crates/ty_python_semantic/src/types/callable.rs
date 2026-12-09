@@ -907,6 +907,11 @@ impl<'db> CallableType<'db> {
         )
     }
 
+    /// basedpython: this parameter-list value as a keyword-variadic pack takes it, keyword-only
+    pub(crate) fn keyword_projection(self, db: &'db dyn Db) -> CallableType<'db> {
+        Self::paramspec_value_from_signatures(db, self.signatures(db).keyword_projection(db))
+    }
+
     pub(crate) fn is_bottom_paramspec_value(self, db: &'db dyn Db) -> bool {
         if self.kind(db) != CallableTypeKind::ParamSpecValue {
             return false;

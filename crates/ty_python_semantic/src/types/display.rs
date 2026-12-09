@@ -31,7 +31,8 @@ use crate::types::protocol_class::{InlineProtocolMemberForm, ProtocolInterface};
 use crate::types::recursive::RecursiveType;
 use crate::types::reified_infer::class_subscript_is_refused;
 use crate::types::signatures::{
-    NarrowingGuard, NarrowingGuardKind, Parameter, Parameters, ParametersKind, Signature,
+    ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Parameter, Parameters, ParametersKind,
+    Signature,
 };
 use crate::types::tuple::{RepeatedUnit, TupleSpec, VariableLengthTuple, VariableSegment};
 use crate::types::type_alias::QualifiedTypeAliasName;
@@ -4402,7 +4403,30 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
 
         let arg_separator = if multiline { ",\n    " } else { ", " };
 
+        let display_parameter_variable =
+            |f: &mut TypeWriter<'_, '_, 'db>, typevar: BoundTypeVarInstance<'db>| {
+                let parameter_name = format!("**{}", typevar.name(db));
+                let mut parameter = f.with_detail(TypeDetail::Parameter(parameter_name));
+                write!(
+                    parameter,
+                    "**{}",
+                    typevar.identity(db).display_with(db, self.settings.clone())
+                )
+            };
+
         match self.parameters.kind() {
+            // basedpython: a keyword-variadic pack has no `*args`/`**kwargs` pair to stand for it,
+            // so it is spelled after its prefix as the callable arrow `(int, **P) -> R` spells it
+            ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
+                if typevar.is_keyword_variadic(db)
+                    && let Some((prefix, _)) = self.parameters.as_paramspec_with_prefix() =>
+            {
+                display_parameters(self, f, prefix, arg_separator)?;
+                if !prefix.is_empty() {
+                    f.write_str(arg_separator)?;
+                }
+                display_parameter_variable(f, typevar)?;
+            }
             ParametersKind::Standard | ParametersKind::Concatenate(_) => {
                 display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
             }
@@ -4423,13 +4447,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
             }
             ParametersKind::ParamSpec(typevar) => {
-                let parameter_name = format!("**{}", typevar.name(db));
-                let mut parameter = f.with_detail(TypeDetail::Parameter(parameter_name));
-                write!(
-                    parameter,
-                    "**{}",
-                    typevar.identity(db).display_with(db, self.settings.clone())
-                )?;
+                display_parameter_variable(f, typevar)?;
             }
         }
 
@@ -4521,6 +4539,8 @@ impl<'db> FmtDetailed<'db> for DisplayParameter<'_, 'db> {
                             && !writes_own_pack_star(self.db, annotated_type)
                         {
                             f.write_char('*')?;
+                        } else if self.param.unpacked_keyword_pack(self.db).is_some() {
+                            f.write_str("**")?;
                         }
                         annotated_type
                             .display_with(self.db, env, self.settings.clone())

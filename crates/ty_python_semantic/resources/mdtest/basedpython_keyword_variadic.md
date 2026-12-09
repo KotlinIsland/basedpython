@@ -260,6 +260,234 @@ def f(a: A[foo=int]):
     a.prefixed()(3, foo=1)
 ```
 
+unspecialized, the prefix is spelled before the pack:
+
+```by
+class B[**Kwargs]:
+    def prefixed(self) -> (int, **Kwargs) -> None:
+        reveal_type(self.prefixed())  # revealed: (int, /, **Kwargs) -> None
+        raise NotImplementedError
+```
+
+## a pack in python
+
+python has no spelling of its own for a pack, so a pack is displayed there as the arrow spells it:
+
+`packs.by`:
+
+```by
+def prefixed[**J](f: (int, **J) -> None) -> None: ...
+def unpacking[**J](x: int, **kwargs: **J) -> None: ...
+```
+
+`main.py`:
+
+```py
+from packs import prefixed, unpacking
+
+reveal_type(prefixed)  # revealed: def prefixed[**J](f: (int, /, **J) -> None)
+reveal_type(unpacking)  # revealed: def unpacking[**J](x: int, **kwargs: **J)
+```
+
+## a function unpacking the pack is the unpacked pack
+
+`**kwargs: **Kwargs` and the arrow's `(**Kwargs)` spell the same parameter list, so a function
+written one way is what the other expects, before anything specializes the pack
+
+```by
+class A[**Kwargs]:
+    def get(self) -> (**Kwargs) -> int:
+        def f(**kwargs: **Kwargs) -> int:
+            return 1
+        reveal_type(f)  # revealed: def f(**kwargs: **Kwargs) -> int
+        return f
+
+    def prefixed(self) -> (int, **Kwargs) -> int:
+        def f(x: int, **kwargs: **Kwargs) -> int:
+            return 1
+        return f
+
+    def take(self, callback: (**Kwargs) -> int) -> None: ...
+
+    def call(self, **kwargs: **Kwargs) -> int:
+        return 1
+
+    def pass_method(self) -> None:
+        self.take(self.call)
+```
+
+another pack is another parameter list:
+
+```by
+class B[**P, **Q]:
+    def get(self) -> (**P) -> int:
+        def f(**kwargs: **Q) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+```
+
+a `*args` before the pack takes the positional arguments past the function's own positional
+parameters:
+
+```by
+class C[**Kwargs]:
+    def prefixed(self) -> (int, str, **Kwargs) -> int:
+        def f(x: int, *args: str, **kwargs: **Kwargs) -> int:
+            return 1
+        return f
+
+    def no_prefix(self) -> (**Kwargs) -> int:
+        def f(*args: str, **kwargs: **Kwargs) -> int:
+            return 1
+        return f
+
+    def wrong_type(self) -> (int, str, **Kwargs) -> int:
+        def f(x: int, *args: bytes, **kwargs: **Kwargs) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+```
+
+## a function taking every keyword takes any pack
+
+every field of a pack is keyword-only, so a function that takes any keyword argument takes every
+call the pack allows
+
+```by
+class A[**Kwargs]:
+    def catch_all(self) -> (**Kwargs) -> int:
+        def f(**kwargs: object) -> int:
+            return 1
+        return f
+
+    def untyped(self) -> (**Kwargs) -> int:
+        return lambda (**kwargs): 1
+```
+
+a function that narrows which keywords it takes does not, since the pack can carry any field:
+
+```by
+class B[**Kwargs]:
+    def typed_values(self) -> (**Kwargs) -> int:
+        def f(**kwargs: int) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+
+    def required_keyword(self) -> (**Kwargs) -> int:
+        def f(*, a: int, **kwargs: object) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+
+    def required_positional(self) -> (**Kwargs) -> int:
+        def f(a: int, **kwargs: object) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+```
+
+## a pack is solved from the keywords a function takes
+
+a pack only ever passes keyword arguments, so passing a function where `(**K) -> R` is expected
+solves `K` from the part of its parameters a keyword call reaches. a positional-or-keyword parameter
+is reached by its name, and positional-only parameters and `*args` are not reached
+
+```by
+def take[**K](f: (**K) -> int) -> (**K) -> int:
+    return f
+
+def mixed(a: int = 0, /, b: str = "", *args: int) -> int:
+    return 1
+
+reveal_type(take(mixed))  # revealed: (*, b: str = "") -> int
+```
+
+a function that needs a positional argument takes none of the calls a pack makes:
+
+```by
+def positional(x: int, /) -> int:
+    return 1
+
+take(positional)  # error: [invalid-argument-type]
+```
+
+a function generic in a pack of its own solves `K` to that pack, which still takes no positional
+arguments:
+
+```by
+def unpacking[**J](**kwargs: **J) -> int:
+    return 1
+
+take(unpacking)(1, 2)  # error: [too-many-positional-arguments]
+```
+
+a function's `*args` is not reached either, so a function unpacking a pack after `*args` solves `K`
+to that pack:
+
+```by
+class A[**J]:
+    def m(self) -> None:
+        def star(*args: int, **kwargs: **J) -> int:
+            return 1
+        reveal_type(take(star))  # revealed: (**J) -> int
+```
+
+a gradual `*args: Any, **kwargs: Any` takes any keyword:
+
+```by
+from typing import Any
+
+def gradual(a: int = 0, /, *args: Any, **kwargs: Any) -> int:
+    return 1
+
+reveal_type(take(gradual))  # revealed: (**kwargs: Any) -> int
+take(gradual)(x=1)  # ok
+take(gradual)(1)  # error: [too-many-positional-arguments]
+```
+
+nothing says which keywords a python `ParamSpec` takes, so a pack solved from one takes none:
+
+```by
+def forward[P: (*: *, **: *)](f: (**P) -> int) -> int:
+    return take(f)(y=3)  # error: [unknown-argument]
+```
+
+## a pack is not a `ParamSpec`
+
+a `ParamSpec` can stand for positional parameters, which a pack never holds. a python function
+generic in a `ParamSpec` accepts a function unpacking a pack, solving the `ParamSpec` to the pack:
+
+`packs.by`:
+
+```by
+def unpacking[**J](**kwargs: **J) -> int:
+    return 1
+```
+
+`main.py`:
+
+```py
+from typing import Callable
+from packs import unpacking
+
+def take_paramspec[**P](f: Callable[P, int]) -> Callable[P, int]:
+    return f
+
+take_paramspec(unpacking)  # ok
+```
+
+while a function taking any keyword is not a value for a fixed `ParamSpec`, which can require
+positional arguments:
+
+`fixed.py`:
+
+```py
+from typing import Callable
+
+class Box[**P]:
+    def get(self) -> Callable[P, int]:
+        def f(**kwargs: object) -> int:
+            return 1
+        return f  # error: [invalid-explicit-return]
+```
+
 ## packs are invariant in their fields
 
 ```by

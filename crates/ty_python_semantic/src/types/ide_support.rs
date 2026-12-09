@@ -45,8 +45,8 @@ use crate::types::repeated_underscore::{
     RepeatedUnderscoreRead, UnderscoreLowering, UnderscoreRefusal, repeated_underscore_read,
 };
 use crate::types::signatures::{
-    Parameter, ParameterKind, ParametersKind, ReturnCallableTypeVarScope, Signature,
-    is_placeholder_default,
+    ConcatenateTail, Parameter, ParameterKind, ParametersKind, ReturnCallableTypeVarScope,
+    Signature, is_placeholder_default,
 };
 use crate::types::tuple::TupleType;
 use crate::types::{
@@ -1592,7 +1592,43 @@ fn displayed_parameters_for_signature<'db>(
             let mut displayed_parameters = Vec::new();
             let mut parameter_to_displayed_parameter_mapping = vec![None; parameters.len()];
 
+            // basedpython: a keyword-variadic pack after a prefix is displayed as one `**P`, so
+            // its `*args` and `**kwargs` both map to that one displayed parameter
+            let pack_tail = match parameters.kind() {
+                ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
+                    if typevar.is_keyword_variadic(db) =>
+                {
+                    parameters
+                        .as_paramspec_with_prefix()
+                        .map(|(prefix, _)| (prefix.len(), typevar))
+                }
+                _ => None,
+            };
+            let mut displayed_pack = None;
+
             for (parameter_index, parameter) in parameters.iter().enumerate() {
+                if let Some((prefix_len, typevar)) = pack_tail
+                    && parameter_index >= prefix_len
+                {
+                    if parameter_index == prefix_len
+                        && let Some(range) = display_details.parameter_ranges.get(prefix_len)
+                        && let Some(name) = display_details.parameter_names.get(prefix_len)
+                        && let Some(label) = display_details.label.get(range.to_std_range())
+                    {
+                        displayed_pack = Some(displayed_parameters.len());
+                        displayed_parameters.push(CallSignatureParameter {
+                            definition: None,
+                            label: label.to_string(),
+                            name: name.clone(),
+                            ty: Type::TypeVar(typevar),
+                            is_positional_only: false,
+                            is_variadic: true,
+                            is_keyword_variadic: true,
+                        });
+                    }
+                    parameter_to_displayed_parameter_mapping[parameter_index] = displayed_pack;
+                    continue;
+                }
                 let Some(range) = display_details
                     .parameter_ranges
                     .get(parameter_index)

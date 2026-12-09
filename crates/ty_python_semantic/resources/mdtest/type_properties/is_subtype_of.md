@@ -1454,6 +1454,18 @@ static_assert(is_subtype_of(RegularCallableTypeOf[variadic_int], RegularCallable
 static_assert(not is_subtype_of(RegularCallableTypeOf[empty], RegularCallableTypeOf[variadic_int]))
 ```
 
+A `*args: Never` parameter accepts no positional arguments, so the subtype needs no variadic
+parameter of its own to match it:
+
+```py
+from typing import Never
+
+def variadic_never(*args: Never) -> None: ...
+
+static_assert(is_subtype_of(RegularCallableTypeOf[empty], RegularCallableTypeOf[variadic_never]))
+static_assert(is_subtype_of(RegularCallableTypeOf[variadic_never], RegularCallableTypeOf[empty]))
+```
+
 #### Variadic with positional-only
 
 If the subtype has a variadic parameter then any unmatched positional-only parameter from the

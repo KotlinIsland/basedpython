@@ -208,6 +208,16 @@ impl<'db> CallableSignature<'db> {
         self.overloads.iter()
     }
 
+    /// basedpython: each overload with the parameters [`Parameters::keyword_projection`] gives it
+    pub(crate) fn keyword_projection(&self, db: &'db dyn Db) -> Self {
+        Self::from_overloads(self.overloads.iter().map(|signature| {
+            let parameters = signature
+                .parameters
+                .keyword_projection(db, signature.generic_context);
+            signature.clone().with_parameters(parameters)
+        }))
+    }
+
     /// Whether the parameter lists rule out subtyping in both directions, even
     /// after bottom materialization.
     pub(super) fn has_incomparable_parameters(&self, other: &Self) -> bool {
@@ -4682,6 +4692,33 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source: BoundTypeVarInstance<'db>,
         target: BoundTypeVarInstance<'db>,
     ) -> ConstraintSet<'db, 'c> {
+        // basedpython: a keyword-variadic pack holds only keyword-only parameters, which a
+        // `ParamSpec` in general does not, so the two are the same only when the `ParamSpec` is
+        // solved to the pack
+        if source.is_keyword_variadic(db) != target.is_keyword_variadic(db) {
+            let (paramspec, pack) = if source.is_keyword_variadic(db) {
+                (target, source)
+            } else {
+                (source, target)
+            };
+            if !paramspec.is_inferable(db, self.inferable) {
+                // a pack being solved from a fixed `ParamSpec` takes what a keyword call reaches
+                // of it, which is nothing that is known
+                if pack == target && pack.is_inferable(db, self.inferable) {
+                    return self.check_type_pair(db, Type::TypeVar(source), Type::TypeVar(target));
+                }
+                return self.never();
+            }
+            return ConstraintSet::constrain_typevar_equivalence_bound(
+                db,
+                self.env,
+                self.constraints,
+                self.provenance,
+                self.inferable,
+                paramspec,
+                Type::TypeVar(pack),
+            );
+        }
         let (subject, bound) = if source.is_inferable(db, self.inferable) {
             (source, target)
         } else if target.is_inferable(db, self.inferable) {
@@ -4955,8 +4992,14 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             }
         }
 
-        let mut source_parameters = source.parameters.expand_starred_variadic_annotations(db);
-        let mut target_parameters = target.parameters.expand_starred_variadic_annotations(db);
+        let mut target_parameters = target
+            .parameters
+            .expand_starred_variadic_annotations(db)
+            .with_keyword_pack_as_paramspec(db, self.inferable, None);
+        let mut source_parameters = source
+            .parameters
+            .expand_starred_variadic_annotations(db)
+            .with_keyword_pack_as_paramspec(db, self.inferable, Some(&target_parameters));
 
         // Expanding `*args: *tuple[*tuple[int, ...], str]` creates a synthetic positional `str`
         // parameter immediately after the variadic `int` parameter. Check whether either
@@ -5052,8 +5095,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 })
             };
 
-            let target_accepts_extra_positionals =
-                target_positional > source_positional || target_variadic.is_some();
+            let target_accepts_extra_positionals = target_positional > source_positional
+                || (target_variadic.is_some() && !target_parameters.has_empty_variadic(db));
 
             if target_accepts_extra_positionals {
                 if let Some(context) = self.report_context()
@@ -5976,6 +6019,17 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 // Check the remaining keyword forms by name below.
                 break;
             };
+
+            // a target variadic that takes no positional argument asks nothing of the source
+            if let EitherOrBoth::Both(_, target_param) | EitherOrBoth::Right(target_param) =
+                next_parameter
+                && target_param.is_variadic()
+                && target_parameters.has_empty_variadic(db)
+            {
+                reuse_current_source = matches!(next_parameter, EitherOrBoth::Both(..));
+                target_index += 1;
+                continue;
+            }
 
             match next_parameter {
                 EitherOrBoth::Left(source_parameter) => {
@@ -7063,6 +7117,19 @@ impl<'db> Parameters<'db> {
         }))
     }
 
+    /// whether this parameter list's `*args` takes no positional argument at all: an
+    /// `*args: Never` with no positional parameter after it. this is how a basedpython
+    /// keyword-variadic pack spells its absent positional half
+    fn has_empty_variadic(&self, db: &'db dyn Db) -> bool {
+        self.variadic().is_some_and(|(index, variadic)| {
+            !variadic.has_starred_annotation()
+                && variadic.annotated_type().resolve_type_alias(db).is_never()
+                && !self.as_slice()[index + 1..]
+                    .iter()
+                    .any(Parameter::is_positional)
+        })
+    }
+
     fn has_unrestricted_variadics(&self, db: &'db dyn Db) -> bool {
         let is_object = |(_, parameter): (usize, &Parameter<'db>)| {
             parameter
@@ -7164,15 +7231,25 @@ impl<'db> Parameters<'db> {
     pub(crate) fn paramspec(db: &'db dyn Db, typevar: BoundTypeVarInstance<'db>) -> Self {
         Self::new(
             [
-                Parameter::variadic(Name::new_static("args")).with_annotated_type(Type::TypeVar(
-                    typevar.with_paramspec_attr(db, ParamSpecAttrKind::Args),
-                )),
+                Parameter::variadic(Name::new_static("args"))
+                    .with_annotated_type(Self::pack_positional_type(db, typevar)),
                 Parameter::keyword_variadic(Name::new_static("kwargs")).with_annotated_type(
                     Type::TypeVar(typevar.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs)),
                 ),
             ],
             ParametersKind::ParamSpec(typevar),
         )
+    }
+
+    /// the type of the `*args` parameter that stands for `typevar`'s positional parameters:
+    /// `P.args` for a `ParamSpec`. basedpython's keyword-variadic pack has no positional
+    /// parameters, so its `*args` takes nothing
+    fn pack_positional_type(db: &'db dyn Db, typevar: BoundTypeVarInstance<'db>) -> Type<'db> {
+        if typevar.is_keyword_variadic(db) {
+            Type::Never
+        } else {
+            Type::TypeVar(typevar.with_paramspec_attr(db, ParamSpecAttrKind::Args))
+        }
     }
 
     /// Create a parameter list representing a `Concatenate` form with the given prefix parameters
@@ -7189,7 +7266,7 @@ impl<'db> Parameters<'db> {
         let (args_type, kwargs_type) = match concatenate_tail {
             ConcatenateTail::Gradual => (Type::any(), Type::any()),
             ConcatenateTail::ParamSpec(typevar) => (
-                Type::TypeVar(typevar.with_paramspec_attr(db, ParamSpecAttrKind::Args)),
+                Self::pack_positional_type(db, typevar),
                 Type::TypeVar(typevar.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs)),
             ),
         };
@@ -7230,6 +7307,76 @@ impl<'db> Parameters<'db> {
             ],
             ParametersKind::Standard,
         )
+    }
+
+    /// basedpython: `(**kwargs: object)`, which accepts every call that passes only keyword
+    /// arguments, and so every call a keyword-variadic pack allows
+    pub(crate) fn keyword_bottom() -> Self {
+        Self::standard([Parameter::keyword_variadic(Name::new_static("kwargs"))
+            .with_annotated_type(Type::object())])
+    }
+
+    /// basedpython: the keyword-only parameter list a keyword-variadic pack takes from these
+    /// parameters: the part of them a call with keyword arguments alone reaches. a
+    /// positional-or-keyword parameter is passed by its keyword, and the positional-only ones and
+    /// the `*args` are never passed. a list a keyword call cannot satisfy, one with a required
+    /// positional-only parameter, still projects, and is then rejected where it is checked
+    /// against the arrow the pack was solved for
+    ///
+    /// ```by
+    /// class B[**K]:
+    ///     def __init__(self, callback: (**K) -> int) -> None: ...
+    ///
+    /// def f(a: int = 0, /, b: str = "", *args: int) -> int: ...
+    ///
+    /// B(f)  # `K` is `(*, b: str = "")`
+    /// ```
+    fn keyword_projection(
+        &self,
+        db: &'db dyn Db,
+        generic_context: Option<GenericContext<'db>>,
+    ) -> Self {
+        match self.kind() {
+            // `...` says nothing about which keywords it takes
+            ParametersKind::Gradual if self.len() == 2 => self.clone(),
+            ParametersKind::Top => self.clone(),
+            ParametersKind::Standard
+            | ParametersKind::Gradual
+            | ParametersKind::Concatenate(ConcatenateTail::Gradual) => {
+                let parameters: Vec<_> =
+                    self.iter()
+                        .filter_map(|parameter| match parameter.kind() {
+                            ParameterKind::PositionalOnly { .. }
+                            | ParameterKind::Variadic { .. } => None,
+                            ParameterKind::PositionalOrKeyword { .. } => {
+                                parameter.clone().into_keyword_only()
+                            }
+                            ParameterKind::KeywordOnly { .. }
+                            | ParameterKind::KeywordVariadic { .. } => Some(parameter.clone()),
+                        })
+                        .collect();
+                // what is left of `(*args: int, **kwargs: **J)` is the pack `J` itself. a function
+                // generic in `J` keeps the written form, which a call to it solves `J` from
+                if let [keyword_variadic] = parameters.as_slice()
+                    && let Some(pack) = keyword_variadic.unpacked_keyword_pack(db)
+                    && generic_context
+                        .is_none_or(|context| !context.contains(db, pack.identity(db)))
+                {
+                    return Self::paramspec(db, pack);
+                }
+                Self::standard(parameters)
+            }
+            // the parameters before the tail are positional, so a keyword call reaches only the
+            // tail
+            ParametersKind::ParamSpec(typevar)
+            | ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
+                if typevar.is_keyword_variadic(db) =>
+            {
+                Self::paramspec(db, typevar)
+            }
+            // nothing says which keywords a `ParamSpec` accepts
+            ParametersKind::ParamSpec(_) | ParametersKind::Concatenate(_) => Self::empty(),
+        }
     }
 
     /// Return the "top" parameters (infinite union of all possible parameters), which cannot
@@ -7724,6 +7871,65 @@ impl<'db> Parameters<'db> {
         let mut parameters = self.as_slice().to_vec();
         parameters[variadic_index..=variadic_index + matching_suffix_len].rotate_left(1);
         self.with_transformed_parameters(parameters)
+    }
+
+    /// basedpython: spells `**kwargs: **Kwargs`, which unpacks a keyword-variadic pack that is
+    /// still unsolved, the way the callable arrow `(**Kwargs)` does, so that the two compare as
+    /// the same parameter list. a positional prefix becomes the arrow's `(T1, …, **Kwargs)`
+    ///
+    /// ```by
+    /// class A[**Kwargs]:
+    ///     def get(self) -> (**Kwargs) -> int:
+    ///         def f(**kwargs: **Kwargs) -> int: ...
+    ///         return f
+    /// ```
+    ///
+    /// only a pack the comparison treats as fixed is spelled this way. one it is solving is left
+    /// as written, so that it is solved from the other side's keyword parameters, as call
+    /// binding solves it from a call's keyword arguments
+    ///
+    /// a source's `*args: T` before the pack has no arrow spelling. against a target that is the
+    /// same pack after `n` positional parameters, it takes the target's positional arguments past
+    /// its own positional parameters, so it is spelled as that many positional-only `T`s
+    fn with_keyword_pack_as_paramspec(
+        &self,
+        db: &'db dyn Db,
+        inferable: TypeVarSet<'db>,
+        target: Option<&Self>,
+    ) -> Self {
+        let Some((keyword_variadic, prefix)) = self.as_slice().split_last() else {
+            return self.clone();
+        };
+        let Some(pack) = keyword_variadic.unpacked_keyword_pack(db) else {
+            return self.clone();
+        };
+        if !self.is_standard() || pack.is_inferable(db, inferable) {
+            return self.clone();
+        }
+        let mut prefix = prefix.to_vec();
+        if let Some(variadic) = prefix.pop_if(|parameter| parameter.is_variadic()) {
+            let Some((target_prefix, target_pack)) =
+                target.and_then(Self::as_paramspec_with_prefix)
+            else {
+                return self.clone();
+            };
+            if variadic.has_starred_annotation() || !target_pack.is_same_typevar_as(db, pack) {
+                return self.clone();
+            }
+            let absorbed = target_prefix.len().saturating_sub(prefix.len());
+            prefix.extend(std::iter::repeat_n(
+                Parameter::positional_only(None).with_annotated_type(variadic.annotated_type()),
+                absorbed,
+            ));
+        }
+        if !prefix.iter().all(Parameter::is_positional) {
+            return self.clone();
+        }
+        if prefix.is_empty() {
+            Self::paramspec(db, pack)
+        } else {
+            Self::concatenate(db, prefix, ConcatenateTail::ParamSpec(pack))
+        }
     }
 
     /// Expands an unpacked `*args` annotation into its logical callable parameters.
@@ -8481,6 +8687,24 @@ impl<'db> Parameter<'db> {
     /// Returns `true` if this is a keyword-variadic parameter.
     pub(crate) fn is_keyword_variadic(&self) -> bool {
         matches!(self.kind, ParameterKind::KeywordVariadic { .. })
+    }
+
+    /// basedpython: the keyword-variadic pack this parameter unpacks, `J` in `**kwargs: **J`
+    pub(crate) fn unpacked_keyword_pack(
+        &self,
+        db: &'db dyn Db,
+    ) -> Option<BoundTypeVarInstance<'db>> {
+        if !self.is_keyword_variadic() || !self.has_starred_annotation() {
+            return None;
+        }
+        match self.annotated_type {
+            Type::TypeVar(pack)
+                if pack.is_keyword_variadic(db) && pack.paramspec_attr(db).is_none() =>
+            {
+                Some(pack)
+            }
+            _ => None,
+        }
     }
 
     /// Returns `true` if this is either a positional-only or standard (positional or keyword)

@@ -23,7 +23,7 @@ use ruff_python_ast::helpers::TypeModifier;
 use crate::types::relation_error::ErrorRelation;
 use crate::types::restricted::{RestrictedType, restriction_admits};
 use crate::types::set_theoretic::RecursivelyDefined;
-use crate::types::signatures::SignatureRelationVisitor;
+use crate::types::signatures::{Parameters, SignatureRelationVisitor};
 use crate::types::tuple::TupleType;
 use crate::types::typed_dict::TypedDictType;
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
@@ -1618,6 +1618,32 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         bound_typevar: BoundTypeVarInstance<'db>,
     ) -> ConstraintSet<'db, 'c> {
         let env = self.env;
+        // basedpython: a keyword-variadic pack holds only keyword-only parameters, so it takes
+        // from a parameter list the part that a call with keyword arguments alone reaches, and
+        // that part is what the pack's declared bound is checked against. a list that needs a
+        // positional argument is then rejected where it is checked against the arrow, with the
+        // pack solved
+        let source = if bound_typevar.is_keyword_variadic(db)
+            && bound_typevar.paramspec_attr(db).is_none()
+        {
+            match source {
+                Type::Callable(callable)
+                    if callable.kind(db) == CallableTypeKind::ParamSpecValue =>
+                {
+                    Type::Callable(callable.keyword_projection(db))
+                }
+                Type::TypeVar(other)
+                    if other.is_paramspec(db)
+                        && !other.is_keyword_variadic(db)
+                        && !other.is_inferable(db, self.inferable) =>
+                {
+                    Type::paramspec_value_callable(db, Parameters::empty())
+                }
+                _ => source,
+            }
+        } else {
+            source
+        };
         let lower = if self.relation.is_subtyping() {
             source.top_materialization(db, env)
         } else {
@@ -2578,11 +2604,14 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 // The caller could specialize a fixed ParamSpec to the bottom signature,
                 // `(*args: object, **kwargs: object)`, which accepts every call. Even with
                 // gradual variadics, a required or narrowly typed keyword can rule out calls.
-                return Some(self.check_type_pair(
-                    db,
-                    source,
-                    TypeVarDomain::ParameterSignature.bottom(db),
-                ));
+                // basedpython: a keyword-variadic pack only ever holds keyword-only parameters,
+                // so the least it can be specialized to is `(**kwargs: object)`
+                let bottom = if var.is_keyword_variadic(db) {
+                    Type::paramspec_value_callable(db, Parameters::keyword_bottom())
+                } else {
+                    TypeVarDomain::ParameterSignature.bottom(db)
+                };
+                return Some(self.check_type_pair(db, source, bottom));
             }
         }
 

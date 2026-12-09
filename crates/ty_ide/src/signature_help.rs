@@ -1746,6 +1746,33 @@ def ab(a: int, *, c: int):
         ");
     }
 
+    /// a keyword-variadic pack after a prefix is one `**K` parameter, which every argument past
+    /// the prefix is passed to
+    #[test]
+    fn signature_help_basedpython_prefixed_keyword_pack() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        def takes[**K](f: (int, **K) -> None) -> None:
+            f(1, a=<CURSOR>)
+        "#,
+            )
+            .build();
+
+        let result = test.signature_help().expect("Should have signature help");
+        let active_signature = &result.signatures[result.active_signature.unwrap_or(0)];
+
+        assert_eq!(active_signature.label, "(int, /, **K) -> None");
+        let labels: Vec<_> = active_signature
+            .parameters
+            .iter()
+            .map(|parameter| parameter.label.as_str())
+            .collect();
+        assert_eq!(labels, ["int", "**K"]);
+        assert_eq!(active_signature.active_parameter, Some(1));
+    }
+
     impl CursorTest {
         fn signature_help(&self) -> Option<SignatureHelpInfo<'_>> {
             crate::signature_help::signature_help(
