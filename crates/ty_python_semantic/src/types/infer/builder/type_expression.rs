@@ -34,6 +34,7 @@ use crate::types::infer::{
     CyclicTypeAliasError, InferenceFlags, LegacyTypeAliasInference, TypeExpressionFlags,
     infer_legacy_type_alias, legacy_type_alias_parameters, non_alias_type_expression_diagnostics,
 };
+use crate::types::int_range::IntInterval;
 use crate::types::match_type::type_alias_application;
 use crate::types::repeated_underscore::{
     LoweredParameters, ParameterSlot, WrittenNames, callable_parameter_slots,
@@ -4498,6 +4499,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
                 ty
             }
+            SpecialFormType::Range => self.infer_range_type_expression(subscript),
             SpecialFormType::Overlapping => {
                 let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
                     && !tuple.is_anon_named_tuple
@@ -4928,6 +4930,156 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 Type::unknown()
             }
         }
+    }
+
+    /// basedpython: `ty_extensions.Range[start, stop]`, the exact ints `v` with
+    /// `start <= v < stop`. its arguments are values, as `Literal`'s are: an int literal, a
+    /// negated one, or `None` for an open end
+    fn infer_range_type_expression(&mut self, subscript: &ast::ExprSubscript) -> Type<'db> {
+        let arguments_slice = &*subscript.slice;
+        let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
+            && !tuple.is_anon_named_tuple
+        {
+            &*tuple.elts
+        } else {
+            std::slice::from_ref(arguments_slice)
+        };
+        let ends: Vec<Option<RangeEnd>> = self.infer_as_evaluated(|builder| {
+            arguments
+                .iter()
+                .map(|argument| builder.infer_range_end(argument))
+                .collect()
+        });
+
+        let ty = match ends.as_slice() {
+            [Some(start), Some(stop)] => self
+                .range_from_ends(subscript, arguments, *start, *stop)
+                .unwrap_or_else(Type::unknown),
+            [_, _] => Type::unknown(),
+            _ => {
+                report_invalid_argument_number_to_special_form(
+                    &self.context,
+                    subscript,
+                    SpecialFormType::Range,
+                    arguments.len(),
+                    2,
+                );
+                Type::unknown()
+            }
+        };
+        if arguments_slice.is_tuple_expr() {
+            self.store_expression_type(arguments_slice, ty);
+        }
+        ty
+    }
+
+    /// read one argument of `Range`, reporting it when it is not an int literal or `None`
+    fn infer_range_end(&mut self, argument: &ast::Expr) -> Option<RangeEnd> {
+        // `None` for a number that is not an int, `Some(None)` for an int past `u64`
+        let magnitude = |number: &ast::ExprNumberLiteral| match &number.value {
+            ast::Number::Int(int) => Some(int.as_u64().map(i128::from)),
+            _ => None,
+        };
+        let end = match argument {
+            ast::Expr::NoneLiteral(_) => Some(RangeEnd::Open),
+            ast::Expr::NumberLiteral(number) => {
+                magnitude(number).map(|value| value.map_or(RangeEnd::OutOfRange, RangeEnd::Closed))
+            }
+            ast::Expr::UnaryOp(ast::ExprUnaryOp {
+                op: ast::UnaryOp::USub,
+                operand,
+                ..
+            }) => match &**operand {
+                ast::Expr::NumberLiteral(number) => magnitude(number).map(|value| {
+                    value.map_or(RangeEnd::OutOfRange, |value| RangeEnd::Closed(-value))
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if end.is_some() || !self.in_string_annotation() {
+            self.infer_expression(argument, TypeContext::default());
+        }
+        if end.is_none()
+            && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, argument)
+        {
+            builder.into_diagnostic("Type arguments for `Range` must be int literals or `None`");
+        }
+        end
+    }
+
+    /// the type `Range[start, stop]` denotes, or `None` when the ends do not name a range
+    /// `Range` can spell, which is reported
+    fn range_from_ends(
+        &mut self,
+        subscript: &ast::ExprSubscript,
+        arguments: &[ast::Expr],
+        start: RangeEnd,
+        stop: RangeEnd,
+    ) -> Option<Type<'db>> {
+        let report = |builder: &Self, node: &ast::Expr, message: &str| {
+            if let Some(diagnostic) = builder.context.report_lint(&INVALID_TYPE_FORM, node) {
+                diagnostic.into_diagnostic(message.to_owned());
+            }
+        };
+        let [start_node, stop_node] = arguments else {
+            return None;
+        };
+        // `start` is the smallest value, so it must fit in `i64`. `stop` is one past the largest,
+        // so it may be one past `i64::MAX`
+        let lower = match start {
+            RangeEnd::Open => None,
+            RangeEnd::Closed(value) if let Ok(value) = i64::try_from(value) => Some(value),
+            RangeEnd::Closed(_) | RangeEnd::OutOfRange => {
+                report(
+                    self,
+                    start_node,
+                    "The start of a `Range` must be between `-2**63` and `2**63 - 1`",
+                );
+                return None;
+            }
+        };
+        let stop = match stop {
+            RangeEnd::Open => None,
+            RangeEnd::Closed(value)
+                if (i128::from(i64::MIN)..=i128::from(i64::MAX) + 1).contains(&value) =>
+            {
+                Some(value)
+            }
+            RangeEnd::Closed(_) | RangeEnd::OutOfRange => {
+                report(
+                    self,
+                    stop_node,
+                    "The stop of a `Range` must be between `-2**63` and `2**63`",
+                );
+                return None;
+            }
+        };
+        if let (Some(lower), Some(stop)) = (lower, stop)
+            && i128::from(lower) >= stop
+        {
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
+                builder.into_diagnostic("A `Range` must hold at least one value; use `Never`");
+            }
+            return None;
+        }
+        // the largest value is one below `stop`, and below `i64::MIN` no value has a spelling
+        let upper = match stop {
+            None => None,
+            Some(stop) => {
+                let Ok(upper) = i64::try_from(stop - 1) else {
+                    report(
+                        self,
+                        stop_node,
+                        "A `Range` open below must stop above `-2**63`",
+                    );
+                    return None;
+                };
+                Some(upper)
+            }
+        };
+        let interval = IntInterval::new(lower, upper)?;
+        Some(interval.to_type(self.db(), false))
     }
 
     pub(crate) fn infer_literal_parameter_type<'param>(
@@ -5716,4 +5868,16 @@ fn is_keyword_variadic(elt: &ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// basedpython: one end of a `Range[start, stop]` as written, before it is checked against what
+/// a range can spell
+#[derive(Copy, Clone, Debug)]
+enum RangeEnd {
+    /// `None`
+    Open,
+    /// an int literal up to the size of a `u64`, which may lie past `i64`
+    Closed(i128),
+    /// an int literal past `u64`, which no end can be
+    OutOfRange,
 }

@@ -7,6 +7,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::types::enums::{EnumClassLiteral, enum_metadata};
+use crate::types::int_range::{IntInterval, IntRangeType};
 use crate::types::set_theoretic::{KnownUnion, RecursivelyDefined};
 use crate::types::template::TemplateLiteralType;
 use crate::types::{ClassLiteral, KnownClass, Type, UnionType};
@@ -32,6 +33,7 @@ enum LiteralValueTypeInner<'db> {
     Float(FloatLiteralType, LiteralFlags),
     Complex(ComplexLiteralType<'db>, LiteralFlags),
     Template(TemplateLiteralType<'db>, LiteralFlags),
+    IntRange(IntRangeType<'db>, LiteralFlags),
 }
 
 bitflags! {
@@ -101,6 +103,8 @@ pub(crate) enum LiteralValueTypeKind<'db> {
     /// basedpython: the set of strings an f-string pattern produces, e.g.
     /// `f"v{int}"`. See [`TemplateLiteralType`].
     Template(TemplateLiteralType<'db>),
+    /// basedpython: a range of at least two exact ints, `Range[0, 10]`. See [`IntRangeType`]
+    IntRange(IntRangeType<'db>),
 }
 
 impl LiteralValueTypeKind<'_> {
@@ -119,7 +123,9 @@ impl LiteralValueTypeKind<'_> {
             | LiteralValueTypeKind::Bytes(_)
             | LiteralValueTypeKind::Float(_)
             | LiteralValueTypeKind::Complex(_) => true,
-            LiteralValueTypeKind::LiteralString | LiteralValueTypeKind::Template(_) => false,
+            LiteralValueTypeKind::LiteralString
+            | LiteralValueTypeKind::Template(_)
+            | LiteralValueTypeKind::IntRange(_) => false,
         }
     }
 }
@@ -127,7 +133,7 @@ impl LiteralValueTypeKind<'_> {
 impl LiteralValueTypeKind<'_> {
     pub(super) fn known_class(self) -> Option<KnownClass> {
         match self {
-            Self::Int(_) => Some(KnownClass::Int),
+            Self::Int(_) | Self::IntRange(_) => Some(KnownClass::Int),
             Self::Bool(_) => Some(KnownClass::Bool),
             Self::String(_) | Self::LiteralString | Self::Template(_) => Some(KnownClass::Str),
             Self::Bytes(_) => Some(KnownClass::Bytes),
@@ -160,7 +166,8 @@ impl<'db> LiteralValueType<'db> {
             | LiteralValueTypeInner::LiteralString(f)
             | LiteralValueTypeInner::Float(_, f)
             | LiteralValueTypeInner::Complex(_, f)
-            | LiteralValueTypeInner::Template(_, f) => f,
+            | LiteralValueTypeInner::Template(_, f)
+            | LiteralValueTypeInner::IntRange(_, f) => f,
         }
     }
 
@@ -182,6 +189,7 @@ impl<'db> LiteralValueType<'db> {
             LiteralValueTypeInner::Float(v, f) => LiteralValueTypeInner::Float(v, func(f)),
             LiteralValueTypeInner::Complex(v, f) => LiteralValueTypeInner::Complex(v, func(f)),
             LiteralValueTypeInner::Template(v, f) => LiteralValueTypeInner::Template(v, func(f)),
+            LiteralValueTypeInner::IntRange(v, f) => LiteralValueTypeInner::IntRange(v, func(f)),
         })
     }
 
@@ -206,6 +214,7 @@ impl<'db> LiteralValueType<'db> {
             LiteralValueTypeKind::Float(v) => LiteralValueTypeInner::Float(v, flags),
             LiteralValueTypeKind::Complex(v) => LiteralValueTypeInner::Complex(v, flags),
             LiteralValueTypeKind::Template(v) => LiteralValueTypeInner::Template(v, flags),
+            LiteralValueTypeKind::IntRange(v) => LiteralValueTypeInner::IntRange(v, flags),
         })
     }
 
@@ -224,6 +233,7 @@ impl<'db> LiteralValueType<'db> {
             LiteralValueTypeKind::Float(v) => LiteralValueTypeInner::Float(v, flags),
             LiteralValueTypeKind::Complex(v) => LiteralValueTypeInner::Complex(v, flags),
             LiteralValueTypeKind::Template(v) => LiteralValueTypeInner::Template(v, flags),
+            LiteralValueTypeKind::IntRange(v) => LiteralValueTypeInner::IntRange(v, flags),
         })
     }
 
@@ -264,6 +274,7 @@ impl<'db> LiteralValueType<'db> {
             LiteralValueTypeInner::Float(v, _) => LiteralValueTypeKind::Float(v),
             LiteralValueTypeInner::Complex(v, _) => LiteralValueTypeKind::Complex(v),
             LiteralValueTypeInner::Template(v, _) => LiteralValueTypeKind::Template(v),
+            LiteralValueTypeInner::IntRange(v, _) => LiteralValueTypeKind::IntRange(v),
         }
     }
 
@@ -288,6 +299,25 @@ impl<'db> LiteralValueType<'db> {
             (LiteralValueTypeKind::Template(left), LiteralValueTypeKind::Template(right)) => {
                 left.is_disjoint_from(db, right)
             }
+            // basedpython: a range shares a value with the int literals inside it and the ranges
+            // it overlaps, and with no literal of any other kind, a bool literal included
+            (LiteralValueTypeKind::IntRange(range), other)
+            | (other, LiteralValueTypeKind::IntRange(range)) => match other {
+                LiteralValueTypeKind::Int(value) => {
+                    !range.interval(db).contains_value(value.as_i64())
+                }
+                LiteralValueTypeKind::IntRange(other) => {
+                    !range.interval(db).overlaps(other.interval(db))
+                }
+                LiteralValueTypeKind::Bool(_)
+                | LiteralValueTypeKind::String(_)
+                | LiteralValueTypeKind::Enum(_)
+                | LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Bytes(_)
+                | LiteralValueTypeKind::Float(_)
+                | LiteralValueTypeKind::Complex(_)
+                | LiteralValueTypeKind::Template(_) => true,
+            },
             (LiteralValueTypeKind::Enum(left), LiteralValueTypeKind::Enum(right))
                 if left.enum_class_literal(db) == right.enum_class_literal(db)
                     && !left.enum_class_literal(db).aliases_are_known(db) =>
@@ -373,6 +403,19 @@ impl<'db> LiteralValueType<'db> {
         matches!(self.kind(), LiteralValueTypeKind::Bytes(..))
     }
 
+    pub(crate) fn as_int_range(self) -> Option<IntRangeType<'db>> {
+        if let LiteralValueTypeKind::IntRange(v) = self.kind() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// basedpython: the values this literal holds, when it is an int literal or a range
+    pub(crate) fn int_interval(self, db: &'db dyn Db) -> Option<IntInterval> {
+        IntInterval::of_literal(db, self)
+    }
+
     pub(crate) fn as_template(self) -> Option<TemplateLiteralType<'db>> {
         if let LiteralValueTypeKind::Template(v) = self.kind() {
             Some(v)
@@ -388,7 +431,9 @@ impl<'db> LiteralValueType<'db> {
             | LiteralValueTypeKind::LiteralString
             | LiteralValueTypeKind::Template(_) => LiteralFallback::Known(KnownClass::Str),
             LiteralValueTypeKind::Bool(_) => LiteralFallback::Known(KnownClass::Bool),
-            LiteralValueTypeKind::Int(_) => LiteralFallback::Known(KnownClass::Int),
+            LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_) => {
+                LiteralFallback::Known(KnownClass::Int)
+            }
             LiteralValueTypeKind::Bytes(_) => LiteralFallback::Known(KnownClass::Bytes),
             LiteralValueTypeKind::Enum(literal) => LiteralFallback::Enum(literal.enum_class(db)),
             LiteralValueTypeKind::Float(_) => LiteralFallback::Known(KnownClass::Float),
@@ -818,12 +863,13 @@ impl<'db> WideLiteralComparison<'db> {
 
     fn comparison_class(db: &'db dyn Db, ty: Type<'db>) -> Option<KnownClass> {
         match ty.as_literal_value_kind() {
-            // basedpython: a template literal holds many strings, and a float or complex literal
-            // compares equal to literals of other kinds (`1.0 == 1`), so none of them can be
-            // matched by its own value alone
+            // basedpython: a template literal holds many strings, a range many ints, and a float
+            // or complex literal compares equal to literals of other kinds (`1.0 == 1`), so none
+            // of them can be matched by its own value alone
             Some(
                 LiteralValueTypeKind::LiteralString
                 | LiteralValueTypeKind::Template(_)
+                | LiteralValueTypeKind::IntRange(_)
                 | LiteralValueTypeKind::Float(_)
                 | LiteralValueTypeKind::Complex(_),
             ) => None,

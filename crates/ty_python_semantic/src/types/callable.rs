@@ -463,6 +463,7 @@ impl<'db> Type<'db> {
                     .try_upcast_to_callable_with_policy_and_context(
                         db, env, policy, context, receiver,
                     ),
+                LiteralValueTypeKind::IntRange(_) => None,
                 _ => None,
             },
 

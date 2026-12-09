@@ -95,6 +95,8 @@ pub enum SpecialFormType {
     Intersection,
     /// The symbol `ty_extensions.UnsafeUnion`
     UnsafeUnion,
+    /// basedpython: the symbol `ty_extensions.Range`
+    Range,
     /// The symbol `ty_extensions.Overlapping`
     Overlapping,
     /// The symbol `ty_extensions._internal.TypeOf`
@@ -170,6 +172,7 @@ impl SpecialFormType {
             | Self::Bottom
             | Self::Intersection
             | Self::UnsafeUnion
+            | Self::Range
             | Self::Overlapping
             | Self::CallableTypeOf
             | Self::RegularCallableTypeOf
@@ -329,6 +332,7 @@ impl SpecialFormType {
             Not,
             Intersection,
             UnsafeUnion,
+            Range,
             Overlapping,
             TypeOf,
             CallableTypeOf,
@@ -379,6 +383,7 @@ impl SpecialFormType {
                     SpecialFormType::Concatenate => Self::Concatenate,
                     SpecialFormType::Intersection => Self::Intersection,
                     SpecialFormType::UnsafeUnion => Self::UnsafeUnion,
+                    SpecialFormType::Range => Self::Range,
                     SpecialFormType::Overlapping => Self::Overlapping,
                     SpecialFormType::Literal => Self::Literal,
                     SpecialFormType::LiteralString => Self::LiteralString,
@@ -442,6 +447,7 @@ impl SpecialFormType {
                     SpecialFormTypeBuilder::Concatenate => &[Self::Concatenate],
                     SpecialFormTypeBuilder::Intersection => &[Self::Intersection],
                     SpecialFormTypeBuilder::UnsafeUnion => &[Self::UnsafeUnion],
+                    SpecialFormTypeBuilder::Range => &[Self::Range],
                     SpecialFormTypeBuilder::Overlapping => &[Self::Overlapping],
                     SpecialFormTypeBuilder::Literal => &[Self::Literal],
                     SpecialFormTypeBuilder::LiteralString => &[Self::LiteralString],
@@ -560,6 +566,7 @@ impl SpecialFormType {
             | Self::Bottom
             | Self::Intersection
             | Self::UnsafeUnion
+            | Self::Range
             | Self::Overlapping => module.is_ty_extensions(),
 
             Self::Unknown
@@ -637,6 +644,7 @@ impl SpecialFormType {
             | Self::Bottom
             | Self::Intersection
             | Self::UnsafeUnion
+            | Self::Range
             | Self::Overlapping
             | Self::TypeOf
             | Self::CallableTypeOf
@@ -678,6 +686,7 @@ impl SpecialFormType {
             | Self::Concatenate
             | Self::Intersection
             | Self::UnsafeUnion
+            | Self::Range
             | Self::Literal
             | Self::LiteralString
             | Self::Never
@@ -745,6 +754,7 @@ impl SpecialFormType {
             SpecialFormType::Not => "Not",
             SpecialFormType::Intersection => "Intersection",
             SpecialFormType::UnsafeUnion => "UnsafeUnion",
+            SpecialFormType::Range => "Range",
             SpecialFormType::Overlapping => "Overlapping",
             SpecialFormType::TypeOf => "TypeOf",
             SpecialFormType::CallableTypeOf => "CallableTypeOf",
@@ -802,6 +812,7 @@ impl SpecialFormType {
             | SpecialFormType::Not
             | SpecialFormType::Intersection
             | SpecialFormType::UnsafeUnion
+            | SpecialFormType::Range
             | SpecialFormType::Overlapping
             | SpecialFormType::Top
             | SpecialFormType::Bottom => &[KnownModule::TyExtensions],
@@ -972,7 +983,7 @@ impl SpecialFormType {
                 Err(InvalidTypeExpression::Concatenate)
             }
 
-            Self::Concatenate | Self::Annotated => {
+            Self::Concatenate | Self::Annotated | Self::Range => {
                 Err(InvalidTypeExpression::RequiresTwoArguments(self))
             }
 

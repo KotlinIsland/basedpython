@@ -18411,6 +18411,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                     Type::int_literal(!i64::from(value))
                 }
+                LiteralValueTypeKind::IntRange(_) => fallback_unary_expression_type(),
                 _ => fallback_unary_expression_type(),
             },
             (

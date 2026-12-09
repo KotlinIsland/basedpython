@@ -556,6 +556,7 @@ impl<'db> Writing<'_, 'db> {
                     LiteralValueTypeKind::Int(value) => value.as_i64().to_string(),
                     LiteralValueTypeKind::String(value) => python_str_literal(value.value(db)),
                     LiteralValueTypeKind::Bytes(value) => python_bytes_literal(value.value(db)),
+                    LiteralValueTypeKind::IntRange(_) => return unseen(),
                     _ => return unseen(),
                 };
                 format!("({}, {value},)", python_str_literal("="))

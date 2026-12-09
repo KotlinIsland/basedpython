@@ -1063,6 +1063,9 @@ fn builtin_literals_equal_to<'db>(
         LiteralValueTypeKind::LiteralString
         | LiteralValueTypeKind::Enum(_)
         | LiteralValueTypeKind::Template(_) => return None,
+        // basedpython: a range holds many values, and the branch where an equality with one is
+        // false may still hold any of them, so it gives no exclusion set
+        LiteralValueTypeKind::IntRange(_) => return None,
         // basedpython float/complex literals: equality spans int/float/complex
         // (`1 == 1.0 == 1+0j`), so an exact exclusion set cannot be enumerated
         LiteralValueTypeKind::Float(_) | LiteralValueTypeKind::Complex(_) => return None,
@@ -2044,7 +2047,9 @@ impl KnownComparisonSemantics {
         operator: ComparisonOperator,
     ) -> Option<Self> {
         match literal {
-            LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::Bool(_) => Some(Self::Int),
+            LiteralValueTypeKind::Int(_)
+            | LiteralValueTypeKind::IntRange(_)
+            | LiteralValueTypeKind::Bool(_) => Some(Self::Int),
             LiteralValueTypeKind::String(_)
             | LiteralValueTypeKind::LiteralString
             | LiteralValueTypeKind::Template(_) => Some(Self::Str),

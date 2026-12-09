@@ -40,6 +40,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::types::character::is_single_grapheme;
+use crate::types::int_range::IntInterval;
 use crate::types::{KnownClass, ProgramEnvironment, Type, UnionType};
 
 /// how many templates one pattern may distribute into before the union holes
@@ -91,10 +92,17 @@ pub(crate) enum HoleShape {
     Int,
     /// exactly one extended grapheme cluster (`Character`)
     Grapheme,
+    /// the decimal rendering of an `int` inside a range, `Range[0, 10]`
+    Range(IntInterval),
 }
 
 impl HoleShape {
     pub(crate) fn of<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, hole: Type<'db>) -> Self {
+        if let Type::LiteralValue(literal) = hole
+            && let Some(range) = literal.as_int_range()
+        {
+            return Self::Range(range.interval(db));
+        }
         let Some(class) = hole.nominal_class(db, env) else {
             return Self::Anything;
         };
@@ -113,12 +121,17 @@ impl HoleShape {
             Self::Anything => true,
             Self::Int => is_int_rendering(value),
             Self::Grapheme => is_single_grapheme(value),
+            Self::Range(interval) => is_int_rendering_in(interval, value),
         }
     }
 
     /// whether every string `other` stands for is also one `self` stands for
     fn contains(self, other: Self) -> bool {
-        self == other || self == Self::Anything
+        match (self, other) {
+            (Self::Anything, _) | (Self::Int, Self::Range(_)) => true,
+            (Self::Range(outer), Self::Range(inner)) => outer.contains(inner),
+            _ => self == other,
+        }
     }
 
     /// whether the empty string is one of this shape's strings
@@ -138,8 +151,23 @@ impl HoleShape {
             // exactly the renderings `is_int_rendering` accepts — `str(-0)` is
             // `"0"`, so the sign belongs to the non-zero alternative alone
             Self::Int => Some("(?:0|-?[1-9][0-9]*)"),
-            Self::Grapheme => None,
+            // a regular expression can bound the digits of an int only by spelling out every
+            // number in between, so a range hole has no test
+            Self::Grapheme | Self::Range(_) => None,
         }
+    }
+}
+
+/// whether `value` is what `str()` produces for an `int` inside `interval`
+fn is_int_rendering_in(interval: IntInterval, value: &str) -> bool {
+    if !is_int_rendering(value) {
+        return false;
+    }
+    match value.parse::<i64>() {
+        Ok(parsed) => interval.contains_value(parsed),
+        // past `i64` only an open end reaches
+        Err(_) if value.starts_with('-') => interval.lower().is_none(),
+        Err(_) => interval.upper().is_none(),
     }
 }
 
@@ -756,7 +784,8 @@ pub(crate) enum Written {
 
 #[cfg(test)]
 mod tests {
-    use super::{HoleShape, is_int_rendering};
+    use super::{HoleShape, is_int_rendering, is_int_rendering_in};
+    use crate::types::int_range::IntInterval;
 
     #[test]
     fn int_renderings() {
@@ -775,5 +804,37 @@ mod tests {
         assert!(!HoleShape::Int.contains(HoleShape::Anything));
         assert!(!HoleShape::Int.contains(HoleShape::Grapheme));
         assert!(HoleShape::Int.contains(HoleShape::Int));
+    }
+
+    #[test]
+    fn range_shapes() {
+        let small = HoleShape::Range(IntInterval::new(Some(0), Some(9)).unwrap());
+        let wide = HoleShape::Range(IntInterval::new(Some(0), None).unwrap());
+        assert!(HoleShape::Int.contains(small));
+        assert!(!small.contains(HoleShape::Int));
+        assert!(wide.contains(small));
+        assert!(!small.contains(wide));
+        assert!(HoleShape::Anything.contains(small));
+        assert_eq!(small.regex(), None);
+    }
+
+    #[test]
+    fn range_renderings() {
+        let small = IntInterval::new(Some(-5), Some(9)).unwrap();
+        for value in ["0", "9", "-5"] {
+            assert!(
+                is_int_rendering_in(small, value),
+                "{value} should be in range"
+            );
+        }
+        for value in ["10", "-6", "05", "", "99999999999999999999"] {
+            assert!(
+                !is_int_rendering_in(small, value),
+                "{value} should not be in range"
+            );
+        }
+        let open = IntInterval::new(Some(0), None).unwrap();
+        assert!(is_int_rendering_in(open, "99999999999999999999"));
+        assert!(!is_int_rendering_in(open, "-99999999999999999999"));
     }
 }

@@ -3337,7 +3337,9 @@ pub fn builtin_scalar_kinds(
             Type::NominalInstance(_) => None,
             ty => match ty.as_literal_value_kind() {
                 Some(LiteralValueTypeKind::Bool(_)) => Some(BuiltinScalar::Bool),
-                Some(LiteralValueTypeKind::Int(_)) => Some(BuiltinScalar::Int),
+                Some(LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_)) => {
+                    Some(BuiltinScalar::Int)
+                }
                 Some(LiteralValueTypeKind::Float(_)) => Some(BuiltinScalar::Float),
                 Some(LiteralValueTypeKind::Complex(_)) => Some(BuiltinScalar::Complex),
                 Some(

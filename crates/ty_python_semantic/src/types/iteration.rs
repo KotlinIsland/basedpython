@@ -334,6 +334,7 @@ impl<'db> Type<'db> {
                     LiteralValueTypeKind::LiteralString => {
                         Some(Cow::Owned(TupleSpec::homogeneous(ty)))
                     }
+                    LiteralValueTypeKind::IntRange(_) => None,
                     _ => None,
                 },
                 Type::Never => {

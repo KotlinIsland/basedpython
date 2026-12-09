@@ -1176,7 +1176,9 @@ impl<'db> Reader<'_, 'db> {
                     is_plain_enum(db, class)
                         .then(|| ValueId::Plain(format!("{}.{}", class.name(db), member.name(db))))
                 }
-                LiteralValueTypeKind::LiteralString | LiteralValueTypeKind::Template(_) => None,
+                LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Template(_)
+                | LiteralValueTypeKind::IntRange(_) => None,
             };
         }
         match ty {

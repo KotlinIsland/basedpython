@@ -884,6 +884,7 @@ fn fold_literal_rich_comparison<'db>(
     let int_like = |kind: LiteralValueTypeKind<'db>| match kind {
         LiteralValueTypeKind::Int(value) => Some(value.as_i64()),
         LiteralValueTypeKind::Bool(value) => Some(i64::from(value)),
+        LiteralValueTypeKind::IntRange(_) => None,
         _ => None,
     };
     let apply = |ordering: std::cmp::Ordering| match op {

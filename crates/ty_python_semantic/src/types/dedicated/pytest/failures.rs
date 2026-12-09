@@ -811,6 +811,7 @@ impl<'db> MarkChecker<'_, 'db> {
                     }
                     Some(
                         LiteralValueTypeKind::Int(_)
+                        | LiteralValueTypeKind::IntRange(_)
                         | LiteralValueTypeKind::Bool(_)
                         | LiteralValueTypeKind::Float(_)
                         | LiteralValueTypeKind::Complex(_),

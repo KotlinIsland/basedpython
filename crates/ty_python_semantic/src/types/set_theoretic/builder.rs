@@ -56,6 +56,7 @@ use crate::types::class::StaticClassLiteral;
 use crate::types::class_base::ClassBase;
 use crate::types::enums::EnumComplement;
 use crate::types::function::{FunctionLiteral, FunctionType};
+use crate::types::int_range::IntInterval;
 use crate::types::regex;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
 use crate::types::visitor::any_over_type;
@@ -478,7 +479,11 @@ impl<'db> Type<'db> {
             (Type::LiteralValue(literal), _) => match (literal.kind(), kind) {
                 (LiteralValueTypeKind::String(_), LiteralKind::String) => true,
                 (LiteralValueTypeKind::Bytes(_), LiteralKind::Bytes) => true,
-                (LiteralValueTypeKind::Int(_), LiteralKind::Int) => true,
+                // basedpython: a range holds some int literals and not others
+                (
+                    LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_),
+                    LiteralKind::Int,
+                ) => true,
                 (LiteralValueTypeKind::Enum(enum_literal), LiteralKind::Enum { enum_class }) => {
                     enum_literal.enum_class(db) == enum_class
                 }
@@ -1309,7 +1314,14 @@ impl<'db> UnionBuilder<'db> {
                             self.elements.swap_remove(index);
                         }
                     }
-                    _ => {
+                    // basedpython: a range is an ordinary member, whose relations to the int
+                    // literals decide which of them it absorbs
+                    LiteralValueTypeKind::IntRange(_)
+                    | LiteralValueTypeKind::Bool(_)
+                    | LiteralValueTypeKind::LiteralString
+                    | LiteralValueTypeKind::Float(_)
+                    | LiteralValueTypeKind::Complex(_)
+                    | LiteralValueTypeKind::Template(_) => {
                         if !self.widen_ungrouped_literals(literal, seen_aliases) {
                             self.push_type(ty, seen_aliases);
                         }
@@ -2431,6 +2443,33 @@ enum IntersectionSimplification {
     Disjoint,
 }
 
+/// basedpython: the values two positive int sets share, when they are int literals or ranges and
+/// at least one is a range, through the range constructor, so that a single value is an int
+/// literal and no value is `Never`. a side holding only shared values is the overlap as it is,
+/// and an overlap of neither side is promotable only where both are
+fn int_range_overlap<'db>(
+    db: &'db dyn Db,
+    first: LiteralValueType<'db>,
+    second: LiteralValueType<'db>,
+) -> Option<Type<'db>> {
+    if first.as_int_range().is_none() && second.as_int_range().is_none() {
+        return None;
+    }
+    let (first_interval, second_interval) = (first.int_interval(db)?, second.int_interval(db)?);
+    let Some(overlap) = first_interval.intersection(second_interval) else {
+        return Some(Type::Never);
+    };
+    Some(Type::LiteralValue(if overlap == first_interval {
+        first
+    } else if overlap == second_interval {
+        second
+    } else {
+        overlap
+            .to_literal(db, first.is_promotable() && second.is_promotable())
+            .with_recursively_defined(first.recursively_defined().or(second.recursively_defined()))
+    }))
+}
+
 fn simplify_intersection_pair<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2735,6 +2774,71 @@ impl<'db> InnerIntersectionBuilder<'db> {
         ))
     }
 
+    /// basedpython: cut the negative int literals and ranges out of a positive range, leaving at
+    /// most two pieces of it for each, so that `Range[0, 10] & ~Literal[5]` is
+    /// `Range[0, 5] | Range[6, 10]`. the rest of the intersection applies to every piece.
+    ///
+    /// a negative is left standing when a piece it leaves holds only ints no `i64` can bound
+    /// from the other side, as `Range[0, None] & ~Range[0, 2**63]` does
+    fn split_int_range(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        expanded: &[StaticClassLiteral<'db>],
+    ) -> Option<Type<'db>> {
+        if self.negative.is_empty() {
+            return None;
+        }
+        let (index, literal, interval) =
+            self.positive
+                .iter()
+                .enumerate()
+                .find_map(|(index, positive)| match positive {
+                    Type::LiteralValue(literal) if literal.as_int_range().is_some() => {
+                        Some((index, *literal, literal.int_interval(db)?))
+                    }
+                    _ => None,
+                })?;
+        let mut pieces = vec![interval];
+        let mut cut = SmallVec::<[usize; 2]>::new();
+        for (negative_index, negative) in self.negative.iter().enumerate() {
+            let Some(excluded) = IntInterval::of_type(db, *negative) else {
+                continue;
+            };
+            let remaining: Option<Vec<[Option<IntInterval>; 2]>> = pieces
+                .iter()
+                .map(|piece| piece.difference(excluded))
+                .collect();
+            if let Some(remaining) = remaining {
+                let remaining = remaining.into_iter().flatten().flatten().collect();
+                pieces = remaining;
+                cut.push(negative_index);
+            }
+        }
+        if cut.is_empty() {
+            return None;
+        }
+        Some(UnionType::from_elements(
+            db,
+            env,
+            pieces.into_iter().map(|piece| {
+                let mut branch = self.clone();
+                branch.positive.swap_remove_index(index);
+                branch.negative.swap_remove_indices(&cut);
+                branch.add_positive(
+                    db,
+                    env,
+                    Type::LiteralValue(
+                        piece
+                            .to_literal(db, literal.is_promotable())
+                            .with_recursively_defined(literal.recursively_defined()),
+                    ),
+                );
+                branch.build_splitting(db, env, expanded)
+            }),
+        ))
+    }
+
     /// Adds a positive type to this intersection.
     fn add_positive(
         &mut self,
@@ -2907,6 +3011,7 @@ impl<'db> InnerIntersectionBuilder<'db> {
                                 LiteralValueTypeKind::Bool(bool_value) => {
                                     new_positive = Type::bool_literal(!bool_value);
                                 }
+                                LiteralValueTypeKind::IntRange(_) => continue,
                                 _ => continue,
                             },
                             // `bool & ~AlwaysTruthy` -> `Literal[False]`
@@ -2944,6 +3049,16 @@ impl<'db> InnerIntersectionBuilder<'db> {
                             merged
                         };
                         replacement = Some((index, merged));
+                        break;
+                    }
+                    if let (Type::LiteralValue(existing_literal), Type::LiteralValue(new_literal)) =
+                        (existing_value, new_value)
+                        && let Some(overlap) = int_range_overlap(db, existing_literal, new_literal)
+                    {
+                        if overlap == existing_value {
+                            return;
+                        }
+                        replacement = Some((index, overlap));
                         break;
                     }
                     match simplify_intersection_pair(
@@ -3305,6 +3420,10 @@ impl<'db> InnerIntersectionBuilder<'db> {
         }
 
         if let Some(split) = self.split_sealed_class(db, env, expanded) {
+            return split;
+        }
+
+        if let Some(split) = self.split_int_range(db, env, expanded) {
             return split;
         }
 
@@ -3769,7 +3888,9 @@ mod tests {
                 LiteralValueTypeKind::Float(_) => 4,
                 LiteralValueTypeKind::Complex(_) => 5,
                 LiteralValueTypeKind::Enum(_) => 6,
-                LiteralValueTypeKind::LiteralString | LiteralValueTypeKind::Template(_) => {
+                LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Template(_)
+                | LiteralValueTypeKind::IntRange(_) => {
                     panic!("`{kind:?}` holds many values")
                 }
             };

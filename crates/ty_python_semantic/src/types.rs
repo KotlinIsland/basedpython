@@ -233,6 +233,7 @@ mod infer;
 pub(crate) mod inferred_narrowing;
 pub(crate) mod inferred_signature;
 mod instance;
+pub(crate) mod int_range;
 mod iteration;
 mod known_instance;
 mod lifetimes;
@@ -4419,6 +4420,7 @@ impl<'db> Type<'db> {
         match self.as_literal_value_kind() {
             Some(LiteralValueTypeKind::Int(value)) => Some(value.as_i64()),
             Some(LiteralValueTypeKind::Bool(value)) => Some(i64::from(value)),
+            Some(LiteralValueTypeKind::IntRange(_)) => None,
             _ => None,
         }
     }
@@ -5482,6 +5484,7 @@ impl<'db> Type<'db> {
                 | LiteralValueTypeKind::Bytes(..)
                 | LiteralValueTypeKind::LiteralString
                 | LiteralValueTypeKind::Template(..)
+                | LiteralValueTypeKind::IntRange(..)
                 | LiteralValueTypeKind::Float(..)
                 | LiteralValueTypeKind::Complex(..) => {
                     // Note: The literal types included in this pattern are not true singletons.
@@ -5900,6 +5903,7 @@ impl<'db> Type<'db> {
                     && let Some(length) = match literal.kind() {
                         LiteralValueTypeKind::Bytes(bytes) => Some(bytes.python_len(db)),
                         LiteralValueTypeKind::String(string) => Some(string.python_len(db)),
+                        LiteralValueTypeKind::IntRange(_) => None,
                         _ => None,
                     }
                     && let Ok(length) = i64::try_from(length) =>
@@ -5960,6 +5964,7 @@ impl<'db> Type<'db> {
         match self.as_literal_value()?.kind() {
             LiteralValueTypeKind::String(_) if name != "__len__" => Some(Self::literal_string()),
             LiteralValueTypeKind::Int(_) => Some(Self::int_literal(0)),
+            LiteralValueTypeKind::IntRange(_) => None,
             _ => None,
         }
     }
@@ -8589,6 +8594,7 @@ impl<'db> Type<'db> {
                 Type::LiteralValue(literal) => match literal.kind() {
                     LiteralValueTypeKind::Int(value) => (value.as_i64() >= 0).then_some(ty),
                     LiteralValueTypeKind::Bool(value) => Some(Type::int_literal(i64::from(value))),
+                    LiteralValueTypeKind::IntRange(_) => None,
                     _ => None,
                 },
                 Type::Union(union) => union.try_map(db, env, |element| {
@@ -8607,6 +8613,7 @@ impl<'db> Type<'db> {
             && let Some(length) = match literal.kind() {
                 LiteralValueTypeKind::String(string) => Some(string.python_len(db)),
                 LiteralValueTypeKind::Bytes(bytes) => Some(bytes.python_len(db)),
+                LiteralValueTypeKind::IntRange(_) => None,
                 _ => None,
             }
         {
@@ -9380,6 +9387,7 @@ impl<'db> Type<'db> {
                 LiteralValueTypeKind::Enum(enum_literal) => enum_literal
                     .enum_class_instance(db, env)
                     .bindings_impl(db, env, recursion_guard),
+                LiteralValueTypeKind::IntRange(_) => CallableBinding::not_callable(self).into(),
                 _ => CallableBinding::not_callable(self).into(),
             },
 
@@ -11459,7 +11467,9 @@ impl<'db> Type<'db> {
                 Type::LiteralValue(literal) => match literal.kind() {
                     LiteralValueTypeKind::Bool(_) => KnownClass::Bool.to_class_literal(db, env),
                     LiteralValueTypeKind::Bytes(_) => KnownClass::Bytes.to_class_literal(db, env),
-                    LiteralValueTypeKind::Int(_) => KnownClass::Int.to_class_literal(db, env),
+                    LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_) => {
+                        KnownClass::Int.to_class_literal(db, env)
+                    }
                     LiteralValueTypeKind::Enum(enum_literal) => {
                         // a based enum's unit variant is a singleton instance of its
                         // own subclass, not of the enum — only the all-unit `Enum`
@@ -13241,7 +13251,9 @@ impl<'db> Type<'db> {
     fn str(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         match self {
             Type::LiteralValue(literal) => match literal.kind() {
-                LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::Bool(_) => self.repr(db, env),
+                LiteralValueTypeKind::Int(_)
+                | LiteralValueTypeKind::IntRange(_)
+                | LiteralValueTypeKind::Bool(_) => self.repr(db, env),
                 LiteralValueTypeKind::String(_)
                 | LiteralValueTypeKind::LiteralString
                 | LiteralValueTypeKind::Template(_) => *self,
@@ -13296,7 +13308,12 @@ impl<'db> Type<'db> {
                     compact_str::format_compact!("'{}'", literal.value(db).escape_default()),
                 ),
                 LiteralValueTypeKind::LiteralString => Type::literal_string(),
-                _ => KnownClass::Str.to_instance(db, env),
+                LiteralValueTypeKind::IntRange(_)
+                | LiteralValueTypeKind::Enum(_)
+                | LiteralValueTypeKind::Bytes(_)
+                | LiteralValueTypeKind::Float(_)
+                | LiteralValueTypeKind::Complex(_)
+                | LiteralValueTypeKind::Template(_) => KnownClass::Str.to_instance(db, env),
             },
             Type::SpecialForm(special_form) => Type::string_literal(db, &*special_form.to_string()),
             Type::KnownInstance(known_instance) => {

@@ -20,6 +20,7 @@ use crate::types::enums::is_single_member_enum;
 use crate::types::function::FunctionDecorators;
 use ruff_python_ast::helpers::TypeModifier;
 
+use crate::types::int_range::IntInterval;
 use crate::types::relation_error::ErrorRelation;
 use crate::types::restricted::{RestrictedType, restriction_admits};
 use crate::types::set_theoretic::RecursivelyDefined;
@@ -30,10 +31,10 @@ use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
 use crate::types::visitor::{any_over_type, any_over_type_expanding_aliases};
 use crate::types::{
     ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
-    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
-    MaterializationKind, MemberLookupPolicy, PropertyInstanceType, ProtocolInstanceType,
-    SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType, UnsafeUnionType,
-    UpcastPolicy,
+    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType,
+    LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy, PropertyInstanceType,
+    ProtocolInstanceType, SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType,
+    UnsafeUnionType, UpcastPolicy,
 };
 use crate::{
     Db, Program,
@@ -1831,6 +1832,57 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             })
     }
 
+    /// basedpython: whether a literal may lie inside another as far as promotion goes. union
+    /// simplification keeps an unpromotable literal apart from a promotable one holding the same
+    /// value, so that promoting the union leaves the unpromotable value as it is
+    fn literal_promotability_allows(
+        &self,
+        source: LiteralValueType<'db>,
+        target: LiteralValueType<'db>,
+    ) -> bool {
+        !matches!(self.relation, TypeRelation::Redundancy { pure: false })
+            || source.is_promotable()
+            || !target.is_promotable()
+    }
+
+    /// basedpython: a range lies in a union when the union's int literals and ranges cover it, or
+    /// when what they leave of it lies in the union through its other members.
+    ///
+    /// the int members are cut out of the range in one sweep over them by lower bound, leaving at
+    /// most one piece per gap between them. each piece is then compared with the whole union the
+    /// ordinary way, so a type variable, an `int` or a protocol among the members has its say
+    fn check_int_range_against_union(
+        &self,
+        db: &'db dyn Db,
+        source: LiteralValueType<'db>,
+        interval: IntInterval,
+        union: UnionType<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let mut covers: Vec<IntInterval> = union
+            .elements(db)
+            .iter()
+            .filter_map(|element| match element {
+                Type::LiteralValue(target)
+                    if self.literal_promotability_allows(source, *target) =>
+                {
+                    target.int_interval(db)
+                }
+                _ => None,
+            })
+            .collect();
+        covers.sort_unstable_by_key(|cover| cover.lower().map_or(i128::MIN, i128::from));
+        interval
+            .uncovered_by(&covers)
+            .into_iter()
+            .when_all(db, self.constraints, |piece| {
+                self.check_target_union(
+                    db,
+                    Type::LiteralValue(piece.to_literal(db, source.is_promotable())),
+                    union,
+                )
+            })
+    }
+
     fn check_target_union(
         &self,
         db: &'db dyn Db,
@@ -3410,6 +3462,11 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             }
 
             (Type::Union(union), _) => self.check_source_union(db, union, target),
+            (Type::LiteralValue(source_literal), Type::Union(union))
+                if let Some(range) = source_literal.as_int_range() =>
+            {
+                self.check_int_range_against_union(db, source_literal, range.interval(db), union)
+            }
             (_, Type::Union(union)) => self.check_target_union(db, source, union),
 
             // If both sides are intersections we need to handle the right side first
@@ -3561,6 +3618,19 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             }
             (Type::KnownBoundMethod(source_method), Type::KnownBoundMethod(target_method)) => {
                 self.check_known_bound_method_pair(db, source_method, target_method)
+            }
+
+            // basedpython: an int literal or a range lies in a range when every value it holds
+            // does. a range holds at least two values, so it never lies in an int literal
+            (Type::LiteralValue(source), Type::LiteralValue(target))
+                if let Some(source_interval) = source.int_interval(db)
+                    && let Some(target_interval) = target.int_interval(db)
+                    && (source.as_int_range().is_some() || target.as_int_range().is_some()) =>
+            {
+                self.when(
+                    target_interval.contains(source_interval)
+                        && self.literal_promotability_allows(source, target),
+                )
             }
 
             // basedpython: a string literal inhabits a template exactly when the
@@ -5267,12 +5337,14 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             | (Type::NominalInstance(instance), Type::LiteralValue(literal)) => {
                 nontrivial_check(self, || {
                     let positive_relation_holds = match literal.kind() {
-                        LiteralValueTypeKind::Int(_) => KnownClass::Int.when_subclass_of(
-                            db,
-                            env,
-                            instance.class(db, env),
-                            self.constraints.builder,
-                        ),
+                        LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_) => {
+                            KnownClass::Int.when_subclass_of(
+                                db,
+                                env,
+                                instance.class(db, env),
+                                self.constraints.builder,
+                            )
+                        }
                         LiteralValueTypeKind::Float(_) => KnownClass::Float.when_subclass_of(
                             db,
                             env,

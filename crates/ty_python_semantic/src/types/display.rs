@@ -954,6 +954,7 @@ impl<'db> Type<'db> {
             }
             LiteralValueTypeKind::LiteralString
             | LiteralValueTypeKind::Template(_)
+            | LiteralValueTypeKind::IntRange(_)
             | LiteralValueTypeKind::Enum(_) => None,
         }
     }
@@ -1086,7 +1087,14 @@ impl<'db> FmtDetailed<'db> for DisplayType<'_, 'db> {
                 representation.fmt_detailed(f)?;
                 f.write_str("]")
             }
-            _ => representation.fmt_detailed(f),
+            Some(
+                LiteralValueTypeKind::IntRange(_)
+                | LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Float(_)
+                | LiteralValueTypeKind::Complex(_)
+                | LiteralValueTypeKind::Template(_),
+            )
+            | None => representation.fmt_detailed(f),
         }
     }
 }
@@ -1272,7 +1280,15 @@ impl<'db> Type<'db> {
                 {
                     Some(literal.fallback_instance(db, env))
                 }
-                _ => None,
+                LiteralValueTypeKind::Int(_)
+                | LiteralValueTypeKind::IntRange(_)
+                | LiteralValueTypeKind::Bool(_)
+                | LiteralValueTypeKind::String(_)
+                | LiteralValueTypeKind::Enum(_)
+                | LiteralValueTypeKind::LiteralString
+                | LiteralValueTypeKind::Bytes(_)
+                | LiteralValueTypeKind::Float(_)
+                | LiteralValueTypeKind::Complex(_) => None,
             },
             Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(
                 ClassLiteral::DynamicTypedDict(literal),
@@ -2614,6 +2630,24 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                         "{}",
                         enum_literal.name(db)
                     )
+                }
+                // basedpython: a range is spelled as `ty_extensions.Range` takes it, with the
+                // half-open `stop` one past the largest value
+                LiteralValueTypeKind::IntRange(range) => {
+                    let interval = range.interval(db);
+                    f.with_type(Type::SpecialForm(SpecialFormType::Range))
+                        .write_str("Range")?;
+                    f.write_char('[')?;
+                    match interval.lower() {
+                        Some(lower) => write!(f.with_type(self.ty), "{lower}")?,
+                        None => f.write_str("None")?,
+                    }
+                    f.write_str(", ")?;
+                    match interval.stop() {
+                        Some(stop) => write!(f.with_type(self.ty), "{stop}")?,
+                        None => f.write_str("None")?,
+                    }
+                    f.write_char(']')
                 }
                 // basedpython: a template type is spelled the way it was written,
                 // as an f-string whose holes are the hole types.

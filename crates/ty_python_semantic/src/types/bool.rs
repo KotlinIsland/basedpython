@@ -75,6 +75,7 @@ impl<'db> Type<'db> {
                 Some(LiteralValueTypeKind::Bool(bool_val)) => Truthiness::from(bool_val),
                 Some(LiteralValueTypeKind::Int(int_val)) => Truthiness::from(int_val.as_i64() != 0),
                 // anything else is handled lower down
+                Some(LiteralValueTypeKind::IntRange(_)) => Truthiness::Ambiguous,
                 _ => Truthiness::Ambiguous,
             }
         };
@@ -401,6 +402,14 @@ impl<'db> Type<'db> {
                 }
 
                 LiteralValueTypeKind::Int(num) => Truthiness::from(num.as_i64() != 0),
+                // a range is always truthy without 0 in it, and holds both kinds of value with it
+                LiteralValueTypeKind::IntRange(range) => {
+                    if range.interval(db).contains_value(0) {
+                        Truthiness::Ambiguous
+                    } else {
+                        Truthiness::AlwaysTrue
+                    }
+                }
                 LiteralValueTypeKind::Bool(bool) => Truthiness::from(bool),
                 LiteralValueTypeKind::String(str) => Truthiness::from(!str.value(db).is_empty()),
                 LiteralValueTypeKind::Bytes(bytes) => Truthiness::from(!bytes.value(db).is_empty()),

@@ -1059,7 +1059,8 @@ fn literal_value_spelling<'db>(
         LiteralValueTypeKind::LiteralString
         | LiteralValueTypeKind::Float(_)
         | LiteralValueTypeKind::Complex(_)
-        | LiteralValueTypeKind::Template(_) => return LiteralValueSpelling::NotRecordable,
+        | LiteralValueTypeKind::Template(_)
+        | LiteralValueTypeKind::IntRange(_) => return LiteralValueSpelling::NotRecordable,
     })
 }
 
@@ -2864,6 +2865,7 @@ fn literal_target_plan<'db>(
             Some(pattern) => ParametricIsPlan::Pattern(pattern),
             None => unspellable,
         },
+        LiteralValueTypeKind::IntRange(_) => unspellable,
         LiteralValueTypeKind::Bool(value) => {
             equality("bool", (if value { "True" } else { "False" }).to_owned())
         }

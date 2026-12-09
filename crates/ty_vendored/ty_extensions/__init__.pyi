@@ -169,6 +169,27 @@ def h(a: Any):
 ```
 """
 
+Range: _SpecialForm
+"""
+`Range[start, stop]` is the set of exact `int` values `v` with `start <= v < stop`. The bounds
+read as `range()`'s own arguments, so the elements of `range(3, 10)` are `Range[3, 10]`:
+
+```python
+def f(x: Range[0, 10]):
+    y: int = x                 # ok: a range is a subtype of `int`
+    z: Range[0, 100] = x       # ok: every value of `x` is one of `z`'s
+    w: Range[0, 5] = x         # error: `x` may be 7
+
+f(3)   # ok
+f(10)  # error: 10 is not in the range
+```
+
+Each argument is an int literal or `None`, which leaves that end open: `Range[10, None]` is every
+`int` from 10 up. A range holds exact `int`s, as `Literal[1]` does, so `True` and instances of
+subclasses of `int` are not in any range. A range of one value is that int literal, and an empty
+range is an error.
+"""
+
 Top: _SpecialForm
 """
 `Top[T]` represents the "top materialization" of `T`.

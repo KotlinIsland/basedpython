@@ -86,7 +86,7 @@ impl KnownEnumDataTypeMixin {
         }
 
         match (self, value.as_literal_value_kind()) {
-            (Self::Int, Some(LiteralValueTypeKind::Int(_)))
+            (Self::Int, Some(LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_)))
             | (Self::Str, Some(LiteralValueTypeKind::String(_))) => value,
             (Self::Int, Some(LiteralValueTypeKind::Bool(value))) => {
                 Type::int_literal(i64::from(value))
