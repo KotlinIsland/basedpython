@@ -447,7 +447,7 @@ impl<'src> Rendered<'src> {
             // is an error rather than a check dropped: a native build of the module
             // makes it from the same site, and the two builds would answer
             // differently
-            None => self.unanchored.push(func.name.to_string()),
+            None => self.unanchored.push(super::describe_function(func)),
         }
     }
 }
@@ -546,7 +546,7 @@ impl TypeAwarePass for SoundnessPass<'_> {
         }
         if let Some(name) = inner.unanchored.first() {
             ctx.errors.push(format!(
-                "`{name}` has a body nothing in the source anchors, so an entry guard has nowhere to go"
+                "{name} has a body nothing in the source anchors, so an entry guard has nowhere to go"
             ));
             return;
         }

@@ -103,8 +103,11 @@ fn class_result_is_ignorable<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db
 /// What the thing being called is called, where it has a name worth printing.
 fn callee_name<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<&'db str> {
     match callee {
-        Type::FunctionLiteral(function) => Some(function.name(db)),
-        Type::BoundMethod(bound) => Some(bound.function(db)?.name(db)),
+        Type::FunctionLiteral(function) => function.written_name(db).map(ast::name::Name::as_str),
+        Type::BoundMethod(bound) => bound
+            .function(db)?
+            .written_name(db)
+            .map(ast::name::Name::as_str),
         Type::ClassLiteral(class) => Some(class.name(db)),
         Type::GenericAlias(alias) => Some(ClassType::Generic(alias).class_literal(db).name(db)),
         _ => None,

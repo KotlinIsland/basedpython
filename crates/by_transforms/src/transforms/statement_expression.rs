@@ -65,7 +65,7 @@ use ruff_python_ast::{
     BoolOp, Expr, ExprStatement, ModModule, Operator, Stmt, StmtBreak, StmtRaise,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::ast_driver::{AstPass, Fragment, PassContext};
 use super::operand::Operand;
@@ -73,6 +73,7 @@ use super::repeated_underscore::WrittenNames;
 use super::source_util::{
     line_indent, line_start, parenthesized_value_range, temporary_name, value_separator_start,
 };
+use crate::functions::FunctionRecord;
 
 pub(crate) struct StatementExpressionPass<'src> {
     source: &'src str,
@@ -108,7 +109,9 @@ impl AstPass for StatementExpressionPass<'_> {
             counter: 0,
             claimed_breaks: HashSet::new(),
             tail_statements: HashSet::new(),
+            def_names: HashMap::new(),
             raises_in_expression: false,
+            class_bodies: Vec::new(),
             misplaced: Vec::new(),
             text_edits: Vec::new(),
             template_edits: Vec::new(),
@@ -157,8 +160,13 @@ struct Lower<'src> {
     claimed_breaks: HashSet<TextRange>,
     /// ranges of the statement expressions at the tail of their statement, which stay statements
     tail_statements: HashSet<TextRange>,
+    /// the name each anonymous `def` written as a branch's value is defined under: the
+    /// temporary of the statement expression it is the value of
+    def_names: HashMap<TextRange, String>,
     /// whether a `raise` was written as a call to the runtime's helper
     raises_in_expression: bool,
+    /// for each enclosing class or function body, whether it is a class body
+    class_bodies: Vec<bool>,
     /// statement expressions this pass cannot place (see [`AstPass::run`])
     misplaced: Vec<String>,
     text_edits: Vec<(TextRange, String)>,
@@ -177,7 +185,18 @@ impl<'ast> Visitor<'ast> for Lower<'_> {
 
         // descend regardless: the suites of a statement expression, like every
         // other body, may hold statement expressions of their own
+        let body = match stmt {
+            Stmt::ClassDef(_) => Some(true),
+            Stmt::FunctionDef(_) => Some(false),
+            _ => None,
+        };
+        if let Some(is_class) = body {
+            self.class_bodies.push(is_class);
+        }
         walk_stmt(self, stmt);
+        if body.is_some() {
+            self.class_bodies.pop();
+        }
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
@@ -287,6 +306,10 @@ impl Lower<'_> {
             }
             self.push_prefix(stmt, tail, &temp, &indent, &mut fragments);
         }
+        // a temporary left in a class body would be one of its members
+        if self.class_bodies.last() == Some(&true) {
+            fragments.push(Fragment::Lit(format!("\n{indent}del {temp}")));
+        }
         self.template_edits.push((stmt.range(), fragments));
     }
 
@@ -302,6 +325,38 @@ impl Lower<'_> {
         indent: &str,
         out: &mut Vec<Fragment>,
     ) {
+        // an anonymous `def` is the function it defines: it takes the temporary as
+        // its name, and the statement reads it as its value
+        //
+        // one written as a branch's value is defined under the temporary of the statement
+        // expression it is the value of, and one written as a statement of its own has no
+        // value to read
+        if let Some(function) = statement.anonymous_function() {
+            let name = self
+                .def_names
+                .remove(&statement.range)
+                .unwrap_or_else(|| temp.to_owned());
+            let keyword = TextRange::new(function.range.start(), function.name.range.start());
+            let signature_start = function.type_params.as_deref().map_or_else(
+                || function.parameters.range.start(),
+                |type_params| type_params.range.start(),
+            );
+            out.push(Fragment::Src(keyword));
+            out.push(Fragment::Lit(" ".to_owned()));
+            out.push(Fragment::Function(
+                name,
+                FunctionRecord::Block { of: keyword },
+            ));
+            out.push(Fragment::Src(TextRange::new(
+                signature_start,
+                statement.range.end(),
+            )));
+            if !matches!(stmt, Stmt::Expr(_)) {
+                self.push_prefix(stmt, tail, temp, indent, out);
+            }
+            return;
+        }
+
         let values = self.redirect_values(&statement.stmt, temp);
         let mut closing = String::new();
         if values > 0 {
@@ -392,6 +447,11 @@ impl Lower<'_> {
         let values = statement_expression_values(stmt);
         for &value in &values {
             match value {
+                StatementExpressionValue::Tail(_, Expr::Statement(statement))
+                    if statement.anonymous_function().is_some() =>
+                {
+                    self.def_names.insert(statement.range, temp.to_owned());
+                }
                 StatementExpressionValue::Tail(tail, _) => {
                     // anchored to the statement, not the expression: an
                     // expression's range stops inside any parentheses around it,
@@ -577,7 +637,7 @@ fn collect_all_value_breaks<'a>(body: &'a [Stmt], out: &mut Vec<&'a StmtBreak>) 
 mod tests {
     use indoc::indoc;
 
-    use crate::{Config, transpile};
+    use crate::{Config, PythonVersion, transpile};
 
     fn check(input: &str) -> String {
         transpile(input, &Config::test_default()).unwrap()
@@ -1236,5 +1296,173 @@ mod tests {
                 return a
         "});
         assert!(out.contains("# a comment"), "got:\n{out}");
+    }
+
+    #[test]
+    fn an_anonymous_def_takes_the_temporary_as_its_name() {
+        let out = check(indoc! {r#"
+            let a = def (x: int) -> int:
+                print("hi")
+                return x
+            print(a(1))
+        "#});
+        assert!(
+            out.contains(indoc! {r#"
+                def __by_stmt_expr_0__(x: int) -> int:
+                    print("hi")
+                    return x
+                a: Final = __by_stmt_expr_0__
+            "#}),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_temporary_in_a_class_body_is_deleted() {
+        let out = check(indoc! {"
+            class C:
+                a = def (self) -> int:
+                    return 1
+                b = if True:
+                    1
+                else:
+                    2
+        "});
+        assert!(
+            out.contains(indoc! {"
+                class C:
+                    def __by_stmt_expr_0__(self) -> int:
+                        return 1
+                    a = __by_stmt_expr_0__
+                    del __by_stmt_expr_0__
+                    if True:
+                        __by_stmt_expr_1__ = 1
+                    else:
+                        __by_stmt_expr_1__ = 2
+                    b: int = __by_stmt_expr_1__
+                    del __by_stmt_expr_1__
+            "}),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_reified_anonymous_def_is_decorated_where_it_is_defined() {
+        let source = indoc! {"
+            let f = def [T]() -> None:
+                print(T)
+        "};
+        let below_312 = transpile(
+            source,
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            below_312.contains("an anonymous `def` has reified type parameters"),
+            "{below_312}"
+        );
+        let out = transpile(
+            source,
+            &Config {
+                min_version: PythonVersion::PY312,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains(indoc! {"
+                @generic  # basedpython: reified
+                def __by_stmt_expr_0__[T]() -> None:
+                    print(T)
+                f: Final = __by_stmt_expr_0__
+            "}),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_returned_anonymous_def_is_a_closure() {
+        let out = check(indoc! {"
+            def make_adder(n: int) -> (int) -> int:
+                return def (x: int) -> int:
+                    return x + n
+        "});
+        assert!(
+            out.contains(indoc! {"
+                def make_adder(n: int) -> Callable[[int], int]:
+                    def __by_stmt_expr_0__(x: int) -> int:
+                        return x + n
+                    return __by_stmt_expr_0__
+            "}),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_def_keeps_what_its_header_says() {
+        let out = check(indoc! {"
+            let ident = def [T](x: T) -> T:
+                return x
+            let short = def (x: int) -> int: return x * 2
+            let wait = async def () -> None:
+                pass
+        "});
+        for expected in [
+            "def __by_stmt_expr_0__(x: _T) -> _T:\n    return x\nident: Final = __by_stmt_expr_0__",
+            "def __by_stmt_expr_1__(x: int) -> int: return x * 2\nshort: Final = __by_stmt_expr_1__",
+            "async def __by_stmt_expr_2__() -> None:\n    pass\nwait: Final = __by_stmt_expr_2__",
+        ] {
+            assert!(out.contains(expected), "expected {expected:?}, got:\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_lowering_inside_an_anonymous_def_still_applies() {
+        let out = check(indoc! {"
+            let h = def (x: int?) -> int raises ValueError:
+                return x ?? 0
+        "});
+        assert!(
+            out.contains(indoc! {"
+                def __by_stmt_expr_0__(x: int | None) -> int:
+                    return x if x is not None else 0
+                h: Final = __by_stmt_expr_0__
+            "}),
+            "got:\n{out}"
+        );
+    }
+
+    /// an anonymous `def` that is the value of a branch defines the function under the
+    /// temporary of the statement expression, rather than assigning a second temporary to it
+    #[test]
+    fn an_anonymous_def_as_a_branch_value_is_defined_under_the_temporary() {
+        let out = check(indoc! {"
+            def pick(k: int) -> (int) -> int:
+                let f = match k:
+                    case 1:
+                        def (x: int) -> int:
+                            return x + 1
+                    case _:
+                        def (x: int) -> int:
+                            return x
+                return f
+        "});
+        assert!(
+            out.contains(indoc! {"
+                def pick(k: int) -> Callable[[int], int]:
+                    match k:
+                        case 1:
+                            def __by_stmt_expr_0__(x: int) -> int:
+                                return x + 1
+                        case _:
+                            def __by_stmt_expr_0__(x: int) -> int:
+                                return x
+                    f: Final = __by_stmt_expr_0__
+            "}),
+            "got:\n{out}"
+        );
     }
 }

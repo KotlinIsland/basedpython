@@ -9879,6 +9879,7 @@ pub struct ModExpression {
 /// This type differs from the original Python AST, as it collapses the synchronous and asynchronous variants into a single type.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
+#[expect(clippy::struct_excessive_bools)]
 pub struct StmtFunctionDef {
     pub node_index: crate::AtomicNodeIndex,
     pub range: ruff_text_size::TextRange,
@@ -9909,6 +9910,18 @@ pub struct StmtFunctionDef {
     /// names the place the caller narrows once the call returns. Lowered to `None`,
     /// which is what such a function returns
     pub is_asserts_return: bool,
+    /// basedpython: when true, this function is an anonymous `def` written where
+    /// a value is expected, and is always wrapped in an [`ExprStatement`](crate::ExprStatement):
+    ///
+    /// ```by
+    /// let a = def (x: int) -> int:
+    ///     print(x)
+    ///     return x
+    /// ```
+    ///
+    /// `name` is empty, with a zero-width range just after the `def` keyword, and
+    /// `decorator_list` is empty. the value of the expression is the function itself
+    pub is_anonymous: bool,
 }
 
 /// See also [ClassDef](https://docs.python.org/3/library/ast.html#ast.ClassDef)
@@ -10994,6 +11007,7 @@ impl StmtFunctionDef {
             body,
             is_trailing_lambda: _,
             is_asserts_return: _,
+            is_anonymous: _,
             range: _,
             node_index: _,
         } = self;

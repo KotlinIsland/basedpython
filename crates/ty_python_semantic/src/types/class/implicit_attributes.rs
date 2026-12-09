@@ -23,7 +23,7 @@ use ruff_python_ast::name::Name;
 use ty_python_core::{
     attribute_scopes,
     definition::{Definition, DefinitionKind, DefinitionState, TargetKind},
-    place_table,
+    place::ScopedPlaceId,
     scope::ScopeId,
     semantic_index, use_def_map,
 };
@@ -137,7 +137,6 @@ impl<'db> StaticClassLiteral<'db> {
         let module = parsed_module(db, python_file).load(db);
         let index = semantic_index(db, program_file);
         let class_map = use_def_map(db, class_body_scope);
-        let class_table = place_table(db, class_body_scope);
         // Receiver assignments can also occur in eager scopes inside the method, such as
         // comprehensions. A nested function or lambda is a separate execution scope.
         let enclosing_method = |scope_id| {
@@ -265,10 +264,10 @@ impl<'db> StaticClassLiteral<'db> {
             let Some(method_def) = enclosing_method(attribute_binding_scope_id) else {
                 continue;
             };
-            let Some(method_place) = class_table.symbol_id(&method_def.node(&module).name) else {
+            let method = index.expect_single_definition(db, method_def);
+            let ScopedPlaceId::Symbol(method_place) = method.place(db) else {
                 continue;
             };
-            let method = index.expect_single_definition(db, method_def);
             let is_method_reachable = class_map
                 .reachable_symbol_bindings(method_place)
                 .find_map(|bind| {

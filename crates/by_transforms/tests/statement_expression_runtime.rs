@@ -12,6 +12,10 @@
 //! either fails to parse or parses as a statement of its own, and the program quietly
 //! computes something else
 //!
+//! an anonymous `def` lowers to a `def` of its own, named after the statement expression's
+//! temporary, which the statement then reads. this test runs every form of one: as a declared
+//! name's value, a returned closure, a method, a branch's value and a subscript's value
+//!
 //! no third-party packages are needed, so the program is transpiled for whichever interpreter
 //! runs it; if none is found the test skips, and says so, rather than fails
 
@@ -151,6 +155,103 @@ assert incremented(Node(None)) is None
 print("ok")
 "#;
 
+/// an anonymous `def` in each position it can be written in
+const ANONYMOUS_FUNCTIONS: &str = r#"
+import asyncio
+
+let a = def (x: int) -> int:
+    y = x + 1
+    return y * 2
+
+assert a(1) == 4
+
+def make_adder(n: int) -> (int) -> int:
+    return def (x: int) -> int:
+        return x + n
+
+assert make_adder(2)(3) == 5, "a returned anonymous function closes over its scope"
+
+let ident = def [T](x: T) -> T:
+    return x
+
+assert ident("s") == "s"
+
+let double = def (x: int) -> int: return x * 2
+
+assert double(4) == 8
+
+let fetch = async def (x: int) -> int:
+    await asyncio.sleep(0)
+    return x
+
+assert asyncio.run(fetch(6)) == 6
+
+class C:
+    size: int = 3
+    area = def (self) -> int:
+        return self.size * self.size
+
+assert C().area() == 9, "an anonymous function in a class body is a method"
+
+let fact = def (n: int) -> int:
+    return 1 if n <= 1 else n * fact(n - 1)
+
+assert fact(5) == 120
+
+def pick(k: int) -> (int) -> int:
+    return match k:
+        case 1:
+            def (x: int) -> int:
+                return x + 1
+        case _:
+            def (x: int) -> int:
+                return x - 1
+
+assert pick(1)(1) == 2 and pick(2)(1) == 0, "each branch defines its own function"
+
+table: dict[str, () -> str] = {}
+table["k"] = def () -> str:
+    return "k"
+
+assert table["k"]() == "k"
+
+def closures() -> list[int]:
+    fns: list[() -> int] = []
+    for i in [1, 2, 3]:
+        let f = def () -> int:
+            return i
+        fns.append(f)
+    return [fn() for fn in fns]
+
+assert closures() == [1, 2, 3], "each iteration's anonymous function sees its own target"
+
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class HasArea(Protocol):
+    def area(self) -> int: ...
+    def name(self) -> str: ...
+
+class Square:
+    def area(self) -> int:
+        return 4
+    name = def (self) -> str:
+        return "square"
+
+assert isinstance(Square(), HasArea), "a class has no member beyond the name it binds"
+assert not hasattr(Square, "__by_stmt_expr_0__")
+
+class Box[T]:
+    def __init__(self, v: T):
+        self.v = v
+    map = def [U](self, f: (T) -> U) -> Box[U]:
+        return Box(f(self.v))
+
+assert Box(1).map(str).v == "1", "a generic anonymous method names its class ahead of it"
+
+print("ok")
+"#;
+
 fn run(python: &Interpreter, program: &str) {
     let config = Config {
         min_version: python.version,
@@ -186,4 +287,12 @@ fn a_propagated_operand_written_over_several_lines_keeps_its_grouping() {
         return;
     };
     run(&python, PROPAGATE_MULTI_LINE);
+}
+
+#[test]
+fn an_anonymous_def_runs_in_every_position() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    run(&python, ANONYMOUS_FUNCTIONS);
 }

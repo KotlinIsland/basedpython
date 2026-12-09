@@ -1201,6 +1201,11 @@ impl<'db> DefinitionKind<'db> {
 
     pub fn category(&self, in_stub: bool, module: &ParsedModuleRef) -> DefinitionCategory {
         match self {
+            // basedpython: an anonymous `def` (`a = def (x: int):`) declares no name, and
+            // binds only the symbol its value is read off
+            DefinitionKind::Function(function) if function.node(module).is_anonymous => {
+                DefinitionCategory::Binding
+            }
             // Functions and classes always bind, and we consider them declarations.
             DefinitionKind::Function(_)
             | DefinitionKind::Class(_)

@@ -1417,6 +1417,11 @@ impl<'db> SymbolVisitor<'db> {
 
     fn visit_stmt_impl(&mut self, stmt: &'db ast::Stmt) {
         match stmt {
+            ast::Stmt::FunctionDef(func_def) if func_def.is_anonymous => {
+                // basedpython: like a lambda, an anonymous `def` is a value rather than a
+                // symbol, so neither it nor what its body declares has a place in the tree
+                self.visit_parameters(&func_def.parameters);
+            }
             ast::Stmt::FunctionDef(func_def) => {
                 if let Some(construct) = func_def.property_construct_range() {
                     self.property_construct = Some(construct);

@@ -221,11 +221,15 @@ impl<'db> Visitor<'db> for ExportFinder<'db> {
                 is_async: _,
                 is_trailing_lambda: _,
                 is_asserts_return: _,
+                is_anonymous,
             }) => {
                 if has_private_modifier(decorator_list) {
                     self.private.insert(&name.id);
                 }
-                self.possibly_add_export(&name.id, PossibleExportKind::Normal);
+                // an anonymous `def` binds no name to export
+                if !is_anonymous {
+                    self.possibly_add_export(&name.id, PossibleExportKind::Normal);
+                }
                 for decorator in decorator_list {
                     self.visit_decorator(decorator);
                 }

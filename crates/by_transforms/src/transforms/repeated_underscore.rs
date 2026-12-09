@@ -1084,15 +1084,14 @@ struct Lowerer<'a, 'src> {
 }
 
 impl Lowerer<'_, '_> {
-    fn lower(&self, params: &mut Parameters, function: Option<&str>) {
+    fn lower(&self, params: &mut Parameters, owner: Option<&str>) {
         let Some(decision) = self.pass.written.lowering(params) else {
             return;
         };
         let lowering = match decision {
             Ok(lowering) => lowering,
             Err(refusal) => {
-                let owner =
-                    function.map_or_else(|| "a lambda".to_owned(), |name| format!("`{name}`"));
+                let owner = owner.unwrap_or("a lambda");
                 self.errors.borrow_mut().push(format!(
                     "{} in {owner}: {}",
                     refusal.message(),
@@ -1185,8 +1184,8 @@ impl Lowerer<'_, '_> {
 impl Transformer for Lowerer<'_, '_> {
     fn visit_stmt(&self, stmt: &mut Stmt) {
         if let Stmt::FunctionDef(f) = stmt {
-            let name = f.name.id.to_string();
-            self.lower(&mut f.parameters, Some(&name));
+            let owner = super::describe_function(f);
+            self.lower(&mut f.parameters, Some(&owner));
         }
         walk_stmt(self, stmt);
     }

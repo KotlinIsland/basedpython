@@ -2276,10 +2276,13 @@ impl<'db> DefinitionInference<'db> {
     pub(crate) fn function_type(&self, definition: Definition<'db>) -> Option<FunctionType<'db>> {
         let ty = if let Some(undecorated) = self.undecorated_type() {
             undecorated
+        } else if let Some(declared) = self.inferred_declaration(definition).declared() {
+            declared.inner_type()?
         } else {
-            self.inferred_declaration(definition)
-                .declared()?
-                .inner_type()?
+            // an anonymous `def` declares no name, and only binds the function
+            self.types
+                .bindings(definition)
+                .find_map(|(def, ty)| (def == definition).then_some(ty))?
         };
 
         ty.as_function_literal()

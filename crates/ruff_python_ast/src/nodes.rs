@@ -142,6 +142,15 @@ impl crate::ExprStatement {
     pub fn is_trailing_lambda(&self) -> bool {
         self.trailing_lambda().is_some()
     }
+
+    /// basedpython: the anonymous `def` this statement expression wraps
+    /// (`a = def (x: int) -> int:`), whose value is the function itself
+    pub fn anonymous_function(&self) -> Option<&StmtFunctionDef> {
+        match &*self.stmt {
+            Stmt::FunctionDef(function) if function.is_anonymous => Some(function),
+            _ => None,
+        }
+    }
 }
 
 impl StmtClassDef {

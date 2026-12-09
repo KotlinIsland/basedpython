@@ -1774,6 +1774,7 @@ struct StmtFunctionDefFields<'a> {
     parameters: ComparableParameters<'a>,
     returns: Option<ComparableExpr<'a>>,
     is_asserts_return: bool,
+    is_anonymous: bool,
     raises: Option<ComparableExpr<'a>>,
     body: ComparableStmtSlice<'a>,
 }
@@ -1790,6 +1791,7 @@ fn stmt_function_def_fields(node: &ast::StmtFunctionDef) -> StmtFunctionDefField
         type_params,
         is_trailing_lambda: _,
         is_asserts_return,
+        is_anonymous,
         range: _,
         node_index: _,
     } = node;
@@ -1801,6 +1803,7 @@ fn stmt_function_def_fields(node: &ast::StmtFunctionDef) -> StmtFunctionDefField
         decorator_list: ComparableSlice::new(decorator_list),
         returns: returns.as_ref().map(Into::into),
         is_asserts_return: *is_asserts_return,
+        is_anonymous: *is_anonymous,
         raises: raises.as_ref().map(Into::into),
         type_params: type_params.as_deref().map(Into::into),
     }

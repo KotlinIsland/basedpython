@@ -4,15 +4,16 @@ use thin_vec::ThinVec;
 
 use ruff_python_ast::generated_names::GeneratedName;
 use ruff_python_ast::helpers::{
-    DeclarationMarker, DeclarationMarkerKind, MemberVisibility, declaration_annotation_type,
-    is_compound_statement, property_backing_name, written_annotation_type,
+    DeclarationMarker, DeclarationMarkerKind, MemberVisibility, StatementExpressionValue,
+    declaration_annotation_type, is_compound_statement, property_backing_name,
+    statement_expression_values, written_annotation_type,
 };
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::{
-    self as ast, AtomicNodeIndex, DecoratorList, ExceptHandler, Expr, ExprContext, IpyEscapeKind,
-    Operator, Pattern, PythonVersion, Stmt, Suite, Variance, WithItem,
+    self as ast, AnyNodeRef, AtomicNodeIndex, DecoratorList, ExceptHandler, Expr, ExprContext,
+    IpyEscapeKind, Operator, Pattern, PythonVersion, Stmt, Suite, Variance, WithItem,
 };
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -28,7 +29,7 @@ use crate::token_set::TokenSet;
 use crate::{Mode, ParseErrorType, UnsupportedSyntaxErrorKind};
 
 use super::Parenthesized;
-use super::expression::{ExpressionContext, starts_statement_expression};
+use super::expression::ExpressionContext;
 use super::pattern::AllowSequencePattern;
 
 /// Tokens that represent compound statements.
@@ -472,6 +473,7 @@ fn build_property_fn(
         returns: returns.map(Box::new),
         is_trailing_lambda: false,
         is_asserts_return: false,
+        is_anonymous: false,
         raises: None,
         range,
         node_index: AtomicNodeIndex::NONE,
@@ -649,6 +651,20 @@ impl<'src> Parser<'src> {
             TokenKind::If => Stmt::If(self.parse_if_statement()),
             TokenKind::For => Stmt::For(self.parse_for_statement(start)),
             TokenKind::While => Stmt::While(self.parse_while_statement()),
+            // basedpython: an anonymous `def` written as a statement of its own, which is
+            // how one is the value of a suite in a statement expression
+            TokenKind::Def | TokenKind::Async if self.at_anonymous_function() => {
+                let stmt = self.parse_single_simple_statement();
+                // its value is used only as the value of a statement expression's branch,
+                // which the statement holding that statement expression claims
+                if let Stmt::Expr(ast::StmtExpr { value, .. }) = &stmt
+                    && let Expr::Statement(statement) = &**value
+                    && statement.anonymous_function().is_some()
+                {
+                    self.unclaimed_anonymous_functions.push(statement.range);
+                }
+                stmt
+            }
             TokenKind::Def => {
                 Stmt::FunctionDef(self.parse_function_definition(DecoratorList::new(), start))
             }
@@ -2404,6 +2420,7 @@ impl<'src> Parser<'src> {
             body,
             is_trailing_lambda: false,
             is_asserts_return: false,
+            is_anonymous: false,
             node_index: AtomicNodeIndex::NONE,
         })
     }
@@ -2739,14 +2756,7 @@ impl<'src> Parser<'src> {
     /// value expression itself: a suite cannot be nested inside the branch of a
     /// choosing operator without being re-indented.
     fn validate_statement_expressions(&mut self, stmt: &mut Stmt) {
-        let tail = match &*stmt {
-            Stmt::Assign(assign) => Some(&*assign.value),
-            Stmt::AnnAssign(assign) => assign.value.as_deref(),
-            Stmt::AugAssign(assign) => Some(&*assign.value),
-            Stmt::Return(ret) => ret.value.as_deref(),
-            Stmt::Expr(expr) => Some(&*expr.value),
-            _ => None,
-        };
+        let tail = AnyNodeRef::from(&*stmt).statement_value();
 
         let mut allowed = Vec::new();
         if let Some(tail) = tail {
@@ -2758,6 +2768,14 @@ impl<'src> Parser<'src> {
         let mut found = Vec::new();
         collect_statement_expressions(stmt, &mut found);
         let mut discarded = Vec::new();
+        for (_, statement) in &found {
+            for value in statement_expression_values(&statement.stmt) {
+                if let StatementExpressionValue::Tail(_, Expr::Statement(value)) = value {
+                    self.unclaimed_anonymous_functions
+                        .retain(|range| *range != value.range);
+                }
+            }
+        }
         for statement in found {
             let expr_ref: &Expr = statement.0;
             let in_tail = allowed.iter().any(|a| std::ptr::eq(*a, expr_ref));
@@ -2792,6 +2810,9 @@ impl<'src> Parser<'src> {
             }
         }
 
+        // a dropped suite claims nothing, and the error it reports stands for what is in it
+        self.unclaimed_anonymous_functions
+            .retain(|range| !discarded.iter().any(|suite| suite.contains_range(*range)));
         discard_statement_expressions(stmt, &discarded);
     }
 
@@ -3162,9 +3183,8 @@ impl<'src> Parser<'src> {
 
         // basedpython: a statement expression may supply the returned value, and
         // its keyword does not otherwise start an expression
-        let at_value = self.at_expr()
-            || (self.options.is_basedpython
-                && starts_statement_expression(self.current_token_kind()));
+        let at_value =
+            self.at_expr() || (self.options.is_basedpython && self.at_statement_expression());
 
         // test_err return_stmt_invalid_expr
         // return *
@@ -3860,6 +3880,12 @@ impl<'src> Parser<'src> {
             // when the call has no value to bind
             TokenKind::Break => (Stmt::Break(self.parse_break_statement()), false),
             TokenKind::Continue => (Stmt::Continue(self.parse_continue_statement()), false),
+            // an anonymous function's value is the function, whose suite is its body
+            TokenKind::Def | TokenKind::Async => {
+                let function = self.parse_anonymous_function();
+                let consumed_suite = !function.body.is_empty();
+                (Stmt::FunctionDef(function), consumed_suite)
+            }
             // `parse_primary_expression_impl` only enters here at one of the tokens above;
             // `match` is the only one that can turn out not to start a statement expression
             _ => return None,
@@ -4419,7 +4445,9 @@ impl<'src> Parser<'src> {
         );
 
         let value = if self.eat(TokenKind::Equal) {
-            if self.at_expr() {
+            // basedpython: a statement expression may supply the value, as for a plain
+            // assignment, and its keyword does not otherwise start an expression
+            if self.at_expr() || (self.options.is_basedpython && self.at_statement_expression()) {
                 // test_err ann_assign_stmt_invalid_value
                 // x: Any = *a and b
                 // x: Any = x := 1
@@ -5311,12 +5339,98 @@ impl<'src> Parser<'src> {
         decorator_list: DecoratorList,
         start: TextSize,
     ) -> ast::StmtFunctionDef {
+        self.parse_function_definition_impl(decorator_list, start, false)
+    }
+
+    /// basedpython: whether the parser is at an anonymous `def` (`def (x: int) -> int:`), the
+    /// `def` keyword, or `async def`, followed by the parameter or type-parameter list a named
+    /// function would follow with its name
+    ///
+    /// gated on basedpython mode rather than reported: `def (): ...` is how a `.py` file is
+    /// missing a function's name, and upstream recovers from it as a function definition
+    fn at_anonymous_function(&mut self) -> bool {
+        if !self.options.is_basedpython {
+            return false;
+        }
+        let after_def = match self.current_token_kind() {
+            TokenKind::Def => self.peek(),
+            TokenKind::Async if self.peek() == TokenKind::Def => self.peek2().1,
+            _ => return false,
+        };
+        matches!(after_def, TokenKind::Lpar | TokenKind::Lsqb)
+    }
+
+    /// basedpython: parses an anonymous `def` written where a value is expected,
+    /// the function a [statement expression](ast::ExprStatement) stands for:
+    ///
+    /// ```text
+    /// let a = def (x: int) -> int:
+    ///     print(x)
+    ///     return x
+    /// ```
+    ///
+    /// the `async` keyword, when present, has not been consumed yet
+    ///
+    /// # Panics
+    ///
+    /// if the parser isn't positioned at a `def` token or an `async` token
+    /// followed by `def`
+    fn parse_anonymous_function(&mut self) -> ast::StmtFunctionDef {
+        let start = self.node_start();
+        let is_async = self.eat(TokenKind::Async);
+        let mut function = self.parse_function_definition_impl(DecoratorList::new(), start, true);
+        function.is_async = is_async;
+        function
+    }
+
+    fn parse_function_definition_impl(
+        &mut self,
+        decorator_list: DecoratorList,
+        start: TextSize,
+        is_anonymous: bool,
+    ) -> ast::StmtFunctionDef {
+        let def_range = self.current_token_range();
         self.bump(TokenKind::Def);
 
         // test_err function_def_missing_identifier
         // def (): ...
         // def () -> int: ...
-        let name = self.parse_identifier();
+        let name = if is_anonymous {
+            // a function written as a value is not given a name: the statement it is the
+            // value of names it, so a name written here is reported and skipped
+            if self.at(TokenKind::Identifier) {
+                self.add_error(
+                    ParseErrorType::OtherError(
+                        "a `def` written as a value has no name; bind it with an assignment"
+                            .to_string(),
+                    ),
+                    self.current_token_range(),
+                );
+                self.bump(TokenKind::Identifier);
+            }
+            ast::Identifier {
+                id: Name::empty(),
+                range: TextRange::empty(def_range.end()),
+                node_index: AtomicNodeIndex::NONE,
+            }
+        } else if self.options.is_basedpython
+            && !decorator_list.is_empty()
+            && matches!(self.current_token_kind(), TokenKind::Lpar | TokenKind::Lsqb)
+        {
+            // a decorator is applied to what a name is bound to, and an anonymous `def`
+            // binds none
+            self.add_error(
+                ParseErrorType::OtherError("a decorated `def` needs a name".to_string()),
+                TextRange::empty(def_range.end()),
+            );
+            ast::Identifier {
+                id: Name::empty(),
+                range: TextRange::empty(def_range.end()),
+                node_index: AtomicNodeIndex::NONE,
+            }
+        } else {
+            self.parse_identifier()
+        };
 
         // test_err function_def_unclosed_type_param_list
         // def foo[T1, *T2(a, b):
@@ -5470,6 +5584,17 @@ impl<'src> Parser<'src> {
                 self.current_token_range(),
             );
             self.parse_body(Clause::FunctionDef)
+        } else if is_anonymous {
+            // a bodyless declaration names the function it declares, which an
+            // anonymous one cannot
+            self.add_error(
+                ParseErrorType::ExpectedToken {
+                    found: self.current_token_kind(),
+                    expected: TokenKind::Colon,
+                },
+                self.current_token_range(),
+            );
+            Suite::new()
         } else {
             self.error_if_not_basedpython(
                 "function declarations without a body are not valid in .py files".to_string(),
@@ -5489,6 +5614,7 @@ impl<'src> Parser<'src> {
             raises,
             is_trailing_lambda: false,
             is_asserts_return,
+            is_anonymous,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
         }
@@ -5603,6 +5729,7 @@ impl<'src> Parser<'src> {
             }))),
             is_trailing_lambda: false,
             is_asserts_return: false,
+            is_anonymous: false,
             raises: None,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
@@ -6641,6 +6768,7 @@ impl<'src> Parser<'src> {
             raises: None,
             is_trailing_lambda: true,
             is_asserts_return: false,
+            is_anonymous: false,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
         }
@@ -7700,6 +7828,7 @@ impl<'src> Parser<'src> {
                     is_async: false,
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                     raises: None,
                     decorator_list: decorators,
                     name: ast::Identifier {

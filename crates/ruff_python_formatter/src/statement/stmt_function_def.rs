@@ -131,6 +131,7 @@ fn format_function_header(f: &mut PyFormatter, item: &StmtFunctionDef) -> Format
         body: _,
         is_trailing_lambda: _,
         is_asserts_return,
+        is_anonymous: _,
     } = item;
 
     let comments = f.context().comments().clone();

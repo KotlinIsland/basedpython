@@ -54,6 +54,19 @@ def escapes(rows: list[int | None]) -> int:
         three = row if row else break
         total += one + two + three
     return total
+
+
+# a block indented by two spaces is re-indented with the statement around it,
+# and a comment after the last statement of a branch stays in that branch
+def two_spaces(c: bool) -> int:
+  a = if c:
+    1  # first
+  # before else
+  else:
+    2
+    # still in else
+  # after the if
+  return a
 ```
 
 ## Output
@@ -108,4 +121,17 @@ def escapes(rows: list[int | None]) -> int:
         three  = row if row else break
         total += one + two + three
     return total
+
+
+# a block indented by two spaces is re-indented with the statement around it,
+# and a comment after the last statement of a branch stays in that branch
+def two_spaces(c: bool) -> int:
+    a = if c:
+        1  # first
+    # before else
+    else:
+        2
+        # still in else
+    # after the if
+    return a
 ```

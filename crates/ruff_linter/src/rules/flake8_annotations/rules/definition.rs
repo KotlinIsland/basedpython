@@ -652,6 +652,7 @@ pub(crate) fn definition(
         body,
         is_trailing_lambda: _,
         is_asserts_return: _,
+        is_anonymous: _,
     } = function;
 
     let is_method = definition.is_method();

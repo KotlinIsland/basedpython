@@ -209,6 +209,7 @@ syntax inside a function body
 - [destructuring with `if let`](if-let.md)
 - [starred wildcards in class patterns](class-pattern-star.md) — `case A(x, *_, y)`
 - [statement expressions](statement-expressions.md)
+- [anonymous functions](anonymous-functions.md) — `let f = def (x: int) -> int:`
 - [trailing lambda blocks](trailing-lambdas.md)
 - [unpack syntax](unpack-syntax.md)
 - [mutable default arguments](mutable-defaults.md)

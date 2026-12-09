@@ -100,6 +100,9 @@ pub(crate) struct Parser<'src> {
     /// basedpython: depth of nested class bodies currently being parsed.
     /// Used to recognise `init(...)` as a method shorthand only inside a class.
     class_body_depth: u32,
+    /// basedpython: the anonymous `def`s written as statements of their own (`def (x):`)
+    /// whose value no statement expression has yet claimed as a branch's value
+    unclaimed_anonymous_functions: Vec<TextRange>,
     /// basedpython: how many function bodies enclose the statement being parsed,
     /// counting only those not re-entered by a class body since. a visibility
     /// keyword on a declaration in one is written on a local
@@ -203,6 +206,7 @@ impl<'src> Parser<'src> {
             recursion_depth: 0,
             current_token_id: TokenId::default(),
             class_body_depth: 0,
+            unclaimed_anonymous_functions: Vec::new(),
             function_body_depth: 0,
             generated_names: GeneratedNames::default(),
             pending_members: Vec::new(),
@@ -226,6 +230,17 @@ impl<'src> Parser<'src> {
             }
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
         });
+
+        // basedpython: an anonymous `def` is a value, and one nothing uses is a function
+        // whose name was left out
+        for range in std::mem::take(&mut self.unclaimed_anonymous_functions) {
+            self.add_error(
+                ParseErrorType::OtherError(
+                    "a `def` needs a name unless its value is used".to_string(),
+                ),
+                range,
+            );
+        }
 
         self.finish(syntax)
     }
@@ -462,6 +477,19 @@ impl<'src> Parser<'src> {
     /// Returns the next two token kinds without consuming it.
     fn peek2(&mut self) -> (TokenKind, TokenKind) {
         self.tokens.peek2()
+    }
+
+    /// basedpython: whether the current token starts a
+    /// [statement expression](ast::ExprStatement)
+    fn at_statement_expression(&mut self) -> bool {
+        expression::starts_statement_expression(self.current_token_kind(), self.peek())
+    }
+
+    /// basedpython: whether the next token starts a
+    /// [statement expression](ast::ExprStatement)
+    fn peek_starts_statement_expression(&mut self) -> bool {
+        let (next, after) = self.peek2();
+        expression::starts_statement_expression(next, after)
     }
 
     /// Returns the kind and range of the `n`th non-trivia token ahead of the current one

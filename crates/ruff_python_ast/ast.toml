@@ -85,6 +85,7 @@ doc = """See also [FunctionDef](https://docs.python.org/3/library/ast.html#ast.F
 and [AsyncFunctionDef](https://docs.python.org/3/library/ast.html#ast.AsyncFunctionDef).
 
 This type differs from the original Python AST, as it collapses the synchronous and asynchronous variants into a single type."""
+attrs = ["expect(clippy::struct_excessive_bools)"]
 fields = [
   { name = "is_async", type = "bool" },
   { name = "decorator_list", type = "ThinVec<Decorator>" },
@@ -110,6 +111,17 @@ appended as its last argument""" },
 holds the asserted expression — a name, or `not` applied to a name — which
 names the place the caller narrows once the call returns. Lowered to `None`,
 which is what such a function returns""" },
+  { name = "is_anonymous", type = "bool", doc = """basedpython: when true, this function is an anonymous `def` written where
+a value is expected, and is always wrapped in an [`ExprStatement`](crate::ExprStatement):
+
+```by
+let a = def (x: int) -> int:
+    print(x)
+    return x
+```
+
+`name` is empty, with a zero-width range just after the `def` keyword, and
+`decorator_list` is empty. the value of the expression is the function itself""" },
 ]
 
 [Stmt.nodes.StmtClassDef]

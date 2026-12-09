@@ -56,6 +56,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             ClassDef(
@@ -145,6 +146,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             FunctionDef(
@@ -225,6 +227,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             FunctionDef(
@@ -317,6 +320,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             ClassDef(
@@ -674,6 +678,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             FunctionDef(
@@ -743,6 +748,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             FunctionDef(
@@ -809,6 +815,7 @@ Module(
                     ],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
         ],

@@ -207,6 +207,7 @@ features = [
     { "destructuring with if let" = "features/if-let.md" },
     { "starred wildcards in class patterns" = "features/class-pattern-star.md" },
     { "statement expressions" = "features/statement-expressions.md" },
+    { "anonymous functions" = "features/anonymous-functions.md" },
     { "trailing lambda blocks" = "features/trailing-lambdas.md" },
     { "unpack syntax" = "features/unpack-syntax.md" },
     { "mutable default arguments" = "features/mutable-defaults.md" },

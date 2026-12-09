@@ -12579,6 +12579,15 @@ impl<'db> CallableDescription<'db> {
         }
 
         match callable_type {
+            // an anonymous `def` has no name to describe it by, as a lambda has none
+            Type::FunctionLiteral(function) if function.written_name(db).is_none() => None,
+            Type::BoundMethod(bound_method)
+                if bound_method
+                    .function(db)
+                    .is_some_and(|function| function.written_name(db).is_none()) =>
+            {
+                None
+            }
             Type::FunctionLiteral(function) => Some(CallableDescription {
                 kind: Some(if function.name(db) == "__new__" {
                     "constructor"

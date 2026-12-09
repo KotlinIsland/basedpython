@@ -1890,9 +1890,13 @@ pub fn word_token_ranges(source: &str, range: TextRange) -> impl Iterator<Item =
 /// unbound (`B023`) has to draw the line in the same place, which is why the
 /// predicate lives here rather than in either of them.
 ///
-/// Decided from the line the function's name sits on: a written header begins
-/// with the keyword, whatever decorators precede it on their own lines.
+/// An anonymous `def` (`a = def (x: int):`) is always written. Any other function
+/// is decided from the line its name sits on: a written header begins with the
+/// keyword, whatever decorators precede it on their own lines.
 pub fn has_written_def_header(source: &str, function: &ast::StmtFunctionDef) -> bool {
+    if function.is_anonymous {
+        return true;
+    }
     let name_start = usize::from(function.name.range().start());
     let Some(before) = source.get(..name_start) else {
         return false;

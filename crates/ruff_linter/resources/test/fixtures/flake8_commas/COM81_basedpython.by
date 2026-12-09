@@ -1,0 +1,19 @@
+# an anonymous `def`'s parameter list is a parameter list, as a named one's is
+
+# COM812
+missing = def (
+    x: int,
+    y: int
+) -> int:
+    return x + y
+
+# COM819
+single = def (x: int,) -> int:
+    return x
+
+# okay
+fine = def (
+    x: int,
+    y: int,
+) -> int:
+    return x + y

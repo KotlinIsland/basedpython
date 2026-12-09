@@ -1964,8 +1964,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         // basedpython: a trailing lambda block produces no tail values — its
         // value is the call it stands for, which the type checker reads off the
         // block's own inference — so it needs no synthetic place to collect them
+        //
+        // likewise an anonymous `def`, whose value is the function it defines
         if statement.is_trailing_lambda() {
             self.visit_stmt(&statement.stmt);
+            return;
+        }
+        if let Some(function) = statement.anonymous_function() {
+            self.visit_stmt(&statement.stmt);
+            // nothing reads the function's symbol once the statement expression has, so
+            // it is unbound again, as the lowering deletes its temporary: in a class
+            // body it is not a member
+            let symbol = self.add_symbol(anonymous_function_symbol(function));
+            self.delete_binding(symbol.into());
             return;
         }
 
@@ -1986,6 +1997,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         self.current_statement_expressions.pop();
         self.record_place_use(place, expr);
+        self.delete_binding(place);
     }
 
     fn record_place_definition(&mut self, place_id: ScopedPlaceId, expr: &'ast ast::Expr) {
@@ -5730,6 +5742,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     is_async: _,
                     is_trailing_lambda,
                     is_asserts_return: _,
+                    is_anonymous: _,
                     range: _,
                     node_index: _,
                 } = function_def;
@@ -5888,7 +5901,15 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 // The symbol for the function name itself has to be evaluated
                 // at the end to match the runtime evaluation of parameter defaults
                 // and return-type annotations.
-                let symbol = self.add_symbol(name.id.clone());
+                //
+                // basedpython: an anonymous `def` (`a = def (x: int) -> int:`) has no name
+                // to bind. its value is read off this definition, so it binds a mangled,
+                // per-function symbol that name resolution cannot reach
+                let symbol = self.add_symbol(if function_def.is_anonymous {
+                    anonymous_function_symbol(function_def)
+                } else {
+                    name.id.clone()
+                });
 
                 // Record a use of the function name in the scope that it is defined in, so that it
                 // can be used to find previously defined functions with the same name. This is
@@ -9143,4 +9164,10 @@ fn is_fluid_specialization_candidate(expr: &ast::Expr) -> bool {
         ),
         _ => false,
     }
+}
+
+/// basedpython: the symbol an anonymous `def` (`a = def (x: int) -> int:`) binds. it has
+/// no name to bind, and `<` cannot appear in an identifier, so no name resolves to it
+fn anonymous_function_symbol(function: &ast::StmtFunctionDef) -> Name {
+    Name::new(format!("<def:{}>", function.range.start().to_u32()))
 }

@@ -524,6 +524,12 @@ impl DefinitionState {
             Self::InClass(type_params_state)
             | Self::InFunction(type_params_state)
             | Self::InTypeAlias(type_params_state) => type_params_state,
+            // basedpython: an anonymous `def` is a value (`a = def (x: int = 1):`), so its
+            // keyword can follow other tokens on the line
+            Self::NotInDefinition if token_kind == TokenKind::Def => {
+                *self = Self::InFunction(TypeParamsState::default());
+                return;
+            }
             Self::NotInDefinition => return,
         };
         match token_kind {

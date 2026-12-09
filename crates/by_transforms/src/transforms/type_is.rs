@@ -143,12 +143,12 @@ impl ReturnGuards<'_> {
         };
         // nothing narrows to everything but a type, so there is no annotation to lower it to
         if !function.is_asserts_return && negated_narrowing_predicate(returns).is_some() {
+            let of = super::describe_function(function);
             self.errors.push(format!(
-                "`{}` of `{}` cannot be lowered: a narrowing predicate cannot be negated, \
+                "`{}` of {of} cannot be lowered: a narrowing predicate cannot be negated, \
                  since `TypeIs` cannot narrow to everything but a type. write the predicate \
                  as `is` and negate the call where it is used",
                 &self.src[returns.range()],
-                function.name,
             ));
             return;
         }

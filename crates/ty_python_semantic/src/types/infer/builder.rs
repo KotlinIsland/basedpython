@@ -211,7 +211,7 @@ use crate::types::{
     SentinelInstance, Signature, SpecialFormType, SubclassOfType, Type, TypeAliasType,
     TypeAndQualifiers, TypeContext, TypeFormType, TypeQualifiers, TypeVarBoundOrConstraints,
     TypeVarKind, TypeVarVariance, TypedDictType, TypingModule, UnionAccumulator, UnionBuilder,
-    UnionType, UnionTypeInstance, any_over_type, binding_type,
+    UnionType, UnionTypeInstance, any_over_type, binding_type, creation::binding_type_in,
     extract_fixed_length_iterable_element_types, infer_complete_scope_types, infer_scope_types,
     is_discarded_dict_key_assignment, report_iteration_over_character, todo_type,
 };
@@ -12088,6 +12088,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .unwrap_or_else(Type::unknown);
         }
 
+        // basedpython: an anonymous `def` is the function it defines, bound under
+        // a symbol no name reaches
+        if let Some(function) = statement.anonymous_function() {
+            let definition = self.index.expect_single_definition(self.db(), function);
+            self.infer_statement(&statement.stmt);
+            return binding_type_in(self.db(), env, definition);
+        }
+
         // a value position is read by whatever the statement expression stands in,
         // so the checks that ask whether a suite discards what it evaluates have to
         // know about them before the suite is walked
@@ -14536,7 +14544,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         {
             self.record_runtime_read(RuntimeReadSite::Reified {
                 call: call_expression.node_index().load(),
-                generic: ReifiedGeneric::Function(function.name(self.db()).clone()),
+                // an anonymous `def` is named by the callee it is called through
+                generic: ReifiedGeneric::Function(function.written_name(self.db()).map_or_else(
+                    || {
+                        Name::new(
+                            &source_text(self.db(), self.file())[call_expression.func.range()],
+                        )
+                    },
+                    Clone::clone,
+                )),
             });
         }
 
@@ -19624,14 +19640,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let context = context.finish();
         let _ = scope;
 
-        assert!(
-            declarations.is_empty(),
-            "speculative `TypeInferenceBuilder` should only be used for expression inference"
-        );
-        assert!(
-            deferred.is_empty(),
-            "speculative `TypeInferenceBuilder` should only be used for expression inference"
-        );
+        // basedpython: a statement expression puts a statement inside the expression being
+        // speculated on, so the declarations it makes are handed back here, as an expression
+        // region hands them back (see `claim_expression_definitions`)
+        self.declarations.extend(declarations.into_vec());
+        self.deferred.extend(deferred);
 
         self.extend_expression_types(expressions.freeze().iter().copied());
         self.comparison_truthiness.extend(comparison_truthiness);

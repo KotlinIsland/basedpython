@@ -209,6 +209,14 @@ mod tests {
         Path::new("E25.py")
     )]
     #[test_case(Rule::MissingWhitespaceAroundParameterEquals, Path::new("E25.py"))]
+    #[test_case(
+        Rule::UnexpectedSpacesAroundArgumentOrParameterEquals,
+        Path::new("E25_basedpython.by")
+    )]
+    #[test_case(
+        Rule::MissingWhitespaceAroundParameterEquals,
+        Path::new("E25_basedpython.by")
+    )]
     fn logical(rule_code: Rule, path: &Path) -> Result<()> {
         let snapshot = format!("{}_{}", rule_code.name(), path.to_string_lossy());
         let diagnostics = test_path(

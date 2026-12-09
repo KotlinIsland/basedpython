@@ -1,0 +1,13 @@
+# an anonymous `def` holds its parameter defaults to the rules a named one does
+
+# E252
+missing = def (x: int=1) -> int:
+    return x
+
+# E251
+spaced = def (x = 1) -> int:
+    return x
+
+# okay
+fine = def (x: int = 1, y=2) -> int:
+    return x + y

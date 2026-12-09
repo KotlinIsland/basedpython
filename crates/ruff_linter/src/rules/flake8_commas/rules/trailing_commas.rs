@@ -424,16 +424,18 @@ fn update_context(
 ) -> Context {
     let new_context = match token.ty {
         TokenType::OpeningBracket => match (prev.ty, prev_prev.ty) {
-            (TokenType::Named, TokenType::Def) => Context::new(ContextType::FunctionParameters),
+            // basedpython: an anonymous `def` (`a = def (x: int,):`) has no name
+            (TokenType::Named, TokenType::Def) | (TokenType::Def, _) => {
+                Context::new(ContextType::FunctionParameters)
+            }
             (TokenType::Named | TokenType::ClosingBracket, _) => {
                 Context::new(ContextType::CallArguments)
             }
             _ => Context::new(ContextType::Tuple),
         },
         TokenType::OpeningSquareBracket => match (prev.ty, prev_prev.ty) {
-            (TokenType::Named, TokenType::Def | TokenType::Class | TokenType::Type) => {
-                Context::new(ContextType::TypeParameters)
-            }
+            (TokenType::Named, TokenType::Def | TokenType::Class | TokenType::Type)
+            | (TokenType::Def, _) => Context::new(ContextType::TypeParameters),
             (TokenType::ClosingBracket | TokenType::Named | TokenType::String, _) => {
                 Context::new(ContextType::Subscript)
             }

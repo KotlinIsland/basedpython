@@ -1587,12 +1587,16 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 if added_dunder_class_scope {
                     self.semantic.pop_scope(); // `__class__` cell closure scope
                 }
-                self.add_binding(
-                    name,
-                    stmt.identifier(),
-                    BindingKind::FunctionDefinition(scope_id),
-                    BindingFlags::empty(),
-                );
+                // basedpython: an anonymous `def` binds no name: its value is the
+                // statement expression it is written as
+                if !function_def.is_anonymous {
+                    self.add_binding(
+                        name,
+                        stmt.identifier(),
+                        BindingKind::FunctionDefinition(scope_id),
+                        BindingFlags::empty(),
+                    );
+                }
             }
             Stmt::ClassDef(
                 class_def @ ast::StmtClassDef {

@@ -760,6 +760,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if is_synthesized_from_another_construct(function) {
             return;
         }
+        // an anonymous `def` names nothing for a signature to declare, so the parser
+        // requires its body and has reported one that is missing
+        if function.is_anonymous {
+            return;
+        }
         if self.bodyless_def_declares_a_signature(function) {
             return;
         }
@@ -976,7 +981,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     pub(super) fn infer_function_definition(
         &mut self,
-        function: &ast::StmtFunctionDef,
+        function: &'ast ast::StmtFunctionDef,
         definition: Definition<'db>,
     ) {
         let ast::StmtFunctionDef {
@@ -992,6 +997,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             decorator_list,
             is_trailing_lambda,
             is_asserts_return: _,
+            is_anonymous: _,
         } = function;
 
         let db = self.db();
@@ -1476,11 +1482,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             });
         }
 
-        self.add_declaration_with_binding(
-            function.into(),
-            definition,
-            &DeclaredAndInferredType::are_the_same_type(inferred_ty),
-        );
+        // an anonymous `def` declares no name: it only binds the symbol its value is read off
+        if function.is_anonymous {
+            self.add_binding(function.into(), definition)
+                .insert(self, inferred_ty);
+        } else {
+            self.add_declaration_with_binding(
+                function.into(),
+                definition,
+                &DeclaredAndInferredType::are_the_same_type(inferred_ty),
+            );
+        }
 
         if function_decorators.contains(FunctionDecorators::OVERLOAD) {
             for stmt in &function.body {

@@ -911,18 +911,21 @@ fn materialize_fragments(
                 }
             }
             Fragment::Src(span) => {
-                // a zero-width insertion at this span's end is normally deferred
-                // to the *next* `Src` span (which re-emits it at its start), so
-                // two adjacent passthroughs don't both emit it. but when no
-                // adjacent `Src` follows (the next fragment is literal text, or
-                // this is the last fragment) there is nothing to defer it to, so
-                // this span must emit it — otherwise a wrap whose closing token
-                // sits at the span boundary (a reified `[1]` → `list[int]([1])`)
-                // loses that token
-                let include_end = !matches!(
-                    frags.get(i + 1),
-                    Some(Fragment::Src(next)) if next.start() == span.end()
-                );
+                // a zero-width insertion at this span's end is deferred to a `Src`
+                // span of this template that starts there (which emits it at its
+                // start), so two passthroughs meeting at that point don't both emit
+                // it. the two need not be adjacent: a statement expression's
+                // anonymous `def` is moved in front of the statement it was the
+                // value of, so its `def` starts where the statement's prefix, emitted
+                // after it, ends. when no span starts there (the next fragment is
+                // literal text, or this is the last fragment) there is nothing to
+                // defer it to, so this span must emit it — otherwise a wrap whose
+                // closing token sits at the span boundary (a reified `[1]` →
+                // `list[int]([1])`) loses that token
+                let include_end = !frags.iter().enumerate().any(|(j, fragment)| {
+                    j != i
+                        && matches!(fragment, Fragment::Src(other) if other.start() == span.end())
+                });
                 apply_within(
                     out,
                     source,

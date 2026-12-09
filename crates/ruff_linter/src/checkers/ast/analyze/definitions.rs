@@ -128,6 +128,15 @@ pub(crate) fn definitions(checker: &mut Checker) {
         .resolve(exports.as_deref())
         .iter()
     {
+        // basedpython: an anonymous `def` is a value, as a lambda is, with no name to
+        // document or annotate a declaration of
+        if definition
+            .as_function_def()
+            .is_some_and(|function| function.is_anonymous)
+        {
+            continue;
+        }
+
         let docstring = docstrings::extraction::extract_docstring(definition);
 
         // flake8-annotations

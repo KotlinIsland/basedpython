@@ -174,7 +174,9 @@ impl<'src> ReifiedClass<'src> {
                 .collect();
             match body_prologue(self.source, method.function, &bindings) {
                 Some(anchored) => self.prologues.extend(anchored),
-                None => self.unanchored.push(method.function.name.id.to_string()),
+                None => self
+                    .unanchored
+                    .push(super::describe_function(method.function)),
             }
         }
 
@@ -277,7 +279,7 @@ impl TypeAwarePass for ReifiedClassPass<'_> {
         }
         if let Some(name) = inner.unanchored.first() {
             ctx.errors.push(format!(
-                "`{name}` has a body nothing in the source anchors, so a type-argument \
+                "{name} has a body nothing in the source anchors, so a type-argument \
                  binding has nowhere to go"
             ));
             return;

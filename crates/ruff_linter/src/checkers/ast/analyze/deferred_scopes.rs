@@ -251,7 +251,11 @@ pub(crate) fn deferred_scopes(checker: &Checker) {
             }
         }
 
-        if scope.kind.is_function() {
+        // basedpython: an anonymous `def` is a value, as a lambda is, and these rules
+        // judge a method declared in a class
+        if let ScopeKind::Function(function) = scope.kind
+            && !function.is_anonymous
+        {
             if checker.is_rule_enabled(Rule::MethodWithoutParameters) {
                 pylint::rules::method_without_parameters(checker, scope);
             }

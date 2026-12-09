@@ -89,7 +89,8 @@ pub(crate) enum Guard {
     Required {
         name: String,
         marker: String,
-        function: String,
+        /// the function's name, which an anonymous `def` does not have
+        function: Option<String>,
         /// the name the builtin `TypeError` is written under
         type_error: String,
     },
@@ -120,8 +121,11 @@ impl PrologueStatement for Guard {
                 function,
                 type_error,
             } => {
+                let callee = function
+                    .as_ref()
+                    .map_or_else(String::new, |function| format!("{function}() "));
                 frags.push(Fragment::Lit(format!(
-                    "if {name} is {marker}:\n{base}    raise {type_error}(\"{function}() missing required argument: '{name}'\")"
+                    "if {name} is {marker}:\n{base}    raise {type_error}(\"{callee}missing required argument: '{name}'\")"
                 )));
             }
             Guard::Rebind { parameter } => {
@@ -377,7 +381,7 @@ pub(crate) fn parameter_guards(
                     name: crate::python_parameter_name(params, &pw.parameter, written_names)
                         .to_string(),
                     marker,
-                    function: f.name.id.to_string(),
+                    function: (!f.is_anonymous).then(|| f.name.id.to_string()),
                     type_error: written_names.builtin("TypeError"),
                 });
             }
@@ -518,7 +522,7 @@ impl MutableDefaults<'_> {
             // nothing in the body came from the source, so there is nowhere to
             // put the guard. say so rather than splice it at a synthesized
             // node's offset, which lands inside the signature
-            None => self.unanchored.push(f.name.to_string()),
+            None => self.unanchored.push(super::describe_function(f)),
         }
     }
 }
@@ -607,7 +611,7 @@ impl TypeAwarePass for MutableDefaultsPass<'_> {
             // statement goes in it. refuse rather than splice one into the
             // signature
             ctx.errors.push(format!(
-                "`{name}` has a body nothing in the source anchors, so a parameter guard has nowhere to go"
+                "{name} has a body nothing in the source anchors, so a parameter guard has nowhere to go"
             ));
             return;
         }

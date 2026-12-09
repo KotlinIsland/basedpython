@@ -98,4 +98,36 @@ mod tests {
         );
         Ok(())
     }
+
+    /// an anonymous `def` is a value, as a lambda is: it has no name, so no rule about a
+    /// function's name, docstring or definition applies to it. every rule runs over a file of
+    /// them that is otherwise clean
+    #[test]
+    fn no_rule_holds_an_anonymous_def_to_a_name() -> Result<()> {
+        // as for the type tests above
+        let unsatisfiable = [
+            Rule::ImplicitNamespacePackage,
+            Rule::MissingCopyrightNotice,
+            Rule::MissingDocstringReturnsSection,
+            Rule::IncorrectBlankLineBeforeClassDocstring,
+        ];
+        let rules = Rule::iter().filter(|rule| {
+            !rule.is_removed()
+                && rule.category() != Category::Testing
+                && !unsatisfiable.contains(rule)
+        });
+        let diagnostics = test_path(
+            Path::new("basedpython/anonymous_defs.by"),
+            &settings::LinterSettings {
+                preview: PreviewMode::Enabled,
+                ..settings::LinterSettings::for_rules(rules)
+            },
+        )?;
+        assert!(
+            diagnostics.is_empty(),
+            "a rule reported on a file of anonymous functions:\n{}",
+            print_messages(&diagnostics)
+        );
+        Ok(())
+    }
 }

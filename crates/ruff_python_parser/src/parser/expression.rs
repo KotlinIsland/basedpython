@@ -121,18 +121,23 @@ const END_SEQUENCE_SET: TokenSet = END_EXPR_SET.remove(TokenKind::Comma);
 /// [statement expression](ast::ExprStatement).
 ///
 /// `match` is a soft keyword and is covered by the soft-keyword checks that
-/// accompany every use of this predicate.
-pub(super) const fn starts_statement_expression(kind: TokenKind) -> bool {
+/// accompany every use of this predicate. `next` is the token after `kind`, which
+/// tells an anonymous `async def` from `async for` and `async with`
+pub(super) const fn starts_statement_expression(kind: TokenKind, next: TokenKind) -> bool {
     matches!(
-        kind,
-        TokenKind::If
-            | TokenKind::For
-            | TokenKind::While
-            | TokenKind::Try
-            | TokenKind::Raise
-            | TokenKind::Return
-            | TokenKind::Break
-            | TokenKind::Continue
+        (kind, next),
+        (
+            TokenKind::If
+                | TokenKind::For
+                | TokenKind::While
+                | TokenKind::Try
+                | TokenKind::Raise
+                | TokenKind::Return
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Def,
+            _
+        ) | (TokenKind::Async, TokenKind::Def)
     )
 }
 
@@ -796,7 +801,7 @@ impl<'src> Parser<'src> {
                 && self.options.mode != Mode::Ipython
                 && !(EXPR_SET.contains(self.peek())
                     || self.peek().is_soft_keyword()
-                    || starts_statement_expression(self.peek()))
+                    || self.peek_starts_statement_expression())
             {
                 if OperatorPrecedence::Or <= left_precedence {
                     break;
@@ -1403,7 +1408,11 @@ impl<'src> Parser<'src> {
             | TokenKind::Break
             | TokenKind::Continue
             | TokenKind::Match
-                if self.options.is_basedpython =>
+            | TokenKind::Def
+            | TokenKind::Async
+                if self.options.is_basedpython
+                    && (self.current_token_kind() != TokenKind::Async
+                        || self.peek() == TokenKind::Def) =>
             {
                 match self.parse_statement_expression(context) {
                     Some(expr) => Expr::Statement(expr),
@@ -2649,7 +2658,7 @@ impl<'src> Parser<'src> {
                 TokenKind::DoubleQuestion
                     if !(EXPR_SET.contains(self.peek())
                         || self.peek().is_soft_keyword()
-                        || starts_statement_expression(self.peek())) =>
+                        || self.peek_starts_statement_expression()) =>
                 {
                     2
                 }
@@ -5467,9 +5476,8 @@ impl<'src> Parser<'src> {
         // statement, so `validate_statement_expressions` rejects it — parse it
         // anyway so that is the diagnostic the user sees, rather than a cascade
         // from `yield` having been left without a value
-        let at_value = self.at_expr()
-            || (self.options.is_basedpython
-                && starts_statement_expression(self.current_token_kind()));
+        let at_value =
+            self.at_expr() || (self.options.is_basedpython && self.at_statement_expression());
 
         let value = at_value.then(|| {
             let parsed_expr = self.parse_expression_list(ExpressionContext::starred_bitwise_or());

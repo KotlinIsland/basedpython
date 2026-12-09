@@ -302,7 +302,14 @@ impl<'a, 'ast> UniqueLoopBindings<'a, 'ast> {
     fn decorate(&mut self, function: &StmtFunctionDef, names: &[String]) -> bool {
         let name_start = function.name.range().start();
         let indent = line_indent(self.source, name_start);
-        let anchor = line_start(self.source, name_start) + TextSize::of(indent);
+        // an anonymous `def` is a value, so its header does not begin its line: the
+        // decorator goes in front of its keyword, which is where the lowering of the
+        // statement expression it is starts the `def` it writes
+        let anchor = if function.is_anonymous {
+            function.range().start()
+        } else {
+            line_start(self.source, name_start) + TextSize::of(indent)
+        };
         // a function the parser synthesized — a trailing-lambda block, a
         // property accessor — has no header in the source to decorate, and the
         // pass that owns the construct re-emits the whole statement anyway. for
@@ -678,6 +685,30 @@ mod tests {
                             if value is _MISSING:
                                 value = i
                             return value
+            "},
+        );
+    }
+
+    /// an anonymous `def` is a value, so its header does not begin its line: its decorator goes
+    /// above the `def` the statement expression it is lowers to
+    #[test]
+    fn an_anonymous_def_in_a_loop_binds_the_iteration() {
+        check_beside_runtime(
+            indoc! {"
+                def build():
+                    for i in items:
+                        let f = def () -> int:
+                            return i
+            "},
+            indoc! {"
+                from typing import Final
+                from _by_runtime import _by_loop_bind
+                def build():
+                    for i in items:
+                        @_by_loop_bind(i=i)
+                        def __by_stmt_expr_0__() -> int:
+                            return i
+                        f: Final = __by_stmt_expr_0__
             "},
         );
     }

@@ -325,6 +325,7 @@ fn synthesize_annotation_reader(
         returns: None,
         raises: None,
         is_asserts_return: false,
+        is_anonymous: false,
         body: thin_vec::thin_vec![Stmt::Return(ast::StmtReturn {
             node_index: ruff_python_ast::AtomicNodeIndex::NONE,
             range,
@@ -608,6 +609,7 @@ fn synthesize_generator(node: &ast::ExprGenerator, name: &str) -> ast::StmtFunct
         returns: None,
         raises: None,
         is_asserts_return: false,
+        is_anonymous: false,
         body: thin_vec::thin_vec![body],
         is_trailing_lambda: false,
     }
@@ -630,6 +632,7 @@ fn synthesize(lambda: &ast::ExprLambda, name: &str) -> ast::StmtFunctionDef {
         returns: None,
         raises: None,
         is_asserts_return: false,
+        is_anonymous: false,
         body: thin_vec::thin_vec![Stmt::Return(ast::StmtReturn {
             node_index: ruff_python_ast::AtomicNodeIndex::NONE,
             range: lambda.range,

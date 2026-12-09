@@ -617,8 +617,27 @@ impl<'a> AnyNodeRef<'a> {
         )
     }
 
+    /// basedpython: the expression that is the whole value of a simple statement, the one
+    /// position where a statement expression with a suite may stand (`a = if c:`)
+    pub fn statement_value(self) -> Option<&'a ast::Expr> {
+        match self {
+            AnyNodeRef::StmtAssign(ast::StmtAssign { value, .. })
+            | AnyNodeRef::StmtAugAssign(ast::StmtAugAssign { value, .. })
+            | AnyNodeRef::StmtExpr(ast::StmtExpr { value, .. }) => Some(value),
+            AnyNodeRef::StmtAnnAssign(ast::StmtAnnAssign { value, .. })
+            | AnyNodeRef::StmtReturn(ast::StmtReturn { value, .. }) => value.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The last child of the last branch, if the node has multiple branches.
     pub fn last_child_in_body(&self) -> Option<AnyNodeRef<'a>> {
+        // basedpython: a statement whose value is a statement expression ends in that
+        // expression's suite
+        if let Some(ast::Expr::Statement(statement)) = self.statement_value() {
+            return AnyNodeRef::from(&*statement.stmt).last_child_in_body();
+        }
+
         let body =
             match self {
                 AnyNodeRef::StmtFunctionDef(ast::StmtFunctionDef { body, .. })

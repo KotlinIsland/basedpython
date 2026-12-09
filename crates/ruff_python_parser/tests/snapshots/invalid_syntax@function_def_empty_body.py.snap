@@ -36,6 +36,7 @@ Module(
                     body: [],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             FunctionDef(
@@ -73,6 +74,7 @@ Module(
                     body: [],
                     is_trailing_lambda: false,
                     is_asserts_return: false,
+                    is_anonymous: false,
                 },
             ),
             Assign(

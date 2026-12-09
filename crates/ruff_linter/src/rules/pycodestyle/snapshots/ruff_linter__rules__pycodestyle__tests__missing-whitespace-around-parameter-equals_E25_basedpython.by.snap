@@ -1,0 +1,34 @@
+---
+source: crates/ruff_linter/src/rules/pycodestyle/mod.rs
+---
+E252 [*] Missing whitespace around parameter equals
+ --> E25_basedpython.by:4:22
+  |
+3 | # E252
+4 | missing = def (x: int=1) -> int:
+  |                      ^
+5 |     return x
+  |
+help: Add missing whitespace
+  |
+3 | # E252
+  - missing = def (x: int=1) -> int:
+4 + missing = def (x: int =1) -> int:
+5 |     return x
+  |
+
+E252 [*] Missing whitespace around parameter equals
+ --> E25_basedpython.by:4:22
+  |
+3 | # E252
+4 | missing = def (x: int=1) -> int:
+  |                      ^
+5 |     return x
+  |
+help: Add missing whitespace
+  |
+3 | # E252
+  - missing = def (x: int=1) -> int:
+4 + missing = def (x: int= 1) -> int:
+5 |     return x
+  |

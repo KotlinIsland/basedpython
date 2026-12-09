@@ -1,0 +1,36 @@
+---
+source: crates/ruff_linter/src/rules/flake8_commas/mod.rs
+---
+COM812 [*] Trailing comma missing
+ --> COM81_basedpython.by:6:11
+  |
+4 | missing = def (
+5 |     x: int,
+6 |     y: int
+  |           ^
+7 | ) -> int:
+8 |     return x + y
+  |
+help: Add trailing comma
+  |
+5 |     x: int,
+  -     y: int
+6 +     y: int,
+7 | ) -> int:
+  |
+
+COM819 [*] Trailing comma prohibited
+  --> COM81_basedpython.by:11:21
+   |
+10 | # COM819
+11 | single = def (x: int,) -> int:
+   |                     ^
+12 |     return x
+   |
+help: Remove trailing comma
+   |
+10 | # COM819
+   - single = def (x: int,) -> int:
+11 + single = def (x: int) -> int:
+12 |     return x
+   |

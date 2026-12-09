@@ -49,6 +49,11 @@ pub(crate) fn statement(stmt: &Stmt, checker: &mut Checker) {
                 pylint::rules::nonlocal_and_global(checker, nonlocal);
             }
         }
+        // basedpython: an anonymous `def` (`a = def (x: int) -> int:`) is a value, as a
+        // lambda is, and the rules that read a definition do not read it: what they judge
+        // is a declared name, its header and its decorators, none of which it has. the
+        // statements of its body are linted as any other
+        Stmt::FunctionDef(function_def) if function_def.is_anonymous => {}
         Stmt::FunctionDef(
             function_def @ ast::StmtFunctionDef {
                 is_async,
@@ -61,6 +66,7 @@ pub(crate) fn statement(stmt: &Stmt, checker: &mut Checker) {
                 type_params: _,
                 is_trailing_lambda: _,
                 is_asserts_return: _,
+                is_anonymous: _,
                 range: _,
                 node_index: _,
             },

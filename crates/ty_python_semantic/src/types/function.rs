@@ -3332,6 +3332,13 @@ impl<'db> FunctionType<'db> {
         self.literal(db).name(db)
     }
 
+    /// the name to describe the function by, which an anonymous `def` (`a = def (x: int):`)
+    /// does not have: like a lambda, it is described without one
+    pub(crate) fn written_name(self, db: &'db dyn Db) -> Option<&'db ast::name::Name> {
+        let name = self.name(db);
+        (!name.is_empty()).then_some(name)
+    }
+
     pub(crate) fn known(self, db: &'db dyn Db) -> Option<KnownFunction> {
         self.literal(db).known(db)
     }

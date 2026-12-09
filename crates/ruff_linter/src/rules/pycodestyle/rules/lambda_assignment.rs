@@ -255,6 +255,7 @@ fn function(
                 type_params: None,
                 is_trailing_lambda: false,
                 is_asserts_return: false,
+                is_anonymous: false,
                 range: TextRange::default(),
                 node_index: ruff_python_ast::AtomicNodeIndex::NONE,
             });
@@ -274,6 +275,7 @@ fn function(
         type_params: None,
         is_trailing_lambda: false,
         is_asserts_return: false,
+        is_anonymous: false,
         range: TextRange::default(),
         node_index: ruff_python_ast::AtomicNodeIndex::NONE,
     });

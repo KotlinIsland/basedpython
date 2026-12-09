@@ -2,9 +2,11 @@ use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::helpers::{
     EXTENSION_DEF_MARKER, PROTOCOL_CLASS_MARKER, UseSiteVariance, use_site_variance_marker,
 };
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr};
 use ruff_python_ast::{
     CastKind, Expr, InterpolatedStringElement, IpyEscapeKind, ModModule, Number, Operator, Pattern,
-    Stmt, TypeParam, UnaryOp, is_destructure_binder,
+    Stmt, StmtFunctionDef, TypeParam, UnaryOp, is_destructure_binder,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -879,6 +881,219 @@ fn basedpython_asserts_return_rejected_in_py() {
         "expected a BasedPythonOnly error for `{source}`, got {:?}",
         parsed.errors()
     );
+}
+
+/// the anonymous functions `parsed` holds, in source order, with the statement expression
+/// each is the value of
+fn anonymous_functions(parsed: &Parsed<ModModule>) -> Vec<(TextRange, StmtFunctionDef)> {
+    struct Finder(Vec<(TextRange, StmtFunctionDef)>);
+    impl Visitor<'_> for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Statement(statement) = expr
+                && let Some(function) = statement.anonymous_function()
+            {
+                self.0.push((statement.range, function.clone()));
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut finder = Finder(Vec::new());
+    walk_body(&mut finder, &parsed.syntax().body);
+    finder.0
+}
+
+#[test]
+fn basedpython_anonymous_def_is_the_value_of_a_statement_expression() {
+    for (source, is_async, is_generic) in [
+        (
+            "a = def (x: int) -> int:\n    print(x)\n    return x\n",
+            false,
+            false,
+        ),
+        ("let a = def (x: int) -> int:\n    return x\n", false, false),
+        ("a: object = def () -> None:\n    pass\n", false, false),
+        ("a = def (x: int) -> int: return x\n", false, false),
+        ("a = async def () -> None:\n    pass\n", true, false),
+        ("a = def [T](x: T) -> T:\n    return x\n", false, true),
+        (
+            "def f():\n    return def () -> int:\n        return 1\n",
+            false,
+            false,
+        ),
+        (
+            "table = {}\ntable[0] = def () -> int:\n    return 0\n",
+            false,
+            false,
+        ),
+        // `def (` cannot start a named function, so on a line of its own it is an
+        // anonymous one, which is how one is the value of a branch
+        (
+            "a = if c:\n    def (x: int) -> int:\n        return x\nelse:\n    None\n",
+            false,
+            false,
+        ),
+        (
+            "a = if c:\n    async def () -> None:\n        pass\nelse:\n    None\n",
+            true,
+            false,
+        ),
+    ] {
+        let parsed = parse_basedpython_module(source);
+        let [(statement, function)] =
+            anonymous_functions(&parsed)
+                .try_into()
+                .unwrap_or_else(|found: Vec<_>| {
+                    panic!("expected one anonymous function in {source:?}, got {found:?}")
+                });
+        assert_eq!(function.is_async, is_async, "{source:?}");
+        assert_eq!(function.type_params.is_some(), is_generic, "{source:?}");
+        assert!(function.decorator_list.is_empty(), "{source:?}");
+        assert!(!function.body.is_empty(), "{source:?}");
+        assert_eq!(function.range, statement, "{source:?}");
+        // the name is empty, just after the `def` keyword
+        let def_end = TextSize::try_from(
+            source[usize::from(function.range.start())..]
+                .find("def")
+                .unwrap()
+                + "def".len(),
+        )
+        .unwrap()
+            + function.range.start();
+        assert_eq!(function.name.range, TextRange::empty(def_end), "{source:?}");
+        assert!(function.name.is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn basedpython_anonymous_def_ends_its_statement() {
+    // the suite eats the statement's newline, so the next line is a statement of its own
+    // rather than a continuation of the value
+    let parsed =
+        parse_basedpython_module("a = def () -> int:\n    return 1\nif True:\n    pass\n(b) = 1\n");
+    assert_eq!(parsed.syntax().body.len(), 3);
+}
+
+#[test]
+fn basedpython_anonymous_def_needs_a_body() {
+    let parsed = parse_basedpython_module_with_errors("a = def (x: int) -> int\nb = 1\n");
+    assert!(
+        parsed.errors().iter().any(|error| matches!(
+            error.error,
+            ParseErrorType::ExpectedToken {
+                expected: TokenKind::Colon,
+                ..
+            }
+        )),
+        "{:?}",
+        parsed.errors()
+    );
+    assert_eq!(parsed.syntax().body.len(), 2);
+}
+
+#[test]
+fn basedpython_anonymous_def_suite_must_be_the_whole_value() {
+    for source in [
+        "print(def () -> int:\n    return 1\n)\n",
+        "a = 1 + def () -> int:\n    return 1\n",
+        "a = 1; b = def () -> int:\n    return 1\n",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert!(!parsed.errors().is_empty(), "{source:?}");
+        assert!(anonymous_functions(&parsed).is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn basedpython_def_written_as_a_value_has_no_name() {
+    let parsed =
+        parse_basedpython_module_with_errors("a = def f(x: int) -> int:\n    return x\nb = 1\n");
+    assert!(
+        parsed.errors().iter().any(|error| matches!(
+            &error.error,
+            ParseErrorType::OtherError(message) if message.contains("has no name")
+        )),
+        "{:?}",
+        parsed.errors()
+    );
+    assert_eq!(parsed.errors().len(), 1, "{:?}", parsed.errors());
+    let [(_, function)] = anonymous_functions(&parsed)
+        .try_into()
+        .unwrap_or_else(|found: Vec<_>| panic!("expected one anonymous function, got {found:?}"));
+    assert!(function.name.is_empty());
+    assert_eq!(parsed.syntax().body.len(), 2);
+}
+
+#[test]
+fn anonymous_def_is_not_python() {
+    // in a `.py` file `def` never starts an expression, and `def (): ...` is a function
+    // definition that is missing its name, as upstream recovers it
+    let source = "a = def () -> int:\n    return 1\ndef (): ...\n";
+    let parsed = crate::Parser::new(source, ParseOptions::from(Mode::Module))
+        .parse()
+        .try_into_module()
+        .expect("recovers to a module");
+    assert!(!parsed.errors().is_empty());
+    assert!(anonymous_functions(&parsed).is_empty());
+    assert!(parsed.syntax().body.iter().any(|stmt| matches!(
+        stmt,
+        Stmt::FunctionDef(function) if !function.is_anonymous
+    )));
+}
+
+#[test]
+fn anonymous_async_def_is_not_python() {
+    // nor does `async`: `x = async def` and `async def ():` recover as they do upstream, and
+    // `async for` and `async with` are untouched
+    let source = "x = async def () -> int:\n    return 1\nasync def (): ...\n";
+    let parsed = crate::Parser::new(source, ParseOptions::from(Mode::Module))
+        .parse()
+        .try_into_module()
+        .expect("recovers to a module");
+    assert!(!parsed.errors().is_empty());
+    assert!(anonymous_functions(&parsed).is_empty());
+}
+
+#[test]
+fn basedpython_async_statements_are_not_anonymous_functions() {
+    let parsed = parse_basedpython_module(
+        "async def f(xs):\n    async for x in xs:\n        pass\n    async with xs:\n        pass\n",
+    );
+    assert!(anonymous_functions(&parsed).is_empty());
+}
+
+#[test]
+fn basedpython_anonymous_def_whose_value_is_unused() {
+    // an anonymous `def` is a value, so one written as a statement that is not the value of a
+    // statement expression's branch is a function whose name was left out
+    let parsed = parse_basedpython_module_with_errors(
+        "class C:\n    def (self) -> int:\n        return 1\n\ndef f(k: bool):\n    if k:\n        def (y: int) -> int:\n            return y\n    a = if k:\n        def (y: int) -> int:\n            return y\n    else:\n        None\n    return a\n",
+    );
+    let unused: Vec<_> = parsed
+        .errors()
+        .iter()
+        .filter(|error| matches!(
+            &error.error,
+            ParseErrorType::OtherError(message) if message == "a `def` needs a name unless its value is used"
+        ))
+        .map(|error| error.location.start().to_u32())
+        .collect();
+    assert_eq!(unused, [13, 84], "{:?}", parsed.errors());
+    assert_eq!(parsed.errors().len(), 2, "{:?}", parsed.errors());
+}
+
+#[test]
+fn basedpython_decorated_def_needs_a_name() {
+    let parsed =
+        parse_basedpython_module_with_errors("@staticmethod\ndef (x: int) -> int:\n    return x\n");
+    assert!(
+        parsed.errors().iter().any(|error| matches!(
+            &error.error,
+            ParseErrorType::OtherError(message) if message == "a decorated `def` needs a name"
+        )),
+        "{:?}",
+        parsed.errors()
+    );
+    assert_eq!(parsed.errors().len(), 1, "{:?}", parsed.errors());
 }
 
 #[test]

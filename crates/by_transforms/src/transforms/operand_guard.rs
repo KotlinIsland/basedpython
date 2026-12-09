@@ -173,9 +173,9 @@ impl TypeAwarePass for OperandGuardPass<'_> {
                     // a native build hands the operands the test fails to this definition, so
                     // a test with nowhere to go is an error rather than one dropped
                     None => ctx.errors.push(format!(
-                        "`{}` has a body nothing in the source anchors, so the test of its \
+                        "{} has a body nothing in the source anchors, so the test of its \
                          operand has nowhere to go",
-                        function.name
+                        super::describe_function(function)
                     )),
                 }
             }

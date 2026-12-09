@@ -109,6 +109,34 @@ class P:
         );
     }
 
+    /// basedpython: an anonymous `def` is a value, as a lambda is, so the outline lists the
+    /// name it is assigned to and nothing for the function or what its body declares
+    #[test]
+    fn basedpython_anonymous_def_symbols() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "\
+let greet = def (name: str) -> str:
+    def inner() -> str:
+        return name
+    return inner()
+
+class Shape:
+    area = def (self) -> int:
+        return 1
+<CURSOR>",
+            )
+            .build();
+
+        let symbols = test.document_symbols();
+        let outline: Vec<&str> = symbols
+            .lines()
+            .filter_map(|line| line.strip_prefix("info: "))
+            .collect();
+        assert_eq!(outline, ["Variable greet", "Class Shape", "Field area"]);
+    }
+
     /// basedpython: the attributes a method assigns on its first parameter are members of the
     /// class only when that parameter is the receiver, which a `static def`'s is not; a
     /// classmethod's receiver is the class, so what it assigns is a class attribute

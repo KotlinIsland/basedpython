@@ -107,3 +107,12 @@ pub(crate) mod unpack;
 pub(crate) mod use_site_variance;
 pub(crate) mod visibility_rename;
 pub(crate) mod walrus_scope;
+
+/// how an error names a function: by its name, or as the anonymous `def` it is
+fn describe_function(function: &ruff_python_ast::StmtFunctionDef) -> String {
+    if function.is_anonymous {
+        "an anonymous `def`".to_owned()
+    } else {
+        format!("`{}`", function.name)
+    }
+}

@@ -8,6 +8,7 @@ use itertools::Itertools;
 use ruff_macros::{ViolationMetadata, derive_message_formats};
 use ruff_notebook::CellOffsets;
 use ruff_python_ast::PySourceType;
+use ruff_python_ast::token::Token;
 use ruff_python_ast::token::TokenIterWithContext;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::token::Tokens;
@@ -475,15 +476,8 @@ impl Iterator for LinePreprocessor<'_> {
                         TokenKind::Class => LogicalLineKind::Class,
                         TokenKind::Comment => LogicalLineKind::Comment,
                         TokenKind::At => LogicalLineKind::Decorator,
-                        TokenKind::Def => LogicalLineKind::Function,
-                        // Lookahead to distinguish `async def` from `async with`.
-                        TokenKind::Async
-                            if self
-                                .tokens
-                                .peek()
-                                .is_some_and(|token| token.kind() == TokenKind::Def) =>
-                        {
-                            LogicalLineKind::Function
+                        TokenKind::Def | TokenKind::Async => {
+                            function_line_kind(kind, self.tokens.clone())
                         }
                         TokenKind::Import => LogicalLineKind::Import,
                         TokenKind::From => LogicalLineKind::FromImport,
@@ -1120,5 +1114,19 @@ impl LogicalLineKind {
             self,
             LogicalLineKind::Class | LogicalLineKind::Function | LogicalLineKind::Decorator
         )
+    }
+}
+
+/// The kind of a logical line that starts with `def` or `async`, looking ahead to tell
+/// `async def` from `async with`, and a definition from a basedpython anonymous `def`
+/// (`def (x: int) -> int:`), a value written on a line of its own, which has no name
+fn function_line_kind(first: TokenKind, rest: TokenIterWithContext) -> LogicalLineKind {
+    let mut rest = rest.map(Token::kind);
+    if first == TokenKind::Async && rest.next() != Some(TokenKind::Def) {
+        return LogicalLineKind::Other;
+    }
+    match rest.next() {
+        Some(TokenKind::Lpar | TokenKind::Lsqb) => LogicalLineKind::Other,
+        _ => LogicalLineKind::Function,
     }
 }

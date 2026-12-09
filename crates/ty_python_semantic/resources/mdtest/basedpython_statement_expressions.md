@@ -473,6 +473,24 @@ reveal_type(e)  # revealed: (1, 1)
 reveal_type(y)  # revealed: 1
 ```
 
+## a statement expression assigned to a subscript may declare a name
+
+A subscript assignment hands its value to `__setitem__` as an argument, and the argument is read
+tentatively while the call is matched against the method's signature. What the suite declares is
+still declared in the scope around it.
+
+```by
+def f(c: bool):
+    table = {}
+    table["k"] = if c:
+        def h() -> int:
+            return 1
+        h
+    else:
+        None
+    reveal_type(table)  # revealed: dict[str, (def h() -> int) | None]
+```
+
 ## a nested compound statement in tail position supplies the branch's value
 
 ```by

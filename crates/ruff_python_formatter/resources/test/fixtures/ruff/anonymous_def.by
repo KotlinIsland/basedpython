@@ -1,0 +1,41 @@
+let a = def (x: int) -> int:
+    # keep this comment
+    return x
+let  spaced  =  def(x : int)->int :
+    return x
+let double = def (x: int) -> int: return x * 2
+let ident = def [T](x: T) -> T:
+    return x
+let fetch = async def () -> None:
+    pass
+
+
+def make_adder(n: int) -> (int) -> int:
+    return def (x: int) -> int:
+        return x + n
+
+
+def pick(k: int):
+    return match k:
+        case 1:
+            def (x: int) -> int:
+                return x
+        case _:
+            def (x: str) -> str:
+                return x
+
+
+class C:
+    area = def (self) -> int:
+        return 1
+
+
+# a block indented by two spaces is re-indented with the statement around it,
+# and a comment after the last statement of the body stays in the body
+def two_spaces():
+  b = def () -> int:
+    x = 1
+    return x
+    # still in the body
+  # after the def
+  return b

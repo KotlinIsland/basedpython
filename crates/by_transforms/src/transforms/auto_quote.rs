@@ -50,7 +50,7 @@
 //! there only the type arguments holding a reference are quoted
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{AnyParameterRef, Expr, ExprName, Stmt, TypeParams};
+use ruff_python_ast::{AnyNodeRef, AnyParameterRef, Expr, ExprName, Stmt, TypeParams};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
@@ -123,6 +123,11 @@ impl Walk<'_> {
     }
 
     fn stmt(&mut self, stmt: &Stmt, scope: Scope) {
+        // a statement expression's suite runs in the scope of the statement it is the
+        // value of (`a = if c:`, `m = def (self) -> A:`)
+        if let Some(Expr::Statement(statement)) = AnyNodeRef::from(stmt).statement_value() {
+            self.stmt(&statement.stmt, scope);
+        }
         match stmt {
             Stmt::ClassDef(class) => self.block(&class.body, Scope::Class),
             Stmt::FunctionDef(function) => {
@@ -465,6 +470,26 @@ mod tests {
             min_version: PythonVersion::PY311,
             ..Config::test_default()
         }
+    }
+
+    /// a statement expression's suite runs in the scope of the statement it is the value of
+    #[test]
+    fn a_forward_reference_in_a_statement_expression_is_quoted() {
+        let out = transpile(
+            indoc! {"
+                class A:
+                    m = def (self) -> A:
+                        return self
+            "},
+            &py311(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(indoc! {r#"
+                    def __by_stmt_expr_0__(self) -> "A":
+            "#}),
+            "got:\n{out}"
+        );
     }
 
     /// before 3.12 a forward reference quoted in an f-string's replacement field takes the

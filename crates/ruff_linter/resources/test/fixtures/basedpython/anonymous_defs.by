@@ -1,0 +1,41 @@
+"""Anonymous functions, which no rule may hold to the name they do not have."""
+
+double = def (x: int) -> int:
+    return x * 2
+
+
+async_double = async def (x: int) -> int:
+    return x * 2
+
+
+identity = def [T](x: T) -> T:
+    return x
+
+
+inline = def (x: int) -> int: return x
+
+
+def make_adder(n: int) -> object:
+    """Make a function that adds `n`."""
+    return def (x: int) -> int:
+        return x + n
+
+
+def pick(n: int) -> object:
+    """Pick a function by the sign of `n`."""
+    chosen = if n > 0:
+        def (x: int) -> int:
+            return x + 1
+    else:
+        def (x: int) -> int:
+            return x - 1
+    return chosen
+
+
+class Shape:
+    """A shape."""
+
+    size: int = 3
+
+    area = def (self) -> int:
+        return self.size * self.size

@@ -121,17 +121,17 @@ impl<'src> ReifiedGeneric<'src> {
                 .is_some_and(|tp| tp.type_params.iter().any(|p| p.default().is_some()));
             if !self.supports_native_generics {
                 self.forwarding_too_old
-                    .push((function.name.id.to_string(), "3.12"));
+                    .push((super::describe_function(function), "3.12"));
                 return;
             }
             if has_default && !self.supports_param_defaults {
                 self.forwarding_too_old
-                    .push((function.name.id.to_string(), "3.13"));
+                    .push((super::describe_function(function), "3.13"));
                 return;
             }
         }
         if !self.supports_native_generics {
-            self.below_312.push(function.name.id.to_string());
+            self.below_312.push(super::describe_function(function));
             return;
         }
         // any default in the list makes the native header 3.13-only syntax,
@@ -142,7 +142,8 @@ impl<'src> ReifiedGeneric<'src> {
                 .as_deref()
                 .is_some_and(|tp| tp.type_params.iter().any(|p| p.default().is_some()))
         {
-            self.defaulted_below_313.push(function.name.id.to_string());
+            self.defaulted_below_313
+                .push(super::describe_function(function));
             return;
         }
         if has_classmethod_binding(function) {
@@ -319,7 +320,7 @@ impl TypeAwarePass for ReifiedGenericPass<'_> {
         ctx.text_edits.extend(injector.edits);
         if let Some(name) = inner.below_312.first() {
             ctx.errors.push(format!(
-                "reified generic function `{name}` requires python 3.12 or newer: \
+                "{name} has reified type parameters, so it requires python 3.12 or newer: \
                  reification reuses pep 695 closure cells, which need native \
                  type-parameter syntax in the generated python"
             ));
@@ -327,7 +328,7 @@ impl TypeAwarePass for ReifiedGenericPass<'_> {
         }
         if let Some(name) = inner.defaulted_below_313.first() {
             ctx.errors.push(format!(
-                "reified generic function `{name}` has a type-parameter default, \
+                "{name} has reified type parameters and a type-parameter default, \
                  which requires python 3.13 or newer: reification keeps the native \
                  pep 695 parameter list in the generated python, and pep 696 \
                  defaults are not valid syntax before 3.13"
@@ -336,7 +337,7 @@ impl TypeAwarePass for ReifiedGenericPass<'_> {
         }
         if let Some((name, version)) = inner.forwarding_too_old.first() {
             ctx.errors.push(format!(
-                "generic function `{name}` forwards its type parameters into a specialization, \
+                "{name} forwards its type parameters into a specialization, \
                  which requires python {version} or newer: it takes its type arguments as a \
                  reified function does, through the native pep 695 parameter list"
             ));
