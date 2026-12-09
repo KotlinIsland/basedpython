@@ -2931,9 +2931,13 @@ class FixtureFunctionMarker:
     def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
 
 @overload
-def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., name: str | None = None, autouse: bool = False
+) -> FixtureFunctionDefinition: ...
 @overload
-def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+def fixture(
+    function: None = ..., *, scope: str = ..., name: str | None = None, autouse: bool = False
+) -> FixtureFunctionMarker: ...
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
@@ -2982,6 +2986,41 @@ def test_it(number, renamed, yielded, from_conftest, untyped, missing) -> None: 
     reveal_type(from_conftest)  # revealed: bytes
     reveal_type(untyped)  # revealed: object
     reveal_type(missing)  # revealed: missing@test_it
+```
+
+The fixture's type reaches past the body: an attribute assigned from a parameter pytest fills holds
+that fixture's type wherever it is read, as in the usual autouse setup fixture and in a test of a
+generic class:
+
+`test_attributes.py`:
+
+```py
+from typing import Generic, TypeVar
+
+import pytest
+
+M = TypeVar("M")
+
+class Database: ...
+
+@pytest.fixture
+def db() -> Database:
+    return Database()
+
+class TestAttributes:
+    @pytest.fixture(autouse=True)
+    def setup(self, db):
+        self.db = db
+
+    def test_reads(self) -> None:
+        reveal_type(self.db)  # revealed: Database
+
+class TestGeneric(Generic[M]):
+    def test_assigns(self, db) -> None:
+        self.seen = db
+
+    def test_reads(self) -> None:
+        reveal_type(self.seen)  # revealed: Database
 ```
 
 ## A fixture's own parameters take fixture types

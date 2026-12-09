@@ -2965,6 +2965,8 @@ mod closure;
 mod collection;
 mod completion;
 mod config;
+#[cfg(test)]
+mod cycles;
 mod failures;
 mod fixture_values;
 mod fixtures;

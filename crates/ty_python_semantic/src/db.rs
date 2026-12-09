@@ -120,9 +120,12 @@ pub(crate) mod tests {
     use anyhow::Context;
     use ty_python_core::platform::PythonPlatform;
 
-    use crate::{ProgramEnvironment, TypeCheckingPreset, check_file_unwrap, default_lint_registry};
+    use crate::{
+        FxIndexSet, ProgramEnvironment, TypeCheckingPreset, check_file_unwrap,
+        default_lint_registry,
+    };
     use ruff_db::Db as SourceDb;
-    use ruff_db::files::Files;
+    use ruff_db::files::{Files, system_path_to_file};
     use ruff_db::system::{
         DbWithTestSystem, DbWithWritableSystem as _, System, SystemPath, SystemPathBuf, TestSystem,
     };
@@ -148,6 +151,10 @@ pub(crate) mod tests {
         experimental_settings: ExperimentalSettings,
         open_files: rustc_hash::FxHashSet<File>,
         program_settings: ProgramSettings,
+        /// the files of the project, when the test names them: those written under the src roots
+        /// as the database is built. set once, before any query runs, so it is not a salsa input,
+        /// and a file written afterwards is not one of them
+        project_files: Option<Box<[File]>>,
     }
 
     impl TestDb {
@@ -181,6 +188,7 @@ pub(crate) mod tests {
                 },
                 open_files: rustc_hash::FxHashSet::default(),
                 program_settings,
+                project_files: None,
             }
         }
 
@@ -298,6 +306,10 @@ pub(crate) mod tests {
             default_lint_registry()
         }
 
+        fn project_files(&self) -> Option<&[File]> {
+            self.project_files.as_deref()
+        }
+
         fn analysis_settings(&self, _file: File) -> &AnalysisSettings {
             &self.analysis_settings
         }
@@ -343,6 +355,8 @@ pub(crate) mod tests {
         /// Whether module resolution should include packages from the synthetic virtual environment.
         third_party_packages: bool,
         rule_selection: Option<RuleSelection>,
+        /// whether the files written under the src roots are the project's files
+        project_files: bool,
     }
 
     impl<'a> TestDbBuilder<'a> {
@@ -355,6 +369,7 @@ pub(crate) mod tests {
                 site_packages: vec![],
                 third_party_packages: false,
                 rule_selection: None,
+                project_files: false,
             }
         }
 
@@ -408,6 +423,13 @@ pub(crate) mod tests {
             self
         }
 
+        /// makes the files written under the src roots the project's files, which pytest's
+        /// collection walks
+        pub(crate) fn with_project_files(mut self) -> Self {
+            self.project_files = true;
+            self
+        }
+
         pub(crate) fn build(self) -> anyhow::Result<TestDb> {
             let mut db = TestDb::new();
 
@@ -429,8 +451,31 @@ pub(crate) mod tests {
                     .create_directory_all(site_packages)?;
             }
 
+            let project_paths: Vec<&str> = if self.project_files {
+                self.files
+                    .iter()
+                    .map(|(path, _)| *path)
+                    .filter(|path| {
+                        self.src_roots
+                            .iter()
+                            .any(|root| SystemPath::new(path).starts_with(root))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             db.write_files(self.files)
                 .context("Failed to write test files")?;
+
+            if self.project_files {
+                let files: FxIndexSet<File> = project_paths
+                    .into_iter()
+                    .map(|path| system_path_to_file(&db, path))
+                    .collect::<Result<_, _>>()
+                    .context("Failed to read the project's files")?;
+                db.project_files = Some(files.into_iter().collect());
+            }
 
             let mut search_path_settings = if self.third_party_packages {
                 SearchPathSettings {
