@@ -243,7 +243,7 @@ pub(crate) fn settings_member<'db>(
     .ignore_possibly_undefined()?
     // the module assigns one deployment's value; what the setting *is* is the
     // type of that value, not the value
-    .promote(db, env);
+    .promote_numbers_in(db, env, module);
 
     describes_the_setting(db, env, member).then_some(member)
 }

@@ -901,9 +901,10 @@ pub(crate) fn call_parameter_types<'db>(
     let env = &model.program_environment();
 
     let db = model.db();
-    let arguments = CallArguments::from_arguments_typed(&call.arguments, |splatted_value| {
-        crate::HasType::inferred_type(splatted_value, model)
-    });
+    let arguments =
+        CallArguments::from_arguments_typed(model.file(), &call.arguments, |splatted_value| {
+            crate::HasType::inferred_type(splatted_value, model)
+        });
     let constraints = ConstraintSetBuilder::new();
     // a conversion site's binding *does* carry an argument error — the checker
     // suppresses its diagnostic rather than making the argument assignable — so

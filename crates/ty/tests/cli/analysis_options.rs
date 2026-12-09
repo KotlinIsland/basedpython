@@ -89,6 +89,75 @@ fn overrides_basic() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A float constant widens as the module widening it does, whichever module wrote it: a
+/// `strict-float` module holds a constant from a loose one to `float`, and a loose module widens a
+/// strict module's constant to `int | float`
+#[test]
+fn a_float_constant_widens_by_the_strict_float_of_the_module_widening_it() -> anyhow::Result<()> {
+    let widenings = r#"
+        from typing import TypeVar, reveal_type
+        from {origin} import HALF
+
+        class K:
+            v = HALF
+
+        reveal_type(K().v)
+        K().v = 1
+
+        def scale(factor=HALF):
+            return factor
+
+        scale(1)
+        reveal_type([HALF])
+
+        T = TypeVar("T")
+
+        def wrap(x: T) -> list[T]:
+            return [x]
+
+        reveal_type(wrap(HALF))
+        "#;
+    let strict = widenings.replace("{origin}", "loose_constant");
+    let loose = widenings.replace("{origin}", "strict_constant");
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [[tool.ty.overrides]]
+            include = ["strict.py", "strict_constant.py"]
+
+            [tool.ty.overrides.analysis]
+            strict-float = true
+            "#,
+        ),
+        ("strict_constant.py", "HALF = 0.5\n"),
+        ("loose_constant.py", "HALF = 0.5\n"),
+        ("strict.py", strict.as_str()),
+        ("loose.py", loose.as_str()),
+    ])?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format").arg("concise"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    loose.py:8:13: info[revealed-type] Revealed type: `int | float`
+    loose.py:14:1: warning[unused-return-value] The result of this call is unused
+    loose.py:15:13: info[revealed-type] Revealed type: `list[int | float]`
+    loose.py:22:13: info[revealed-type] Revealed type: `list[int | float]`
+    strict.py:8:13: info[revealed-type] Revealed type: `float`
+    strict.py:9:1: error[invalid-assignment] Object of type `Literal[1]` is not assignable to attribute `v` of type `float`
+    strict.py:14:1: warning[unused-return-value] The result of this call is unused
+    strict.py:14:7: error[invalid-argument-type] Argument to function `scale` is incorrect: Argument type `Literal[1]` does not satisfy `float`, inferred for parameter `factor`
+    strict.py:15:13: info[revealed-type] Revealed type: `list[float]`
+    strict.py:22:13: info[revealed-type] Revealed type: `list[float]`
+    Found 10 diagnostics
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// Multiple overrides: later overrides take precedence
 #[test]
 fn overrides_precedence() -> anyhow::Result<()> {

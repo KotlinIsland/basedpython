@@ -17313,7 +17313,7 @@ def each(fn: (int) -> None) -> None:
             def __init__(self, item: T) -> None: ...
 
         top = first[[int | float]]([3.0, 1.0])
-        box = Box[[float]](1.5)
+        box = Box[[1.5]](1.5)
 
         ---------------------------------------------
         info[inlay-hint-location]: Inlay Hint Target
@@ -17346,17 +17346,8 @@ def each(fn: (int) -> None) -> None:
         info: Source
           --> main2.py:LL:12
            |
-        LL | box = Box[[float]](1.5)
-           |            ^^^^^
-
-        ---------------------------------------------
-        info[inlay-hint-edit]: Inlay hint edits
-        --> main.py:1:1
-          |
-        8 | top = first([3.0, 1.0])
-          - box = Box(1.5)
-        9 + box = Box[float](1.5)
-          |
+        LL | box = Box[[1.5]](1.5)
+           |            ^^^
         ");
     }
 

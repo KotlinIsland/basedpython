@@ -88,6 +88,52 @@ fn ty_compatible_disables_basedpython_analysis() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `.py` float literal is inferred as a literal type by default, and as `float` under
+/// `ty-compatible`
+#[test]
+fn ty_compatible_infers_a_float_literal_as_float() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from typing import reveal_type
+
+            reveal_type(1 / 2)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:4:13
+      |
+    4 | reveal_type(1 / 2)
+      |             ^^^^^ `0.5`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:4:13
+      |
+    4 | reveal_type(1 / 2)
+      |             ^^^^^ `float`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// The `analysis` table still wins over the preset it started from
 #[test]
 fn analysis_beats_the_preset() -> anyhow::Result<()> {

@@ -3211,6 +3211,39 @@ pub struct AnalysisOptions {
     )]
     pub checked_operator_operands: Option<bool>,
 
+    /// Whether a float literal in a `.py` file is inferred as a literal type of its own. This is a
+    /// basedpython feature.
+    ///
+    /// ```python
+    /// reveal_type(1.5)  # 1.5
+    /// reveal_type(1 / 2)  # 0.5
+    /// reveal_type(-1.5)  # -1.5
+    /// reveal_type(float("inf"))  # inf
+    /// ```
+    ///
+    /// Arithmetic over literals folds to the float python computes, and an operation that raises
+    /// at runtime, such as `1.0 / 0` or `10.0 ** 400`, is not folded. Where an inferred type is
+    /// widened, as a class attribute or a list element is, a float literal widens as far as
+    /// `float` does in the module doing the widening, wherever the literal was written: to
+    /// `int | float` under the typing spec's numeric special case.
+    /// A float literal type still cannot be written in a `.py` annotation, since `Literal[1.5]`
+    /// is not a literal type python's typing accepts.
+    ///
+    /// When set to `false`, a float literal in a `.py` file is inferred as `float`. A `.by` file
+    /// infers float literals either way.
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Infer a `.py` float literal as `float`
+        float-literal-types = false
+        "#
+    )]
+    pub float_literal_types: Option<bool>,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function, as it is written.
     ///
@@ -3526,6 +3559,7 @@ impl AnalysisOptions {
             bivariant_private_attributes,
             precise_unsolved_typevars,
             checked_operator_operands,
+            float_literal_types,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             overlapping_condition_exempt_types,
@@ -3552,6 +3586,7 @@ impl AnalysisOptions {
             bivariant_private_attributes: bivariant_private_attributes_default,
             precise_unsolved_typevars: precise_unsolved_typevars_default,
             checked_operator_operands: checked_operator_operands_default,
+            float_literal_types: float_literal_types_default,
             lexical_return_callable_typevars: lexical_return_callable_typevars_default,
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed_default,
@@ -3622,6 +3657,7 @@ impl AnalysisOptions {
                 .unwrap_or(precise_unsolved_typevars_default),
             checked_operator_operands: checked_operator_operands
                 .unwrap_or(checked_operator_operands_default),
+            float_literal_types: float_literal_types.unwrap_or(float_literal_types_default),
             lexical_return_callable_typevars: lexical_return_callable_typevars
                 .unwrap_or(lexical_return_callable_typevars_default),
             lexical_return_callable_typevars_in_typeshed:

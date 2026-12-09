@@ -368,9 +368,12 @@ fn written_attribute_type<'db>(
                 .then(|| declared.inner_type())
                 .flatten()
         }
-        DefinitionKind::Assignment(_) => {
-            Some(promote_undeclared(db, env, binding_type(db, definition)))
-        }
+        DefinitionKind::Assignment(_) => Some(promote_undeclared(
+            db,
+            env,
+            binding_type(db, definition),
+            definition.file(db),
+        )),
         _ => None,
     }
 }

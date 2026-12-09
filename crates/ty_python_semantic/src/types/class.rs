@@ -3163,12 +3163,16 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
         for (class, bindings) in bindings {
             for definition in bindings.definitions(db) {
                 let inferred_ty = infer_definition_types(db, *definition).binding_type(*definition);
-                union = union.add(class.specialize_type(db, inferred_ty));
+                union = union.add(class.specialize_type(db, inferred_ty).promote_numbers_in(
+                    db,
+                    env,
+                    definition.file(db),
+                ));
                 provenance = provenance.or(Provenance::SingleDefinition(*definition));
             }
         }
 
-        let inferred_ty = union.build().promote(db, env).promote_singletons(db, env);
+        let inferred_ty = union.build().promote_singletons(db, env);
         let inferred_ty = if let Some(elements) =
             inferred_ty.as_union().map(|union| union.elements(db))
             && elements.iter().any(Type::is_divergent)

@@ -2653,13 +2653,24 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                     }
                     f.write_char('"')
                 }
-                LiteralValueTypeKind::Float(v) => write!(f.with_type(self.ty), "{v}"),
+                LiteralValueTypeKind::Float(v) => {
+                    // written bare in both dialects, since python's typing has no literal type
+                    // for a float (PEP 586), and a `.by` annotation spells an infinity or a nan
+                    // `float.inf` / `float.nan`
+                    if !basedpython_display_enabled() || !v.as_f64().is_finite() {
+                        f.set_invalid_type_annotation();
+                    }
+                    write!(f.with_type(self.ty), "{v}")
+                }
                 LiteralValueTypeKind::Complex(c) => {
+                    let re = c.re(self.db);
+                    let im = c.im(self.db);
+                    if !basedpython_display_enabled() || !re.is_finite() || !im.is_finite() {
+                        f.set_invalid_type_annotation();
+                    }
                     // the parts are joined the way python's `repr` joins them: `(3-1j)`, and
                     // `(-0+1j)` for a negative zero real part, which only a positive zero leaves
                     // out
-                    let re = c.re(self.db);
-                    let im = c.im(self.db);
                     let im_text = if im.is_nan() {
                         "nan".to_string()
                     } else {

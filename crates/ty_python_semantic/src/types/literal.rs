@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::types::enums::{EnumClassLiteral, enum_metadata};
-use crate::types::set_theoretic::RecursivelyDefined;
+use crate::types::set_theoretic::{KnownUnion, RecursivelyDefined};
 use crate::types::template::TemplateLiteralType;
 use crate::types::{ClassLiteral, KnownClass, Type, UnionType};
 use ty_python_core::definition::Definition;
@@ -236,6 +236,21 @@ impl<'db> LiteralValueType<'db> {
     /// Returns `true` if this literal value should be eagerly promoted to its instance type.
     pub(crate) fn is_promotable(self) -> bool {
         self.flags().is_promotable()
+    }
+
+    /// basedpython: what promotion under the typing spec's numeric special case widens this
+    /// literal to, when that is further than its class: `int | float` for a float literal and
+    /// `int | float | complex` for a complex one
+    pub(crate) fn numeric_special_case_instance(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
+        match self.kind() {
+            LiteralValueTypeKind::Float(_) => Some(KnownUnion::Float.to_type(db, env)),
+            LiteralValueTypeKind::Complex(_) => Some(KnownUnion::Complex.to_type(db, env)),
+            _ => None,
+        }
     }
 
     pub(crate) const fn kind(self) -> LiteralValueTypeKind<'db> {

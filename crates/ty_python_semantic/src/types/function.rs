@@ -656,7 +656,12 @@ impl<'db> OverloadLiteral<'db> {
         })?;
         let definition = index.try_definition(db, target)?;
         let env = ProgramEnvironment::from_scope(body_scope);
-        Some(promote_undeclared(db, &env, binding_type(db, definition)))
+        Some(promote_undeclared(
+            db,
+            &env,
+            binding_type(db, definition),
+            definition.file(db),
+        ))
     }
 
     pub(super) fn with_deprecated(

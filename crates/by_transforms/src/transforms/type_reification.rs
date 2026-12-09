@@ -357,12 +357,10 @@ mod tests {
         assert!(out.contains("b = A[float](y)"), "got: {out}");
     }
 
-    /// backlog N15 #1, constructor calls still widen `float` in `.by`: pinned so a fix shows up
-    /// here. the checker solves an invariant parameter from a `float` variable through python's
-    /// numeric special case, so the construction is typed `A[int | float]` and specialized that
-    /// way. the literal is right
+    /// a constructor call in a `.by` file solves an invariant parameter from a `float` under the
+    /// file's own numeric model, so `float` stays `float` as the literal does
     #[test]
-    fn an_invariant_float_argument_still_specializes_as_int_or_float() {
+    fn an_invariant_float_argument_specializes_as_float() {
         let out = out_at(
             indoc! {"
                 class A[T]:
@@ -375,7 +373,7 @@ mod tests {
             PythonVersion::PY312,
         );
         assert!(out.contains("a = A[float](1.5)"), "got: {out}");
-        assert!(out.contains("b = A[int | float](y)"), "got: {out}");
+        assert!(out.contains("b = A[float](y)"), "got: {out}");
     }
 
     #[test]

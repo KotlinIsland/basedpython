@@ -2395,7 +2395,7 @@ pub(crate) fn classify_parametric_is<'db>(
         db,
         env,
         file,
-        lhs_ty.promote(db, env),
+        lhs_ty.promote_numbers_in(db, env, file),
         rhs_alias,
         &target_args_ast,
         written,

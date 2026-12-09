@@ -2,6 +2,7 @@ use crate::ProgramEnvironment;
 use std::borrow::Cow;
 use std::debug_assert_matches;
 
+use ruff_db::files::File;
 use ruff_db::parsed::ParsedModuleRef;
 
 use rustc_hash::FxHashMap;
@@ -197,6 +198,7 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
     ) {
         let db = self.db();
         let env = self.context.program_environment();
+        let file = self.context.file();
         let targets = match target {
             ast::Expr::Name(_) | ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
                 self.targets.insert(target.into(), value.ty);
@@ -224,7 +226,11 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
                 &|expression, promote| {
                     let ty = value_inference.expression_type(expression);
                     UnpackElement {
-                        ty: if promote { ty.promote(db, env) } else { ty },
+                        ty: if promote {
+                            ty.promote_numbers_in(db, env, file)
+                        } else {
+                            ty
+                        },
                         expression: Some(expression),
                         promote_literals: promote,
                     }
@@ -234,7 +240,11 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
                     // For `a, *rest = [1, *items]`, retain the shape of `items`' iterator even
                     // though the enclosing list's type has erased positions and length.
                     let ty = value_inference.expression_type(expression);
-                    let ty = if promote { ty.promote(db, env) } else { ty };
+                    let ty = if promote {
+                        ty.promote_numbers_in(db, env, file)
+                    } else {
+                        ty
+                    };
                     let mut tuple = ty.iterate(db, env);
                     if let Some(length) = known_length
                         && let Ok(resized) = tuple.resize(db, env, TupleLength::Fixed(length))
@@ -316,6 +326,7 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
                                 UnpackElement::from_type(collected_list_type(
                                     db,
                                     env,
+                                    file,
                                     values.into_iter().map(|value| (value.ty, value.expression)),
                                 ))
                             }
@@ -678,13 +689,14 @@ fn sequence_from_type<'db, 'ast>(
 pub(super) fn collected_list_type<'db, 'ast>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    file: File,
     values: impl ExactSizeIterator<Item = (Type<'db>, Option<&'ast ast::Expr>)>,
 ) -> Type<'db> {
     let is_empty = values.len() == 0;
     let mut elements = UnionBuilder::new(db, env).unpack_aliases(false);
     let mut allow_tuple_size_promotion = true;
     for (ty, expression) in values {
-        let ty = ty.promote(db, env);
+        let ty = ty.promote_numbers_in(db, env, file);
         allow_tuple_size_promotion &=
             TupleSizePromotionConstraints::allows_expression(db, env, expression, ty);
         elements.add_in_place(ty);
@@ -695,7 +707,7 @@ pub(super) fn collected_list_type<'db, 'ast>(
     } else {
         elements.build()
     };
-    let ty = ty.promote_collection_element_type(db, env, allow_tuple_size_promotion, true);
+    let ty = ty.promote_collection_element_type_in(db, env, file, allow_tuple_size_promotion, true);
     KnownClass::List.to_specialized_instance(db, env, &[ty])
 }
 

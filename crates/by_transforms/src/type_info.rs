@@ -1278,7 +1278,9 @@ impl TypeInfo for LoweringModel<'_> {
         // the promoted form, as for a synthesized assignment annotation: `A()` infers
         // `final A`, which has no python spelling at all, and the annotation a reader
         // would write for it is `A`
-        let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
+        let promoted = ty
+            .promote_numbers_in(db, &env, self.file())
+            .promote_class_literals(db, &env);
         spell_for_python(
             db,
             &env,
@@ -1696,7 +1698,9 @@ impl TypeInfo for LoweringModel<'_> {
         let db = self.db();
         let env = self.program_environment();
         let ty = expr.inferred_type(self)?;
-        let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
+        let promoted = ty
+            .promote_numbers_in(db, &env, self.file())
+            .promote_class_literals(db, &env);
         spell_for_python(
             db,
             &env,
@@ -2029,7 +2033,9 @@ impl TypeInfo for LoweringModel<'_> {
         // a class object's own type has no annotation form (`int` reads as
         // `<class 'int'>`); `type[int]` is its promoted form, and the type ty
         // itself reads back off the undeclared attribute through an instance
-        let promoted = ty.promote(db, &env).promote_class_literals(db, &env);
+        let promoted = ty
+            .promote_numbers_in(db, &env, self.file())
+            .promote_class_literals(db, &env);
         spell_for_python(
             db,
             &env,

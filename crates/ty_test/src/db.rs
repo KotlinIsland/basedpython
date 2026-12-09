@@ -443,10 +443,13 @@ impl std::ops::Deref for MdtestRuleSelection {
 ///
 /// `checked-operator-operands` is left off for the same reason: the files inherited from ty write
 /// operator dunders that use their operand without testing it, to exercise everything else.
+///
+/// So is `float-literal-types`: the files inherited from ty reveal a float as `float`.
 fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
     AnalysisSettings {
         sound_types: false,
         checked_operator_operands: false,
+        float_literal_types: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }
@@ -474,6 +477,7 @@ fn mdtest_analysis_settings(
         bivariant_private_attributes: bivariant_private_attributes_default,
         precise_unsolved_typevars: precise_unsolved_typevars_default,
         checked_operator_operands: checked_operator_operands_default,
+        float_literal_types: float_literal_types_default,
         lexical_return_callable_typevars: lexical_return_callable_typevars_default,
         lexical_return_callable_typevars_in_typeshed:
             lexical_return_callable_typevars_in_typeshed_default,
@@ -549,6 +553,9 @@ fn mdtest_analysis_settings(
         checked_operator_operands: options
             .checked_operator_operands
             .unwrap_or(checked_operator_operands_default),
+        float_literal_types: options
+            .float_literal_types
+            .unwrap_or(float_literal_types_default),
         lexical_return_callable_typevars: options
             .lexical_return_callable_typevars
             .unwrap_or(lexical_return_callable_typevars_default),

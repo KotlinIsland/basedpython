@@ -27,6 +27,7 @@ use crate::types::{
     may_exist_at_runtime,
 };
 use crate::{Db, FxIndexSet, FxOrderSet};
+use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
@@ -96,8 +97,9 @@ pub(crate) enum PublicTypePolicy {
     /// Public lookup should expose the raw stored type.
     #[default]
     Raw,
-    /// Public lookup should expose the promoted stored type.
-    Promote,
+    /// Public lookup should expose the stored type, promoted as the module holding the place
+    /// promotes it.
+    Promote(File),
 }
 
 /// the type an undeclared place exposes publicly: what an instance reads back off a class-body
@@ -109,8 +111,10 @@ pub(crate) fn promote_undeclared<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
+    file: File,
 ) -> Type<'db> {
-    ty.promote(db, env).promote_singletons(db, env)
+    ty.promote_numbers_in(db, env, file)
+        .promote_singletons(db, env)
 }
 
 /// The source definition provenance for a place.
@@ -219,7 +223,7 @@ impl<'db> DefinedPlace<'db> {
     pub(crate) fn public_type(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         match self.public_type_policy {
             PublicTypePolicy::Raw => self.ty,
-            PublicTypePolicy::Promote => promote_undeclared(db, env, self.ty),
+            PublicTypePolicy::Promote(file) => promote_undeclared(db, env, self.ty, file),
         }
     }
 }
@@ -2322,7 +2326,7 @@ pub(crate) fn place_by_id<'db>(
                     && !qualifiers.contains(TypeQualifiers::CLASS_VAR)
                 {
                     return inferred
-                        .with_public_type_policy(PublicTypePolicy::Promote)
+                        .with_public_type_policy(PublicTypePolicy::Promote(scope.file(db)))
                         .with_qualifiers(qualifiers);
                 }
                 // A bare `ClassVar` can declare a member before any value is available.
@@ -2378,7 +2382,8 @@ pub(crate) fn place_by_id<'db>(
                 // Public inferred types should expose a promoted view rather than their raw
                 // inferred literal form. The adjustment is applied lazily when converting to
                 // `LookupResult` via `into_lookup_result`.
-                inferred = inferred.with_public_type_policy(PublicTypePolicy::Promote);
+                inferred =
+                    inferred.with_public_type_policy(PublicTypePolicy::Promote(scope.file(db)));
             }
 
             inferred.with_qualifiers(qualifiers)

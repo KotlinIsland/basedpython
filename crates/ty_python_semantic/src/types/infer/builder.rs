@@ -1354,6 +1354,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.db().analysis_settings(self.file())
     }
 
+    /// Whether a float literal in this file is inferred as a literal type of its own: always in a
+    /// `.by` file, and in a `.py` file under `analysis.float-literal-types`
+    fn infers_float_literals(&self) -> bool {
+        self.is_basedpython_file() || self.settings().float_literal_types
+    }
+
     /// Whether the basedpython "fluid specializations" feature is active for this file.
     ///
     /// Disabled via `analysis.disable-fluid-specializations`; when disabled, inferred generic
@@ -3737,7 +3743,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let ty = union.build();
         let ty = match nested_bindings_kind.execution {
             NestedBindingExecution::Lazy => ty.propagate_widened_inference(db, env),
-            NestedBindingExecution::Eager => ty.promote(db, env),
+            NestedBindingExecution::Eager => ty.promote_numbers_in(db, env, self.file()),
         };
         self.bindings.insert(definition, ty);
     }
@@ -9558,7 +9564,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .map(Type::int_literal)
                 .unwrap_or_else(|| KnownClass::Int.to_instance(db, env)),
             ast::Number::Float(v) => {
-                if self.is_basedpython_file() {
+                if self.infers_float_literals() {
                     Type::float_literal(*v)
                 } else {
                     KnownClass::Float.to_instance(db, env)
@@ -10481,6 +10487,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .flat_map(|tuple| tuple.iter_element_types(db));
         let has_starred = elts.iter().any(ast::Expr::is_starred_expr);
         let promote = tuple_literal_needs_promotion(elts);
+        let file = self.file();
 
         // Each expression supplies exactly one element of the final tuple, so use its
         // type directly instead of looking it up again when constructing the tuple.
@@ -10537,12 +10544,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 {
                     return instance;
                 }
-                let instance = ty.promote(db, env);
+                let instance = ty.promote_numbers_in(db, env, file);
                 last_promotion.set(Some((class, instance)));
                 return instance;
             }
 
-            ty.promote(db, env)
+            ty.promote_numbers_in(db, env, file)
         };
         let spec = sequence_from_literal_elements(
             elts,
@@ -12349,7 +12356,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // basedpython: mirrors the unannotated function parameter rule, so that a
                 // lambda's own signature is checked at its call sites. a lambda body is a
                 // single expression, so there is nothing else to read and no hole is opened
-                default_ty.map(|default_ty| default_ty.promote(builder.db(), env))
+                default_ty.map(|default_ty| {
+                    default_ty.promote_numbers_in(builder.db(), env, builder.file())
+                })
             } else {
                 None
             }
@@ -12615,8 +12624,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) -> CallArguments<'a, 'db> {
         let db = self.db();
         let env = self.program_environment();
-        let call_arguments =
-            CallArguments::from_arguments(arguments, |arg_or_keyword, splatted_value| {
+        let call_arguments = CallArguments::from_arguments(
+            self.file(),
+            arguments,
+            |arg_or_keyword, splatted_value| {
                 let ty = self.get_or_infer_expression(splatted_value, TypeContext::default());
                 if let ast::ArgOrKeyword::Arg(argument) = arg_or_keyword
                     && argument.is_starred_expr()
@@ -12627,8 +12638,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
 
                 ty
-            })
-            .with_known_unpacking(arguments, |expression| self.try_expression_type(expression));
+            },
+        )
+        .with_known_unpacking(arguments, |expression| self.try_expression_type(expression));
 
         for arg in &arguments.args {
             if let ast::Expr::Starred(ast::ExprStarred { value, .. }) = arg {
@@ -13276,6 +13288,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// basedpython: fold a `float(...)` call over literal arguments into the float
     /// literal it constructs, so that `float("inf")` infers the same `inf` type the
     /// `float.inf` annotation spells — python's only way to write the special values.
+    /// A `.py` file folds it under `analysis.float-literal-types`.
     ///
     /// Falls back to the ordinary `float` instance for keyword, starred, or
     /// non-literal arguments, and for any string rust declines to parse (python
@@ -13287,7 +13300,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         arguments: &ast::Arguments,
         call_arguments: &CallArguments<'_, 'db>,
     ) -> Option<Type<'db>> {
-        if !self.is_basedpython_file() {
+        if !self.infers_float_literals() {
             return None;
         }
         let Type::ClassLiteral(class) = callable_type else {

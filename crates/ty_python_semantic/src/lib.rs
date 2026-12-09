@@ -339,6 +339,16 @@ pub struct AnalysisSettings {
     /// A `.by` dunder is lowered with the test whatever this says.
     pub checked_operator_operands: bool,
 
+    /// Whether a float literal in a `.py` file is inferred as a literal type of its own, as it is
+    /// in a `.by` file.
+    ///
+    /// `1.5` is then the literal type `1.5` rather than `float`, and arithmetic over literals folds
+    /// to the float python computes, so `1 / 2` is `0.5`. Promotion widens such a literal as far
+    /// as `float` widens in the module doing the widening. A `.py` annotation still cannot spell
+    /// a float literal type, since `Literal[1.5]` is not a literal type python's typing accepts. A
+    /// `.by` file infers float literals whatever this says.
+    pub float_literal_types: bool,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function.
     ///
@@ -465,6 +475,7 @@ impl AnalysisSettings {
             bivariant_private_attributes: basedpython,
             precise_unsolved_typevars: basedpython,
             checked_operator_operands: basedpython,
+            float_literal_types: basedpython,
             lexical_return_callable_typevars: false,
             lexical_return_callable_typevars_in_typeshed: false,
             overlapping_condition_exempt_types: Box::default(),

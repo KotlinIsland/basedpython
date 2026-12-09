@@ -2671,7 +2671,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if self.settings().sound_types {
                 // basedpython: same rule as an unannotated function parameter with a default —
                 // the parameter takes the default's promoted type instead of folding in `Unknown`
-                default_ty.promote(self.db(), env)
+                default_ty.promote_numbers_in(self.db(), env, self.file())
             } else {
                 UnionType::from_two_elements(
                     self.db(),

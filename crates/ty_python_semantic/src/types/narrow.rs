@@ -3902,9 +3902,12 @@ impl<'db, 'pattern> PatternSuccessAnalyzer<'db, 'pattern> {
             .map(|element| match element {
                 // `case [1, *rest]:` still needs the precise first element to select matching
                 // tuple union members. Only the fresh list for `rest` undergoes promotion.
-                TupleElement::Variable(elements) => {
-                    collected_list_type(db, &self.env, elements.into_iter().map(|ty| (ty, None)))
-                }
+                TupleElement::Variable(elements) => collected_list_type(
+                    db,
+                    &self.env,
+                    self.scope.file(db),
+                    elements.into_iter().map(|ty| (ty, None)),
+                ),
                 TupleElement::Fixed(ty) | TupleElement::Prefix(ty) | TupleElement::Suffix(ty) => {
                     *self.sequence_element_types.entry(ty).or_insert_with(|| {
                         UnionBuilder::new(db, &self.env)

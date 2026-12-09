@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::hash::BuildHasherDefault;
 
 use itertools::{Either, Itertools};
+use ruff_db::files::File;
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use rustc_hash::FxHashMap;
@@ -45,6 +46,10 @@ pub(crate) enum Argument<'a> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallArguments<'a, 'db> {
     items: Vec<CallArgument<'a, 'db>>,
+    /// basedpython: the file of the call, for arguments read from a call written in source. a
+    /// call's inferred type arguments widen as `float` widens there. a call ty makes itself, of
+    /// a dunder say, has none, and its type arguments widen under the typing spec's special case
+    call_file: Option<File>,
 }
 
 /// An argument to a call and its inferred types, when available.
@@ -595,11 +600,13 @@ impl<'a, 'db> CallArguments<'a, 'db> {
     /// type of each splatted argument, so that we can determine its length. All other arguments
     /// will remain uninitialized.
     pub(crate) fn from_arguments(
+        file: File,
         arguments: &'a ast::Arguments,
         mut infer_argument_type: impl FnMut(&ast::ArgOrKeyword, &ast::Expr) -> Type<'db>,
     ) -> Self {
         let mut call_arguments = Self {
             items: Vec::with_capacity(arguments.len()),
+            call_file: Some(file),
         };
 
         for arg_or_keyword in arguments.iter_source_order() {
@@ -631,10 +638,11 @@ impl<'a, 'db> CallArguments<'a, 'db> {
     /// This currently only exists for the LSP usecase, and shouldn't be used in normal
     /// typechecking.
     pub(crate) fn from_arguments_typed(
+        file: File,
         arguments: &'a ast::Arguments,
         mut infer_argument_type: impl FnMut(&ast::Expr) -> Option<Type<'db>>,
     ) -> Self {
-        let call_arguments: Self = arguments
+        let mut call_arguments: Self = arguments
             .iter_source_order()
             .map(|arg_or_keyword| match arg_or_keyword {
                 ast::ArgOrKeyword::Arg(arg) => match arg {
@@ -657,6 +665,7 @@ impl<'a, 'db> CallArguments<'a, 'db> {
                 }
             })
             .collect();
+        call_arguments.call_file = Some(file);
         call_arguments.with_known_unpacking(arguments, infer_argument_type)
     }
 
@@ -788,6 +797,11 @@ impl<'a, 'db> CallArguments<'a, 'db> {
         self.items.len()
     }
 
+    /// basedpython: the file of the call, when the arguments were read from source
+    pub(crate) fn call_file(&self) -> Option<File> {
+        self.call_file
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -846,7 +860,10 @@ impl<'a, 'db> CallArguments<'a, 'db> {
             let mut items = Vec::with_capacity(self.items.len() + 1);
             items.push(CallArgument::new(Argument::Synthetic, bound_self));
             items.extend(self.items.iter().cloned());
-            Cow::Owned(CallArguments { items })
+            Cow::Owned(CallArguments {
+                items,
+                call_file: self.call_file,
+            })
         } else {
             Cow::Borrowed(self)
         }
@@ -860,6 +877,7 @@ impl<'a, 'db> CallArguments<'a, 'db> {
     fn start_from(&self, index: usize) -> Self {
         Self {
             items: self.items[index..].to_vec(),
+            call_file: self.call_file,
         }
     }
 
@@ -1131,6 +1149,9 @@ impl<'a, 'db> FromIterator<(Argument<'a>, Option<Type<'db>>)> for CallArguments<
             items.push(CallArgument::new(argument, ty));
         }
 
-        Self { items }
+        Self {
+            items,
+            call_file: None,
+        }
     }
 }

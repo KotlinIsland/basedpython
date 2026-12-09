@@ -418,6 +418,55 @@ is what its users have — a `pyproject.toml` is not installed with the package.
 
 ---
 
+### `float-literal-types`
+
+Whether a float literal in a `.py` file is inferred as a literal type of its own. This is a
+basedpython feature.
+
+```python
+reveal_type(1.5)  # 1.5
+reveal_type(1 / 2)  # 0.5
+reveal_type(-1.5)  # -1.5
+reveal_type(float("inf"))  # inf
+```
+
+Arithmetic over literals folds to the float python computes, and an operation that raises
+at runtime, such as `1.0 / 0` or `10.0 ** 400`, is not folded. Where an inferred type is
+widened, as a class attribute or a list element is, a float literal widens as far as
+`float` does in the module doing the widening, wherever the literal was written: to
+`int | float` under the typing spec's numeric special case.
+A float literal type still cannot be written in a `.py` annotation, since `Literal[1.5]`
+is not a literal type python's typing accepts.
+
+When set to `false`, a float literal in a `.py` file is inferred as `float`. A `.by` file
+infers float literals either way.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Infer a `.py` float literal as `float`
+    float-literal-types = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Infer a `.py` float literal as `float`
+    float-literal-types = false
+    ```
+
+---
+
 ### `implicit-object-repr-exempt-types`
 
 A list of classes never reported as an
@@ -2423,6 +2472,61 @@ is what its users have — a `pyproject.toml` is not installed with the package.
 
     [overrides.analysis]
     exported-dependencies = ["numpy"]
+    ```
+
+---
+
+#### `float-literal-types`
+
+Whether a float literal in a `.py` file is inferred as a literal type of its own. This is a
+basedpython feature.
+
+```python
+reveal_type(1.5)  # 1.5
+reveal_type(1 / 2)  # 0.5
+reveal_type(-1.5)  # -1.5
+reveal_type(float("inf"))  # inf
+```
+
+Arithmetic over literals folds to the float python computes, and an operation that raises
+at runtime, such as `1.0 / 0` or `10.0 ** 400`, is not folded. Where an inferred type is
+widened, as a class attribute or a list element is, a float literal widens as far as
+`float` does in the module doing the widening, wherever the literal was written: to
+`int | float` under the typing spec's numeric special case.
+A float literal type still cannot be written in a `.py` annotation, since `Literal[1.5]`
+is not a literal type python's typing accepts.
+
+When set to `false`, a float literal in a `.py` file is inferred as `float`. A `.by` file
+infers float literals either way.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Infer a `.py` float literal as `float`
+    float-literal-types = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Infer a `.py` float literal as `float`
+    float-literal-types = false
     ```
 
 ---

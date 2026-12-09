@@ -4834,28 +4834,44 @@ impl<'db> Type<'db> {
         }
     }
 
-    /// Promote (possibly nested) literals to types that these literals are instances of.
+    /// Promote (possibly nested) literals to types that these literals are instances of, with
+    /// `float` and `complex` widened as they are in `file`, the module doing the widening,
+    /// wherever the type came from
+    #[must_use]
+    pub fn promote_numbers_in(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: ruff_db::files::File,
+    ) -> Type<'db> {
+        self.promote_numbers(db, env, NumericPromotion::of_file(db, file))
+    }
+
+    /// Promote (possibly nested) literals to types that these literals are instances of, with
+    /// `float` and `complex` widened under `numeric`.
     ///
     /// Note that this function tries to promote literals to a more user-friendly form than their
     /// fallback instance type. For example, `def _() -> int` is promoted to `Callable[[], int]`,
     /// as opposed to `FunctionType`.
     #[must_use]
-    pub fn promote(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+    fn promote_numbers(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        numeric: NumericPromotion,
+    ) -> Type<'db> {
         self.apply_type_mapping(
             db,
             env,
             &TypeMapping::Promote(
                 PromotionMode::On,
-                PromotionKind::regular(
-                    NumericPromotion::SpecialCase,
-                    FunctionPromotion::ToCallable,
-                ),
+                PromotionKind::regular(numeric, FunctionPromotion::ToCallable),
             ),
             TypeContext::default(),
         )
     }
 
-    /// As [`Type::promote`], but honouring the model of the file the type came from.
+    /// As [`Type::promote_numbers`], but honouring the model of the file the type came from.
     ///
     /// An *inferred* type is widened through the same promotion that applies the numeric
     /// special case, so a module that opted out of the special case in its annotations would
@@ -4900,13 +4916,8 @@ impl<'db> Type<'db> {
         file: ruff_db::files::File,
         literals: LiteralPromotion,
     ) -> Type<'db> {
-        let basedpython = file.source_type(db).is_basedpython();
-        let numeric = if basedpython || db.analysis_settings(file).strict_float {
-            NumericPromotion::Exact
-        } else {
-            NumericPromotion::SpecialCase
-        };
-        let functions = if basedpython {
+        let numeric = NumericPromotion::of_file(db, file);
+        let functions = if file.source_type(db).is_basedpython() {
             FunctionPromotion::Keep
         } else {
             FunctionPromotion::ToCallable
@@ -4932,23 +4943,6 @@ impl<'db> Type<'db> {
     /// created by `*rest, = (None,)`.
     /// Evidence from later collection uses also passes through this helper, since those types
     /// have not necessarily undergone the promotion applied to literal elements during inference.
-    fn promote_collection_element_type(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        allow_tuple_size_promotion: bool,
-        unconstrained: bool,
-    ) -> Type<'db> {
-        self.promote_collection_element_type_impl(
-            db,
-            env,
-            None,
-            allow_tuple_size_promotion,
-            unconstrained,
-        )
-    }
-
-    /// As [`Type::promote_collection_element_type`], but honouring the numeric model of `file`.
     ///
     /// basedpython: promotion of an *inferred* element widens through the same numeric special
     /// case as an annotation would, so a module that opted out of it has to opt out here too.
@@ -4960,28 +4954,8 @@ impl<'db> Type<'db> {
         allow_tuple_size_promotion: bool,
         unconstrained: bool,
     ) -> Type<'db> {
-        self.promote_collection_element_type_impl(
-            db,
-            env,
-            Some(file),
-            allow_tuple_size_promotion,
-            unconstrained,
-        )
-    }
-
-    fn promote_collection_element_type_impl(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        file: Option<ruff_db::files::File>,
-        allow_tuple_size_promotion: bool,
-        unconstrained: bool,
-    ) -> Type<'db> {
         let ty = if unconstrained {
-            match file {
-                Some(file) => self.promote_in(db, env, file),
-                None => self.promote(db, env),
-            }
+            self.promote_in(db, env, file)
         } else {
             self
         };
@@ -5042,7 +5016,7 @@ impl<'db> Type<'db> {
         )
     }
 
-    /// Like [`Type::promote`], but does not recurse into nested types.
+    /// Like [`Type::promote_numbers`], but does not recurse into nested types.
     fn promote_impl(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         match self {
             Type::LiteralValue(literal) if literal.is_promotable() => {
@@ -12625,9 +12599,20 @@ impl<'db> Type<'db> {
                     PromotionMode::On,
                     PromotionKind::Regular {
                         literals: LiteralPromotion::Widen,
+                        numeric,
                         ..
                     },
-                ) => self.promote_impl(db, env),
+                ) => match self {
+                    Type::LiteralValue(literal)
+                        if *numeric == NumericPromotion::SpecialCase
+                            && literal.is_promotable()
+                            && let Some(widened) =
+                                literal.numeric_special_case_instance(db, env) =>
+                    {
+                        widened
+                    }
+                    _ => self.promote_impl(db, env),
+                },
                 TypeMapping::Promote(
                     PromotionMode::On,
                     PromotionKind::Regular {
@@ -14026,14 +14011,31 @@ pub enum LiteralPromotion {
 }
 
 /// what regular promotion does with `float` and `complex`
-#[derive(Debug, Copy, Clone, PartialEq, Eq, get_size2::GetSize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, get_size2::GetSize)]
 pub enum NumericPromotion {
-    /// the typing spec's numeric special case: `float` widens to `int | float` and `complex`
-    /// to `int | float | complex`
+    /// the typing spec's numeric special case: `float` and a float literal widen to
+    /// `int | float`, and `complex` and a complex literal to `int | float | complex`
     SpecialCase,
     /// `float` and `complex` are left exact. a `.by` module has this model by definition, and
     /// a module that set `strict-float` has opted into it
     Exact,
+}
+
+impl NumericPromotion {
+    /// the numeric model of `file`
+    fn of_file(db: &dyn Db, file: ruff_db::files::File) -> Self {
+        if file.source_type(db).is_basedpython() || db.analysis_settings(file).strict_float {
+            Self::Exact
+        } else {
+            Self::SpecialCase
+        }
+    }
+
+    /// the numeric model a call's inferred type arguments widen under: that of the file the
+    /// call is written in, and the typing spec's special case for a call ty makes itself
+    fn of_call(db: &dyn Db, call_file: Option<ruff_db::files::File>) -> Self {
+        call_file.map_or(Self::SpecialCase, |file| Self::of_file(db, file))
+    }
 }
 
 /// what regular promotion does with a function

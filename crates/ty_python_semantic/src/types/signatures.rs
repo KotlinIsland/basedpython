@@ -58,10 +58,10 @@ use crate::types::visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion
 use crate::types::{
     ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
     CallableType, ClassLiteral, ErrorContext, ErrorContextTree, FindLegacyTypeVarsVisitor,
-    KnownClass, MaterializationKind, ParamSpecAttrKind, ParamSpecValue, ParameterDescription,
-    SelfBinding, SelfTypeVarOrigin, TypeContext, TypeMapping, TypeVarBoundOrConstraints,
-    TypedDictType, UnionBuilder, VarianceInferable, VarianceTerm, infer_complete_scope_types,
-    todo_type,
+    KnownClass, MaterializationKind, NumericPromotion, ParamSpecAttrKind, ParamSpecValue,
+    ParameterDescription, SelfBinding, SelfTypeVarOrigin, TypeContext, TypeMapping,
+    TypeVarBoundOrConstraints, TypedDictType, UnionBuilder, VarianceInferable, VarianceTerm,
+    infer_complete_scope_types, todo_type,
 };
 use crate::{Db, FxOrderSet};
 use ruff_db::parsed::parsed_module;
@@ -3348,9 +3348,15 @@ impl<'db> Signature<'db> {
         partial_application: &PartialApplication<'db>,
         inference: Option<TypeVarInference<'db>>,
         unspecialized_return_ty: Type<'db>,
+        numeric: NumericPromotion,
     ) -> Self {
-        let signature_specialization =
-            self.partial_application_specialization(db, env, partial_application, inference);
+        let signature_specialization = self.partial_application_specialization(
+            db,
+            env,
+            partial_application,
+            inference,
+            numeric,
+        );
         let signature = signature_specialization.map_or_else(
             || self.clone(),
             |specialization| self.apply_specialization(db, specialization),
@@ -3471,6 +3477,7 @@ impl<'db> Signature<'db> {
         env: &ProgramEnvironment<'db>,
         partial_application: &PartialApplication<'db>,
         inference: Option<TypeVarInference<'db>>,
+        numeric: NumericPromotion,
     ) -> Option<Specialization<'db>> {
         let inference = inference?;
         let generic_context = self
@@ -3501,9 +3508,11 @@ impl<'db> Signature<'db> {
 
         Some(
             inference.merged_specialization_with(db, |typevar, inferred| {
-                promoted_typevars
-                    .contains(&typevar.identity(db))
-                    .then(|| inferred.map_or(Type::TypeVar(typevar), |ty| ty.promote(db, env)))
+                promoted_typevars.contains(&typevar.identity(db)).then(|| {
+                    inferred.map_or(Type::TypeVar(typevar), |ty| {
+                        ty.promote_numbers(db, env, numeric)
+                    })
+                })
             }),
         )
     }

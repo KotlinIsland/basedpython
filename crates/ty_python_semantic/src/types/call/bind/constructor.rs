@@ -561,7 +561,7 @@ impl<'db> ConstructorBinding<'db> {
                         if !without_unknown.is_never() {
                             *mapped_ty = without_unknown;
                         }
-                        *mapped_ty = mapped_ty.promote(db, env);
+                        *mapped_ty = mapped_ty.promote_numbers(db, env, overload.call_numeric());
                     }
                     Some(types)
                 })();

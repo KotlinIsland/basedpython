@@ -351,7 +351,7 @@ pub(crate) fn stated_parameter_bound<'db>(
     let env = &ProgramEnvironment::from_definition(parameter);
     inferred_parameter_default(db, parameter)
         .filter(|default| !default.is_none(db))
-        .map(|default| default.promote(db, env))
+        .map(|default| default.promote_numbers_in(db, env, parameter.file(db)))
 }
 
 /// Everything the function requires of `parameter`, as the upper bound of the hole
@@ -1397,7 +1397,7 @@ where
         let env = self.env.clone();
         let argument = (self.expression_type)(expr);
         let sample = if argument.is_literal_or_union_of_literals(self.db, &env) {
-            argument.promote(self.db, &env)
+            argument.promote_numbers_in(self.db, &env, self.file)
         } else {
             argument
         };
@@ -1543,7 +1543,7 @@ where
         let db = self.db;
         let env = self.env.clone();
         let callee = (self.expression_type)(&call.func);
-        let arguments = CallArguments::from_arguments_typed(&call.arguments, |expr| {
+        let arguments = CallArguments::from_arguments_typed(self.file, &call.arguments, |expr| {
             Some(if expr.range() == range {
                 Type::object()
             } else {
@@ -1870,7 +1870,7 @@ where
 
         let callee = (self.expression_type)(&call.func);
         let parameter_types =
-            call_parameter_types(self.db, &env, callee, &call.arguments, |expr| {
+            call_parameter_types(self.db, &env, self.file, callee, &call.arguments, |expr| {
                 (self.expression_type)(expr)
             });
 
@@ -2426,12 +2426,13 @@ where
 fn call_parameter_types<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    file: File,
     callee: Type<'db>,
     arguments: &ast::Arguments,
     expression_type: impl Fn(&Expr) -> Type<'db>,
 ) -> Option<Vec<Option<Type<'db>>>> {
     let call_arguments =
-        CallArguments::from_arguments_typed(arguments, |expr| Some(expression_type(expr)));
+        CallArguments::from_arguments_typed(file, arguments, |expr| Some(expression_type(expr)));
     let bindings = callee
         .bindings(db, env)
         .match_parameters(db, env, &call_arguments)

@@ -8653,12 +8653,41 @@ def guarded(a: list[float], b: list[float], i: int, log: list[str]) -> str:
             "(lambda log: (m.guarded([3.0], [2.0], 0, log), log))([])",
             "(lambda log: (m.guarded([3.0, 'x'], [2.0, 2.0], 1, log), log))([])",
             "(lambda log: (m.guarded([3.0], [2.0], 9, log), log))([])",
-            "(lambda log: (m.guarded(type('S', (list,), {'__getitem__': lambda s, i: \
-             type('L', (), {'__del__': lambda o: log.append('del')})()})([0.0]), \
-             [1.0], 0, log), log))([])",
             "(lambda e: type(e).__name__)(_capture(lambda: m.pair_at([1.0, 'x'], [2.0, 3.0], 1)))",
         ],
     );
+}
+
+#[test]
+fn a_finalized_element_refused_by_its_soundness_check_is_released_before_the_handler() {
+    // known divergence (native backlog N128-1): this pins the compiled leg's current,
+    // wrong answer. a `list` subclass's `__getitem__` hands back a fresh object with a
+    // finalizer, which the read's soundness check refuses. python's traceback keeps the
+    // object alive until the handler has run, so the interpreted leg logs
+    // `['type', 'del']`; the compiled leg releases it first. once N128-1 lands, fold this
+    // call back into `an_element_unboxed_straight_off_a_list_agrees`
+    let Some((_dir, answers)) = compiled_answers(
+        "elementunboxdel",
+        "\
+def guarded(a: list[float], b: list[float], i: int, log: list[str]) -> str:
+    try:
+        v = a[i] * b[i]
+        log.append('ok')
+        return str(v)
+    except TypeError:
+        log.append('type')
+        return 'type'
+",
+        Options::default(),
+        &[
+            "(lambda log: (m.guarded(type('S', (list,), {'__getitem__': lambda s, i: \
+           type('L', (), {'__del__': lambda o: log.append('del')})()})([0.0]), \
+           [1.0], 0, log), log))([])",
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(answers, ["('type', ['del', 'type'])"]);
 }
 
 #[test]

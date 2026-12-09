@@ -103,11 +103,11 @@ use crate::types::{
     ArgumentContextOrigin, BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral,
     CycleDetector, DATACLASS_FLAGS, DataclassFlags, DataclassParams, DynamicType, GenericAlias,
     InternedConstraintSet, IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType,
-    LiteralValueTypeKind, NominalInstanceType, ParamSpecValue, PropertyInstanceType, RecursiveType,
-    SelfBinding, StringLiteralType, TypeAliasType, TypeContext, TypeIdentity, TypeMapping,
-    TypePair, TypeVarBoundOrConstraints, TypeVarVariance, UnionAccumulator, UnionBuilder,
-    UnionType, UnsafeUnionType, WrapperDescriptorKind, enums, is_property_method, list_members,
-    type_alias_dunder_name, typevar_dunder_name,
+    LiteralValueTypeKind, NominalInstanceType, NumericPromotion, ParamSpecValue,
+    PropertyInstanceType, RecursiveType, SelfBinding, StringLiteralType, TypeAliasType,
+    TypeContext, TypeIdentity, TypeMapping, TypePair, TypeVarBoundOrConstraints, TypeVarVariance,
+    UnionAccumulator, UnionBuilder, UnionType, UnsafeUnionType, WrapperDescriptorKind, enums,
+    is_property_method, list_members, type_alias_dunder_name, typevar_dunder_name,
 };
 use crate::{DisplaySettings, FxOrderSet};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span, SubDiagnostic, SubDiagnosticSeverity};
@@ -7343,6 +7343,8 @@ struct GenericArguments<'db> {
     return_ty: Type<'db>,
     #[returns(deref)]
     relations: Box<[(Type<'db>, Type<'db>)]>,
+    #[returns(copy)]
+    numeric: NumericPromotion,
 }
 
 /// Solve the location-independent part of a generic call. A cycle or an error that
@@ -7377,6 +7379,7 @@ fn infer_generic_arguments<'db>(
                 bounds,
                 prefer_expected_type,
                 false,
+                arguments.numeric(db),
             )
         })
     };
@@ -7486,6 +7489,11 @@ struct CallInference<'a, 'db> {
 }
 
 impl<'a, 'db> CallInference<'a, 'db> {
+    /// the numeric model this call's inferred type arguments widen under
+    fn numeric(&self) -> NumericPromotion {
+        NumericPromotion::of_call(self.db, self.arguments.call_file())
+    }
+
     fn new(
         db: &'db dyn Db,
         env: &'a ProgramEnvironment<'db>,
@@ -8348,8 +8356,13 @@ impl<'db> CallInference<'_, 'db> {
                         .map(|relation| (relation.declared_type, relation.default_type)),
                 )
                 .collect();
-            let arguments =
-                GenericArguments::new(db, generic_context, self.return_ty, relations.as_slice());
+            let arguments = GenericArguments::new(
+                db,
+                generic_context,
+                self.return_ty,
+                relations.as_slice(),
+                self.numeric(),
+            );
             // a cycle or an error that needs an argument location takes the full path below
             if let Some(inference) = infer_generic_arguments(db, arguments) {
                 // basedpython: the shared solve selects the return type through the gradual
@@ -8427,6 +8440,7 @@ impl<'db> CallInference<'_, 'db> {
                             bounds,
                             self.call_expression_tcx.should_prefer_expected_type(),
                             self.call_expression_tcx.preserve_literals,
+                            self.numeric(),
                         )
                     })
                 },
@@ -8689,6 +8703,7 @@ impl<'db> CallInference<'_, 'db> {
                     bounds,
                     self.call_expression_tcx.should_prefer_expected_type(),
                     self.call_expression_tcx.preserve_literals,
+                    self.numeric(),
                 )
             })
         })?;
@@ -8717,6 +8732,7 @@ impl<'db> CallInference<'_, 'db> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn solve_typevar(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -8725,6 +8741,7 @@ impl<'db> CallInference<'_, 'db> {
         bounds: &CandidateTypeVarSolution<'db>,
         prefer_declared: bool,
         preserve_literals: bool,
+        numeric: NumericPromotion,
     ) -> PathBoundSolution<'db> {
         let typevar = bounds.bound_typevar;
         let solved = CandidateSolutions::solve_with_preference(
@@ -8787,7 +8804,7 @@ impl<'db> CallInference<'_, 'db> {
                 return solution;
             }
 
-            let promoted = solution.promote(db, env);
+            let promoted = solution.promote_numbers(db, env, numeric);
 
             // If the TypeVar has an upper bound, only use the promoted type if it
             // still satisfies the bound.
@@ -8866,6 +8883,7 @@ impl<'db> CallInference<'_, 'db> {
                         bounds,
                         true,
                         self.call_expression_tcx.preserve_literals,
+                        self.numeric(),
                     ));
                 }
             }
@@ -9234,8 +9252,9 @@ impl<'db> CallInference<'_, 'db> {
                             .or_else(|| call_argument.source_type())
                             .unwrap_or_else(Type::unknown);
                         keyword_pack_fields.push(
-                            Parameter::keyword_only(Name::new(name))
-                                .with_annotated_type(field_type.promote(db, env)),
+                            Parameter::keyword_only(Name::new(name)).with_annotated_type(
+                                field_type.promote_numbers(db, env, self.numeric()),
+                            ),
                         );
                     }
                 }
@@ -10803,9 +10822,18 @@ pub(crate) struct Binding<'db> {
     /// can be `Self` (`class C[T = Self]`). Receiver binding has already happened by then, so the
     /// receiver is kept here and `Self` is re-bound whenever the return type is specialized.
     receiver_self_type: Option<Type<'db>>,
+
+    /// basedpython: the numeric model the call's inferred type arguments widen under, from the
+    /// arguments it was last checked with. see [`NumericPromotion::of_call`]
+    call_numeric: NumericPromotion,
 }
 
 impl<'db> Binding<'db> {
+    /// the numeric model the call's inferred type arguments widen under
+    fn call_numeric(&self) -> NumericPromotion {
+        self.call_numeric
+    }
+
     // TODO: Move the `inferable` parameter from `ConstraintSet.solutions` to each of the
     // various constructors.
     fn constraint_solver_scope(
@@ -10908,6 +10936,7 @@ impl<'db> Binding<'db> {
             parameter_tys: Box::from([]),
             errors: vec![],
             receiver_self_type: None,
+            call_numeric: NumericPromotion::SpecialCase,
         }
     }
 
@@ -11785,6 +11814,7 @@ impl<'db> Binding<'db> {
         // with those actually enforced by our typevar representation.
         let constraints = &ConstraintSetBuilder::new();
         let parameters = self.signature.parameters();
+        self.call_numeric = NumericPromotion::of_call(db, arguments.call_file());
 
         if parameters.is_top() {
             self.errors
@@ -12113,6 +12143,7 @@ impl<'db> Binding<'db> {
             &partial_application,
             self.inference,
             self.unspecialized_return_type(db),
+            NumericPromotion::of_call(db, arguments.call_file()),
         );
 
         if signature.parameters() == self.signature.parameters() {

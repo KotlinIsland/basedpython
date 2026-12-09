@@ -108,3 +108,43 @@ def f(x: str) -> None:
     reveal_type(float(x))  # revealed: final float
     reveal_type(float("1_000.5"))  # revealed: final float
 ```
+
+## in python files
+
+a `.py` file infers float literals too, and folds arithmetic over them to the
+float python computes, so the value a python module computes is the type it
+reads back:
+
+```python
+reveal_type(1.5)  # 1.5
+reveal_type(1 / 2)  # 0.5
+reveal_type(float("inf"))  # inf
+```
+
+the type cannot be written in a `.py` annotation, since python's typing has no
+literal type for a float, and where an inferred type is widened, as a class
+attribute or a list element is, a float literal widens as far as `float` does in
+that file: to `int | float` under the typing spec's numeric special case, and to
+`float` under `analysis.strict-float`
+
+```python
+class Config:
+    rate = 0.5
+
+reveal_type(Config().rate)  # int | float
+```
+
+the file that decides is the one doing the widening, wherever the literal was
+written. a python class attribute set to a `.by` constant is `int | float`, and
+a `.by` class attribute, or one in a module under `strict-float`, set to a
+python constant is `float`
+
+under the `ty-compatible` preset, or with
+
+```toml
+[tool.ty.analysis]
+float-literal-types = false
+```
+
+a `.py` float literal is inferred as `float`. complex literals keep their
+literal types in `.by` files only

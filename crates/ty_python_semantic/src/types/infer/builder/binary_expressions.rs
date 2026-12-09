@@ -1065,7 +1065,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     left_ty,
                     right_ty,
                     op,
-                    self.is_basedpython_file(),
+                    self.infers_float_literals(),
                     state,
                 );
 
@@ -1545,7 +1545,7 @@ pub(crate) fn literal_binary_op<'db>(
     left_ty: Type<'db>,
     right_ty: Type<'db>,
     op: ast::Operator,
-    is_basedpython: bool,
+    float_literals: bool,
     state: &mut BinaryInferenceState<'db>,
 ) -> Option<Type<'db>> {
     let (Type::LiteralValue(left), Type::LiteralValue(right)) = (left_ty, right_ty) else {
@@ -1575,10 +1575,10 @@ pub(crate) fn literal_binary_op<'db>(
 
         (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(m), ast::Operator::Div) => Some(
             // basedpython: int/int true division produces a float literal when the
-            // divisor is non-zero. for `.py` files (or div-by-zero) fall back to the
-            // float instance to preserve typeshed's `int|float` widening behaviour
+            // divisor is non-zero and the file infers float literals. otherwise (or on
+            // division by zero) fall back to the float instance
             match int_true_divide(n.as_i64(), m.as_i64()) {
-                Evaluated::Value(quotient) if is_basedpython => Type::float_literal(quotient),
+                Evaluated::Value(quotient) if float_literals => Type::float_literal(quotient),
                 _ => KnownClass::Float.to_instance(db, env),
             },
         ),
@@ -1615,7 +1615,7 @@ pub(crate) fn literal_binary_op<'db>(
                 // to `float.__pow__`, each converted to the nearest float
                 #[expect(clippy::cast_precision_loss)]
                 match float_pow(n.as_i64() as f64, m.as_i64() as f64) {
-                    Evaluated::Value(power) if is_basedpython => Type::float_literal(power),
+                    Evaluated::Value(power) if float_literals => Type::float_literal(power),
                     _ => KnownClass::Float.to_instance(db, env),
                 }
             } else {
@@ -1738,7 +1738,7 @@ pub(crate) fn literal_binary_op<'db>(
             Type::int_literal(i64::from(b1)),
             right_ty,
             op,
-            is_basedpython,
+            float_literals,
             state,
         ),
 
@@ -1748,7 +1748,7 @@ pub(crate) fn literal_binary_op<'db>(
             left_ty,
             Type::int_literal(i64::from(b2)),
             op,
-            is_basedpython,
+            float_literals,
             state,
         ),
 

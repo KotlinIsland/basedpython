@@ -228,6 +228,13 @@
             "$ref": "#/definitions/string"
           }
         },
+        "float-literal-types": {
+          "description": "Whether a float literal in a `.py` file is inferred as a literal type of its own. This is a\nbasedpython feature.\n\n```python\nreveal_type(1.5)  # 1.5\nreveal_type(1 / 2)  # 0.5\nreveal_type(-1.5)  # -1.5\nreveal_type(float(\"inf\"))  # inf\n```\n\nArithmetic over literals folds to the float python computes, and an operation that raises\nat runtime, such as `1.0 / 0` or `10.0 ** 400`, is not folded. Where an inferred type is\nwidened, as a class attribute or a list element is, a float literal widens as far as\n`float` does in the module doing the widening, wherever the literal was written: to\n`int | float` under the typing spec's numeric special case.\nA float literal type still cannot be written in a `.py` annotation, since `Literal[1.5]`\nis not a literal type python's typing accepts.\n\nWhen set to `false`, a float literal in a `.py` file is inferred as `float`. A `.by` file\ninfers float literals either way.\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "implicit-object-repr-exempt-types": {
           "description": "A list of classes never reported as an\n[`implicit-object-repr`](rules.md#implicit-object-repr).\n\nA class deriving from one of these is exempt too, so listing a base opts out a whole\nhierarchy.\n\nEntries are qualified class names (`decimal.Decimal`). A class in `builtins` may also be\nspelled bare (`int`).",
           "type": [

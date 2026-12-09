@@ -238,6 +238,7 @@ Settings: Settings {
         bivariant_private_attributes: true,
         precise_unsolved_typevars: true,
         checked_operator_operands: true,
+        float_literal_types: true,
         lexical_return_callable_typevars: false,
         lexical_return_callable_typevars_in_typeshed: false,
         overlapping_condition_exempt_types: [],

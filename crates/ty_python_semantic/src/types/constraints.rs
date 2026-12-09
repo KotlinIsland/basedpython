@@ -6123,7 +6123,9 @@ mod tests {
         TypeVarBoundOrConstraintsEvaluation, TypeVarConstraints, TypeVarDefaultEvaluation,
         TypeVarInstance,
     };
-    use crate::types::{BoundTypeVarInstance, KnownClass, SubclassOfType, TypeVarVariance};
+    use crate::types::{
+        BoundTypeVarInstance, KnownClass, NumericPromotion, SubclassOfType, TypeVarVariance,
+    };
     use ruff_db::files::system_path_to_file;
     use ruff_db::system::DbWithWritableSystem;
     use ruff_python_ast::name::Name;
@@ -7024,7 +7026,10 @@ mod tests {
                 PathBoundSolution::BudgetExceeded { fallback: None },
             ),
         ] {
-            assert_eq!(solution.map(|ty| ty.promote(db, &env)), expected);
+            assert_eq!(
+                solution.map(|ty| ty.promote_numbers(db, &env, NumericPromotion::SpecialCase)),
+                expected
+            );
         }
     }
 

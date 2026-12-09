@@ -478,7 +478,7 @@ fn target<'db>(
     }
     // literals promote to their instance form (`Literal[3]` → `int`,
     // `LiteralString` → `str`, enum literals → the enum class)
-    let ty = ty.promote(db, env);
+    let ty = ty.promote_numbers_in(db, env, file);
     match ty {
         Type::NominalInstance(instance) => {
             if ty.is_none(db) {

@@ -9048,7 +9048,7 @@ pub(crate) fn report_undeclared_protocol_member(
     if definition.kind(db).is_unannotated_assignment() {
         let env = &context.program_environment();
         let binding_type = binding_type(db, definition);
-        let suggestion = binding_type.promote(db, env);
+        let suggestion = binding_type.promote_numbers_in(db, env, definition.file(db));
 
         if should_give_hint(db, env, suggestion) {
             diagnostic.set_primary_annotation_message(format_args!(

@@ -160,7 +160,7 @@ x: int = 1.5
     success: false
     exit_code: 1
     ----- stdout -----
-    test.py:1:10: error[invalid-assignment] Object of type `float` is not assignable to `int`
+    test.py:1:10: error[invalid-assignment] Object of type `0.5` is not assignable to `int`
     Found 1 diagnostic
 
     ----- stderr -----
