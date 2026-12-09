@@ -912,6 +912,54 @@ pub(in crate::types) fn abstract_relation_model<'a, 'db>(
     Some((target, to))
 }
 
+/// the abstract model `class` is, where calling it reaches django's `Model.__init__`, which
+/// raises `TypeError("Abstract models cannot be instantiated.")` for a model whose `Meta` is
+/// abstract
+///
+/// only a call that reaches it is told: the class's `__init__` is django's `Model`'s, its
+/// `__new__` `object`'s and its metaclass's `__call__` `type`'s
+pub(in crate::types) fn instantiated_abstract_model<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> bool {
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return false;
+    }
+    let declarer_is = |class: StaticClassLiteral<'db>, name: &str, known: KnownClass| {
+        first_declaring_class(db, class, name).is_some_and(|owner| owner.is_known(db, known))
+    };
+    if !declarer_is(class, "__init__", KnownClass::DjangoModel)
+        || !declarer_is(class, "__new__", KnownClass::Object)
+    {
+        return false;
+    }
+    let Some(metaclass) = class
+        .metaclass(db)
+        .as_class_literal()
+        .and_then(ClassLiteral::as_static)
+    else {
+        return false;
+    };
+    declarer_is(metaclass, "__call__", KnownClass::Type)
+        && creation_class(db, class).is_some_and(|twin| model_abstractness(db, twin) == Some(true))
+}
+
+/// the first class in `class`'s mro whose body declares `name`
+fn first_declaring_class<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<StaticClassLiteral<'db>> {
+    class
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|candidate| candidate.class_literal(db).as_static())
+        .find(|candidate| {
+            all_end_of_scope_members(db, candidate.body_scope(db))
+                .any(|member| member.member.name == name)
+        })
+}
+
 /// the names `meta`, the `Meta` a class statement in the body of `model`
 /// declares, binds that `Options.contribute_to_class` refuses, each with a
 /// binding of it, in the order the body first names them

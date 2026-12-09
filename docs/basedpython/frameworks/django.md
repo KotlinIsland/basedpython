@@ -51,6 +51,8 @@ what django refuses in a model's definition, as it creates the class or in the s
 - a relation field given an abstract model as its `to`, as `ForeignKey(Stamped, ...)`: the app registry holds no abstract model (`fields.E300`). a model named by a string that the app registry doesn't hold isn't reported
 - a name a model's `Meta` binds that isn't one of its options, as `verbose_name = "book"` or `index_together`, which django 5.1 removed: django raises `TypeError` as it creates the model, abstract or not. the options are the `DEFAULT_NAMES` of the installed django's `django.db.models.options`, and a name beginning with `_`, one the `Meta` inherits, and one a branch may leave unbound are left alone
 
+calling an abstract model, as `Stamped()`, is reported as `abstract-class-instantiation`: django's `Model.__init__` raises `TypeError` for it. `type[Stamped]`, which may be a concrete model, and a model whose own `__init__` or `__new__` may not reach django's aren't reported
+
 ### queries
 
 - queryset API: `filter()`, `get()`, `exclude()`, `create()`, `all()` are typed

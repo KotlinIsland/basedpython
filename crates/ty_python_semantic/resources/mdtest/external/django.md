@@ -1190,6 +1190,59 @@ class Page(Revisioned):
     pass
 ```
 
+## Instantiating an abstract model
+
+django's `Model.__init__` raises `TypeError` for a model whose `Meta` is abstract:
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+class Entry(Stamped):
+    pass
+
+Entry()  # ok
+Stamped()  # snapshot: abstract-class-instantiation
+```
+
+```snapshot
+error[abstract-class-instantiation]: Cannot instantiate abstract model `Stamped`
+  --> src/mdtest_snippet.py:13:1
+   |
+13 | Stamped()  # snapshot: abstract-class-instantiation
+   | ^^^^^^^^^ This call will raise `TypeError` at runtime
+info: django's `Model.__init__` refuses a model whose `Meta` is abstract
+```
+
+`type[Stamped]` may be a concrete model, and a model's own `__init__` may not reach django's:
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+class Placeholder(models.Model):
+    def __init__(self) -> None:
+        pass
+
+    class Meta:
+        abstract = True
+
+def make(model: type[Stamped]) -> Stamped:
+    return model()  # ok
+
+Placeholder()  # ok
+```
+
 ## Dynamic field facts degrade gracefully
 
 Without a settings module, the installed apps can't be told, so neither can the model a string `to=`

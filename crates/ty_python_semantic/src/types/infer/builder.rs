@@ -14773,6 +14773,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         class,
                         &abstract_methods,
                     );
+                } else if let Some(model) = class.class_literal(db).as_static()
+                    && django::instantiated_abstract_model(db, model)
+                    && let Some(builder) = self
+                        .context
+                        .report_lint(&ABSTRACT_CLASS_INSTANTIATION, call_expression)
+                {
+                    let mut diagnostic = builder.into_diagnostic(format_args!(
+                        "Cannot instantiate abstract model `{}`",
+                        model.name(db)
+                    ));
+                    diagnostic.set_primary_annotation_message(
+                        "This call will raise `TypeError` at runtime",
+                    );
+                    diagnostic
+                        .info("django's `Model.__init__` refuses a model whose `Meta` is abstract");
                 }
             }
         }
