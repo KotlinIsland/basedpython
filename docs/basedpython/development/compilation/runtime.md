@@ -819,6 +819,33 @@ a `type` statement evaluates what it names when it is first read, so one the bod
 read itself names the compiled classes, and so does a type a compiled function evaluates.
 a class whose annotations hold one the body evaluated has no `__annotations__`
 
+a `property` cannot be written, and a copy of one is not the same value: it would lose the
+name a class body gave it, which its no-setter error quotes, and whether its doc came off
+the getter. so a compiled class holds the very `property` the body made, and a getter or
+setter the body defined at module level stays the interpreted definition the `property` was
+handed. the two call the same way, so only `is` against the function's name differs, as it
+does through the module's own name for the `property`:
+
+```python
+def _get(self) -> int:
+    return 1
+
+
+shown = property(_get)
+
+
+class Box:
+    value = shown
+
+
+Box.__dict__["value"] is shown  # both: True
+Box.value.fget is _get  # python: True; compiled: False
+```
+
+a `property` holding a class or an instance the module replaced cannot keep it, and its
+class holds a copy holding the replacement instead, which does not have the name a class
+body gave the original
+
 ### what the body wrote over a definition's name
 
 installing a definition is only right while its name still holds what the definition

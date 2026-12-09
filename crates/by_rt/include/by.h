@@ -7651,30 +7651,44 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         }
         return settled ? By_NewRef(value) : NULL;
     }
-    /* a `property` cannot be written either, so where one of its halves has to move, a
-     * settled copy is built from the settled halves, as a tuple's is. `S.x = property(get,
-     * _set)` after the `class` statement holds the interpreted `_set`, and a copy holding
-     * the function standing under that name is the one the type has to be given */
+    /* a `property` cannot be written either, and unlike a tuple no copy of one is the same
+     * value: the name `__set_name__` gave it, which its no-setter error quotes, and whether
+     * its doc came off the getter, which `.getter(...)` reads, are read back through
+     * nothing. so it is carried as itself wherever each half can stay where it stands. a
+     * half that is a definition this module replaced stays, settled in place: it and the
+     * function now under its name agree on every call and differ only on `is`, which is
+     * what the module's own name for the property answers too. `S.x = property(get, _set)`
+     * after the `class` statement is that shape.
+     *
+     * a half that has to be replaced by something that would not agree with it — a class
+     * that became a type, an instance moved onto one — cannot stay, and a copy holding the
+     * replacements is the closest that can stand, as a tuple's is */
     if (Py_TYPE(value) == &PyProperty_Type) {
         static const char *const halves[] = {"fget", "fset", "fdel"};
         PyObject *settled[3] = {NULL, NULL, NULL};
         PyObject *doc, *copy = NULL;
-        int moved = 0, refused = 0;
-        for (index = 0; index < 3; index++) {
+        int stays = 1, refused = 0;
+        for (index = 0; index < 3 && !refused; index++) {
             PyObject *half = PyObject_GetAttrString(value, halves[index]);
+            PyObject *replaced;
             if (half == NULL) {
                 PyErr_Clear();
                 refused = 1;
                 break;
             }
-            settled[index] = By_SettledValue(half, twins, depth - 1);
-            if (settled[index] == NULL) refused = 1;
-            else if (settled[index] != half) moved = 1;
+            replaced = By_TwinFor(half, twins);
+            if (replaced != NULL && PyFunction_Check(half) && PyFunction_Check(replaced)) {
+                if (!By_SettleFunction(half, twins, depth - 1)) stays = 0;
+                settled[index] = By_NewRef(replaced);
+            } else {
+                settled[index] = By_SettledValue(half, twins, depth - 1);
+                if (settled[index] == NULL) refused = 1;
+                else if (settled[index] != half) stays = 0;
+            }
             Py_DECREF(half);
-            if (refused) break;
         }
-        if (!refused && !moved) copy = By_NewRef(value);
-        if (!refused && moved) {
+        if (!refused && stays) copy = By_NewRef(value);
+        if (!refused && !stays) {
             doc = PyObject_GetAttrString(value, "__doc__");
             if (doc != NULL) {
                 copy = PyObject_CallFunctionObjArgs((PyObject *)&PyProperty_Type, settled[0],

@@ -54109,6 +54109,109 @@ True",
 }
 
 #[test]
+fn a_property_carried_onto_a_compiled_class_is_the_object_the_module_made() {
+    // each `property` here holds a module-level function the compiled module replaces with
+    // its own, and each class holding one is compiled. the class holds the very object the
+    // module made, so it is the one every other holder has, it keeps the name a class body
+    // gave it, which the no-setter error quotes, and its doc is still the getter's, so a
+    // `.getter(...)` takes the new getter's. `Holder.made` holds a class, which cannot stay
+    // as it stands, so its class takes a copy holding the compiled class
+    let Some(project) = AgreeingProject::new(
+        "carriedpropertyitself",
+        &[
+            (
+                "a",
+                "\
+def _ten(s: object) -> int:
+    \"ten\"
+    return 10
+
+def _set(s: object, v: object):
+    s.__dict__[\"seen\"] = v
+
+class Base:
+    def __init__(self):
+        self.x = 1
+
+    def get(self) -> int:
+        return self.x
+
+class Kid(Base):
+    pass
+
+over = property(_ten, _set)
+Kid.x = over
+
+class Plain:
+    shown = property(_ten)
+
+    def m(self) -> int:
+        return 1
+
+class Owner:
+    def __init__(self, of: object):
+        self.of = of
+
+class Holder:
+    def m(self) -> int:
+        return 3
+
+Holder.made = property(Owner)
+",
+            ),
+            (
+                "b",
+                "\
+from a import Base
+
+def _twenty(s: object) -> int:
+    \"twenty\"
+    return 20
+
+named = property(_twenty)
+
+class Shown:
+    y = named
+
+    def m(self) -> int:
+        return 2
+
+class Sub(Base):
+    pass
+
+Sub.x = named
+",
+            ),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+import a, b
+def g(s):
+    \"g\"
+print(a.Kid.__dict__['x'] is a.over, a.Kid().x, vars(a.Kid()))
+print(b.Shown.__dict__['y'] is b.named, b.Sub.__dict__['x'] is b.named, tried(b.Sub))
+shown = a.Plain.__dict__['shown']
+print(tried(setattr, a.Plain(), 'shown', 1), shown.__doc__, shown.getter(g).__doc__)
+print(isinstance(a.Holder().made, a.Owner), a.Holder.__dict__['made'].fget is a.Owner)
+compiled = 'method_descriptor' if native else 'function'
+print(type(a.Base.get).__name__ == type(a.Plain.m).__name__ == type(b.Shown.m).__name__ == compiled)
+print(type(a.Holder.m).__name__ == compiled)
+",
+        "\
+True 10 {'seen': 1}
+True True AttributeError: property 'y' of 'Sub' object has no setter
+AttributeError: property 'shown' of 'Plain' object has no setter ten g
+True True
+True
+True",
+    );
+}
+
+#[test]
 fn a_property_put_on_a_base_after_import_reaches_every_class_over_it() {
     // the class over `Base` reaches the field through `Base`'s own descriptor rather than
     // one of its own, so a `property` written onto `Base` once the module is imported
