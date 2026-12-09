@@ -189,6 +189,8 @@ def f(x: Range[0, 10]):
 
 ## Ranges and unions
 
+### Assignability
+
 A range is assignable to a union whose members cover it between them:
 
 ```py
@@ -222,16 +224,18 @@ static_assert(is_subtype_of(Literal[0, 1], Range[0, 3]))
 static_assert(not is_subtype_of(Range[0, 3], Literal[0, 1]))
 ```
 
-A range is an ordinary union member, which absorbs the int literals inside it and keeps the others:
+### Merging members
+
+A union keeps its int literals and ranges as a set of intervals. A range absorbs the int literals
+inside it and keeps the others:
 
 ```py
 from typing import Literal
 from ty_extensions import Range
 
-def f(a: Range[0, 10] | Literal[5, 100], b: Literal[100, 5] | Range[0, 10], c: Range[0, 10] | int):
+def f(a: Range[0, 10] | Literal[5, 100], b: Literal[100, 5] | Range[0, 10]):
     reveal_type(a)  # revealed: Range[0, 10] | Literal[100]
     reveal_type(b)  # revealed: Literal[100] | Range[0, 10]
-    reveal_type(c)  # revealed: int
 ```
 
 A range is absorbed by a wider one:
@@ -239,10 +243,115 @@ A range is absorbed by a wider one:
 ```py
 from ty_extensions import Range
 
-def f(a: Range[0, 10] | Range[3, 5], b: Range[3, 5] | Range[0, 10], c: Range[0, 5] | Range[3, 10]):
+def f(a: Range[0, 10] | Range[3, 5], b: Range[3, 5] | Range[0, 10]):
     reveal_type(a)  # revealed: Range[0, 10]
     reveal_type(b)  # revealed: Range[0, 10]
-    reveal_type(c)  # revealed: Range[0, 5] | Range[3, 10]
+```
+
+Members that overlap or touch merge into one range:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(
+    a: Range[0, 5] | Range[3, 10],
+    b: Range[0, 5] | Range[5, 9],
+    c: Range[0, 5] | Literal[5],
+    d: Literal[-1] | Range[0, 5],
+):
+    reveal_type(a)  # revealed: Range[0, 10]
+    reveal_type(b)  # revealed: Range[0, 9]
+    reveal_type(c)  # revealed: Range[0, 6]
+    reveal_type(d)  # revealed: Range[-1, 5]
+```
+
+Two int literals do not merge with each other, only with a range, so a union of int literals is
+shown as written. A range merges with a run of literals next to it:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(a: Literal[0, 1], b: Literal[3, 4] | Range[5, 9], c: Literal[0, 2] | Range[1, 3]):
+    reveal_type(a)  # revealed: Literal[0, 1]
+    reveal_type(b)  # revealed: Range[3, 9]
+    reveal_type(c)  # revealed: Range[0, 3]
+```
+
+The members are the same whatever order the literals and ranges are written in:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(
+    a: Literal[0, 1] | Range[1, 3],
+    b: Literal[0] | Range[1, 3] | Literal[1],
+    c: Range[1, 3] | Literal[1, 0],
+    d: Literal[5] | Range[0, 3] | Literal[3, 10],
+    e: Literal[5, 3, 10] | Range[0, 3],
+):
+    reveal_type(a)  # revealed: Range[0, 3]
+    reveal_type(b)  # revealed: Range[0, 3]
+    reveal_type(c)  # revealed: Range[0, 3]
+    reveal_type(d)  # revealed: Literal[5, 10] | Range[0, 4]
+    reveal_type(e)  # revealed: Literal[5, 10] | Range[0, 4]
+```
+
+An int literal inferred from an expression is promotable, and one inside an unpromotable range is
+absorbed by it:
+
+```py
+from ty_extensions import Range
+
+def f(r: Range[0, 10], flag: bool):
+    reveal_type(r if flag else 5)  # revealed: Range[0, 10]
+    reveal_type(5 if flag else r)  # revealed: Range[0, 10]
+```
+
+### `int`
+
+`int` absorbs every int literal and range in a union:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(a: Range[0, 10] | int, b: Literal[20] | Range[0, 10] | int):
+    reveal_type(a)  # revealed: int
+    reveal_type(b)  # revealed: int
+```
+
+### `final int`
+
+So does `final int`:
+
+```by
+from ty_extensions import Range
+
+def f(a: Range[0, 10] | 20 | final int, b: final int | Range[0, 10]):
+    reveal_type(a)  # revealed: final int
+    reveal_type(b)  # revealed: final int
+```
+
+### The literal limit
+
+A union holds at most 8192 int literals and ranges. Past that, they widen to the one range spanning
+all of them, which still holds every value they held:
+
+```py
+from typing import Literal
+
+def _(literals_2: Literal[0, 1], flag: bool):
+    literals_4 = 2 * literals_2 + literals_2
+    literals_16 = 4 * literals_4 + literals_4
+    literals_256 = 16 * literals_16 + literals_16
+    literals_4096 = 16 * literals_256 + literals_16
+    literals_8192 = 2 * literals_4096 + literals_2
+
+    reveal_type(literals_8192 if flag else 8192)  # revealed: Range[0, 8193]
+    reveal_type(literals_8192 if flag else -5)  # revealed: Range[-5, 8192]
 ```
 
 ## Disjointness

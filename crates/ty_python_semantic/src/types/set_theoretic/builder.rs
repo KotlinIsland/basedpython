@@ -56,7 +56,7 @@ use crate::types::class::StaticClassLiteral;
 use crate::types::class_base::ClassBase;
 use crate::types::enums::EnumComplement;
 use crate::types::function::{FunctionLiteral, FunctionType};
-use crate::types::int_range::IntInterval;
+use crate::types::int_range::{IntInterval, IntSet, IntervalSet};
 use crate::types::regex;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
 use crate::types::visitor::any_over_type;
@@ -269,6 +269,15 @@ fn normalize_covered_literal_exclusions<'db>(
     if literals.is_empty() {
         return false;
     }
+    // basedpython: the int literals and ranges cover an excluded int literal or range between
+    // them, as `Range[0, 5] | Range[5, 10]` covers `Literal[7]` and `Range[2, 8]`
+    let mut ints = IntervalSet::default();
+    for (position, ty) in types.iter().enumerate() {
+        if let Some(interval) = IntInterval::of_type(db, *ty) {
+            ints.insert(interval, position);
+        }
+    }
+    let ints: Vec<_> = ints.intervals().collect();
 
     let mut changed = false;
     for ty in types {
@@ -279,6 +288,8 @@ fn normalize_covered_literal_exclusions<'db>(
             excluded
                 .as_literal_value_kind()
                 .is_some_and(|literal| literals.contains(&literal))
+                || IntInterval::of_type(db, excluded)
+                    .is_some_and(|excluded| excluded.uncovered_by(&ints).is_empty())
         }) {
             *ty = widened;
             changed = true;
@@ -550,11 +561,8 @@ impl<'db> LiteralReceiverMethod<'db> {
 #[derive(Clone, Debug)]
 enum UnionElement<'db> {
     Type(Type<'db>),
-    // A map from integer literals to their promotability.
-    //
-    // Note that an unpromotable literal takes higher precedence than the identical literal
-    // in its promotable form.
-    IntLiterals(FxOrderMap<i64, bool>),
+    /// basedpython: the int literals and ranges, by promotability. see [`IntSet`]
+    IntSet(IntSet),
     StringLiterals(FxOrderMap<StringLiteralType<'db>, bool>),
     BytesLiterals(FxOrderMap<BytesLiteralType<'db>, bool>),
     EnumLiterals {
@@ -573,7 +581,7 @@ impl<'db> UnionElement<'db> {
     fn type_count(&self) -> usize {
         match self {
             UnionElement::Type(_) => 1,
-            UnionElement::IntLiterals(literals) => literals.len(),
+            UnionElement::IntSet(set) => set.member_count(),
             UnionElement::StringLiterals(literals) => literals.len(),
             UnionElement::BytesLiterals(literals) => literals.len(),
             UnionElement::EnumLiterals { literals, .. } => literals.len(),
@@ -596,7 +604,7 @@ impl<'db> UnionElement<'db> {
             // A widened literal group must absorb matching literals from later iterations for
             // recovery to converge. Preserve that exact fallback reduction without relation queries.
             return match self {
-                UnionElement::IntLiterals(_) => {
+                UnionElement::IntSet(_) => {
                     ReduceResult::KeepIf(!other_type.is_instance_of(db, KnownClass::Int))
                 }
                 UnionElement::StringLiterals(_) => {
@@ -624,8 +632,25 @@ impl<'db> UnionElement<'db> {
         }
 
         match self {
-            UnionElement::IntLiterals(literals) => {
-                Self::reduce_literals(db, env, other_type, LiteralKind::Int, literals)
+            UnionElement::IntSet(set) => {
+                if other_type.is_class_object_for_literals() {
+                    return ReduceResult::KeepIf(true);
+                }
+                let member_type =
+                    |(interval, promotable): (IntInterval, bool)| interval.to_type(db, promotable);
+                // a type that does not split int literals answers alike for every int literal
+                // and range, since a range is only a set of exact ints
+                if !other_type.splits_literals(db, LiteralKind::Int) {
+                    return ReduceResult::KeepIf(set.any_member().is_some_and(|member| {
+                        !member_type(member).is_redundant_with(db, env, other_type)
+                    }));
+                }
+                Self::reduce_members(
+                    db,
+                    env,
+                    other_type,
+                    set.members().into_iter().map(member_type),
+                )
             }
             UnionElement::StringLiterals(literals) => {
                 Self::reduce_literals(db, env, other_type, LiteralKind::String, literals)
@@ -721,7 +746,7 @@ impl<'db> UnionElement<'db> {
         let mut keep = keep.iter();
         let mut retain_next = || *keep.next().expect("one decision per literal");
         match self {
-            UnionElement::IntLiterals(literals) => literals.retain(|_, _| retain_next()),
+            UnionElement::IntSet(set) => set.retain(retain_next),
             UnionElement::StringLiterals(literals) => literals.retain(|_, _| retain_next()),
             UnionElement::BytesLiterals(literals) => literals.retain(|_, _| retain_next()),
             UnionElement::EnumLiterals { literals, .. } => literals.retain(|_, _| retain_next()),
@@ -969,9 +994,8 @@ impl<'db> UnionBuilder<'db> {
         let mut replace_with = vec![];
         for elem in &self.elements {
             match elem {
-                UnionElement::IntLiterals(_) => {
-                    replace_with.push(KnownClass::Int.to_instance(db, &self.env));
-                }
+                // basedpython: the int set widens to its hull below
+                UnionElement::IntSet(_) => {}
                 UnionElement::StringLiterals(_) => {
                     replace_with.push(KnownClass::Str.to_instance(db, &self.env));
                 }
@@ -983,6 +1007,17 @@ impl<'db> UnionBuilder<'db> {
                     replace_with.push(enum_literal.enum_class_instance(db, &self.env));
                 }
                 UnionElement::LiteralReceiverMethods { .. } | UnionElement::Type(_) => {}
+            }
+        }
+        // basedpython: there is no relation query in recovery, so the hull simply takes the
+        // place of the members it spans
+        for element in &mut self.elements {
+            if let UnionElement::IntSet(set) = element
+                && let Some((hull, promotable)) = set.hull()
+            {
+                let mut widened = IntSet::default();
+                widened.insert(hull, promotable);
+                *set = widened;
             }
         }
         for ty in replace_with {
@@ -1008,6 +1043,29 @@ impl<'db> UnionBuilder<'db> {
             MAX_RECURSIVE_UNION_LITERALS
         } else {
             MAX_NON_RECURSIVE_UNION_LITERALS
+        }
+    }
+
+    /// basedpython: replace the int set at `index` by `hull`, a range spanning its members
+    ///
+    /// the hull goes through the checks every int literal does, so that it can absorb a member
+    /// none of the values it replaces did. it is inserted into the group emptied for it, which
+    /// keeps the group's place in the union, and the group is removed if those checks leave it
+    /// empty
+    fn widen_int_set(
+        &mut self,
+        index: usize,
+        hull: LiteralValueType<'db>,
+        seen_aliases: &mut Vec<Type<'db>>,
+    ) {
+        self.checks = None;
+        self.elements[index] = UnionElement::IntSet(IntSet::default());
+        self.add_builtin_literal(hull, LiteralKind::Int, seen_aliases);
+        if let Some(UnionElement::IntSet(set)) = self.elements.get(index)
+            && set.is_empty()
+        {
+            self.checks = None;
+            self.elements.remove(index);
         }
     }
 
@@ -1091,15 +1149,30 @@ impl<'db> UnionBuilder<'db> {
                         (kind, element),
                         (LiteralKind::String, UnionElement::StringLiterals(_))
                             | (LiteralKind::Bytes, UnionElement::BytesLiterals(_))
-                            | (LiteralKind::Int, UnionElement::IntLiterals(_))
+                            | (LiteralKind::Int, UnionElement::IntSet(_))
                     ) {
                         continue;
                     }
                     if element.type_count() >= self.literal_limit() {
-                        self.add_in_place_impl(
-                            literal.fallback_instance(db, &self.env),
-                            seen_aliases,
-                        );
+                        // basedpython: the int set widens to its hull, a subset of `int` that
+                        // still holds every value it held
+                        if let UnionElement::IntSet(set) = element
+                            && let Some(interval) = literal.int_interval(db)
+                        {
+                            let (hull, promotable) =
+                                set.hull_with(interval, literal.is_promotable());
+                            self.widen_int_set(
+                                index,
+                                hull.to_literal(db, promotable)
+                                    .with_recursively_defined(literal.recursively_defined()),
+                                seen_aliases,
+                            );
+                        } else {
+                            self.add_in_place_impl(
+                                literal.fallback_instance(db, &self.env),
+                                seen_aliases,
+                            );
+                        }
                         return;
                     }
                     group = Some(index);
@@ -1131,17 +1204,20 @@ impl<'db> UnionBuilder<'db> {
         if let Some(index) = group {
             let entry = match (&mut self.elements[index], literal.kind()) {
                 (UnionElement::StringLiterals(values), LiteralValueTypeKind::String(value)) => {
-                    values.entry(value).or_insert(promotable)
+                    Some(values.entry(value).or_insert(promotable))
                 }
                 (UnionElement::BytesLiterals(values), LiteralValueTypeKind::Bytes(value)) => {
-                    values.entry(value).or_insert(promotable)
+                    Some(values.entry(value).or_insert(promotable))
                 }
-                (UnionElement::IntLiterals(values), LiteralValueTypeKind::Int(value)) => {
-                    values.entry(value.as_i64()).or_insert(promotable)
+                (UnionElement::IntSet(set), _) if let Some(interval) = literal.int_interval(db) => {
+                    set.insert(interval, promotable);
+                    None
                 }
                 _ => unreachable!("group matches the incoming literal kind"),
             };
-            *entry &= promotable;
+            if let Some(entry) = entry {
+                *entry &= promotable;
+            }
         } else {
             self.elements.push(match literal.kind() {
                 LiteralValueTypeKind::String(value) => {
@@ -1150,8 +1226,12 @@ impl<'db> UnionBuilder<'db> {
                 LiteralValueTypeKind::Bytes(value) => {
                     UnionElement::BytesLiterals(FxOrderMap::from_iter([(value, promotable)]))
                 }
-                LiteralValueTypeKind::Int(value) => {
-                    UnionElement::IntLiterals(FxOrderMap::from_iter([(value.as_i64(), promotable)]))
+                LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_)
+                    if let Some(interval) = literal.int_interval(db) =>
+                {
+                    let mut set = IntSet::default();
+                    set.insert(interval, promotable);
+                    UnionElement::IntSet(set)
                 }
                 _ => unreachable!("only built-in literal groups are handled here"),
             });
@@ -1183,7 +1263,7 @@ impl<'db> UnionBuilder<'db> {
                     self.recursively_defined.or(union.recursively_defined(db));
                 if self.cycle_recovery && self.recursively_defined.is_yes() {
                     let literals = self.elements.iter().fold(0, |acc, elem| match elem {
-                        UnionElement::IntLiterals(literals) => acc + literals.len(),
+                        UnionElement::IntSet(set) => acc + set.member_count(),
                         UnionElement::StringLiterals(literals) => acc + literals.len(),
                         UnionElement::BytesLiterals(literals) => acc + literals.len(),
                         UnionElement::EnumLiterals { literals, .. } => acc + literals.len(),
@@ -1215,7 +1295,7 @@ impl<'db> UnionBuilder<'db> {
                     LiteralValueTypeKind::Bytes(_) => {
                         self.add_builtin_literal(literal, LiteralKind::Bytes, seen_aliases);
                     }
-                    LiteralValueTypeKind::Int(_) => {
+                    LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::IntRange(_) => {
                         self.add_builtin_literal(literal, LiteralKind::Int, seen_aliases);
                     }
                     LiteralValueTypeKind::Enum(enum_member_to_add) => {
@@ -1314,10 +1394,7 @@ impl<'db> UnionBuilder<'db> {
                             self.elements.swap_remove(index);
                         }
                     }
-                    // basedpython: a range is an ordinary member, whose relations to the int
-                    // literals decide which of them it absorbs
-                    LiteralValueTypeKind::IntRange(_)
-                    | LiteralValueTypeKind::Bool(_)
+                    LiteralValueTypeKind::Bool(_)
                     | LiteralValueTypeKind::LiteralString
                     | LiteralValueTypeKind::Float(_)
                     | LiteralValueTypeKind::Complex(_)
@@ -1909,10 +1986,11 @@ impl<'db> UnionBuilder<'db> {
         let mut types = Vec::with_capacity(type_count);
         for element in self.elements {
             match element {
-                UnionElement::IntLiterals(literals) => {
-                    types.extend(literals.into_iter().map(|(literal, promotable)| {
+                UnionElement::IntSet(set) => {
+                    types.extend(set.members().into_iter().map(|(interval, promotable)| {
                         Type::from(
-                            LiteralValueType::new(literal, promotable)
+                            interval
+                                .to_literal(db, promotable)
                                 .with_recursively_defined(recursively_defined),
                         )
                     }));
@@ -3480,7 +3558,7 @@ mod tests {
 
     use super::NegativeIntersectionElements::{Multiple, Shared};
     use super::{
-        IntersectionBuilder, IntersectionPolarity, IntersectionType,
+        IntInterval, IntersectionBuilder, IntersectionPolarity, IntersectionType,
         MAX_NON_RECURSIVE_UNION_LITERALS, MAX_RECURSIVE_UNION_LITERALS, RecursivelyDefined, Type,
         UnionBuilder, UnionType, simplify_intersection_pair, simplify_intersection_pair_impl,
     };
@@ -3633,7 +3711,15 @@ mod tests {
             UnionBuilder::add,
         );
 
-        assert_eq!(union.build(), KnownClass::Int.to_instance(db, &env));
+        // basedpython: the int literals widen to their hull
+        let hull = IntInterval::new(Some(0), Some(literal_limit)).expect("a non-empty interval");
+        assert_eq!(
+            union.build(),
+            Type::LiteralValue(
+                hull.to_literal(db, true)
+                    .with_recursively_defined(RecursivelyDefined::Yes)
+            )
+        );
 
         // basedpython: float literals have no `UnionElement` group of their own, so they are
         // bounded by `widen_ungrouped_literals` instead. A loop doubling a float — the shape
@@ -4087,7 +4173,10 @@ mod tests {
         let literal_limit =
             i64::try_from(MAX_NON_RECURSIVE_UNION_LITERALS).expect("literal limit fits in i64");
         let widening_literal = Type::int_literal(literal_limit);
-        let expected = KnownClass::Int.to_instance(db, &env);
+        // basedpython: the int literals widen to their hull
+        let expected = IntInterval::new(Some(0), Some(literal_limit))
+            .expect("a non-empty interval")
+            .to_type(db, true);
 
         let elements = (0..literal_limit).map(Type::int_literal).chain([marker]);
         let union = UnionType::from_elements(db, &env, elements).expect_union();

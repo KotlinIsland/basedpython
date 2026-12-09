@@ -27,6 +27,7 @@ use crate::types::class::{ClassLiteral, ClassType, GenericAlias};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::function::{FunctionType, OverloadLiteral};
 use crate::types::generics::{GenericContext, Specialization, walk_specialization_types};
+use crate::types::int_range::merged_int_members;
 use crate::types::protocol_class::{InlineProtocolMemberForm, ProtocolInterface};
 use crate::types::recursive::RecursiveType;
 use crate::types::reified_infer::class_subscript_is_refused;
@@ -4871,7 +4872,9 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         }
         let db = self.db;
 
-        let elements = self.ty.elements(db);
+        // basedpython: the int members are shown as the canonical intervals of their values
+        let merged = merged_int_members(db, self.ty.elements(db));
+        let elements = merged.as_deref().unwrap_or(self.ty.elements(db));
         let numeric_tower: Option<KnownUnion> = None;
         let is_numeric_tower_element = |element: Type<'db>| {
             numeric_tower.is_some_and(|group| {
