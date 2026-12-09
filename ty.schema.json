@@ -1768,6 +1768,16 @@
             }
           ]
         },
+        "invalid-model-definition": {
+          "title": "detects a django model definition django refuses",
+          "description": "## What it does\nChecks a django model's definition for what django refuses: where the\nmodel's class is created, or in the system checks `manage.py` runs before\nany command.\n\n## Why is this bad?\ndjango raises at import for an error of the first kind, and stops\n`runserver`, `migrate` and every other command for one of the second.\n\n## Example\n\n```py\nfrom django.db import models\n\nclass Book(models.Model):\n    # error: `SET_NULL` on a field that can't be null (`fields.E320`)\n    author = models.ForeignKey(\"Author\", on_delete=models.SET_NULL)\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-module-api": {
           "title": "detects invalid basedpython `implements` declarations",
           "description": "## What it does\nChecks that an `implements` declaration is one a module can be held to:\nthat it names a protocol, that a `for` clause is written in a package's\n`__init__` with patterns relative to that package and reaching something,\nand that the module it obliges can actually be checked.\n\n## Why is this bad?\nAn obligation nothing can check is worse than no obligation: it reads, in\nreview and in the editor, as a promise that is being enforced. A rule\nwhose patterns match no module, or one written where no module will look\nfor it, enforces nothing at all.\n\nThis also covers a declaration written while the feature is off. `implements`\nis experimental, so a project opts in by name:\n\n```toml\n# basedpython.toml\n[experimental]\nmodule-api = true\n```\n\n## Example\n\n```by\nclass Backend:\n    def connect(self) -> None: ...\n\nimplements Backend  # error: `Backend` is not a protocol\n```",

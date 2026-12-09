@@ -89,8 +89,8 @@ use crate::types::diagnostic::{
     GeneratorMismatchKind, IMPLICIT_DECLARATION, INACCESSIBLE_MEMBER, INEFFECTIVE_FINAL,
     INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS, INVALID_DECLARATION,
     INVALID_ENUM_MEMBER_ANNOTATION, INVALID_FIELD_LOOKUP, INVALID_LEGACY_TYPE_VARIABLE,
-    INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_REGEX, INVALID_REIFIED_TYPE_PARAM,
-    INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
+    INVALID_MODEL_DEFINITION, INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_REGEX,
+    INVALID_REIFIED_TYPE_PARAM, INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
     INVALID_TYPE_VARIABLE_CONSTRAINTS, INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION,
     MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
     MISSING_ATTRIBUTE, MISSING_REQUEST_PARAM, MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE,
@@ -4726,6 +4726,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         add.insert(self, target_ty);
         self.check_unannotated_model_field(target, assignment.value(self.module()));
         self.check_django_field_name_list(target, assignment.value(self.module()));
+        self.check_django_on_delete(assignment.value(self.module()));
     }
 
     /// Pydantic requires every field to be annotated. An unannotated class-body
@@ -4834,6 +4835,54 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             call_class,
         );
         self.report_django_field_strings(&strings);
+    }
+
+    /// Report a relation field of a model's body whose `on_delete` rule django's system checks
+    /// refuse against the field's own options (see [`django::refused_on_delete`]).
+    fn check_django_on_delete(&self, value: &ast::Expr) {
+        let ast::Expr::Call(call) = value else {
+            return;
+        };
+        let db = self.db();
+        let env = self.program_environment();
+        let Some(model) = self.class_of_body_scope(self.scope().file_scope_id(db)) else {
+            return;
+        };
+        let Some(callee) = self.try_expression_type(&call.func) else {
+            return;
+        };
+        let expression_type = |expression: &ast::Expr| {
+            self.try_expression_type(expression)
+                .unwrap_or(Type::unknown())
+        };
+        let Some((refused, on_delete)) =
+            django::refused_on_delete(db, env, model, callee, call, expression_type)
+        else {
+            return;
+        };
+        let Some(builder) = self
+            .context
+            .report_lint(&INVALID_MODEL_DEFINITION, on_delete)
+        else {
+            return;
+        };
+        let (message, check, hint) = match refused {
+            django::RefusedOnDelete::SetNull => (
+                "Field specifies `on_delete=SET_NULL`, but cannot be null",
+                "fields.E320",
+                "set `null=True` on the field, or change the `on_delete` rule",
+            ),
+            django::RefusedOnDelete::SetDefault => (
+                "Field specifies `on_delete=SET_DEFAULT`, but has no default value",
+                "fields.E321",
+                "set a `default` on the field, or change the `on_delete` rule",
+            ),
+        };
+        let mut diagnostic = builder.into_diagnostic(message);
+        diagnostic.info(format_args!(
+            "django's system checks refuse it as `{check}`"
+        ));
+        diagnostic.help(hint);
     }
 
     /// Report each of `strings` the code reading it refuses.
@@ -5815,6 +5864,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
             self.report_shadowed_receiver_member(target);
             self.infer_definition(assignment);
+            if let Some(value) = &assignment.value {
+                self.check_django_on_delete(value);
+            }
         } else {
             // Non-name assignment targets are inferred as ordinary expressions, not definitions.
             let ast::StmtAnnAssign {

@@ -230,6 +230,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&AMBIGUOUS_CONVERSION);
     registry.register_lint(&MISSING_FRAMEWORK_STUBS);
     registry.register_lint(&INVALID_FIELD_LOOKUP);
+    registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
@@ -1964,6 +1965,33 @@ declare_lint! {
     pub(crate) static INVALID_FIELD_LOOKUP = {
         summary: "detects invalid django model field lookups and field-name arguments",
         status: LintStatus::stable("0.0.1-alpha.4"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks a django model's definition for what django refuses: where the
+    /// model's class is created, or in the system checks `manage.py` runs before
+    /// any command.
+    ///
+    /// ## Why is this bad?
+    /// django raises at import for an error of the first kind, and stops
+    /// `runserver`, `migrate` and every other command for one of the second.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from django.db import models
+    ///
+    /// class Book(models.Model):
+    ///     # error: `SET_NULL` on a field that can't be null (`fields.E320`)
+    ///     author = models.ForeignKey("Author", on_delete=models.SET_NULL)
+    /// ```
+    pub(crate) static INVALID_MODEL_DEFINITION = {
+        summary: "detects a django model definition django refuses",
+        status: LintStatus::stable("0.0.69"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

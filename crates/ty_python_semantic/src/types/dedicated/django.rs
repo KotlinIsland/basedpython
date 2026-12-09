@@ -711,6 +711,76 @@ fn field_facts_in<'db>(
     facts
 }
 
+/// an `on_delete` rule django's system checks refuse for the relation field
+/// it is given to, against the field's own options
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum RefusedOnDelete {
+    /// `SET_NULL` on a field that can't be null, `fields.E320`
+    SetNull,
+    /// `SET_DEFAULT` on a field with no default, `fields.E321`
+    SetDefault,
+}
+
+/// the `on_delete` argument of `call`, a call of `callee` in the body of
+/// `model`, that django's `ForeignKey._check_on_delete` refuses, with the rule
+/// it gives
+///
+/// django checks the fields of the models it registers, so a model that may be
+/// abstract is left alone, and so is a field class of the project's own, which
+/// may set `null` or a default, or check `on_delete`, in a way of its own.
+/// `DB_SET_NULL` is refused as `SET_NULL` is, but the stubs give it the type
+/// every database-level rule has, so it can't be told apart
+pub(in crate::types) fn refused_on_delete<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(RefusedOnDelete, &'a ast::Expr)> {
+    if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
+        return None;
+    }
+    let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
+    if !is_django_module(db, field.file(db)) || !is_relation_field_class(db, field) {
+        return None;
+    }
+    let arguments = FieldConstructorArguments::bind_callee(db, env, callee, call);
+    let BoundArgument::Given(on_delete) = arguments.get("on_delete") else {
+        return None;
+    };
+    let Type::FunctionLiteral(rule) = expression_type(on_delete) else {
+        return None;
+    };
+    let declared_by_deletion = file_to_module(
+        db,
+        crate::types::context::chosen_resolver_file(db, rule.file(db)),
+    )
+    .is_some_and(|module| module.name(db) == "django.db.models.deletion");
+    if !declared_by_deletion {
+        return None;
+    }
+    let refused = match rule.name(db).as_str() {
+        // `not self.null`
+        "SET_NULL" => {
+            let null_is_false = match arguments.get("null") {
+                BoundArgument::Absent => true,
+                BoundArgument::Given(null) => {
+                    expression_type(null).bool(db, env) == Truthiness::AlwaysFalse
+                }
+                BoundArgument::Set(null) => null.bool(db, env) == Truthiness::AlwaysFalse,
+                BoundArgument::Unreadable => false,
+            };
+            null_is_false.then_some(RefusedOnDelete::SetNull)
+        }
+        // `not self.has_default()`, which any value given as `default` answers
+        "SET_DEFAULT" => matches!(arguments.get("default"), BoundArgument::Absent)
+            .then_some(RefusedOnDelete::SetDefault),
+        _ => None,
+    }?;
+    Some((refused, on_delete))
+}
+
 /// an argument of a field constructor call, found by the parameter of django's
 /// own constructor it reaches
 #[derive(Clone, Copy)]

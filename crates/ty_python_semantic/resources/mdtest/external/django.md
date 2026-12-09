@@ -1052,6 +1052,69 @@ Item(shelf=Tag.objects.get(pk=1))
 item.shelf = Tag.objects.get(pk=1)
 ```
 
+## A relation's `on_delete` rule against the field
+
+django's system checks refuse `on_delete=SET_NULL` on a relation field that can't be null
+(`fields.E320`), and `on_delete=SET_DEFAULT` on one with no default (`fields.E321`).
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    editor = models.ForeignKey(Author, on_delete=models.SET_NULL, null=True, related_name="+")  # ok
+    author = models.ForeignKey(Author, on_delete=models.SET_NULL)  # snapshot: invalid-model-definition
+    # error: [invalid-model-definition] "Field specifies `on_delete=SET_NULL`, but cannot be null"
+    reviewer = models.OneToOneField(Author, models.SET_NULL, null=False, related_name="+")
+
+    owner = models.ForeignKey(Author, on_delete=models.SET_DEFAULT, default=1, related_name="+")  # ok
+    # a default of `None` is a default too
+    seller = models.ForeignKey(Author, on_delete=models.SET_DEFAULT, default=None, null=True, related_name="+")  # ok
+    # error: [invalid-model-definition] "Field specifies `on_delete=SET_DEFAULT`, but has no default value"
+    buyer = models.ForeignKey(Author, on_delete=models.SET_DEFAULT, related_name="+")
+    # an annotation changes nothing about the field
+    # error: [invalid-model-definition] "Field specifies `on_delete=SET_NULL`, but cannot be null"
+    agent: "models.ForeignKey[Author, Author]" = models.ForeignKey(Author, on_delete=models.SET_NULL, related_name="+")
+```
+
+```snapshot
+error[invalid-model-definition]: Field specifies `on_delete=SET_NULL`, but cannot be null
+ --> src/mdtest_snippet.py:8:50
+  |
+8 |     author = models.ForeignKey(Author, on_delete=models.SET_NULL)  # snapshot: invalid-model-definition
+  |                                                  ^^^^^^^^^^^^^^^
+info: django's system checks refuse it as `fields.E320`
+help: set `null=True` on the field, or change the `on_delete` rule
+```
+
+django checks the fields of the models it registers, which an abstract model is not, and a value
+whose truth can't be told may be true.
+
+```py
+from django.db import models
+
+class Writer(models.Model):
+    name = models.CharField(max_length=100)
+
+def nullable() -> bool:
+    return True
+
+class Stamped(models.Model):
+    writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, related_name="+")  # ok
+
+    class Meta:
+        abstract = True
+
+class Article(models.Model):
+    writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, null=nullable(), related_name="+")  # ok
+
+class Note(Stamped):
+    # TODO: django checks the copy of `writer` a concrete model inherits, and refuses it here
+    pass
+```
+
 ## Dynamic field facts degrade gracefully
 
 Without a settings module, the installed apps can't be told, so neither can the model a string `to=`

@@ -42,6 +42,12 @@ basedpython supports django models. the type checker understands django's unanno
     - a function it calls may run at any time, so in the function's body nothing django adds to a model is known
     - everything else, the rest of the module and every function body included, is checked as the program is once every class is created
 
+### model definition checks
+
+what django refuses in a model's definition, as it creates the class or in the system checks `manage.py` runs, is reported as `invalid-model-definition`, on the models django registers:
+
+- a relation field's `on_delete` against the field's own options: `on_delete=SET_NULL` on a field without `null=True` (`fields.E320`), and `on_delete=SET_DEFAULT` on one without a `default` (`fields.E321`). a field class of the project's own, which may set either itself, isn't checked, nor is a field a concrete model copies from an abstract one
+
 ### queries
 
 - queryset API: `filter()`, `get()`, `exclude()`, `create()`, `all()` are typed
