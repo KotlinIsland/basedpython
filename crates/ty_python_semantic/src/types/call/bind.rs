@@ -1850,9 +1850,11 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
-    /// basedpython: the parameter each of the call's source-order arguments was matched to,
-    /// for a non-overloaded callee whose parameters all matched
-    pub(in crate::types) fn plain_callee_parameter_names(
+    /// basedpython: the parameter each of the call's source-order arguments was matched to, for
+    /// a callee whose parameters matched. an overloaded callee binds an argument to a parameter
+    /// only where every overload the arguments' shapes match binds it to the same one, as the
+    /// overloads of a constructor that differ only in their types do
+    pub(in crate::types) fn callee_parameter_names(
         &self,
         db: &'db dyn Db,
         argument_count: usize,
@@ -1861,34 +1863,11 @@ impl<'db> Bindings<'db> {
             return None;
         }
         let binding = self.single_element()?;
-        let overload = binding.overloads.iter().exactly_one().ok()?;
-        let parameters = overload.signature.parameters();
-        Some(
-            (0..argument_count)
-                .map(|index| {
-                    let Some(matched) = overload.matched_argument_for_call_argument(binding, index)
-                    else {
-                        return ArgumentParameter::Other;
-                    };
-                    match matched.parameters.as_slice() {
-                        [matched] => {
-                            let parameter = &parameters[matched.index];
-                            if parameter.is_keyword_variadic() {
-                                ArgumentParameter::KeywordVariadic
-                            } else if parameter.is_variadic() {
-                                ArgumentParameter::Variadic
-                            } else {
-                                parameter
-                                    .name()
-                                    .cloned()
-                                    .map_or(ArgumentParameter::Other, ArgumentParameter::Named)
-                            }
-                        }
-                        _ => ArgumentParameter::Other,
-                    }
-                })
-                .collect(),
-        )
+        binding
+            .matching_overloads()
+            .map(|(_, overload)| overload_parameter_names(binding, overload, argument_count))
+            .all_equal_value()
+            .ok()
     }
 
     /// basedpython: for every callee that didn't accept the call, the callee, and where the first
@@ -14504,6 +14483,39 @@ impl<'db> ClassInfoValidator<'_, 'db> {
             }
         }
     }
+}
+
+/// the parameter each of the first `argument_count` source-order arguments of a call of
+/// `binding` was matched to in `overload`
+fn overload_parameter_names<'db>(
+    binding: &CallableBinding<'db>,
+    overload: &Binding<'db>,
+    argument_count: usize,
+) -> Vec<ArgumentParameter> {
+    let parameters = overload.signature.parameters();
+    (0..argument_count)
+        .map(|index| {
+            let Some(matched) = overload.matched_argument_for_call_argument(binding, index) else {
+                return ArgumentParameter::Other;
+            };
+            match matched.parameters.as_slice() {
+                [matched] => {
+                    let parameter = &parameters[matched.index];
+                    if parameter.is_keyword_variadic() {
+                        ArgumentParameter::KeywordVariadic
+                    } else if parameter.is_variadic() {
+                        ArgumentParameter::Variadic
+                    } else {
+                        parameter
+                            .name()
+                            .cloned()
+                            .map_or(ArgumentParameter::Other, ArgumentParameter::Named)
+                    }
+                }
+                _ => ArgumentParameter::Other,
+            }
+        })
+        .collect()
 }
 
 /// basedpython: the parameter of a callee one of a call's arguments was matched to

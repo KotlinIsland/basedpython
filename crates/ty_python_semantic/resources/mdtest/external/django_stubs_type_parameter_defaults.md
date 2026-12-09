@@ -1,0 +1,134 @@
+# Django stubs that type a field by its constructor
+
+From 6.1.3, `django-stubs` declares the types a field class sets and gets as defaults of its type
+parameters, and gives what `null=True` and a `to=` model make by constructor overloads whose `self`
+is annotated with the field they make. A field then reads as the stubs' own constructor makes it.
+Stubs that leave the field's types to their mypy plugin are covered in `django.md`.
+
+```toml
+[environment]
+python-version = "3.13"
+python-platform = "linux"
+
+[project]
+dependencies = ["django==6.0.7", "django-stubs==6.1.3"]
+```
+
+## Field types
+
+A field reads as the type its class's type parameter defaults give:
+
+```py
+from datetime import datetime, timedelta
+from django.db import models
+
+class Track(models.Model):
+    title = models.CharField(max_length=100)
+    plays = models.IntegerField()
+    liked = models.BooleanField(default=False)
+    added = models.DateTimeField()
+    length = models.DurationField()
+    artwork = models.BinaryField()
+    path = models.FilePathField()
+
+track = Track.objects.get(pk=1)
+reveal_type(track.title)  # revealed: str
+reveal_type(track.plays)  # revealed: int
+reveal_type(track.liked)  # revealed: bool
+reveal_type(track.added)  # revealed: datetime
+reveal_type(track.length)  # revealed: timedelta
+reveal_type(track.artwork)  # revealed: bytes | memoryview[int]
+reveal_type(track.path)  # revealed: str
+reveal_type(track.pk)  # revealed: int
+
+reveal_type(models.CharField())  # revealed: CharField[str | int, str]
+```
+
+A field is written and filtered on with what its `__set__` takes, which includes an expression:
+
+```py
+from django.db.models import F
+
+Track.objects.filter(plays__gt=F("plays") * 2)  # ok
+Track.objects.update(plays=F("plays") + 1)  # ok
+track.plays = F("plays") + 1  # ok
+
+# error: [invalid-field-lookup]
+Track.objects.filter(added=1)
+```
+
+## `null=True`
+
+A literal `null=True` picks the overload whose `self` makes the field nullable. A `null=` that isn't
+a literal reaches the overload the stubs deprecate, which can't say whether `None` is held, so the
+field is left gradual, and the stubs' deprecation is reported:
+
+```py
+from django.db import models
+
+def nullable() -> bool:
+    return True
+
+class Track(models.Model):
+    title = models.CharField(max_length=100, null=True)
+    plays = models.IntegerField(null=False)
+    # error: [deprecated]
+    note = models.TextField(null=nullable())
+
+track = Track.objects.get(pk=1)
+reveal_type(track.title)  # revealed: str | None
+reveal_type(track.plays)  # revealed: int
+reveal_type(track.note)  # revealed: Unknown
+```
+
+## Foreign keys and many-to-many fields
+
+A model class given as `to=` is the related model the stubs' overloads make the field hold, and a
+model named by a string is the one django's app registry resolves it to, which the stubs can't
+resolve:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Artist(models.Model):
+    name = models.CharField(max_length=100)
+
+class Track(models.Model):
+    artist = models.ForeignKey(Artist, on_delete=models.CASCADE)
+    producer = models.ForeignKey(Artist, on_delete=models.CASCADE, null=True, related_name="+")
+    album = models.ForeignKey("Album", on_delete=models.CASCADE)
+    featuring = models.ManyToManyField(Artist, related_name="features")
+
+class Album(models.Model):
+    title = models.CharField(max_length=100)
+
+track = Track.objects.get(pk=1)
+reveal_type(track.artist)  # revealed: Artist
+reveal_type(track.artist_id)  # revealed: int
+reveal_type(track.producer)  # revealed: Artist | None
+reveal_type(track.producer_id)  # revealed: int | None
+reveal_type(track.album)  # revealed: Album
+reveal_type(track.featuring)  # revealed: ManyRelatedManager[Artist, Unknown]
+reveal_type(track.featuring.all())  # revealed: QuerySet[Artist, Artist]
+
+artist = Artist.objects.get(pk=1)
+reveal_type(artist.track_set)  # revealed: RelatedManager[Track, QuerySet[Track, Track]]
+reveal_type(artist.features)  # revealed: ManyRelatedManager[Track, Unknown]
+
+# error: [invalid-assignment]
+track.artist = Album.objects.get(pk=1)
+```

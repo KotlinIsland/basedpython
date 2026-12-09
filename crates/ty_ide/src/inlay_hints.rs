@@ -17562,15 +17562,31 @@ def each(fn: (int) -> None) -> None:
 
     /// [`pytest_inlay_hint_test`], for the test module `file_name` read with `options`
     fn pytest_inlay_hint_test_in(file_name: &str, source: &str, options: Options) -> InlayHintTest {
-        let mut test = inlay_hint_test_in(file_name, source, options);
-        let site_packages = SystemPathBuf::from("/site-packages");
         // what an install of pytest records, which says `pytest` and `_pytest` are one
         // distribution's
         let record = [(
             "pytest-8.3.0.dist-info/RECORD",
             "_pytest/__init__.pyi,,\npytest/__init__.pyi,,\n",
         )];
-        for (path, source) in crate::inlay_hint_catalog::PYTEST.iter().chain(&record) {
+        site_packages_inlay_hint_test_in(
+            file_name,
+            source,
+            options,
+            crate::inlay_hint_catalog::PYTEST.iter().chain(&record),
+        )
+    }
+
+    /// a test of `source` as `file_name` read with `options`, with `installed`, pairs of a path
+    /// and its source, written to site-packages
+    fn site_packages_inlay_hint_test_in<'a>(
+        file_name: &str,
+        source: &str,
+        options: Options,
+        installed: impl IntoIterator<Item = &'a (&'a str, &'a str)>,
+    ) -> InlayHintTest {
+        let mut test = inlay_hint_test_in(file_name, source, options);
+        let site_packages = SystemPathBuf::from("/site-packages");
+        for (path, source) in installed {
             test.db
                 .write_file(site_packages.join(path), source)
                 .expect("write to memory file system to be successful");
@@ -17590,6 +17606,105 @@ def each(fn: (int) -> None) -> None:
             .files()
             .try_add_root(&test.db, &site_packages, FileRootKind::SearchPath);
         test
+    }
+
+    /// a test of `source`, a module of models, with a stand-in for django installed whose
+    /// `CharField` declares its types as `fields` does
+    fn django_inlay_hint_test(source: &str, fields: &str) -> InlayHintTest {
+        let installed = [
+            ("django/__init__.pyi", ""),
+            (
+                "django/db/__init__.pyi",
+                "from django.db import models as models",
+            ),
+            (
+                "django/db/models/__init__.pyi",
+                "from django.db.models.base import Model as Model\n\
+                 from django.db.models.fields import CharField as CharField",
+            ),
+            ("django/db/models/base.pyi", "class Model: ..."),
+            ("django/db/models/fields/__init__.pyi", fields),
+        ];
+        site_packages_inlay_hint_test_in("models.py", source, Options::default(), &installed)
+    }
+
+    const DJANGO_MODELS: &str = "
+        from django.db import models
+
+        class Book(models.Model):
+            title = models.CharField()
+            subtitle = models.CharField(null=True)
+        ";
+
+    /// stubs that leave a field's types to their mypy plugin declare them as markers, and a
+    /// field call is hinted with the types the markers give, though no parameter of the
+    /// constructor solves the class's type parameters
+    #[test]
+    fn a_django_field_call_is_hinted_with_the_types_its_markers_give() {
+        let mut test = django_inlay_hint_test(
+            DJANGO_MODELS,
+            "from typing import Any, Generic, TypeVar\n\
+             \n\
+             _ST = TypeVar(\"_ST\", contravariant=True)\n\
+             _GT = TypeVar(\"_GT\", covariant=True)\n\
+             \n\
+             class Field(Generic[_ST, _GT]):\n\
+             \x20   def __init__(self, *, null: bool = False) -> None: ...\n\
+             \n\
+             class CharField(Field[_ST, _GT]):\n\
+             \x20   _pyi_private_set_type: str | int\n\
+             \x20   _pyi_private_get_type: str",
+        );
+
+        assert_snapshot!(test.padded_hints(&InlayHintSettings {
+            variable_types: true,
+            call_type_arguments: true,
+            ..InlayHintSettings::none()
+        }), @"
+        «: CharField[str | int, str]»
+        «[str | int, str]»
+        «: CharField[str | int | None, str | None]»
+        «[str | int | None, str | None]»
+        ");
+    }
+
+    /// stubs that declare a field's types as defaults of its type parameters, and `null=True`
+    /// by an overload whose `self` is annotated with the field it makes, are read as written
+    #[test]
+    fn a_django_field_call_is_hinted_with_the_types_its_constructor_gives() {
+        let mut test = django_inlay_hint_test(
+            DJANGO_MODELS,
+            "from typing import Any, Generic, Literal, overload\n\
+             from typing_extensions import TypeVar\n\
+             \n\
+             _ST = TypeVar(\"_ST\", contravariant=True, default=Any)\n\
+             _GT = TypeVar(\"_GT\", covariant=True, default=Any)\n\
+             \n\
+             class Field(Generic[_ST, _GT]):\n\
+             \x20   def __init__(self, *, null: bool = False) -> None: ...\n\
+             \n\
+             _ST_Char = TypeVar(\"_ST_Char\", contravariant=True, default=str | int)\n\
+             _GT_Char = TypeVar(\"_GT_Char\", covariant=True, default=str)\n\
+             \n\
+             class CharField(Field[_ST_Char, _GT_Char]):\n\
+             \x20   @overload\n\
+             \x20   def __init__(self, *, null: Literal[False] = False) -> None: ...\n\
+             \x20   @overload\n\
+             \x20   def __init__(\n\
+             \x20       self: CharField[str | int | None, str | None], *, null: Literal[True]\n\
+             \x20   ) -> None: ...",
+        );
+
+        assert_snapshot!(test.padded_hints(&InlayHintSettings {
+            variable_types: true,
+            call_type_arguments: true,
+            ..InlayHintSettings::none()
+        }), @"
+        «: CharField[str | int, str]»
+        «[str | int, str]»
+        «: CharField[str | int | None, str | None]»
+        «[str | int | None, str | None]»
+        ");
     }
 
     /// a parameter pytest fills from a fixture is hinted with the type the body sees it as: the

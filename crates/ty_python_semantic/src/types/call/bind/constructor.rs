@@ -405,7 +405,7 @@ impl<'db> ConstructorBinding<'db> {
     }
 
     /// django field constructors: pin the `_ST`/`_GT` (or m2m `_To`/`_Through`)
-    /// specialization that django-stubs leaves to its mypy plugin (see
+    /// specialization that django-stubs leaves to its mypy plugin, where it does (see
     /// `dedicated/django.rs`). restricted to `__init__`-kind bindings because
     /// that is where the `to=`/`null=`/`through=` arguments bind
     fn django_field_instance_type(
@@ -424,14 +424,17 @@ impl<'db> ConstructorBinding<'db> {
                 .ok()
                 .flatten()
         };
-        django::field_constructor_instance_type(
+        match django::field_constructor_instance_type(
             db,
             env,
             class,
             keyword("to"),
             keyword("null"),
             keyword("through"),
-        )
+        )? {
+            django::FieldInstance::Pinned(ty) => Some(ty),
+            django::FieldInstance::Constructed => None,
+        }
     }
 
     fn first_matching_overload(&self) -> Option<&Binding<'db>> {

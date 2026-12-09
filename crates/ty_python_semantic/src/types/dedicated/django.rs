@@ -178,18 +178,33 @@ pub(in crate::types) fn drf_view_model<'db>(
     queryset_or_manager_model(db, env, own_body_binding(db, env, class, "queryset")?)
 }
 
-/// the specialized instance type constructed by a django field constructor
-/// call, or `None` when the call is not one or its facts don't resolve
+/// how a django field constructor call specializes the field class it makes
+pub(in crate::types) enum FieldInstance<'db> {
+    /// the specialization pinned here, which the call's own inference can't give
+    Pinned(Type<'db>),
+    /// the stubs' constructor specializes the class itself, so the call's own
+    /// inference gives it
+    Constructed,
+}
+
+/// how a django field constructor call specializes the field class it makes,
+/// or `None` when the call is not one
 ///
-/// the stubs declare field classes as `Field[_ST, _GT]` but leave the
-/// specialization to their mypy plugin: `_ST`/`_GT` appear in no constructor
-/// parameter that could solve them. instead, every concrete field class
-/// declares its set/get types as `_pyi_private_set_type` /
-/// `_pyi_private_get_type` markers, and relation fields use `Any` in the
-/// markers where the plugin substitutes the `to=` model. this re-derives
-/// exactly that: marker types, `to=` substitution, `null=True` unioning
-/// `None`. anything dynamic (a string `to=`, a non-literal `null=`, a
-/// custom field without markers) degrades to no pinning
+/// the stubs have declared a field's set/get types (`_ST`/`_GT`) in two ways.
+/// older stubs leave the specialization to their mypy plugin: `_ST`/`_GT`
+/// appear in no constructor parameter that could solve them, and every concrete
+/// field class declares its types as `_pyi_private_set_type` /
+/// `_pyi_private_get_type` markers instead, a relation field using `Any` in the
+/// markers where the plugin substitutes the `to=` model. that is re-derived
+/// here: marker types, `to=` substitution, `null=True` unioning `None`, and
+/// anything dynamic (a string `to=`, a non-literal `null=`) degrades to no
+/// pinning
+///
+/// newer stubs declare the types as defaults of the class's type parameters,
+/// and a constructor overload whose `self` is annotated with the
+/// specialization a `null=True` or a `to=` model gives, so the call's own
+/// inference solves them, and nothing is pinned here. the markers decide which
+/// form a class uses: a class with them is read by them
 pub(in crate::types) fn field_constructor_instance_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -197,7 +212,7 @@ pub(in crate::types) fn field_constructor_instance_type<'db>(
     to_arg: Option<Type<'db>>,
     null_arg: Option<Type<'db>>,
     through_arg: Option<Type<'db>>,
-) -> Option<Type<'db>> {
+) -> Option<FieldInstance<'db>> {
     if !is_field_class(db, class) {
         return None;
     }
@@ -207,35 +222,103 @@ pub(in crate::types) fn field_constructor_instance_type<'db>(
     }
 
     // a fact that doesn't resolve degrades to no pinning, and that degradation is pinned to
-    // `Unknown` explicitly: `_ST`/`_GT` appear in no constructor parameter, so leaving them to
-    // the call's own inference would solve them to `Never` rather than leave them gradual
-    Some(
-        pinned_field_instance_type(db, env, class, to_arg, null_arg, through_arg).unwrap_or_else(
-            || specialized_instance(db, env, class, [Type::unknown(), Type::unknown()]),
-        ),
-    )
+    // `Unknown` explicitly: leaving a type parameter no constructor parameter solves and
+    // no default fills to the call's own inference would solve it to `Never` rather than
+    // leave it gradual
+    let unknown = || specialized_instance(db, env, class, [Type::unknown(), Type::unknown()]);
+
+    // `ManyToManyField` is generic over `(_To, _Through)`, not `(_ST, _GT)`
+    if has_base(db, class, KnownClass::DjangoManyToManyField) {
+        return Some(FieldInstance::Pinned(
+            many_to_many_instance_type(db, env, class, to_arg, through_arg).unwrap_or_else(unknown),
+        ));
+    }
+
+    let markers = marker_type(db, class, "_pyi_private_set_type").zip(marker_type(
+        db,
+        class,
+        "_pyi_private_get_type",
+    ));
+    if let Some(markers) = markers {
+        return Some(FieldInstance::Pinned(
+            pinned_field_instance_type(db, env, class, markers, to_arg, null_arg)
+                .unwrap_or_else(unknown),
+        ));
+    }
+
+    // without markers, a type parameter is the default the stubs give it unless an overload's
+    // `self` says otherwise. a non-literal `null=` reaches the overload the stubs deprecate
+    // because it can't give the field's type, and keeps the defaults, which leave `None` out
+    let constructed = generic_context
+        .variables(db)
+        .all(|variable| variable.default_type(db).is_some())
+        && is_null(null_arg).is_some();
+    Some(if constructed {
+        FieldInstance::Constructed
+    } else {
+        FieldInstance::Pinned(unknown())
+    })
+}
+
+/// the instance type a call of the field class `class` with `to` as its model,
+/// a model class, and `null` gives, under either form of the stubs: the type
+/// the call's own inference gives where the stubs' constructor specializes the
+/// class itself (see [`field_constructor_instance_type`])
+///
+/// where a model is named by a string the stubs can't resolve it, and only the
+/// model django resolves it to says what the field holds
+fn field_instance_for_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    to: Option<Type<'db>>,
+    null: Option<Type<'db>>,
+    through: Option<Type<'db>>,
+) -> Option<Type<'db>> {
+    match field_constructor_instance_type(db, env, class, to, null, through)? {
+        FieldInstance::Pinned(ty) => Some(ty),
+        FieldInstance::Constructed => {
+            let mut arguments = CallArguments::none();
+            if let Some(to) = to {
+                arguments.push(Argument::Positional, to);
+                if is_relation_field_class(db, class) {
+                    // `on_delete`, which says nothing of the field's type
+                    arguments.push(Argument::Positional, Type::unknown());
+                }
+            }
+            if let Some(null) = null {
+                arguments.push(Argument::Keyword("null"), null);
+            }
+            Type::ClassLiteral(ClassLiteral::Static(class))
+                .try_call(db, env, &arguments)
+                .ok()
+                .map(|bindings| bindings.return_type(db, env))
+        }
+    }
+}
+
+fn many_to_many_instance_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    to_arg: Option<Type<'db>>,
+    through_arg: Option<Type<'db>>,
+) -> Option<Type<'db>> {
+    let target = model_target_instance(db, env, to_arg?)?;
+    let through = through_arg
+        .and_then(|through| model_target_instance(db, env, through))
+        .unwrap_or_else(Type::unknown);
+    Some(specialized_instance(db, env, class, [target, through]))
 }
 
 fn pinned_field_instance_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
+    (set_marker, get_marker): (Type<'db>, Type<'db>),
     to_arg: Option<Type<'db>>,
     null_arg: Option<Type<'db>>,
-    through_arg: Option<Type<'db>>,
 ) -> Option<Type<'db>> {
-    // `ManyToManyField` is generic over `(_To, _Through)`, not `(_ST, _GT)`
-    if has_base(db, class, KnownClass::DjangoManyToManyField) {
-        let target = model_target_instance(db, env, to_arg?)?;
-        let through = through_arg
-            .and_then(|through| model_target_instance(db, env, through))
-            .unwrap_or_else(Type::unknown);
-        return Some(specialized_instance(db, env, class, [target, through]));
-    }
-
-    let set_marker = marker_type(db, class, "_pyi_private_set_type")?;
-    let get_marker = marker_type(db, class, "_pyi_private_get_type")?;
-
     let (mut set_ty, mut get_ty) = if is_relation_field_class(db, class) {
         let target = model_target_instance(db, env, to_arg?)?;
         (
@@ -262,9 +345,7 @@ fn pinned_field_instance_type<'db>(
 fn is_null(null_arg: Option<Type<'_>>) -> Option<bool> {
     match null_arg {
         None => Some(false),
-        Some(ty) if ty == Type::bool_literal(true) => Some(true),
-        Some(ty) if ty == Type::bool_literal(false) => Some(false),
-        Some(_) => None,
+        Some(ty) => ty.as_bool_literal(),
     }
 }
 
@@ -631,7 +712,10 @@ fn field_facts_in<'db>(
     };
     let literal_true = |name: &str| {
         call.arguments.find_keyword(name).is_some_and(|keyword| {
-            reading.expression_type(db, definition, &keyword.value) == Type::bool_literal(true)
+            reading
+                .expression_type(db, definition, &keyword.value)
+                .as_bool_literal()
+                == Some(true)
         })
     };
     let literal_string = |name: &str| {
@@ -1020,7 +1104,7 @@ impl<'db> ReachedParameters<'db> {
         let Some(matched) = callee
             .bindings(db, env)
             .match_parameters(db, env, &shapes)
-            .plain_callee_parameter_names(db, handed.len())
+            .callee_parameter_names(db, handed.len())
         else {
             self.lose(handed);
             return false;
@@ -2284,22 +2368,6 @@ fn field_get_type<'db>(
     Some(*get_ty)
 }
 
-/// the `_ST` (assignment/lookup) side of a pinned field instance type — the
-/// type django accepts when writing the field or filtering on it exactly
-fn field_set_type<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    field_ty: Type<'db>,
-) -> Option<Type<'db>> {
-    let ClassType::Generic(alias) = nominal_class(db, env, field_ty)? else {
-        return None;
-    };
-    let [set_ty, _] = alias.specialization(db).types(db) else {
-        return None;
-    };
-    Some(*set_ty)
-}
-
 /// the field django makes a model's primary key, its `_meta.pk`
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 enum PrimaryKey<'db> {
@@ -2603,9 +2671,7 @@ fn auto_key_write_type<'db>(
         .place
         .ignore_possibly_undefined()
         .and_then(|auto_field| auto_field.as_class_literal()?.as_static())
-        .and_then(|auto_field| {
-            field_constructor_instance_type(db, env, auto_field, None, None, None)
-        })
+        .and_then(|auto_field| field_instance_for_model(db, env, auto_field, None, None, None))
         .map_or_else(
             || KnownClass::Int.to_instance(db, env),
             |auto_field| field_write_type(db, env, class, auto_field),
@@ -6084,7 +6150,7 @@ pub(in crate::types) fn lazy_relation_instance_type<'db>(
     }
     let to = to.into_type()?;
     let through = through.and_then(Named::into_type);
-    field_constructor_instance_type(db, env, class, Some(to), value("null").ok()?, through)
+    field_instance_for_model(db, env, class, Some(to), value("null").ok()?, through)
 }
 
 /// what a `to` or `through` argument of a relation field gives
@@ -6933,11 +6999,18 @@ fn related_manager_instance<'db>(
     .ignore_possibly_undefined()?;
     let class = manager.as_class_literal()?.as_static()?;
     let generic_context = class.generic_context(db)?;
-    if generic_context.len(db) != 1 {
+    // later stubs give the manager the queryset class it makes as a type parameter of its own,
+    // after the model's, whose default is the model's own queryset
+    let mut variables = generic_context.variables(db);
+    variables.next()?;
+    if !variables.all(|variable| variable.default_type(db).is_some()) {
         return None;
     }
+    let types: Vec<_> = std::iter::once(Some(source))
+        .chain(std::iter::repeat_n(None, generic_context.len(db) - 1))
+        .collect();
     let class_type = class.apply_specialization(db, |generic_context| {
-        generic_context.specialize(db, Cow::Owned(vec![source]))
+        generic_context.specialize_partial(db, types)
     });
     Some(Type::instance(db, env, class_type))
 }
@@ -7933,7 +8006,7 @@ pub(in crate::types) fn lookup_failure<'db>(
 struct FieldRef<'db> {
     relation_model: Option<StaticClassLiteral<'db>>,
     is_relation: bool,
-    /// the type accepted when writing / filtering the field (`_ST`)
+    /// the type accepted when writing / filtering the field: what its `__set__` takes
     set_type: Type<'db>,
     /// the type read back from a `values()`/`values_list()` row — the field's
     /// `_GT` for a concrete field, the target pk for a bare relation
@@ -8005,7 +8078,7 @@ fn field_ref<'db>(
         return Some(FieldRef {
             relation_model: None,
             is_relation: false,
-            set_type: field_set_type(db, env, field.declared_ty).unwrap_or_else(Type::unknown),
+            set_type: field_write_type(db, env, model, field.declared_ty),
             value_type: field_get_type(db, env, field.declared_ty).unwrap_or_else(Type::unknown),
             declared_type: Some(field.declared_ty),
             attname_of: None,

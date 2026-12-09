@@ -7,6 +7,7 @@ basedpython supports django models. the type checker understands django's unanno
 ### model field types
 
 - unannotated field assignments like `name = CharField(max_length=100)` are understood: the field type is inferred from the descriptor
+- a field's types are read as the installed django-stubs declare them: from 6.1.3 by the defaults of the field class's type parameters and by the constructor overloads that give what `null=True` and a `to=` model make, and in earlier stubs, which leave them to their mypy plugin, by the types each field class declares for the plugin, the `to=` model and `null=True` applied as the plugin applies them
 - `null=True` correctly widens field types to include `None`
 - field access on instances: `author.name` → `str`, `author.birthday` → `date | None`
 - field access on the class: `Author.name` → the descriptor type

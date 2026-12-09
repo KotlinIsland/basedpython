@@ -2404,9 +2404,34 @@ pub fn inlay_hint_call_argument_details<'db>(
         }
     }
 
+    // the instance a class call makes carries what the call solved the class's own type
+    // parameters to, which the constructor's signature alone may not give: the django support
+    // specializes a field class its stubs leave to their mypy plugin
+    let mut type_arguments = resolved.type_arguments;
+    if let Some(Type::ClassLiteral(called)) = call_expr.func.inferred_type(model)
+        && let Some(Type::NominalInstance(instance)) = call_expr.inferred_type(model)
+        && let (made, Some(specialization)) = instance
+            .class(db, &model.program_environment())
+            .class_literal_and_specialization(db)
+        && made == called
+    {
+        let solved = specialization
+            .generic_context(db)
+            .variables(db)
+            .zip(specialization.types(db).iter().copied());
+        for (variable, ty) in solved {
+            if let Some((_, argument)) = type_arguments
+                .iter_mut()
+                .find(|(name, _)| name == variable.name(db))
+            {
+                *argument = ty;
+            }
+        }
+    }
+
     Some(InlayHintCallArgumentDetails {
         argument_names,
-        type_arguments: resolved.type_arguments,
+        type_arguments,
     })
 }
 
