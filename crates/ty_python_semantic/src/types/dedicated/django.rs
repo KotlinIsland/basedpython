@@ -326,10 +326,17 @@ fn pinned_field_instance_type<'db>(
             replace_dynamic(db, env, get_marker, target),
         )
     } else {
-        if contains_dynamic(db, set_marker) || contains_dynamic(db, get_marker) {
-            return None;
-        }
-        (set_marker, get_marker)
+        // the plugin reads a marker as it is declared, and `Field` declares both as `Any`, so a
+        // class that declares only its get type, as a `DurationField` does, has a gradual set
+        // type and the get type it declares
+        let declared = |marker| {
+            if contains_dynamic(db, marker) {
+                Type::unknown()
+            } else {
+                marker
+            }
+        };
+        (declared(set_marker), declared(get_marker))
     };
 
     if is_null(null_arg)? {

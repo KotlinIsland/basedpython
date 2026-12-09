@@ -922,6 +922,23 @@ reveal_type(author.age)  # revealed: int
 reveal_type(author.birthday)  # revealed: date | None
 ```
 
+A class that declares only one of the markers has the other `Field` declares, `Any`: a
+`DurationField` and a `BinaryField` declare only their get type, so they read as it, and are
+assigned anything:
+
+```py
+from django.db import models
+
+class Clip(models.Model):
+    length = models.DurationField()
+    data = models.BinaryField(null=True)
+
+clip = Clip.objects.get(pk=1)
+reveal_type(clip.length)  # revealed: timedelta
+reveal_type(clip.data)  # revealed: bytes | memoryview[int] | None
+clip.length = "1 day"  # ok
+```
+
 ## Field descriptor writes
 
 The pinned specialization also drives `__set__` checking:
