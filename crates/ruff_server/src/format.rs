@@ -33,13 +33,16 @@ pub(crate) enum FormatBackend {
 pub(crate) enum FormatResult {
     Formatted(String),
     Unchanged,
+    /// the formatter gave no output: the python source does not parse, or its file type is one
+    /// buff does not format. why is logged where it is found
+    Unformattable,
 }
 
 impl FormatResult {
     pub(crate) fn into_formatted(self) -> Option<String> {
         match self {
             Self::Formatted(formatted) => Some(formatted),
-            Self::Unchanged => None,
+            Self::Unchanged | Self::Unformattable => None,
         }
     }
 }
@@ -84,7 +87,7 @@ fn format_internal(
                 // being propagated as visible server errors.
                 Err(FormatModuleError::ParseError(error)) => {
                     tracing::warn!("Unable to format document: {error}");
-                    Ok(FormatResult::Unchanged)
+                    Ok(FormatResult::Unformattable)
                 }
                 Err(err) => Err(err.into()),
             }
@@ -97,7 +100,7 @@ fn format_internal(
         }
         SourceType::Toml(_) => {
             tracing::warn!("Formatting TOML files is not supported");
-            Ok(FormatResult::Unchanged)
+            Ok(FormatResult::Unformattable)
         }
     }
 }
@@ -120,7 +123,7 @@ fn format_external(
         ),
         SourceType::Toml(_) => {
             tracing::warn!("Formatting TOML files not supported");
-            return Ok(FormatResult::Unchanged);
+            return Ok(FormatResult::Unformattable);
         }
     };
     let uv_command = UvFormatCommand::from(format_options);
@@ -335,7 +338,7 @@ impl UvFormatCommand {
             // We don't propagate format errors due to invalid syntax
             if stderr.contains("Failed to parse") {
                 tracing::warn!("Unable to format document: {}", stderr);
-                return Ok(FormatResult::Unchanged);
+                return Ok(FormatResult::Unformattable);
             }
             // Special-case for when `uv format` is not available
             if stderr.contains("unrecognized subcommand 'format'") {
@@ -721,8 +724,8 @@ def broken(:
 
             assert_eq!(
                 result,
-                FormatResult::Unchanged,
-                "Expected unchanged for syntax error"
+                FormatResult::Unformattable,
+                "Expected unformattable for syntax error"
             );
         }
 

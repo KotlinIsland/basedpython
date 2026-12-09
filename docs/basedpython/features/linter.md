@@ -96,6 +96,34 @@ from, and `null` when none configures the document; a configuration file the
 editor's own settings name is merged over it without being named here. the
 answer is `null` for a document the editor has not opened
 
+to preview that style, an editor asks `buff/formatSample` to format a sample of
+its own as `buff` would format a document it has opened:
+
+```json
+{
+  "textDocument": { "uri": "file:///src/main.by" },
+  "text": "def f(a):\n    return call(\"first\", \"second\")\n"
+}
+```
+
+and is answered with the sample formatted, parsed as that document is, so as
+basedpython for a `.by` document, and laid out with the settings
+`buff/formatSettings` answers for it. with `line-length = 30`, `indent-width = 2`
+and `quote-style = "single"`:
+
+```json
+"def f(a):\n  return call(\n    'first', 'second'\n  )\n"
+```
+
+the sample stands in for the document's text, which is left as it is, though
+settings in the document's own script metadata still apply to it. a sample for
+a notebook cell keeps the trailing newline it had or lacked, as formatting the
+cell does, and a sample for a markdown document is markdown, whose python code
+blocks are formatted. line endings are the ones `line-ending` names, and with
+`auto` the sample's own. the answer is `null` for a document the editor has not
+opened, that the configuration excludes from formatting or whose script
+metadata is invalid, and for a sample that does not parse
+
 ## what the linter does not check
 
 the linter reads one file at a time and has no types. anything that takes a type

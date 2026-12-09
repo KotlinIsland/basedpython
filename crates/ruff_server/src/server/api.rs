@@ -67,6 +67,9 @@ pub(super) fn request(req: server::Request) -> Task {
         request::FormatSettingsHandler::METHOD => background_request_task::<
             request::FormatSettingsHandler,
         >(req, BackgroundSchedule::Worker),
+        request::FormatSampleHandler::METHOD => {
+            background_request_task::<request::FormatSampleHandler>(req, BackgroundSchedule::Fmt)
+        }
         request::FormatRange::METHOD => {
             background_request_task::<request::FormatRange>(req, BackgroundSchedule::Fmt)
         }

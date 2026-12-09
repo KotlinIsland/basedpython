@@ -134,22 +134,11 @@ fn format_text_document(
     .with_failure_code(lsp_server::ErrorCode::InternalError)?;
     let mut formatted = match formatted {
         FormatResult::Formatted(formatted) => formatted,
-        FormatResult::Unchanged => return Ok(None),
+        FormatResult::Unchanged | FormatResult::Unformattable => return Ok(None),
     };
 
-    // special case - avoid adding a newline to a notebook cell if it didn't already exist
     if is_notebook {
-        let mut trimmed = formatted.as_str();
-        if !source.ends_with("\r\n") {
-            trimmed = trimmed.trim_end_matches("\r\n");
-        }
-        if !source.ends_with('\n') {
-            trimmed = trimmed.trim_end_matches('\n');
-        }
-        if !source.ends_with('\r') {
-            trimmed = trimmed.trim_end_matches('\r');
-        }
-        formatted = trimmed.to_string();
+        formatted = keep_cell_trailing_newline(source, &formatted).to_string();
     }
 
     let formatted_index: LineIndex = LineIndex::from_source_text(&formatted);
@@ -170,4 +159,19 @@ fn format_text_document(
         range: source_range.to_range(source, unformatted_index, encoding),
         new_text: formatted[formatted_range].to_owned(),
     }]))
+}
+
+/// Special case - avoid adding a newline to a notebook cell if it didn't already exist.
+pub(super) fn keep_cell_trailing_newline<'a>(source: &str, formatted: &'a str) -> &'a str {
+    let mut trimmed = formatted;
+    if !source.ends_with("\r\n") {
+        trimmed = trimmed.trim_end_matches("\r\n");
+    }
+    if !source.ends_with('\n') {
+        trimmed = trimmed.trim_end_matches('\n');
+    }
+    if !source.ends_with('\r') {
+        trimmed = trimmed.trim_end_matches('\r');
+    }
+    trimmed
 }
