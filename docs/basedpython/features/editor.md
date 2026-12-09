@@ -3499,7 +3499,9 @@ build's diagnostics from its output rather than reading them as prose:
 `by build --output-format github`, or `TY_OUTPUT_FORMAT=github` in the build's
 environment as `by check` reads it, prints each diagnostic on a line of its own,
 with its file, place and severity as named fields, among the lines saying what
-the build wrote
+the build wrote. `by compile` takes the format the same way, for its check's and
+its transpile's diagnostics and, under `--verbose`, each function left to its
+interpreted definition
 
 `by/syntaxOutline` answers one document whole, on every revision the client wants
 to serve features from: it is what an editor needs to type in an

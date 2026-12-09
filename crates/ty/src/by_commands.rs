@@ -9,7 +9,7 @@ use anyhow::Context;
 use by_transforms::config::{Config, PythonVersion};
 use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, Severity, Span,
-    SubDiagnostic, SubDiagnosticSeverity,
+    SubDiagnostic, SubDiagnosticSeverity, UnifiedFile,
 };
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
@@ -1775,6 +1775,7 @@ pub(crate) struct CompileFlags {
     pub(crate) verbose: bool,
     pub(crate) emit_c_only: bool,
     pub(crate) annotate: bool,
+    pub(crate) output_format: OutputFormat,
     pub(crate) lowering: LoweringArgs,
     pub(crate) options: by_build::Options,
 }
@@ -1794,6 +1795,7 @@ pub(crate) fn cmd_compile(
         verbose,
         emit_c_only,
         annotate,
+        output_format,
         lowering,
         mut options,
     } = flags;
@@ -1969,8 +1971,12 @@ pub(crate) fn cmd_compile(
         }
         checked_in_tree.extend(found);
     }
+    let mut reports = Reports::new(&db, output_format);
     if blocked {
-        render_diagnostics_from(&[(check_db, &checked_here), (&db, &checked_in_tree)])?;
+        let mut found = reports.moved_from(check_db, checked_here)?;
+        found.extend(checked_in_tree);
+        reports.report(found)?;
+        reports.finish()?;
         return Ok(ExitStatus::Failure);
     }
 
@@ -2016,17 +2022,16 @@ pub(crate) fn cmd_compile(
             Ok(())
         },
     );
-    let transpiled = render_diagnostics_from(&[
-        (check_db, &checked_here),
-        (
-            &db,
-            emitted
-                .as_ref()
-                .map_or(&[][..], |emitted| &emitted.diagnostics),
-        ),
-    ])
-    .and(emitted)
-    .map(|emitted| transpile_status(&emitted));
+    let transpiled = reports
+        .moved_from(check_db, checked_here)
+        .and_then(|mut found| {
+            if let Ok(emitted) = &emitted {
+                found.extend(emitted.diagnostics.iter().cloned());
+            }
+            reports.report(found)
+        })
+        .and(emitted)
+        .map(|emitted| transpile_status(&emitted));
 
     // what each source will be compiled as, worked out before anything is written:
     // two sources that land on the same artefact used to leave only the second, and
@@ -2168,7 +2173,7 @@ pub(crate) fn cmd_compile(
                     .iter()
                     .map(|declined| declined_diagnostic(*file, declined))
                     .collect();
-                if let Err(error) = render_diagnostics(&db, &diagnostics) {
+                if let Err(error) = reports.report(diagnostics) {
                     break 'compiling Err(error);
                 }
             }
@@ -2207,6 +2212,7 @@ pub(crate) fn cmd_compile(
         }
         Ok(())
     };
+    let reported = reports.finish();
 
     // whatever happened above, the manifest is brought into line with what is
     // actually on disk. a manifest left describing the run before would have the
@@ -2223,6 +2229,7 @@ pub(crate) fn cmd_compile(
     }
 
     compiling?;
+    reported?;
     // the transpile's verdict is answered after the tree is finished, the way
     // `build` answers it: a diagnostic must not cost the tree, because a `build/`
     // a debugger cannot read is worse than one built from a partial check
@@ -12860,7 +12867,7 @@ fn reported_by_check(db: &ProjectDatabase, file: ruff_db::files::File) -> Vec<Di
 }
 
 /// [`render_diagnostics_as`] in the full format, which every command but
-/// `build` prints its diagnostics in.
+/// `build` and `compile` prints its diagnostics in.
 fn render_diagnostics(db: &ProjectDatabase, diagnostics: &[Diagnostic]) -> anyhow::Result<()> {
     render_diagnostics_as(OutputFormat::Full, db, diagnostics)
 }
@@ -12894,31 +12901,109 @@ fn render_diagnostics_as(
     write_diagnostic_count(&mut stderr, diagnostics.len())
 }
 
-/// [`render_diagnostics`] for what more than one database found, each diagnostic rendered
-/// against the database that found it, since a diagnostic names its file by that database's
-/// handle, and all of them counted once
-#[allow(clippy::print_stderr)]
-fn render_diagnostics_from(found: &[(&ProjectDatabase, &[Diagnostic])]) -> anyhow::Result<()> {
-    use std::io::Write as _;
+/// where a command that reports in several steps sends its diagnostics. a format for a person
+/// shows what each step found as the step ends, with its count, and a format for a program gets
+/// every diagnostic of the run in one document once the command is done: a gitlab report, a
+/// sarif log and a junit report each hold all of a run's diagnostics, and two written one after
+/// the other are not one
+///
+/// what is held is shown when this is dropped, so a command that gives up with an error shows
+/// what it found before the error, as a format for a person does
+struct Reports<'db> {
+    db: &'db ProjectDatabase,
+    format: OutputFormat,
+    held: Vec<Diagnostic>,
+}
 
-    let n: usize = found.iter().map(|(_, diagnostics)| diagnostics.len()).sum();
-    if n == 0 {
-        return Ok(());
-    }
-    let display_config = DisplayDiagnosticConfig::new("ty")
-        .color(colored::control::SHOULD_COLORIZE.should_colorize())
-        .context(0);
-    let mut stderr = std::io::stderr().lock();
-    for (db, diagnostics) in found {
-        if !diagnostics.is_empty() {
-            write!(
-                stderr,
-                "{}",
-                OutputFormat::Full.display(*db, &display_config, diagnostics)
-            )?;
+impl<'db> Reports<'db> {
+    fn new(db: &'db ProjectDatabase, format: OutputFormat) -> Self {
+        Self {
+            db,
+            format,
+            held: Vec::new(),
         }
     }
-    write_diagnostic_count(&mut stderr, n)
+
+    /// what one step found, each diagnostic naming its file by this database's handle
+    fn report(&mut self, diagnostics: Vec<Diagnostic>) -> anyhow::Result<()> {
+        if !self.format.is_human_readable() {
+            self.held.extend(diagnostics);
+        } else if !diagnostics.is_empty() {
+            render_diagnostics_as(self.format, self.db, &diagnostics)?;
+        }
+        Ok(())
+    }
+
+    /// what `found_in`, another database over the same files, found, naming each file by this
+    /// database's handle for it. a handle is an index into the database that made it, so read
+    /// through another it names whatever file that one gave the same index
+    fn moved_from(
+        &self,
+        found_in: &ProjectDatabase,
+        mut diagnostics: Vec<Diagnostic>,
+    ) -> anyhow::Result<Vec<Diagnostic>> {
+        if std::ptr::eq(found_in, self.db) {
+            return Ok(diagnostics);
+        }
+        let move_all = |annotations: &mut dyn Iterator<Item = &mut Annotation>| {
+            for annotation in annotations {
+                let span = annotation.get_span();
+                if let UnifiedFile::Ty(file) = span.file() {
+                    let moved = self.same_file(found_in, *file)?;
+                    annotation.set_span(Span::from(moved).with_optional_range(span.range()));
+                }
+            }
+            anyhow::Ok(())
+        };
+        for diagnostic in &mut diagnostics {
+            move_all(&mut diagnostic.annotations_mut())?;
+            for sub in diagnostic.sub_diagnostics_mut() {
+                move_all(&mut sub.annotations_mut())?;
+            }
+        }
+        Ok(diagnostics)
+    }
+
+    /// this database's handle for `found_in`'s `file`. a static resource's rendering is no file
+    /// on disk, and is found as the rendering of the same document
+    fn same_file(
+        &self,
+        found_in: &ProjectDatabase,
+        file: ruff_db::files::File,
+    ) -> anyhow::Result<ruff_db::files::File> {
+        let (path, rendering) = match ruff_db::resource::resource_document(found_in, file) {
+            Some(document) => (document.path(found_in), true),
+            None => (file.path(found_in), false),
+        };
+        let same = path
+            .to_file(self.db)
+            .with_context(|| format!("a diagnostic names {path}, which can no longer be read"))?;
+        Ok(if rendering {
+            ruff_db::resource::resource_module(self.db, same)
+        } else {
+            same
+        })
+    }
+
+    /// shows what was held for a format for a program, as one document
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.show_held()
+    }
+
+    fn show_held(&mut self) -> anyhow::Result<()> {
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() {
+            return Ok(());
+        }
+        render_diagnostics_as(self.format, self.db, &held)
+    }
+}
+
+impl Drop for Reports<'_> {
+    fn drop(&mut self) {
+        // the command is already ending with an error of its own, which is the one it reports
+        let _ = self.show_held();
+    }
 }
 
 fn write_diagnostic_count(out: &mut impl std::io::Write, n: usize) -> anyhow::Result<()> {

@@ -270,6 +270,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             no_verify_install,
             annotate,
             licence_recheck,
+            output_format,
             lowering,
         } => by_commands::cmd_compile(
             &files,
@@ -278,6 +279,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                 verbose,
                 emit_c_only,
                 annotate,
+                output_format: output_format.map(Into::into).unwrap_or_default(),
                 lowering,
                 options: by_build::Options {
                     no_any,

@@ -436,7 +436,17 @@ by compile [OPTIONS] [FILE]...
 <p>The check runs once per module at import and raises <code>ImportError</code> naming the class when what was installed is not what was emitted for it. It is on by default: a class that quietly leaves its interpreted definition standing answers exactly as that definition does, so nothing else detects one.</p>
 </dd><dt id="by-compile--out"><a href="#by-compile--out"><code>--out</code></a>, <code>--output</code>, <code>-o</code> <i>dir</i></dt><dd><p>Where to write the generated C and the extension modules [default: <code>build</code> in the project root].</p>
 <p>The same directory <code>by build</code> writes, and the same flag names it — <code>--output</code> is kept because it was the only spelling this command took.</p>
-</dd><dt id="by-compile--require-native"><a href="#by-compile--require-native"><code>--require-native</code></a></dt><dd><p>Fail the build if <em>any</em> function is left to its interpreted definition, whatever the reason.</p>
+</dd><dt id="by-compile--output-format"><a href="#by-compile--output-format"><code>--output-format</code></a> <i>output-format</i></dt><dd><p>The format to print the compile's diagnostics in, as <code>by check</code> takes it: what the check and the transpile report, and with <code>--verbose</code>, every function left to its interpreted definition.</p>
+<p>They go to stderr whatever the format, among the lines saying what the compile wrote, so a structured format is what lets a CI job or an editor read them out of the rest.</p>
+<p>May also be set with the <code>TY_OUTPUT_FORMAT</code> environment variable.</p><p>Possible values:</p>
+<ul>
+<li><code>full</code>:  Print diagnostics verbosely, with context and helpful hints (default)</li>
+<li><code>concise</code>:  Print diagnostics concisely, one per line</li>
+<li><code>gitlab</code>:  Print diagnostics in the JSON format expected by GitLab Code Quality reports</li>
+<li><code>github</code>:  Print diagnostics in the format used by GitHub Actions workflow error annotations</li>
+<li><code>junit</code>:  Print diagnostics as a JUnit-style XML report</li>
+<li><code>sarif</code>:  Print diagnostics as a SARIF report</li>
+</ul></dd><dt id="by-compile--require-native"><a href="#by-compile--require-native"><code>--require-native</code></a></dt><dd><p>Fail the build if <em>any</em> function is left to its interpreted definition, whatever the reason.</p>
 <p>Stricter than <code>--no-any</code>, and a different question: <code>--no-any</code> asks whether the module is fully typed, this asks whether it compiles entirely.</p>
 </dd><dt id="by-compile--runtime-raises-checks"><a href="#by-compile--runtime-raises-checks"><code>--runtime-raises-checks</code></a></dt><dd><p>wrap every function with a <code>raises</code> clause in a runtime guard that fails when it raises something the clause does not include</p>
 </dd><dt id="by-compile--soundness"><a href="#by-compile--soundness"><code>--soundness</code></a> <i>spec</i></dt><dd><p>which runtime type-soundness checks to insert: <code>default</code>, <code>all</code> (adds the opt-in <code>parameters</code> entry checks), <code>none</code>, or a comma-separated subset of <code>generic-calls</code>, <code>projections</code>, <code>iterations</code>, <code>assignments</code>, <code>returns</code>, <code>arguments</code>, <code>parameters</code></p>

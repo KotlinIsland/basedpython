@@ -22003,6 +22003,228 @@ fn build_reads_the_output_format_from_the_environment() {
     );
 }
 
+/// `by compile --verbose` in a project with a type error in a `.by` module, one in a `.py`
+/// module, and a function in each that is left to its interpreted definition, with `configure`
+/// choosing the output format. `None` when this host cannot compile natively
+fn compile_verbose_with_diagnostics(
+    name: &str,
+    configure: impl FnOnce(&mut std::process::Command),
+) -> Option<String> {
+    let dir = Scratch::new(name);
+    fs::create_dir_all(&*dir).unwrap();
+    let declined = "\n\ndef f():\n    try:\n        pass\n    except* ValueError:\n        pass\n";
+    fs::write(
+        dir.join("main.by"),
+        format!("x: int = \"nope\"\n{declined}"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("helper.py"),
+        format!("y: int = \"nope\"\n{declined}"),
+    )
+    .unwrap();
+
+    let mut command = by_command();
+    command
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["compile", "--emit-c-only", "--verbose"])
+        .current_dir(&*dir);
+    configure(&mut command);
+    let output = command.output().expect("failed to spawn by");
+    if refused_for_python_version(&output) {
+        return None;
+    }
+    assert!(
+        !output.status.success(),
+        "a diagnostic still fails the compile"
+    );
+    Some(output_text(&output.stderr))
+}
+
+/// every diagnostic of a compile — the check's, the transpile's and each function `--verbose`
+/// reports as left to its interpreted definition — is one line of `stderr` in the format asked
+/// for, and the count, a sentence for a person, is left out
+fn assert_compile_diagnostics_are_github_lines(stderr: &str) {
+    let mut diagnostics: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("::"))
+        .collect();
+    diagnostics.sort_unstable();
+    let expected = [
+        (
+            "::error title=ty (invalid-assignment),file=",
+            "helper.py,line=1,",
+        ),
+        (
+            "::error title=ty (invalid-assignment),file=",
+            "main.by,line=1,",
+        ),
+        ("::notice title=ty (declined),file=", "helper.py,line=4,"),
+        ("::notice title=ty (declined),file=", "main.by,line=4,"),
+    ];
+    assert_eq!(diagnostics.len(), expected.len(), "{stderr}");
+    for (line, (start, place)) in diagnostics.iter().zip(expected) {
+        assert!(
+            line.starts_with(start) && line.contains(place),
+            "`{line}` is not `{start}…{place}…`:\n{stderr}"
+        );
+    }
+    assert!(!stderr.contains("Found "), "{stderr}");
+}
+
+#[test]
+fn compile_prints_its_diagnostics_in_the_format_asked_for() {
+    let Some(stderr) = compile_verbose_with_diagnostics("compile_output_format", |command| {
+        command.args(["--output-format", "github"]);
+    }) else {
+        return;
+    };
+    assert_compile_diagnostics_are_github_lines(&stderr);
+}
+
+/// the format is read from `TY_OUTPUT_FORMAT` too, as `by check` and `by build` read it
+#[test]
+fn compile_reads_the_output_format_from_the_environment() {
+    let Some(stderr) = compile_verbose_with_diagnostics("compile_output_format_env", |command| {
+        command.env(EnvVars::TY_OUTPUT_FORMAT, "github");
+    }) else {
+        return;
+    };
+    assert_compile_diagnostics_are_github_lines(&stderr);
+}
+
+/// with no format asked for, a compile's diagnostics are in the full format, each set followed
+/// by its count
+#[test]
+fn compile_prints_its_diagnostics_in_full_by_default() {
+    let Some(stderr) =
+        compile_verbose_with_diagnostics("compile_output_format_default", |command| {
+            command.env_remove(EnvVars::TY_OUTPUT_FORMAT);
+        })
+    else {
+        return;
+    };
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("::")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("error[invalid-assignment]: Object of type `\"nope\"`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("info[declined]: `f` was left to its interpreted definition"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Found 2 diagnostics\n"), "{stderr}");
+    assert!(stderr.contains("Found 1 diagnostic\n"), "{stderr}");
+}
+
+/// a format whose output is one document gets every diagnostic of the compile in a single one,
+/// though the compile finds them in several steps: a named `.py` is checked against a database of
+/// its own, the `.by` by the transpile, and each module's declines as it is compiled
+#[test]
+fn compile_prints_one_document_of_every_diagnostic() {
+    let Some(stderr) =
+        compile_verbose_with_diagnostics("compile_output_format_document", |command| {
+            command.args(["--output-format", "gitlab", "main.by", "helper.py"]);
+        })
+    else {
+        return;
+    };
+    let report: Vec<serde_json::Value> = serde_json::from_str(&stderr)
+        .unwrap_or_else(|error| panic!("not one gitlab report ({error}):\n{stderr}"));
+    let mut found: Vec<(&str, &str, u64)> = report
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["location"]["path"].as_str().unwrap_or_default(),
+                diagnostic["check_name"].as_str().unwrap_or_default(),
+                diagnostic["location"]["positions"]["begin"]["line"]
+                    .as_u64()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            ("helper.py", "declined", 4),
+            ("helper.py", "invalid-assignment", 1),
+            ("main.by", "declined", 4),
+            ("main.by", "invalid-assignment", 1),
+        ],
+        "{stderr}"
+    );
+}
+
+/// a diagnostic found in a named `.py` can point into the rendering of a static resource, which is
+/// no file on disk, and is shown as `by check` shows it
+#[test]
+fn compile_shows_a_diagnostic_pointing_into_a_static_resource() {
+    let dir = Scratch::new("compile_output_format_resource");
+    fs::create_dir_all(&*dir).unwrap();
+    fs::write(dir.join("conf.json"), "{\"a\": 1}\n").unwrap();
+    fs::write(dir.join("c.by"), "import \"conf.json\" as config\n").unwrap();
+    fs::write(
+        dir.join("a.py"),
+        "from c import config\n\n\nclass D(config):\n    a = 2\n",
+    )
+    .unwrap();
+
+    for named in [&[][..], &["a.py"]] {
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["compile", "--emit-c-only"])
+            .args(named)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by");
+        if refused_for_python_version(&output) {
+            return;
+        }
+        let stderr = output_text(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("[override-of-final-variable]") && stderr.contains("--> by-resource:"),
+            "{stderr}"
+        );
+    }
+}
+
+/// a compile that gives up with an error after its check has reported still shows what the check
+/// found, in a format for a program as in one for a person
+#[test]
+fn compile_shows_its_diagnostics_before_giving_up() {
+    let dir = Scratch::new("compile_output_format_gives_up");
+    fs::create_dir_all(&*dir).unwrap();
+    fs::write(dir.join("m.py"), "x: int = \"nope\"\n").unwrap();
+    fs::write(dir.join("m.by"), "y: int = \"nope\"\n").unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["compile", "--emit-c-only", "--output-format", "github"])
+        .args(["m.py", "m.by"])
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    if refused_for_python_version(&output) {
+        return;
+    }
+    let stderr = output_text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("would both be compiled as the module `m`"),
+        "{stderr}"
+    );
+    let diagnostics = stderr
+        .lines()
+        .filter(|line| line.starts_with("::error title=ty (invalid-assignment)"))
+        .count();
+    assert_eq!(diagnostics, 2, "{stderr}");
+}
+
 #[test]
 fn run_refuses_to_execute_on_check_errors() {
     // a program that fails `by check` must never execute — here `T` cannot be

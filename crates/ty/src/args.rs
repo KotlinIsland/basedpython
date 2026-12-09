@@ -452,6 +452,15 @@ pub(crate) enum Command {
         /// and for chasing a wrong answer, not for a build that has to be fast.
         #[arg(long)]
         licence_recheck: bool,
+        /// The format to print the compile's diagnostics in, as `by check` takes it:
+        /// what the check and the transpile report, and with `--verbose`, every
+        /// function left to its interpreted definition.
+        ///
+        /// They go to stderr whatever the format, among the lines saying what
+        /// the compile wrote, so a structured format is what lets a CI job or an
+        /// editor read them out of the rest.
+        #[arg(long, env = EnvVars::TY_OUTPUT_FORMAT)]
+        output_format: Option<OutputFormat>,
         /// The lowering options a declined function's interpreted definition is
         /// transpiled with.
         ///

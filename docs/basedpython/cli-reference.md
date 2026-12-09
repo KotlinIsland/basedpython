@@ -557,15 +557,16 @@ reading it can tell whether it still describes what is on disk — see
 for how to use it, see [native compilation](features/compilation.md)
 
 ```sh
-by compile                      # every .by and .py file under the project root → build/
-by compile hot.by               # one file, named by its path rather than its module
-by compile -o native hot.by     # a different output directory
-by compile --verbose            # report every function left interpreted, and why
-by compile --emit-c-only        # write the generated C without compiling it
-by compile --no-any             # refuse a gradual type in a compiled function
-by compile --require-native     # refuse to leave *any* function interpreted
-by compile --licence-recheck    # re-ask, at runtime, every lookup a call skipped
-by compile --no-verify-install  # leave out the import-time install check
+by compile                         # every .by and .py file under the project root → build/
+by compile hot.by                  # one file, named by its path rather than its module
+by compile -o native hot.by        # a different output directory
+by compile --verbose               # report every function left interpreted, and why
+by compile --emit-c-only           # write the generated C without compiling it
+by compile --no-any                # refuse a gradual type in a compiled function
+by compile --require-native        # refuse to leave *any* function interpreted
+by compile --licence-recheck       # re-ask, at runtime, every lookup a call skipped
+by compile --no-verify-install     # leave out the import-time install check
+by compile --output-format github  # each diagnostic on a line of its own, as `by check` prints it
 ```
 
 the output directory mirrors the project, the way `by build`'s does, with each
