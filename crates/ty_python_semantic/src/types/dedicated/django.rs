@@ -874,6 +874,44 @@ pub(in crate::types) fn refused_on_delete<'a, 'db>(
     Some((refused, on_delete))
 }
 
+/// the `to` argument of `call`, a call of `callee` in the body of `model`, where it is an abstract
+/// model, with that model: django's `RelatedField._check_relation_model_exists` refuses a relation
+/// to a model the app registry doesn't hold, and it holds no abstract model (`fields.E300`)
+///
+/// as for [`refused_on_delete`], only a model django registers is checked, and only a relation
+/// field class of django's own
+pub(in crate::types) fn abstract_relation_model<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(StaticClassLiteral<'db>, &'a ast::Expr)> {
+    if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
+        return None;
+    }
+    let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
+    if !is_django_module(db, field.file(db))
+        || !(is_relation_field_class(db, field)
+            || has_base(db, field, KnownClass::DjangoManyToManyField))
+    {
+        return None;
+    }
+    let arguments = FieldConstructorArguments::bind_callee(db, env, callee, call);
+    let BoundArgument::Given(to) = arguments.get("to") else {
+        return None;
+    };
+    let target = expression_type(to).as_class_literal()?.as_static()?;
+    if !is_model(db, target)
+        || target.is_known(db, KnownClass::DjangoModel)
+        || model_abstractness(db, creation_class(db, target)?) != Some(true)
+    {
+        return None;
+    }
+    Some((target, to))
+}
+
 /// the names `meta`, the `Meta` a class statement in the body of `model`
 /// declares, binds that `Options.contribute_to_class` refuses, each with a
 /// binding of it, in the order the body first names them

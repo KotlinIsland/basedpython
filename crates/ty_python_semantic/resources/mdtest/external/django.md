@@ -1132,6 +1132,64 @@ class Note(Stamped):
     pass
 ```
 
+## A relation to an abstract model
+
+The app registry holds no abstract model, and django's system checks refuse a relation to a model it
+doesn't hold (`fields.E300`):
+
+```py
+from django.db import models
+
+class Stamped(models.Model):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+class Entry(models.Model):
+    created = models.DateTimeField()
+
+class Log(models.Model):
+    entry = models.ForeignKey(Entry, on_delete=models.CASCADE, related_name="+")  # ok
+    stamp = models.ForeignKey(Stamped, on_delete=models.CASCADE, related_name="+")  # snapshot: invalid-model-definition
+    # error: [invalid-model-definition] "Field defines a relation with model `Stamped`, which is abstract"
+    link = models.OneToOneField(to=Stamped, on_delete=models.CASCADE, related_name="+")
+    # error: [invalid-model-definition] "Field defines a relation with model `Stamped`, which is abstract"
+    stamps = models.ManyToManyField(Stamped, related_name="+")
+```
+
+```snapshot
+error[invalid-model-definition]: Field defines a relation with model `Stamped`, which is abstract
+  --> src/mdtest_snippet.py:14:31
+   |
+14 |     stamp = models.ForeignKey(Stamped, on_delete=models.CASCADE, related_name="+")  # snapshot: invalid-model-definition
+   |                               ^^^^^^^
+info: django's system checks refuse it as `fields.E300`
+help: relate the field to a concrete model
+```
+
+django checks the fields of the models it registers, which an abstract model is not:
+
+```py
+from django.db import models
+
+class Draft(models.Model):
+    created = models.DateTimeField()
+
+    class Meta:
+        abstract = True
+
+class Revisioned(models.Model):
+    draft = models.ForeignKey(Draft, on_delete=models.CASCADE, related_name="+")  # ok
+
+    class Meta:
+        abstract = True
+
+class Page(Revisioned):
+    # TODO: django checks the copy of `draft` a concrete model inherits, and refuses it here
+    pass
+```
+
 ## Dynamic field facts degrade gracefully
 
 Without a settings module, the installed apps can't be told, so neither can the model a string `to=`

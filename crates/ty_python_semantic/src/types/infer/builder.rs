@@ -4726,7 +4726,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         add.insert(self, target_ty);
         self.check_unannotated_model_field(target, assignment.value(self.module()));
         self.check_django_field_name_list(target, assignment.value(self.module()));
-        self.check_django_on_delete(assignment.value(self.module()));
+        self.check_django_relation_field(assignment.value(self.module()));
     }
 
     /// Pydantic requires every field to be annotated. An unannotated class-body
@@ -4837,9 +4837,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.report_django_field_strings(&strings);
     }
 
-    /// Report a relation field of a model's body whose `on_delete` rule django's system checks
-    /// refuse against the field's own options (see [`django::refused_on_delete`]).
-    fn check_django_on_delete(&self, value: &ast::Expr) {
+    /// Report a relation field of a model's body that django's system checks refuse: one whose
+    /// `on_delete` rule the field's own options refuse (see [`django::refused_on_delete`]), and
+    /// one to an abstract model (see [`django::abstract_relation_model`]).
+    fn check_django_relation_field(&self, value: &ast::Expr) {
         let ast::Expr::Call(call) = value else {
             return;
         };
@@ -4855,6 +4856,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.try_expression_type(expression)
                 .unwrap_or(Type::unknown())
         };
+        if let Some((target, to)) =
+            django::abstract_relation_model(db, env, model, callee, call, expression_type)
+            && let Some(builder) = self.context.report_lint(&INVALID_MODEL_DEFINITION, to)
+        {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "Field defines a relation with model `{}`, which is abstract",
+                target.name(db)
+            ));
+            diagnostic.info("django's system checks refuse it as `fields.E300`");
+            diagnostic.help("relate the field to a concrete model");
+        }
         let Some((refused, on_delete)) =
             django::refused_on_delete(db, env, model, callee, call, expression_type)
         else {
@@ -5865,7 +5877,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.report_shadowed_receiver_member(target);
             self.infer_definition(assignment);
             if let Some(value) = &assignment.value {
-                self.check_django_on_delete(value);
+                self.check_django_relation_field(value);
             }
         } else {
             // Non-name assignment targets are inferred as ordinary expressions, not definitions.
