@@ -694,6 +694,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rename_django_field_rewrites_the_strings_naming_it() {
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+def q():
+    Shelf.objects.order_by("-place", "book__title")
+    Shelf.objects.filter(**{"place__icontains": "a"})
+    # `Book` has no field `place`, so neither string names the one above
+    Book.objects.order_by("place")
+    Shelf.objects.order_by("book__place")
+"#,
+        );
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+          --> src/blog/queries.by:7:5
+           |
+         7 |     place = models.CharField(max_length=10)
+           |     ^^^^^
+           |
+          ::: src/blog/queries.by:11:30
+           |
+        11 |     Shelf.objects.order_by("-place", "book__title")
+           |                              -----
+        12 |     Shelf.objects.filter(**{"place__icontains": "a"})
+           |                              -----
+        "#);
+    }
+
     /// basedpython: an `extension` method's call sites. `references` found them
     /// all along; rename edited only the `def` and reported success, which left
     /// every call broken.

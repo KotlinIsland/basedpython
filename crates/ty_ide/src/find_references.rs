@@ -244,6 +244,45 @@ mod tests {
     }
 
     #[test]
+    fn references_django_field_strings() {
+        // a string naming the field, or a segment of a path naming it, refers to it; the same
+        // name read against another model does not
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+def q():
+    Shelf.objects.order_by("-place", "book__title")
+    Shelf.objects.filter(**{"place__icontains": "a"})
+    # `Book` has no field `place`, so neither string names the one above
+    Book.objects.order_by("place")
+    Shelf.objects.order_by("book__place")
+"#,
+        );
+
+        assert_snapshot!(test.references(), @r#"
+        info[references]: Found 3 references
+          --> src/blog/queries.by:7:5
+           |
+         7 |     place = models.CharField(max_length=10)
+           |     -----
+           |
+          ::: src/blog/queries.by:11:30
+           |
+        11 |     Shelf.objects.order_by("-place", "book__title")
+           |                              -----
+        12 |     Shelf.objects.filter(**{"place__icontains": "a"})
+           |                              -----
+        "#);
+    }
+
+    #[test]
     fn references_do_not_mix_global_and_nonlocal_comprehension_walruses() {
         let test = cursor_test(
             "

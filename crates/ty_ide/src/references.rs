@@ -22,12 +22,13 @@ use ruff_python_ast::{
     visitor::source_order::{SourceOrderVisitor, TraversalSignal},
 };
 use ruff_python_trivia::NameMatcher;
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
+use ty_python_semantic::types::ide_support::django_field_string_at;
 use ty_python_semantic::{
     Db as SemanticDb, FixtureExposure, FixtureNameSource, HasDefinition, ImportAliasResolution,
     LiteralFixtureRequest, ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
@@ -911,6 +912,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 // the matching slot string too.
                 self.check_slots_string_literal(string_expr);
                 self.check_fixture_request_literal(string_expr);
+                self.check_django_field_string(string_expr);
 
                 // Highlight the sub-AST of a string annotation
                 if let Some((sub_ast, sub_model)) = self.model.enter_string_annotation(string_expr)
@@ -1165,6 +1167,60 @@ impl<'a> LocalReferencesFinder<'a> {
                 request.range(),
                 ReferenceKind::Other,
             ));
+        }
+    }
+
+    /// Checks a string literal that may name the target as a field of a django model, or as a
+    /// segment of a path of fields, e.g. `"title"` in `order_by("-title")` or in
+    /// `filter(**{"book__title": ...})`. Each occurrence of the name is resolved as the
+    /// definition and hover of the string resolve it, and is a reference only where the segment
+    /// it spans names the target
+    fn check_django_field_string(&mut self, string_expr: &ast::ExprStringLiteral) {
+        let [part] = string_expr.value.as_slice() else {
+            return;
+        };
+        let target = self.search.target_text.as_str();
+        let value = part.value.as_ref();
+        if target.is_empty() || !value.contains(target) {
+            return;
+        }
+        let content = ast::StringLikePart::String(part).content_range();
+        // the offsets of the value are the source's only where nothing in it is escaped
+        if content.len().to_usize() != value.len() {
+            return;
+        }
+        let Ok(target_len) = TextSize::try_from(target.len()) else {
+            return;
+        };
+        for (index, _) in value.match_indices(target) {
+            let Ok(index) = TextSize::try_from(index) else {
+                continue;
+            };
+            let occurrence = TextRange::at(content.start() + index, target_len);
+            let Some(field) = django_field_string_at(self.model, occurrence.start()) else {
+                continue;
+            };
+            if field.range != occurrence {
+                continue;
+            }
+            let names_target = field
+                .targets
+                .iter()
+                .flat_map(|field_target| &field_target.definitions)
+                .filter_map(ResolvedDefinition::definition)
+                .any(|definition| {
+                    self.search
+                        .target_definitions
+                        .iter()
+                        .any(|target| target.definition() == Some(definition))
+                });
+            if names_target {
+                self.references.push(ReferenceTarget::new(
+                    self.model.file(),
+                    occurrence,
+                    ReferenceKind::Other,
+                ));
+            }
         }
     }
 
