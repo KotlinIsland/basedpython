@@ -1746,6 +1746,29 @@ fn lower_generator(
     ))
 }
 
+/// a nested function has no interpreted twin to hold its computed defaults, so the
+/// environment it carries holds them and the boundary fills them itself. the function the
+/// call reaches is the one this is said of, which for a generator is the one that builds
+/// its suspended frame
+fn hold_computed_defaults_on_the_environment(
+    builder: &mut FunctionBuilder,
+    receiver: Option<Receiver<'_>>,
+    language: Language,
+    computed_defaults: &[usize],
+) -> Lowered<()> {
+    if !matches!(receiver, Some(Receiver::Implicit(_))) || computed_defaults.is_empty() {
+        return Ok(());
+    }
+    if !language.defaults_evaluated_at_the_def() {
+        return Err(Decline::new(
+            "a parameter default that is not an immediate is re-evaluated at each \
+             call here, which a nested function has no twin to do for it",
+        ));
+    }
+    builder.defaults_held_by_the_receiver();
+    Ok(())
+}
+
 /// the function the *call* runs: allocate the state object, seed the parameters
 #[expect(
     clippy::too_many_arguments,
@@ -1803,6 +1826,12 @@ fn lower_generator_constructor(
     builder.variadic(vararg, kwarg);
     builder.binding_kinds(posonly, kwonly);
     builder.deferring(deferring);
+    hold_computed_defaults_on_the_environment(
+        &mut builder,
+        receiver,
+        language,
+        &computed_defaults,
+    )?;
     builder.computed_defaults(computed_defaults);
     builder.defaults_are_markers(!language.defaults_evaluated_at_the_def());
     let mut registers: HashMap<String, RegisterId> = HashMap::new();
@@ -8781,17 +8810,12 @@ fn lower_function_with_receiver(
              refuse a call without, and a nested function has none",
         ));
     }
-    // a nested function has no interpreted twin to hold its computed defaults, so the
-    // environment it carries holds them and the boundary fills them itself
-    if matches!(receiver, Some(Receiver::Implicit(_))) && !computed_defaults.is_empty() {
-        if !unit.language.defaults_evaluated_at_the_def() {
-            return Err(Decline::new(
-                "a parameter default that is not an immediate is re-evaluated at each \
-                 call here, which a nested function has no twin to do for it",
-            ));
-        }
-        builder.defaults_held_by_the_receiver();
-    }
+    hold_computed_defaults_on_the_environment(
+        &mut builder,
+        receiver,
+        unit.language,
+        &computed_defaults,
+    )?;
     builder.computed_defaults(computed_defaults);
     builder.defaults_are_markers(!unit.language.defaults_evaluated_at_the_def());
     let mut locals: HashMap<String, RegisterId> = HashMap::new();

@@ -14664,6 +14664,121 @@ def by_keyword(n):
     );
 }
 
+/// a nested generator, coroutine or async generator is called through the function that
+/// builds its suspended frame, and that function fills an omitted computed default from the
+/// environment the closure carries, as a nested plain function does: there is no
+/// interpreted definition to hand the call to
+#[test]
+fn a_nested_generators_computed_default_is_filled_from_its_environment() {
+    let Some(compiled) = agree_python_built(
+        "nestedgendefault",
+        "\
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+
+
+def drive(c: Coroutine[object, object, object]) -> object:
+    try:
+        _ = c.send(None)
+    except StopIteration as stop:
+        return stop.value
+    return 'suspended'
+
+
+def counts() -> Callable[..., Iterator[int]]:
+    def g(n: int = len('abc')) -> Iterator[int]:
+        yield from range(n)
+
+    return g
+
+
+def tally() -> Callable[..., Iterator[list[int]]]:
+    def g(v: int, seen: list[int] = []) -> Iterator[list[int]]:
+        seen.append(v)
+        yield seen
+
+    return g
+
+
+def snapshot(n: int) -> Callable[..., Iterator[int]]:
+    held = n * 2
+
+    def g(extra: int, base: int = held) -> Iterator[int]:
+        yield base + extra
+
+    held = 0
+    return g
+
+
+def by_keyword(n: int) -> Callable[..., Iterator[int]]:
+    def g(x: int, *, factor: int = n + 1) -> Iterator[int]:
+        yield x * factor
+
+    return g
+
+
+def deeper() -> Callable[..., Iterator[int]]:
+    def mid() -> Callable[..., Iterator[int]]:
+        def g(n: int = len('abcd')) -> Iterator[int]:
+            yield n
+
+        return g
+
+    return mid()
+
+
+def awaits() -> Callable[..., Coroutine[object, object, int]]:
+    async def g(n: int = len('abc')) -> int:
+        return n
+
+    return g
+
+
+def yields_async() -> Callable[..., AsyncIterator[int]]:
+    async def g(n: int = len('abc')) -> AsyncIterator[int]:
+        yield n
+
+    return g
+",
+        &[
+            "list(m.counts()())",
+            "list(m.counts()(2))",
+            "list(m.counts()(n=1))",
+            // one list, appended to through two separate calls, and a second closure gets
+            // a list of its own
+            "[(f := m.tally(), list(f(1)), list(f(2)))[-1]]",
+            "[list(m.tally()(9)), list(m.tally()(9))]",
+            "[(f := m.tally(), list(f(1, [7])), list(f(2)))[-1]]",
+            // the value is taken where the `def` stands, not where the generator runs
+            "list(m.snapshot(5)(1))",
+            "list(m.by_keyword(4)(5))",
+            "list(m.by_keyword(4)(5, factor=2))",
+            "list(m.deeper()())",
+            "m.drive(m.awaits()())",
+            "m.drive(m.awaits()(7))",
+            "m.drive(m.yields_async()().__anext__())",
+            "m.drive(m.yields_async()(7).__anext__())",
+            // and the function reports the defaults it fills
+            "(m.counts().__defaults__, m.snapshot(5).__defaults__)",
+            "m.by_keyword(4).__kwdefaults__",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    // each answer above came from a compiled frame rather than python's own
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_nestedgendefault as m\n\
+         made = [m.counts()(), m.deeper()(), m.awaits()(), m.yields_async()()]\n\
+         print(*(type(x).__name__ for x in made))\n\
+         made[2].close()\n",
+    );
+    assert_eq!(out, "g$gen g$gen g$gen g$gen");
+}
+
 #[test]
 fn a_def_in_a_loop_whose_default_is_computed_is_declined() {
     // a frame allocates its environment once, so two passes of the loop would put their
