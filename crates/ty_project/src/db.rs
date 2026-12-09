@@ -924,7 +924,9 @@ pub(crate) mod testing {
     use ty_python_semantic::dependencies::DependencyManifest;
     use ty_python_semantic::dependency::DependencyMetadata;
     use ty_python_semantic::lint::{LintRegistry, RuleSelection};
-    use ty_python_semantic::{AnalysisSettings, ExperimentalSettings, PythonVersionWithSource};
+    use ty_python_semantic::{
+        AnalysisSettings, ExperimentalSettings, PythonVersionWithSource, django_settings,
+    };
 
     use crate::db::Db;
     use crate::metadata::settings::file_settings;
@@ -946,6 +948,9 @@ pub(crate) mod testing {
         system: TestSystem,
         vendored: VendoredFileSystem,
         project: Option<Project>,
+        /// whether the settings module the project's `manage.py` names is read, as the django
+        /// checker an editor or `by check` registers reads it
+        reads_django_settings: bool,
     }
 
     impl TestDb {
@@ -988,6 +993,7 @@ pub(crate) mod testing {
                 #[cfg(any(test, feature = "testing"))]
                 events,
                 project: None,
+                reads_django_settings: false,
             };
 
             let (settings, settings_diagnostics) = project
@@ -1016,6 +1022,11 @@ pub(crate) mod testing {
             );
             db.project = Some(project);
             db
+        }
+
+        /// read the settings module the project names, as the django checker does
+        pub fn read_django_settings(&mut self) {
+            self.reads_django_settings = true;
         }
 
         pub fn init_program(&mut self) -> anyhow::Result<()> {
@@ -1214,6 +1225,19 @@ pub(crate) mod testing {
 
         fn project_files(&self) -> Option<&[File]> {
             Some(super::project_file_list(self, self.project()))
+        }
+
+        fn django_settings_file(&self) -> Option<File> {
+            if !self.reads_django_settings {
+                return None;
+            }
+            let namings = django_settings::settings_namings(
+                self,
+                super::project_file_list(self, self.project())
+                    .iter()
+                    .copied(),
+            );
+            django_settings::settings_file(self, &namings)
         }
 
         fn dependency_manifest(&self, file: File) -> Option<&DependencyManifest> {

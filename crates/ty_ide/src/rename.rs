@@ -732,6 +732,56 @@ def q():
     }
 
     #[test]
+    fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
+        // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
+        // only with it
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+from shelves.models import Shelf
+
+def q():
+    Shelf.objects.order_by("book__title")
+    Book.objects.order_by("book__place")
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    bo<CURSOR>ok = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="book")
+    place = models.CharField(max_length=10)
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.rename("volume"), @r#"
+        info[rename]: Rename symbol (found 2 locations)
+         --> src/shelves/models.py:7:5
+          |
+        7 |     book = models.ForeignKey(Book, on_delete=models.CASCADE, related_name="book")
+          |     ^^^^
+          |
+         ::: src/blog/queries.by:6:29
+          |
+        6 |     Shelf.objects.order_by("book__title")
+          |                             ----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_rewrites_the_strings_of_another_file() {
         let test = crate::goto_definition::test::django_lookup_builder(
             r#"

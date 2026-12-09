@@ -4580,7 +4580,7 @@ def show(request):
                  class ForeignKey(Field[_ST, _GT]):\n\
                  \x20   _pyi_private_set_type: Any\n\
                  \x20   _pyi_private_get_type: Any\n\
-                 \x20   def __init__(self, to: Any, on_delete: Any = ..., **kwargs: Any) -> None: ...",
+                 \x20   def __init__(self, to: Any, on_delete: Any = ..., related_name: str | None = None, **kwargs: Any) -> None: ...",
             )
             .source(
                 "blog/models.py",

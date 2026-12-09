@@ -791,6 +791,7 @@ mod tests {
                 sources: self.sources,
                 site_packages_sources: Vec::new(),
                 options: self.options,
+                django_settings: false,
             }
         }
     }
@@ -810,6 +811,7 @@ mod tests {
         sources: Vec<Source>,
         site_packages_sources: Vec<Source>,
         options: Option<Options>,
+        django_settings: bool,
     }
 
     impl SitePackagesCursorTestBuilder {
@@ -822,6 +824,9 @@ mod tests {
                 metadata.set_override_options(options);
             }
             let mut db = ty_project::TestDb::new(metadata);
+            if self.django_settings {
+                db.read_django_settings();
+            }
 
             // Write site-packages files first.
             for Source {
@@ -921,6 +926,12 @@ mod tests {
                 contents,
                 cursor_offset: None,
             });
+            self
+        }
+
+        /// read the settings module the project's `manage.py` names, as an editor does
+        pub(super) fn with_django_settings(&mut self) -> &mut SitePackagesCursorTestBuilder {
+            self.django_settings = true;
             self
         }
     }

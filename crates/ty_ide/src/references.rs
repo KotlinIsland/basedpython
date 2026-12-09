@@ -1251,9 +1251,12 @@ impl<'a> LocalReferencesFinder<'a> {
             if field.range != occurrence {
                 continue;
             }
+            // a segment spanning a relation from the model it points at is spelled by the
+            // relation's related name, never by the field's own
             let names_target = field
                 .targets
                 .iter()
+                .filter(|field_target| !field_target.reverse)
                 .flat_map(|field_target| &field_target.definitions)
                 .filter_map(ResolvedDefinition::definition)
                 .any(|definition| {
