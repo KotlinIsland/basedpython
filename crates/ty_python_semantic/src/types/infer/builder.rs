@@ -4791,18 +4791,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.class_of_body_scope(parent)
     }
 
-    /// Validate a class-body assignment of a list of django model field paths:
-    /// a model's `Meta.ordering`, and a drf view's `ordering_fields`,
-    /// `filterset_fields` and `search_fields`.
+    /// Validate the strings a class-body assignment gives that name django model fields: a
+    /// model's `Meta.ordering` and other options, a model form's or serializer's `Meta.fields`,
+    /// a `ModelAdmin`'s options, a view's `fields`, and the like (see
+    /// [`django::class_attribute_field_strings`]).
     ///
-    /// Every one of these is a list of strings the stubs type as plain `str`,
-    /// so a typo is invisible until django resolves it — at import time for
-    /// `Meta.ordering` (`models.E015`), and only once a request asks for that
-    /// ordering / search / filter for the view attributes.
+    /// Every one of these is a list of strings the stubs type as plain `str`, so a typo is
+    /// invisible until the code reading it resolves it — at import time for `Meta.ordering`
+    /// (`models.E015`), and only once a request asks for that form, ordering, search or filter
+    /// for the view attributes.
     ///
-    /// Reporting requires the model to be resolved for certain. A class body
-    /// that names no model, a `queryset` that doesn't trace to one, and a
-    /// non-literal element are all left alone rather than guessed at.
+    /// Reporting requires the model to be resolved for certain. A class body that names no
+    /// model, a `queryset` that doesn't trace to one, and a non-literal element are all left
+    /// alone rather than guessed at.
     fn check_django_field_name_list(&mut self, target: &ast::Expr, value: &ast::Expr) {
         let env = self.program_environment();
         let ast::Expr::Name(name) = target else {
@@ -4810,155 +4811,44 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
         let db = self.db();
         let scope = self.scope().file_scope_id(db);
-        let name = name.id.as_str();
-
-        if let Some(option) = django::AdminOption::from_name(name)
-            && let Some(admin) = self.class_of_body_scope(scope)
-            && django::is_checked_model_admin(db, admin)
-        {
-            self.check_django_admin_option(admin, option, name, value);
+        let Some(class) = self.class_of_body_scope(scope) else {
             return;
-        }
-
-        // `fields` / `exclude` / `ordering` all sit in a nested `Meta`; the
-        // drf view attributes sit in the view's own body
-        let meta = self
-            .class_of_body_scope(scope)
-            .filter(|meta| meta.name(db) == "Meta");
-        let declaring = meta.and_then(|_| self.class_enclosing_body_scope(scope));
-
-        // django checks a model's options only on a model it registers, which an
-        // abstract one is not, so one that may be abstract is left alone
-        let registered_model = declaring.filter(|model| {
-            django::is_model(db, *model)
-                && django::is_registered_model(db, env, *model) == Some(true)
-        });
-
-        if let Some(option) = django::LocalFieldsOption::from_name(name)
-            && let Some(model) = registered_model
-        {
-            self.check_django_local_fields(model, option, value);
-            return;
-        }
-
-        let resolved = if name == "ordering" {
-            // a model's `Meta.ordering`: the model is the class declaring `Meta`
-            registered_model.map(|model| (model, django::FieldListKind::Ordering))
-        } else if let Some((meta, declaring)) = meta.zip(declaring)
-            && let Some(declarer) = django::meta_fields_declarer(db, declaring)
-            && declarer.checks(name)
-        {
-            // a serializer's / form's `Meta.fields`: the model is `Meta.model`
-            django::meta_model(db, meta)
-                .map(|model| (model, django::FieldListKind::MetaFields { declaring }))
+        };
+        let enclosing = if class.name(db) == "Meta" {
+            self.class_enclosing_body_scope(scope)
         } else {
-            django::view_field_list_kind(name).and_then(|kind| {
-                let view = self.class_of_body_scope(scope)?;
-                Some((django::drf_view_model(db, view)?, kind))
-            })
+            None
         };
-        let Some((model, kind)) = resolved else {
-            return;
-        };
-
-        // a list this can't read exhaustively is left alone entirely
-        let Some(entries) = django::literal_field_list_entries(value) else {
-            return;
-        };
-        for (entry, range) in entries {
-            if let django::FieldResolution::Unknown { model, segment } =
-                kind.resolve(db, env, model, entry)
-                && let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range)
-            {
-                builder.into_diagnostic(format_args!(
-                    "Model `{model}` has no field `{segment}` (in `{name}`)"
-                ));
-            }
-        }
-    }
-
-    /// Validate the names of a `ModelAdmin` option against each model the admin's own module
-    /// registers it for, as django's admin checks do.
-    fn check_django_admin_option(
-        &self,
-        admin: StaticClassLiteral<'db>,
-        option: django::AdminOption,
-        option_name: &str,
-        value: &ast::Expr,
-    ) {
-        let entries = option.entries(value);
-        if entries.is_empty() {
-            return;
-        }
-        let env = self.program_environment();
-        let db = self.db();
-        let models = django::admin_registered_models(db, admin);
-        for (name, range) in entries {
-            let Some((model, miss)) = models
-                .iter()
-                .find_map(|model| Some((*model, option.miss(db, env, admin, *model, name)?)))
-            else {
-                continue;
-            };
-            let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) else {
-                continue;
-            };
-            match miss {
-                django::AdminMiss::Field { model, segment } => {
-                    builder.into_diagnostic(format_args!(
-                        "Model `{model}` has no field `{segment}` (in `{option_name}`)"
-                    ));
-                }
-                django::AdminMiss::NotFollowable { model, segment } => {
-                    builder.into_diagnostic(format_args!(
-                        "`{segment}` of model `{model}` is not a foreign key or a one-to-one \
-                         field (in `{option_name}`)"
-                    ));
-                }
-                django::AdminMiss::Attribute => {
-                    builder.into_diagnostic(format_args!(
-                        "`{name}` is not a field of model `{}`, nor an attribute of it or of \
-                         admin `{}` (in `{option_name}`)",
-                        model.name(db),
-                        admin.name(db)
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Validate the field names of a model's `Meta.indexes`, `Meta.unique_together` and
-    /// `Meta.constraints`, which django's system checks require to name fields the model
-    /// declares (`models.E012`), other than many-to-many ones (`models.E013`).
-    fn check_django_local_fields(
-        &self,
-        model: StaticClassLiteral<'db>,
-        option: django::LocalFieldsOption,
-        value: &ast::Expr,
-    ) {
-        let env = self.program_environment();
-        let db = self.db();
         let call_class = |call: &ast::ExprCall| {
             self.try_expression_type(&call.func)?
                 .as_class_literal()?
                 .as_static()
         };
-        for (name, range) in option.entries(db, value, call_class) {
-            let message = match django::resolve_local_field(db, env, model, name) {
-                django::LocalField::Found => continue,
-                django::LocalField::Unknown => format!(
-                    "Model `{}` has no field `{name}` (in `{}`)",
-                    model.name(db),
-                    option.name()
-                ),
-                django::LocalField::ManyToMany => format!(
-                    "`{}` can't name the many-to-many field `{name}` of model `{}`",
-                    option.name(),
-                    model.name(db)
-                ),
+        let strings = django::class_attribute_field_strings(
+            db,
+            env,
+            class,
+            enclosing,
+            name.id.as_str(),
+            value,
+            call_class,
+        );
+        self.report_django_field_strings(&strings);
+    }
+
+    /// Report each of `strings` the code reading it refuses.
+    fn report_django_field_strings(&self, strings: &[django::FieldString<'db>]) {
+        let env = self.program_environment();
+        let db = self.db();
+        for string in strings {
+            let Some((model, failure)) = string.failure(db, env) else {
+                continue;
             };
-            if let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, range) {
-                builder.into_diagnostic(message);
+            if let Some(builder) = self
+                .context
+                .report_lint(&INVALID_FIELD_LOOKUP, string.literal)
+            {
+                builder.into_diagnostic(string.failure_message(db, model, &failure));
             }
         }
     }
@@ -13484,6 +13374,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         };
 
+        // the field names the call gives as strings: `order_by("title")`, the keys of
+        // `filter(**{"title": …})`, `F("title")`
+        let expression_type = |expression: &ast::Expr| self.try_expression_type(expression);
+        let strings = django::queryset_call_field_strings(
+            db,
+            env,
+            bound_method,
+            call_expression,
+            &expression_type,
+        );
+        self.report_django_field_strings(&strings);
+
         match kind {
             django::QuerysetMethodKind::Lookup | django::QuerysetMethodKind::Create => {
                 let is_create = kind == django::QuerysetMethodKind::Create;
@@ -13539,27 +13441,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
-            django::QuerysetMethodKind::FieldNames => {
-                for arg in &call_expression.arguments.args {
-                    let ast::Expr::StringLiteral(literal) = arg else {
-                        continue; // only literal field names are checkable
-                    };
-                    let name = literal.value.to_str();
-                    if is_added(name.strip_prefix('-').unwrap_or(name)) {
-                        continue;
-                    }
-                    let resolve = |model| django::resolve_field_name(db, env, model, name);
-                    if let Some(django::LookupFailure::Unknown { model, segment }) =
-                        django::lookup_failure(db, env, &models, resolve, None, false)
-                    {
-                        report(
-                            arg.range(),
-                            &segment.clone(),
-                            django::LookupFailure::Unknown { model, segment },
-                        );
-                    }
-                }
-            }
+            django::QuerysetMethodKind::FieldNames => {}
             django::QuerysetMethodKind::Update => {
                 for keyword in &call_expression.arguments.keywords {
                     let Some(arg) = &keyword.arg else {

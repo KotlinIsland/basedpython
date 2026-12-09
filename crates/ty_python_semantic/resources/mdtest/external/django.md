@@ -632,6 +632,161 @@ class OwnFormClass(UpdateView):
         return PostForm
 ```
 
+## The fields of a model form
+
+`ModelFormMetaclass` makes a model form's fields from `Meta.fields` as the class is made, and raises
+a `FieldError` for a name that is neither a forward field of the model nor a field the form
+declares: `pk`, an attname, a property and a reverse relation all raise:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django import forms
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="posts")
+
+    @property
+    def heading(self) -> str:
+        return self.title
+
+class PostForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        fields = ["title", "author"]  # ok
+
+class ExtraForm(forms.ModelForm[Post]):
+    note = forms.CharField()
+
+    class Meta:
+        model = Post
+        fields = ["title", "note"]  # ok
+
+class TypoForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Post` has no field `pk` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Post` has no field `author_id` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Post` has no field `heading` (in `fields`)"
+        fields = ["titel", "pk", "author_id", "heading"]
+
+class ReverseForm(forms.ModelForm[Author]):
+    class Meta:
+        model = Author
+        # error: [invalid-field-lookup] "Model `Author` has no field `posts` (in `fields`)"
+        fields = ["name", "posts"]
+```
+
+`fields_for_model` drops a name `Meta.exclude` lists before it reads `Meta.fields`, so where the
+`Meta` sets `exclude` too, `fields` isn't read; and an `exclude` entry that names nothing excludes
+nothing:
+
+`exclude.py`:
+
+```py
+from django import forms
+
+from mdtest_snippet import Post
+
+class BothForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        fields = ["title", "titel"]
+        exclude = ["titel", "nothing"]
+```
+
+## The fields of an edit view's form
+
+`CreateView` and `UpdateView` make their form from `fields` with `modelform_factory()`, which raises
+a `FieldError` for a name that is no field of the model: `pk`, an attname or a reverse relation
+included. the model is the view's `model`, or else the model of its `queryset`:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django import forms
+from django.db import models
+from django.views.generic import CreateView, UpdateView
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Post(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class NewPost(CreateView):
+    model = Post
+    fields = ["title", "author"]  # ok
+
+class TypoPost(CreateView):
+    model = Post
+    # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `fields`)"
+    fields = ["titel"]
+
+class EditPost(UpdateView):
+    queryset = Post.objects.all()
+    # error: [invalid-field-lookup] "Model `Post` has no field `pk` (in `fields`)"
+    # error: [invalid-field-lookup] "Model `Post` has no field `author_id` (in `fields`)"
+    fields = ["pk", "author_id"]
+
+class EditAll(UpdateView):
+    model = Post
+    fields = "__all__"  # ok
+```
+
+a view given a `form_class` makes no form from `fields`, and django refuses the two together for
+another reason, so `fields` isn't read there:
+
+`both.py`:
+
+```py
+from django import forms
+from django.views.generic import CreateView
+
+from mdtest_snippet import Post
+
+class PostForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        fields = ["title"]
+
+class Both(CreateView):
+    model = Post
+    form_class = PostForm
+    fields = ["titel"]
+```
+
 ## A model form that doesn't name its model
 
 a model form whose base is written without its type argument is read at the `model` of its `Meta`,
@@ -2396,6 +2551,112 @@ Book.objects.update(readers=None)
 
 # error: [invalid-field-lookup] "`book` of model `Author` is not a concrete field, which `update` can't set"
 Author.objects.update(book=None)
+```
+
+## Lookups given as an unpacked dict
+
+a dict display unpacked into the keywords of `filter()` gives its keys as lookups, which django
+resolves as it does a keyword:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+Book.objects.filter(**{"title__icontains": "x", "author__name": "y"})  # ok
+Book.objects.get_or_create(**{"title": "x", "defaults": {}})  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.filter(**{"titel": "x"})
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.exclude(**{"author__nme": "x"})
+```
+
+## Field names an `F()` expression reads
+
+an `F()` given to a queryset method names a field of the query's model, or a name the query adds,
+and django raises a `FieldError` for one it can't resolve as it builds the query:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+from django.db.models import F, OuterRef, Subquery
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    note = models.TextField()
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+Book.objects.filter(note=F("title"))  # ok
+Book.objects.filter(note=F("author__name"))  # ok
+Book.objects.order_by(F("title").desc())  # ok
+Book.objects.update(note=F("title"))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.filter(note=F("titel"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.order_by(F("titel").desc())
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.annotate(who=F("author__nme"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.update(note=F("titel"))
+```
+
+a name the call or the chain before it adds resolves before the model's fields, and an `OuterRef()`
+names a field of the query outside the subquery it is written in:
+
+`added.py`:
+
+```py
+from django.db.models import F, OuterRef, Subquery
+
+from mdtest_snippet import Author, Book
+
+Book.objects.annotate(shout=F("title"), echo=F("shout"))  # ok
+Book.objects.alias(heading=F("title")).filter(note=F("heading"))  # ok
+Book.objects.filter(title__in=Subquery(Author.objects.filter(name=OuterRef("title")).values("name")))  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `titel`"
+Book.objects.filter(title__in=Subquery(Author.objects.filter(name=F("titel")).values("name")))
 ```
 
 ## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`

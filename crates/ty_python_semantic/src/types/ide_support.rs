@@ -74,6 +74,12 @@ use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, Sc
 use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{ProgramFile, attribute_scopes, semantic_index, use_def_map};
 
+mod django_fields;
+
+pub use django_fields::{
+    DjangoFieldCandidate, DjangoFieldStringAt, DjangoFieldTarget, django_field_string_at,
+};
+
 mod data_flow;
 mod django_structure;
 mod unreachable_code;

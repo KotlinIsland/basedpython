@@ -21,7 +21,7 @@ use std::fmt::{self, Display, Formatter};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::types::ide_support::{
-    decorated_function, resolved_call_signature, typed_dict_key_hover,
+    decorated_function, django_field_string_at, resolved_call_signature, typed_dict_key_hover,
 };
 use ty_python_semantic::types::{
     BoundTypeVarInstance, KnownInstanceType, SpecialFormType, Type, TypeVarVariance,
@@ -56,6 +56,39 @@ fn hover_inner<'db>(
     {
         return Some(RangedValue {
             range: FileRange::new(file.file(db), fixture.range()),
+            value: Hover {
+                program_file: file,
+                type_params_in_scope: Vec::new(),
+                contents,
+            },
+        });
+    }
+
+    // a string naming a django model field shows the field
+    if let Some(field) = django_field_string_at(&model, offset)
+        && !field.targets.is_empty()
+    {
+        let mut contents = Vec::new();
+        for target in &field.targets {
+            contents.push(HoverContent::DjangoField {
+                owner: target.owner.clone(),
+                name: target.name.clone(),
+                ty: target.ty,
+                reverse: target.reverse,
+            });
+        }
+        let null = field.targets.iter().find_map(|target| target.null);
+        let uses = match null {
+            Some(null) => format!(
+                "`null={}` · {}",
+                if null { "True" } else { "False" },
+                field.uses
+            ),
+            None => field.uses.to_string(),
+        };
+        contents.push(HoverContent::Docstring(Docstring::new(uses)));
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), field.range),
             value: Hover {
                 program_file: file,
                 type_params_in_scope: Vec::new(),
@@ -695,6 +728,15 @@ pub enum HoverContent<'db> {
         key: String,
         ty: Type<'db>,
     },
+    /// the field of a django model, or another attribute, a string names
+    DjangoField {
+        /// the class declaring it
+        owner: Name,
+        name: Name,
+        ty: Option<Type<'db>>,
+        /// whether the string spans the relation the field declares from the model it points at
+        reverse: bool,
+    },
     Docstring(Docstring),
     DocstringFragment(DocstringFragment),
     FormatSpec(Box<FormatSpecHover>),
@@ -838,6 +880,35 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
                     .fenced_code_block(format!("(key of {owner}) {key}: {ty_string}"), syntax)
                     .fmt(f)
             }
+            HoverContent::DjangoField {
+                owner,
+                name,
+                ty,
+                reverse,
+            } => {
+                let role = if *reverse {
+                    "relation from"
+                } else if ty.is_some() {
+                    "field of"
+                } else {
+                    "attribute of"
+                };
+                match ty {
+                    Some(ty) => {
+                        let (ty_string, syntax) = self.ty_string_and_syntax(ty);
+                        self.kind
+                            .fenced_code_block(
+                                format!("({role} {owner}) {name}: {ty_string}"),
+                                syntax,
+                            )
+                            .fmt(f)
+                    }
+                    None => self
+                        .kind
+                        .fenced_code_block(format!("({role} {owner}) {name}"), "python")
+                        .fmt(f),
+                }
+            }
             HoverContent::Docstring(docstring) => docstring.render(self.kind).fmt(f),
             HoverContent::DocstringFragment(fragment) => fragment.render(self.kind).fmt(f),
             HoverContent::FormatSpec(spec) => spec.fmt(f),
@@ -865,6 +936,40 @@ mod tests {
             .snapshot_filter("  \n", "<HB>\n")
             .source("main.py", source)
             .build()
+    }
+
+    #[test]
+    fn hover_django_field_string() {
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("author__na<CURSOR>me")
+"#,
+        );
+
+        assert_snapshot!(test.hover(), @r#"
+        (field of Author) name: CharField[str, str]
+        ---------------------------------------------
+        `null=False` · a field the query reads
+
+        ---------------------------------------------
+        ```python
+        (field of Author) name: CharField[str, str]
+        ```
+        ---
+        `null=False` · a field the query reads
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/blog/queries.by:5:43
+          |
+        5 |     return Book.objects.order_by("author__name")
+          |                                           ^^-^
+          |                                           | |
+          |                                           | Cursor offset
+          |                                           source
+        "#);
     }
 
     /// a string naming a fixture shows what the fixture pytest finds for it provides, and what its

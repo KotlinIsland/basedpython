@@ -1,0 +1,313 @@
+//! basedpython: what the editor answers inside a string that names django model fields
+//!
+//! a string is found to name fields the way the checker finds it: the code that reads it is
+//! asked for the strings it reads (see [`django::class_attribute_field_strings`] and
+//! [`django::queryset_call_field_strings`]), and the one under the cursor is read against its
+//! model with the very reading the checker reports from
+
+use ruff_db::parsed::parsed_module;
+use ruff_python_ast::find_node::covering_node;
+use ruff_python_ast::name::Name;
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::{self as ast, AnyNodeRef};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use ty_python_core::semantic_index;
+
+use super::definitions_for_attribute_in_class_hierarchy;
+use crate::types::dedicated::django::{self, FieldString};
+use crate::types::infer::original_class_type;
+use crate::types::{ClassLiteral, StaticClassLiteral, Type};
+use crate::{HasType, ResolvedDefinition, SemanticModel};
+
+/// a string naming django model fields, at a position in it
+pub struct DjangoFieldStringAt<'db> {
+    /// the segment of the string the position is in: a `__`-separated part of a path, the
+    /// prefix a reading strips left out
+    pub range: TextRange,
+    /// what the code reading the string does with the field
+    pub uses: &'static str,
+    /// the field the segment names on each model the string is read against, where it names one
+    pub targets: Vec<DjangoFieldTarget<'db>>,
+    /// the fields the segment may be completed to, of the model the path before it reaches
+    pub candidates: Vec<DjangoFieldCandidate<'db>>,
+}
+
+/// a field, or another attribute, a segment of a field string names
+pub struct DjangoFieldTarget<'db> {
+    /// the model, form or serializer the name is declared on
+    pub owner: Name,
+    /// the name it is declared under
+    pub name: Name,
+    pub definitions: Vec<ResolvedDefinition<'db>>,
+    /// the field's type, as declared
+    pub ty: Option<Type<'db>>,
+    /// whether django gives the field `null=True`, where it is a model field
+    pub null: Option<bool>,
+    /// whether the segment spans the relation the field declares from the model it points at
+    pub reverse: bool,
+}
+
+/// a field a segment of a field string may be completed to
+pub struct DjangoFieldCandidate<'db> {
+    pub name: Name,
+    pub ty: Type<'db>,
+}
+
+/// the string naming django model fields at `offset`, where there is one
+pub fn django_field_string_at<'db>(
+    model: &SemanticModel<'db>,
+    offset: TextSize,
+) -> Option<DjangoFieldStringAt<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    let string = field_string_at(model, offset)?;
+    let start = string.text_start?;
+    let within = (offset - start).to_usize();
+    if within > string.value.len() {
+        return None;
+    }
+
+    let mut range = None;
+    let mut targets = Vec::new();
+    let mut candidates: Vec<DjangoFieldCandidate<'db>> = Vec::new();
+    for &read_on in &string.models {
+        let path = string.read(db, &env, read_on);
+        let (span, segment_model, first, names) = match path.segment_at(within) {
+            Some((span, segment)) => (
+                span.clone(),
+                segment.model,
+                segment.index == 0,
+                Some(&segment.names),
+            ),
+            // a string with nothing to read yet, `""` or `"-"`, is a first segment to write
+            None if path.segments.is_empty() => (within..within, read_on, true, None),
+            None => continue,
+        };
+        range = range.or_else(|| string.source_range(&span));
+        if let Some(names) = names
+            && let Some(target) = target(model, names, segment_model)
+        {
+            targets.push(target);
+        }
+        if !matches!(names, Some(django::SegmentNames::Lookup)) {
+            for (name, ty) in django::field_candidates(db, &env, &string, segment_model, first) {
+                if !candidates.iter().any(|candidate| candidate.name == name) {
+                    candidates.push(DjangoFieldCandidate { name, ty });
+                }
+            }
+        }
+    }
+
+    Some(DjangoFieldStringAt {
+        range: range?,
+        uses: string.site.uses(),
+        targets,
+        candidates,
+    })
+}
+
+/// what `names`, a segment read on `model`, names
+fn target<'db>(
+    semantic: &SemanticModel<'db>,
+    names: &django::SegmentNames<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Option<DjangoFieldTarget<'db>> {
+    let db = semantic.db();
+    let field = |owner: StaticClassLiteral<'db>, name: &Name, reverse: bool| {
+        let (definition, ty) = django::field_declaration(db, owner, name)?;
+        Some(DjangoFieldTarget {
+            owner: owner.name(db).clone(),
+            name: name.clone(),
+            definitions: vec![ResolvedDefinition::Definition(definition)],
+            ty: Some(ty),
+            null: Some(django::field_is_null(db, definition)),
+            reverse,
+        })
+    };
+    let attribute = |owner: StaticClassLiteral<'db>, name: &Name| {
+        let definitions = definitions_for_attribute_in_class_hierarchy(
+            &ClassLiteral::Static(owner),
+            semantic,
+            name,
+        );
+        (!definitions.is_empty()).then(|| DjangoFieldTarget {
+            owner: owner.name(db).clone(),
+            name: name.clone(),
+            definitions,
+            ty: None,
+            null: None,
+            reverse: false,
+        })
+    };
+    match names {
+        django::SegmentNames::Field(name) => field(model, name, false),
+        django::SegmentNames::Reverse {
+            source,
+            field: Some(name),
+        } => field(*source, name, true),
+        django::SegmentNames::Attribute(name) => attribute(model, name),
+        django::SegmentNames::Declared { class, name } => attribute(*class, name),
+        django::SegmentNames::Reverse { field: None, .. }
+        | django::SegmentNames::Lookup
+        | django::SegmentNames::Undetermined
+        | django::SegmentNames::Unknown => None,
+    }
+}
+
+/// the field string whose literal holds `offset`, found by asking the code around the literal
+/// for the strings it reads
+fn field_string_at<'db>(model: &SemanticModel<'db>, offset: TextSize) -> Option<FieldString<'db>> {
+    let db = model.db();
+    let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
+    // a position outside a string has no need of the tree walk
+    if !parsed
+        .tokens(db)
+        .at_offset(offset)
+        .any(|token| token.kind() == TokenKind::String)
+    {
+        return None;
+    }
+    let covering = covering_node(parsed.syntax().into(), TextRange::empty(offset));
+    let ancestors: Vec<AnyNodeRef<'_>> = covering.ancestors().collect();
+    let (index, literal) = ancestors
+        .iter()
+        .enumerate()
+        .find_map(|(index, node)| match node {
+            AnyNodeRef::ExprStringLiteral(literal) => Some((index, *literal)),
+            _ => None,
+        })?;
+    let find = |strings: Vec<FieldString<'db>>| {
+        strings
+            .into_iter()
+            .find(|string| string.literal == literal.range())
+    };
+    let env = model.program_environment();
+    let expression_type = |expression: &ast::Expr| expression.inferred_type(model);
+
+    let mut outwards = ancestors[index + 1..].iter();
+    while let Some(node) = outwards.next() {
+        match node {
+            AnyNodeRef::ExprCall(call) => {
+                let Some(callee) = call.func.inferred_type(model) else {
+                    continue;
+                };
+                let methods = match callee {
+                    Type::Union(union) => union.elements(db).to_vec(),
+                    callee => vec![callee],
+                };
+                for method in methods {
+                    let Type::BoundMethod(method) = method else {
+                        continue;
+                    };
+                    if let Some(string) = find(django::queryset_call_field_strings(
+                        db,
+                        &env,
+                        method,
+                        call,
+                        &expression_type,
+                    )) {
+                        return Some(string);
+                    }
+                }
+            }
+            AnyNodeRef::StmtAssign(ast::StmtAssign { targets, value, .. }) => {
+                let [ast::Expr::Name(name)] = targets.as_slice() else {
+                    return None;
+                };
+                let class = body_class(model, outwards.as_slice())?;
+                return find(class_attribute_strings(
+                    model,
+                    class,
+                    outwards.as_slice(),
+                    name,
+                    value,
+                ));
+            }
+            AnyNodeRef::StmtAnnAssign(ast::StmtAnnAssign {
+                target,
+                value: Some(value),
+                ..
+            }) => {
+                let ast::Expr::Name(name) = &**target else {
+                    return None;
+                };
+                let class = body_class(model, outwards.as_slice())?;
+                return find(class_attribute_strings(
+                    model,
+                    class,
+                    outwards.as_slice(),
+                    name,
+                    value,
+                ));
+            }
+            // a string reaches no code beyond the statement holding it
+            node if node.is_statement() => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// the field strings of the class body binding `name` to `value`, `class` the class whose body
+/// it is and `outwards` the nodes enclosing its statement
+fn class_attribute_strings<'db>(
+    model: &SemanticModel<'db>,
+    class: (StaticClassLiteral<'db>, usize),
+    outwards: &[AnyNodeRef<'_>],
+    name: &ast::ExprName,
+    value: &ast::Expr,
+) -> Vec<FieldString<'db>> {
+    let db = model.db();
+    let (class, at) = class;
+    // a nested `Meta` is read for the class whose body declares it
+    let enclosing = if class.name(db) == "Meta" {
+        body_class(model, &outwards[at + 1..]).map(|(enclosing, _)| enclosing)
+    } else {
+        None
+    };
+    let call_class = |call: &ast::ExprCall| {
+        call.func
+            .inferred_type(model)?
+            .as_class_literal()?
+            .as_static()
+    };
+    django::class_attribute_field_strings(
+        db,
+        &model.program_environment(),
+        class,
+        enclosing,
+        name.id.as_str(),
+        value,
+        call_class,
+    )
+}
+
+/// the class whose body the statement `outwards` encloses is in, with its position among them:
+/// the first class statement outwards, past the compound statements of that body. `None` where
+/// a function or a lambda comes first
+fn body_class<'db>(
+    model: &SemanticModel<'db>,
+    outwards: &[AnyNodeRef<'_>],
+) -> Option<(StaticClassLiteral<'db>, usize)> {
+    let db = model.db();
+    for (index, node) in outwards.iter().enumerate() {
+        match node {
+            AnyNodeRef::StmtClassDef(class) => {
+                let definition =
+                    semantic_index(db, model.program_file()).expect_single_definition(db, *class);
+                return Some((original_class_type(db, definition)?.as_static()?, index));
+            }
+            AnyNodeRef::StmtIf(_)
+            | AnyNodeRef::ElifElseClause(_)
+            | AnyNodeRef::StmtTry(_)
+            | AnyNodeRef::ExceptHandlerExceptHandler(_)
+            | AnyNodeRef::StmtWith(_)
+            | AnyNodeRef::StmtFor(_)
+            | AnyNodeRef::StmtWhile(_)
+            | AnyNodeRef::StmtMatch(_)
+            | AnyNodeRef::MatchCase(_) => {}
+            _ => return None,
+        }
+    }
+    None
+}

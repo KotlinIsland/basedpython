@@ -1,0 +1,1306 @@
+//! strings that name a model's fields
+//!
+//! django, its admin, drf, django-filter and neapolitan all take a model's fields by name, as
+//! plain strings: `fields = ["title"]` in a view or a form, `ordering = ["-published"]` in a
+//! model's `Meta`, `order_by("title")` or `F("title")` in a query. to python each is a `str`,
+//! and what makes it a field is the code that reads it: the class whose attribute it is, or the
+//! method it is given to, known by where that is defined rather than by how it is spelled
+//!
+//! a [`FieldString`] is one such string with what reads it and the models it is read against,
+//! and [`FieldString::read`] reads it segment by segment against one of them. the checker reports
+//! what that reading refuses, and the editor answers completion, go to definition, hover,
+//! references and rename from the very same reading
+
+use std::ops::Range;
+
+use ruff_python_ast::name::Name;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{self as ast};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use smallvec::SmallVec;
+
+use super::{
+    AdminMiss, AdminOption, FieldResolution, LocalField, LocalFieldsOption, LookupField,
+    SegmentNames, Unreadable, WalkedSegment, admin_registered_models, drf_view_model, field_ref,
+    has_base_named, is_checked_model_admin, is_meta_fields_entry_valid, is_model,
+    is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
+    metaclass_has_base_named, model_class, own_binding, queryset_or_manager_model,
+    resolve_local_field, walk_lookup,
+};
+use super::{
+    MetaFieldsDeclarer, QuerysetMethodKind, added_names, added_names_read, django_queryset_method,
+    is_method_own_keyword, queryset_or_manager_lookup_models, resolves_added_name,
+};
+use crate::Db;
+use crate::place::Place;
+use crate::types::class::CodeGeneratorKind;
+use crate::types::{
+    BoundMethodType, ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, StaticClassLiteral,
+    Type,
+};
+use ty_module_resolver::file_to_module;
+use ty_python_core::place_table;
+
+/// the code that reads a string naming fields
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum FieldSite {
+    /// a model's `Meta.ordering`
+    ModelOrdering,
+    /// a model's `Meta.indexes`, `Meta.unique_together` or `Meta.constraints`
+    ModelLocalFields(LocalFieldsOption),
+    /// a model form's `Meta.fields`
+    ModelFormFields,
+    /// a model form's `Meta.exclude`
+    ModelFormExclude,
+    /// a drf model serializer's `Meta.fields`
+    SerializerFields,
+    /// a drf model serializer's `Meta.exclude`
+    SerializerExclude,
+    /// the `fields` of django's `CreateView` and `UpdateView`
+    EditViewFields,
+    /// an option of a `ModelAdmin`
+    Admin(AdminOption),
+    /// a django-filter `FilterSet`'s `Meta.fields`
+    FilterSetFields,
+    /// a django-filter `FilterSet`'s `Meta.exclude`
+    FilterSetExclude,
+    /// a drf view's `ordering_fields`
+    DrfOrderingFields,
+    /// a drf view's `filterset_fields`
+    DrfFiltersetFields,
+    /// a drf view's `search_fields`
+    DrfSearchFields,
+    /// a neapolitan `CRUDView`'s `fields`
+    CrudFields,
+    /// a neapolitan `CRUDView`'s `filterset_fields`
+    CrudFiltersetFields,
+    /// a neapolitan `CRUDView`'s `lookup_field`
+    CrudLookupField,
+    /// a positional argument of `order_by()`, `values()`, `only()` and the like
+    QuerysetFieldNames,
+    /// a key of a dict unpacked into the keywords of `filter()` and the like
+    QuerysetLookup,
+    /// the name of an `F()` given to a queryset method
+    Expression,
+}
+
+impl FieldSite {
+    /// what the code reading the string does with the field, as a hover says it
+    pub(in crate::types) fn uses(self) -> &'static str {
+        match self {
+            Self::ModelOrdering => "orders the model's rows by default",
+            Self::ModelLocalFields(LocalFieldsOption::Indexes) => "a column of an index",
+            Self::ModelLocalFields(LocalFieldsOption::UniqueTogether) => {
+                "unique together with the others"
+            }
+            Self::ModelLocalFields(LocalFieldsOption::Constraints) => "a column of a constraint",
+            Self::ModelFormFields => "a field of the form",
+            Self::ModelFormExclude => "left out of the form",
+            Self::SerializerFields => "a field of the serializer",
+            Self::SerializerExclude => "left out of the serializer",
+            Self::EditViewFields => "a field of the form the view makes",
+            Self::Admin(option) => option.uses(),
+            Self::FilterSetFields => "a filter of the filterset",
+            Self::FilterSetExclude => "left out of the filterset",
+            Self::DrfOrderingFields => "a field the list may be ordered by",
+            Self::DrfFiltersetFields => "a field the list may be filtered by",
+            Self::DrfSearchFields => "a field the list is searched on",
+            Self::CrudFields => "a form input, a list column and a detail row",
+            Self::CrudFiltersetFields => "a filter of the list page",
+            Self::CrudLookupField => "the field an object's urls look it up by",
+            Self::QuerysetFieldNames => "a field the query reads",
+            Self::QuerysetLookup => "a lookup of the query",
+            Self::Expression => "a field the expression reads",
+        }
+    }
+}
+
+impl AdminOption {
+    fn uses(self) -> &'static str {
+        match self {
+            Self::ListDisplay => "a column of the change list",
+            Self::ListFilter => "a filter of the change list",
+            Self::SearchFields => "a field the change list is searched on",
+            Self::ReadonlyFields => "shown read-only on the change form",
+            Self::ListEditable => "editable on the change list",
+            Self::ListSelectRelated => "a relation the change list selects",
+            Self::Ordering => "orders the change list",
+            Self::DateHierarchy => "the change list's date drill-down",
+            Self::RawIdFields => "an id input on the change form",
+            Self::AutocompleteFields => "an autocomplete input on the change form",
+            Self::FilterHorizontal | Self::FilterVertical => "a filtered select on the change form",
+            Self::RadioFields => "radio buttons on the change form",
+            Self::PrepopulatedFields => "prepopulated on the change form",
+        }
+    }
+}
+
+/// how a string's text is read as a field, which differs by what reads it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum FieldReading<'db> {
+    /// a lookup: fields through relations, then the lookups and transforms of the last
+    Lookup,
+    /// an ordering or a field name: a leading `-` orders descending and `?` at random, the rest
+    /// is a lookup
+    FieldName,
+    /// drf's `SearchFilter`: a leading `^`, `=`, `@` or `$` picks the lookup, the rest is one
+    Search,
+    /// a serializer's `Meta.fields` or `Meta.exclude`: an attribute of the model, or a field
+    /// `declaring` declares itself
+    MetaFields { declaring: StaticClassLiteral<'db> },
+    /// a field of a model form, as `ModelFormMetaclass` reads it: a forward field of the model,
+    /// by its name, or a field the form `declared` declares
+    FormField {
+        declared: Option<StaticClassLiteral<'db>>,
+    },
+    /// a name `Model._check_local_fields` reads, `descending` where a leading `-` may order it
+    LocalField { descending: bool },
+    /// an option of `admin`, read as django's admin checks read it
+    Admin {
+        option: AdminOption,
+        admin: StaticClassLiteral<'db>,
+    },
+    /// neapolitan's `lookup_field`: a lookup `get_object` filters with, and an attribute
+    /// `get_context_data` reads off the object it finds
+    ObjectLookup,
+    /// django-filter's `get_field_parts`: names `Options.get_field` knows, through relations.
+    /// a name `declared` declares a filter of may stand in for a field
+    FilterPath {
+        declared: Option<StaticClassLiteral<'db>>,
+    },
+}
+
+/// a string literal that names fields of a model, with what reads it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) struct FieldString<'db> {
+    pub(in crate::types) site: FieldSite,
+    /// the attribute or method the string is given to, as a diagnostic names it
+    pub(in crate::types) owner: Name,
+    /// the whole literal, quotes and all
+    pub(in crate::types) literal: TextRange,
+    /// the string's value
+    pub(in crate::types) value: Box<str>,
+    /// where the value's text starts in the source, where its every character is written as
+    /// itself: `None` for a literal of several parts or with escapes, whose segments have no
+    /// range of their own
+    pub(in crate::types) text_start: Option<TextSize>,
+    /// the models it is read against
+    pub(in crate::types) models: SmallVec<[StaticClassLiteral<'db>; 1]>,
+    pub(in crate::types) reading: FieldReading<'db>,
+    /// whether what the reading refuses is an error: django drops an entry of a model form's
+    /// `Meta.exclude` it can't resolve, for one
+    pub(in crate::types) checked: bool,
+    /// the values of the other entries of the list it is in
+    pub(in crate::types) siblings: Box<[Box<str>]>,
+}
+
+/// a field string read against one model
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) struct FieldPath<'db> {
+    /// the segments the reading reached, each with its range within the value
+    pub(in crate::types) segments: Vec<(Range<usize>, WalkedSegment<'db>)>,
+    /// what the code reading the string refuses about it, where it certainly does
+    pub(in crate::types) failure: Option<FieldFailure>,
+}
+
+/// why the code reading a field string refuses it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum FieldFailure {
+    /// `segment` names no field of `model`
+    Unknown { model: Box<str>, segment: Box<str> },
+    /// `name` is a many-to-many field of `model`, which the option can't name
+    ManyToMany { model: Box<str>, name: Box<str> },
+    /// django's admin checks refuse the entry
+    Admin(AdminMiss),
+    /// `name` is a lookup on `model` but no attribute of its instances, which the code reading
+    /// it reads with `getattr`
+    NotAttribute { model: Box<str>, name: Box<str> },
+}
+
+impl<'db> FieldString<'db> {
+    /// the range in the source of `span`, a range within the value, where the value's text is
+    /// its source's
+    pub(in crate::types) fn source_range(&self, span: &Range<usize>) -> Option<TextRange> {
+        let start = self.text_start?;
+        Some(TextRange::new(
+            start + TextSize::try_from(span.start).ok()?,
+            start + TextSize::try_from(span.end).ok()?,
+        ))
+    }
+
+    /// read the string against `model`, as the code reading it does
+    pub(in crate::types) fn read(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        model: StaticClassLiteral<'db>,
+    ) -> FieldPath<'db> {
+        let value = &*self.value;
+        match self.reading {
+            FieldReading::Lookup => lookup_path(db, env, model, value, 0),
+            FieldReading::ObjectLookup => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                if read.failure.is_none() && !has_attribute(db, env, model, value) {
+                    read.failure = Some(FieldFailure::NotAttribute {
+                        model: model.name(db).as_str().into(),
+                        name: value.into(),
+                    });
+                }
+                read
+            }
+            FieldReading::FieldName => {
+                let path = value.strip_prefix('-').unwrap_or(value);
+                // `?` orders at random
+                if path == "?" || path.is_empty() {
+                    return FieldPath::nothing();
+                }
+                lookup_path(db, env, model, path, value.len() - path.len())
+            }
+            FieldReading::Search => {
+                let path = value.strip_prefix(['^', '=', '@', '$']).unwrap_or(value);
+                if path.is_empty() {
+                    return FieldPath::nothing();
+                }
+                lookup_path(db, env, model, path, value.len() - path.len())
+            }
+            FieldReading::MetaFields { declaring } => {
+                let names = if field_ref(db, env, model, value)
+                    .is_some_and(|field| field.attname_of.is_none())
+                {
+                    SegmentNames::Field(Name::new(value))
+                } else if has_attribute(db, env, model, value) {
+                    SegmentNames::Attribute(Name::new(value))
+                } else if class_binds(db, declaring, value) {
+                    SegmentNames::Declared {
+                        class: declaring,
+                        name: Name::new(value),
+                    }
+                } else {
+                    SegmentNames::Unknown
+                };
+                let failure = (!is_meta_fields_entry_valid(db, env, model, declaring, value))
+                    .then(|| FieldFailure::unknown(db, model, value));
+                FieldPath::single(model, names, 0..value.len(), failure)
+            }
+            FieldReading::FormField { declared } => {
+                let (mut names, mut refused) = form_field(db, env, model, value);
+                if refused
+                    && let Some(form) = declared
+                    && class_binds(db, form, value)
+                {
+                    names = SegmentNames::Declared {
+                        class: form,
+                        name: Name::new(value),
+                    };
+                    refused = false;
+                }
+                let failure = refused.then(|| FieldFailure::unknown(db, model, value));
+                FieldPath::single(model, names, 0..value.len(), failure)
+            }
+            FieldReading::LocalField { descending } => {
+                let name = if descending {
+                    value.strip_prefix('-').unwrap_or(value)
+                } else {
+                    value
+                };
+                let span = value.len() - name.len()..value.len();
+                let (names, failure) = match resolve_local_field(db, env, model, name) {
+                    LocalField::Found => (SegmentNames::Field(Name::new(name)), None),
+                    LocalField::ManyToMany => (
+                        SegmentNames::Field(Name::new(name)),
+                        Some(FieldFailure::ManyToMany {
+                            model: model.name(db).as_str().into(),
+                            name: name.into(),
+                        }),
+                    ),
+                    LocalField::Unknown => (
+                        lookup_names(db, env, model, name),
+                        Some(FieldFailure::unknown(db, model, name)),
+                    ),
+                };
+                FieldPath::single(model, names, span, failure)
+            }
+            FieldReading::Admin { option, admin } => {
+                let path = match option {
+                    AdminOption::SearchFields => value.strip_prefix(['^', '=', '@']),
+                    AdminOption::Ordering => value.strip_prefix('-'),
+                    _ => None,
+                }
+                .unwrap_or(value);
+                let mut read = if path.is_empty() || path == "?" {
+                    FieldPath::nothing()
+                } else {
+                    lookup_path(db, env, model, path, value.len() - path.len())
+                };
+                // `list_display` and `readonly_fields` take an attribute of the model's as well
+                if matches!(
+                    option,
+                    AdminOption::ListDisplay | AdminOption::ReadonlyFields
+                ) && let [(_, segment)] = read.segments.as_mut_slice()
+                    && segment.names == SegmentNames::Unknown
+                    && has_attribute(db, env, model, path)
+                {
+                    segment.names = SegmentNames::Attribute(Name::new(path));
+                }
+                read.failure = option
+                    .miss(db, env, admin, model, value)
+                    .map(FieldFailure::Admin);
+                read
+            }
+            FieldReading::FilterPath { declared } => {
+                let mut read = filter_path(db, env, model, value);
+                // django-filter lets a list name a filter the filterset declares in place of a
+                // field
+                if declared.is_some_and(|filterset| class_binds(db, filterset, value)) {
+                    read.failure = None;
+                }
+                read
+            }
+        }
+    }
+
+    /// what the code reading the string refuses about it, against the first of its models it
+    /// refuses it for. `None` where it accepts it, or where refusing it is no error
+    pub(in crate::types) fn failure(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<(StaticClassLiteral<'db>, FieldFailure)> {
+        if !self.checked {
+            return None;
+        }
+        self.models
+            .iter()
+            .find_map(|model| Some((*model, self.read(db, env, *model).failure?)))
+    }
+
+    /// what a diagnostic says of `failure`, the failure of the string against `model`
+    pub(in crate::types) fn failure_message(
+        &self,
+        db: &'db dyn Db,
+        model: StaticClassLiteral<'db>,
+        failure: &FieldFailure,
+    ) -> String {
+        let owner = &self.owner;
+        match failure {
+            FieldFailure::Unknown {
+                model: named,
+                segment,
+            } => match self.site {
+                FieldSite::QuerysetFieldNames => {
+                    format!("Model `{named}` has no field `{segment}`")
+                }
+                FieldSite::QuerysetLookup | FieldSite::Expression if **segment == *self.value => {
+                    format!("Model `{named}` has no field `{segment}`")
+                }
+                FieldSite::QuerysetLookup | FieldSite::Expression => format!(
+                    "Model `{named}` has no field `{segment}` (in lookup `{}`)",
+                    self.value
+                ),
+                _ => format!("Model `{named}` has no field `{segment}` (in `{owner}`)"),
+            },
+            FieldFailure::NotAttribute { model, name } => format!(
+                "`{name}` is a lookup on model `{model}`, but not an attribute of its instances \
+                 (in `{owner}`)"
+            ),
+            FieldFailure::ManyToMany { model, name } => {
+                format!("`{owner}` can't name the many-to-many field `{name}` of model `{model}`")
+            }
+            FieldFailure::Admin(AdminMiss::Field { model, segment }) => {
+                format!("Model `{model}` has no field `{segment}` (in `{owner}`)")
+            }
+            FieldFailure::Admin(AdminMiss::NotFollowable { model, segment }) => format!(
+                "`{segment}` of model `{model}` is not a foreign key or a one-to-one field \
+                 (in `{owner}`)"
+            ),
+            FieldFailure::Admin(AdminMiss::Attribute) => {
+                let admin = match self.reading {
+                    FieldReading::Admin { admin, .. } => admin.name(db).to_string(),
+                    _ => String::new(),
+                };
+                format!(
+                    "`{}` is not a field of model `{}`, nor an attribute of it or of admin \
+                     `{admin}` (in `{owner}`)",
+                    self.value,
+                    model.name(db)
+                )
+            }
+        }
+    }
+}
+
+impl FieldFailure {
+    fn unknown(db: &dyn Db, model: StaticClassLiteral<'_>, segment: &str) -> Self {
+        Self::Unknown {
+            model: model.name(db).as_str().into(),
+            segment: segment.into(),
+        }
+    }
+}
+
+impl<'db> FieldPath<'db> {
+    fn nothing() -> Self {
+        Self {
+            segments: Vec::new(),
+            failure: None,
+        }
+    }
+
+    fn single(
+        model: StaticClassLiteral<'db>,
+        names: SegmentNames<'db>,
+        span: Range<usize>,
+        failure: Option<FieldFailure>,
+    ) -> Self {
+        Self {
+            segments: vec![(
+                span,
+                WalkedSegment {
+                    index: 0,
+                    model,
+                    names,
+                },
+            )],
+            failure,
+        }
+    }
+
+    /// the segment whose range within the value holds `offset`, a position within the value
+    pub(in crate::types) fn segment_at(
+        &self,
+        offset: usize,
+    ) -> Option<&(Range<usize>, WalkedSegment<'db>)> {
+        self.segments
+            .iter()
+            .find(|(span, _)| span.start <= offset && offset <= span.end)
+    }
+}
+
+/// the ranges within `path` of its `__`-separated segments, after `prefix` bytes the reading
+/// strips
+fn segment_spans(path: &str, prefix: usize) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut start = prefix;
+    for segment in path.split("__") {
+        spans.push(start..start + segment.len());
+        start += segment.len() + 2;
+    }
+    spans
+}
+
+/// the lookup `path`, `prefix` bytes into the value, read against `model`
+fn lookup_path<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    path: &str,
+    prefix: usize,
+) -> FieldPath<'db> {
+    let walk = walk_lookup(db, env, model, path);
+    let spans = segment_spans(path, prefix);
+    let failure = match walk.resolution {
+        FieldResolution::Unknown { model, segment } => {
+            Some(FieldFailure::Unknown { model, segment })
+        }
+        FieldResolution::Resolved { .. } => None,
+    };
+    FieldPath {
+        segments: walk
+            .segments
+            .into_iter()
+            .filter_map(|segment| Some((spans.get(segment.index)?.clone(), segment)))
+            .collect(),
+        failure,
+    }
+}
+
+/// what the single name `name` names on `model`, read as the first segment of a lookup
+fn lookup_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> SegmentNames<'db> {
+    let (found, name) = LookupField::resolve_segment_named(db, env, model, name);
+    SegmentNames::of_lookup_field(&found, name)
+}
+
+/// whether an instance of `model` has the attribute `name`
+fn has_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    !matches!(
+        Type::instance(db, env, model.default_specialization(db))
+            .member(db, env, name)
+            .place,
+        Place::Undefined
+    )
+}
+
+/// what `name`, a field of the form `modelform_factory` makes of `model`, names, and whether the
+/// form refuses it
+///
+/// `fields_for_model` makes a form field of each of the model's forward fields the list names,
+/// by its name: `pk`, an attname and a reverse relation are names of no such field, and
+/// `ModelFormMetaclass` raises a `FieldError` for each
+fn form_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> (SegmentNames<'db>, bool) {
+    if name == "pk" {
+        return (lookup_names(db, env, model, name), true);
+    }
+    match field_ref(db, env, model, name) {
+        Some(field) if field.attname_of.is_none() => (SegmentNames::Field(Name::new(name)), false),
+        Some(_) => (lookup_names(db, env, model, name), true),
+        None => (lookup_names(db, env, model, name), true),
+    }
+}
+
+/// `path` read as django-filter's `get_field_parts` reads it against `model`: each segment a name
+/// `Options.get_field` knows on the model the path has reached, which a relation moves on to the
+/// model it points at and a field of another kind leaves where it is
+fn filter_path<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    path: &str,
+) -> FieldPath<'db> {
+    let mut model = model;
+    let mut segments = Vec::new();
+    for (index, (segment, span)) in path.split("__").zip(segment_spans(path, 0)).enumerate() {
+        let found = LookupField::resolve(db, env, model, segment);
+        let names = SegmentNames::of_lookup_field(&found, Name::new(segment));
+        segments.push((
+            span,
+            WalkedSegment {
+                index,
+                model,
+                names,
+            },
+        ));
+        match found {
+            LookupField::Field(field) if field.is_relation => match field.relation_model {
+                Some(target) => model = target,
+                // a relation to a model that can't be told ends what can be read
+                None => break,
+            },
+            LookupField::Field(_) => {}
+            LookupField::Reverse { source, .. } => model = source,
+            LookupField::Undetermined => break,
+            LookupField::Unknown => {
+                return FieldPath {
+                    segments,
+                    failure: Some(FieldFailure::unknown(db, model, segment)),
+                };
+            }
+        }
+    }
+    FieldPath {
+        segments,
+        failure: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the strings each site gives
+// ---------------------------------------------------------------------------
+
+/// the literal string entries of a class-body field list, exhaustively. `None` when the value is
+/// not a list this can read whole — a comprehension, a name, a concatenation, or a list holding
+/// any non-literal element — because a list read in part can't tell a typo from an entry given
+/// elsewhere
+fn literal_field_list(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiteral>> {
+    let elements = match value {
+        // `fields = "__all__"` and drf's `ordering_fields = "__all__"`: a bare string is a
+        // sentinel, never a field name
+        ast::Expr::StringLiteral(_) => return Some(Vec::new()),
+        ast::Expr::List(list) => &list.elts,
+        ast::Expr::Tuple(tuple) => &tuple.elts,
+        // `filterset_fields = {"title": ["exact"]}` maps a field path to the lookups allowed on
+        // it — the keys are the field paths
+        ast::Expr::Dict(dict) => {
+            return dict
+                .items
+                .iter()
+                .map(|item| item.key.as_ref()?.as_string_literal_expr())
+                .collect();
+        }
+        _ => return None,
+    };
+    elements
+        .iter()
+        .map(ast::Expr::as_string_literal_expr)
+        .collect()
+}
+
+/// where the text of `literal`'s value starts in the source, where every character of it is
+/// written as itself
+fn text_start(literal: &ast::ExprStringLiteral) -> Option<TextSize> {
+    let [part] = literal.value.as_slice() else {
+        return None;
+    };
+    let content = part.content_range();
+    // an escape always writes a character in more than one
+    (content.len() == TextSize::try_from(part.value.len()).ok()?).then_some(content.start())
+}
+
+/// the builder of the field strings of one site
+struct Strings<'a, 'db> {
+    site: FieldSite,
+    owner: &'a str,
+    models: SmallVec<[StaticClassLiteral<'db>; 1]>,
+    reading: FieldReading<'db>,
+    checked: bool,
+}
+
+impl<'db> Strings<'_, 'db> {
+    fn of(self, literals: &[&ast::ExprStringLiteral]) -> Vec<FieldString<'db>> {
+        let values: Vec<&str> = literals
+            .iter()
+            .map(|literal| literal.value.to_str())
+            .collect();
+        literals
+            .iter()
+            .enumerate()
+            .map(|(index, literal)| FieldString {
+                site: self.site,
+                owner: Name::new(self.owner),
+                literal: literal.range(),
+                value: values[index].into(),
+                text_start: text_start(literal),
+                models: self.models.clone(),
+                reading: self.reading,
+                checked: self.checked,
+                siblings: values
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, value)| Box::from(*value))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+/// the field strings of `class`'s body binding `name` to `value`. `enclosing` is the class whose
+/// body `class` is declared in, which a nested `Meta` is read for, and `call_class` answers the
+/// class an element of an index or constraint list calls
+pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    enclosing: Option<StaticClassLiteral<'db>>,
+    name: &'a str,
+    value: &'a ast::Expr,
+    call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
+) -> Vec<FieldString<'db>> {
+    let strings = |site, models: SmallVec<_>, reading, checked| Strings {
+        site,
+        owner: name,
+        models,
+        reading,
+        checked,
+    };
+    let one = |model| SmallVec::from_elem(model, 1);
+
+    if let Some(option) = AdminOption::from_name(name)
+        && is_checked_model_admin(db, class)
+    {
+        let models: SmallVec<_> = admin_registered_models(db, class).into_iter().collect();
+        if models.is_empty() {
+            return Vec::new();
+        }
+        return strings(
+            FieldSite::Admin(option),
+            models,
+            FieldReading::Admin {
+                option,
+                admin: class,
+            },
+            true,
+        )
+        .of(&option.entries(value));
+    }
+
+    // `fields` / `exclude` / `ordering` all sit in a nested `Meta`; the view attributes sit in
+    // the view's own body
+    let meta = (class.name(db) == "Meta").then_some(class);
+    let declaring = meta.and(enclosing);
+
+    // django checks a model's options only on a model it registers, which an abstract one is
+    // not, so one that may be abstract is left alone
+    let registered_model = declaring
+        .filter(|model| is_model(db, *model) && is_registered_model(db, env, *model) == Some(true));
+
+    if let Some(option) = LocalFieldsOption::from_name(name)
+        && let Some(model) = registered_model
+    {
+        return strings(
+            FieldSite::ModelLocalFields(option),
+            one(model),
+            FieldReading::LocalField {
+                descending: option == LocalFieldsOption::Indexes,
+            },
+            true,
+        )
+        .of(&option.entries(db, value, call_class));
+    }
+
+    if name == "ordering" {
+        // a model's `Meta.ordering`: the model is the class declaring `Meta`
+        let Some(model) = registered_model else {
+            return Vec::new();
+        };
+        let Some(literals) = literal_field_list(value) else {
+            return Vec::new();
+        };
+        return strings(
+            FieldSite::ModelOrdering,
+            one(model),
+            FieldReading::FieldName,
+            true,
+        )
+        .of(&literals);
+    }
+
+    if let (Some(meta), Some(declaring)) = (meta, declaring)
+        && matches!(name, "fields" | "exclude")
+    {
+        if let Some(declarer) = meta_fields_declarer(db, declaring) {
+            // a serializer's / form's `Meta.fields`: the model is `Meta.model`
+            let Some(model) = meta_model(db, meta) else {
+                return Vec::new();
+            };
+            let Some(literals) = literal_field_list(value) else {
+                return Vec::new();
+            };
+            let (site, reading, checked) = match (declarer, name) {
+                (MetaFieldsDeclarer::ModelSerializer, "fields") => (
+                    FieldSite::SerializerFields,
+                    FieldReading::MetaFields { declaring },
+                    true,
+                ),
+                (MetaFieldsDeclarer::ModelSerializer, _) => (
+                    FieldSite::SerializerExclude,
+                    FieldReading::MetaFields { declaring },
+                    true,
+                ),
+                // `fields_for_model` drops a name `exclude` lists too before anything reads it
+                (MetaFieldsDeclarer::ModelForm, "fields") => (
+                    FieldSite::ModelFormFields,
+                    FieldReading::FormField {
+                        declared: Some(declaring),
+                    },
+                    !class_binds(db, meta, "exclude"),
+                ),
+                // django drops an unknown `exclude` entry without complaint
+                (MetaFieldsDeclarer::ModelForm, _) => (
+                    FieldSite::ModelFormExclude,
+                    FieldReading::FormField {
+                        declared: Some(declaring),
+                    },
+                    false,
+                ),
+            };
+            return strings(site, one(model), reading, checked).of(&literals);
+        }
+        if is_django_filter_filterset(db, declaring) {
+            let Some(model) = meta_model(db, meta) else {
+                return Vec::new();
+            };
+            let Some(literals) = literal_field_list(value) else {
+                return Vec::new();
+            };
+            let (site, checked) = if name == "fields" {
+                (FieldSite::FilterSetFields, true)
+            } else {
+                // `get_fields` drops the names `exclude` lists from those `fields` does, and a
+                // name naming nothing drops nothing
+                (FieldSite::FilterSetExclude, false)
+            };
+            // `get_filters` lets a list or a tuple name a declared filter in place of a field
+            let declared =
+                matches!(value, ast::Expr::List(_) | ast::Expr::Tuple(_)).then_some(declaring);
+            return strings(
+                site,
+                one(model),
+                FieldReading::FilterPath { declared },
+                checked,
+            )
+            .of(&literals);
+        }
+        return Vec::new();
+    }
+
+    // a drf view's filter backends read these off the view
+    if let Some((site, reading)) = match name {
+        "ordering_fields" => Some((FieldSite::DrfOrderingFields, FieldReading::Lookup)),
+        "filterset_fields" => Some((FieldSite::DrfFiltersetFields, FieldReading::Lookup)),
+        "search_fields" => Some((FieldSite::DrfSearchFields, FieldReading::Search)),
+        _ => None,
+    } && let Some(model) = drf_view_model(db, class)
+    {
+        let Some(literals) = literal_field_list(value) else {
+            return Vec::new();
+        };
+        return strings(site, one(model), reading, true).of(&literals);
+    }
+
+    if has_base_named(db, class, NEAPOLITAN_MODULE, "CRUDView") {
+        return crud_view_strings(db, env, class, name, value)
+            .map(|(site, model, reading, literals)| {
+                strings(site, one(model), reading, true).of(&literals)
+            })
+            .unwrap_or_default();
+    }
+
+    if name == "fields"
+        && has_base_named(db, class, "django.views.generic.edit", "ModelFormMixin")
+        && let Some(model) = edit_view_form_model(db, env, class)
+        && let Some(literals) = literal_field_list(value)
+    {
+        return strings(
+            FieldSite::EditViewFields,
+            one(model),
+            FieldReading::FormField { declared: None },
+            true,
+        )
+        .of(&literals);
+    }
+
+    Vec::new()
+}
+
+/// the module neapolitan declares its views in
+const NEAPOLITAN_MODULE: &str = "neapolitan.views";
+
+/// whether `class` is a django-filter `FilterSet` whose metaclass makes its filters, and makes
+/// them from its `Meta` as django-filter's own `get_filters` and `get_fields` do
+fn is_django_filter_filterset(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    const FILTERSET_MODULE: &str = "django_filters.filterset";
+    has_base_named(db, class, FILTERSET_MODULE, "BaseFilterSet")
+        && metaclass_has_base_named(db, class, FILTERSET_MODULE, "FilterSetMetaclass")
+        && ["get_filters", "get_fields", "filter_for_field"]
+            .iter()
+            .all(|method| {
+                member_definer_module(db, class, method).as_deref() == Some(FILTERSET_MODULE)
+            })
+}
+
+/// the value `getattr(class, name)` gives, read through `class`'s mro up to the first class of
+/// the library whose code reads it, which declares the default: one whose module starts with
+/// `library`, or one of django's. `None` where nothing before that binds `name`
+fn configured<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+    library: &str,
+) -> Result<Option<Type<'db>>, Unreadable> {
+    for ancestor in class.iter_mro(db, None) {
+        let ancestor = match ancestor {
+            ClassBase::Class(ancestor) => ancestor,
+            // `typing.Generic` and `Protocol` bind nothing a library reads
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return Err(Unreadable),
+        };
+        let Some(literal) = ancestor.class_literal(db).as_static() else {
+            return Err(Unreadable);
+        };
+        let module = file_to_module(db, literal.program_file(db).resolver_file(db));
+        let is_library = module.is_some_and(|module| {
+            let module = module.name(db).as_str();
+            module.starts_with(library) || module.starts_with("django.")
+        });
+        if is_library || literal.is_known(db, KnownClass::Object) {
+            return Ok(None);
+        }
+        if let Some(bound) = own_binding(db, env, literal, name)? {
+            return Ok(Some(bound));
+        }
+    }
+    Ok(None)
+}
+
+/// whether `getattr(class, name)` is certainly unset or `None`, as read by [`configured`]
+fn configured_none<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+    library: &str,
+) -> bool {
+    matches!(configured(db, env, class, name, library), Ok(None))
+        || matches!(configured(db, env, class, name, library), Ok(Some(ty)) if ty.is_none(db))
+}
+
+/// the model `getattr(class, "model")` names, as read by [`configured`]
+fn configured_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    library: &str,
+) -> Option<StaticClassLiteral<'db>> {
+    model_class(db, configured(db, env, class, "model", library).ok()??)
+}
+
+/// the model `get_queryset` returns a queryset of, where it is the library's own, reading
+/// `queryset` where it is set and `model` otherwise
+fn configured_queryset_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    library: &str,
+) -> Option<StaticClassLiteral<'db>> {
+    if !member_defined_in(db, class, "get_queryset", library) {
+        return None;
+    }
+    match configured(db, env, class, "queryset", library).ok()? {
+        Some(queryset) if !queryset.is_none(db) => queryset_or_manager_model(db, env, queryset),
+        _ => configured_model(db, env, class, library),
+    }
+}
+
+/// whether the class `class` reads its attribute `name` from is declared in a module starting
+/// with `library`
+fn member_defined_in(
+    db: &dyn Db,
+    class: StaticClassLiteral<'_>,
+    name: &str,
+    library: &str,
+) -> bool {
+    member_definer_module(db, class, name).is_some_and(|module| module.starts_with(library))
+}
+
+/// the model whose form django's `ModelFormMixin.get_form_class` makes from `fields`: none where
+/// a form class is given, which `fields` may not be given with, or where `get_form_class` isn't
+/// django's. it reads `model`, and where that isn't set, the model of `get_queryset()`
+fn edit_view_form_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    const LIBRARY: &str = "django.";
+    if !member_defined_in(db, class, "get_form_class", LIBRARY)
+        || !configured_none(db, env, class, "form_class", LIBRARY)
+    {
+        return None;
+    }
+    match configured(db, env, class, "model", LIBRARY).ok()? {
+        Some(model) if !model.is_none(db) => model_class(db, model),
+        _ => configured_queryset_model(db, env, class, LIBRARY),
+    }
+}
+
+/// the strings a neapolitan `CRUDView`'s attribute `name` gives, with the model neapolitan reads
+/// them against and how it reads them
+///
+/// - `fields` are the fields of the form `get_form_class` makes with `modelform_factory`, where
+///   no `form_class` is given
+/// - `filterset_fields` are the fields of the filterset `get_filterset` makes with
+///   `filterset_factory`, where no `filterset_class` is given
+/// - `lookup_field` is the lookup `get_object` filters `get_queryset()` with, and the attribute
+///   `get_context_data` reads off the object it finds
+fn crud_view_strings<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+    value: &'a ast::Expr,
+) -> Option<(
+    FieldSite,
+    StaticClassLiteral<'db>,
+    FieldReading<'db>,
+    Vec<&'a ast::ExprStringLiteral>,
+)> {
+    match name {
+        "fields" => {
+            if !member_defined_in(db, class, "get_form_class", NEAPOLITAN_MODULE)
+                || !configured_none(db, env, class, "form_class", NEAPOLITAN_MODULE)
+            {
+                return None;
+            }
+            Some((
+                FieldSite::CrudFields,
+                configured_model(db, env, class, NEAPOLITAN_MODULE)?,
+                FieldReading::FormField { declared: None },
+                literal_field_list(value)?,
+            ))
+        }
+        "filterset_fields" => {
+            if !member_defined_in(db, class, "get_filterset", NEAPOLITAN_MODULE)
+                || !configured_none(db, env, class, "filterset_class", NEAPOLITAN_MODULE)
+            {
+                return None;
+            }
+            Some((
+                FieldSite::CrudFiltersetFields,
+                configured_model(db, env, class, NEAPOLITAN_MODULE)?,
+                FieldReading::FilterPath { declared: None },
+                literal_field_list(value)?,
+            ))
+        }
+        "lookup_field" => {
+            if !member_defined_in(db, class, "get_object", NEAPOLITAN_MODULE) {
+                return None;
+            }
+            // `get_context_data` reads the lookup off the object `get_object` found, to reverse
+            // its urls
+            let reading = if member_defined_in(db, class, "get_context_data", NEAPOLITAN_MODULE) {
+                FieldReading::ObjectLookup
+            } else {
+                FieldReading::Lookup
+            };
+            Some((
+                FieldSite::CrudLookupField,
+                configured_queryset_model(db, env, class, NEAPOLITAN_MODULE)?,
+                reading,
+                vec![value.as_string_literal_expr()?],
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// the field strings of a call of `bound_method`, where it calls a queryset method of django's:
+/// the field names `order_by()` and the like take, the keys of a dict unpacked into the
+/// keywords of `filter()` and the like, and the names of the `F()` expressions any of them is
+/// given. `expression_type` answers the type of an expression of the call
+pub(in crate::types) fn queryset_call_field_strings<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+    call: &ast::ExprCall,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Vec<FieldString<'db>> {
+    let Some((method_name, kind)) = django_queryset_method(db, env, bound_method) else {
+        return Vec::new();
+    };
+    let self_instance = bound_method.self_instance(db);
+    let models: SmallVec<[StaticClassLiteral<'db>; 1]> =
+        queryset_or_manager_lookup_models(db, env, self_instance)
+            .into_iter()
+            .collect();
+    if models.is_empty() {
+        return Vec::new();
+    }
+    // a name the queryset's chain added resolves before the model's fields do
+    let names = added_names(db, env, self_instance);
+    let read = added_names_read(kind, method_name.as_str());
+    let is_added = |path: &str| resolves_added_name(db, env, names, read, &models, path);
+    let strings = |site, reading| Strings {
+        site,
+        owner: method_name.as_str(),
+        models: models.clone(),
+        reading,
+        checked: true,
+    };
+
+    let mut found = Vec::new();
+    match kind {
+        QuerysetMethodKind::FieldNames => {
+            let literals: Vec<&ast::ExprStringLiteral> = call
+                .arguments
+                .args
+                .iter()
+                .filter_map(ast::Expr::as_string_literal_expr)
+                .filter(|literal| {
+                    let name = literal.value.to_str();
+                    !is_added(name.strip_prefix('-').unwrap_or(name))
+                })
+                .collect();
+            found.extend(
+                strings(FieldSite::QuerysetFieldNames, FieldReading::FieldName).of(&literals),
+            );
+        }
+        QuerysetMethodKind::Lookup => {
+            // `filter(**{"title": …})`: each key of an unpacked dict display is a keyword
+            let literals: Vec<&ast::ExprStringLiteral> = call
+                .arguments
+                .keywords
+                .iter()
+                .filter(|keyword| keyword.arg.is_none())
+                .filter_map(|keyword| keyword.value.as_dict_expr())
+                .flat_map(|dict| &dict.items)
+                .filter_map(|item| item.key.as_ref()?.as_string_literal_expr())
+                .filter(|literal| {
+                    let key = literal.value.to_str();
+                    !is_method_own_keyword(method_name.as_str(), key) && !is_added(key)
+                })
+                .collect();
+            found.extend(strings(FieldSite::QuerysetLookup, FieldReading::Lookup).of(&literals));
+        }
+        _ => {}
+    }
+
+    // an `F()` resolves against the query the method builds, an annotation it or the chain
+    // adds before the model's fields
+    if matches!(
+        kind,
+        QuerysetMethodKind::Lookup
+            | QuerysetMethodKind::FieldNames
+            | QuerysetMethodKind::Update
+            | QuerysetMethodKind::Annotate
+    ) {
+        let mut expressions = Expressions {
+            db,
+            env,
+            expression_type,
+            found: Vec::new(),
+        };
+        for argument in call.arguments.iter_source_order() {
+            expressions.visit_expr(argument.value());
+        }
+        let own_keywords: Vec<&str> = call
+            .arguments
+            .keywords
+            .iter()
+            .filter_map(|keyword| Some(keyword.arg.as_ref()?.as_str()))
+            .collect();
+        let literals: Vec<&ast::ExprStringLiteral> = expressions
+            .found
+            .into_iter()
+            .filter(|literal| {
+                let path = literal.value.to_str();
+                let root = path.split_once("__").map_or(path, |(root, _)| root);
+                !own_keywords.contains(&root)
+                    && !resolves_added_name(
+                        db,
+                        env,
+                        names,
+                        super::AddedNamesRead::All,
+                        &models,
+                        path,
+                    )
+            })
+            .collect();
+        for literal in literals {
+            found.extend(strings(FieldSite::Expression, FieldReading::Lookup).of(&[literal]));
+        }
+    }
+    found
+}
+
+/// the names of the `F()` expressions among the arguments of a queryset method call, a call of
+/// another queryset method among them left to that call
+struct Expressions<'a, 'b, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    expression_type: &'a dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    found: Vec<&'b ast::ExprStringLiteral>,
+}
+
+impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
+    fn visit_expr(&mut self, expr: &'b ast::Expr) {
+        match expr {
+            ast::Expr::Call(call) => {
+                match (self.expression_type)(&call.func) {
+                    Some(Type::ClassLiteral(ClassLiteral::Static(class)))
+                        if is_django_f(self.db, class) =>
+                    {
+                        if let Some(name) = call
+                            .arguments
+                            .find_argument_value("name", 0)
+                            .and_then(ast::Expr::as_string_literal_expr)
+                        {
+                            self.found.push(name);
+                        }
+                        return;
+                    }
+                    // a subquery's lookups are its own
+                    Some(Type::BoundMethod(method))
+                        if django_queryset_method(self.db, self.env, method).is_some() =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+                walk_expr(self, expr);
+            }
+            // a function written in the arguments runs later, against whatever it is given
+            ast::Expr::Lambda(_) => {}
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// whether `class` is django's `F` itself. a subclass of it, `OuterRef` among them, may resolve
+/// its name against another query
+fn is_django_f(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    class.name(db) == "F"
+        && file_to_module(db, class.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db) == "django.db.models.expressions")
+}
+
+// ---------------------------------------------------------------------------
+// what the editor offers
+// ---------------------------------------------------------------------------
+
+/// the names a segment of `string` read on `model` may be completed to, each with its field's
+/// type, in the order the model declares them. `first` says the segment is the first of its
+/// path, where the names the list's other entries give are left out
+pub(in crate::types) fn field_candidates<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    string: &FieldString<'db>,
+    model: StaticClassLiteral<'db>,
+    first: bool,
+) -> Vec<(Name, Type<'db>)> {
+    let fields = model.fields(db, None, CodeGeneratorKind::Django);
+    fields
+        .iter()
+        .filter(|(name, field)| {
+            if first && string.siblings.iter().any(|sibling| **sibling == ***name) {
+                return false;
+            }
+            match string.reading {
+                // `Model._check_local_fields` refuses a many-to-many field
+                FieldReading::LocalField { .. } => {
+                    !super::is_many_to_many_instance(db, env, field.declared_ty)
+                }
+                _ => true,
+            }
+        })
+        .map(|(name, field)| (name.clone(), field.declared_ty))
+        .collect()
+}
+
+/// the declaration of the field `model` declares, or inherits, as `name`, with its type
+pub(in crate::types) fn field_declaration<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<(ty_python_core::definition::Definition<'db>, Type<'db>)> {
+    let field = model
+        .fields(db, None, CodeGeneratorKind::Django)
+        .get(name)?;
+    Some((field.first_declaration?, field.declared_ty))
+}
+
+/// whether the declaration `field` of `model` is of a field django gives `null=True`
+pub(in crate::types) fn field_is_null<'db>(
+    db: &'db dyn Db,
+    field: ty_python_core::definition::Definition<'db>,
+) -> bool {
+    let module = ruff_db::parsed::parsed_module(db, field.python_file(db)).load(db);
+    super::field_facts(db, field, &module).null
+}
+
+/// whether the body of `class`, or of a class it derives from, binds `name`
+fn class_binds(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> bool {
+    class
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .any(|base| {
+            place_table(db, base.body_scope(db))
+                .symbol_id(name)
+                .is_some()
+        })
+}

@@ -1,12 +1,13 @@
 use crate::django_template::django_string_definition;
 use crate::fixture_strings::fixture_string_at;
-use crate::goto::{django_lookup_definitions, find_goto_target};
+use crate::goto::{Definitions, django_lookup_definitions, find_goto_target};
 use crate::pytest_markers::named_marker_registrations;
 use crate::{Db, NavigationTarget, NavigationTargets, RangedValue};
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_text_size::{Ranged, TextSize};
 use ty_python_core::ProgramFile;
+use ty_python_semantic::types::ide_support::django_field_string_at;
 use ty_python_semantic::{ImportAliasResolution, SemanticModel};
 
 /// Navigate to the definition of a symbol.
@@ -36,6 +37,23 @@ pub fn goto_definition(
     }
 
     let model = SemanticModel::new(db, file);
+
+    // a string naming a django model field goes to the field's declaration
+    if let Some(field) = django_field_string_at(&model, offset)
+        && !field.targets.is_empty()
+    {
+        let definitions = Definitions::new(
+            field
+                .targets
+                .into_iter()
+                .flat_map(|target| target.definitions)
+                .collect(),
+        );
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), field.range),
+            value: definitions.map_stubs(db).into_navigation_targets(db),
+        });
+    }
     let goto_target = find_goto_target(&model, &module, offset)?;
 
     // a mark's name goes to what registers its marker, a line of the configuration or a call of
@@ -4463,8 +4481,13 @@ def show(request):
     /// `queries` is written as `blog/queries.by`, since a lookup written as an
     /// expression is basedpython syntax
     pub(crate) fn django_lookup_test(queries: &str) -> CursorTest {
-        CursorTest::builder()
-            .with_site_packages()
+        django_lookup_builder(queries).build()
+    }
+
+    /// [`django_lookup_test`], before it is built
+    pub(crate) fn django_lookup_builder(queries: &str) -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
             .site_packages("django/__init__.pyi", "")
             .site_packages("django/db/__init__.pyi", "from django.db import models as models")
             .site_packages(
@@ -4497,6 +4520,7 @@ def show(request):
                  \x20   def filter(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
                  \x20   def exclude(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
                  \x20   def get(self, *args: Any, **kwargs: Any) -> _M: ...\n\
+                 \x20   def order_by(self, *field_names: str) -> QuerySet[_M, _M]: ...\n\
                  \x20   async def aget(self, *args: Any, **kwargs: Any) -> _M: ...",
             )
             .site_packages(
@@ -4575,8 +4599,73 @@ class Doc(models.Model):
     data = models.JSONField()
 "#,
             )
-            .source("blog/queries.by", queries)
-            .build()
+            .source("blog/queries.by", queries);
+        builder
+    }
+
+    #[test]
+    fn goto_definition_django_field_string() {
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("-ti<CURSOR>tle")
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:5:36
+          |
+        5 |     return Book.objects.order_by("-title")
+          |                                    ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/models.py:8:5
+          |
+        8 |     title = models.CharField(max_length=200)
+          |     -----
+        "#);
+    }
+
+    #[test]
+    fn goto_definition_django_field_string_path_segment() {
+        // each segment of a path names a field of the model the segments before it reach
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("author__na<CURSOR>me")
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:5:43
+          |
+        5 |     return Book.objects.order_by("author__name")
+          |                                           ^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/models.py:5:5
+          |
+        5 |     name = models.CharField(max_length=100)
+          |     ----
+        "#);
+    }
+
+    #[test]
+    fn goto_definition_django_field_string_unknown_field() {
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("ti<CURSOR>tel")
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
     }
 
     #[test]

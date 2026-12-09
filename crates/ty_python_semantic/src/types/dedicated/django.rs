@@ -69,6 +69,13 @@ use crate::types::{
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
+mod field_strings;
+
+pub(in crate::types) use field_strings::{
+    FieldString, class_attribute_field_strings, field_candidates, field_declaration, field_is_null,
+    queryset_call_field_strings,
+};
+
 pub(in crate::types) fn is_model(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
     has_base(db, class, KnownClass::DjangoModel)
 }
@@ -6593,6 +6600,9 @@ enum ReverseRelation<'db> {
     Known {
         source: StaticClassLiteral<'db>,
         listed: bool,
+        /// the attribute of `source` declaring the relation, `None` for a parent link django
+        /// adds itself
+        field: Option<Name>,
     },
     /// a relation in the model's own module might be named so, but which model
     /// it points at, or what its name is, can't be told
@@ -6690,6 +6700,7 @@ fn reverse_relation<'db>(
                                 source,
                                 // a related name that hides the relation names no accessor
                                 listed: relation.accessor_name.is_some(),
+                                field: relation.field.clone(),
                             };
                         }
                         None => undetermined = true,
@@ -7909,8 +7920,12 @@ enum LookupField<'db> {
     /// a field the model declares, `pk`, or a synthesized attname
     Field(FieldRef<'db>),
     /// a relation another model declares to this one, spanned by its query
-    /// name; the lookup continues on `source`
-    Reverse { source: StaticClassLiteral<'db> },
+    /// name; the lookup continues on `source`. `field` is the attribute of
+    /// `source` declaring it
+    Reverse {
+        source: StaticClassLiteral<'db>,
+        field: Option<Name>,
+    },
     /// a relation in the model's module might be named so, but can't be
     /// resolved
     Undetermined,
@@ -7930,7 +7945,7 @@ impl<'db> LookupField<'db> {
             return Self::Field(field);
         }
         match reverse_relation(db, env, model, name) {
-            ReverseRelation::Known { source, .. } => Self::Reverse { source },
+            ReverseRelation::Known { source, field, .. } => Self::Reverse { source, field },
             ReverseRelation::Undetermined => Self::Undetermined,
             ReverseRelation::None => Self::Unknown,
         }
@@ -7949,27 +7964,34 @@ impl<'db> LookupField<'db> {
         model: StaticClassLiteral<'db>,
         name: &str,
     ) -> Self {
-        let key_name;
+        Self::resolve_segment_named(db, env, model, name).0
+    }
+
+    /// [`Self::resolve_segment`], with the name of the field it reads the segment as: the key's
+    /// for `pk`, the relation's for an attname
+    fn resolve_segment_named(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        model: StaticClassLiteral<'db>,
+        name: &str,
+    ) -> (Self, Name) {
         let name = if name == "pk" {
             match model_key(db, env, model) {
-                ModelKey::Field(name, _) => name.as_str(),
-                ModelKey::ParentLink(parent) => {
-                    key_name = parent_link_name_of(db, parent);
-                    key_name.as_str()
-                }
-                ModelKey::Auto => "id",
+                ModelKey::Field(name, _) => name.clone(),
+                ModelKey::ParentLink(parent) => parent_link_name_of(db, parent),
+                ModelKey::Auto => Name::new_static("id"),
                 // a key that can't be told is what `pk` alone says of it
-                ModelKey::None => name,
+                ModelKey::None => Name::new(name),
             }
         } else {
-            name
+            Name::new(name)
         };
-        match Self::resolve(db, env, model, name) {
+        match Self::resolve(db, env, model, &name) {
             Self::Field(FieldRef {
                 attname_of: Some(relation),
                 ..
-            }) => Self::resolve(db, env, model, &relation),
-            found => found,
+            }) => (Self::resolve(db, env, model, &relation), relation),
+            found => (found, name),
         }
     }
 
@@ -8019,9 +8041,82 @@ pub(in crate::types) fn resolve_lookup<'db>(
     model: StaticClassLiteral<'db>,
     key: &str,
 ) -> FieldResolution<'db> {
+    walk_lookup(db, env, model, key).resolution
+}
+
+/// what one `__`-separated segment of a field path names, on the model it is read on
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum SegmentNames<'db> {
+    /// a field of the model, by the name the model declares it under: the key's for `pk`, the
+    /// relation's for an attname
+    Field(Name),
+    /// the relation `source` declares to the model, by the attribute declaring it
+    Reverse {
+        source: StaticClassLiteral<'db>,
+        field: Option<Name>,
+    },
+    /// an attribute of the model that is no field: a method or a property
+    Attribute(Name),
+    /// a field the class reading the string declares itself, a form's or a serializer's
+    Declared {
+        class: StaticClassLiteral<'db>,
+        name: Name,
+    },
+    /// a lookup or a transform applied to the field before it
+    Lookup,
+    /// what the model may have under the name can't be told
+    Undetermined,
+    /// nothing of the model's is named so
+    Unknown,
+}
+
+/// one segment of a field path, as a walk of it reads it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) struct WalkedSegment<'db> {
+    /// the segment's position among the path's `__`-separated segments
+    pub(in crate::types) index: usize,
+    /// the model the segment is read on
+    pub(in crate::types) model: StaticClassLiteral<'db>,
+    pub(in crate::types) names: SegmentNames<'db>,
+}
+
+/// a lookup key read segment by segment, with what [`resolve_lookup`] makes of it
+pub(in crate::types) struct LookupWalk<'db> {
+    resolution: FieldResolution<'db>,
+    /// the segments the walk reached, in order
+    segments: Vec<WalkedSegment<'db>>,
+}
+
+impl<'db> SegmentNames<'db> {
+    fn of_lookup_field(found: &LookupField<'db>, name: Name) -> Self {
+        match found {
+            LookupField::Field(_) => Self::Field(name),
+            LookupField::Reverse { source, field } => Self::Reverse {
+                source: *source,
+                field: field.clone(),
+            },
+            LookupField::Undetermined => Self::Undetermined,
+            LookupField::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// read a lookup key (`author__name__startswith`) against `model` segment by segment: the fields
+/// it names through relations, then the lookups and transforms applied to the last of them
+pub(in crate::types) fn walk_lookup<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    key: &str,
+) -> LookupWalk<'db> {
     let segments: Vec<&str> = key.split("__").collect();
+    let mut walked = Vec::new();
     let mut model = model;
     let mut index = 0;
+    let done = |resolution, walked| LookupWalk {
+        resolution,
+        segments: walked,
+    };
 
     loop {
         let segment = segments[index];
@@ -8029,26 +8124,37 @@ pub(in crate::types) fn resolve_lookup<'db>(
 
         // only the leading segment is unambiguously a field position; a later
         // unknown segment was already classified as a lookup below
-        let field = match LookupField::resolve_segment(db, env, model, segment) {
+        let (found, name) = LookupField::resolve_segment_named(db, env, model, segment);
+        walked.push(WalkedSegment {
+            index,
+            model,
+            names: SegmentNames::of_lookup_field(&found, name),
+        });
+        let field = match found {
             LookupField::Field(field) => field,
-            LookupField::Reverse { source } => FieldRef::reverse(source),
-            LookupField::Undetermined => return FieldResolution::Resolved { operand: None },
+            LookupField::Reverse { source, .. } => FieldRef::reverse(source),
+            LookupField::Undetermined => {
+                return done(FieldResolution::Resolved { operand: None }, walked);
+            }
             LookupField::Unknown => {
-                return FieldResolution::Unknown {
-                    model: model.name(db).as_str().into(),
-                    segment: segment.into(),
-                };
+                return done(
+                    FieldResolution::Unknown {
+                        model: model.name(db).as_str().into(),
+                        segment: segment.into(),
+                    },
+                    walked,
+                );
             }
         };
 
         if field.is_relation {
             if is_last {
                 // `filter(author=…)` accepts an instance or a pk — skip typing
-                return FieldResolution::Resolved { operand: None };
+                return done(FieldResolution::Resolved { operand: None }, walked);
             }
             let Some(target) = field.relation_model else {
                 // lazy / unresolved relation target — can't validate further
-                return FieldResolution::Resolved { operand: None };
+                return done(FieldResolution::Resolved { operand: None }, walked);
             };
             let next = segments[index + 1];
             // after a relation hop the next segment is expected to be a field
@@ -8059,32 +8165,53 @@ pub(in crate::types) fn resolve_lookup<'db>(
                 index += 1;
                 continue;
             }
+            let mut next_segment = |names| {
+                walked.push(WalkedSegment {
+                    index: index + 1,
+                    model: target,
+                    names,
+                });
+            };
             // otherwise it must be a relation-level lookup (`author__isnull`);
             // a final segment that is neither a field nor a recognized lookup
             // is almost certainly a typo
             if index + 2 == segments.len() && is_relation_lookup(next) {
+                next_segment(SegmentNames::Lookup);
                 let operand = match next {
                     "isnull" => Some(KnownClass::Bool.to_instance(db, env)),
                     _ => None,
                 };
-                return FieldResolution::Resolved { operand };
+                return done(FieldResolution::Resolved { operand }, walked);
             }
             if matches!(next_field, LookupField::Undetermined) {
-                return FieldResolution::Resolved { operand: None };
+                next_segment(SegmentNames::Undetermined);
+                return done(FieldResolution::Resolved { operand: None }, walked);
             }
-            return FieldResolution::Unknown {
-                model: target.name(db).as_str().into(),
-                segment: next.into(),
-            };
+            next_segment(SegmentNames::Unknown);
+            return done(
+                FieldResolution::Unknown {
+                    model: target.name(db).as_str().into(),
+                    segment: next.into(),
+                },
+                walked,
+            );
         }
 
         if is_last {
-            return FieldResolution::Resolved {
-                operand: Some(field.set_type),
-            };
+            return done(
+                FieldResolution::Resolved {
+                    operand: Some(field.set_type),
+                },
+                walked,
+            );
         }
+        walked.extend((index + 1..segments.len()).map(|index| WalkedSegment {
+            index,
+            model,
+            names: SegmentNames::Lookup,
+        }));
         let operand = concrete_lookup_operand(db, env, field.set_type, &segments[index + 1..]);
-        return FieldResolution::Resolved { operand };
+        return done(FieldResolution::Resolved { operand }, walked);
     }
 }
 
@@ -8267,7 +8394,7 @@ fn path_field<'db>(
     for name in leading {
         model = match LookupField::resolve(db, env, model, name) {
             LookupField::Field(field) if field.is_relation => field.relation_model?,
-            LookupField::Reverse { source } => source,
+            LookupField::Reverse { source, .. } => source,
             _ => return None,
         };
     }
@@ -8292,7 +8419,7 @@ fn lookup_root_type<'db>(
     let field = match LookupField::resolve(db, env, model, name) {
         LookupField::Field(field) => field,
         // a reverse relation spans the rows of the model declaring it
-        LookupField::Reverse { source } => FieldRef::reverse(source),
+        LookupField::Reverse { source, .. } => FieldRef::reverse(source),
         LookupField::Undetermined | LookupField::Unknown => return None,
     };
     if field.is_relation {
@@ -8612,7 +8739,9 @@ pub(in crate::types) fn literal_field_names(value: &ast::Expr) -> Vec<(&str, Tex
         ast::Expr::Set(set) => &set.elts[..],
         _ => list_or_tuple_elements(value).unwrap_or_default(),
     };
-    literal_strings(elements).collect()
+    literal_strings(elements)
+        .map(|literal| (literal.value.to_str(), literal.range))
+        .collect()
 }
 
 /// why django refuses a name `refresh_from_db(fields=...)` is given
@@ -8649,25 +8778,6 @@ pub(in crate::types) fn resolve_refresh_field<'db>(
             model: model.name(db).as_str().into(),
         }
     })
-}
-
-/// validate a positional field-name string (`order_by("name")`); a leading
-/// `-` (descending) is stripped. returns the offending segment when unknown
-pub(in crate::types) fn resolve_field_name<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    model: StaticClassLiteral<'db>,
-    name: &str,
-) -> FieldResolution<'db> {
-    // `?` (random order) and query expressions aren't field names
-    let name = name.strip_prefix('-').unwrap_or(name);
-    if name == "?" || name.is_empty() {
-        return FieldResolution::Resolved { operand: None };
-    }
-    match resolve_lookup(db, env, model, name) {
-        FieldResolution::Unknown { model, segment } => FieldResolution::Unknown { model, segment },
-        FieldResolution::Resolved { .. } => FieldResolution::Resolved { operand: None },
-    }
 }
 
 /// why django refuses a `select_related()` or `prefetch_related()` path, where it certainly does
@@ -8835,9 +8945,8 @@ pub(in crate::types) fn manager_queryset_is_plain<'db>(
 //
 // several django / drf constructs declare model field paths as a class-body
 // list of strings rather than as call arguments. each is validated against a
-// model the declaring class names, and each has its own spelling rules. the
-// model source differs per site, so the builder resolves it and calls back
-// into `field_list_kind` for the per-entry spelling
+// model the declaring class names, and each has its own spelling rules, which
+// `field_strings` reads
 // ---------------------------------------------------------------------------
 
 /// the kind of `Meta.fields` / `Meta.exclude` declarer a class is
@@ -8848,10 +8957,8 @@ pub(in crate::types) enum MetaFieldsDeclarer {
     /// accessor, since drf falls back to a read-only property field — or a
     /// field the serializer itself declares
     ModelSerializer,
-    /// a django `ModelForm`. `fields` is stricter than drf (only editable
-    /// concrete fields), so the drf rule under-reports here rather than
-    /// risking a false positive. `exclude` is not checkable at all: django
-    /// silently ignores an entry that names nothing
+    /// a django `ModelForm`, whose `Meta.fields` names the model's forward fields or a field
+    /// the form declares
     ModelForm,
 }
 
@@ -8868,21 +8975,10 @@ pub(in crate::types) fn meta_fields_declarer(
     }
 }
 
-impl MetaFieldsDeclarer {
-    /// whether an entry of the class-body attribute `name` is worth resolving
-    pub(in crate::types) fn checks(self, name: &str) -> bool {
-        match self {
-            Self::ModelSerializer => name == "fields" || name == "exclude",
-            // django drops an unknown `exclude` entry without complaint
-            Self::ModelForm => name == "fields",
-        }
-    }
-}
-
-/// whether `name` is something a `Meta.fields` entry may legally name: an
+/// whether `name` is something a serializer's `Meta.fields` entry may legally name: an
 /// attribute of the model (drf builds a read-only property field for a
 /// non-field attribute, so a method or property is as valid as a field), or a
-/// field the declaring serializer / form declares itself
+/// field the declaring serializer declares itself
 ///
 /// the declared-field side is read out of the place tables rather than by
 /// member lookup: the declaring class's body is the scope this runs from
@@ -8921,73 +9017,8 @@ pub(in crate::types) fn meta_model<'db>(
         .filter(|candidate| is_model(db, *candidate))
 }
 
-/// a class-body attribute whose value is a list of model field paths
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::types) enum FieldListKind<'db> {
-    /// a model's `Meta.ordering`: `order_by` syntax, so a leading `-` and the
-    /// `?` sentinel are both legal. django reports a bad entry itself, as
-    /// `models.E015`
-    Ordering,
-    /// a drf view's `ordering_fields` / `filterset_fields`: plain field paths.
-    /// the whole attribute may instead be the `"__all__"` sentinel
-    ViewFieldNames,
-    /// a drf view's `search_fields`: a field path optionally carrying one of
-    /// `SearchFilter`'s lookup prefixes
-    SearchFieldNames,
-    /// a serializer's / form's `Meta.fields` or `Meta.exclude`: a plain name,
-    /// resolved against the model's attributes and `declaring`'s own fields
-    MetaFields { declaring: StaticClassLiteral<'db> },
-}
-
-/// the field-list site a class-body attribute named `name` declares, for a
-/// class that has already been established as the right kind of declarer
-pub(in crate::types) fn view_field_list_kind<'db>(name: &str) -> Option<FieldListKind<'db>> {
-    match name {
-        "ordering_fields" | "filterset_fields" => Some(FieldListKind::ViewFieldNames),
-        "search_fields" => Some(FieldListKind::SearchFieldNames),
-        _ => None,
-    }
-}
-
-/// the literal string entries of a class-body field-name list, with their
-/// ranges. `None` when the value is not a list this can read exhaustively —
-/// a comprehension, a name, a concatenation, or a list holding any
-/// non-literal element — because a partially-read list can't distinguish a
-/// typo from an entry supplied elsewhere
-pub(in crate::types) fn literal_field_list_entries(
-    value: &ast::Expr,
-) -> Option<Vec<(&str, TextRange)>> {
-    let elements = match value {
-        // `fields = "__all__"` and drf's `ordering_fields = "__all__"`: a bare
-        // string is a sentinel, never a field name
-        ast::Expr::StringLiteral(_) => return Some(Vec::new()),
-        ast::Expr::List(list) => &list.elts,
-        ast::Expr::Tuple(tuple) => &tuple.elts,
-        // `filterset_fields = {"title": ["exact"]}` maps a field path to the
-        // lookups allowed on it — the keys are the field paths
-        ast::Expr::Dict(dict) => {
-            return dict
-                .items
-                .iter()
-                .map(|item| {
-                    let literal = item.key.as_ref()?.as_string_literal_expr()?;
-                    Some((literal.value.to_str(), literal.range))
-                })
-                .collect();
-        }
-        _ => return None,
-    };
-    elements
-        .iter()
-        .map(|element| {
-            let literal = element.as_string_literal_expr()?;
-            Some((literal.value.to_str(), literal.range))
-        })
-        .collect()
-}
-
 /// a model `Meta` option whose field names django checks with `Model._check_local_fields`
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::types) enum LocalFieldsOption {
     /// `Meta.indexes`: the `fields` and `include` of each `Index`
     Indexes,
@@ -8998,7 +9029,7 @@ pub(in crate::types) enum LocalFieldsOption {
 }
 
 impl LocalFieldsOption {
-    pub(in crate::types) fn from_name(name: &str) -> Option<Self> {
+    fn from_name(name: &str) -> Option<Self> {
         match name {
             "indexes" => Some(Self::Indexes),
             "unique_together" => Some(Self::UniqueTogether),
@@ -9007,25 +9038,17 @@ impl LocalFieldsOption {
         }
     }
 
-    pub(in crate::types) fn name(self) -> &'static str {
-        match self {
-            Self::Indexes => "indexes",
-            Self::UniqueTogether => "unique_together",
-            Self::Constraints => "constraints",
-        }
-    }
-
-    /// the literal field names the option's value `value` gives django to check, with their
-    /// ranges. `call_class` answers the class an element of an index or constraint list calls
+    /// the literal field names the option's value `value` gives django to check. `call_class`
+    /// answers the class an element of an index or constraint list calls
     ///
     /// each name is checked on its own, so an element this can't read hides nothing about the
     /// others
-    pub(in crate::types) fn entries<'a, 'db>(
+    fn entries<'a, 'db>(
         self,
         db: &'db dyn Db,
         value: &'a ast::Expr,
         call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
-    ) -> Vec<(&'a str, TextRange)> {
+    ) -> Vec<&'a ast::ExprStringLiteral> {
         let Some(elements) = list_or_tuple_elements(value) else {
             return Vec::new();
         };
@@ -9065,11 +9088,6 @@ impl LocalFieldsOption {
                     })
                     .filter_map(|keyword| list_or_tuple_elements(&keyword.value))
                     .flat_map(literal_strings)
-                    // an index orders a field descending by a leading `-`
-                    .map(|(name, range)| match self {
-                        Self::Indexes => (name.strip_prefix('-').unwrap_or(name), range),
-                        _ => (name, range),
-                    })
                     .collect()
             }
         }
@@ -9085,12 +9103,11 @@ fn list_or_tuple_elements(value: &ast::Expr) -> Option<&[ast::Expr]> {
     }
 }
 
-/// the string literals among `elements`, with their ranges
-fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = (&str, TextRange)> {
-    elements.iter().filter_map(|element| {
-        let literal = element.as_string_literal_expr()?;
-        Some((literal.value.to_str(), literal.range))
-    })
+/// the string literals among `elements`
+fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = &ast::ExprStringLiteral> {
+    elements
+        .iter()
+        .filter_map(ast::Expr::as_string_literal_expr)
 }
 
 /// whether the class `class` reads its attribute `name` from is one of django's own, so that the
@@ -9150,7 +9167,7 @@ pub(in crate::types) fn resolve_local_field<'db>(
 
 /// a `ModelAdmin` option whose names django's admin checks resolve against the model the admin
 /// is registered for
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::types) enum AdminOption {
     ListDisplay,
     ListFilter,
@@ -9169,7 +9186,7 @@ pub(in crate::types) enum AdminOption {
 }
 
 impl AdminOption {
-    pub(in crate::types) fn from_name(name: &str) -> Option<Self> {
+    fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "list_display" => Self::ListDisplay,
             "list_filter" => Self::ListFilter,
@@ -9189,10 +9206,10 @@ impl AdminOption {
         })
     }
 
-    /// the names `value` gives the option, with their ranges. an entry that isn't a string
+    /// the names `value` gives the option. an entry that isn't a string
     /// literal, such as a callable in `list_display` or a `(field, filter)` pair in `list_filter`,
     /// is left out: django checks each entry on its own
-    pub(in crate::types) fn entries(self, value: &ast::Expr) -> Vec<(&str, TextRange)> {
+    fn entries(self, value: &ast::Expr) -> Vec<&ast::ExprStringLiteral> {
         match self {
             Self::DateHierarchy => literal_strings(std::slice::from_ref(value)).collect(),
             // `{"author": admin.VERTICAL}`: the keys are the fields
@@ -9200,10 +9217,7 @@ impl AdminOption {
                 ast::Expr::Dict(dict) => dict
                     .items
                     .iter()
-                    .filter_map(|item| {
-                        let literal = item.key.as_ref()?.as_string_literal_expr()?;
-                        Some((literal.value.to_str(), literal.range))
-                    })
+                    .filter_map(|item| item.key.as_ref()?.as_string_literal_expr())
                     .collect(),
                 _ => Vec::new(),
             },
@@ -9213,10 +9227,10 @@ impl AdminOption {
                     .items
                     .iter()
                     .flat_map(|item| {
-                        let key = item.key.as_ref().and_then(|key| {
-                            let literal = key.as_string_literal_expr()?;
-                            Some((literal.value.to_str(), literal.range))
-                        });
+                        let key = item
+                            .key
+                            .as_ref()
+                            .and_then(ast::Expr::as_string_literal_expr);
                         let sources = list_or_tuple_elements(&item.value)
                             .map(|elements| literal_strings(elements).collect::<Vec<_>>())
                             .unwrap_or_default();
@@ -9233,7 +9247,7 @@ impl AdminOption {
 
     /// why django's admin checks refuse `name`, an entry of this option of `admin`, on `model`,
     /// the model `admin` is registered for. `None` where they find it
-    pub(in crate::types) fn miss<'db>(
+    fn miss<'db>(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -9330,6 +9344,7 @@ impl AdminOption {
 }
 
 /// why django's admin checks refuse an entry of a `ModelAdmin` option
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) enum AdminMiss {
     /// a segment of the entry's path names no field of `model`
     Field { model: Box<str>, segment: Box<str> },
@@ -9439,43 +9454,6 @@ pub(in crate::types) fn admin_registered_models<'db>(
         );
     }
     models
-}
-
-impl<'db> FieldListKind<'db> {
-    /// resolve one literal entry of the list against `model`
-    pub(in crate::types) fn resolve(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        model: StaticClassLiteral<'db>,
-        entry: &str,
-    ) -> FieldResolution<'db> {
-        match self {
-            // `order_by` syntax — `-` and `?` included
-            Self::Ordering => resolve_field_name(db, env, model, entry),
-            Self::ViewFieldNames => resolve_lookup(db, env, model, entry),
-            Self::MetaFields { declaring } => {
-                if is_meta_fields_entry_valid(db, env, model, declaring, entry) {
-                    FieldResolution::Resolved { operand: None }
-                } else {
-                    FieldResolution::Unknown {
-                        model: model.name(db).as_str().into(),
-                        segment: entry.into(),
-                    }
-                }
-            }
-            Self::SearchFieldNames => {
-                // `SearchFilter` reads a leading `^` (istartswith), `=`
-                // (iexact), `@` (full-text search) or `$` (iregex) off the
-                // entry before using the rest as a field path
-                let path = entry.strip_prefix(['^', '=', '@', '$']).unwrap_or(entry);
-                if path.is_empty() {
-                    return FieldResolution::Resolved { operand: None };
-                }
-                resolve_lookup(db, env, model, path)
-            }
-        }
-    }
 }
 
 /// the read type of a `field__path` for a `values()`/`values_list()` row: the

@@ -32,8 +32,8 @@ use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, Member
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
     ValueUse, call_result_assignable_to, class_binds_member, context_sensitive_members,
-    declared_assignment_type, expected_return_type, extension_members, is_awaitable,
-    is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
+    declared_assignment_type, django_field_string_at, expected_return_type, extension_members,
+    is_awaitable, is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
 };
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
@@ -107,6 +107,27 @@ pub fn completion<'db>(
             );
             add_fixture_completions(db, fixtures.completions, &mut completions);
             return replacing(completions.into_completions(), fixtures.typed);
+        }
+
+        // a string naming a django model's fields offers nothing but the fields of the model
+        // the path before the cursor reaches
+        if let Some(field) = django_field_string_at(&model, offset) {
+            let typed = TextRange::new(field.range.start(), offset.max(field.range.start()));
+            let mut completions = Completions::new(
+                db,
+                program_file,
+                CollectionContext::none(),
+                UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
+            );
+            for candidate in field.candidates {
+                completions.add(
+                    Completion::builder(candidate.name.as_str())
+                        .ty(candidate.ty)
+                        .kind(CompletionKind::Field)
+                        .context_specific(true),
+                );
+            }
+            return replacing(completions.into_completions(), field.range);
         }
 
         let mut completions = Completions::new(
@@ -12866,6 +12887,58 @@ urlpatterns = [
             )
             .source("blog/views.py", views)
             .completion_test_builder()
+    }
+
+    #[test]
+    fn django_field_string_offers_the_models_fields() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("<CURSOR>")
+"#,
+        )
+        .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author
+        published
+        title
+        ");
+    }
+
+    #[test]
+    fn django_field_string_offers_the_fields_of_the_model_a_path_reaches() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("author__<CURSOR>")
+"#,
+        )
+        .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"name");
+    }
+
+    #[test]
+    fn django_field_string_leaves_out_a_field_its_list_already_names() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by("title", "-<CURSOR>")
+"#,
+        )
+        .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author
+        published
+        ");
     }
 
     #[test]
