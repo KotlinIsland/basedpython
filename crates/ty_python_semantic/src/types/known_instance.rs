@@ -653,7 +653,8 @@ impl<'db> KnownInstanceType<'db> {
                 | TypeMapping::ApplyRecursiveSubstitution(_)
                 | TypeMapping::AttachRegexGroups(_)
                 | TypeMapping::ForgetGeneratorItems
-                | TypeMapping::WidenRecursiveInference(_) => Type::KnownInstance(self),
+                | TypeMapping::WidenRecursiveInference(_)
+                | TypeMapping::WidenGrowingRanges(_) => Type::KnownInstance(self),
             },
             KnownInstanceType::UnionType(instance) => {
                 Type::KnownInstance(KnownInstanceType::UnionType(

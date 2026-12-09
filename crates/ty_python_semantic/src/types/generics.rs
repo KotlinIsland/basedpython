@@ -46,8 +46,8 @@ use crate::types::{
     KnownClass, KnownInstanceType, LiteralPromotion, MaterializationKind, PromotionKind,
     PromotionMode, RecursiveType, RecursiveTypeNormalizer, SelfTypeVarOrigin, SubclassOfInner,
     Type, TypeAliasType, TypeContext, TypeMapping, TypeVarBoundOrConstraints, TypeVarKind,
-    TypeVarVariance, UnionAccumulator, UnionType, binding_type, infer_definition_types,
-    inferred_declaration,
+    TypeVarVariance, UnionAccumulator, UnionType, WideningLimit, binding_type,
+    infer_definition_types, inferred_declaration,
 };
 use crate::{Db, FxIndexMap, FxOrderMap, FxOrderSet};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -2048,6 +2048,18 @@ impl<'db> Specialization<'db> {
                     TypeVarVariance::Invariant,
                     TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint { .. }),
                 ) => ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                // basedpython: an invariant argument holding a growing range cannot be made
+                // larger by widening the range, so the argument is given up, as the depth limit
+                // of recursive inference gives one up
+                (TypeVarVariance::Invariant, TypeMapping::WidenGrowingRanges(widening)) => {
+                    if widening.holds_growing_range(db, env, ty) {
+                        Type::Dynamic(DynamicType::Widened(WideningLimit::Depth {
+                            branching_union: false,
+                        }))
+                    } else {
+                        ty
+                    }
+                }
                 (variance, _) if variance.is_covariant() => {
                     ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
                 }

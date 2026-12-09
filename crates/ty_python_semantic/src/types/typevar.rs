@@ -2503,7 +2503,8 @@ impl<'db> BoundTypeVarInstance<'db> {
             | TypeMapping::ApplyRecursiveSubstitution(_)
             | TypeMapping::AttachRegexGroups(_)
             | TypeMapping::ForgetGeneratorItems
-            | TypeMapping::WidenRecursiveInference(_) => Type::TypeVar(self),
+            | TypeMapping::WidenRecursiveInference(_)
+            | TypeMapping::WidenGrowingRanges(_) => Type::TypeVar(self),
             TypeMapping::Materialize(materialization_kind) => {
                 if visitor.materialize_typevar_bounds_and_defaults {
                     Type::TypeVar(self.materialize_impl(db, env, *materialization_kind, visitor))

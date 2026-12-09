@@ -881,6 +881,9 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     bottom_specialization_materialization: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     skip_promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
+    /// basedpython: the range widening in contravariant positions, which maps a type differently
+    /// from the covariant positions the default transformer caches
+    contravariant_range_widening: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     materialization_equivalence: OnceCell<MaterializationEquivalenceVisitor<'db>>,
     materialization_dependencies: RefCell<Vec<MaterializationDependency<'db>>>,
     dependent_materializations:
@@ -902,6 +905,7 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             bottom_specialization_materialization: OnceCell::default(),
             promotion: OnceCell::default(),
             skip_promotion: OnceCell::default(),
+            contravariant_range_widening: OnceCell::default(),
             materialization_equivalence: OnceCell::default(),
             materialization_dependencies: RefCell::default(),
             dependent_materializations: RefCell::default(),
@@ -953,6 +957,9 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             } => &self.bottom_specialization_materialization,
             TypeMapping::Promote(PromotionMode::On, _) => &self.promotion,
             TypeMapping::Promote(PromotionMode::Off, _) => &self.skip_promotion,
+            TypeMapping::WidenGrowingRanges(widening) if widening.is_contravariant() => {
+                &self.contravariant_range_widening
+            }
             _ => &self.default,
         };
         let type_transformer = type_transformer.get_or_init(Box::default);
@@ -3249,8 +3256,16 @@ impl<'db> Type<'db> {
         // An inferred attribute updated with `self.items += (item,)` can settle on the
         // initializer plus a single update during the first few iterations. Widen new tuple
         // lengths during those iterations too, so repeated updates are represented.
-        let result = UnionType::widen_growing_tuples(db, env, previous, result)
-            .unwrap_or(result)
+        let result = UnionType::widen_growing_tuples(db, env, previous, result).unwrap_or(result);
+        // basedpython: a range can grow by a value every round as one union member, which no
+        // member-counting limit stops. the rounds before `TAINTED_CYCLES` are still incomplete and
+        // are not compared
+        let result = if cycle.iteration() > crate::TAINTED_CYCLES {
+            result.widen_growing_ranges(db, env, previous)
+        } else {
+            result
+        };
+        let result = result
             // the widening comes before the normalizer, never after it: the tuple it builds has
             // an element unioned out of the members it replaced, and an element mentioning the
             // cycle's own marker is exactly what the normalizer folds back onto that marker.
@@ -3261,6 +3276,39 @@ impl<'db> Type<'db> {
             .without_growing_self_nesting(db, env, previous, cycle)
             .recursive_type_normalized_impl_with_cycle(db, env, cycle);
         result.widen_growing_inference(db, env, previous)
+    }
+
+    /// basedpython: `self`, with each range whose ends moved since the `previous` round of a
+    /// fixed-point iteration widened where it sits, so that the iteration reaches a fixed point.
+    /// an end is stable when `previous` holds an int literal or range with that end on that
+    /// side; see [`int_range::RangeWidening`]
+    ///
+    /// ```python
+    /// i = 0
+    /// while cond():
+    ///     i += 1
+    /// ```
+    ///
+    /// grows `i` until the union limit makes its literals the range `Range[0, 5]`. its lower end
+    /// is the literal 0 of the previous round and stays, its upper end is new and opens, giving
+    /// `Range[0, None]`. every closed end left is an end of `previous`, so the ends cannot keep
+    /// moving
+    fn widen_growing_ranges(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        previous: Self,
+    ) -> Self {
+        let stable = int_range::StableEnds::of(db, env, previous);
+        if !stable.holds_growing_range(db, env, self) {
+            return self;
+        }
+        self.apply_type_mapping(
+            db,
+            env,
+            &TypeMapping::WidenGrowingRanges(int_range::RangeWidening::new(&stable)),
+            TypeContext::default(),
+        )
     }
 
     /// basedpython: `self`, with a class nested inside itself that the fixed-point iteration
@@ -12654,7 +12702,8 @@ impl<'db> Type<'db> {
                 })
             }
 
-            Type::LiteralValue(_) => match type_mapping {
+            Type::LiteralValue(literal) => match type_mapping {
+                TypeMapping::WidenGrowingRanges(widening) => widening.widen_literal(db, literal),
                 TypeMapping::ApplySpecialization(_)
                 | TypeMapping::ApplySpecializationWithMaterialization { .. }
                 | TypeMapping::ProjectUseSiteVariance { .. }
@@ -12710,6 +12759,7 @@ impl<'db> Type<'db> {
                 | TypeMapping::ProjectUseSiteVariance { .. }
                 | TypeMapping::ApplyRecursiveSubstitution(_)
                 | TypeMapping::WidenRecursiveInference(_)
+                | TypeMapping::WidenGrowingRanges(_)
                 | TypeMapping::BindLegacyTypevars(_)
                 | TypeMapping::FreshenBoundTypeVars { .. }
                 | TypeMapping::BindSelf(..)
@@ -14300,6 +14350,9 @@ pub enum TypeMapping<'a, 'db> {
     ApplyRecursiveSubstitution(RecursiveMapping<'a, 'db>),
     /// Bound the nesting of eagerly stored types during recursive inference.
     WidenRecursiveInference(cycle_widen::CycleWidening<'a, 'db>),
+    /// basedpython: widen the ranges a fixed-point iteration is growing. see
+    /// `int_range::RangeWidening`
+    WidenGrowingRanges(int_range::RangeWidening<'a>),
     /// Replaces any literal types with their corresponding promoted type form (e.g. `Literal["string"]`
     /// to `str`, or `def _() -> int` to `Callable[[], int]`).
     Promote(PromotionMode, PromotionKind),
@@ -14456,6 +14509,7 @@ impl<'db> TypeMapping<'_, 'db> {
             TypeMapping::Promote(..)
             | TypeMapping::ApplyRecursiveSubstitution(_)
             | TypeMapping::WidenRecursiveInference(_)
+            | TypeMapping::WidenGrowingRanges(_)
             | TypeMapping::BindLegacyTypevars(_)
             | TypeMapping::Materialize(_)
             | TypeMapping::ReplaceParameterDefaults
@@ -14522,6 +14576,9 @@ impl<'db> TypeMapping<'_, 'db> {
                 TypeMapping::ApplySpecialization(hint)
             }
             TypeMapping::Promote(mode, kind) => TypeMapping::Promote(mode.flip(), *kind),
+            TypeMapping::WidenGrowingRanges(widening) => {
+                TypeMapping::WidenGrowingRanges(widening.flipped())
+            }
             TypeMapping::ApplyRecursiveSubstitution(_)
             | TypeMapping::WidenRecursiveInference(_)
             | TypeMapping::BindLegacyTypevars(_)

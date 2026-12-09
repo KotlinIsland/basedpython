@@ -565,8 +565,8 @@ reveal_type(x)  # revealed: Literal[1, 3]
 ## Global `+=` widening works like it does in loops
 
 Using `+=` in a loop usually triggers fixpoint analysis, where after the list of `Literal` values
-reaches an upper limit we widen the type to `int`. The same applies to `global` augmented
-assignments, since the inner function body could run any number of times:
+reaches an upper limit we widen the type to a range whose growing end is open. The same applies to
+`global` augmented assignments, since the inner function body could run any number of times:
 
 ```py
 x = 1
@@ -575,7 +575,7 @@ def f():
     global x
     x += 1
 
-reveal_type(x)  # revealed: int
+reveal_type(x)  # revealed: Range[1, None]
 ```
 
 ## Nested `global` bindings are visible in intervening scopes

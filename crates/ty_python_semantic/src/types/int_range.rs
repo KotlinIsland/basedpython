@@ -17,9 +17,14 @@
 //! `Never`, a range of one value is that int literal, and anything else is a range of at least
 //! two values
 
-use crate::Db;
+use std::cell::RefCell;
+
+use crate::types::visitor::any_over_type;
 use crate::types::{LiteralValueType, LiteralValueTypeKind, Type};
+use crate::{Db, ProgramEnvironment};
+use ruff_python_ast as ast;
 use smallvec::SmallVec;
+use ty_python_core::Truthiness;
 
 /// a range of at least two exact `int`s, built only through [`IntInterval::to_type`]
 #[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
@@ -46,7 +51,7 @@ impl<'db> IntRangeType<'db> {
 
 /// a non-empty set of consecutive exact `int`s, with inclusive ends. an end that is `None` is
 /// open, and holds every int past it, including those no `i64` can name
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize)]
 pub(crate) struct IntInterval {
     lower: Option<i64>,
     upper: Option<i64>,
@@ -241,6 +246,279 @@ impl IntInterval {
             lower: end(lower),
             upper: end(upper),
         }
+    }
+
+    /// the values an arithmetic operand stands for: an int literal, a bool literal as its value
+    /// (as the int literal folds take it), or a range
+    pub(crate) fn of_operand(db: &dyn Db, literal: LiteralValueType<'_>) -> Option<Self> {
+        match literal.kind() {
+            LiteralValueTypeKind::Bool(value) => Some(Self::single(i64::from(value))),
+            _ => Self::of_literal(db, literal),
+        }
+    }
+
+    fn lower_end(self) -> End {
+        self.lower.map_or(End::NegInf, End::finite)
+    }
+
+    fn upper_end(self) -> End {
+        self.upper.map_or(End::PosInf, End::finite)
+    }
+
+    /// the interval between two ends computed by arithmetic. an end past what `i64` can bound on
+    /// its own side is open, which holds the true value; an end past `i64` on the other side
+    /// (a lower end above `i64::MAX`) is moved back to the nearest `i64`, which still holds it
+    fn from_ends(lower: End, upper: End) -> Self {
+        let lower = match lower {
+            End::NegInf => None,
+            End::Finite(value) => i64::try_from(value)
+                .ok()
+                .or_else(|| (value > 0).then_some(i64::MAX)),
+            End::PosInf => Some(i64::MAX),
+        };
+        let upper = match upper {
+            End::PosInf => None,
+            End::Finite(value) => i64::try_from(value)
+                .ok()
+                .or_else(|| (value < 0).then_some(i64::MIN)),
+            End::NegInf => Some(i64::MIN),
+        };
+        Self { lower, upper }
+    }
+
+    /// the smallest interval holding each of `ends`
+    fn spanning(ends: [End; 4]) -> Self {
+        let lower = ends.iter().copied().min().unwrap_or(End::NegInf);
+        let upper = ends.iter().copied().max().unwrap_or(End::PosInf);
+        Self::from_ends(lower, upper)
+    }
+
+    fn holds_zero(self) -> bool {
+        self.contains_value(0)
+    }
+
+    /// the values `left op right` can have, for every value of each operand
+    pub(crate) fn binary_op(self, op: ast::Operator, other: Self) -> IntervalArithmetic {
+        let (lower, upper) = (self.lower_end(), self.upper_end());
+        let (other_lower, other_upper) = (other.lower_end(), other.upper_end());
+        let interval = match op {
+            ast::Operator::Add => Self::from_ends(
+                End::lower_sum(lower, other_lower),
+                End::upper_sum(upper, other_upper),
+            ),
+            ast::Operator::Sub => Self::from_ends(
+                End::lower_sum(lower, other_upper.negated()),
+                End::upper_sum(upper, other_lower.negated()),
+            ),
+            ast::Operator::Mult => Self::spanning([
+                lower.times(other_lower),
+                lower.times(other_upper),
+                upper.times(other_lower),
+                upper.times(other_upper),
+            ]),
+            ast::Operator::FloorDiv | ast::Operator::Mod if other.holds_zero() => {
+                return IntervalArithmetic::AnyInt;
+            }
+            ast::Operator::FloorDiv => {
+                let corners = [
+                    lower.floor_div(other_lower),
+                    lower.floor_div(other_upper),
+                    upper.floor_div(other_lower),
+                    upper.floor_div(other_upper),
+                ];
+                let [Some(a), Some(b), Some(c), Some(d)] = corners else {
+                    return IntervalArithmetic::AnyInt;
+                };
+                Self::spanning([a, b, c, d])
+            }
+            ast::Operator::Mod => self.modulo(other),
+            ast::Operator::Div
+            | ast::Operator::Pow
+            | ast::Operator::MatMult
+            | ast::Operator::LShift
+            | ast::Operator::RShift
+            | ast::Operator::BitOr
+            | ast::Operator::BitXor
+            | ast::Operator::BitAnd
+            | ast::Operator::Coalesce
+            | ast::Operator::Result => return IntervalArithmetic::NotFolded,
+        };
+        IntervalArithmetic::Interval(interval)
+    }
+
+    /// `self % other`, for an `other` that excludes 0. python's result has the divisor's sign and
+    /// is smaller than it in magnitude, and a dividend inside one period of a one-value divisor
+    /// keeps its shape, shifted
+    fn modulo(self, other: Self) -> Self {
+        if other.is_single()
+            && let Some(divisor) = other.lower
+            && let (Some(lower), Some(upper)) = (self.lower, self.upper)
+        {
+            let divisor = i128::from(divisor);
+            let (lower, upper) = (i128::from(lower), i128::from(upper));
+            if let Some(period) = floor_div(lower, divisor)
+                && floor_div(upper, divisor) == Some(period)
+            {
+                let shift = period * divisor;
+                return Self::from_ends(End::Finite(lower - shift), End::Finite(upper - shift));
+            }
+        }
+        if wide_lower(other.lower) > 0 {
+            Self::from_ends(End::Finite(0), other.upper_end().plus(-1))
+        } else {
+            Self::from_ends(other.lower_end().plus(1), End::Finite(0))
+        }
+    }
+
+    /// the values `op self` can have, or `None` for an operator that is not folded
+    pub(crate) fn unary_op(self, op: ast::UnaryOp) -> Option<Self> {
+        let (lower, upper) = (self.lower_end(), self.upper_end());
+        match op {
+            ast::UnaryOp::UAdd => Some(self),
+            ast::UnaryOp::USub => Some(Self::from_ends(upper.negated(), lower.negated())),
+            ast::UnaryOp::Invert => Some(Self::from_ends(
+                upper.negated().plus(-1),
+                lower.negated().plus(-1),
+            )),
+            ast::UnaryOp::Not
+            | ast::UnaryOp::Optional
+            | ast::UnaryOp::Propagate
+            | ast::UnaryOp::Force => None,
+        }
+    }
+
+    /// whether `self op other` holds for every pair of values (`AlwaysTrue`), for none
+    /// (`AlwaysFalse`), or for some. `None` for an operator that is not a rich comparison
+    pub(crate) fn compare(self, op: ast::CmpOp, other: Self) -> Option<Truthiness> {
+        let (lower, upper) = (wide_lower(self.lower), wide_upper(self.upper));
+        let (other_lower, other_upper) = (wide_lower(other.lower), wide_upper(other.upper));
+        let (always, never) = match op {
+            ast::CmpOp::Lt => (upper < other_lower, lower >= other_upper),
+            ast::CmpOp::LtE => (upper <= other_lower, lower > other_upper),
+            ast::CmpOp::Gt => (lower > other_upper, upper <= other_lower),
+            ast::CmpOp::GtE => (lower >= other_upper, upper < other_lower),
+            ast::CmpOp::Eq => (self.is_single() && self == other, !self.overlaps(other)),
+            ast::CmpOp::NotEq => (!self.overlaps(other), self.is_single() && self == other),
+            ast::CmpOp::Is | ast::CmpOp::IsNot | ast::CmpOp::In | ast::CmpOp::NotIn => {
+                return None;
+            }
+        };
+        Some(if always {
+            Truthiness::AlwaysTrue
+        } else if never {
+            Truthiness::AlwaysFalse
+        } else {
+            Truthiness::Ambiguous
+        })
+    }
+}
+
+/// what an arithmetic operation on intervals gives
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IntervalArithmetic {
+    /// every value the operation can give
+    Interval(IntInterval),
+    /// any int: the divisor may be 0, which raises, so no value bounds what a successful
+    /// division gives
+    AnyInt,
+    /// the operation is not folded on intervals
+    NotFolded,
+}
+
+/// an end of an interval in arithmetic: a value, or past every value on one side. the values come
+/// from `i64` ends, so a sum, product or quotient of two of them fits in `i128`
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    NegInf,
+    Finite(i128),
+    PosInf,
+}
+
+impl End {
+    fn finite(value: i64) -> Self {
+        Self::Finite(i128::from(value))
+    }
+
+    fn signum(self) -> i128 {
+        match self {
+            End::NegInf => -1,
+            End::Finite(value) => value.signum(),
+            End::PosInf => 1,
+        }
+    }
+
+    fn infinite(signum: i128) -> Self {
+        if signum < 0 { End::NegInf } else { End::PosInf }
+    }
+
+    fn negated(self) -> Self {
+        match self {
+            End::NegInf => End::PosInf,
+            End::Finite(value) => End::Finite(-value),
+            End::PosInf => End::NegInf,
+        }
+    }
+
+    fn plus(self, value: i128) -> Self {
+        match self {
+            End::Finite(end) => End::Finite(end + value),
+            infinite => infinite,
+        }
+    }
+
+    /// the sum of two lower ends, neither of which is `PosInf`
+    fn lower_sum(self, other: Self) -> Self {
+        match (self, other) {
+            (End::Finite(left), End::Finite(right)) => End::Finite(left + right),
+            _ => End::NegInf,
+        }
+    }
+
+    /// the sum of two upper ends, neither of which is `NegInf`
+    fn upper_sum(self, other: Self) -> Self {
+        match (self, other) {
+            (End::Finite(left), End::Finite(right)) => End::Finite(left + right),
+            _ => End::PosInf,
+        }
+    }
+
+    /// the product, where `0 × ±∞` is 0
+    fn times(self, other: Self) -> Self {
+        match (self, other) {
+            (End::Finite(left), End::Finite(right)) => End::Finite(left * right),
+            (End::Finite(0), _) | (_, End::Finite(0)) => End::Finite(0),
+            _ => End::infinite(self.signum() * other.signum()),
+        }
+    }
+
+    /// python's floor division by a divisor that is not 0, extended to the ends.
+    ///
+    /// a finite dividend over an infinite divisor is the limit, 0 or -1 by the signs. an infinite
+    /// dividend is infinite with the sign of the quotient, whatever the divisor: only the corner
+    /// with the finite divisor end nearest 0 decides that end of the result, and the corners with
+    /// both ends infinite never bound the result more tightly than it
+    ///
+    /// `None` for a divisor of 0
+    fn floor_div(self, divisor: Self) -> Option<Self> {
+        Some(match (self, divisor) {
+            (_, End::Finite(0)) => return None,
+            (End::Finite(dividend), End::Finite(divisor)) => {
+                End::Finite(floor_div(dividend, divisor)?)
+            }
+            (End::Finite(dividend), End::PosInf) => End::Finite(if dividend >= 0 { 0 } else { -1 }),
+            (End::Finite(dividend), End::NegInf) => End::Finite(if dividend > 0 { -1 } else { 0 }),
+            (infinite, divisor) => End::infinite(infinite.signum() * divisor.signum()),
+        })
+    }
+}
+
+/// python's `//` on two values, or `None` for a divisor of 0
+fn floor_div(dividend: i128, divisor: i128) -> Option<i128> {
+    let quotient = dividend.checked_div(divisor)?;
+    if dividend % divisor != 0 && (dividend < 0) != (divisor < 0) {
+        Some(quotient - 1)
+    } else {
+        Some(quotient)
     }
 }
 
@@ -569,6 +847,177 @@ pub(crate) fn merged_int_members<'db>(
     Some(placed.into_iter().map(|(_, ty)| ty).collect())
 }
 
+/// basedpython: the int literals and ranges anywhere in a fixed-point iteration's previous type,
+/// which say which ends of the ranges in the next type are stable. any other closed end is
+/// growing
+///
+/// a range end is stable when a range of the previous type has that end on that side. an int
+/// literal of the previous type counts as a range of one value, but only for a range that holds no
+/// range of the previous type, as one formed out of literals at the union limit does:
+///
+/// ```python
+/// i = 0
+/// while cond():
+///     i += 1
+/// ```
+///
+/// gives `Literal[0, 1, 2, 3, 4]`, then the range `Range[0, 6]`, whose lower end is the literal 0
+/// and stays. a literal is never widened, so a loop can put a new one just past a range in every
+/// round, and a range that takes it in on the next round would have its end kept by a literal that
+/// was itself new: `Range[None, 8] | Literal[9]` becomes `Range[None, 10] | Literal[11]`, then
+/// `Range[None, 12] | Literal[13]`, and the rounds never settle. a range that holds a range of the
+/// previous round has grown out of it, so only the ends of the previous round's ranges keep its
+/// ends, and every closed end left is one of those
+#[derive(Clone, Debug, Default, PartialEq, Eq, get_size2::GetSize)]
+pub(crate) struct StableEnds {
+    /// the ranges of the previous type, each holding at least two values, without repeats
+    ranges: Box<[IntInterval]>,
+    /// the lower ends of `ranges`, sorted and without repeats
+    range_lowers: Box<[i64]>,
+    /// the upper ends of `ranges`, sorted and without repeats
+    range_uppers: Box<[i64]>,
+    /// the values of the int literals of the previous type, sorted and without repeats
+    literals: Box<[i64]>,
+}
+
+impl StableEnds {
+    pub(crate) fn of<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        previous: Type<'db>,
+    ) -> Self {
+        let found = RefCell::new((Vec::new(), Vec::new()));
+        any_over_type(db, env, previous, false, |ty| {
+            if let Some(interval) = IntInterval::of_type(db, ty) {
+                let (ranges, literals) = &mut *found.borrow_mut();
+                match interval.lower.filter(|_| interval.is_single()) {
+                    Some(value) => literals.push(value),
+                    None => ranges.push(interval),
+                }
+            }
+            false
+        });
+        let (mut ranges, mut literals) = found.into_inner();
+        ranges.sort_unstable_by_key(|range| (range.lower, range.upper));
+        ranges.dedup();
+        literals.sort_unstable();
+        literals.dedup();
+        let mut range_lowers: Vec<i64> = ranges.iter().filter_map(|range| range.lower).collect();
+        let mut range_uppers: Vec<i64> = ranges.iter().filter_map(|range| range.upper).collect();
+        for ends in [&mut range_lowers, &mut range_uppers] {
+            ends.sort_unstable();
+            ends.dedup();
+        }
+        Self {
+            ranges: ranges.into_boxed_slice(),
+            range_lowers: range_lowers.into_boxed_slice(),
+            range_uppers: range_uppers.into_boxed_slice(),
+            literals: literals.into_boxed_slice(),
+        }
+    }
+
+    /// whether each end of `interval`, lower then upper, is stable. an open end is
+    fn stability(&self, interval: IntInterval) -> (bool, bool) {
+        let grew_out_of_a_range = self.ranges.iter().any(|range| interval.contains(*range));
+        let stable = |end: Option<i64>, range_ends: &[i64]| {
+            end.is_none_or(|end| {
+                range_ends.binary_search(&end).is_ok()
+                    || (!grew_out_of_a_range && self.literals.binary_search(&end).is_ok())
+            })
+        };
+        (
+            stable(interval.lower, &self.range_lowers),
+            stable(interval.upper, &self.range_uppers),
+        )
+    }
+
+    fn is_growing_range(&self, db: &dyn Db, ty: Type<'_>) -> bool {
+        IntInterval::of_type(db, ty)
+            .is_some_and(|interval| self.stability(interval) != (true, true))
+    }
+
+    /// whether a range with a growing end sits anywhere in `ty`
+    pub(crate) fn holds_growing_range<'db>(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> bool {
+        any_over_type(db, env, ty, false, |ty| self.is_growing_range(db, ty))
+    }
+}
+
+/// basedpython: the loop widening of the ranges in a fixed-point iteration's type, given the ends
+/// that are stable. each growing range is made larger where it sits so that the whole type grows:
+/// in a covariant position its growing ends open, in a contravariant one (under a negation, in a
+/// callable's parameter) it is replaced by `Never`. [`TypeMapping::flip`] swaps the two, so the
+/// position composes along the path from the root. an invariant type argument holding a growing
+/// range is replaced by the widened `Unknown` (see `Specialization::apply_type_mapping_impl`)
+///
+/// [`TypeMapping::flip`]: crate::types::TypeMapping
+#[derive(Copy, Clone, Debug, PartialEq, Eq, get_size2::GetSize)]
+pub struct RangeWidening<'a> {
+    stable: &'a StableEnds,
+    contravariant: bool,
+}
+
+impl<'a> RangeWidening<'a> {
+    pub(crate) fn new(stable: &'a StableEnds) -> Self {
+        Self {
+            stable,
+            contravariant: false,
+        }
+    }
+
+    pub(crate) fn flipped(self) -> Self {
+        Self {
+            contravariant: !self.contravariant,
+            ..self
+        }
+    }
+
+    pub(crate) const fn is_contravariant(self) -> bool {
+        self.contravariant
+    }
+
+    pub(crate) fn holds_growing_range<'db>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> bool {
+        self.stable.holds_growing_range(db, env, ty)
+    }
+
+    /// `literal`, widened when it is a range with a growing end
+    pub(crate) fn widen_literal<'db>(
+        self,
+        db: &'db dyn Db,
+        literal: LiteralValueType<'db>,
+    ) -> Type<'db> {
+        let LiteralValueTypeKind::IntRange(range) = literal.kind() else {
+            return Type::LiteralValue(literal);
+        };
+        let interval = range.interval(db);
+        let (lower_stable, upper_stable) = self.stable.stability(interval);
+        if lower_stable && upper_stable {
+            return Type::LiteralValue(literal);
+        }
+        if self.contravariant {
+            return Type::Never;
+        }
+        let opened = IntInterval {
+            lower: interval.lower.filter(|_| lower_stable),
+            upper: interval.upper.filter(|_| upper_stable),
+        };
+        Type::LiteralValue(
+            opened
+                .to_literal(db, literal.is_promotable())
+                .with_recursively_defined(literal.recursively_defined()),
+        )
+    }
+}
+
 fn clamp_to_i64(value: i128) -> i64 {
     i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
@@ -587,10 +1036,12 @@ fn narrow_end(end: i128) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IntInterval, IntSet, IntervalSet};
+    use super::{IntInterval, IntSet, IntervalArithmetic, IntervalSet};
     use crate::db::tests::setup_db;
-    use crate::types::{KnownClass, UnionType};
+    use crate::types::signatures::{Parameter, Parameters, Signature};
+    use crate::types::{IntersectionBuilder, KnownClass, Type, UnionType};
     use itertools::Itertools;
+    use ruff_python_ast as ast;
 
     fn interval(lower: Option<i64>, upper: Option<i64>) -> IntInterval {
         IntInterval::new(lower, upper).expect("a non-empty interval")
@@ -858,6 +1309,233 @@ mod tests {
             ]
         );
         assert_eq!(set.member_count(), 2);
+    }
+
+    #[test]
+    fn arithmetic_on_open_ends() {
+        let positive = interval(Some(1), None);
+        let negative = interval(None, Some(-1));
+        let dividend = interval(Some(-3), Some(9));
+        let folded = |left: IntInterval, op, right: IntInterval| match left.binary_op(op, right) {
+            IntervalArithmetic::Interval(interval) => Some(interval),
+            IntervalArithmetic::AnyInt | IntervalArithmetic::NotFolded => None,
+        };
+        // a finite dividend over an open divisor end is 0 or -1
+        assert_eq!(
+            folded(dividend, ast::Operator::FloorDiv, positive),
+            Some(interval(Some(-3), Some(9)))
+        );
+        assert_eq!(
+            folded(dividend, ast::Operator::FloorDiv, negative),
+            Some(interval(Some(-9), Some(3)))
+        );
+        // an open dividend end stays open with the sign of the quotient
+        assert_eq!(
+            folded(positive, ast::Operator::FloorDiv, negative),
+            Some(interval(None, Some(-1)))
+        );
+        assert_eq!(
+            folded(negative, ast::Operator::Mult, negative),
+            Some(interval(Some(1), None))
+        );
+        assert_eq!(
+            folded(positive, ast::Operator::Mult, IntInterval::single(0)),
+            Some(IntInterval::single(0))
+        );
+        assert_eq!(
+            dividend.binary_op(ast::Operator::Mod, interval(Some(-1), Some(1))),
+            IntervalArithmetic::AnyInt
+        );
+        assert_eq!(
+            dividend.binary_op(ast::Operator::Pow, positive),
+            IntervalArithmetic::NotFolded
+        );
+    }
+
+    /// python's result of an operator on two values, or `None` where it raises
+    type PythonOperation = fn(i64, i64) -> Option<i64>;
+
+    /// python's `//`, or `None` for a divisor of 0
+    fn python_floor_div(dividend: i64, divisor: i64) -> Option<i64> {
+        (divisor != 0).then(|| {
+            dividend.div_euclid(divisor)
+                - i64::from(dividend.rem_euclid(divisor) != 0 && divisor < 0)
+        })
+    }
+
+    /// python's `%`, or `None` for a divisor of 0
+    fn python_modulo(dividend: i64, divisor: i64) -> Option<i64> {
+        python_floor_div(dividend, divisor).map(|quotient| dividend - divisor * quotient)
+    }
+
+    /// every closed interval between -4 and 4 holds every value of the operation on its values,
+    /// and for every operator but `%` it is the smallest interval that does
+    #[test]
+    fn arithmetic_matches_python_on_every_pair() {
+        assert_eq!(python_floor_div(-7, 2), Some(-4));
+        assert_eq!(python_floor_div(7, -2), Some(-4));
+        assert_eq!(python_modulo(-7, 2), Some(1));
+        assert_eq!(python_modulo(7, -2), Some(-1));
+
+        let operators: [(ast::Operator, PythonOperation); 5] = [
+            (ast::Operator::Add, |left, right| Some(left + right)),
+            (ast::Operator::Sub, |left, right| Some(left - right)),
+            (ast::Operator::Mult, |left, right| Some(left * right)),
+            (ast::Operator::FloorDiv, python_floor_div),
+            (ast::Operator::Mod, python_modulo),
+        ];
+        let intervals: Vec<IntInterval> = (-4..=4)
+            .flat_map(|lower| (lower..=4).map(move |upper| interval(Some(lower), Some(upper))))
+            .collect();
+        for &left in &intervals {
+            for &right in &intervals {
+                for (op, apply) in operators {
+                    let values: Vec<i64> = (left.lower.unwrap_or(0)..=left.upper.unwrap_or(0))
+                        .cartesian_product(right.lower.unwrap_or(0)..=right.upper.unwrap_or(0))
+                        .filter_map(|(left, right)| apply(left, right))
+                        .collect();
+                    let folded = left.binary_op(op, right);
+                    if right.contains_value(0)
+                        && matches!(op, ast::Operator::FloorDiv | ast::Operator::Mod)
+                    {
+                        assert_eq!(folded, IntervalArithmetic::AnyInt);
+                        continue;
+                    }
+                    let IntervalArithmetic::Interval(result) = folded else {
+                        panic!("{left:?} {op:?} {right:?} is not folded");
+                    };
+                    for value in &values {
+                        assert!(
+                            result.contains_value(*value),
+                            "{left:?} {op:?} {right:?} gives {value}, outside {result:?}"
+                        );
+                    }
+                    if op != ast::Operator::Mod {
+                        let smallest =
+                            interval(values.iter().copied().min(), values.iter().copied().max());
+                        assert_eq!(result, smallest, "{left:?} {op:?} {right:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn widening_opens_growing_ends_in_covariant_positions() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let range = |lower, upper| interval(lower, upper).to_type(&db, true);
+        let previous = UnionType::from_elements(&db, &env, (0..5).map(Type::int_literal));
+        let tuple = |element| Type::heterogeneous_tuple(&db, &env, [element]);
+
+        assert_eq!(
+            range(Some(0), Some(5)).widen_growing_ranges(&db, &env, previous),
+            range(Some(0), None)
+        );
+        assert_eq!(
+            range(Some(-1), Some(4)).widen_growing_ranges(&db, &env, previous),
+            range(None, Some(4))
+        );
+        // ends that were ends of a literal before stay put
+        assert_eq!(
+            range(Some(0), Some(4)).widen_growing_ranges(&db, &env, previous),
+            range(Some(0), Some(4))
+        );
+        assert_eq!(
+            tuple(range(Some(0), Some(5))).widen_growing_ranges(&db, &env, tuple(previous)),
+            tuple(range(Some(0), None))
+        );
+    }
+
+    #[test]
+    fn widening_keeps_the_ends_of_a_grown_range_only_where_a_range_had_them() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let range = |lower, upper| interval(lower, upper).to_type(&db, true);
+        let union = |left, right| UnionType::from_elements(&db, &env, [left, right]);
+
+        // `Range[None, 8] | Literal[9]` grows into `Range[None, 10]`, whose upper end is only the
+        // end of the literal it took in
+        assert_eq!(
+            range(None, Some(9)).widen_growing_ranges(
+                &db,
+                &env,
+                union(range(None, Some(7)), Type::int_literal(9))
+            ),
+            range(None, None)
+        );
+        // the lower end is an end of the range it grew out of, and stays
+        assert_eq!(
+            range(Some(0), Some(9)).widen_growing_ranges(
+                &db,
+                &env,
+                union(range(Some(0), Some(4)), Type::int_literal(9))
+            ),
+            range(Some(0), None)
+        );
+    }
+
+    #[test]
+    fn widening_gives_up_a_growing_range_in_a_contravariant_position() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let int = KnownClass::Int.to_instance(&db, &env);
+        let without = |upper| {
+            IntersectionBuilder::new(&db, &env)
+                .add_positive(int)
+                .add_negative(interval(Some(0), Some(upper)).to_type(&db, true))
+                .build()
+        };
+        assert_eq!(without(5).widen_growing_ranges(&db, &env, without(4)), int);
+        assert_eq!(
+            without(4).widen_growing_ranges(&db, &env, without(4)),
+            without(4)
+        );
+
+        // a negation inside a callable's parameter is a covariant position again
+        let callable = |parameter| {
+            Type::single_callable(
+                &db,
+                Signature::new(
+                    Parameters::standard([
+                        Parameter::positional_only(None).with_annotated_type(parameter)
+                    ]),
+                    Type::none(&db, &env),
+                ),
+            )
+        };
+        let widened = callable(
+            IntersectionBuilder::new(&db, &env)
+                .add_positive(int)
+                .add_negative(interval(Some(0), None).to_type(&db, true))
+                .build(),
+        );
+        assert_eq!(
+            callable(without(5)).widen_growing_ranges(&db, &env, callable(without(4))),
+            widened
+        );
+        assert_eq!(
+            callable(interval(Some(0), Some(5)).to_type(&db, true)).widen_growing_ranges(
+                &db,
+                &env,
+                callable(interval(Some(0), Some(4)).to_type(&db, true))
+            ),
+            callable(Type::Never)
+        );
+    }
+
+    #[test]
+    fn widening_gives_up_an_invariant_argument_holding_a_growing_range() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let list = |element| KnownClass::List.to_specialized_instance(&db, &env, vec![element]);
+        let range = |upper| interval(Some(0), Some(upper)).to_type(&db, true);
+        let widened = list(range(5)).widen_growing_ranges(&db, &env, list(range(4)));
+        assert_eq!(widened.display(&db, &env).to_string(), "list[Unknown]");
+        assert_eq!(
+            list(range(4)).widen_growing_ranges(&db, &env, list(range(4))),
+            list(range(4))
+        );
     }
 
     #[test]

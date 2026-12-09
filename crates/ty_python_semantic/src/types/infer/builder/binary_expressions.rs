@@ -13,6 +13,7 @@ use crate::types::diagnostic::{
 };
 use crate::types::function::OverloadLiteral;
 use crate::types::inferred_signature::gradual_hole;
+use crate::types::int_range::{IntInterval, IntervalArithmetic};
 use crate::types::set_theoretic::{KnownUnion, RecursivelyDefined};
 use crate::types::tuple::{Tuple, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::typevar::TypeVarConstraints;
@@ -1265,6 +1266,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     literal.kind(),
                     LiteralValueTypeKind::Bool(_)
                         | LiteralValueTypeKind::Int(_)
+                        | LiteralValueTypeKind::IntRange(_)
                         | LiteralValueTypeKind::Float(_)
                 ) => {}
             Type::NominalInstance(instance)
@@ -1540,6 +1542,10 @@ pub(crate) fn literal_unary_op<'db>(
         (ast::UnaryOp::Invert, LiteralValueTypeKind::Bool(value)) => {
             Some(Type::int_literal(!i64::from(value)))
         }
+        (op, LiteralValueTypeKind::IntRange(range)) => range
+            .interval(db)
+            .unary_op(op)
+            .map(|interval| interval.to_type(db, true)),
         _ => None,
     }
 }
@@ -1589,7 +1595,46 @@ pub(crate) fn literal_binary_op<'db>(
     let (Type::LiteralValue(left), Type::LiteralValue(right)) = (left_ty, right_ty) else {
         return None;
     };
+    let mut dunder_fallback = || {
+        let result = Type::try_call_bin_op_result(db, env, left_ty, op, right_ty)?;
+        state
+            .deprecated_functions
+            .extend(&result.deprecated_functions);
+        Some(result.return_type)
+    };
     match (left.kind(), right.kind(), op) {
+        // basedpython: an operation on a range folds on the interval's ends, with an int or bool
+        // literal standing for its one value
+        (
+            LiteralValueTypeKind::IntRange(_),
+            LiteralValueTypeKind::IntRange(_)
+            | LiteralValueTypeKind::Int(_)
+            | LiteralValueTypeKind::Bool(_),
+            _,
+        )
+        | (
+            LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::Bool(_),
+            LiteralValueTypeKind::IntRange(_),
+            _,
+        ) => {
+            let (Some(left), Some(right)) = (
+                IntInterval::of_operand(db, left),
+                IntInterval::of_operand(db, right),
+            ) else {
+                return dunder_fallback();
+            };
+            match left.binary_op(op, right) {
+                IntervalArithmetic::Interval(interval) => Some(interval.to_type(db, true)),
+                IntervalArithmetic::AnyInt => Some(KnownClass::Int.to_instance(db, env)),
+                IntervalArithmetic::NotFolded => dunder_fallback(),
+            }
+        }
+
+        // a range with any other literal goes through the `int` fallback
+        (LiteralValueTypeKind::IntRange(_), _, _) | (_, LiteralValueTypeKind::IntRange(_), _) => {
+            dunder_fallback()
+        }
+
         (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(m), ast::Operator::Add) => Some(
             n.as_i64()
                 .checked_add(m.as_i64())
@@ -1888,13 +1933,7 @@ pub(crate) fn literal_binary_op<'db>(
                 Some(LiteralArithOutcome::Raises(union)) => {
                     Some(folding.raises(|| union.to_type(db, env)))
                 }
-                Some(LiteralArithOutcome::Unsupported) | None => {
-                    let result = Type::try_call_bin_op_result(db, env, left_ty, op, right_ty)?;
-                    state
-                        .deprecated_functions
-                        .extend(&result.deprecated_functions);
-                    Some(result.return_type)
-                }
+                Some(LiteralArithOutcome::Unsupported) | None => dunder_fallback(),
             }
         }
     }

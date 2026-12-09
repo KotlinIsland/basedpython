@@ -586,8 +586,8 @@ def foo():
 ## Nonlocal `+=` widening works like it does in loops
 
 Using `+=` in a loop usually triggers fixpoint analysis, where after the list of `Literal` values
-reaches an upper limit we widen the type to `int`. The same applies to `nonlocal` augmented
-assignments, since the inner function body could run any number of times:
+reaches an upper limit we widen the type to a range whose growing end is open. The same applies to
+`nonlocal` augmented assignments, since the inner function body could run any number of times:
 
 ```py
 def f():
@@ -595,7 +595,7 @@ def f():
     def g():
         nonlocal x
         x += 1
-    reveal_type(x)  # revealed: int
+    reveal_type(x)  # revealed: Range[1, None]
 ```
 
 ## Nested `nonlocal` bindings are visible in intervening scopes

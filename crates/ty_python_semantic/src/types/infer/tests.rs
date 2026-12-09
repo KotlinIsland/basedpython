@@ -1801,7 +1801,10 @@ fn editing_synthetic_bindings_updates_importers() -> anyhow::Result<()> {
     let main = system_path_to_file(&db, "/src/main.py")?;
     for (source, expected) in [
         ("value = 1", "Literal[1]"),
-        ("value = 1\nfor i in [1, 2]:\n    value += i", "int"),
+        (
+            "value = 1\nfor i in [1, 2]:\n    value += i",
+            "Range[2, None]",
+        ),
         ("value = 1", "Literal[1]"),
         (
             "value = 1\ndef update():\n    global value\n    value = 2",

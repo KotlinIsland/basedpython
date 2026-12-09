@@ -598,7 +598,7 @@ def test2(val: tuple[str, None] | list[int | float]):
 ## Repeated indexing with a union of indices
 
 An index can select either zero or the value from the previous iteration. Repeatedly adding one can
-produce arbitrarily large integers, so the result has type `int`.
+produce arbitrarily large integers, so the result is every int from zero up.
 
 ```py
 from typing import Literal
@@ -607,7 +607,7 @@ def count(n: int, index: Literal[0, 1]):
     value = 0
     for _ in range(n):
         value = (0, value)[index] + 1
-    reveal_type(value)  # revealed: int
+    reveal_type(value)  # revealed: Range[0, None]
 ```
 
 ## Union subscript access with non-indexable type

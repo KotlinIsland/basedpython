@@ -925,8 +925,8 @@ def fibonacci(n: int):
         return 1
     return fibonacci(n - 1) + fibonacci(n - 2)
 
-reveal_type(fibonacci)  # revealed: def fibonacci(n: int) -> int
-reveal_type(fibonacci(5))  # revealed: int
+reveal_type(fibonacci)  # revealed: def fibonacci(n: int) -> Range[0, None]
+reveal_type(fibonacci(5))  # revealed: Range[0, None]
 ```
 
 In some cases, fixed-point iteration might be able to determine a precise return type:

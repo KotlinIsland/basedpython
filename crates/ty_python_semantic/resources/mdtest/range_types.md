@@ -568,6 +568,292 @@ def f(x: Range[0, 10]):
         reveal_type(x)  # revealed: Literal[0]
 ```
 
+## Arithmetic
+
+An operation with a range operand folds on the ends of the interval, where the other operand is an
+int literal, a bool literal (as its value) or a range. The result holds every value the operation
+can give.
+
+### Addition and subtraction
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], b: Range[-5, 5]):
+    reveal_type(a + 1)  # revealed: Range[1, 11]
+    reveal_type(1 + a)  # revealed: Range[1, 11]
+    reveal_type(a + b)  # revealed: Range[-5, 14]
+    reveal_type(a - b)  # revealed: Range[-4, 15]
+    reveal_type(10 - a)  # revealed: Range[1, 11]
+    reveal_type(a - a)  # revealed: Range[-9, 10]
+```
+
+An open end stays open:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, None], b: Range[None, 0]):
+    reveal_type(a + 1)  # revealed: Range[1, None]
+    reveal_type(a - b)  # revealed: Range[1, None]
+    reveal_type(a + b)  # revealed: Range[None, None]
+```
+
+### Multiplication
+
+The result spans the smallest and largest of the products of the ends:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[-2, 3], b: Range[3, 5]):
+    reveal_type(a * b)  # revealed: Range[-8, 9]
+    reveal_type(b * 2)  # revealed: Range[6, 9]
+    reveal_type(b * -1)  # revealed: Range[-4, -2]
+    reveal_type(a * 0)  # revealed: Literal[0]
+```
+
+Zero times an open end is zero:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, None], b: Range[None, 0]):
+    reveal_type(a * 2)  # revealed: Range[0, None]
+    reveal_type(a * b)  # revealed: Range[None, 1]
+    reveal_type(b * b)  # revealed: Range[1, None]
+    reveal_type(a * 0)  # revealed: Literal[0]
+```
+
+### Floor division
+
+Floor division rounds towards negative infinity, as it does on int literals:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], b: Range[2, 4], n: Range[-4, -1]):
+    reveal_type(a // 2)  # revealed: Range[0, 5]
+    reveal_type(a // b)  # revealed: Range[0, 5]
+    reveal_type(a // n)  # revealed: Range[-5, 1]
+    reveal_type(-7 // b)  # revealed: Range[-4, -2]
+```
+
+Dividing by an open end of the divisor gives 0 for a non-negative dividend and -1 for a negative
+one:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[-3, 10], b: Range[1, None], n: Range[None, 0]):
+    reveal_type(a // b)  # revealed: Range[-3, 10]
+    reveal_type(a // n)  # revealed: Range[-9, 4]
+    reveal_type(b // 2)  # revealed: Range[0, None]
+```
+
+A divisor that may be 0 gives `int`, as dividing by 0 raises:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], z: Range[-1, 2]):
+    reveal_type(a // z)  # revealed: int
+    reveal_type(10 // z)  # revealed: int
+    # error: [division-by-zero] "Cannot floor divide object of type `Range[0, 10]` by zero"
+    reveal_type(a // 0)  # revealed: int
+```
+
+### Modulo
+
+The result has the sign of the divisor and is smaller than it in magnitude:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 100], b: Range[3, 6], n: Range[-6, -2], c: Range[1, None]):
+    reveal_type(a % 10)  # revealed: Range[0, 10]
+    reveal_type(a % b)  # revealed: Range[0, 5]
+    reveal_type(a % n)  # revealed: Range[-5, 1]
+    reveal_type(a % -10)  # revealed: Range[-9, 1]
+    reveal_type(a % c)  # revealed: Range[0, None]
+```
+
+A dividend inside one period of a one-value divisor is shifted into the result:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[12, 15], b: Range[-8, -5]):
+    reveal_type(a % 10)  # revealed: Range[2, 5]
+    reveal_type(b % 10)  # revealed: Range[2, 5]
+    reveal_type(a % -10)  # revealed: Range[-8, -5]
+```
+
+A divisor that may be 0 gives `int`:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], z: Range[0, 3]):
+    reveal_type(a % z)  # revealed: int
+```
+
+### Unary operators
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], b: Range[None, 0]):
+    reveal_type(-a)  # revealed: Range[-9, 1]
+    reveal_type(+a)  # revealed: Range[0, 10]
+    reveal_type(~a)  # revealed: Range[-10, 0]
+    reveal_type(-b)  # revealed: Range[1, None]
+```
+
+### Overflow
+
+An end that overflows `i64` opens, since the true value lies past anything `i64` can bound:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 9223372036854775808], b: Range[-9223372036854775808, 0]):
+    reveal_type(a + 1)  # revealed: Range[1, None]
+    reveal_type(a * 2)  # revealed: Range[0, None]
+    reveal_type(b - 1)  # revealed: Range[None, -1]
+    reveal_type(-b)  # revealed: Range[1, None]
+    reveal_type(-a)  # revealed: Range[-9223372036854775807, 1]
+```
+
+### Bool operands
+
+A bool counts as its value:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10]):
+    reveal_type(a + True)  # revealed: Range[1, 11]
+    reveal_type(False + a)  # revealed: Range[0, 10]
+    reveal_type(a * True)  # revealed: Range[0, 10]
+```
+
+### Operations that are not folded
+
+`**`, true division, the bitwise operators and the shifts go through `int`, as does an operation
+with any other literal:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10]):
+    reveal_type(a**2)  # revealed: int
+    reveal_type(a / 2)  # revealed: float
+    reveal_type(a & 1)  # revealed: int
+    reveal_type(a << 1)  # revealed: int
+    reveal_type(a + 1.5)  # revealed: float
+    reveal_type(a * "ab")  # revealed: LiteralString
+```
+
+### In a type expression
+
+A [symbolic type operation](./basedpython_symbolic_type_ops.md) folds a range as a value expression
+does:
+
+```by
+from ty_extensions import Range
+
+def f(a: Range[0, 10] + 1, b: Range[0, 10] * Range[0, 10], c: -Range[0, 10]):
+    reveal_type(a)  # revealed: Range[1, 11]
+    reveal_type(b)  # revealed: Range[0, 82]
+    reveal_type(c)  # revealed: Range[-9, 1]
+```
+
+## Comparisons
+
+A comparison between a range and an int literal, a bool literal or a range is `Literal[True]` when
+every pair of values compares true, `Literal[False]` when none does, and `bool` otherwise.
+
+### Ordering
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], b: Range[10, 20], c: Range[5, 15]):
+    reveal_type(a < 10)  # revealed: Literal[True]
+    reveal_type(a <= 9)  # revealed: Literal[True]
+    reveal_type(a > 9)  # revealed: Literal[False]
+    reveal_type(a >= 0)  # revealed: Literal[True]
+    reveal_type(a < b)  # revealed: Literal[True]
+    reveal_type(b <= a)  # revealed: Literal[False]
+    reveal_type(a < c)  # revealed: bool
+    reveal_type(a > 5)  # revealed: bool
+```
+
+An open end compares past every value:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, None], b: Range[None, 0]):
+    reveal_type(a >= 0)  # revealed: Literal[True]
+    reveal_type(a < 0)  # revealed: Literal[False]
+    reveal_type(b < a)  # revealed: Literal[True]
+    reveal_type(a < 1000)  # revealed: bool
+```
+
+### Equality
+
+A range equals another operand for every pair of values only when both hold the same one value,
+which a range never does, so equality folds to `Literal[False]` or `bool`:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 10], b: Range[5, 15], c: Range[10, 20]):
+    reveal_type(a == 20)  # revealed: Literal[False]
+    reveal_type(a != 20)  # revealed: Literal[True]
+    reveal_type(a == 5)  # revealed: bool
+    reveal_type(a == b)  # revealed: bool
+    reveal_type(a == c)  # revealed: Literal[False]
+    reveal_type(a != c)  # revealed: Literal[True]
+```
+
+### Bool operands
+
+A bool counts as its value:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 5], b: Range[2, 5]):
+    reveal_type(a == True)  # revealed: bool
+    reveal_type(b == True)  # revealed: Literal[False]
+    reveal_type(b > True)  # revealed: Literal[True]
+```
+
+### Other operands
+
+A comparison with any other operand keeps the dispatch of `int`:
+
+```py
+from ty_extensions import Range
+
+def f(a: Range[0, 5], n: int):
+    reveal_type(a < 1.5)  # revealed: bool
+    reveal_type(a < n)  # revealed: bool
+```
+
+### In a type expression
+
+```by
+from ty_extensions import Range
+
+def f(a: Range[0, 10] < 10, b: Range[0, 10] == Range[5, 15]):
+    reveal_type(a)  # revealed: True
+    reveal_type(b)  # revealed: bool
+```
+
 ## Promotion
 
 A range promotes to `int` wherever an int literal does. A range written in an annotation is not
@@ -580,6 +866,17 @@ from ty_extensions import Range
 def f(x: Range[0, 10], y: Literal[5]):
     reveal_type([x])  # revealed: list[Range[0, 10]]
     reveal_type([y])  # revealed: list[Literal[5]]
+```
+
+The result of an operation is promotable, as the result of an operation on int literals is:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(x: Range[0, 10], y: Literal[5]):
+    reveal_type([x + 1])  # revealed: list[int]
+    reveal_type([y + 1])  # revealed: list[int]
 ```
 
 ## Templates
@@ -618,4 +915,169 @@ def f(a: object):
     reveal_type(b)  # revealed: Range[0, 10]
     c = a cast? Range[None, 0]
     reveal_type(c)  # revealed: Range[None, 0] | None
+```
+
+## Loops
+
+A loop that grows an int must still reach a fixed point, and a range can grow without bound as one
+union member, so no limit on the number of members stops it. After the first few rounds of the
+fixed-point iteration, a range end that was not an end of a range in the previous round is growing,
+and opens. An int literal of the previous round counts as a range of one value, but only for a range
+that holds no range of the previous round.
+
+### A counting loop
+
+A counting loop grows literals until the union limit widens them to the range spanning them. Its
+lower end, 0, was a literal of the previous round and stays, its upper end is new and opens:
+
+```py
+def cond() -> bool:
+    return True
+
+i = 0
+while cond():
+    i += 1
+    reveal_type(i)  # revealed: Range[1, None]
+reveal_type(i)  # revealed: Range[0, None]
+```
+
+Counting down opens the lower end:
+
+```py
+def cond() -> bool:
+    return True
+
+i = 10
+while cond():
+    i -= 2
+reveal_type(i)  # revealed: Literal[10] | Range[None, 9]
+```
+
+### A loop that cycles through a few values
+
+Literals are not widened, so a loop toggling between two values keeps them:
+
+```py
+def cond() -> bool:
+    return True
+
+i = 0
+while cond():
+    i = 1 - i
+reveal_type(i)  # revealed: Literal[0, 1]
+```
+
+A loop cycling through more values than the union limit reaches the range spanning them before every
+value has appeared, so its ends are still moving and open, although every value lies between 0 and
+5\. The assigned value `(i + 1) % 6` is widened on its own: its values 1 to 5 open above, and when 0
+joins them its lower end moves too:
+
+```py
+def cond() -> bool:
+    return True
+
+i = 0
+while cond():
+    i = (i + 1) % 6
+reveal_type(i)  # revealed: Range[None, None]
+```
+
+### A range that stays put
+
+A range whose ends do not move between rounds is kept:
+
+```py
+from ty_extensions import Range
+
+def cond() -> bool:
+    return True
+
+def f(r: Range[0, 3]):
+    x = 0
+    while cond():
+        x = (x + r) % 4
+    reveal_type(x)  # revealed: Range[0, 4]
+```
+
+A range assigned in a nested loop holds the literal from before the loops, so nothing grows:
+
+```py
+from ty_extensions import Range
+
+def cond() -> bool:
+    return True
+
+def f(rs: list[Range[0, 3]]):
+    x = 0
+    while cond():
+        for r in rs:
+            x = r
+    reveal_type(x)  # revealed: Range[0, 3]
+```
+
+### A range nested in a tuple
+
+A growing range opens wherever it sits:
+
+```py
+def cond() -> bool:
+    return True
+
+i = 0
+t = (0, "a")
+while cond():
+    i += 1
+    t = (i, "a")
+reveal_type(t)  # revealed: tuple[Literal[0], Literal["a"]] | tuple[Range[1, None], Literal["a"]]
+```
+
+### A range that grows into a literal
+
+A literal is never widened, so a loop can put a new literal just past a range in every round, and
+the range can take it in on the next round. Once a range holds a range of the previous round, only
+the ends of the previous round's ranges keep its ends, so an end that reached a literal still opens.
+Here `a > 0` decides whether `b` changes, and `b` decides how `a` grows, so every round leaves `a` a
+range with a new literal just past it:
+
+```py
+def cond() -> bool:
+    return True
+
+a = -1
+b = -1
+while cond():
+    a = a + b
+    if a > 0:
+        b = 2
+reveal_type(a)  # revealed: Range[None, None]
+reveal_type(b)  # revealed: Literal[-1, 2]
+```
+
+The same holds when the comparison only decides which of two increments runs:
+
+```py
+def f(flag: bool):
+    j = 9
+    while flag:
+        if j > 2:
+            j += 3
+        j += 5
+    reveal_type(j)  # revealed: Literal[9] | Range[17, None]
+```
+
+and for a function whose return value is built from its own return value:
+
+```py
+def cond() -> bool:
+    return True
+
+def r():
+    if cond():
+        return -1
+    v = r() - 2
+    if v > 0:
+        return 5
+    return v
+
+reveal_type(r())  # revealed: Range[None, 6]
 ```

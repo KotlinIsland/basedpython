@@ -459,6 +459,27 @@ impl<'db> UnionType<'db> {
                     .collect::<Box<[_]>>(),
                 self.recursively_defined(db),
             ))
+        } else if let TypeMapping::WidenGrowingRanges(_) = type_mapping {
+            // basedpython: this runs in cycle recovery, so the union is rebuilt without the
+            // relation queries that could reach into the cycle being recovered
+            self.elements(db)
+                .iter()
+                .fold(
+                    UnionBuilder::new(db, visitor.env)
+                        .unpack_aliases(false)
+                        .cycle_recovery(true)
+                        .or_recursively_defined(self.recursively_defined(db)),
+                    |builder, element| {
+                        builder.add(element.apply_type_mapping_impl(
+                            db,
+                            visitor.env,
+                            type_mapping,
+                            tcx,
+                            visitor,
+                        ))
+                    },
+                )
+                .build()
         } else {
             self.map_leave_aliases(db, visitor.env, |element| {
                 element.apply_type_mapping_impl(db, visitor.env, type_mapping, tcx, visitor)

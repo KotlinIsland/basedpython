@@ -16,6 +16,7 @@ use crate::types::equality::{
     ComparisonSoundnessPolicy, ContainerElementEqualityEvaluator, equality_truthiness,
     inequality_truthiness,
 };
+use crate::types::int_range::IntInterval;
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::known_instance::{FunctoolsPartialInstance, InternedType, MethodWrapper};
 use crate::types::literal::{LiteralComparisonKind, WideLiteralComparison};
@@ -835,7 +836,7 @@ pub(crate) fn deferred_comparison<'db>(
     };
 
     if let (Type::LiteralValue(left_literal), Type::LiteralValue(right_literal)) = (left, right)
-        && let Some(folded) = fold_literal_rich_comparison(db, left_literal, op, right_literal)
+        && let Some(folded) = fold_literal_rich_comparison(db, env, left_literal, op, right_literal)
     {
         return Some(folded);
     }
@@ -877,16 +878,20 @@ pub(crate) fn deferred_comparison<'db>(
 /// would not close it.
 fn fold_literal_rich_comparison<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     left: LiteralValueType<'db>,
     op: ast::CmpOp,
     right: LiteralValueType<'db>,
 ) -> Option<Type<'db>> {
-    let int_like = |kind: LiteralValueTypeKind<'db>| match kind {
-        LiteralValueTypeKind::Int(value) => Some(value.as_i64()),
-        LiteralValueTypeKind::Bool(value) => Some(i64::from(value)),
-        LiteralValueTypeKind::IntRange(_) => None,
-        _ => None,
-    };
+    // int and bool literals and ranges compare by the values they hold
+    if let (Some(left), Some(right)) = (
+        IntInterval::of_operand(db, left),
+        IntInterval::of_operand(db, right),
+    ) {
+        return left
+            .compare(op, right)
+            .map(|truthiness| Type::from_truthiness(db, env, truthiness));
+    }
     let apply = |ordering: std::cmp::Ordering| match op {
         ast::CmpOp::Eq => ordering.is_eq(),
         ast::CmpOp::NotEq => ordering.is_ne(),
@@ -897,9 +902,6 @@ fn fold_literal_rich_comparison<'db>(
         _ => unreachable!("caller restricts to rich comparison operators"),
     };
 
-    if let (Some(n), Some(m)) = (int_like(left.kind()), int_like(right.kind())) {
-        return Some(Type::bool_literal(apply(n.cmp(&m))));
-    }
     match (left.kind(), right.kind()) {
         (LiteralValueTypeKind::String(a), LiteralValueTypeKind::String(b)) => {
             Some(Type::bool_literal(apply(a.value(db).cmp(b.value(db)))))
@@ -1391,6 +1393,34 @@ fn infer_binary_type_comparison_inner<'db>(
                         right_ty: right,
                     }),
                 ),
+
+                // basedpython: a range compares with an int literal, a bool literal (as its
+                // value) or a range by the values each holds
+                (
+                    LiteralValueTypeKind::IntRange(_),
+                    LiteralValueTypeKind::IntRange(_)
+                    | LiteralValueTypeKind::Int(_)
+                    | LiteralValueTypeKind::Bool(_),
+                )
+                | (
+                    LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::Bool(_),
+                    LiteralValueTypeKind::IntRange(_),
+                ) => match op {
+                    NonIdentityOperator::Rich(_) => IntInterval::of_operand(db, left_literal)
+                        .zip(IntInterval::of_operand(db, right_literal))
+                        .and_then(|(left, right)| left.compare(op.into(), right))
+                        .map(|truthiness| Ok(Type::from_truthiness(db, env, truthiness))),
+                    // undefined for `int`, as for two int literals
+                    NonIdentityOperator::Membership(_) => Some(Err(UnsupportedComparisonError {
+                        op: op.into(),
+                        left_ty: left,
+                        right_ty: right,
+                    })),
+                },
+                // a range with any other literal keeps the dunder dispatch of `int`
+                (LiteralValueTypeKind::IntRange(_), _) | (_, LiteralValueTypeKind::IntRange(_)) => {
+                    None
+                }
 
                 (
                     LiteralValueTypeKind::String(salsa_s1),

@@ -1717,8 +1717,8 @@ i = 0
 reveal_type(i)  # revealed: Literal[0]
 for _ in range(1_000_000):
     i += 1
-    reveal_type(i)  # revealed: int
-reveal_type(i)  # revealed: int
+    reveal_type(i)  # revealed: Range[1, None]
+reveal_type(i)  # revealed: Range[1, None]
 ```
 
 ### A binding that didn't exist before the loop started
@@ -1732,7 +1732,7 @@ for _ in range(1_000_000):
         loop_only = 0
     i += 1
 # error: [possibly-unresolved-reference]
-reveal_type(loop_only)  # revealed: int
+reveal_type(loop_only)  # revealed: Range[0, None]
 ```
 
 ### Nested loops with `break` and `continue`
@@ -1801,7 +1801,7 @@ my_dict["x"] = 0
 reveal_type(my_dict["x"])  # revealed: Literal[0]
 for _ in range(1_000_000):
     my_dict["x"] += 1
-reveal_type(my_dict["x"])  # revealed: int
+reveal_type(my_dict["x"])  # revealed: Range[1, None]
 ```
 
 ### `del` prevents bindings from reaching the loopback
@@ -1894,7 +1894,7 @@ for _ in range(1_000_000):
 x = 0
 for _ in range(1_000_000):
     x, y = x + 1, None
-    reveal_type(x)  # revealed: int
+    reveal_type(x)  # revealed: Range[1, None]
 ```
 
 ### Unpacking alongside a recursively growing value
