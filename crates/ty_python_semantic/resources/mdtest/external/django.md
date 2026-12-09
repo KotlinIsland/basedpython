@@ -6012,6 +6012,67 @@ def _():
     Club().kids  # no diagnostic
 ```
 
+## A name a model's `Meta` binds that isn't an option
+
+django takes the options of a model's `Meta` from the names its body binds, and raises `TypeError`
+as it creates the model, abstract or not, for a name that doesn't begin with `_` and isn't one of
+the options of the installed django. `index_together` stopped being one in django 5.1.
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+    class Meta:
+        verbose_name = "book"  # ok
+        ordering: list[str] = ["title"]  # ok
+        _note = "not read"  # ok
+        verbose_nam = "book"  # snapshot: invalid-model-definition
+        # error: [invalid-model-definition] "`class Meta` got invalid attribute `index_together`"
+        index_together = [("title",)]
+
+        # error: [invalid-model-definition] "`class Meta` got invalid attribute `describe`"
+        def describe(self) -> str:
+            return "book"
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+        # error: [invalid-model-definition] "`class Meta` got invalid attribute `colour`"
+        colour = "red"
+```
+
+```snapshot
+error[invalid-model-definition]: `class Meta` got invalid attribute `verbose_nam`
+  --> src/mdtest_snippet.py:10:9
+   |
+10 |         verbose_nam = "book"  # snapshot: invalid-model-definition
+   |         ^^^^^^^^^^^
+info: django raises `TypeError` for it as it creates the model `Book`
+```
+
+A name a branch may leave unbound may not be there, a name the `Meta` inherits is not in its own
+namespace, and the `Meta` of a class that isn't a model is never read.
+
+```py
+import os
+
+from django.db import models
+
+class Options:
+    stray = 1
+
+class Book(models.Model):
+    class Meta(Options):
+        if os.environ.get("EXTRA") is not None:
+            extra = 1
+
+class Plain:
+    class Meta:
+        anything = 1
+```
+
 ## Model `Meta.ordering`
 
 `Meta.ordering` holds `order_by` syntax — a leading `-` and the `?` sentinel are both legal. Django

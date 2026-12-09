@@ -47,6 +47,7 @@ basedpython supports django models. the type checker understands django's unanno
 what django refuses in a model's definition, as it creates the class or in the system checks `manage.py` runs, is reported as `invalid-model-definition`, on the models django registers:
 
 - a relation field's `on_delete` against the field's own options: `on_delete=SET_NULL` on a field without `null=True` (`fields.E320`), and `on_delete=SET_DEFAULT` on one without a `default` (`fields.E321`). a field class of the project's own, which may set either itself, isn't checked, nor is a field a concrete model copies from an abstract one
+- a name a model's `Meta` binds that isn't one of its options, as `verbose_name = "book"` or `index_together`, which django 5.1 removed: django raises `TypeError` as it creates the model, abstract or not. the options are the `DEFAULT_NAMES` of the installed django's `django.db.models.options`, and a name beginning with `_`, one the `Meta` inherits, and one a branch may leave unbound are left alone
 
 ### queries
 

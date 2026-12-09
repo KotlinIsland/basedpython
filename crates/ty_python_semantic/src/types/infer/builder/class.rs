@@ -2,7 +2,10 @@ use crate::Db;
 use crate::ProgramEnvironment;
 use crate::place::TypeOrigin;
 use crate::reified::{UnansweredReason, reified_class_reads};
-use crate::types::diagnostic::{INVALID_VARIANCE_DECLARATION, REIFIED_WITHOUT_RECEIVER};
+use crate::types::dedicated::django;
+use crate::types::diagnostic::{
+    INVALID_MODEL_DEFINITION, INVALID_VARIANCE_DECLARATION, REIFIED_WITHOUT_RECEIVER,
+};
 use crate::types::infer::TypeExpressionFlags;
 use crate::types::{
     CallArguments, ClassLiteral, ClassLiteralFlags, DataclassFlags, DataclassParams, DeclaredType,
@@ -21,6 +24,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::helpers::{
     VARIANT_TUPLE_MARKER, any_over_expr, synthetic_class_marker_keyword,
 };
+use ruff_text_size::Ranged;
 use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::{definition::Definition, scope::NodeWithScopeRef};
 
@@ -189,6 +193,38 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
     pub(super) fn infer_class_definition_statement(&mut self, class: &ast::StmtClassDef) {
         self.infer_definition(class);
+        self.check_django_meta_options(class);
+    }
+
+    /// Report each name a model's `Meta` binds that django refuses as an option (see
+    /// [`django::refused_meta_options`]).
+    fn check_django_meta_options(&self, class: &ast::StmtClassDef) {
+        if class.name.id != "Meta" {
+            return;
+        }
+        let db = self.db();
+        let Some(model) = self.class_of_body_scope(self.scope().file_scope_id(db)) else {
+            return;
+        };
+        let definition = self.index.expect_single_definition(db, class);
+        let Some(meta) = original_class_type(db, definition).and_then(ClassLiteral::as_static)
+        else {
+            return;
+        };
+        for (name, binding) in
+            django::refused_meta_options(db, self.program_environment(), model, meta)
+        {
+            let range = binding.focus_range(db, self.module()).range();
+            let Some(builder) = self.context.report_lint(&INVALID_MODEL_DEFINITION, range) else {
+                continue;
+            };
+            let mut diagnostic = builder
+                .into_diagnostic(format_args!("`class Meta` got invalid attribute `{name}`"));
+            diagnostic.info(format_args!(
+                "django raises `TypeError` for it as it creates the model `{}`",
+                model.name(db)
+            ));
+        }
     }
 
     pub(super) fn infer_class_definition(

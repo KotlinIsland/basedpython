@@ -19,7 +19,9 @@ use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{ImportingFile, KnownModule, ModuleName, file_to_module, resolve_module};
+use ty_module_resolver::{
+    ImportingFile, KnownModule, ModuleName, file_to_module, resolve_module, resolve_real_module,
+};
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
@@ -779,6 +781,87 @@ pub(in crate::types) fn refused_on_delete<'a, 'db>(
         _ => None,
     }?;
     Some((refused, on_delete))
+}
+
+/// the names `meta`, the `Meta` a class statement in the body of `model`
+/// declares, binds that `Options.contribute_to_class` refuses, each with a
+/// binding of it, in the order the body first names them
+///
+/// django takes every name of the `Meta`'s own namespace that doesn't begin
+/// with `_` and isn't one of its options, and raises `TypeError` for it as it
+/// creates the model, abstract or not. the options are `DEFAULT_NAMES` as the
+/// installed django's `django.db.models.options` binds it, since django adds and
+/// removes them (`index_together` went in 5.1). a name a branch may leave
+/// unbound is left alone, and so is a `Meta` that isn't the one `ModelBase`
+/// pops
+pub(in crate::types) fn refused_meta_options<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    meta: StaticClassLiteral<'db>,
+) -> Vec<(Name, Definition<'db>)> {
+    if model_base_makes(db, model) != Some(true) {
+        return Vec::new();
+    }
+    let popped = end_of_scope_binding(db, env, model.body_scope(db), "Meta");
+    if !matches!(popped, EndOfBodyBinding::Bound(Type::ClassLiteral(ClassLiteral::Static(bound))) if bound == meta)
+    {
+        return Vec::new();
+    }
+    let Some(options) = meta_option_names(db, model.program_file(db)) else {
+        return Vec::new();
+    };
+    let scope = meta.body_scope(db);
+    let table = place_table(db, scope);
+    let meta_env = ProgramEnvironment::from_scope(scope);
+    use_def_map(db, scope)
+        .all_end_of_scope_symbol_bindings()
+        .filter_map(|(symbol, bindings)| {
+            let name = table.symbol(symbol).name();
+            if name.starts_with('_') || options.contains(name) {
+                return None;
+            }
+            let binding = bindings.clone().find_map(|binding| match binding.binding {
+                DefinitionState::Defined(definition) => Some(definition),
+                _ => None,
+            })?;
+            match place_from_bindings(db, &meta_env, bindings).place {
+                Place::Defined(defined) if defined.is_definitely_defined() => {
+                    Some((name.clone(), binding))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `DEFAULT_NAMES`, the options of a model's `Meta`, as the source of the
+/// `django.db.models.options` that `file` imports binds it: a tuple of string
+/// literals. `None` where it can't be read so
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn meta_option_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<Box<[Name]>> {
+    let options = resolve_real_module(
+        db,
+        file.as_importing_file(db),
+        &ModuleName::new_static("django.db.models.options")?,
+    )?
+    .file(db)?;
+    let options = ProgramFile::new(db, options, file.program(db));
+    let scope = global_scope(db, options);
+    let EndOfBodyBinding::Bound(names) = end_of_scope_binding(
+        db,
+        &ProgramEnvironment::from_scope(scope),
+        scope,
+        "DEFAULT_NAMES",
+    ) else {
+        return None;
+    };
+    let spec = names.exact_tuple_instance_spec(db)?;
+    spec.as_fixed_length()?
+        .elements_slice()
+        .iter()
+        .map(|name| Some(Name::new(name.as_string_literal()?.value(db))))
+        .collect()
 }
 
 /// an argument of a field constructor call, found by the parameter of django's
