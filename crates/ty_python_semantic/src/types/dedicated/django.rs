@@ -7585,6 +7585,30 @@ fn is_django_queryset_function(db: &dyn Db, function: FunctionType<'_>) -> bool 
         .is_some_and(|module| matches!(module.name(db).as_str(), QUERY_MODULE | MANAGER_MODULE))
 }
 
+/// whether `value_ty` may be a queryset subscripted through django's `QuerySet.__getitem__`,
+/// which refuses a negative index, or a slice with a negative bound, with a `ValueError`
+pub(in crate::types) fn subscripts_as_django_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    value_ty: Type<'db>,
+) -> bool {
+    let is_queryset = |ty: Type<'db>| {
+        let Type::NominalInstance(instance) = ty else {
+            return false;
+        };
+        first_declarer(db, instance.class(db, env), "__getitem__")
+            .is_some_and(|declarer| is_class_named(db, declarer, QUERY_MODULE, "QuerySet"))
+    };
+    match value_ty {
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .any(|element| is_queryset(*element)),
+        Type::Intersection(intersection) => intersection.iter_positive(db).any(is_queryset),
+        _ => is_queryset(value_ty),
+    }
+}
+
 /// how django's own queryset method reads the arguments of a call of `bound_method`, `None`
 /// where what the call runs isn't django's, or isn't a method whose arguments are read here
 ///

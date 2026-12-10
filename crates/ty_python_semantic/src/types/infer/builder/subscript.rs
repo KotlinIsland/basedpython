@@ -17,10 +17,11 @@ use crate::types::call::Argument;
 use crate::types::call::CallErrorKind;
 use crate::types::call::bind::CallableDescription;
 use crate::types::constraints::ConstraintSetBuilder;
+use crate::types::dedicated::django;
 use crate::types::diagnostic::{
     INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_TYPE_ARGUMENTS, INVALID_TYPE_FORM,
-    INVALID_TYPED_DICT_KEY, NOT_CALLABLE, NOT_SUBSCRIPTABLE, POSSIBLY_MISSING_IMPLICIT_CALL,
-    TypedDictDeleteErrorKind, report_cannot_delete_typed_dict_key,
+    INVALID_TYPED_DICT_KEY, NEGATIVE_QUERYSET_INDEX, NOT_CALLABLE, NOT_SUBSCRIPTABLE,
+    POSSIBLY_MISSING_IMPLICIT_CALL, TypedDictDeleteErrorKind, report_cannot_delete_typed_dict_key,
     report_invalid_arguments_to_annotated, report_not_subscriptable, typed_dict_subscript_key_lint,
 };
 use crate::types::dict::dict_literal_key_value_types;
@@ -520,6 +521,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
         let ty = loaded.unwrap_or_else(|recovery_ty| recovery_ty);
 
+        self.check_django_negative_index(subscript, value_ty);
+
         // `m[1]` goes through `Match.__getitem__`, whose stub can only say
         // `AnyStr | None`; the pattern says which of the two it is
         let ty = self
@@ -528,6 +531,32 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let ty = self.basedpython_chain_result(subscript, ty, in_chain);
         loaded.map(|_| ty).map_err(|_| ty)
+    }
+
+    /// django's `QuerySet.__getitem__` raises `ValueError` for a negative index, or a slice with a
+    /// negative start or stop
+    fn check_django_negative_index(&self, subscript: &ast::ExprSubscript, value_ty: Type<'db>) {
+        let negative = |expression: &ast::Expr| {
+            self.try_expression_type(expression)
+                .and_then(Type::as_int_literal)
+                .is_some_and(|value| value < 0)
+        };
+        let bound = match subscript.slice.as_ref() {
+            ast::Expr::Slice(slice) => [slice.lower.as_deref(), slice.upper.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|bound| negative(bound)),
+            index => negative(index).then_some(index),
+        };
+        let Some(bound) = bound else {
+            return;
+        };
+        if !django::subscripts_as_django_queryset(self.db(), self.program_environment(), value_ty) {
+            return;
+        }
+        if let Some(builder) = self.context.report_lint(&NEGATIVE_QUERYSET_INDEX, bound) {
+            builder.into_diagnostic("Negative indexing is not supported by django's `QuerySet`");
+        }
     }
 
     /// the subscript `value_ty[...]` loads: `Err` with the result of re-specializing an implicit

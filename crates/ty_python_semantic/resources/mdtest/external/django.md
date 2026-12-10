@@ -2902,6 +2902,47 @@ def pick(count: int | None, counts: list[int]):
     Book.objects.filter(author__in=5)
 ```
 
+## A negative index of a queryset
+
+django's `QuerySet.__getitem__` raises `ValueError` for a negative index, and for a slice with a
+negative start or stop. a negative step is read from the rows django has fetched, and a queryset
+class with a `__getitem__` of its own is left alone:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    pages = models.IntegerField()
+
+class PageQuerySet(models.QuerySet["Book"]):
+    def __getitem__(self, index): ...  # error: [lost-keyword-for-regular-parameter]
+
+def read(books: models.QuerySet[Book], pages: PageQuerySet, index: int):
+    books[0]  # ok
+    books[1:3]  # ok
+    books[::-1]  # ok
+    books[index]  # ok
+    pages[-1]  # ok
+
+    books[-1]  # error: [negative-queryset-index] "Negative indexing is not supported by django's `QuerySet`"
+    books[-2:]  # error: [negative-queryset-index]
+    Book.objects.filter(pages=1)[:-1]  # error: [negative-queryset-index]
+```
+
 ## `update()` keywords
 
 `update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a

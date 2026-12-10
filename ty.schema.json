@@ -2552,6 +2552,16 @@
             }
           ]
         },
+        "negative-queryset-index": {
+          "title": "detects a negative index or slice bound given to a django queryset",
+          "description": "## What it does\nChecks for a negative index, or a slice with a negative start or stop, given to a\ndjango queryset.\n\n## Why is this bad?\nA queryset is read from the database a slice at a time, and django's\n`QuerySet.__getitem__` raises `ValueError` for a negative index or bound, which the\ndatabase can't count from.\n\n## Example\n\n```py\nBook.objects.all()[-1]   # error: negative indexing is not supported\nBook.objects.all()[:-1]  # error\n```\n\nUse `last()` or a reversed ordering instead:\n\n```py\nBook.objects.order_by(\"pk\").last()\nBook.objects.order_by(\"-pk\")[:1]\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "no-matching-overload": {
           "title": "detects calls that do not match any overload",
           "description": "## What it does\n\nChecks for calls to an overloaded function that do not match any of the overloads.\n\n## Why is this bad?\n\nPassing arguments that do not match any overloads of a function (or callable object) violates the\nexpectations of the function author. It may cause unexpected runtime errors within the body of the\nfunction.\n\n## Examples\n\n```python\nfrom typing import overload\n\n\n@overload\ndef func(x: int): ...\n@overload\ndef func(x: bool): ...\ndef func(x: int | bool): ...\n\n\nfunc(\"string\")  # error: [no-matching-overload]\n```",

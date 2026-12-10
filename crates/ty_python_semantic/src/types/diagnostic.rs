@@ -230,6 +230,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&AMBIGUOUS_CONVERSION);
     registry.register_lint(&MISSING_FRAMEWORK_STUBS);
     registry.register_lint(&INVALID_FIELD_LOOKUP);
+    registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INVALID_REGEX);
@@ -1965,6 +1966,37 @@ declare_lint! {
     pub(crate) static INVALID_FIELD_LOOKUP = {
         summary: "detects invalid django model field lookups and field-name arguments",
         status: LintStatus::stable("0.0.1-alpha.4"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a negative index, or a slice with a negative start or stop, given to a
+    /// django queryset.
+    ///
+    /// ## Why is this bad?
+    /// A queryset is read from the database a slice at a time, and django's
+    /// `QuerySet.__getitem__` raises `ValueError` for a negative index or bound, which the
+    /// database can't count from.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// Book.objects.all()[-1]   # error: negative indexing is not supported
+    /// Book.objects.all()[:-1]  # error
+    /// ```
+    ///
+    /// Use `last()` or a reversed ordering instead:
+    ///
+    /// ```py
+    /// Book.objects.order_by("pk").last()
+    /// Book.objects.order_by("-pk")[:1]
+    /// ```
+    pub(crate) static NEGATIVE_QUERYSET_INDEX = {
+        summary: "detects a negative index or slice bound given to a django queryset",
+        status: LintStatus::stable("0.0.1-alpha.40"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
