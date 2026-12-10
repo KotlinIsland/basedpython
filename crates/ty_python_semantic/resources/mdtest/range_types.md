@@ -927,6 +927,20 @@ j: f"v{LiteralRange[0, 10]}" = "v50"
 k: f"v{LiteralRange[0, 10]}" = "v-1"
 ```
 
+A range open at both ends holds every exact int, so its hole holds the same strings as an `int`
+hole, and the two templates are equivalent:
+
+```by
+from ty_extensions import LiteralRange, static_assert
+from ty_extensions._internal import is_equivalent_to
+
+def f(a: f"v{LiteralRange[None, None]}", b: f"v{int}"):
+    c: f"v{int}" = a  # ok
+    d: f"v{LiteralRange[None, None]}" = b  # ok
+
+static_assert(is_equivalent_to(f"v{LiteralRange[None, None]}", f"v{int}"))
+```
+
 ## Checked casts
 
 A range target is checked at runtime by the value's class and its ends, so it needs no

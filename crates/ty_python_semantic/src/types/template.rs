@@ -101,7 +101,14 @@ impl HoleShape {
         if let Type::LiteralValue(literal) = hole
             && let Some(range) = literal.as_int_range()
         {
-            return Self::Range(range.interval(db));
+            let interval = range.interval(db);
+            // a range open at both ends holds every exact int, so its hole stands for the same
+            // strings as an `int` hole, and is given that shape for the two to compare equal
+            return if interval.lower().is_none() && interval.upper().is_none() {
+                Self::Int
+            } else {
+                Self::Range(interval)
+            };
         }
         let Some(class) = hole.nominal_class(db, env) else {
             return Self::Anything;
