@@ -1,4 +1,7 @@
-use crate::goto::{ClassCallName, django_lookup_definitions, find_goto_target};
+use crate::goto::{
+    ClassCallName, django_lookup_definitions, django_synthesized_member_definitions,
+    find_goto_target,
+};
 use crate::{Db, NavigationTargets, RangedValue};
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
@@ -25,7 +28,8 @@ pub fn goto_declaration(
         .filter(|definitions| !definitions.is_empty())
         // basedpython: a django lookup path's leading name declares no binding, so
         // the field it names is the only declaration there is
-        .or_else(|| django_lookup_definitions(&model, &module, &goto_target))?
+        .or_else(|| django_lookup_definitions(&model, &module, &goto_target))
+        .or_else(|| django_synthesized_member_definitions(&model, &goto_target))?
         .goto_declaration(&model, &goto_target, ClassCallName::Constructor)?
         .into_navigation_targets(model.db());
 

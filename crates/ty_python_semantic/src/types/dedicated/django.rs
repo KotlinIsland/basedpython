@@ -6981,6 +6981,107 @@ fn module_relations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[Declar
         .collect()
 }
 
+/// the model declaring the relation whose reverse accessor named `name` django adds to the model
+/// `known` is about, a class of the creation readings, and what the accessor reads as
+fn reverse_accessor_source<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    known: Known<'db>,
+    name: &str,
+) -> Option<(StaticClassLiteral<'db>, Accessor<'db>)> {
+    let ordinary = is_ordinary_reading(db, env);
+    let from_project = || {
+        ordinary
+            .then(|| project_accessors(db, known.twin).get(name).copied())
+            .flatten()
+    };
+    if ordinary && project_holds_module(db, known.twin) {
+        from_project()
+    } else {
+        reverse_accessor_up_to(db, known.twin, known.horizon, name)
+            .or_else(|| labelled_reverse_accessor(db, known.twin, known.horizon, name))
+            .or_else(from_project)
+    }
+}
+
+/// the declarations of the fields django adds the member `name` of the model `class` for, where
+/// nothing declares the member itself: the field an attname (`author_id`) holds the column of, the
+/// field a `get_<field>_display()`, `get_next_by_<field>()` or `get_previous_by_<field>()` method
+/// is added for, a field whose `name=` installs it under `name`, and the relation field another
+/// model declares whose reverse accessor is `name`
+pub(in crate::types) fn synthesized_member_declaration<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<Definition<'db>> {
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return None;
+    }
+    let known = known(db, env, class)?;
+    let fields = class.fields(db, None, CodeGeneratorKind::Django);
+    if fields.contains_key(name) && !is_renamed_field(db, &fields[name], name) {
+        return None;
+    }
+    let field_named = |field_name: &str| fields.get(field_name)?.first_declaration;
+    if synthesized_field_attribute(db, env, known, class, fields, name).is_some() {
+        if let Some(field) = fields.get(name) {
+            return field.first_declaration;
+        }
+        return match synthesized_value(db, env, known, class, fields, name)? {
+            SynthesizedValue::Column(_) => field_named(name.strip_suffix("_id")?),
+            SynthesizedValue::KeyAlias(_)
+            | SynthesizedValue::ParentLink(_)
+            | SynthesizedValue::PossibleParentLink => None,
+        };
+    }
+    if synthesized_model_method(db, env, known, class, fields, name).is_some() {
+        return field_named(
+            name.strip_circumfix("get_", "_display")
+                .or_else(|| name.strip_prefix("get_next_by_"))
+                .or_else(|| name.strip_prefix("get_previous_by_"))?,
+        );
+    }
+    let (source, _) = reverse_accessor_source(db, env, known, name)?;
+    let mut declaring = relations_declared_by(db, env, known, source)
+        .filter(|relation| {
+            relation.target.is_some()
+                && relation.may_point_at(known.twin)
+                && relation
+                    .accessor
+                    .as_ref()
+                    .is_some_and(|(pattern, _)| pattern.matches(name))
+        })
+        .map(|relation| relation.field.clone());
+    let field = declaring.next()??;
+    if declaring.any(|other| other.as_ref() != Some(&field)) {
+        return None;
+    }
+    field_declaration(db, source, &field).map(|(definition, _)| definition)
+}
+
+/// the relations the model `source`, a class of the creation readings, declares, among those the
+/// reading of `known`'s model knows
+fn relations_declared_by<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    known: Known<'db>,
+    source: StaticClassLiteral<'db>,
+) -> impl Iterator<Item = &'db DeclaredRelation<'db>> + 'a
+where
+    'db: 'a,
+{
+    let project = if is_ordinary_reading(db, env) {
+        project_relations_for(db, known.twin).1
+    } else {
+        Vec::new()
+    };
+    project
+        .into_iter()
+        .chain(module_relations(db, source.program_file(db)).iter())
+        .filter(move |relation| relation.source == source)
+}
+
 /// the type of the reverse accessor named `name` of the model `known` is about:
 /// `RelatedManager[Source]`, `Source` for one-to-one, `ManyRelatedManager[Source,
 /// Through]` for a many-to-many
@@ -6990,19 +7091,7 @@ fn reverse_accessor_type<'db>(
     known: Known<'db>,
     name: &str,
 ) -> Option<Type<'db>> {
-    let ordinary = is_ordinary_reading(db, env);
-    let from_project = || {
-        ordinary
-            .then(|| project_accessors(db, known.twin).get(name).copied())
-            .flatten()
-    };
-    let (source, accessor) = if ordinary && project_holds_module(db, known.twin) {
-        from_project()
-    } else {
-        reverse_accessor_up_to(db, known.twin, known.horizon, name)
-            .or_else(|| labelled_reverse_accessor(db, known.twin, known.horizon, name))
-            .or_else(from_project)
-    }?;
+    let (source, accessor) = reverse_accessor_source(db, env, known, name)?;
     let source = known.class(db, source)?;
     let source_instance = Type::instance(db, env, source.default_specialization(db));
     match accessor {

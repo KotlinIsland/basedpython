@@ -466,6 +466,31 @@ pub fn definitions_for_attribute<'db>(
     definitions_for_fallback_attribute(model, attribute, lhs_ty)
 }
 
+/// basedpython: the declaration of the field django adds the member `attribute` reads off a model,
+/// or an instance of one, for, where nothing declares the member itself: `author` for
+/// `book.author_id`, the relation another model declares for a reverse accessor (see
+/// `django::synthesized_member_declaration`)
+///
+/// the field is declared under another name, so this is where the member comes from rather than a
+/// declaration of it, which renaming the member would rename too
+pub fn definitions_for_django_synthesized_member<'db>(
+    model: &SemanticModel<'db>,
+    attribute: &ast::ExprAttribute,
+) -> Option<Definition<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    let receiver = attribute.value.inferred_type(model)?;
+    let class = match receiver {
+        Type::ClassLiteral(ClassLiteral::Static(class)) => class,
+        receiver => receiver
+            .erase_restriction(db)
+            .nominal_class(db, &env)?
+            .class_literal(db)
+            .as_static()?,
+    };
+    django::synthesized_member_declaration(db, &env, class, attribute.attr.as_str())
+}
+
 /// basedpython: the declarations of an attribute that no *declared* member
 /// answers for, inferring the receiver's scope through the IDE model — see
 /// [`definition_resolution::fallback_attribute_definitions`], which is the order

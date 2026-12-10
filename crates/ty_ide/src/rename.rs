@@ -802,6 +802,22 @@ def q():
     }
 
     #[test]
+    fn rename_django_attname_is_refused() {
+        // goto answers `book.author_id` with the relation `author`, which is declared under another
+        // name: renaming the attname alone leaves an attribute django doesn't add
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q(book: Book):
+    return book.auth<CURSOR>or_id
+"#,
+        );
+
+        assert_snapshot!(test.prepare_rename(), @"Cannot rename: cannot find where `author_id` is declared");
+    }
+
+    #[test]
     fn rename_django_field_rewrites_an_f_named_like_the_keyword_it_is_given_to() {
         // `update()`'s keywords are fields it sets, not names an `F()` reads
         let test = crate::goto_definition::test::django_lookup_test(

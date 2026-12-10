@@ -1,6 +1,8 @@
 use crate::django_template::django_string_definition;
 use crate::fixture_strings::fixture_string_at;
-use crate::goto::{Definitions, django_lookup_definitions, find_goto_target};
+use crate::goto::{
+    Definitions, django_lookup_definitions, django_synthesized_member_definitions, find_goto_target,
+};
 use crate::pytest_markers::named_marker_registrations;
 use crate::{Db, NavigationTarget, NavigationTargets, RangedValue};
 use ruff_db::files::FileRange;
@@ -69,6 +71,7 @@ pub fn goto_definition(
         .definitions(&model, ImportAliasResolution::ResolveAliases)
         .filter(|definitions| !definitions.is_empty())
         .or_else(|| django_lookup_definitions(&model, &module, &goto_target))
+        .or_else(|| django_synthesized_member_definitions(&model, &goto_target))
         .and_then(|definitions| definitions.goto_definition(&model, &goto_target))
         .map(|definitions| definitions.into_navigation_targets(model.db()));
     let definition_targets = match declared {
@@ -4732,6 +4735,85 @@ def q():
         );
 
         assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
+    #[test]
+    fn goto_definition_django_attname() {
+        // nothing declares `author_id`: django adds it for the relation `author`
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q(book: Book):
+    return book.auth<CURSOR>or_id
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:5:17
+          |
+        5 |     return book.author_id
+          |                 ^^^^^^^^^ Clicking here
+        info: Found 1 definition
+          --> src/blog/models.py:10:5
+           |
+        10 |     author = models.ForeignKey(Author, on_delete=models.CASCADE)
+           |     ------
+        ");
+    }
+
+    #[test]
+    fn goto_definition_django_reverse_accessor() {
+        let test = django_lookup_test(
+            r#"
+from blog.models import Author
+
+def q(author: Author):
+    return author.book<CURSOR>_set
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:5:19
+          |
+        5 |     return author.book_set
+          |                   ^^^^^^^^ Clicking here
+        info: Found 1 definition
+          --> src/blog/models.py:10:5
+           |
+        10 |     author = models.ForeignKey(Author, on_delete=models.CASCADE)
+           |     ------
+        ");
+    }
+
+    #[test]
+    fn goto_definition_django_display_method() {
+        let test = django_lookup_test(
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    color = models.CharField(max_length=1, choices=[("r", "red")])
+
+def q(shelf: Shelf):
+    return shelf.get_co<CURSOR>lor_display()
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:8:18
+          |
+        8 |     return shelf.get_color_display()
+          |                  ^^^^^^^^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/queries.by:5:5
+          |
+        5 |     color = models.CharField(max_length=1, choices=[("r", "red")])
+          |     -----
+        "#);
     }
 
     #[test]

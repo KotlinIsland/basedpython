@@ -1563,6 +1563,28 @@ pub(crate) fn django_lookup_definitions<'db>(
     (!definitions.is_empty()).then(|| Definitions::new(definitions))
 }
 
+/// basedpython: the declaration of the field django adds a model member that nothing declares
+/// for, `author` for `book.author_id`, as where the member comes from. a declaration of another
+/// name, so only goto answers with it: references and rename don't take it for the member's
+pub(crate) fn django_synthesized_member_definitions<'db>(
+    model: &SemanticModel<'db>,
+    goto_target: &GotoTarget<'_>,
+) -> Option<Definitions<'db>> {
+    let (GotoTarget::Expression(ExprRef::Attribute(attribute))
+    | GotoTarget::Call {
+        callable: ExprRef::Attribute(attribute),
+        ..
+    }) = goto_target
+    else {
+        return None;
+    };
+    let definition =
+        ty_python_semantic::definitions_for_django_synthesized_member(model, attribute)?;
+    Some(Definitions::new(vec![ResolvedDefinition::Definition(
+        definition,
+    )]))
+}
+
 fn definitions_for_callable<'db>(
     model: &SemanticModel<'db>,
     call: &ast::ExprCall,
