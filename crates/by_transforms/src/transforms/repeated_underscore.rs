@@ -534,6 +534,12 @@ impl CodeNames {
             .map(String::as_str)
     }
 
+    /// how many times the module binds `name`, in any of its scopes, or `None` when a star import
+    /// may bind it too, which binds names it never spells
+    pub(crate) fn binding_count(&self, name: &str) -> Option<usize> {
+        (!self.star_import).then(|| self.bindings.get(name).map_or(0, Vec::len))
+    }
+
     /// whether every binding of `name` is `binding`, so a lowering can read the module's own
     /// `name` as the thing `binding` binds it to
     fn only_binds(&self, name: &str, binding: &Binding) -> bool {
