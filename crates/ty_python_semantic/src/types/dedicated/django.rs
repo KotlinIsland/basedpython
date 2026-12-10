@@ -5108,6 +5108,117 @@ fn own_meta_option<'db>(
     own_body_binding(db, env, declarer, option).map_or(MetaOption::Unreadable, MetaOption::Set)
 }
 
+/// the class whose body binds `option` in the `Meta` django's `ModelBase` reads the options of
+/// `model` from, a class of the creation readings: see [`meta_option`]. `None` where no `Meta`
+/// binds it, or which one does can't be told
+fn meta_option_declarer<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    option: &str,
+) -> Option<StaticClassLiteral<'db>> {
+    let env = &creation_env(db, model);
+    for base in model
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+    {
+        if place_table(db, base.body_scope(db))
+            .symbol_id("Meta")
+            .is_none()
+        {
+            continue;
+        }
+        let keeps_meta = if base == model {
+            true
+        } else {
+            match model_base_makes(db, base)? {
+                true if knows(db, model, base) => popped_meta_abstractness(db, base)?,
+                true => return None,
+                false => true,
+            }
+        };
+        if !keeps_meta {
+            continue;
+        }
+        let meta = own_body_binding(db, env, base, "Meta")?
+            .as_class_literal()?
+            .as_static()?;
+        if !reads_class(db, model, meta) {
+            return None;
+        }
+        return creation_mro(db, meta)
+            .as_ref()?
+            .iter()
+            .copied()
+            .find(|declarer| {
+                place_table(db, declarer.body_scope(db))
+                    .symbol_id(option)
+                    .is_some()
+            });
+    }
+    None
+}
+
+/// the models of the project's installed apps that django registers as their modules are
+/// imported, classes of the creation readings of `program`. `None` where the project names no
+/// settings module
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn project_models<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<Box<[StaticClassLiteral<'db>]>> {
+    let settings = db.django_settings_file()?;
+    let registry = project_registry(db, settings);
+    Some(
+        registry
+            .modules
+            .iter()
+            .filter(|(file, _)| !is_stub_file(db, *file) && may_make_models(db, *file))
+            .flat_map(|(file, _)| module_models(db, ProgramFile::new(db, *file, program)).iter())
+            .filter(|model| {
+                model.statement.is_some() && model_registration(db, model.model) == Some(true)
+            })
+            .map(|model| model.model)
+            .collect(),
+    )
+}
+
+/// the models django registers that read the option `option` from `meta`, the `Meta` of
+/// `declaring`, as the reading of `env` sees them: the models of the project whose options come
+/// from it. `None` where `declaring` isn't certainly an abstract model, whose own options django
+/// reads for it alone
+pub(in crate::types) fn abstract_meta_readers<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    declaring: StaticClassLiteral<'db>,
+    meta: StaticClassLiteral<'db>,
+    option: &str,
+) -> Option<Vec<StaticClassLiteral<'db>>> {
+    // a creation reading knows nothing of what django makes of the classes it reads
+    if !is_ordinary_reading(db, env) {
+        return None;
+    }
+    let twin = known(db, env, declaring)?.twin;
+    if !is_abstract_model(db, twin) {
+        return None;
+    }
+    let meta = creation_class(db, meta)?;
+    let Some(models) = project_models(db, twin.program_file(db).program(db)) else {
+        return Some(Vec::new());
+    };
+    Some(
+        models
+            .iter()
+            .filter(|model| meta_option_declarer(db, **model, option) == Some(meta))
+            .filter_map(|model| class_in_program(db, *model, env.program(db)))
+            .collect(),
+    )
+}
+
 /// the `Meta.default_related_name` django reads for `model`
 fn default_related_name<'db>(db: &'db dyn Db, model: StaticClassLiteral<'db>) -> StringArgument {
     match meta_option(db, model, "default_related_name") {

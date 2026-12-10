@@ -820,6 +820,74 @@ class Item(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_options_of_an_abstract_models_meta() {
+        // `Item` reads the ordering of the `Meta` it inherits, which names `Stamped.stamp`
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shelves.models import Item
+
+def q():
+    Item.objects.order_by("stamp")
+"#,
+        );
+        builder
+            .with_django_settings()
+            .site_packages(
+                "django/db/models/base.pyi",
+                "from typing import Any, ClassVar\n\
+                 from typing_extensions import Self\n\
+                 from django.db.models.manager import Manager\n\
+                 \n\
+                 class ModelBase(type): ...\n\
+                 \n\
+                 class Model(metaclass=ModelBase):\n\
+                 \x20   objects: ClassVar[Manager[Self]]\n\
+                 \x20   pk: Any",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+            )
+            .source("settings.py", "INSTALLED_APPS = ['shelves']\n")
+            .source("shelves/__init__.py", "")
+            .source(
+                "shelves/models.py",
+                r#"
+from django.db import models
+
+class Stamped(models.Model):
+    sta<CURSOR>mp = models.DateField()
+
+    class Meta:
+        abstract = True
+        ordering = ["-stamp"]
+
+class Item(Stamped):
+    sku = models.CharField(max_length=10)
+"#,
+            );
+        let test = builder.build();
+
+        assert_snapshot!(test.rename("day"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:5:5
+          |
+        5 |     stamp = models.DateField()
+          |     ^^^^^
+        6 |
+        7 |     class Meta:
+        8 |         abstract = True
+        9 |         ordering = ["-stamp"]
+          |                       -----
+          |
+         ::: src/blog/queries.by:5:28
+          |
+        5 |     Item.objects.order_by("stamp")
+          |                            -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
         // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
         // only with it

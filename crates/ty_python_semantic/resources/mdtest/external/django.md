@@ -6369,6 +6369,50 @@ class Stamped(models.Model):
         ordering = ["id"]  # no diagnostic
 ```
 
+## The `Meta` options of an abstract model
+
+A model inheriting an abstract model's `Meta` reads its options, so django checks them on that
+model, where a name may be a field only the inheriting model declares:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Dated(models.Model):
+    day = models.DateField()
+
+    class Meta:
+        abstract = True
+        # error: [invalid-field-lookup] "Model `Entry` has no field `dayy` (in `ordering`)"
+        ordering = ["-day", "title", "-dayy"]
+
+class Entry(Dated):
+    title = models.CharField(max_length=100)
+
+class Tagged(models.Model):
+    class Meta:
+        abstract = True
+        ordering = ["tag"]  # no diagnostic
+
+# a `Meta` of its own that doesn't derive from the abstract model's takes none of its options
+class Label(Tagged):
+    class Meta:
+        ordering = ["id"]
+```
+
 ## `Meta.ordering` refusals
 
 Nothing is reported when the list cannot be read exhaustively, when the `Meta` belongs to something

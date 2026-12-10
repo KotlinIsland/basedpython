@@ -22,9 +22,9 @@ use smallvec::SmallVec;
 
 use super::{
     AdminMiss, AdminOption, FieldResolution, LocalField, LocalFieldsOption, LookupField,
-    SegmentNames, Unreadable, WalkedSegment, admin_registered_models, drf_view_model, field_ref,
-    has_base_named, is_checked_model_admin, is_meta_fields_entry_valid, is_model,
-    is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
+    SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers, admin_registered_models,
+    drf_view_model, field_ref, has_base_named, is_checked_model_admin, is_meta_fields_entry_valid,
+    is_model, is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
     metaclass_has_base_named, model_class, own_binding, queryset_or_manager_model,
     resolve_local_field, walk_lookup,
 };
@@ -746,28 +746,39 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     let meta = (class.name(db) == "Meta").then_some(class);
     let declaring = meta.and(enclosing);
 
-    // django checks a model's options only on a model it registers, which an abstract one is
-    // not, so one that may be abstract is left alone
-    let registered_model = declaring
-        .filter(|model| is_model(db, *model) && is_registered_model(db, env, *model) == Some(true));
+    // django checks a model's options on each model it registers that reads them: the model
+    // declaring them, or for an abstract one each model whose options come from its `Meta`. the
+    // options of an abstract model no model reads are read against it unchecked, and those of a
+    // model that may be abstract are left alone
+    let option_models = || -> Option<(SmallVec<_>, bool)> {
+        let (meta, model) = (meta?, declaring.filter(|model| is_model(db, *model))?);
+        if is_registered_model(db, env, model) == Some(true) {
+            return Some((one(model), true));
+        }
+        let readers = abstract_meta_readers(db, env, model, meta, name)?;
+        Some(if readers.is_empty() {
+            (one(model), false)
+        } else {
+            (readers.into_iter().collect(), true)
+        })
+    };
 
     if let Some(option) = LocalFieldsOption::from_name(name)
-        && let Some(model) = registered_model
+        && let Some((models, checked)) = option_models()
     {
         return strings(
             FieldSite::ModelLocalFields(option),
-            one(model),
+            models,
             FieldReading::LocalField {
                 descending: option == LocalFieldsOption::Indexes,
             },
-            true,
+            checked,
         )
         .of(&option.entries(db, value, call_class));
     }
 
     if name == "ordering" {
-        // a model's `Meta.ordering`: the model is the class declaring `Meta`
-        let Some(model) = registered_model else {
+        let Some((models, checked)) = option_models() else {
             return Vec::new();
         };
         let Some(literals) = literal_field_list(value) else {
@@ -775,9 +786,9 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
         };
         return strings(
             FieldSite::ModelOrdering,
-            one(model),
+            models,
             FieldReading::FieldName,
-            true,
+            checked,
         )
         .of(&literals);
     }
