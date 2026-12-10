@@ -1722,6 +1722,10 @@ bitflags! {
         /// track the owned and inherited generic contexts separately in `Signature` and not
         /// preemptively merge them.
         const INHERIT_GENERIC_CONTEXT = 1 << 6;
+
+        /// basedpython: the receiver is an instance of exactly its class (`final A`, as a
+        /// constructor call infers), which no subclass's `__init__` produced
+        const EXACT_RECEIVER = 1 << 7;
     }
 }
 
@@ -7232,6 +7236,10 @@ impl<'db> Type<'db> {
             // allow instance-level attributes to shadow class-level non-data descriptors. This
             // would require us to statically infer if an instance attribute is always set, which
             // is something we currently don't attempt to do.
+            //
+            // basedpython: except for an attribute known to be stored on the instance, such as
+            // a field a dataclass's synthesized `__init__` assigns (see
+            // `StaticClassLiteral::stored_field_type`)
             (
                 Place::Defined(_),
                 AttributeKind::NormalOrNonDataDescriptor,
@@ -7239,12 +7247,16 @@ impl<'db> Type<'db> {
                     definedness: Definedness::AlwaysDefined,
                     ..
                 }),
-            ) if policy == InstanceFallbackShadowsNonDataDescriptor::Yes => member_lookup_result(
-                db,
-                fallback.with_qualifiers(fallback_qualifiers),
-                fallback_error,
-                fallback_properties,
-            ),
+            ) if policy == InstanceFallbackShadowsNonDataDescriptor::Yes
+                || fallback_qualifiers.contains(TypeQualifiers::STORED_ON_INSTANCE) =>
+            {
+                member_lookup_result(
+                    db,
+                    fallback.with_qualifiers(fallback_qualifiers),
+                    fallback_error,
+                    fallback_properties,
+                )
+            }
 
             // `meta_attr` is *not* a data descriptor. The `fallback` symbol is either possibly
             // unbound or the policy argument is `No`. In both cases, the `fallback` type does
@@ -7610,6 +7622,26 @@ impl<'db> Type<'db> {
                     _ => Type::instance_lookup_class_member_with_policy(db, env, key, receiver),
                 };
                 let fallback = this.instance_member(db, env, name_str);
+                // basedpython: a field the `__init__` an instance runs stores in its `__dict__`
+                // is always there, and shadows a non-data descriptor on the class. that is only
+                // known of an instance of exactly the class, as a subclass may provide its own
+                // `__init__`, so for any other the read may find either
+                let nominal_class = this.nominal_class(db, env);
+                let fallback = match nominal_class
+                    .and_then(|class| class.stored_field_type(db, env, name_str))
+                {
+                    Some(stored) => {
+                        let is_exact = key.policy(db).contains(MemberLookupPolicy::EXACT_RECEIVER)
+                            || nominal_class.is_some_and(|class| class.is_final(db));
+                        let qualifiers = if is_exact {
+                            fallback.qualifiers | TypeQualifiers::STORED_ON_INSTANCE
+                        } else {
+                            fallback.qualifiers
+                        };
+                        Place::declared(stored).with_qualifiers(qualifiers)
+                    }
+                    None => fallback,
+                };
                 let result = Type::resolve_descriptor_access(
                     db,
                     env,
@@ -7658,9 +7690,16 @@ impl<'db> Type<'db> {
                 Type::Overlapping(overlapping) => overlapping
                     .value_type(db, env)
                     .member_lookup_with_policy_and_receiver(db, env, name_str, policy, receiver),
-                Type::Restricted(restricted) => restricted
-                    .value_type(db)
-                    .member_lookup_with_policy_and_receiver(db, env, name_str, policy, receiver),
+                Type::Restricted(restricted) => {
+                    let policy = if restricted.modifier(db) == TypeModifier::Final {
+                        policy | MemberLookupPolicy::EXACT_RECEIVER
+                    } else {
+                        policy
+                    };
+                    restricted
+                        .value_type(db)
+                        .member_lookup_with_policy_and_receiver(db, env, name_str, policy, receiver)
+                }
                 // basedpython: the deferral stands for the value, so it is the receiver the
                 // lookup binds — the same way a type parameter is, rather than the bound it
                 // resolves through. that is what lets `x.foo().foo()` stay one symbolic chain
@@ -14654,7 +14693,8 @@ bitflags! {
         /// a non-standard type qualifier for a class-body declaration whose value lives on the
         /// instance, where python's attribute lookup does not apply the descriptor protocol to
         /// it: an attribute declared with a type parameter, which only a value on the instance
-        /// can satisfy
+        /// can satisfy, and a dataclass field the `__init__` an instance runs stores in its
+        /// `__dict__`, which shadows a non-data descriptor on the class
         const STORED_ON_INSTANCE = 1 << 10;
         /// A read-only attribute introduced by a nested `class` statement. Subclasses can override
         /// it covariantly. The class object has type `<class 'C'>` when read through the defining

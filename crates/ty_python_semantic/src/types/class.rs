@@ -1498,6 +1498,17 @@ impl<'db> ClassType<'db> {
         Some((self.static_class_literal(db)?, self.specialization(db)))
     }
 
+    /// basedpython: see [`StaticClassLiteral::stored_field_type`]
+    pub(crate) fn stored_field_type(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &str,
+    ) -> Option<Type<'db>> {
+        let (class, specialization) = self.static_class_literal_and_specialization(db)?;
+        class.stored_field_type(db, env, specialization, name)
+    }
+
     pub(super) fn specialize_type(self, db: &'db dyn Db, ty: Type<'db>) -> Type<'db> {
         ty.apply_optional_specialization(db, self.specialization(db))
     }

@@ -85,8 +85,12 @@ reveal_type(NoDefaultSpecificClass(SpecificConfiguration()).config)  # revealed:
 
 ## Descriptor-typed fields with defaults
 
-A dataclass field whose declared type is a descriptor should still resolve through the descriptor
-protocol on instance access, even when the field has a default value.
+The synthesized `__init__` stores each field in the instance's `__dict__`, and an attribute read
+consults the instance's `__dict__` before a non-data descriptor on the class. So a field whose
+declared type is a non-data descriptor reads back the object the instance holds: the argument the
+constructor was given, or the default, which the dataclass reads off the class with
+`__get__(None, owner)`. A subclass may provide an `__init__` that stores nothing, so unless the
+class is final, the read may also go through `__get__`.
 
 `Desc2` has `__get__` but no `__set__`, making it a non-data descriptor.
 
@@ -115,10 +119,139 @@ dc2 = DC2(Desc2(), Desc2(), Desc2())
 # On the class, __get__(None, owner) is called, returning list[T].
 reveal_type(DC2.z)  # revealed: list[str]
 
-# On instances, __get__(instance, owner) is called, returning T.
-# The default value should not cause the declared descriptor type
-# to leak into the instance attribute type.
-reveal_type(dc2.z)  # revealed: str
+# On instances, the stored object is read without calling `__get__`, unless a subclass stores nothing
+reveal_type(dc2.z)  # revealed: str | Desc2[str] | list[str]
+```
+
+## A function stored in a field
+
+A function is a non-data descriptor too, so a function stored in a field of an instance of exactly
+the class reads back unbound, unlike a method:
+
+```py
+from dataclasses import dataclass, field
+from typing import Final, final
+
+@final
+@dataclass
+class Clip:
+    length: int
+
+    def measure(self) -> int:
+        return self.length
+    measured: Final = measure
+
+clip = Clip(1)
+reveal_type(clip.measured)  # revealed: def measure(self) -> int
+clip.measured()  # error: [missing-argument]
+clip.measured(clip)  # ok
+```
+
+What decides this is the `__init__` an instance runs, and a subclass may provide one of its own that
+stores nothing. So an instance of a class that is not final may read either:
+
+```py
+@dataclass
+class Open:
+    def measure(self) -> int:
+        return 1
+    measured: Final = measure
+
+def read(open: Open) -> None:
+    reveal_type(open.measured)  # revealed: (bound method Open.measure() -> int) | (def measure(self) -> int)
+```
+
+Without a synthesized `__init__`, or where the class or a subclass writes its own, nothing is stored
+on the instance, so the function on the class is bound as a method:
+
+```py
+@dataclass(init=False)
+class Unstored:
+    def measure(self) -> int:
+        return 1
+    measured: Final = measure
+
+@dataclass
+class OwnInit:
+    def measure(self) -> int:
+        return 1
+    measured: Final = measure
+
+    def __init__(self) -> None: ...
+
+class Subclass(Open):
+    def __init__(self) -> None: ...
+
+reveal_type(Unstored().measured)  # revealed: bound method Unstored.measure() -> int
+reveal_type(OwnInit().measured)  # revealed: bound method OwnInit.measure() -> int
+reveal_type(Subclass().measured)  # revealed: bound method Subclass.measure() -> int
+```
+
+A dataclass that inherits the field synthesizes an `__init__` that stores it:
+
+```py
+@final
+@dataclass
+class Stored(Unstored): ...
+
+reveal_type(Stored().measured)  # revealed: def measure(self) -> int
+```
+
+An `__init__` the class body never reaches provides nothing, and a base we cannot see into may
+provide one:
+
+```py
+import sys
+from typing import Any
+
+@final
+class Unreachable(Open):
+    if sys.version_info < (3, 0):
+        def __init__(self) -> None: ...
+
+def build(base: Any) -> None:
+    @final
+    class Unseen(base, Open): ...
+
+    reveal_type(Unseen().measured)  # revealed: (bound method Unseen.measure() -> int) & Any
+
+reveal_type(Unreachable().measured)  # revealed: def measure(self) -> int
+```
+
+A field left out of `__init__` is not stored by it, so a non-data descriptor as its default is read
+through `__get__`:
+
+```py
+class Length:
+    def __get__(self, instance: object, owner: type) -> int:
+        return 1
+
+@dataclass
+class Excluded:
+    length: Length = field(init=False, default=Length())
+
+reveal_type(Excluded().length)  # revealed: int
+```
+
+## A function stored by a basedpython `let` field
+
+A `let` in a class body declares a read-only instance attribute, which in a dataclass is a field, so
+a function it stores reads back unbound too, here off a constructor call, which is an instance of
+exactly the class:
+
+```by
+from dataclasses import dataclass
+
+@dataclass
+class Clip:
+    length: int
+
+    def measure(self) -> int:
+        return self.length
+    let measured = measure
+
+reveal_type(Clip(1).measured)  # revealed: def measure(self) -> int
+Clip(1).measured()  # error: [missing-argument]
 ```
 
 ## `default_factory`

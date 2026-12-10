@@ -4334,6 +4334,118 @@ impl<'db> StaticClassLiteral<'db> {
         )
     }
 
+    /// basedpython: the type an instance's `__dict__` holds for the dataclass field `name`, when
+    /// the `__init__` an instance of this class runs is one a dataclass synthesized and it
+    /// stores the field there
+    ///
+    /// that `__init__` assigns every field it takes, and a read of the attribute consults the
+    /// instance's `__dict__` before a non-data descriptor on the class, so after `f: Final = g`
+    /// an instance's `f` is the plain `g` rather than a bound method. what it stores is the
+    /// argument or the default, which a dataclass reads off the class it decorates, calling
+    /// `__get__(None, cls)` on a descriptor written as the default. a subclass may provide an
+    /// `__init__` of its own, so only an instance of exactly this class is known to run it
+    pub(crate) fn stored_field_type(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        specialization: Option<Specialization<'db>>,
+        name: &str,
+    ) -> Option<Type<'db>> {
+        let (class, specialization, field_policy) =
+            self.synthesized_init_owner(db, specialization)?;
+        let field = class.fields(db, specialization, field_policy).get(name)?;
+        if !matches!(
+            field.kind,
+            FieldKind::Dataclass {
+                init_only: false,
+                init: true,
+                ..
+            }
+        ) {
+            return None;
+        }
+        // a default that is not a descriptor is already checked against the field's type
+        let default = class
+            .iter_mro(db, specialization)
+            .filter_map(ClassBase::into_class)
+            .filter_map(|base| base.static_class_literal_and_specialization(db))
+            .find_map(|(base, specialization)| {
+                let policy = CodeGeneratorKind::from_static_class(db, base)?;
+                base.own_fields(db, specialization, policy)
+                    .contains_key(name)
+                    .then_some((base, specialization))
+            })
+            .and_then(|(base, specialization)| {
+                let scope = base.body_scope(db);
+                let symbol = place_table(db, scope).symbol_id(name)?;
+                let value = place_from_bindings(
+                    db,
+                    env,
+                    use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+                )
+                .place
+                .ignore_possibly_undefined()?
+                .apply_optional_specialization(db, specialization);
+                value
+                    .try_call_dunder_get(db, env, None, Type::from(base))
+                    .unwrap_or_else(|error| Some(error.fallback()))
+                    .map(|result| result.return_type)
+            });
+        Some(default.map_or(field.declared_ty, |default| {
+            UnionType::from_two_elements(db, env, field.declared_ty, default)
+        }))
+    }
+
+    /// the dataclass whose synthesized `__init__` an instance of this class runs: the first class
+    /// in the method resolution order that provides an `__init__`, if a dataclass synthesized it
+    /// rather than the class body defining one
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=|_, _, _, _, _| None,
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn synthesized_init_owner(
+        self,
+        db: &'db dyn Db,
+        specialization: Option<Specialization<'db>>,
+    ) -> Option<(
+        StaticClassLiteral<'db>,
+        Option<Specialization<'db>>,
+        CodeGeneratorKind<'db>,
+    )> {
+        for base in self.iter_mro(db, specialization) {
+            let base = match base {
+                ClassBase::Class(base) => base,
+                ClassBase::Protocol | ClassBase::Generic => continue,
+                // a base we cannot see into may provide one
+                ClassBase::Any
+                | ClassBase::Dynamic(_)
+                | ClassBase::Divergent(_)
+                | ClassBase::TypedDict(_) => return None,
+            };
+            let (base, specialization) = base.static_class_literal_and_specialization(db)?;
+            let scope = base.body_scope(db);
+            if let Some(symbol) = place_table(db, scope).symbol_id("__init__")
+                && !place_from_bindings(
+                    db,
+                    &ProgramEnvironment::from_scope(scope),
+                    use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+                )
+                .place
+                .is_undefined()
+            {
+                return None;
+            }
+            if let Some(field_policy) = CodeGeneratorKind::from_static_class(db, base)
+                && field_policy.is_dataclass_like()
+                && base.has_dataclass_param(db, field_policy, DataclassFlags::INIT)
+            {
+                return Some((base, specialization, field_policy));
+            }
+        }
+        None
+    }
+
     /// Returns the converter's input type, i.e. the type of its value parameter (typically the
     /// first positional parameter), for a dataclass field, if the field has a converter function
     /// specified.

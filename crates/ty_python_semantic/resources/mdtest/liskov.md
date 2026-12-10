@@ -4341,7 +4341,8 @@ class ReadOnlySlot(InferredSlot):
 
 An annotation whose type implements `__get__` can also describe an instance-stored descriptor
 object. Ordinary reads include that object alongside its getter result. Replacing this storage with
-a slot preserves those possible reads.
+a slot preserves those possible reads. A dataclass reads a default off the class, so a descriptor
+written as the default is stored as its getter's result.
 
 ```py
 from dataclasses import dataclass
@@ -4368,7 +4369,7 @@ class Incompatible(Base):
 def read(base: Base, slot: Slotted, generated: Generated) -> None:
     reveal_type(base.value)  # revealed: int | Descriptor
     reveal_type(slot.value)  # revealed: Descriptor
-    reveal_type(generated.value)  # revealed: Descriptor
+    reveal_type(generated.value)  # revealed: Descriptor | int
 ```
 
 ## Declarations without instance storage
