@@ -35,6 +35,7 @@
 use std::cmp::Ordering;
 
 use ruff_index::Idx;
+use rustc_hash::FxHashSet;
 
 use crate::ast_ids::ScopedUseId;
 use crate::interned_nodes::{BinaryConstraintCache, ConstraintId, InternedNodes};
@@ -137,9 +138,17 @@ pub struct NarrowingConstraintsBuilder {
     interiors: InternedNodes<ScopedNarrowingConstraint, InteriorNode>,
     and_cache: BinaryConstraintCache<ScopedNarrowingConstraint>,
     or_cache: BinaryConstraintCache<ScopedNarrowingConstraint>,
+    /// basedpython: the atoms ordered above every other atom, as a reachability diagram orders
+    /// them (see `ReachabilityConstraintsBuilder::mark_reader_atom`)
+    reader_atoms: FxHashSet<ScopedPredicateId>,
 }
 
 impl NarrowingConstraintsBuilder {
+    /// basedpython: orders `atom` above every atom a query decides
+    pub(crate) fn mark_reader_atom(&mut self, atom: ScopedPredicateId) {
+        self.reader_atoms.insert(atom);
+    }
+
     /// Whether uncached combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES
@@ -170,10 +179,11 @@ impl NarrowingConstraintsBuilder {
         } else if b.is_terminal() {
             Ordering::Less
         } else {
-            self.interiors[a]
-                .atom
-                .cmp(&self.interiors[b].atom)
-                .reverse()
+            let (a, b) = (self.interiors[a].atom, self.interiors[b].atom);
+            self.reader_atoms
+                .contains(&b)
+                .cmp(&self.reader_atoms.contains(&a))
+                .then_with(|| a.cmp(&b).reverse())
         }
     }
 

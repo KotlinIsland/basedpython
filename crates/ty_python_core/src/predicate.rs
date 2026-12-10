@@ -11,7 +11,7 @@ use crate::Program;
 use ruff_db::PythonFile;
 use ruff_db::files::File;
 use ruff_index::{FrozenIndexVec, Idx, IndexVec};
-use ruff_python_ast::{self as ast, Singleton, name::Name};
+use ruff_python_ast::{self as ast, NodeIndex, Singleton, name::Name};
 
 use crate::ProgramFile;
 use crate::ast_ids::ExpressionNodeKey;
@@ -244,6 +244,19 @@ pub enum PredicateNode<'db> {
     /// [`crate::Truthiness::AlwaysFalse`], never to
     /// [`crate::Truthiness::Ambiguous`]: a name either resolves or it does not.
     CaseNameCapture(CaseNameCapturePredicate<'db>),
+    /// basedpython: whether the checker reads a boolean operation as a type expression, the
+    /// union or intersection `1 or 2` spells in `a: 1 or 2`, which evaluates every operand.
+    /// read as a value, `1 or 2` never evaluates `2`
+    ///
+    /// which it is depends on where the operation is written, `list[1 or 2]` reads it as a type
+    /// where `list` is a generic class, which only the checker knows. so each operand after the
+    /// first is reached where the operands before it let it be, or where this predicate holds.
+    /// it evaluates to [`crate::Truthiness::AlwaysFalse`] unless the reachability is read with
+    /// what the checker read as a type
+    ReadAsType {
+        scope: ScopeId<'db>,
+        bool_op: NodeIndex,
+    },
 }
 
 /// basedpython: one bare `case A:` name — `case A | B:` records one for each.

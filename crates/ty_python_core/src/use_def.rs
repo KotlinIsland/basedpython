@@ -3284,7 +3284,14 @@ impl<'db> UseDefMapBuilder<'db> {
         predicate: PredicateOrLiteral<'db>,
     ) -> ScopedPredicateId {
         match predicate {
-            PredicateOrLiteral::Predicate(predicate) => self.predicates.add_predicate(predicate),
+            PredicateOrLiteral::Predicate(predicate) => {
+                let id = self.predicates.add_predicate(predicate);
+                if matches!(predicate.node, PredicateNode::ReadAsType { .. }) {
+                    self.reachability_constraints.mark_reader_atom(id);
+                    self.narrowing_constraints.mark_reader_atom(id);
+                }
+                id
+            }
             PredicateOrLiteral::Literal(true) => ScopedPredicateId::ALWAYS_TRUE,
             PredicateOrLiteral::Literal(false) => ScopedPredicateId::ALWAYS_FALSE,
         }

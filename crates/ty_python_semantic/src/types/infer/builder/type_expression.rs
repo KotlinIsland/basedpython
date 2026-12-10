@@ -702,7 +702,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
         let definition = non_alias_assignment(self.db(), definition?, ty)?;
         let causes = non_alias_type_expression_diagnostics(self.db(), definition);
-        (!causes.is_empty()).then_some(causes)
+        causes.has_reports().then_some(causes)
     }
 
     /// Attach the errors from the invalid definition as notes at the use site.
@@ -1407,6 +1407,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // keyword spellings of union / intersection. allowed only in
                 // `.by` / `.byi`
                 if self.is_basedpython_file() {
+                    self.record_type_read_bool_op(bool_op);
                     let elements: Vec<Type<'db>> = bool_op
                         .values
                         .iter()

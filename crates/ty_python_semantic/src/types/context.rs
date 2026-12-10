@@ -13,7 +13,7 @@ use ruff_db::{
     diagnostic::{Annotation, Diagnostic, DiagnosticId, IntoDiagnosticMessage, Severity, Span},
     files::File,
 };
-use ruff_python_ast::PythonVersion;
+use ruff_python_ast::{self as ast, HasNodeIndex, PythonVersion};
 use ruff_text_size::{Ranged, TextRange};
 use salsa::plumbing::{AsId, FromId, Id};
 
@@ -22,7 +22,7 @@ use super::{Type, TypeCheckDiagnostics, infer_definition_types};
 use crate::diagnostic::DiagnosticGuard;
 use crate::importer::Importer;
 use crate::lint::LintSource;
-use crate::reachability::is_range_reachable;
+use crate::reachability::is_range_reachable_reading;
 use crate::types::class::StaticClassLiteral;
 use crate::types::diagnostic::INVALID_TYPE_FORM;
 use crate::types::function::FunctionDecorators;
@@ -418,6 +418,14 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         self.diagnostics.borrow_mut().record_written_type(written);
     }
 
+    /// basedpython: record that `bool_op` is read as a type expression, so every operand of it
+    /// is evaluated, before any operand is inferred
+    pub(super) fn record_type_read_bool_op(&self, bool_op: &ast::ExprBoolOp) {
+        self.diagnostics
+            .borrow_mut()
+            .record_type_read_bool_op(bool_op.node_index().load());
+    }
+
     /// Records a reachable failed call even when its diagnostic is suppressed. A recovery type
     /// does not establish that speculative inference succeeded.
     pub(super) fn mark_failed_call(&self, call: impl Ranged) {
@@ -593,7 +601,13 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         let db = self.db;
         let index = semantic_index(self.db(), self.program_file);
         let scope_id = self.scope.file_scope_id(self.db());
-        is_range_reachable(db, index, scope_id, range)
+        // a boolean operation this inference read as a type was recorded before its operands
+        // were inferred, so it is known here for any diagnostic inside it. the record is copied
+        // out so no borrow of the diagnostics is held while reachability is evaluated
+        let type_read_bool_ops: Vec<_> = self.diagnostics.borrow().type_read_bool_ops().collect();
+        is_range_reachable_reading(db, index, scope_id, range, &|bool_op| {
+            type_read_bool_ops.contains(&bool_op)
+        })
     }
 
     /// Are we currently inferring types in a stub file?

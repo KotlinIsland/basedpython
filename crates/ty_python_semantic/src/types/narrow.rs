@@ -172,7 +172,8 @@ pub(crate) fn infer_narrowing_constraints<'db>(
         | PredicateNode::IsNonEmptyIterable(_)
         | PredicateNode::OrPatternAlternative(_)
         | PredicateNode::StarImportPlaceholder(_)
-        | PredicateNode::CaseNameCapture(_) => (None, None),
+        | PredicateNode::CaseNameCapture(_)
+        | PredicateNode::ReadAsType { .. } => (None, None),
     };
 
     if predicate.is_positive {
@@ -2220,6 +2221,7 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             PredicateNode::OrPatternAlternative(_) => return None,
             PredicateNode::StarImportPlaceholder(_) => return None,
             PredicateNode::CaseNameCapture(_) => return None,
+            PredicateNode::ReadAsType { .. } => return None,
         };
 
         constraints.map(FrozenNarrowingConstraints::from)
@@ -4157,6 +4159,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             PredicateNode::IsNonEmptyIterable(expression) => expression.scope(db),
             PredicateNode::CaseNameCapture(capture) => capture.kind(db).scope,
             PredicateNode::StarImportPlaceholder(predicate) => predicate.import.scope(db),
+            PredicateNode::ReadAsType { scope, .. } => scope,
         }
     }
 

@@ -1,15 +1,18 @@
 use crate::Db;
 use crate::reachability::{
-    analyze_non_terminal_call, is_range_reachable, is_reachable,
+    analyze_non_terminal_call, is_range_reachable_reading, is_reachable_reading,
     is_unreachable_in_every_environment,
 };
+use crate::types::type_read_bool_ops;
 use get_size2::GetSize;
 use itertools::Itertools;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_python_ast::AnyNodeRef;
+use ruff_python_ast::NodeIndex;
 use ruff_python_ast::find_node::covering_node;
 use ruff_text_size::{Ranged, TextRange};
+use std::cell::OnceCell;
 use ty_python_core::evaluation_order::ranges_evaluated_after;
 use ty_python_core::predicate::PredicateNode;
 use ty_python_core::reachability_constraints::ScopedReachabilityConstraintId;
@@ -69,6 +72,15 @@ pub fn unreachable_ranges(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Unreachabl
     let index = semantic_index(db, file);
     let mut unreachable = Vec::new();
     let mut module = None;
+    // how a boolean operation was read is known once the whole file is inferred, asked only
+    // for a file with a boolean operation, whose operands' reachability asks it first
+    let type_read = OnceCell::new();
+    let read_as_type = |bool_op: NodeIndex| {
+        type_read
+            .get_or_init(|| type_read_bool_ops(db, file))
+            .binary_search(&bool_op)
+            .is_ok()
+    };
     for scope_id in index.scope_ids() {
         let file_scope_id = scope_id.file_scope_id(db);
         let use_def = index.use_def_map(db, file_scope_id);
@@ -91,7 +103,7 @@ pub fn unreachable_ranges(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Unreachabl
             });
             let call_range = call.call_expr(db).node_ref(db).node(module).range();
             // a call that is itself never reached leaves nothing more unreachable
-            if !is_range_reachable(db, index, file_scope_id, call_range) {
+            if !is_range_reachable_reading(db, index, file_scope_id, call_range, &read_as_type) {
                 continue;
             }
             let Some(statement) = covering_node(module.syntax().into(), call_range)
@@ -116,16 +128,22 @@ pub fn unreachable_ranges(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Unreachabl
             use_def
                 .range_reachability()
                 .filter_map(|(range, constraint)| {
-                    (!is_reachable(db, use_def, constraint)).then_some(UnreachableRange {
-                        range,
-                        kind: if constraint == ScopedReachabilityConstraintId::ALWAYS_FALSE
-                            || is_unreachable_in_every_environment(db, use_def, constraint)
-                        {
-                            UnreachableKind::Unconditional
-                        } else {
-                            UnreachableKind::CurrentAnalysis
+                    (!is_reachable_reading(db, use_def, constraint, &read_as_type)).then_some(
+                        UnreachableRange {
+                            range,
+                            kind: if constraint == ScopedReachabilityConstraintId::ALWAYS_FALSE
+                                || is_unreachable_in_every_environment(
+                                    db,
+                                    use_def,
+                                    constraint,
+                                    &read_as_type,
+                                ) {
+                                UnreachableKind::Unconditional
+                            } else {
+                                UnreachableKind::CurrentAnalysis
+                            },
                         },
-                    })
+                    )
                 }),
         );
     }
@@ -171,6 +189,7 @@ mod tests {
     const TEST_PATH: &str = "/src/main.py";
 
     struct UnreachableTest {
+        path: &'static str,
         python_version: Option<PythonVersion>,
         python_platform: Option<PythonPlatform>,
     }
@@ -178,8 +197,16 @@ mod tests {
     impl UnreachableTest {
         fn new() -> Self {
             Self {
+                path: TEST_PATH,
                 python_version: None,
                 python_platform: None,
+            }
+        }
+
+        fn basedpython() -> Self {
+            Self {
+                path: "/src/main.by",
+                ..Self::new()
             }
         }
 
@@ -205,8 +232,8 @@ mod tests {
             }
 
             let source = dedent(source);
-            let db = db.with_file(TEST_PATH, &source).build()?;
-            Ok(render_unreachable_diagnostics(&db, TEST_PATH))
+            let db = db.with_file(self.path, &source).build()?;
+            Ok(render_unreachable_diagnostics(&db, self.path))
         }
     }
 
@@ -1016,6 +1043,48 @@ mod tests {
             "#;
 
         assert_snapshot!(UnreachableTest::new().render(source)?, @"");
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_report_an_operand_of_a_union_or_intersection_type() -> anyhow::Result<()> {
+        let source = r#"
+            from typing import TypeAlias
+
+            a: 1 or 2
+            b: None and int
+            def f(x: list[0 or 2]) -> 1 or 2: ...
+            type X = True or False
+            y = list[1 or 2]()
+            Y: TypeAlias = 1 or 2
+            "#;
+
+        assert_snapshot!(UnreachableTest::basedpython().render(source)?, @"");
+        Ok(())
+    }
+
+    #[test]
+    fn reports_the_operand_a_basedpython_short_circuit_skips() -> anyhow::Result<()> {
+        let source = r#"
+            from typing import Annotated
+
+            x = 1 or 2
+            a: 1 or Annotated[int, 0 and print()]
+            "#;
+
+        assert_snapshot!(UnreachableTest::basedpython().render(source)?, @"
+        info[unreachable-code]: Code is always unreachable
+         --> src/main.by:4:10
+          |
+        4 | x = 1 or 2
+          |          ^
+
+        info[unreachable-code]: Code is always unreachable
+         --> src/main.by:5:30
+          |
+        5 | a: 1 or Annotated[int, 0 and print()]
+          |                              ^^^^^^^
+        ");
         Ok(())
     }
 }

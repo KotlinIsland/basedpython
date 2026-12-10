@@ -18,6 +18,7 @@ use ruff_db::Instant;
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span, UnifiedFile};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
+use ruff_python_ast::NodeIndex;
 use ruff_python_ast::helpers::{MemberVisibility, TypeModifier};
 use ruff_python_ast::name::Name;
 use ruff_text_size::Ranged;
@@ -398,6 +399,18 @@ pub(crate) fn check_types_with(
     }
 
     (diagnostics, written_types)
+}
+
+/// basedpython: every boolean operation `file`'s inference read as a type expression, sorted,
+/// for a question about reachability asked once the file is inferred
+/// ([`crate::reachability::is_range_reachable_reading`])
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+pub(crate) fn type_read_bool_ops(db: &dyn Db, file: ProgramFile<'_>) -> Box<[NodeIndex]> {
+    let mut bool_ops: Vec<_> = inferred_diagnostics(db, file)
+        .type_read_bool_ops()
+        .collect();
+    bool_ops.sort_unstable();
+    bool_ops.into_boxed_slice()
 }
 
 /// the diagnostics of `file`'s inference, every scope's and every implicit alias's, before

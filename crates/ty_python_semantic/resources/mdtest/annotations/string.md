@@ -152,14 +152,11 @@ info: All parameter annotations are evaluated at runtime by default on Python <3
 info: Python 3.13 was assumed when inferring types because it was specified on the command line
 
 
-error[invalid-type-form]: Variable `name` cannot be used as a type
+error[invalid-type-form]: Variable of type `Literal["Foo"]` is not allowed in a parameter annotation
   --> src/mdtest_snippet.py:18:16
    |
 18 | def f(x: int | name): ...
-   |                ^^^^ Variable of type `Literal["Foo"]` is not allowed in a parameter annotation
-info: `name` is not a valid type alias
-info: See the following page for a reference on valid type expressions:
-info: https://typing.python.org/en/latest/spec/annotations.html#type-and-annotation-expressions
+   |                ^^^^
 ```
 
 A PEP 613 type alias can stand for `Foo` in a type expression even though its runtime value is the

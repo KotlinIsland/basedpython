@@ -952,6 +952,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .as_ref()
     }
 
+    /// basedpython: records that `bool_op` is read as a type expression, before any operand of
+    /// it is inferred: a union or intersection evaluates every operand, so each place read in
+    /// one sees the bindings a short-circuit would skip, and each diagnostic in one is reachable
+    fn record_type_read_bool_op(&self, bool_op: &ast::ExprBoolOp) {
+        self.context.record_type_read_bool_op(bool_op);
+        let stale = self
+            .reachability_cache()
+            .record_type_read_bool_op(bool_op.node_index().load());
+        // the region inferred an operand while reading the operation as a value, as a call does
+        // for a `TypeForm` argument before reading it as a type, and cached the type it gave a
+        // name the short-circuit skips
+        if stale && let Some(expression_cache) = &self.expression_cache {
+            *expression_cache.borrow_mut() = ExpressionCache::default();
+        }
+    }
+
     fn discard_dict_key_assignments_for(&mut self, definition: Definition<'db>) {
         if matches!(self.region, InferenceRegion::Definition(d) if d == definition) {
             self.discards_dict_key_assignments = true;
@@ -19508,6 +19524,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// [`TypeInferenceBuilder::extend`].
     fn speculate(&self) -> Self {
         let db = self.db();
+        // basedpython: a speculative builder shares the region's reachability cache only once it
+        // exists, and a boolean operation one reads as a type is recorded in it for the region
+        self.reachability_cache();
         let Self {
             region,
             index,

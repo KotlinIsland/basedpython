@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 
 use ruff_index::Idx;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::interned_nodes::{BinaryConstraintCache, ConstraintId, InternedNodes};
 use crate::narrowing_constraints::{NarrowingConstraintsBuilder, ScopedNarrowingConstraint};
@@ -188,9 +188,18 @@ pub struct ReachabilityConstraintsBuilder {
     not_cache: FxHashMap<ScopedReachabilityConstraintId, ScopedReachabilityConstraintId>,
     and_cache: BinaryConstraintCache<ScopedReachabilityConstraintId>,
     or_cache: BinaryConstraintCache<ScopedReachabilityConstraintId>,
+    /// basedpython: the atoms a reader supplies the truth of, rather than a query deciding it
+    /// ([`crate::predicate::PredicateNode::ReadAsType`]). they are ordered above every other
+    /// atom, so a cached suffix of a diagram never holds one
+    reader_atoms: FxHashSet<ScopedPredicateId>,
 }
 
 impl ReachabilityConstraintsBuilder {
+    /// basedpython: orders `atom` above every atom a query decides, see `reader_atoms`
+    pub(crate) fn mark_reader_atom(&mut self, atom: ScopedPredicateId) {
+        self.reader_atoms.insert(atom);
+    }
+
     /// Returns whether new constraint combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES
@@ -325,12 +334,13 @@ impl ReachabilityConstraintsBuilder {
         } else if b.is_terminal() {
             Ordering::Less
         } else {
+            let (a, b) = (self.interiors[a].atom, self.interiors[b].atom);
             // See https://github.com/astral-sh/ruff/pull/20098 for an explanation of why this
             // ordering is reversed.
-            self.interiors[a]
-                .atom
-                .cmp(&self.interiors[b].atom)
-                .reverse()
+            self.reader_atoms
+                .contains(&b)
+                .cmp(&self.reader_atoms.contains(&a))
+                .then_with(|| a.cmp(&b).reverse())
         }
     }
 

@@ -935,7 +935,8 @@ fn predicate_contains_special_cased_condition<'db>(
         | PredicateNode::ContextManagerSuppresses { .. }
         | PredicateNode::FinallyNormalPathImpossible { .. }
         | PredicateNode::OrPatternAlternative(_)
-        | PredicateNode::StarImportPlaceholder(_) => return false,
+        | PredicateNode::StarImportPlaceholder(_)
+        | PredicateNode::ReadAsType { .. } => return false,
     };
     let expression = match subject {
         PatternSubject::Expression(expression) => expression,

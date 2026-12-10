@@ -89,6 +89,69 @@ def f(items: list[HasA and HasB], names: list[int or str]) -> None:
         reveal_type(names[0])  # revealed: int | str
 ```
 
+## every operand is checked
+
+a union or intersection evaluates all of its operands, so an operand that `1 or ...` or
+`None and ...` would skip as a value is still checked, wherever the operation is read as a type:
+
+```by
+from typing import cast
+
+a: 1 or Undefined  # error: [unresolved-reference]
+b: None and Missing  # error: [unresolved-reference]
+c = cast(1 or Absent, 1)  # error: [unresolved-reference]
+d = list[0 or Gone]()  # error: [unresolved-reference]
+```
+
+and a name an operand reads resolves to its binding there:
+
+```by
+from typing import TypeAlias, cast
+from typing_extensions import TypeForm
+
+class A: ...
+
+x = cast(1 or A, 1)
+reveal_type(x)  # revealed: 1 | A
+
+type X = 1 or A
+
+def f(v: X) -> None:
+    reveal_type(v)  # revealed: 1 | A
+
+def g[T](form: TypeForm[T]) -> T:
+    raise ValueError
+
+reveal_type(g(1 or A))  # revealed: 1 | A
+
+Y: TypeAlias = 1 or Absent  # error: [unresolved-reference]
+```
+
+## a `TypeForm` argument
+
+a call infers an argument as a value before reading it as a type for a `TypeForm` parameter, and an
+operand the value skips is resolved again once the argument is read as a type
+
+`shapes.by`:
+
+```by
+class Square: ...
+```
+
+`main.by`:
+
+```by
+import shapes
+from typing_extensions import TypeForm
+
+def g[T](form: TypeForm[T]) -> T:
+    raise ValueError
+
+reveal_type(g(1 or shapes.Square))  # revealed: 1 | Square
+g(1 or shapes.Square)
+g(1 or shapes.Circle)  # error: [missing-attribute]
+```
+
 ## intersection of attribute presence
 
 ```by
@@ -111,6 +174,20 @@ def f(a: int, b: int) -> None:
     reveal_type(bool(a) or bool(b))  # revealed: bool
     x = True and False
     reveal_type(x)  # revealed: False
+```
+
+a value short-circuits, so the operand it skips is never evaluated:
+
+```by
+y = 1 or undefined_name  # ok
+```
+
+and a variable holding the value is not a type:
+
+```by
+Z = 1 or 2
+
+def f(p: Z): ...  # error: [invalid-type-form] "Variable of type `1` is not allowed in a parameter annotation"
 ```
 
 ## still rejected in python files

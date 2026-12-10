@@ -220,6 +220,7 @@ use crate::{
 use ruff_db::parsed::parsed_module;
 use ruff_index::{Idx, IndexSlice};
 use ruff_python_ast as ast;
+use ruff_python_ast::NodeIndex;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -722,7 +723,46 @@ fn predicate_scope<'db>(db: &'db dyn Db, predicate: &Predicate<'db>) -> ScopeId<
         PredicateNode::IsNonEmptyIterable(expression) => expression.scope(db),
         PredicateNode::StarImportPlaceholder(star_import) => star_import.import.scope(db),
         PredicateNode::CaseNameCapture(capture) => capture.kind(db).scope,
+        PredicateNode::ReadAsType { scope, .. } => scope,
     }
+}
+
+/// basedpython: the first node a walk from `id` decides with a query, the one with the latest
+/// predicate among those right below the atoms a reader supplies, which a diagram orders above
+/// every other atom
+fn first_queried_node(
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'_>>,
+    id: ScopedReachabilityConstraintId,
+) -> Option<InteriorNode> {
+    if terminal_reachability(id).is_some() {
+        return None;
+    }
+    let root = constraints.get_interior_node(id);
+    if !matches!(
+        predicates[root.atom()].node,
+        PredicateNode::ReadAsType { .. }
+    ) {
+        return Some(root);
+    }
+    let mut pending = vec![id];
+    let mut seen = FxHashSet::default();
+    let mut first: Option<InteriorNode> = None;
+    while let Some(id) = pending.pop() {
+        if terminal_reachability(id).is_some() || !seen.insert(id) {
+            continue;
+        }
+        let node = constraints.get_interior_node(id);
+        if matches!(
+            predicates[node.atom()].node,
+            PredicateNode::ReadAsType { .. }
+        ) {
+            pending.extend([node.if_true(), node.if_ambiguous(), node.if_false()]);
+        } else if first.is_none_or(|first| first.atom() < node.atom()) {
+            first = Some(node);
+        }
+    }
+    first
 }
 
 /// Infers complete blocks of call predicates at or before the given predicate, in source order.
@@ -867,6 +907,26 @@ fn evaluate_reachability_constraint<'db>(
     id: ScopedReachabilityConstraintId,
     cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> Truthiness {
+    evaluate_reachability_constraint_reading(
+        db,
+        constraints,
+        predicates,
+        id,
+        cache,
+        cache.map(|cache| cache as &dyn ReadsAsType),
+    )
+}
+
+/// basedpython: [`evaluate_reachability_constraint`], reading the boolean operations
+/// `reads_as_type` says the checker read as type expressions as types
+fn evaluate_reachability_constraint_reading<'db>(
+    db: &'db dyn Db,
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+    id: ScopedReachabilityConstraintId,
+    cache: Option<&ReachabilityEvaluationCache<'db>>,
+    reads_as_type: Option<&dyn ReadsAsType>,
+) -> Truthiness {
     if let Some(reachability) = terminal_reachability(id) {
         return reachability;
     }
@@ -884,7 +944,9 @@ fn evaluate_reachability_constraint<'db>(
         }
         _ => (predicate_scope(db, &predicates[root.atom()]), None),
     };
-    analyze_non_terminal_calls_up_to_predicate(db, scope, predicates, root);
+    if let Some(first_queried) = first_queried_node(constraints, predicates, id) {
+        analyze_non_terminal_calls_up_to_predicate(db, scope, predicates, first_queried);
+    }
 
     evaluate_reachability_path(
         db,
@@ -893,6 +955,7 @@ fn evaluate_reachability_constraint<'db>(
         PredicateEvaluator {
             entries: predicates,
             cache: predicate_cache,
+            reads_as_type,
         },
         id,
         INITIAL_CHECKPOINT_MASK,
@@ -980,12 +1043,27 @@ impl ReachabilitySegment {
     }
 }
 
+/// basedpython: which boolean operations the checker read as type expressions, as a reader of
+/// reachability is told it ([`PredicateNode::ReadAsType`])
+pub(crate) trait ReadsAsType {
+    fn reads_as_type(&self, bool_op: NodeIndex) -> bool;
+}
+
+impl<F: Fn(NodeIndex) -> bool> ReadsAsType for F {
+    fn reads_as_type(&self, bool_op: NodeIndex) -> bool {
+        self(bool_op)
+    }
+}
+
 /// Predicates from one use-def map. An inference region can share their outcomes between
 /// reachability checks and narrowing projections that consult the same map.
 #[derive(Clone, Copy)]
 struct PredicateEvaluator<'a, 'db> {
     entries: &'a IndexSlice<ScopedPredicateId, Predicate<'db>>,
     cache: Option<&'a TruthinessCache>,
+    /// basedpython: what the checker read as a type, where the reader was told it. without it,
+    /// every boolean operation is read as a value
+    reads_as_type: Option<&'a dyn ReadsAsType>,
 }
 
 impl<'a, 'db> PredicateEvaluator<'a, 'db> {
@@ -993,7 +1071,14 @@ impl<'a, 'db> PredicateEvaluator<'a, 'db> {
         Self {
             entries,
             cache: None,
+            reads_as_type: None,
         }
+    }
+
+    /// basedpython: whether `id` is an atom a reader supplies the truth of, which a diagram
+    /// orders above every atom a query decides, so no cached suffix holds one
+    fn is_read_by_reader(&self, id: ScopedPredicateId) -> bool {
+        matches!(self.entries[id].node, PredicateNode::ReadAsType { .. })
     }
 
     fn evaluate(
@@ -1002,7 +1087,15 @@ impl<'a, 'db> PredicateEvaluator<'a, 'db> {
         env: &ProgramEnvironment<'db>,
         id: ScopedPredicateId,
     ) -> Truthiness {
-        let evaluate = || analyze_single(db, env, &self.entries[id]);
+        let predicate = &self.entries[id];
+        // what the reader was told can grow while the region is inferred, so it is never cached
+        if let PredicateNode::ReadAsType { bool_op, .. } = predicate.node
+            && let Some(reads_as_type) = self.reads_as_type
+        {
+            return Truthiness::from(reads_as_type.reads_as_type(bool_op))
+                .negate_if(!predicate.is_positive);
+        }
+        let evaluate = || analyze_single(db, env, predicate);
         self.cache.map_or_else(evaluate, |cache| {
             cache.get_or_evaluate(id.index(), evaluate)
         })
@@ -1038,7 +1131,7 @@ fn evaluate_reachability_path<'db>(
             reachability
         } else {
             let node = constraints.get_interior_node(id);
-            if boundary.crossed(node.atom(), mask) {
+            if !predicates.is_read_by_reader(node.atom()) && boundary.crossed(node.atom(), mask) {
                 // Widen the alignment eightfold at each checkpoint to keep the number of
                 // lookups logarithmic. After ten shifts the mask is zero and the walk finishes
                 // locally. This also bounds nested queries while combining uninhabited branches.
@@ -1352,6 +1445,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
         self.predicates.cache = cache
             .filter(|cache| cache.primary_constraints == std::ptr::from_ref(constraints).addr())
             .map(|cache| &cache.primary_predicates);
+        self.predicates.reads_as_type = cache.map(|cache| cache as &dyn ReadsAsType);
         self
     }
 
@@ -1698,6 +1792,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                         PredicateNode::IsNonTerminalCall(_)
                             | PredicateNode::ContextManagerSuppresses { .. }
                             | PredicateNode::FinallyNormalPathImpossible { .. }
+                            | PredicateNode::ReadAsType { .. }
                     ) {
                         actions.push(Action::FinishPredicate(id, node));
                         actions.push(Action::Visit(node.if_false));
@@ -2528,10 +2623,14 @@ pub(crate) fn evaluate_with_reading<'db>(
 /// `sys.platform` check, `TYPE_CHECKING`, or a condition only the types it tests decide. So code
 /// after `exit()` is unreachable in every environment, and code in a branch only a version check
 /// rules out is not.
+///
+/// a boolean operation is read as a type expression, or as a value, as `reads_as_type` says the
+/// checker read it
 pub(crate) fn is_unreachable_in_every_environment<'db>(
     db: &'db dyn Db,
     use_def: &UseDefMap<'db>,
     reachability: ScopedReachabilityConstraintId,
+    reads_as_type: &dyn ReadsAsType,
 ) -> bool {
     let predicates = use_def.predicates();
     walk_decision_diagram(use_def.reachability_constraints(), reachability, |atom| {
@@ -2539,6 +2638,10 @@ pub(crate) fn is_unreachable_in_every_environment<'db>(
         match predicate.node {
             PredicateNode::IsNonTerminalCall(call) => {
                 analyze_non_terminal_call(db, call).negate_if(!predicate.is_positive)
+            }
+            PredicateNode::ReadAsType { bool_op, .. } => {
+                Truthiness::from(reads_as_type.reads_as_type(bool_op))
+                    .negate_if(!predicate.is_positive)
             }
             _ => Truthiness::Ambiguous,
         }
@@ -2663,6 +2766,11 @@ fn analyze_predicate<'db>(
             analyze_pattern_predicate_in(db, env, inner)
         }
         PredicateNode::OrPatternAlternative(_) => Truthiness::Ambiguous,
+        // basedpython: a reading told what the checker read as a type decides this before it
+        // gets here (`PredicateEvaluator`), and every other reads each operation as a value
+        PredicateNode::ReadAsType { .. } => {
+            Truthiness::AlwaysFalse.negate_if(!predicate.is_positive)
+        }
         // basedpython: the capture a bare `case A:` would bind exists only where
         // the name did not resolve to an enum member of the subject
         PredicateNode::CaseNameCapture(capture) => {
@@ -2829,6 +2937,43 @@ pub(crate) fn is_range_reachable<'db>(
     })
 }
 
+/// basedpython: [`is_range_reachable`], with every boolean operation `reads_as_type` says the
+/// checker read as a type expression evaluating all its operands, as the union `a: 1 or 2`
+/// does, where read as a value `1 or 2` never evaluates `2`
+pub(crate) fn is_range_reachable_reading<'db>(
+    db: &'db dyn Db,
+    index: &SemanticIndex<'db>,
+    scope_id: FileScopeId,
+    range: TextRange,
+    reads_as_type: &dyn ReadsAsType,
+) -> bool {
+    index.ancestor_scopes(scope_id).all(|(scope_id, _)| {
+        let use_def = index.use_def_map(db, scope_id);
+        use_def
+            .reachability_constraints_for(range)
+            .all(|constraint| is_reachable_reading(db, use_def, constraint, reads_as_type))
+    })
+}
+
+/// basedpython: [`is_reachable`], reading the boolean operations `reads_as_type` says the checker
+/// read as type expressions as [`is_range_reachable_reading`] does
+pub(crate) fn is_reachable_reading<'db>(
+    db: &'db dyn Db,
+    use_def: &UseDefMap<'db>,
+    reachability: ScopedReachabilityConstraintId,
+    reads_as_type: &dyn ReadsAsType,
+) -> bool {
+    evaluate_reachability_constraint_reading(
+        db,
+        use_def.reachability_constraints(),
+        use_def.predicates(),
+        reachability,
+        None,
+        Some(reads_as_type),
+    )
+    .may_be_true()
+}
+
 /// Returns whether control flow can reach the end of `scope`.
 ///
 /// This can be used to check if a function can implicitly return `None`.
@@ -2897,6 +3042,24 @@ pub(crate) struct ReachabilityEvaluationCache<'db> {
     primary_constraints: usize,
     primary_predicates: TruthinessCache,
     entries: RefCell<FxHashMap<(usize, ScopedReachabilityConstraintId), Truthiness>>,
+    /// basedpython: the boolean operations the region read as type expressions, recorded before
+    /// any operand of one is inferred, so every place read inside an operand sees every binding
+    /// a union's operands do
+    type_read_bool_ops: RefCell<FxHashSet<NodeIndex>>,
+    /// basedpython: the boolean operations an evaluation answered as values before the region
+    /// read them as types, as the value inference of a `TypeForm` argument does before the
+    /// argument is read as a type
+    value_read_bool_ops: RefCell<FxHashSet<NodeIndex>>,
+}
+
+impl ReadsAsType for ReachabilityEvaluationCache<'_> {
+    fn reads_as_type(&self, bool_op: NodeIndex) -> bool {
+        let read_as_type = self.type_read_bool_ops.borrow().contains(&bool_op);
+        if !read_as_type {
+            self.value_read_bool_ops.borrow_mut().insert(bool_op);
+        }
+        read_as_type
+    }
 }
 
 impl<'db> ReachabilityEvaluationCache<'db> {
@@ -2913,7 +3076,21 @@ impl<'db> ReachabilityEvaluationCache<'db> {
             primary_constraints: std::ptr::from_ref(primary_constraints).addr(),
             primary_predicates: TruthinessCache::default(),
             entries: RefCell::new(FxHashMap::default()),
+            type_read_bool_ops: RefCell::default(),
+            value_read_bool_ops: RefCell::default(),
         }
+    }
+
+    /// basedpython: records that the region reads `bool_op` as a type expression, answering
+    /// whether an evaluation already answered it as a value, so that anything the region
+    /// inferred from that answer is stale
+    pub(crate) fn record_type_read_bool_op(&self, bool_op: NodeIndex) -> bool {
+        self.type_read_bool_ops.borrow_mut().insert(bool_op);
+        let stale = self.value_read_bool_ops.borrow_mut().remove(&bool_op);
+        if stale {
+            self.entries.borrow_mut().clear();
+        }
+        stale
     }
 
     /// Evaluates `id`, reusing a cached result when possible.

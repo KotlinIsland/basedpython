@@ -62,7 +62,9 @@ use ruff_diagnostics::{Applicability, Edit, Fix, IsolationLevel};
 use ruff_python_ast::helpers::MemberVisibility;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::parentheses_iterator;
-use ruff_python_ast::{self as ast, AnyNodeRef, HasNodeIndex, PythonVersion, StringFlags};
+use ruff_python_ast::{
+    self as ast, AnyNodeRef, HasNodeIndex, NodeIndex, PythonVersion, StringFlags,
+};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -5318,6 +5320,11 @@ struct InferenceUses {
     /// the f-string's own syntax reaches the python, whatever version that python is for, and
     /// a symbolic operation, written as the type it folds to
     written_types: Vec<WrittenType>,
+    /// every boolean operation read as a type expression, the union `1 or 2` spells in
+    /// `a: 1 or 2`, which evaluates all its operands where a value short-circuits. the semantic
+    /// index cannot tell which reading an operation has, so reachability asks this record
+    /// ([`crate::reachability::is_range_reachable_reading`])
+    type_read_bool_ops: FxHashSet<NodeIndex>,
 }
 
 /// reports a bare call of the reified generic function `name` whose specialization cannot be
@@ -5806,6 +5813,10 @@ impl TypeCheckDiagnostics {
     pub(super) fn extend(&mut self, other: &TypeCheckDiagnostics) {
         self.diagnostics.extend_from_slice(&other.diagnostics);
         self.used_suppressions.extend(&other.used_suppressions);
+        self.extend_uses(other);
+    }
+
+    fn extend_uses(&mut self, other: &TypeCheckDiagnostics) {
         if let Some(other_uses) = &other.uses {
             let uses = self.uses_mut();
             uses.extension_modules.extend(&other_uses.extension_modules);
@@ -5814,6 +5825,8 @@ impl TypeCheckDiagnostics {
                 .extend_from_slice(&other_uses.runtime_read_checks);
             uses.written_types
                 .extend_from_slice(&other_uses.written_types);
+            uses.type_read_bool_ops
+                .extend(&other_uses.type_read_bool_ops);
         }
     }
 
@@ -5826,7 +5839,20 @@ impl TypeCheckDiagnostics {
         self.uses.as_ref().map_or(&[], |uses| &uses.written_types)
     }
 
-    /// Extend with selected diagnostics while retaining all used suppressions.
+    /// basedpython: records that `bool_op` was read as a type expression
+    pub(super) fn record_type_read_bool_op(&mut self, bool_op: NodeIndex) {
+        self.uses_mut().type_read_bool_ops.insert(bool_op);
+    }
+
+    /// basedpython: every boolean operation read as a type expression
+    pub(crate) fn type_read_bool_ops(&self) -> impl Iterator<Item = NodeIndex> + '_ {
+        self.uses
+            .iter()
+            .flat_map(|uses| uses.type_read_bool_ops.iter().copied())
+    }
+
+    /// Extend with selected diagnostics while retaining all used suppressions and everything the
+    /// inference relied on.
     pub(super) fn extend_filtered(
         &mut self,
         other: &TypeCheckDiagnostics,
@@ -5839,6 +5865,7 @@ impl TypeCheckDiagnostics {
                 .cloned(),
         );
         self.used_suppressions.extend(&other.used_suppressions);
+        self.extend_uses(other);
     }
 
     pub(super) fn extend_diagnostics(&mut self, diagnostics: impl IntoIterator<Item = Diagnostic>) {
@@ -5903,6 +5930,7 @@ impl TypeCheckDiagnostics {
             uses.scope_reads.shrink_to_fit();
             uses.runtime_read_checks.shrink_to_fit();
             uses.written_types.shrink_to_fit();
+            uses.type_read_bool_ops.shrink_to_fit();
         }
         self.diagnostics.shrink_to_fit();
     }

@@ -3525,7 +3525,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     | PredicateNode::IsNonEmptyIterable(_)
                     | PredicateNode::OrPatternAlternative(_)
                     | PredicateNode::StarImportPlaceholder(_)
-                    | PredicateNode::CaseNameCapture(_) => {
+                    | PredicateNode::CaseNameCapture(_)
+                    | PredicateNode::ReadAsType { .. } => {
                         // These predicates don't narrow any places
                         PossiblyNarrowedPlaces::default()
                     }
@@ -5623,6 +5624,17 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         .then(|| self.flow_snapshot());
         let mut reachability_constraints = SmallVec::<[ScopedReachabilityConstraintId; 1]>::new();
         let mut last_condition_flow_snapshots = None;
+        let read_as_type = self.source_type.is_basedpython().then(|| {
+            let predicate = self.add_predicate(PredicateOrLiteral::Predicate(Predicate {
+                node: PredicateNode::ReadAsType {
+                    scope: self.current_scope_id(),
+                    bool_op: node.node_index().load(),
+                },
+                is_positive: true,
+            }));
+            self.current_reachability_constraints_mut()
+                .add_atom(predicate)
+        });
 
         for (index, value) in values.iter().enumerate() {
             for id in &reachability_constraints {
@@ -5648,9 +5660,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     ast::BoolOp::And => self.add_predicate(predicate),
                     ast::BoolOp::Or => self.add_negated_predicate(predicate),
                 };
-                let reachability_constraint = self
+                let mut reachability_constraint = self
                     .current_reachability_constraints_mut()
                     .add_atom(predicate_id);
+                if let Some(read_as_type) = read_as_type {
+                    reachability_constraint = self
+                        .current_reachability_constraints_mut()
+                        .add_or_constraint(reachability_constraint, read_as_type);
+                }
 
                 if entry.is_none() {
                     let continuation =
