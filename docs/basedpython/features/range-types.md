@@ -35,6 +35,22 @@ def f(
 ): ...
 ```
 
+`ty_extensions` exists only for the type checker, and python cannot import it.
+a `.by` file imports it as written. in a `.py` file the import goes under
+`if TYPE_CHECKING:`, and an annotation using it is then a string, or follows
+`from __future__ import annotations`:
+
+```py
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ty_extensions import LiteralRange
+
+def f(a: LiteralRange[3, 10]): ...
+```
+
 `None` marks an open end, so `LiteralRange[0, None]` reads as "a non-negative int". a
 range of one value is that value's literal, so `LiteralRange[5, 6]` is `Literal[5]`
 
@@ -268,6 +284,17 @@ def f(n: LiteralRange[1, 5]):
     reveal_type(x)  # LiteralRange[0, 4], with no possibly-unresolved-reference
 ```
 
+this holds only for a `range(...)` call written in the `for` statement itself.
+a range object stored in a variable first still yields the same values, but the
+loop may run no times as far as the checker knows:
+
+```py
+r = range(3)
+for i in r:
+    y = i
+reveal_type(y)  # LiteralRange[0, 3], and possibly-unresolved-reference
+```
+
 ### `in`
 
 `in` with an int literal, a bool literal or a range is answered by arithmetic. it
@@ -456,6 +483,12 @@ def f(x: LiteralRange[0, 100], b: bool, n: int):
     if n in range(11):
         reveal_type(n)  # LiteralRange[0, 11]
 ```
+
+narrowing `n`, a plain `int`, rests on the assumption that a value equal to an
+int literal is that literal, which an `int` subclass overriding `__eq__` can
+break. with `analysis.strict-equality-semantics` on, ty drops that assumption,
+and `n in range(11)` leaves `n` an `int`. a range holds only exact ints, so `x`
+is narrowed either way
 
 `not in range(...)` does not narrow
 
