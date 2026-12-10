@@ -14,15 +14,14 @@ use crate::{
         constraints::ConstraintSetBuilder,
         context::{InferContext, LintDiagnosticGuard},
         cyclic::ActiveRecursionDetector,
-        dedicated::{pytest, role::FunctionFrameworkRole},
+        dedicated::pytest,
         diagnostic::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
-            FINAL_ON_NON_METHOD, FIXTURE_SCOPE_MISMATCH, INEFFECTIVE_PRIVATE,
-            INVALID_ARGUMENT_TYPE, INVALID_FIXTURE_TYPE, INVALID_PARAMETER_DEFAULT,
-            INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef, MISSING_ATTRIBUTE,
-            REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD, STATIC_ASSERT_ERROR,
-            TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE, TYPE_ASSERTION_FAILURE,
-            UNKNOWN_FIXTURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
+            FINAL_ON_NON_METHOD, INEFFECTIVE_PRIVATE, INVALID_ARGUMENT_TYPE,
+            INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef,
+            MISSING_ATTRIBUTE, REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD,
+            STATIC_ASSERT_ERROR, TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE,
+            TYPE_ASSERTION_FAILURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
             add_type_expression_reference_link, check_runtime_checkable_argument,
             is_invalid_typed_dict_literal, report_bad_argument_to_get_protocol_members,
             report_bad_argument_to_protocol_interface, report_bool_as_int,
@@ -41,7 +40,6 @@ use crate::{
             OverloadLiteral, function_body_kind, infers_return_types, is_implicit_classmethod,
             report_revealed_type, revealed_declared_type, same_module_uncached_raw_signature,
         },
-        function_framework_role,
         generics::{enclosing_generic_contexts, typing_self},
         infer::{
             InferenceFlags, TypeExpressionFlags, TypeInferenceBuilder,
@@ -59,7 +57,7 @@ use crate::{
         list_members::all_members,
         relation::TypeRelation,
         signatures::{
-            DefaultFit, Parameter, ReturnCallableTypeVarScope, default_fit,
+            DefaultFit, ReturnCallableTypeVarScope, default_fit,
             function_signature_expression_type, relate_default,
         },
         stub_implementation::{stub_return_type, stub_signatures},
@@ -79,7 +77,6 @@ use ruff_db::{
     source::source_text,
 };
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::name::Name;
 use ruff_python_edits::unwrapped_call_argument;
 use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::{
@@ -91,7 +88,7 @@ use ty_python_core::{
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::helpers::{MemberVisibility, ReturnGuardForm, is_stub_body, return_guards};
 use ruff_python_ast::{self as ast, find_node::covering_node};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::Ranged;
 
 fn parameters_have_defaults(parameters: &ast::Parameters) -> bool {
     parameters
@@ -265,8 +262,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.file_expression_type(expr)
         });
         self.validate_unpacked_typed_dict_kwargs(parameters);
-
-        self.check_pytest_function();
 
         // basedpython: enforce `local` (no escape), both on the function's own
         // parameters and on a trailing-lambda block's `it`, which is borrowed
@@ -972,234 +967,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let mut diagnostic = builder.into_diagnostic("Redundant `-> None` return annotation");
             diagnostic.info("a `def` that leaves out its return type already returns `None`");
             diagnostic.help("Remove the annotation");
-        }
-    }
-
-    /// Check a pytest test or fixture function: its parameters against the
-    /// fixtures they resolve to. A function pytest does not manage is left
-    /// untouched. Its `parametrize` marks are checked with the module, as pytest
-    /// collects it (see `pytest::report_collection_failures`).
-    fn check_pytest_function(&self) {
-        let env = self.program_environment();
-        let db = self.db();
-        // what this checks is only ever reported, and nothing is reported for a file that is not
-        // checked, whose functions' bodies are still inferred for what they return
-        if !db.should_check_file(self.file()) {
-            return;
-        }
-        let Some(function) = self.current_function_type() else {
-            return;
-        };
-        if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
-            return;
-        }
-
-        let callable = function.signature(db);
-        let Some(signature) = callable.iter().last() else {
-            return;
-        };
-        let mut marks_unread: Option<bool> = None;
-        for parameter in signature.parameters() {
-            if parameter.is_variadic() || parameter.is_keyword_variadic() {
-                continue;
-            }
-            let Some(name) = parameter.name() else {
-                continue;
-            };
-            // a name a `parametrize` mark passes directly is no fixture's
-            if let Some(values) = pytest::parametrized_values(db, function, name) {
-                self.check_parametrized_values(parameter, name, &values);
-                continue;
-            }
-            if !pytest::is_fixture_request(db, function, name) {
-                continue;
-            }
-            let Some(range) = parameter
-                .definition()
-                .map(|definition| definition.focus_range(db, self.module()).range())
-            else {
-                continue;
-            };
-
-            self.check_fixture_request(function, name, range);
-
-            if let Some((node, class)) = pytest::missing_under(db, function, name)
-                && !*marks_unread
-                    .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
-                && let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range)
-            {
-                pytest::report_unknown_fixture(
-                    db,
-                    builder,
-                    name,
-                    pytest::UnknownFixture::Under(node, class),
-                );
-            }
-
-            match pytest::resolve_fixture(db, env, function, name) {
-                pytest::FixtureResolution::Resolved(fixture) => {
-                    // only an explicitly annotated parameter can disagree with
-                    // its fixture; an unannotated one adopts the fixture's type,
-                    // whether it is left gradual or given an anonymous hole
-                    if !parameter.should_annotation_be_displayed()
-                        || parameter.annotated_type().is_inferred_parameter_hole(db)
-                    {
-                        continue;
-                    }
-                    let Some(provided) = fixture.provided_type else {
-                        continue;
-                    };
-                    let declared = parameter.annotated_type();
-                    if provided.is_assignable_to(db, env, declared) {
-                        continue;
-                    }
-                    let Some(builder) = self.context.report_lint(&INVALID_FIXTURE_TYPE, range)
-                    else {
-                        continue;
-                    };
-                    let mut diagnostic = builder.into_diagnostic(format_args!(
-                        "Fixture `{name}` provides `{}`, but the parameter is annotated `{}`",
-                        provided.display(db, env),
-                        declared.display(db, env),
-                    ));
-                    if let Some(fixture_definition) = fixture.definition {
-                        let fixture_module =
-                            parsed_module(db, fixture_definition.program_file(db).python_file(db))
-                                .load(db);
-                        let span = Span::from(fixture_definition.focus_range(db, &fixture_module));
-                        diagnostic
-                            .annotate(Annotation::secondary(span).message("fixture defined here"));
-                    }
-                }
-                pytest::FixtureResolution::Undetermined => {}
-                pytest::FixtureResolution::Missing => {
-                    // a fixture asking for its own name with nothing of it to override asks for
-                    // itself, which pytest refuses as a recursive dependency rather than a fixture
-                    // it does not find (see `pytest::report_fixture_cycles`)
-                    if pytest::is_own_name(db, function, name)
-                        && pytest::requests_may_be_recursive(db, function)
-                    {
-                        continue;
-                    }
-                    // a mark the checker does not read may pass the name
-                    if !*marks_unread
-                        .get_or_insert_with(|| pytest::test_marks_may_be_unread(db, function))
-                        && let Some(builder) = self.context.report_lint(&UNKNOWN_FIXTURE, range)
-                    {
-                        pytest::report_unknown_fixture(
-                            db,
-                            builder,
-                            name,
-                            pytest::UnknownFixture::Anywhere,
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// checks what pytest refuses of a fixture's request of `name`, made by the parameter at
-    /// `range`, as it sets the fixture up: a fixture of a narrower scope. a request that leads back
-    /// to the fixture is checked once the file is inferred (see `pytest::report_fixture_cycles`)
-    fn check_fixture_request(&self, function: FunctionType<'db>, name: &Name, range: TextRange) {
-        let db = self.db();
-        if let Some(mismatch) = pytest::scope_mismatch(db, function, name)
-            && let Some(builder) = self.context.report_lint(&FIXTURE_SCOPE_MISMATCH, range)
-        {
-            let requesting = mismatch.requesting.as_str();
-            let function_name = function.name(db);
-            let mut diagnostic = match &*mismatch.requested {
-                [(_, first), rest @ ..] if rest.iter().all(|(_, scope)| scope == first) => builder
-                    .into_diagnostic(format_args!(
-                        "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
-                         a `{}`-scoped fixture",
-                        first.as_str(),
-                    )),
-                _ => builder.into_diagnostic(format_args!(
-                    "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
-                     a fixture of a narrower scope",
-                )),
-            };
-            for (fixture, scope) in &mismatch.requested {
-                let fixture_module =
-                    parsed_module(db, fixture.program_file(db).python_file(db)).load(db);
-                diagnostic.annotate(
-                    Annotation::secondary(Span::from(fixture.focus_range(db, &fixture_module)))
-                        .message(format_args!(
-                            "`{name}` is defined here with scope `{}`",
-                            scope.as_str()
-                        )),
-                );
-            }
-            diagnostic.info(
-                "pytest fails every test that uses the fixture with a `ScopeMismatch`: \
-                 a fixture can only request fixtures of its own scope or a wider one",
-            );
-        }
-    }
-
-    /// Check the values `parametrize` marks pass a test's parameter against its annotation, each
-    /// value reported where it is written. A value of a gradual type is not checked.
-    fn check_parametrized_values(
-        &self,
-        parameter: &Parameter<'db>,
-        name: &Name,
-        values: &[pytest::ParametrizedValue<'db>],
-    ) {
-        let env = self.program_environment();
-        let db = self.db();
-        // an unannotated parameter takes the values' type
-        if !parameter.should_annotation_be_displayed()
-            || parameter.annotated_type().is_inferred_parameter_hole(db)
-        {
-            return;
-        }
-        let declared = parameter.annotated_type();
-        // a type variable of the test is solved by what pytest passes it
-        if declared.has_typevar(db, env) {
-            return;
-        }
-        let Some(parameter_range) = parameter
-            .definition()
-            .map(|definition| definition.focus_range(db, self.module()).range())
-        else {
-            return;
-        };
-        for value in values {
-            // each value is checked as the value of an assignment to the annotation would be,
-            // with the annotation as its context
-            let ty = value.declared_as(db, declared);
-            if ty.is_dynamic() || ty.is_assignable_to(db, env, declared) {
-                continue;
-            }
-            // a value written in another module, as a mark a variable there holds is, is
-            // reported at the parameter
-            let file = value.file(db);
-            let in_file = file == self.program_file();
-            let range = if in_file {
-                value.range()
-            } else {
-                parameter_range
-            };
-            let Some(builder) = self.context.report_lint(&INVALID_FIXTURE_TYPE, range) else {
-                continue;
-            };
-            let mut diagnostic = builder.into_diagnostic(format_args!(
-                "`parametrize` passes `{}` to `{name}`, which is annotated `{}`",
-                ty.display(db, env),
-                declared.display(db, env),
-            ));
-            if in_file {
-                diagnostic.annotate(
-                    Annotation::secondary(self.context.span(parameter_range))
-                        .message("passed to this parameter"),
-                );
-            } else {
-                diagnostic.annotate(
-                    Annotation::secondary(Span::from(file.file(db)).with_range(value.range()))
-                        .message("value passed here"),
-                );
-            }
         }
     }
 
@@ -2399,10 +2166,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// basedpython: for an unannotated parameter of a pytest test or fixture,
     /// the type of the fixture pytest binds it to by name. an annotated
-    /// parameter is instead *checked* against that fixture, by
-    /// [`check_pytest_function`].
-    ///
-    /// [`check_pytest_function`]: Self::check_pytest_function
+    /// parameter is instead *checked* against that fixture, once the file is
+    /// inferred (see `pytest::report_function_checks`)
     fn pytest_fixture_parameter_type(&self, parameter: &ast::Parameter) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();

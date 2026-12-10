@@ -51,11 +51,11 @@ pub(in crate::types) struct ResolvedFixture<'db> {
     /// unwrapping applied. `None` means the fixture's type could not be
     /// derived (unannotated / gradual), so a parameter bound to it is not
     /// checked
-    pub(in crate::types) provided_type: Option<Type<'db>>,
+    provided_type: Option<Type<'db>>,
     /// the fixture's defining function, for a secondary annotation pointing
     /// at it. `None` for the special `request` fixture, which has no source
     /// definition. of several equally viable plugin fixtures, the first
-    pub(in crate::types) definition: Option<Definition<'db>>,
+    definition: Option<Definition<'db>>,
 }
 
 /// `true` if `function` is decorated with `@pytest.fixture` (bare or called).
@@ -220,9 +220,9 @@ pub(in crate::types) fn is_own_name<'db>(
 /// a call of a fixture that certainly fails the test that makes it (see [`direct_fixture_call`])
 pub(in crate::types) struct DirectFixtureCall<'db> {
     /// the fixture called, of the bindings that may reach the call the first
-    pub(in crate::types) fixture: Definition<'db>,
+    fixture: Definition<'db>,
     /// the name pytest certainly finds the fixture under, where it is known
-    pub(in crate::types) name: Option<Name>,
+    name: Option<Name>,
 }
 
 /// the call at `call` of `callee`, in `scope`, where the name certainly holds a fixture and the
@@ -363,9 +363,9 @@ pub(in crate::types) fn missing_under<'db>(
 /// a fixture's request of a fixture of a narrower scope than its own
 pub(in crate::types) struct ScopeMismatch<'db> {
     /// the scope of the fixture making the request
-    pub(in crate::types) requesting: fixtures::FixtureScope,
+    requesting: fixtures::FixtureScope,
     /// each fixture the request may resolve to, with its scope
-    pub(in crate::types) requested: Box<[(Definition<'db>, fixtures::FixtureScope)]>,
+    requested: Box<[(Definition<'db>, fixtures::FixtureScope)]>,
 }
 
 /// the `ScopeMismatch` pytest raises for the request of `name` that `function`, a fixture, makes,
@@ -2689,16 +2689,16 @@ pub(in crate::types) struct ParametrizedValue<'db> {
 
 impl<'db> ParametrizedValue<'db> {
     /// the module the value is written in
-    pub(in crate::types) fn file(&self, db: &'db dyn Db) -> ProgramFile<'db> {
+    fn file(&self, db: &'db dyn Db) -> ProgramFile<'db> {
         self.value.definition.program_file(db)
     }
 
-    pub(in crate::types) fn range(&self) -> TextRange {
+    fn range(&self) -> TextRange {
         self.value.range
     }
 
     /// the value's type as the value of a binding that declares `declared`, `x: declared = value`
-    pub(in crate::types) fn declared_as(&self, db: &'db dyn Db, declared: Type<'db>) -> Type<'db> {
+    fn declared_as(&self, db: &'db dyn Db, declared: Type<'db>) -> Type<'db> {
         values::binding_value_type(db, self.value.definition, self.value.node, Some(declared))
     }
 }
@@ -2798,9 +2798,6 @@ pub(in crate::types) fn missing_request_param<'db>(
     receiver: &ast::ExprName,
     receiver_type: Type<'db>,
 ) -> Option<FunctionType<'db>> {
-    if attribute.attr.as_str() != "param" {
-        return None;
-    }
     let file = scope.program_file(db);
     let function = request_owner(db, env, file, receiver, receiver_type)?;
     if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestFixture)
@@ -2961,6 +2958,7 @@ mod applied;
 mod arguments;
 mod cases;
 mod chains;
+mod checks;
 mod closure;
 mod collection;
 mod completion;
@@ -2986,6 +2984,7 @@ pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;
 pub use cases::TestCase;
 pub(in crate::types) use chains::requests_may_be_recursive;
+pub(in crate::types) use checks::report_function_checks;
 pub use closure::AutouseFixture;
 pub use collection::{
     CollectedTest, CollectedTestClass, PytestTest, collected_pytest_tests,
@@ -2998,7 +2997,7 @@ pub use completion::{
 pub use config::{
     NearestPytestConfiguration, PYTEST_CONFIG_FILE_NAMES, nearest_pytest_configuration,
 };
-pub(in crate::types) use fixture_values::{fixture_value_request, is_getfixturevalue};
+pub(in crate::types) use fixture_values::{getfixturevalue_type, is_getfixturevalue};
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,

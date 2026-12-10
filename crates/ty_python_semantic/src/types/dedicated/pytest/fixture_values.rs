@@ -58,15 +58,39 @@ pub(in crate::types) struct FixtureValueRequest<'db> {
     pub(in crate::types) unknown: Option<UnknownFixture<'db>>,
 }
 
-/// what pytest gives `call`, made in `scope` on a callee of type `callee`, when it calls
+/// what `call`, made in `scope` on a callee of type `callee`, returns, when it calls
 /// `FixtureRequest.getfixturevalue` on the `request` pytest gives a test or a fixture, with a
-/// string literal (see the module docs)
-pub(in crate::types) fn fixture_value_request<'db>(
+/// string literal (see the module docs). `None` anywhere else, and where the checker cannot tell
+pub(in crate::types) fn getfixturevalue_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
     call: &ast::ExprCall,
     callee: Type<'db>,
+) -> Option<Type<'db>> {
+    getfixturevalue_request(db, env, scope, call, callee, Reading::Type)?.ty
+}
+
+/// what pytest gives `call`, made in `scope` on a callee of type `callee`, when it calls
+/// `FixtureRequest.getfixturevalue` on the `request` pytest gives a test or a fixture, with a
+/// string literal, and where that certainly fails (see the module docs)
+pub(super) fn fixture_value_request<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    call: &ast::ExprCall,
+    callee: Type<'db>,
+) -> Option<FixtureValueRequest<'db>> {
+    getfixturevalue_request(db, env, scope, call, callee, Reading::TypeAndFailure)
+}
+
+fn getfixturevalue_request<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    call: &ast::ExprCall,
+    callee: Type<'db>,
+    reading: Reading,
 ) -> Option<FixtureValueRequest<'db>> {
     if !may_be_getfixturevalue(db, callee) {
         return None;
@@ -82,7 +106,7 @@ pub(in crate::types) fn fixture_value_request<'db>(
         [part] => ast::StringLikePart::String(part).content_range(),
         _ => literal.range(),
     };
-    let value = named_value(db, env, function, &name, || {
+    let value = named_value(db, env, function, &name, reading, || {
         lookup_fixture(db, function, &name).clone()
     });
     let unknown = value
@@ -127,11 +151,20 @@ pub(in crate::types) fn is_getfixturevalue<'db>(
         })
 }
 
+/// what a reader of a request made as `getfixturevalue` makes it asks for: the type of what it
+/// gives, as inference does, or also how pytest fails it, as the check pass does
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    Type,
+    TypeAndFailure,
+}
+
 /// what a request of `name` by `function` gives, as `getfixturevalue` makes it
 pub(super) struct NamedValue<'db> {
     /// the type of what it gives, `None` where the checker cannot tell
     pub(super) ty: Option<Type<'db>>,
-    /// how pytest fails the request, where it certainly does wherever it is made
+    /// how pytest fails the request, where it certainly does wherever it is made. `None` for a
+    /// [`Reading::Type`]
     pub(super) failure: Option<UnknownFixture<'db>>,
 }
 
@@ -142,6 +175,7 @@ pub(super) fn named_value<'db>(
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
     name: &Name,
+    reading: Reading,
     lookup: impl FnOnce() -> FixtureLookup<'db>,
 ) -> NamedValue<'db> {
     let undetermined = NamedValue {
@@ -172,9 +206,10 @@ pub(super) fn named_value<'db>(
     {
         return undetermined;
     }
-    let failure = match &lookup {
-        FixtureLookup::Missing => Some(UnknownFixture::Anywhere),
-        _ => missing_under(db, function, name)
+    let failure = match (reading, &lookup) {
+        (Reading::Type, _) => None,
+        (Reading::TypeAndFailure, FixtureLookup::Missing) => Some(UnknownFixture::Anywhere),
+        (Reading::TypeAndFailure, _) => missing_under(db, function, name)
             .map(|(node, binding)| UnknownFixture::Under(node, binding)),
     };
     if let FixtureLookup::Found(found) = &lookup {
@@ -197,7 +232,8 @@ pub(super) fn named_value<'db>(
                 Some(_) => {
                     return NamedValue {
                         ty: None,
-                        failure: (params == ParamsDeclaration::Certain)
+                        failure: (reading == Reading::TypeAndFailure
+                            && params == ParamsDeclaration::Certain)
                             .then_some(UnknownFixture::NoParameter),
                     };
                 }

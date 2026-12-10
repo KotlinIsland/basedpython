@@ -1,0 +1,474 @@
+//! what pytest refuses of the tests, fixtures and calls of a file, which is only ever reported
+//!
+//! these checks ask where the project collects a test and which fixtures every node it is
+//! collected under sees, so they run once the file is inferred rather than while a body is: the
+//! inference of a body that asked them would join every test module of the project into one cycle
+//! with the declarations that read the body. each is reported in the scope it is about, so
+//! `@no_type_check` and code ty takes for unreachable suppress it as they do in inference. a call
+//! or a `request.param` read is reported only in the body of a test or a fixture, never in the
+//! decorators or the defaults of a function, which `@no_type_check` covers in inference without
+//! being an enclosing scope of them
+
+use ruff_db::diagnostic::{Annotation, Span};
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_python_ast::name::Name;
+use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
+use ruff_python_ast::{self as ast, AnyNodeRef, ExprRef};
+use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::ProgramFile;
+use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
+use ty_python_core::semantic_index;
+
+use super::fixture_values::fixture_value_request;
+use super::{
+    FixtureResolution, ParametrizedValue, UnknownFixture, direct_fixture_call, is_fixture_request,
+    is_own_name, missing_request_param, missing_under, parametrized_values, report_unknown_fixture,
+    requests_may_be_recursive, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
+};
+use crate::types::context::InferContext;
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::diagnostic::{
+    DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM,
+    TypeCheckDiagnostics, UNKNOWN_FIXTURE,
+};
+use crate::types::infer::{
+    infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
+};
+use crate::types::signatures::Parameter;
+use crate::types::{FunctionType, ProgramEnvironment};
+use crate::{Db, FxIndexMap};
+
+/// reports what pytest refuses of each test and fixture of `file`, of each call of a fixture, of
+/// each `request.getfixturevalue` call and of each `request.param` read
+pub(in crate::types) fn report_function_checks(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    diagnostics: &mut TypeCheckDiagnostics,
+) {
+    if !db.should_check_file(file.file(db)) {
+        return;
+    }
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let mut nodes = Nodes::default();
+    source_order::walk_body(&mut nodes, parsed.suite());
+    if nodes.is_empty() {
+        return;
+    }
+    let env = ProgramEnvironment::from_file(file);
+    let mut checks = Checks {
+        db,
+        env: &env,
+        file,
+        parsed: &parsed,
+        contexts: FxIndexMap::default(),
+    };
+    for function in nodes.functions {
+        checks.check_function(function);
+    }
+    for call in nodes.calls {
+        checks.check_call(call);
+    }
+    for attribute in nodes.attributes {
+        checks.check_request_param(attribute);
+    }
+    for (_, context) in checks.contexts {
+        diagnostics.extend(&context.finish().diagnostics);
+    }
+}
+
+/// the functions, calls and loaded attributes of a module, in any scope
+#[derive(Default)]
+struct Nodes<'ast> {
+    functions: Vec<&'ast ast::StmtFunctionDef>,
+    calls: Vec<&'ast ast::ExprCall>,
+    attributes: Vec<&'ast ast::ExprAttribute>,
+}
+
+impl Nodes<'_> {
+    fn is_empty(&self) -> bool {
+        self.functions.is_empty() && self.calls.is_empty() && self.attributes.is_empty()
+    }
+}
+
+impl<'ast> SourceOrderVisitor<'ast> for Nodes<'ast> {
+    fn enter_node(&mut self, node: AnyNodeRef<'ast>) -> TraversalSignal {
+        match node {
+            AnyNodeRef::StmtFunctionDef(function) => self.functions.push(function),
+            AnyNodeRef::ExprCall(call) => self.calls.push(call),
+            AnyNodeRef::ExprAttribute(attribute) if attribute.ctx.is_load() => {
+                self.attributes.push(attribute);
+            }
+            // `request.param += 1` reads the attribute before it writes it
+            AnyNodeRef::StmtAugAssign(assign) => {
+                if let ast::Expr::Attribute(attribute) = &*assign.target {
+                    self.attributes.push(attribute);
+                }
+            }
+            _ => {}
+        }
+        TraversalSignal::Traverse
+    }
+}
+
+struct Checks<'db, 'a> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    parsed: &'a ParsedModuleRef,
+    /// the context of each scope a diagnostic is reported in
+    contexts: FxIndexMap<FileScopeId, InferContext<'db, 'a>>,
+}
+
+impl<'db, 'a> Checks<'db, 'a> {
+    fn context(&mut self, scope: FileScopeId) -> &InferContext<'db, 'a> {
+        self.contexts.entry(scope).or_insert_with(|| {
+            InferContext::new(
+                self.db,
+                self.env,
+                scope.to_scope_id(self.db, self.file),
+                self.file.file(self.db),
+                self.file,
+                self.parsed,
+            )
+        })
+    }
+
+    /// checks a pytest test or fixture: its parameters against the fixtures they resolve to. a
+    /// function pytest does not manage is left untouched. its `parametrize` marks are checked
+    /// with the module, as pytest collects it (see `pytest::report_collection_failures`)
+    fn check_function(&mut self, node: &ast::StmtFunctionDef) {
+        let db = self.db;
+        let index = semantic_index(db, self.file);
+        let definition = index.expect_single_definition(db, node);
+        let Some(function) = infer_definition_types(db, definition).function_type(definition)
+        else {
+            return;
+        };
+        if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
+            return;
+        }
+        let scope = index.node_scope(NodeWithScopeRef::Function(node));
+        let callable = function.signature(db);
+        let Some(signature) = callable.iter().last() else {
+            return;
+        };
+        let mut marks_unread: Option<bool> = None;
+        for parameter in signature.parameters() {
+            if parameter.is_variadic() || parameter.is_keyword_variadic() {
+                continue;
+            }
+            let Some(name) = parameter.name() else {
+                continue;
+            };
+            // a name a `parametrize` mark passes directly is no fixture's
+            if let Some(values) = parametrized_values(db, function, name) {
+                self.check_parametrized_values(scope, parameter, name, &values);
+                continue;
+            }
+            if !is_fixture_request(db, function, name) {
+                continue;
+            }
+            let Some(range) = parameter
+                .definition()
+                .map(|definition| definition.focus_range(db, self.parsed).range())
+            else {
+                continue;
+            };
+
+            self.check_fixture_request(scope, function, name, range);
+
+            if let Some((node, class)) = missing_under(db, function, name)
+                && !*marks_unread.get_or_insert_with(|| test_marks_may_be_unread(db, function))
+                && let Some(builder) = self.context(scope).report_lint(&UNKNOWN_FIXTURE, range)
+            {
+                report_unknown_fixture(db, builder, name, UnknownFixture::Under(node, class));
+            }
+
+            match resolve_fixture(db, self.env, function, name) {
+                FixtureResolution::Resolved(fixture) => {
+                    // only an explicitly annotated parameter can disagree with its fixture; an
+                    // unannotated one adopts the fixture's type, whether it is left gradual or
+                    // given an anonymous hole
+                    if !parameter.should_annotation_be_displayed()
+                        || parameter.annotated_type().is_inferred_parameter_hole(db)
+                    {
+                        continue;
+                    }
+                    let Some(provided) = fixture.provided_type else {
+                        continue;
+                    };
+                    let declared = parameter.annotated_type();
+                    if provided.is_assignable_to(db, self.env, declared) {
+                        continue;
+                    }
+                    let env = self.env;
+                    let Some(builder) = self
+                        .context(scope)
+                        .report_lint(&INVALID_FIXTURE_TYPE, range)
+                    else {
+                        continue;
+                    };
+                    let mut diagnostic = builder.into_diagnostic(format_args!(
+                        "Fixture `{name}` provides `{}`, but the parameter is annotated `{}`",
+                        provided.display(db, env),
+                        declared.display(db, env),
+                    ));
+                    if let Some(fixture_definition) = fixture.definition {
+                        let fixture_module =
+                            parsed_module(db, fixture_definition.program_file(db).python_file(db))
+                                .load(db);
+                        let span = Span::from(fixture_definition.focus_range(db, &fixture_module));
+                        diagnostic
+                            .annotate(Annotation::secondary(span).message("fixture defined here"));
+                    }
+                }
+                FixtureResolution::Undetermined => {}
+                FixtureResolution::Missing => {
+                    // a fixture asking for its own name with nothing of it to override asks for
+                    // itself, which pytest refuses as a recursive dependency rather than a fixture
+                    // it does not find (see `pytest::report_fixture_cycles`)
+                    if is_own_name(db, function, name) && requests_may_be_recursive(db, function) {
+                        continue;
+                    }
+                    // a mark the checker does not read may pass the name
+                    if !*marks_unread.get_or_insert_with(|| test_marks_may_be_unread(db, function))
+                        && let Some(builder) =
+                            self.context(scope).report_lint(&UNKNOWN_FIXTURE, range)
+                    {
+                        report_unknown_fixture(db, builder, name, UnknownFixture::Anywhere);
+                    }
+                }
+            }
+        }
+    }
+
+    /// checks what pytest refuses of a fixture's request of `name`, made by the parameter at
+    /// `range`, as it sets the fixture up: a fixture of a narrower scope. a request that leads back
+    /// to the fixture is checked once the file is inferred (see `pytest::report_fixture_cycles`)
+    fn check_fixture_request(
+        &mut self,
+        scope: FileScopeId,
+        function: FunctionType<'db>,
+        name: &Name,
+        range: TextRange,
+    ) {
+        let db = self.db;
+        let Some(mismatch) = scope_mismatch(db, function, name) else {
+            return;
+        };
+        let Some(builder) = self
+            .context(scope)
+            .report_lint(&FIXTURE_SCOPE_MISMATCH, range)
+        else {
+            return;
+        };
+        let requesting = mismatch.requesting.as_str();
+        let function_name = function.name(db);
+        let mut diagnostic = match &*mismatch.requested {
+            [(_, first), rest @ ..] if rest.iter().all(|(_, scope)| scope == first) => builder
+                .into_diagnostic(format_args!(
+                    "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
+                     a `{}`-scoped fixture",
+                    first.as_str(),
+                )),
+            _ => builder.into_diagnostic(format_args!(
+                "`{requesting}`-scoped fixture `{function_name}` requests `{name}`, \
+                 a fixture of a narrower scope",
+            )),
+        };
+        for (fixture, scope) in &mismatch.requested {
+            let fixture_module =
+                parsed_module(db, fixture.program_file(db).python_file(db)).load(db);
+            diagnostic.annotate(
+                Annotation::secondary(Span::from(fixture.focus_range(db, &fixture_module)))
+                    .message(format_args!(
+                        "`{name}` is defined here with scope `{}`",
+                        scope.as_str()
+                    )),
+            );
+        }
+        diagnostic.info(
+            "pytest fails every test that uses the fixture with a `ScopeMismatch`: \
+             a fixture can only request fixtures of its own scope or a wider one",
+        );
+    }
+
+    /// checks the values `parametrize` marks pass a test's parameter against its annotation,
+    /// each value reported where it is written. a value of a gradual type is not checked
+    fn check_parametrized_values(
+        &mut self,
+        scope: FileScopeId,
+        parameter: &Parameter<'db>,
+        name: &Name,
+        values: &[ParametrizedValue<'db>],
+    ) {
+        let (db, env) = (self.db, self.env);
+        // an unannotated parameter takes the values' type
+        if !parameter.should_annotation_be_displayed()
+            || parameter.annotated_type().is_inferred_parameter_hole(db)
+        {
+            return;
+        }
+        let declared = parameter.annotated_type();
+        // a type variable of the test is solved by what pytest passes it
+        if declared.has_typevar(db, env) {
+            return;
+        }
+        let Some(parameter_range) = parameter
+            .definition()
+            .map(|definition| definition.focus_range(db, self.parsed).range())
+        else {
+            return;
+        };
+        for value in values {
+            // each value is checked as the value of an assignment to the annotation would be,
+            // with the annotation as its context
+            let ty = value.declared_as(db, declared);
+            if ty.is_dynamic() || ty.is_assignable_to(db, env, declared) {
+                continue;
+            }
+            // a value written in another module, as a mark a variable there holds is, is
+            // reported at the parameter
+            let file = value.file(db);
+            let in_file = file == self.file;
+            let range = if in_file {
+                value.range()
+            } else {
+                parameter_range
+            };
+            let context = self.context(scope);
+            let Some(builder) = context.report_lint(&INVALID_FIXTURE_TYPE, range) else {
+                continue;
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`parametrize` passes `{}` to `{name}`, which is annotated `{}`",
+                ty.display(db, env),
+                declared.display(db, env),
+            ));
+            if in_file {
+                diagnostic.annotate(
+                    Annotation::secondary(context.span(parameter_range))
+                        .message("passed to this parameter"),
+                );
+            } else {
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(file.file(db)).with_range(value.range()))
+                        .message("value passed here"),
+                );
+            }
+        }
+    }
+
+    /// checks a call: of a name that certainly holds a fixture, where it certainly fails the test
+    /// that makes it (see [`direct_fixture_call`]), and of `request.getfixturevalue` with a fixture
+    /// pytest certainly does not find (see [`fixture_value_request`])
+    fn check_call(&mut self, call: &ast::ExprCall) {
+        let db = self.db;
+        let index = semantic_index(db, self.file);
+        let Some(scope) = index.try_expression_scope_id(&ExprRef::Call(call)) else {
+            return;
+        };
+        let scope_id = scope.to_scope_id(db, self.file);
+        if let ast::Expr::Name(callee) = &*call.func
+            && let Some(fixture_call) = direct_fixture_call(db, scope_id, callee, call.range())
+            && let Some(builder) = self.context(scope).report_lint(&DIRECT_FIXTURE_CALL, call)
+        {
+            let mut diagnostic = match &fixture_call.name {
+                Some(name) if *name != callee.id => builder.into_diagnostic(format_args!(
+                    "Fixture `{name}` is called directly, through `{}`",
+                    callee.id
+                )),
+                _ => builder
+                    .into_diagnostic(format_args!("Fixture `{}` is called directly", callee.id)),
+            };
+            let fixture_module =
+                parsed_module(db, fixture_call.fixture.program_file(db).python_file(db)).load(db);
+            let declared = fixture_call.name.as_ref().unwrap_or(&callee.id);
+            diagnostic.annotate(
+                Annotation::secondary(Span::from(
+                    fixture_call.fixture.focus_range(db, &fixture_module),
+                ))
+                .message(format_args!("`{declared}` is declared a fixture here")),
+            );
+            diagnostic.info(
+                "pytest fails the test whenever a fixture is called; \
+                 a test or fixture gets its value by requesting it as a parameter",
+            );
+        }
+
+        let Some(callee) =
+            infer_complete_scope_types(db, scope_id).try_expression_type(&*call.func)
+        else {
+            return;
+        };
+        if let Some(request) = fixture_value_request(db, self.env, scope_id, call, callee)
+            && let Some(unknown) = request.unknown
+            && let Some(builder) = self
+                .context(scope)
+                .report_lint(&UNKNOWN_FIXTURE, request.range)
+        {
+            report_unknown_fixture(db, builder, &request.name, unknown);
+        }
+    }
+
+    /// checks `request.param` read off the `request` of a test or of a fixture pytest never passes
+    /// a parameter (see [`missing_request_param`])
+    fn check_request_param(&mut self, attribute: &ast::ExprAttribute) {
+        let db = self.db;
+        let ast::Expr::Name(receiver) = &*attribute.value else {
+            return;
+        };
+        if attribute.attr.as_str() != "param" {
+            return;
+        }
+        let index = semantic_index(db, self.file);
+        let Some(scope) = index.try_expression_scope_id(&ExprRef::Attribute(attribute)) else {
+            return;
+        };
+        let scope_id = scope.to_scope_id(db, self.file);
+        let Some(mut receiver_type) =
+            infer_complete_scope_types(db, scope_id).try_expression_type(&*attribute.value)
+        else {
+            return;
+        };
+        // `request?.param` reads `param` off the `request` that is present
+        if attribute.optional
+            && self.file.file(db).source_type(db).is_basedpython()
+            && let Some(present) = optional_chain_present_value(db, self.env, receiver_type)
+        {
+            receiver_type = present;
+        }
+        let Some(function) =
+            missing_request_param(db, self.env, scope_id, attribute, receiver, receiver_type)
+        else {
+            return;
+        };
+        let Some(builder) = self
+            .context(scope)
+            .report_lint(&MISSING_REQUEST_PARAM, attribute)
+        else {
+            return;
+        };
+        let name = function.name(db);
+        if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestFixture) {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`request.param` is read, but pytest passes fixture `{name}` no parameter"
+            ));
+            diagnostic.info(
+                "it declares no `params`, and no `parametrize` mark passes it one with `indirect`",
+            );
+            diagnostic.info(
+                "pytest fails every test that uses it with \
+                 `AttributeError: 'SubRequest' object has no attribute 'param'`",
+            );
+        } else {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`request.param` is read, but pytest passes test `{name}` no parameter"
+            ));
+            diagnostic.info(
+                "pytest passes parameters only to fixtures, and fails the test with \
+                 `AttributeError: 'TopRequest' object has no attribute 'param'`",
+            );
+        }
+    }
+}

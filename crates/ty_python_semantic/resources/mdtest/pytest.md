@@ -12233,6 +12233,25 @@ import pytest
 def test_mode(mode, level) -> None: ...
 ```
 
+`request.param += 1` reads the attribute before it writes it, and `request?.param` reads it off the
+`request` that is present:
+
+`test_reads.py`:
+
+```py
+def test_increments(request) -> None:
+    request.param += 1  # error: [missing-request-param]
+```
+
+`test_chained.by`:
+
+```by
+import pytest
+
+def test_chained(request: pytest.FixtureRequest | None) -> None:
+    request?.param  # error: [missing-request-param]
+```
+
 ## A fixture is requested, not called
 
 What `@pytest.fixture` gives back fails the test whenever it is called, with an exception

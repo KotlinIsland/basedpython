@@ -67,6 +67,7 @@ use crate::{Db, FxIndexSet};
 
 pub(super) use builder::MethodCall;
 use builder::TypeInferenceBuilder;
+pub(in crate::types) use builder::optional_chain_present_value;
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};

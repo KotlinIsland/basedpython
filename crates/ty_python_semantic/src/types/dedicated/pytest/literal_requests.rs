@@ -31,7 +31,7 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
 
 use super::collection::{PytestTestKind, pytest_tests_in_file};
-use super::fixture_values::named_value;
+use super::fixture_values::{Reading, named_value};
 use super::fixtures::FixtureExposure;
 use super::marks::MarkArguments;
 use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
@@ -179,9 +179,14 @@ pub fn literal_fixture_request_type<'db>(
     let env = ProgramEnvironment::from_file(file);
     let mut provided = Vec::new();
     for requester in &string.requesters {
-        let value = named_value(db, &env, requester.function(), &string.name, || {
-            requester.lookup(db, &string.name)
-        });
+        let value = named_value(
+            db,
+            &env,
+            requester.function(),
+            &string.name,
+            Reading::TypeAndFailure,
+            || requester.lookup(db, &string.name),
+        );
         match (value.ty, value.failure) {
             (Some(ty), _) => provided.push(ty),
             // a request that fails gives nothing

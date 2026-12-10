@@ -103,7 +103,6 @@ pub(crate) use crate::types::callable::{CallableType, CallableTypes};
 pub(crate) use crate::types::class_base::ClassBase;
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::{LintDiagnosticGuard, LintDiagnosticGuardBuilder};
-pub(crate) use crate::types::dedicated::role::function_framework_role;
 pub use crate::types::dedicated::role::{
     FrameworkRole, class_body_annotation_is_semantic, class_framework_role,
 };
@@ -374,6 +373,9 @@ pub(crate) fn check_types_with(
     // basedpython: a fixture's requests are read for a cycle once every fixture is inferred, as
     // reading them may infer the fixture that asks
     dedicated::pytest::report_fixture_cycles(db, file, &mut diagnostics);
+    // basedpython: what pytest refuses of a test, a fixture or a call is read off the nodes the
+    // project collects it under, which the inference of a body must not ask
+    dedicated::pytest::report_function_checks(db, file, &mut diagnostics);
 
     diagnostics.extend_diagnostics(
         index
