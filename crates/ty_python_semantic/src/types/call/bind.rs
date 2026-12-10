@@ -2009,7 +2009,6 @@ impl<'db> Bindings<'db> {
         let to_bool = |ty: &Option<Type<'_>>, default| {
             ty.map_or(Some(default), |ty| match ty.as_literal_value_kind() {
                 Some(LiteralValueTypeKind::Bool(value)) => Some(value),
-                Some(LiteralValueTypeKind::IntRange(_)) => None,
                 _ => None,
             })
         };

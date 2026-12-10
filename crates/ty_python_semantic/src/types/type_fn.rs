@@ -333,7 +333,6 @@ fn describe_type<'db>(
             LiteralValueTypeKind::Bool(value) => Some(value.to_string()),
             LiteralValueTypeKind::Int(value) => Some(value.as_i64().to_string()),
             LiteralValueTypeKind::String(value) => Some(json_string(value.value(db))),
-            LiteralValueTypeKind::IntRange(_) => None,
             _ => None,
         },
         _ => None,

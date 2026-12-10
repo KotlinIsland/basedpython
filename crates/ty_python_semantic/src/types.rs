@@ -4469,7 +4469,6 @@ impl<'db> Type<'db> {
         match self.as_literal_value_kind() {
             Some(LiteralValueTypeKind::Int(value)) => Some(value.as_i64()),
             Some(LiteralValueTypeKind::Bool(value)) => Some(i64::from(value)),
-            Some(LiteralValueTypeKind::IntRange(_)) => None,
             _ => None,
         }
     }
@@ -5952,7 +5951,6 @@ impl<'db> Type<'db> {
                     && let Some(length) = match literal.kind() {
                         LiteralValueTypeKind::Bytes(bytes) => Some(bytes.python_len(db)),
                         LiteralValueTypeKind::String(string) => Some(string.python_len(db)),
-                        LiteralValueTypeKind::IntRange(_) => None,
                         _ => None,
                     }
                     && let Ok(length) = i64::try_from(length) =>
@@ -6013,7 +6011,6 @@ impl<'db> Type<'db> {
         match self.as_literal_value()?.kind() {
             LiteralValueTypeKind::String(_) if name != "__len__" => Some(Self::literal_string()),
             LiteralValueTypeKind::Int(_) => Some(Self::int_literal(0)),
-            LiteralValueTypeKind::IntRange(_) => None,
             _ => None,
         }
     }
@@ -8650,7 +8647,6 @@ impl<'db> Type<'db> {
                 Type::LiteralValue(literal) => match literal.kind() {
                     LiteralValueTypeKind::Int(value) => (value.as_i64() >= 0).then_some(ty),
                     LiteralValueTypeKind::Bool(value) => Some(Type::int_literal(i64::from(value))),
-                    LiteralValueTypeKind::IntRange(_) => None,
                     _ => None,
                 },
                 Type::Union(union) => union.try_map(db, env, |element| {
@@ -8673,7 +8669,6 @@ impl<'db> Type<'db> {
             && let Some(length) = match literal.kind() {
                 LiteralValueTypeKind::String(string) => Some(string.python_len(db)),
                 LiteralValueTypeKind::Bytes(bytes) => Some(bytes.python_len(db)),
-                LiteralValueTypeKind::IntRange(_) => None,
                 _ => None,
             }
         {
@@ -9447,7 +9442,6 @@ impl<'db> Type<'db> {
                 LiteralValueTypeKind::Enum(enum_literal) => enum_literal
                     .enum_class_instance(db, env)
                     .bindings_impl(db, env, recursion_guard),
-                LiteralValueTypeKind::IntRange(_) => CallableBinding::not_callable(self).into(),
                 _ => CallableBinding::not_callable(self).into(),
             },
 

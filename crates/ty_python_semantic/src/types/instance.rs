@@ -623,7 +623,6 @@ impl<'db> NominalInstanceType<'db> {
             Type::LiteralValue(literal) => match literal.kind() {
                 LiteralValueTypeKind::Int(n) => i32::try_from(n.as_i64()).map(Some).ok(),
                 LiteralValueTypeKind::Bool(b) => Some(Some(i32::from(b))),
-                LiteralValueTypeKind::IntRange(_) => None,
                 _ => None,
             },
             Type::NominalInstance(instance)

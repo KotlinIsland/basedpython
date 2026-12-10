@@ -1302,7 +1302,6 @@ pub(super) fn as_f64_value(kind: LiteralValueTypeKind<'_>) -> Option<f64> {
         #[expect(clippy::cast_precision_loss)]
         LiteralValueTypeKind::Int(n) => Some(n.as_i64() as f64),
         LiteralValueTypeKind::Float(f) => Some(f.as_f64()),
-        LiteralValueTypeKind::IntRange(_) => None,
         _ => None,
     }
 }
@@ -1315,7 +1314,6 @@ fn as_complex_operand<'db>(
 ) -> Option<ComplexOperand> {
     match kind {
         LiteralValueTypeKind::Complex(c) => Some(ComplexOperand::Complex(c.re(db), c.im(db))),
-        LiteralValueTypeKind::IntRange(_) => None,
         _ => as_f64_value(kind).map(ComplexOperand::Real),
     }
 }

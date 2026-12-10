@@ -75,7 +75,6 @@ impl<'db> Type<'db> {
                 Some(LiteralValueTypeKind::Bool(bool_val)) => Truthiness::from(bool_val),
                 Some(LiteralValueTypeKind::Int(int_val)) => Truthiness::from(int_val.as_i64() != 0),
                 // anything else is handled lower down
-                Some(LiteralValueTypeKind::IntRange(_)) => Truthiness::Ambiguous,
                 _ => Truthiness::Ambiguous,
             }
         };

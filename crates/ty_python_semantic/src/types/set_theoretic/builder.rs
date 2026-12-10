@@ -3203,7 +3203,6 @@ impl<'db> InnerIntersectionBuilder<'db> {
                                 LiteralValueTypeKind::Bool(bool_value) => {
                                     new_positive = Type::bool_literal(!bool_value);
                                 }
-                                LiteralValueTypeKind::IntRange(_) => continue,
                                 _ => continue,
                             },
                             // `bool & ~AlwaysTruthy` -> `Literal[False]`
