@@ -298,6 +298,31 @@ class _by_class_value(metaclass=_ByClassValue):
 _by_class_value.__name__ = "type"
 
 
+# what a value the checker reads as a range, `LiteralRange[start, stop]`, is checked against: the
+# exact ints from `start` up to `stop`, with `None` for an open end. a `bool` is not one, nor an
+# instance of an `int` subclass, as neither is to the checker
+class _ByIntRange(type):
+    def __instancecheck__(cls, value):
+        return (
+            type(value) is int
+            and (cls.start is None or cls.start <= value)
+            and (cls.stop is None or value < cls.stop)
+        )
+
+
+_by_int_ranges = {}
+
+
+def _by_int_range(start, stop):
+    found = _by_int_ranges.get((start, stop))
+    if found is None:
+        name = f"LiteralRange[{start}, {stop}]"
+        found = _by_int_ranges.setdefault(
+            (start, stop), _ByIntRange(name, (), {"start": start, "stop": stop})
+        )
+    return found
+
+
 def _soundness_check(_v, _t):
     if not isinstance(_v, _t):
         raise TypeError(

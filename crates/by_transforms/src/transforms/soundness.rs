@@ -797,6 +797,29 @@ mod tests {
         );
     }
 
+    /// a range is checked by its values, which its class would not do: `int` admits every
+    /// other int and a `bool`
+    #[test]
+    fn a_range_is_checked_by_its_values() {
+        let out = check_with(
+            "from typing import Any\nfrom ty_extensions import LiteralRange\ndef f(a: Any, b: LiteralRange[None, 0]) -> LiteralRange[0, 3] | str:\n    y: LiteralRange[0, 10] = a\n    return a\n",
+            crate::SoundnessPositions::all(),
+        );
+        assert!(
+            out.contains("_soundness_check(b, _by_int_range(None, 0))"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("y: LiteralRange[0, 10] = _soundness_check(a, _by_int_range(0, 10))"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("return _soundness_check(a, (_by_int_range(0, 3), str))"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("def _by_int_range"), "got:\n{out}");
+    }
+
     #[test]
     fn field_specifier_assignment_not_checked() {
         // a field-specifier RHS (`dataclasses.field()`, `pydantic.Field()`) is

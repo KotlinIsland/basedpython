@@ -44,6 +44,15 @@ pub enum CheckTarget {
     /// `[list[int]][0]` is a `type[list[int]]` to the checker, and a `types.GenericAlias`, which
     /// no `isinstance(_, type)` admits, to python
     ClassValue,
+    /// a range, `LiteralRange[start, stop]`: the exact ints from `start` up to `stop`, where
+    /// `None` is an open end. python has no class for one, and the runtime makes a class whose
+    /// `isinstance` is `type(v) is int` and the two comparisons, so a `bool` or an instance of an
+    /// `int` subclass is not one, as it is not to the checker
+    IntRange {
+        start: Option<i64>,
+        /// one past the last value, which for a range ending at `i64::MAX` is past `i64`
+        stop: Option<i128>,
+    },
     /// any one of several, which `isinstance` accepts as a tuple
     AnyOf(Vec<CheckTarget>),
 }
@@ -55,6 +64,16 @@ impl CheckTarget {
             Self::Class(name) => name.clone(),
             Self::NoneType => RuntimeSpelling::text("type(None)"),
             Self::ClassValue => RuntimeSpelling::helper(SpellingHelper::ClassValue),
+            Self::IntRange { start, stop } => {
+                let end = |end: Option<String>| end.unwrap_or_else(|| "None".to_owned());
+                let mut spelling = RuntimeSpelling::helper(SpellingHelper::IntRange);
+                spelling.push_str(&format!(
+                    "({}, {})",
+                    end(start.map(|start| start.to_string())),
+                    end(stop.map(|stop| stop.to_string())),
+                ));
+                spelling
+            }
             Self::AnyOf(parts) => {
                 let mut spelling = RuntimeSpelling::text("(");
                 spelling.push(&RuntimeSpelling::join(
@@ -541,8 +560,19 @@ fn target<'db>(
         Type::GenericAlias(_) | Type::SubclassOf(_) => Some(CheckTarget::ClassValue),
         Type::TypeIs(_) | Type::TypeGuard(_) => builtin_target(db, env, file, "bool"),
         Type::TypeAlias(alias) => target(db, env, file, alias.value_type(db), depth + 1),
-        // a literal the source declared (`cast(1 | 2, v)`, `-> 1`) is kept exact by promotion,
-        // and is checked against its class as an inferred one is
+        // a range the source declared is kept exact by promotion, and is checked exactly: the
+        // values it holds are what a check of it is for, and its class admits a `bool`
+        Type::LiteralValue(literal)
+            if let LiteralValueTypeKind::IntRange(range) = literal.kind() =>
+        {
+            let interval = range.interval(db);
+            Some(CheckTarget::IntRange {
+                start: interval.lower(),
+                stop: interval.stop(),
+            })
+        }
+        // any other literal the source declared (`cast(1 | 2, v)`, `-> 1`) is kept exact by
+        // promotion too, and is checked against its class as an inferred one is
         Type::LiteralValue(literal) => {
             target(db, env, file, literal.fallback_instance(db, env), depth + 1)
         }

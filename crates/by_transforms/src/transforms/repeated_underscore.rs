@@ -764,6 +764,7 @@ impl<'src> WrittenNames<'src> {
             SpellingHelper::Specialization => crate::runtime::SPECIALIZATION,
             SpellingHelper::Subscript => crate::runtime::SUBSCRIPT,
             SpellingHelper::ClassValue => crate::runtime::CLASS_VALUE,
+            SpellingHelper::IntRange => crate::runtime::INT_RANGE,
         };
         if let Some(spelling_helpers) = self.spelling_helpers {
             spelling_helpers

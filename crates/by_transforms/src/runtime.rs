@@ -114,6 +114,7 @@ helpers! {
     GENERIC_CLASS = "generic_class",
     GENERIC_CLASS_WITH_KEYWORDS = "generic_class_with_keywords",
     CLASS_VALUE = "_by_class_value",
+    INT_RANGE = "_by_int_range",
     TYPE_ARGUMENT = "_type_argument",
     DISCARD = "_by_discard",
     RAISE = "_by_raise",

@@ -17030,7 +17030,8 @@ impl Lowering<'_, '_> {
                 SoundSpelling::Class(name)
             }
             CheckTarget::NoneType => SoundSpelling::NoneType,
-            CheckTarget::ClassValue => return None,
+            // a range is checked by its values, which no class test spells
+            CheckTarget::ClassValue | CheckTarget::IntRange { .. } => return None,
             CheckTarget::AnyOf(parts) => SoundSpelling::AnyOf(
                 parts
                     .iter()
@@ -17045,7 +17046,7 @@ impl Lowering<'_, '_> {
         match target {
             CheckTarget::AnyOf(parts) => parts.iter().any(|part| self.proves(ty, part)),
             CheckTarget::NoneType => *ty == RType::NONE,
-            CheckTarget::ClassValue => false,
+            CheckTarget::ClassValue | CheckTarget::IntRange { .. } => false,
             CheckTarget::Class(name) => {
                 // a `private` class is never one the lowering emits, nor a builtin
                 if name.reads_module_private() {
@@ -17100,6 +17101,11 @@ impl Lowering<'_, '_> {
                 return Err(Decline::new(
                     "a soundness check on a value read as a class, which may be a specialization \
                      of one, is not lowered",
+                ));
+            }
+            CheckTarget::IntRange { .. } => {
+                return Err(Decline::new(
+                    "a soundness check on a value read as a range of ints is not lowered",
                 ));
             }
             CheckTarget::AnyOf(parts) => SoundTarget::AnyOf(

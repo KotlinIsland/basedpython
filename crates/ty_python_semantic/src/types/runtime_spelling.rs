@@ -142,6 +142,8 @@ pub enum SpellingHelper {
     Subscript,
     /// `_by_class_value`, what `isinstance` is asked of a value the checker reads as a class
     ClassValue,
+    /// `_by_int_range`, what `isinstance` is asked of a value the checker reads as a range
+    IntRange,
 }
 
 impl RuntimeSpelling {
