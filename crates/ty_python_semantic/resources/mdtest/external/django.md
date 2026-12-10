@@ -2765,6 +2765,28 @@ Book.objects.distinct("title", "author__name")  # ok
 Book.objects.distinct("titel")
 ```
 
+`order_by()`, `earliest()` and `latest()` hand their names to `Query.add_ordering`, which reads a
+leading `-` as descending and `?` alone as random. the other methods read a name as it is written:
+
+`ordering.py`:
+
+```py
+from mdtest_snippet import Author
+
+Author.objects.order_by("-name", "?")  # ok
+Author.objects.latest("-age")  # ok
+Author.objects.values("name")  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `-name`"
+Author.objects.values("-name")
+
+# error: [invalid-field-lookup] "Model `Author` has no field `-name`"
+Author.objects.only("-name")
+
+# error: [invalid-field-lookup] "Model `Author` has no field `?`"
+Author.objects.order_by("-?")
+```
+
 ## `update()` keywords
 
 `update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a

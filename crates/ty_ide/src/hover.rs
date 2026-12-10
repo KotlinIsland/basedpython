@@ -972,6 +972,32 @@ def q():
         "#);
     }
 
+    #[test]
+    fn hover_django_field_string_reads_a_minus_only_where_it_orders() {
+        // `values()` reads `-title` as written, which names no field
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.values("-ti<CURSOR>tle")
+"#,
+        );
+        builder.site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def values(self, *fields: str) -> QuerySet[_M, Any]: ...",
+        );
+        let test = builder.build();
+
+        assert_snapshot!(test.hover(), @"Hover provided no content");
+    }
+
     /// a string naming a fixture shows what the fixture pytest finds for it provides, and what its
     /// function documents
     #[test]

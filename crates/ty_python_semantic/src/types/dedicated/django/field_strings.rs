@@ -152,8 +152,9 @@ impl AdminOption {
 pub(in crate::types) enum FieldReading<'db> {
     /// a lookup: fields through relations, then the lookups and transforms of the last
     Lookup,
-    /// an ordering or a field name: a leading `-` orders descending and `?` at random, the rest
-    /// is a lookup
+    /// an ordering: a leading `-` orders descending and `?` alone at random, the rest is a lookup
+    Ordering,
+    /// a field name of `values()`, `only()` and the like, which take no ordering prefix: a lookup
     FieldName,
     /// drf's `SearchFilter`: a leading `^`, `=`, `@` or `$` picks the lookup, the rest is one
     Search,
@@ -270,14 +271,14 @@ impl<'db> FieldString<'db> {
                 }
                 read
             }
-            FieldReading::FieldName => {
-                let path = value.strip_prefix('-').unwrap_or(value);
-                // `?` orders at random
-                if path == "?" || path.is_empty() {
+            FieldReading::Ordering => {
+                if value == "?" {
                     return FieldPath::nothing();
                 }
+                let path = value.strip_prefix('-').unwrap_or(value);
                 lookup_path(db, env, model, path, value.len() - path.len())
             }
+            FieldReading::FieldName => lookup_path(db, env, model, value, 0),
             FieldReading::Search => {
                 let path = value.strip_prefix(['^', '=', '@', '$']).unwrap_or(value);
                 if path.is_empty() {
@@ -871,7 +872,7 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
         return strings(
             FieldSite::ModelOrdering,
             models,
-            FieldReading::FieldName,
+            FieldReading::Ordering,
             checked,
         )
         .of(&literals);
@@ -1216,6 +1217,11 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
     let mut found = Vec::new();
     match kind {
         QuerysetMethodKind::FieldNames => {
+            // `order_by()`, `earliest()` and `latest()` hand their names to `add_ordering`
+            let orders = matches!(
+                method_name.as_str(),
+                "order_by" | "earliest" | "latest" | "aearliest" | "alatest"
+            );
             let literals: Vec<&ast::ExprStringLiteral> = call
                 .arguments
                 .args
@@ -1224,12 +1230,19 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 .filter(|literal| is_wanted(only, literal))
                 .filter(|literal| {
                     let name = literal.value.to_str();
-                    !is_added(name.strip_prefix('-').unwrap_or(name))
+                    !is_added(if orders {
+                        name.strip_prefix('-').unwrap_or(name)
+                    } else {
+                        name
+                    })
                 })
                 .collect();
-            found.extend(
-                strings(FieldSite::QuerysetFieldNames, FieldReading::FieldName).of(&literals),
-            );
+            let reading = if orders {
+                FieldReading::Ordering
+            } else {
+                FieldReading::FieldName
+            };
+            found.extend(strings(FieldSite::QuerysetFieldNames, reading).of(&literals));
         }
         QuerysetMethodKind::Lookup => {
             // `filter(**{"title": …})`: each key of an unpacked dict display is a keyword
