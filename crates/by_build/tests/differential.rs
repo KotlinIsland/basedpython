@@ -28599,21 +28599,18 @@ def alias_answers() -> int:
     );
 }
 
-/// the place a module-level name still keeps what the body put there, and two it used to
+/// three places a module-level name used to keep what the body put there
 ///
 /// a set's member and a dict's key are hashed on, so each used to be refused rather than
 /// moved. both move now: the dict is keyed again in the order it held its keys, and the set
 /// is built again from its members, each the same object as before.
 ///
-/// a module-level *tuple* is the one left, and it is a different reason. a tuple cannot be
-/// written, so settling one builds a copy; the module name is only ever rebound to a
-/// value that *is* something replaced, and a copy is not — putting one where the original
-/// stood would break every other holder's `is` against it, and a second holder walked
-/// separately would get a copy of its own. this is not about functions: `PAIR = (Cls,)`
-/// diverges the same way, and did before any of this. a tuple written in a *class* body
-/// is carried across as the settled copy and agrees
+/// a module-level *tuple* cannot be written, so settling one builds a copy. the copy is
+/// remembered as a moved instance is, so the module name is rebound to it and every other
+/// holder that is settled takes the same one — see
+/// `a_tuple_holding_what_the_module_replaced_is_one_copy_for_every_holder`
 #[test]
-fn a_module_level_name_that_only_reaches_a_definition_keeps_what_the_body_put_there() {
+fn a_module_level_name_that_only_reaches_a_definition_holds_what_replaced_it() {
     let Some((python, toolchain)) = environment() else {
         return;
     };
@@ -28652,15 +28649,238 @@ PAIR = (proxy,)
          print(m.proxy in m.MEMBERS, m.proxy in m.KEYED, m.PAIR[0] is m.proxy)\n\
          print(next(iter(m.MEMBERS))(), m.KEYED[next(iter(m.KEYED))], m.PAIR[0]())\n",
     );
-    // python answers `True True True` on the first line. a set's member and a dict's key
-    // move, and the set and the dict are built again, so `MEMBERS` and `KEYED` agree; a
-    // tuple is the definition's own, so `PAIR` does not. the second line is what the
-    // divergence still cannot reach: what is held there computes what the forwarder
-    // computes, so nothing but identity sees it
+    // a set's member and a dict's key move, and the set and the dict are built again, and
+    // `PAIR` is rebound to its copy, so all three agree with python
     assert_eq!(
         out,
-        "True True False\n\
+        "True True True\n\
          7 held 7"
+    );
+}
+
+/// a tuple holding something the module replaced — an instance one of its classes built, a
+/// class, a function — cannot be written, so it is settled as a copy, and the copy is
+/// remembered: the module-level name is rebound to it, and a class body that took the same
+/// tuple takes the same copy, so the two are one object as they are to python
+#[test]
+fn a_tuple_holding_what_the_module_replaced_is_one_copy_for_every_holder() {
+    agree_python(
+        "tuplecopies",
+        "\
+class Ten:
+    def __init__(self) -> None:
+        self.v = 10
+
+    def get(self) -> int:
+        return self.v
+
+
+def tenf() -> int:
+    return 10
+
+
+ten = Ten()
+INTS = (10,)
+INSTANCES = (ten,)
+CLASSES = (Ten, int)
+FUNCTIONS = (tenf,)
+NESTED = ((Ten,), 1)
+
+
+class Konst:
+    ints = INTS
+    instances = INSTANCES
+    classes = CLASSES
+    functions = FUNCTIONS
+    nested = NESTED
+
+    def get(self) -> int:
+        return 1
+
+
+def is_kind(x: object) -> bool:
+    return isinstance(x, CLASSES)
+",
+        &[
+            "m.Konst.__dict__['ints'] is m.INTS",
+            "(m.Konst.__dict__['instances'] is m.INSTANCES, m.INSTANCES[0] is m.ten)",
+            "(m.Konst.__dict__['classes'] is m.CLASSES, m.CLASSES[0] is m.Ten)",
+            "(m.is_kind(m.Ten()), isinstance(m.Ten(), m.CLASSES))",
+            "(m.Konst.__dict__['functions'] is m.FUNCTIONS, m.FUNCTIONS[0] is m.tenf)",
+            "(m.Konst.__dict__['nested'] is m.NESTED, m.NESTED[0][0] is m.Ten)",
+        ],
+    );
+}
+
+/// a tuple of a subclass is settled as an instance of the same class. its state is its items
+/// and its instance dict, so the dict is settled in place, and an item that moved makes a new
+/// instance by `tuple.__new__(cls, items)`, handed what the old one's dict held — whatever
+/// arguments the class's own `__new__` takes, `namedtuple`'s one by one among them. a name in
+/// the dict that cannot be settled, as `token` cannot, keeps what the body gave it
+#[test]
+fn a_tuple_subclass_holding_a_class_of_the_module_keeps_its_class() {
+    agree_python(
+        "tuplesubclasses",
+        "\
+import typing
+from collections import namedtuple
+
+
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+P = namedtuple(\"P\", \"a b\")
+N = typing.NamedTuple(\"N\", [(\"a\", object), (\"b\", int)])
+Pair = type(\"Pair\", (tuple,), {\"__new__\": lambda cls, a, b: tuple.__new__(cls, (a, b))})
+Tagged = type(\"Tagged\", (tuple,), {})
+
+q = Q()
+TOKEN = object()
+pair = Pair(q, 2)
+tagged = Tagged((Q, 3))
+tagged.extra = \"e\"
+tagged.owner = Q
+tagged.token = TOKEN
+quiet = Tagged((1, 2))
+quiet.owner = Q
+
+
+class C:
+    p = P(Q, 1)
+    n = N(Q, 1)
+    pair = pair
+    tagged = tagged
+    quiet = quiet
+    nested = (P(Q, 1), 5)
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(type(m.C.p).__name__, m.C.p.a is m.Q, m.C.p.b)",
+            "(type(m.C.n).__name__, m.C.n.a is m.Q, m.C.n._fields)",
+            "(type(m.C.pair).__name__, m.C.pair[0] is m.q, m.C.__dict__['pair'] is m.pair)",
+            "(type(m.C.tagged).__name__, m.C.tagged[0] is m.Q, sorted(vars(m.C.tagged)))",
+            "(m.C.tagged.owner is m.Q, m.C.tagged.token is m.TOKEN, m.C.__dict__['tagged'] is m.tagged)",
+            "(m.C.__dict__['quiet'] is m.quiet, m.quiet.owner is m.Q)",
+            "(type(m.C.nested[0]).__name__, m.C.nested[0].a is m.Q)",
+        ],
+    );
+}
+
+/// an instance of a tuple subclass the module compiles is moved onto the compiled class the
+/// way an instance with fields is, its items read straight off it rather than through the
+/// `__iter__` its class wrote
+///
+/// the compiled class keeps no instance dict, so one holding a name of its own has nowhere to
+/// go and is left as the body built it, an instance of the interpreted class — a separate
+/// divergence of the compiled class itself, which `T((1,)).x = 1` already shows
+#[test]
+fn an_instance_of_a_compiled_tuple_subclass_moves_onto_it() {
+    let Some(compiled) = agree_python_built(
+        "tupletwins",
+        "\
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+class T(tuple):
+    def __iter__(self):
+        return iter((\"not\", \"the\", \"items\"))
+
+    def first(self) -> object:
+        return self[0]
+
+
+plain = T((1, 2))
+held = T((Q, 2))
+tagged = T((3,))
+tagged.owner = Q
+
+
+class C:
+    plain = plain
+    held = held
+
+    def hi(self) -> int:
+        return 2
+
+
+def is_t(x: object) -> bool:
+    return isinstance(x, T)
+",
+        &[
+            "(type(m.plain) is m.T, m.is_t(m.plain), m.plain.first(), tuple.__getitem__(m.plain, 1))",
+            "(type(m.held) is m.T, m.held.first() is m.Q)",
+            "(m.C.__dict__['held'] is m.held, m.C.__dict__['plain'] is m.plain)",
+            "(m.tagged.owner is m.Q, list(m.tagged))",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_tupletwins as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(type(m.tagged) is m.T, type(m.tagged).__name__)\n",
+        ),
+        "False T"
+    );
+}
+
+/// a tuple subclass written in C may keep fields past its items, as `time.struct_time` keeps
+/// the ones it does not index, so it cannot be built again from them. one holding a class of
+/// the module is refused rather than settled as a plain tuple, and a class body that took it
+/// keeps the very instance the body made — of its class, and holding the interpreted class
+#[test]
+fn a_tuple_subclass_written_in_c_is_left_as_the_body_made_it() {
+    let Some(compiled) = agree_python_built(
+        "tuplestructseq",
+        "\
+import time
+
+
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+STAMP = time.struct_time((Q, 2, 3, 4, 5, 6, 7, 8, 9))
+
+
+class Konst:
+    stamp = STAMP
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(type(m.Konst.stamp).__name__, m.Konst.__dict__['stamp'] is m.STAMP)",
+            "(m.STAMP.tm_mon, m.STAMP.tm_zone)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_tuplestructseq as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(m.STAMP[0] is m.Q, m.STAMP[0].__name__)\n",
+        ),
+        "False Q"
     );
 }
 

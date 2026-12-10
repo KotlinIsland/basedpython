@@ -6835,9 +6835,9 @@ static PyObject *By_TwinFor(PyObject *value, const By_Twins *twins) {
  * the sixteen methods and an empty registry — it lost everything the body gave it.
  *
  * where a container can be written it is settled in place, so every holder of it sees the
- * same move; where it cannot — a tuple — a settled copy is built and the original left
- * alone. a caller that wants only the moves throws the answer away, which is what
- * `By_SettleTwins` is for.
+ * same move; where it cannot — a tuple — a settled copy is built, of the same class, and
+ * remembered, so every holder that is settled takes the one copy. a caller that wants only
+ * the moves throws the answer away, which is what `By_SettleTwins` is for.
  *
  * a container keeps settling its remaining members after one of them has been refused.
  * that matters for exactly that caller: a dict with one unreachable value still has every
@@ -7718,6 +7718,129 @@ static PyObject *By_SettledTuple(PyObject *value, const By_Twins *twins, int dep
     return moved != NULL ? moved : By_NewRef(value);
 }
 
+/* whether an instance of `type`, a subclass of `tuple`, holds nothing but its items and, where
+ * it keeps one, its instance dict — so that reading those reads everything it holds
+ *
+ * that is every subclass written in python: one may not declare a nonempty `__slots__`, and
+ * keeps no weak reference list. one written in C may keep fields of its own past the items,
+ * as `os.stat_result` keeps the ones it does not index, and its sizes do not add up. below
+ * 3.12 the dict pointer is laid out past the tuple's own fields; from 3.12 it is kept ahead
+ * of the object, where the size does not count it */
+static int By_StateIsItemsAndDict(PyTypeObject *type) {
+    Py_ssize_t accounted = PyTuple_Type.tp_basicsize;
+    if (!PyType_IsSubtype(type, &PyTuple_Type) || type->tp_itemsize != PyTuple_Type.tp_itemsize
+        || type->tp_weaklistoffset != 0) {
+        return 0;
+    }
+#ifdef Py_TPFLAGS_MANAGED_DICT
+    if (type->tp_dictoffset != 0 && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
+        accounted += (Py_ssize_t)sizeof(PyObject *);
+    }
+#else
+    if (type->tp_dictoffset != 0) accounted += (Py_ssize_t)sizeof(PyObject *);
+#endif
+    return accounted == type->tp_basicsize;
+}
+
+/* a tuple of a subclass, settled: the instance itself where nothing it holds had to be
+ * replaced, an instance built again of the same class where something did, and NULL where
+ * neither can be done
+ *
+ * its state is its items and its instance dict (see `By_StateIsItemsAndDict`). the dict can
+ * be written, so it is settled in place as any dict is, and only an item that moved makes
+ * a new instance. that one is made the way the class's own `__new__` ends up making it,
+ * `tuple.__new__(cls, items)`, and handed what the old one's dict holds: running the class's
+ * own `__new__` instead would be calling a constructor whose effects have happened once
+ * already, and its arguments need not be the items — `namedtuple` takes them one by one.
+ *
+ * an instance of one of this module's twins is moved onto the class that replaced it the
+ * same way, item or no item, as an instance with fields is by `By_MovedInstance`. a class
+ * that stands on a twin is refused, as it is anywhere */
+static PyObject *By_SettledTupleOfSubclass(PyObject *value, const By_Twins *twins, int depth) {
+    PyTypeObject *type = Py_TYPE(value), *target = type;
+    PyObject *replacement = By_TwinFor((PyObject *)type, twins);
+    PyObject *dict = NULL, *items = NULL, *made = NULL;
+    if (replacement != NULL) {
+        if (!PyType_Check(replacement)) return NULL;
+        target = (PyTypeObject *)replacement;
+    } else if (!By_SettlesInPlace((PyObject *)type, twins, depth)) {
+        return NULL;
+    }
+    if (!By_StateIsItemsAndDict(type) || !By_StateIsItemsAndDict(target)) return NULL;
+    if (type->tp_dictoffset != 0) {
+        dict = PyObject_GenericGetDict(value, NULL);
+        if (dict == NULL || !PyDict_CheckExact(dict)) goto refused;
+        /* an entry that cannot be settled keeps what the body gave it, as a name a moved
+         * instance carries does (see `By_MovedInstance`), rather than costing the tuple. it
+         * is settled before anything decides whether the tuple can move, because the
+         * instance is what stays where it is if it cannot */
+        (void)By_SettleDictValues(dict, twins, depth);
+        if (target->tp_dictoffset == 0 && PyDict_GET_SIZE(dict) > 0) goto refused;
+    }
+    items = By_SettledTuple(value, twins, depth);
+    if (items == NULL) goto refused;
+    if (items == value) {
+        if (target == type) {
+            Py_XDECREF(dict);
+            return items;
+        }
+        /* the items as a plain tuple, read straight off the instance: handed the instance
+         * itself, `tuple.__new__` would iterate it through any `__iter__` its class wrote */
+        Py_DECREF(items);
+        items = PyTuple_GetSlice(value, 0, PyTuple_GET_SIZE(value));
+        if (items == NULL) goto refused;
+    }
+    made = PyObject_CallMethod((PyObject *)&PyTuple_Type, "__new__", "OO", (PyObject *)target,
+                               items);
+    if (made == NULL || Py_TYPE(made) != target) goto refused;
+    if (dict != NULL && PyDict_GET_SIZE(dict) > 0) {
+        PyObject *into = PyObject_GenericGetDict(made, NULL);
+        int failed = into == NULL || !PyDict_Check(into) || PyDict_Update(into, dict) < 0;
+        Py_XDECREF(into);
+        if (failed) goto refused;
+    }
+    Py_DECREF(items);
+    Py_XDECREF(dict);
+    return made;
+refused:
+    PyErr_Clear();
+    Py_XDECREF(made);
+    Py_XDECREF(items);
+    Py_XDECREF(dict);
+    return NULL;
+}
+
+/* a tuple met as a value, settled — and the copy remembered, so that every holder of the one
+ * tuple ends up holding the one copy
+ *
+ * a tuple cannot be written, so one holding something that moved is replaced by a copy (see
+ * `By_SettledTuple` and `By_SettledTupleOfSubclass`), and a copy made afresh at each holder
+ * would leave them disagreeing: `KINDS = (A, B)` at module level and `kinds = KINDS` in a
+ * class body are one object to python. so the copy is recorded the way a moved instance is,
+ * and `By_RemapTwinAliases` rebinds a module-level name the way it does for one.
+ *
+ * one made with `rebuilds` set may hold a type expression made again, which nothing outside
+ * a class's annotations may hold, so it is not recorded — the copy every other holder gets is
+ * tried first, and a tuple only that one can settle is settled apart from them */
+static PyObject *By_SettledTupleValue(PyObject *value, const By_Twins *twins, int depth) {
+    PyObject *stands;
+    if (twins->rebuilds) {
+        By_Twins plain = *twins;
+        plain.rebuilds = 0;
+        stands = By_SettledTupleValue(value, &plain, depth);
+        if (stands != NULL) return stands;
+        return PyTuple_CheckExact(value) ? By_SettledTuple(value, twins, depth)
+                                         : By_SettledTupleOfSubclass(value, twins, depth);
+    }
+    stands = PyTuple_CheckExact(value) ? By_SettledTuple(value, twins, depth)
+                                       : By_SettledTupleOfSubclass(value, twins, depth);
+    if (stands != NULL && stands != value && twins->moved != NULL
+        && By_RememberMove(value, stands, twins->moved) < 0) {
+        Py_CLEAR(stands);
+    }
+    return stands;
+}
+
 /* a part of a value that cannot be written, settled
  *
  * the arguments of `list[int]` are a tuple only that alias holds, so the tuple and the alias
@@ -8018,6 +8141,15 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         PyObject *moved = By_MovedInstance(value, twins, depth);
         if (moved != NULL) return moved;
     }
+    /* a tuple already copied, which is answered at any depth for the same reason — see
+     * `By_SettledTupleValue` */
+    if (twins->moved != NULL && PyTuple_Check(value)) {
+        PyObject *copied = By_MovedFor(value, twins->moved);
+        if (copied != NULL) {
+            copied = PyTuple_GET_ITEM(copied, 1);
+            return copied == Py_None ? NULL : By_NewRef(copied);
+        }
+    }
     /* a class is safe as itself: every class this module's body wrote with a `class`
      * statement is among the twins, so one that is not is a class both the interpreted
      * module and this one hold the same object for. what it must not do is *stand* on a
@@ -8087,7 +8219,7 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         Py_XDECREF(parts[1]);
         return rebuilt;
     }
-    if (PyTuple_Check(value)) return By_SettledTuple(value, twins, depth - 1);
+    if (PyTuple_Check(value)) return By_SettledTupleValue(value, twins, depth - 1);
     /* a code object holds nothing python chose but its constants, which the compiler only
      * ever makes atoms, tuples and other code of — but `code.replace` takes any tuple, so
      * they are read rather than assumed. it cannot be written, and the code a forward
@@ -9331,17 +9463,19 @@ static inline int By_CopyClassConstant(PyObject *body, PyTypeObject *type, const
  *
  * an instance one of the twins built is moved the same way, onto the instance that took
  * its place — `logging` binds `root` at module level to the very object it also writes
- * into `Logger.root`, and the two must go on being one object. a value that merely
- * *reaches* a twin is not moved and cannot be: a list holding one is the same object the
- * body kept, and it is settled in place instead */
+ * into `Logger.root`, and the two must go on being one object. a tuple holding one is
+ * rebound to its copy, which is remembered as such a move is (see `By_SettledTupleValue`),
+ * so `KINDS = (A, B)` and a class body's `kinds = KINDS` go on being one object too. any
+ * other value that merely *reaches* a twin is not moved and need not be: a list holding one
+ * is the same object the body kept, and it is settled in place instead */
 
 /* what should stand under a name still bound to `value`, borrowed, or NULL for a name that
  * is to be left alone
  *
- * only a value that *is* something replaced is rebound. settling a value the module could
- * not write in place hands back a copy, and putting a copy where the original stood would
- * break every other holder's `is` against it — so the two shapes answered here are the two
- * with a replacement of their own: a twin class, and an instance already moved onto one */
+ * only a value that *is* something replaced is rebound. a copy made afresh where the
+ * original stood would break every other holder's `is` against it — so the shapes answered
+ * here are the ones with a replacement of their own, remembered for every holder: a twin
+ * class, an instance already moved onto one, and a tuple already copied */
 static PyObject *By_StandsFor(PyObject *value, const By_Twins *twins) {
     PyObject *held;
     PyObject *stands = By_TwinFor(value, twins);

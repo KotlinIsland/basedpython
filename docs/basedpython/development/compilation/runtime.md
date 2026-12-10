@@ -772,9 +772,60 @@ a member of a set moves too. one whose replacement hashes as it did takes its ow
 so the set iterates in the order it did. where one hashes differently — an instance hashed
 on its identity — the set is built again from its members and iterates in whatever order
 that gives, as python's did in the order the members' addresses gave it. a `frozenset` is
-written in place where every member keeps its hash, and is otherwise settled as a copy, as
-a tuple is, so a module-level name holding one goes on holding the original. a subclass of
-`dict` or `set` moves the same way where every write it has is its base's own.
+written in place where every member keeps its hash, and is otherwise settled as a copy, so a
+module-level name holding one goes on holding the original. a subclass of `dict` or `set`
+moves the same way where every write it has is its base's own.
+
+a tuple cannot be written at all, so one holding something that moved — an instance, a
+class, a function the module replaced — is settled as a copy. the copy is remembered the way
+a moved instance is, so a module-level name holding the tuple is rebound to it and a class
+body that took the same tuple takes the same copy:
+
+```python
+class Ten:
+    pass
+
+
+KINDS = (Ten, int)
+
+
+class Konst:
+    kinds = KINDS
+
+
+Konst.kinds is KINDS  # both: True
+isinstance(Ten(), KINDS)  # both: True
+```
+
+the copy is of the tuple's own class. a subclass written in python holds its items and its
+instance dict and nothing else, so the dict is settled in place, and only an item that moved
+makes a new instance: `tuple.__new__(cls, items)`, handed what the old one's dict held. that
+is what the class's own `__new__` ends up calling, without running a constructor a second
+time or needing to know its arguments, so a `namedtuple`, whose `__new__` takes the items one
+by one, comes out a `namedtuple`. an instance of a tuple subclass the module compiles is moved
+onto the compiled class the same way, whether an item moved or not.
+
+what can still tell is anything holding the tuple that is not settled — an object of a class
+from outside the module, say. it goes on holding the original, items and all, so its `is`
+against the module's name answers False where python's answers True, and so does an `id()`
+taken while the body ran:
+
+```python
+NS = types.SimpleNamespace(kinds=KINDS)
+
+NS.kinds is KINDS  # python: True; compiled: False
+```
+
+a tuple subclass written in C may keep fields past its items — `time.struct_time` keeps the
+ones it does not index — so it cannot be made again from them, and one holding something
+that moved is left as the body made it. so is an instance of a compiled tuple subclass that
+holds a name of its own, since the compiled class keeps no instance dict to put it in:
+
+```python
+STAMP = time.struct_time((Ten, 2, 3, 4, 5, 6, 7, 8, 9))
+
+STAMP[0] is Ten  # python: True; compiled: False
+```
 
 what is still left as the body left it is a key of a dict, or a member of a set, whose class
 writes one of its own — `OrderedDict` keeps its order in a list beside the table, and a
