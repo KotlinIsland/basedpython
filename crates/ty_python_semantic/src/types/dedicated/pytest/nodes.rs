@@ -4317,20 +4317,23 @@ pub(super) fn collecting_nodes<'db>(
 }
 
 /// every test pytest may collect under a node that sees the fixture `fixture` declares and whose
-/// tests may use it (see [`fixture_nodes`]), with the node
+/// tests may use it (see [`fixture_nodes`]), with the node and whether the fixtures the node's
+/// tests may use are bounded (see [`node_fixtures`]), so that the fixture is among them
 pub(super) fn fixture_items<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
-) -> Vec<(CollectionNode<'db>, Definition<'db>)> {
+) -> Vec<(CollectionNode<'db>, Definition<'db>, bool)> {
     let mut items = Vec::new();
     for (module, position) in seeing_nodes(db, fixture) {
-        if node_fixtures(db, module, position).is_some_and(|used| !used.contains(&fixture)) {
-            continue;
-        }
+        let bounded = match node_fixtures(db, module, position) {
+            Some(used) if !used.contains(&fixture) => continue,
+            Some(_) => true,
+            None => false,
+        };
         let Some(node) = module_collection(db, module).nodes.get(position) else {
             continue;
         };
-        items.extend(node.tests().map(|test| (node.node.clone(), test)));
+        items.extend(node.tests().map(|test| (node.node.clone(), test, bounded)));
     }
     items
 }

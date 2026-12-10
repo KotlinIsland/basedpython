@@ -205,7 +205,7 @@ fn resolution_of<'db>(
                 definition: None,
             })
         }
-        FixtureLookup::Undetermined => FixtureResolution::Undetermined,
+        FixtureLookup::Undetermined(_) => FixtureResolution::Undetermined,
         FixtureLookup::Missing => FixtureResolution::Missing,
     }
 }
@@ -314,10 +314,66 @@ pub(in crate::types) enum FixtureLookup<'db> {
     Found(Box<[(Definition<'db>, FoundFixture<'db>)]>),
     /// pytest's own `request`, which no fixture declares
     Request,
-    /// what pytest passes may not come from a fixture the checker can read
-    Undetermined,
+    /// what pytest passes may not come from a fixture the checker can read, from the source it
+    /// names
+    Undetermined(Unread<'db>),
     /// no fixture is named so, and nothing else passes the argument
     Missing,
+}
+
+/// a source of what pytest passes a function that the checker cannot read, which leaves the value
+/// undetermined: the item verification reports it where the parameter's type is not gradual (see
+/// the `unverifiable-fixture-type` rule)
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(in crate::types) enum Unread<'db> {
+    /// a class body or a module that may hold a fixture of the name it does not declare in a way
+    /// the checker reads: one registered in a loop or through `globals()`, or a value whose type
+    /// does not rule out a fixture object
+    Fixtures(UnreadScope<'db>),
+    /// a plugin of the session that may serve the module: one the checker cannot read, or two
+    /// plugins of the name whose order is not known
+    Plugins(ProgramFile<'db>),
+    /// a `conftest.py` that only some runs load
+    Conftest(ProgramFile<'db>),
+    /// a mark that may pass the name directly: one of `holder`, the function or class it decorates
+    /// or whose body binds it in a `pytestmark`, or of the module's `pytestmark` where `None`,
+    /// written in `file`, at `expression` where it is one expression
+    Marks {
+        holder: Option<Definition<'db>>,
+        file: ProgramFile<'db>,
+        expression: Option<TextRange>,
+    },
+    /// a `parametrize` mark of the function whose names are not read
+    FunctionMarks(Definition<'db>),
+    /// a `parametrize` mark that passes the name values it does not read
+    MarkValues,
+    /// a `pytest_generate_tests` hook of the scope that may parametrize the name, `None` for a
+    /// plugin's
+    GenerateTests(Option<UnreadScope<'db>>),
+    /// a `mock.patch` of a class collecting a test that inherits the patched method, which may
+    /// pass the parameter a mock
+    ClassPatch(Definition<'db>),
+    /// a class the checker cannot read the type of
+    Class(Definition<'db>),
+    /// a class the checker does not see that is collected around the node's innermost class,
+    /// found through this binding
+    UnseenClass(Option<Definition<'db>>),
+    /// a `pytest_pycollect_makeitem` hook of a `conftest.py`, or of a plugin where `None`, which
+    /// may make the item in pytest's place
+    ItemHook(Option<ProgramFile<'db>>),
+    /// the signature of the test, which is not read
+    Signature(Definition<'db>),
+    /// the lookup does not settle what pytest gives: which fixture it gives depends on what was
+    /// asked for before, as for a fixture asking for a name while an override of it is set up,
+    /// or no one place decides the request, as for a fixture whose tests' nodes disagree
+    Unsettled,
+}
+
+/// a scope of fixtures or of hooks named by [`Unread`]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(in crate::types) enum UnreadScope<'db> {
+    Module(ProgramFile<'db>),
+    Class(Definition<'db>),
 }
 
 /// a fixture a request resolves to
@@ -435,9 +491,23 @@ fn node_id<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
 ) -> Option<(String, Option<Definition<'db>>)> {
-    let path = node.module.file(db).path(db).as_system_path()?;
-    let relative = node
-        .module
+    node.module.file(db).path(db).as_system_path()?;
+    let mut id = relative_path(db, node.module);
+    for binding in node.bindings.iter().rev() {
+        let symbol = binding.place(db).as_symbol()?;
+        id.push_str("::");
+        id.push_str(place_table(db, binding.scope(db)).symbol(symbol).name());
+    }
+    Some((id, node.bindings.first().copied()))
+}
+
+/// the path of `module` as pytest spells it in a node's id: relative to the first-party root that
+/// holds it, with `/` between its parts, else its file name
+fn relative_path(db: &dyn Db, module: ProgramFile<'_>) -> String {
+    let Some(path) = module.file(db).path(db).as_system_path() else {
+        return module.file(db).path(db).as_str().to_string();
+    };
+    module
         .program(db)
         .search_paths(db)
         .first_party_roots()
@@ -445,14 +515,7 @@ fn node_id<'db>(
         .map_or_else(
             || path.file_name().unwrap_or_default().to_string(),
             |relative| relative.as_str().replace('\\', "/"),
-        );
-    let mut id = relative;
-    for binding in node.bindings.iter().rev() {
-        let symbol = binding.place(db).as_symbol()?;
-        id.push_str("::");
-        id.push_str(place_table(db, binding.scope(db)).symbol(symbol).name());
-    }
-    Some((id, node.bindings.first().copied()))
+        )
 }
 
 /// what a request resolves to, with a node pytest collects the requesting test under that does
@@ -474,7 +537,7 @@ struct RequestResolution<'db> {
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _, _| RequestResolution {
-        lookup: FixtureLookup::Undetermined,
+        lookup: FixtureLookup::Undetermined(Unread::Unsettled),
         missing_under: None,
     },
     heap_size = ruff_memory_usage::heap_size,
@@ -518,7 +581,7 @@ fn fixture_lookup<'db>(
                         if !is_own_name
                             && asked_while_overriding(db, node, definition, name, &lookup)
                         {
-                            NodeLookup::Lookup(FixtureLookup::Undetermined)
+                            NodeLookup::Lookup(FixtureLookup::Undetermined(Unread::Unsettled))
                         } else {
                             lookup
                         }
@@ -537,7 +600,7 @@ fn fixture_lookup<'db>(
                 && (!is_test_file(db, function.program_file(db))
                     || requesters::requesters_may_supply(db, env, function, name)) =>
         {
-            FixtureLookup::Undetermined
+            FixtureLookup::Undetermined(Unread::Unsettled)
         }
         Some(lookup) => lookup,
         None => lookup_from_declaration(db, env, function, name),
@@ -591,7 +654,7 @@ pub(in crate::types) fn home_lookup<'db>(
 )]
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _, _, _| FixtureLookup::Undetermined,
+    cycle_initial = |_, _, _, _, _| FixtureLookup::Undetermined(Unread::Unsettled),
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn home_fixture_lookup<'db>(
@@ -611,7 +674,9 @@ fn home_fixture_lookup<'db>(
             Requester::Fixture(&no_direct_names),
             is_own_name(db, function, name),
         ),
-        Some(FunctionFrameworkRole::Composable) | None => return FixtureLookup::Undetermined,
+        Some(FunctionFrameworkRole::Composable) | None => {
+            return FixtureLookup::Undetermined(Unread::Unsettled);
+        }
     };
     // the scopes the home searches: its module and the conftests above it, where pytest reads
     // the module as a scope of its own
@@ -632,13 +697,15 @@ fn home_fixture_lookup<'db>(
             // a fixture of a module that is no scope overrides one of the plugins
             None if modules.is_empty() && classes.is_empty() => (0, Some(definition)),
             // it is not found under its name at home
-            None => return FixtureLookup::Undetermined,
+            None => return FixtureLookup::Undetermined(Unread::Unsettled),
         }
     } else {
         (0, None)
     };
-    if may_be_supplied_otherwise(db, env, file, classes, &modules, name, &requester) {
-        return FixtureLookup::Undetermined;
+    if let Some(unread) =
+        may_be_supplied_otherwise(db, env, file, classes, &modules, name, &requester)
+    {
+        return FixtureLookup::Undetermined(unread);
     }
     for class in classes.iter().skip(start) {
         match fixtures::class_fixtures(db, *class, name, excluded) {
@@ -646,7 +713,9 @@ fn home_fixture_lookup<'db>(
                 let lookup = FixtureLookup::found(fixtures, FixtureSource::Project);
                 return home_order(db, &node, definition, name, is_own_name, lookup);
             }
-            fixtures::ScopeFixtures::Undetermined => return FixtureLookup::Undetermined,
+            fixtures::ScopeFixtures::Undetermined => {
+                return FixtureLookup::Undetermined(Unread::Fixtures(UnreadScope::Class(*class)));
+            }
             fixtures::ScopeFixtures::Missing => {}
         }
     }
@@ -670,11 +739,11 @@ fn home_order<'db>(
     let lookup = NodeLookup::Lookup(lookup);
     let is_fixture = fixtures::fixture_declaration(db, function).is_some();
     if is_fixture && !is_own_name && asked_while_overriding(db, node, function, name, &lookup) {
-        return FixtureLookup::Undetermined;
+        return FixtureLookup::Undetermined(Unread::Unsettled);
     }
     match lookup {
         NodeLookup::Lookup(lookup) => lookup,
-        NodeLookup::Unregistered => FixtureLookup::Undetermined,
+        NodeLookup::Unregistered => FixtureLookup::Undetermined(Unread::Unsettled),
     }
 }
 
@@ -737,7 +806,9 @@ fn test_resolution<'a, 'db: 'a>(
         .collect();
     let lookup = match combine(lookups)? {
         // a test missing the name everywhere it may be collected fails only where it certainly is
-        FixtureLookup::Missing if !fails_certainly => FixtureLookup::Undetermined,
+        FixtureLookup::Missing if !fails_certainly => {
+            FixtureLookup::Undetermined(Unread::Unsettled)
+        }
         lookup => lookup,
     };
     // a request missing everywhere is reported as missing
@@ -779,7 +850,9 @@ fn combine<'db>(lookups: Vec<NodeLookup<'db>>) -> Option<FixtureLookup<'db>> {
         };
         any = true;
         match lookup {
-            FixtureLookup::Undetermined => return Some(FixtureLookup::Undetermined),
+            FixtureLookup::Undetermined(unread) => {
+                return Some(FixtureLookup::Undetermined(unread));
+            }
             FixtureLookup::Missing => {}
             FixtureLookup::Request => request = true,
             FixtureLookup::Found(more) => {
@@ -802,7 +875,7 @@ fn combine<'db>(lookups: Vec<NodeLookup<'db>>) -> Option<FixtureLookup<'db>> {
     }
     Some(match (found.is_empty(), request) {
         // pytest makes `request` itself, and no fixture may take its name
-        (false, true) => FixtureLookup::Undetermined,
+        (false, true) => FixtureLookup::Undetermined(Unread::Unsettled),
         (false, false) => FixtureLookup::Found(found.into_iter().collect()),
         (true, true) => FixtureLookup::Request,
         (true, false) => FixtureLookup::Missing,
@@ -825,7 +898,9 @@ fn lookup_at_node<'db>(
 ) -> NodeLookup<'db> {
     // a class that is not seen may give the tests any fixture
     if node.open {
-        return NodeLookup::Lookup(FixtureLookup::Undetermined);
+        return NodeLookup::Lookup(FixtureLookup::Undetermined(Unread::UnseenClass(
+            node.bindings.first().copied(),
+        )));
     }
     let classes = &*node.classes;
     let definition = function.definition(db);
@@ -859,7 +934,8 @@ fn lookup_at_node<'db>(
 
 /// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
 /// asks for the name itself: the fixture it overrides. a fixture none of the node's classes or
-/// modules gives is a plugin's, behind which only other plugins' are found
+/// modules gives is a plugin's, behind which only other plugins' are found: none where no other
+/// plugin provides one, and `None` otherwise, as their order among the plugins is not read
 fn overridden_fixture<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
@@ -869,7 +945,13 @@ fn overridden_fixture<'db>(
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
-    let position = registered_position(db, &node.classes, &modules, name, fixture)?;
+    let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
+        return matches!(
+            fixtures::plugin_fixtures(db, node.module, name, Some(fixture)),
+            fixtures::PluginFixtures::Missing
+        )
+        .then_some(FixtureLookup::Missing);
+    };
     Some(lookup_in_scopes(
         db,
         &ProgramEnvironment::from_file(node.module),
@@ -964,7 +1046,7 @@ fn lookup_from_declaration<'db>(
         FixtureLookup::Missing
             if is_fixture && requesters::requesters_may_supply(db, env, function, name) =>
         {
-            FixtureLookup::Undetermined
+            FixtureLookup::Undetermined(Unread::Unsettled)
         }
         lookup => lookup,
     }
@@ -994,9 +1076,10 @@ fn lookup_in_scopes<'db>(
     requester: Option<&Requester<'_, 'db>>,
 ) -> FixtureLookup<'db> {
     if let Some(requester) = requester
-        && may_be_supplied_otherwise(db, env, module, classes, modules, name, requester)
+        && let Some(unread) =
+            may_be_supplied_otherwise(db, env, module, classes, modules, name, requester)
     {
-        return FixtureLookup::Undetermined;
+        return FixtureLookup::Undetermined(unread);
     }
 
     if start == 0 && excluded.is_none() {
@@ -1007,7 +1090,9 @@ fn lookup_in_scopes<'db>(
             fixtures::ScopeFixtures::Found(fixtures) => {
                 return FixtureLookup::found(fixtures, FixtureSource::Project);
             }
-            fixtures::ScopeFixtures::Undetermined => return FixtureLookup::Undetermined,
+            fixtures::ScopeFixtures::Undetermined => {
+                return FixtureLookup::Undetermined(Unread::Fixtures(UnreadScope::Class(*class)));
+            }
             fixtures::ScopeFixtures::Missing => {}
         }
     }
@@ -1028,7 +1113,9 @@ fn lookup_in_classes_then_modules<'db>(
             fixtures::ScopeFixtures::Found(fixtures) => {
                 return FixtureLookup::found(fixtures, FixtureSource::Project);
             }
-            fixtures::ScopeFixtures::Undetermined => return FixtureLookup::Undetermined,
+            fixtures::ScopeFixtures::Undetermined => {
+                return FixtureLookup::Undetermined(Unread::Fixtures(UnreadScope::Class(*class)));
+            }
             fixtures::ScopeFixtures::Missing => {}
         }
     }
@@ -1044,7 +1131,7 @@ fn lookup_in_classes_then_modules<'db>(
 )]
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _, _, _| FixtureLookup::Undetermined,
+    cycle_initial = |_, _, _, _, _| FixtureLookup::Undetermined(Unread::Unsettled),
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn module_chain_fixtures<'db>(
@@ -1088,18 +1175,24 @@ fn lookup_in_modules<'db>(
     name: &Name,
     reads_plugins: bool,
 ) -> FixtureLookup<'db> {
-    let mut may_be_bound_otherwise = false;
+    // the nearest module that may bind the name to a fixture the checker does not read
+    let mut may_be_bound_otherwise = None;
     for (scope, loaded_by_every_session) in modules.iter().copied() {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
         // with the requester itself
         match fixtures::module_fixtures(db, scope, name, excluded) {
             fixtures::ScopeFixtures::Found(fixtures) => {
-                if may_be_bound_otherwise || !loaded_by_every_session {
-                    return FixtureLookup::Undetermined;
+                if let Some(unread) = may_be_bound_otherwise {
+                    return FixtureLookup::Undetermined(unread);
+                }
+                if !loaded_by_every_session {
+                    return FixtureLookup::Undetermined(Unread::Conftest(scope));
                 }
                 return FixtureLookup::found(fixtures, FixtureSource::Project);
             }
-            fixtures::ScopeFixtures::Undetermined => may_be_bound_otherwise = true,
+            fixtures::ScopeFixtures::Undetermined => {
+                may_be_bound_otherwise.get_or_insert(Unread::Fixtures(UnreadScope::Module(scope)));
+            }
             fixtures::ScopeFixtures::Missing => {}
         }
     }
@@ -1108,8 +1201,11 @@ fn lookup_in_modules<'db>(
         return FixtureLookup::Request;
     }
 
-    if may_be_bound_otherwise || !reads_plugins {
-        return FixtureLookup::Undetermined;
+    if let Some(unread) = may_be_bound_otherwise {
+        return FixtureLookup::Undetermined(unread);
+    }
+    if !reads_plugins {
+        return FixtureLookup::Undetermined(Unread::Plugins(module));
     }
 
     match fixtures::plugin_fixtures(db, module, name, excluded) {
@@ -1125,14 +1221,23 @@ fn lookup_in_modules<'db>(
                 .collect(),
         ),
         fixtures::PluginFixtures::Missing => FixtureLookup::Missing,
-        fixtures::PluginFixtures::Undetermined => FixtureLookup::Undetermined,
+        fixtures::PluginFixtures::Undetermined(plugin) => {
+            let scope = match plugin {
+                Some(plugins::PluginScope::Module(plugin)) => Some(UnreadScope::Module(plugin)),
+                Some(plugins::PluginScope::Class(class)) => class
+                    .as_static()
+                    .map(|class| UnreadScope::Class(class.definition(db))),
+                None => None,
+            };
+            FixtureLookup::Undetermined(scope.map_or(Unread::Plugins(module), Unread::Fixtures))
+        }
     }
 }
 
-/// whether something other than a fixture may pass the argument `name` for the tests collected
-/// from `module` under `classes`: a `pytest_generate_tests` hook of the module, of a `conftest.py`
-/// that applies to it, of a plugin or of the innermost class, or a mark or class decorator (see
-/// [`marks_may_supply`])
+/// what other than a fixture may pass the argument `name` for the tests collected from `module`
+/// under `classes`, if anything may: a `pytest_generate_tests` hook of the module, of a
+/// `conftest.py` that applies to it, of a plugin or of the innermost class, or a mark or class
+/// decorator (see [`marks_may_supply`])
 fn may_be_supplied_otherwise<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1141,32 +1246,61 @@ fn may_be_supplied_otherwise<'db>(
     modules: &[(ProgramFile<'db>, bool)],
     name: &Name,
     requester: &Requester<'_, 'db>,
-) -> bool {
-    modules.iter().any(|(module, _)| {
+) -> Option<Unread<'db>> {
+    if let Some((generating, _)) = modules.iter().find(|(module, _)| {
         generated::module_generated_arguments(db, *module)
             .as_ref()
             .is_some_and(|arguments| arguments.may_supply(name))
-    }) || plugins::session_plugins(db, module)
+    }) {
+        return Some(Unread::GenerateTests(Some(UnreadScope::Module(
+            *generating,
+        ))));
+    }
+    if plugins::session_plugins(db, module)
         .iter()
         .any(|session| session.generates(name))
-        || classes.first().is_some_and(|class| {
-            original_class_type(db, *class).is_none_or(|class| {
-                generated::class_generated_arguments(db, class)
+    {
+        return Some(Unread::GenerateTests(None));
+    }
+    if let Some(class) = classes.first() {
+        match original_class_type(db, *class) {
+            None => return Some(Unread::Class(*class)),
+            Some(class_type) => {
+                if generated::class_generated_arguments(db, class_type)
                     .is_some_and(|arguments| arguments.may_supply(name))
-            })
-        })
-        || match requester {
-            Requester::Function(function) => {
-                has_unreadable_parametrize(db, env, *function)
-                    || inherited_class_patch_may_supply(db, env, classes, *function, name)
+                {
+                    return Some(Unread::GenerateTests(Some(UnreadScope::Class(*class))));
+                }
             }
-            Requester::Fixture(direct) => direct.may_pass(name),
         }
-        || marks_may_supply(db, module, classes, name)
+    }
+    match requester {
+        Requester::Function(function) => {
+            if has_unreadable_parametrize(db, env, *function) {
+                return Some(Unread::FunctionMarks(function.definition(db)));
+            }
+            if let Some(patching) = inherited_class_patch(db, env, classes, *function, name) {
+                return Some(Unread::ClassPatch(patching));
+            }
+        }
+        Requester::Fixture(direct) => {
+            if direct.may_pass(name) {
+                return Some(Unread::MarkValues);
+            }
+        }
+    }
+    marks_may_supply(db, module, classes, name).then(|| Unread::Marks {
+        holder: classes.first().copied(),
+        file: classes
+            .first()
+            .map_or(module, |class| class.program_file(db)),
+        expression: None,
+    })
 }
 
-/// whether a `mock.patch` of a class deriving from the one that defines `function` may pass the
-/// test collected under `classes`, innermost first, the argument of its parameter `name`
+/// the class whose `mock.patch`, deriving from the one that defines `function`, may pass the test
+/// collected under `classes`, innermost first, the argument of its parameter `name`: the patched
+/// class, or the innermost of `classes` where its bases are not read
 ///
 /// a class-level patch patches each `test*` attribute `dir()` finds on the class, so the methods it
 /// inherits too, which take its mocks ahead of pytest's arguments, and pytest leaves as many names
@@ -1182,16 +1316,14 @@ fn may_be_supplied_otherwise<'db>(
 /// @mock.patch("os.getcwd")
 /// class TestPatched(Base): ...
 /// ```
-fn inherited_class_patch_may_supply<'db>(
+fn inherited_class_patch<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     classes: &[Definition<'db>],
     function: FunctionType<'db>,
     name: &Name,
-) -> bool {
-    let Some(collecting) = classes.first() else {
-        return false;
-    };
+) -> Option<Definition<'db>> {
+    let collecting = *classes.first()?;
     let definition = function.definition(db);
     let index = semantic_index(db, definition.program_file(db));
     let defining = index
@@ -1208,22 +1340,24 @@ fn inherited_class_patch_may_supply<'db>(
         .chain(&parameters.args)
         .any(|parameter| parameter.parameter.name.id == *name)
     {
-        return false;
+        return None;
     }
-    let Some(class) = original_class_type(db, *collecting) else {
-        return true;
+    let Some(class) = original_class_type(db, collecting) else {
+        return Some(collecting);
     };
     for base in class.iter_mro(db) {
         let base = match base {
             ClassBase::Class(base) => match base.static_class_literal(db) {
                 Some(base) => base.definition(db),
-                None => return true,
+                None => return Some(collecting),
             },
             ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
-            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return true,
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
+                return Some(collecting);
+            }
         };
         if Some(base) == defining {
-            return false;
+            return None;
         }
         let DefinitionKind::Class(class_ref) = base.kind(db) else {
             continue;
@@ -1240,10 +1374,10 @@ fn inherited_class_patch_may_supply<'db>(
                 )
             })
         {
-            return true;
+            return Some(base);
         }
     }
-    false
+    None
 }
 
 /// where a fixture is declared, which decides what its type is read from
@@ -1502,7 +1636,7 @@ fn marked_names<'db>(
 ///
 /// any other decorator may do anything to the methods: a declared return of its argument's type
 /// says nothing about it, as `def with_cases(cls: T) -> T` may apply a `parametrize` mark to each
-fn class_decorator_supplies_nothing<'db>(
+pub(super) fn class_decorator_supplies_nothing<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: Definition<'db>,

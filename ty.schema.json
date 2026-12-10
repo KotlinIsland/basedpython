@@ -3652,6 +3652,16 @@
             }
           ]
         },
+        "unverifiable-fixture-type": {
+          "title": "detects a pytest parameter whose value where pytest runs it comes from a source the checker cannot read",
+          "description": "## What it does\nChecks for a parameter of a pytest test, or of a fixture pytest sets up for a test, whose\nvalue where pytest runs the test may come from something the checker cannot read, while\nits body was typed with a type that is not gradual.\n\n`inconsistent-fixture-type` checks what pytest passes each parameter wherever it runs the\ntest. Where the value may come from a source that cannot be read, such as a `parametrize`\nmark whose names are not static, a `pytest_generate_tests` hook that may parametrize the\nname, whose values are not read, a fixture registered in a loop, a `mock.patch` of a subclass or a plugin the checker\ncannot read, that check cannot be made. This rule reports such a parameter, naming the\nsource, unless its type is gradual: an unannotated parameter the place it is written in\ngives no type, or one whose type includes `Any`.\n\n## Why is this bad?\nThe body was checked against a type that nothing shows the parameter has where pytest\nruns it, so a value of another type would go unnoticed.\n\n## Example\n\n```py\nimport pytest\n\n@pytest.fixture\ndef backend() -> int:\n    return 1\n\ndef pytest_generate_tests(metafunc):\n    metafunc.parametrize(metafunc.fixturenames[0], [\"memory\"])\n\ndef test_roundtrip(backend: int):  # warning: the hook may parametrize `backend`\n    ...\n```\n\nAnnotate the parameter with the type every source gives it, or with `Any` where that is\nnot known.",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "used-underscore-name": {
           "title": "detects a use of a name a leading underscore marks as unused",
           "description": "## What it does\nChecks for a use of a name that a `.by` file spelled with a leading\nunderscore: a variable, a parameter, a function, a class, an import, or a\nmember of a class declared in a `.by` file.\n\n## Why is this bad?\nbasedpython spells privacy with `private` and `protected`, so a leading\nunderscore says one thing only: the name is unused. A use contradicts it,\nand a reader who trusts the underscore skips over code that matters.\n\nA name spelled by python or a stub is not reported — a library's\n`_internal`, `_asdict`, an override of a python base class's `_hook` — and\nneither is `_` or a dunder, which python gives meanings of their own.\n\n## Example\n\n```by\ndef _parse(text: str) -> int:\n    return int(text)\n\n_parse(\"1\")  # warning: `_parse` is used\n```\n\nDrop the underscore, or declare the name `private`:\n\n```by\nprivate def parse(text: str) -> int:\n    return int(text)\n\nparse(\"1\")\n```",

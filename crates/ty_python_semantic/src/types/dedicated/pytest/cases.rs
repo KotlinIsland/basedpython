@@ -606,8 +606,9 @@ pub(super) struct MarkSite<'db> {
 
 /// what a source of the marks pytest applies to a test gives (see [`Reader::each_mark`])
 pub(super) enum ReadMarks<'db, T> {
-    /// it is not read: it may give any marks
-    Unknown,
+    /// it is not read: it may give any marks. the function or class whose marks these are, `None`
+    /// for the module's `pytestmark`
+    Unknown(Option<Definition<'db>>),
     /// the expression at `site` is read as `reading` says, giving `marks` marks, and what was made
     /// of each `parametrize` mark among them
     Read {
@@ -647,7 +648,7 @@ impl<'db> Reader<'_, 'db> {
             classes,
             &mut |_, arguments| self.parametrization(arguments),
             &mut |read| match read {
-                ReadMarks::Unknown => None,
+                ReadMarks::Unknown(_) => None,
                 ReadMarks::Read {
                     site,
                     reading,
@@ -700,17 +701,17 @@ impl<'db> Reader<'_, 'db> {
                     )?;
                 }
             }
-            _ => apply(ReadMarks::Unknown)?,
+            _ => apply(ReadMarks::Unknown(Some(function)))?,
         }
 
         for class in classes {
             let Some(hierarchy) = self.marked_hierarchy(*class) else {
-                apply(ReadMarks::Unknown)?;
+                apply(ReadMarks::Unknown(Some(*class)))?;
                 continue;
             };
             for definition in hierarchy.iter().rev() {
                 let DefinitionKind::Class(class_ref) = definition.kind(db) else {
-                    apply(ReadMarks::Unknown)?;
+                    apply(ReadMarks::Unknown(Some(*definition)))?;
                     continue;
                 };
                 let parsed = parsed_module(db, definition.python_file(db)).load(db);
@@ -718,7 +719,7 @@ impl<'db> Reader<'_, 'db> {
                 let body = semantic_index(db, definition.program_file(db))
                     .node_scope(NodeWithScopeRef::Class(node))
                     .to_scope_id(db, definition.program_file(db));
-                self.read_pytestmark(body, parametrize, apply)?;
+                self.read_pytestmark(body, Some(*definition), parametrize, apply)?;
                 for decorator in node.decorator_list.iter().rev() {
                     self.read_mark(
                         *definition,
@@ -731,7 +732,7 @@ impl<'db> Reader<'_, 'db> {
             }
         }
 
-        self.read_pytestmark(global_scope(db, self.file), parametrize, apply)
+        self.read_pytestmark(global_scope(db, self.file), None, parametrize, apply)
     }
 
     /// the classes whose marks a test collected under `class` carries, `class` itself first and
@@ -759,20 +760,22 @@ impl<'db> Reader<'_, 'db> {
     }
 
     /// reads the marks of the `pytestmark` a module or class body binds, in order (see
-    /// [`ordered_pytestmark`] and [`Self::each_mark`])
+    /// [`ordered_pytestmark`] and [`Self::each_mark`]). `class` is the class whose body it is,
+    /// `None` for a module
     fn read_pytestmark<T>(
         &self,
         scope: ScopeId<'db>,
+        class: Option<Definition<'db>>,
         parametrize: &mut dyn FnMut(MarkSite<'db>, &MarkArguments<'_, 'db>) -> T,
         apply: &mut dyn FnMut(ReadMarks<'db, T>) -> Option<()>,
     ) -> Option<()> {
         let Some(marks) = ordered_pytestmark(self.db, scope) else {
-            return apply(ReadMarks::Unknown);
+            return apply(ReadMarks::Unknown(class));
         };
         for (definition, node) in marks {
             let parsed = parsed_module(self.db, definition.python_file(self.db)).load(self.db);
             let Ok(mark) = <&ast::Expr>::try_from(parsed.get_by_index(node)) else {
-                apply(ReadMarks::Unknown)?;
+                apply(ReadMarks::Unknown(class))?;
                 continue;
             };
             self.read_mark(definition, mark, MarkOrigin::Pytestmark, parametrize, apply)?;
@@ -885,7 +888,7 @@ impl<'db> Reader<'_, 'db> {
                         }
                     }
                     FixtureLookup::Missing => {}
-                    FixtureLookup::Request | FixtureLookup::Undetermined => return None,
+                    FixtureLookup::Request | FixtureLookup::Undetermined(_) => return None,
                 }
             }
         }
@@ -1497,7 +1500,7 @@ impl<'db> Reader<'_, 'db> {
             FixtureLookup::Request | FixtureLookup::Missing => {
                 return Some(FixtureParams::Unparametrized);
             }
-            FixtureLookup::Undetermined => return None,
+            FixtureLookup::Undetermined(_) => return None,
         };
         let mut found = FixtureParams::Unparametrized;
         for (fixture, _) in fixtures {

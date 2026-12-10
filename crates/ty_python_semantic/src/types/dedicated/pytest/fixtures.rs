@@ -196,7 +196,7 @@ pub fn fixture_bindings_for_parameter<'db>(
             .collect(),
         // pytest makes `request` itself rather than taking it from a fixture's declaration
         super::FixtureLookup::Request
-        | super::FixtureLookup::Undetermined
+        | super::FixtureLookup::Undetermined(_)
         | super::FixtureLookup::Missing => Box::default(),
     }
 }
@@ -214,8 +214,9 @@ pub(super) enum PluginFixtures<'db> {
     /// The session that names the file itself provides none, but one the checker cannot read
     /// (its [`super::plugins::UnreadablePlugin`] says why) or one under a configuration further
     /// out may. Or which of the plugins that provide one pytest uses is not known: two entry
-    /// points provide one, or the entry point that does may not load.
-    Undetermined,
+    /// points provide one, or the entry point that does may not load. Or the plugin held, which
+    /// binds the name to something that may be a fixture it does not declare
+    Undetermined(Option<PluginScope<'db>>),
 }
 
 /// Resolves `name` among the plugins registered for `request_file`'s session.
@@ -231,11 +232,11 @@ pub(super) fn plugin_fixtures<'db>(
         for group in session.plugin_groups() {
             let plugins = group.plugins();
             // a binding of the name in a plugin registered later shadows the ones before it
-            if plugins
+            if let Some(plugin) = plugins
                 .iter()
-                .any(|plugin| binds_unread_fixture(db, name, plugin.search_scope(db)))
+                .find(|plugin| binds_unread_fixture(db, name, plugin.search_scope(db)))
             {
-                return PluginFixtures::Undetermined;
+                return PluginFixtures::Undetermined(Some(*plugin));
             }
             let fixtures = fixtures_in_plugin_group(db, name, requester, plugins);
             if fixtures.is_empty() {
@@ -254,7 +255,7 @@ pub(super) fn plugin_fixtures<'db>(
                         || fixtures_in_plugin_group(db, name, requester, &[*plugin]).is_empty()
                 })
             {
-                return PluginFixtures::Undetermined;
+                return PluginFixtures::Undetermined(None);
             }
             return PluginFixtures::Found(fixtures);
         }
@@ -265,11 +266,11 @@ pub(super) fn plugin_fixtures<'db>(
                 .flatten()
                 .any(|plugin| may_provide_any_fixture(db, plugin.search_scope(db)))
         {
-            return PluginFixtures::Undetermined;
+            return PluginFixtures::Undetermined(None);
         }
     }
     if plugins_registered_at_runtime_may_provide(db, request_file, name, requester) {
-        return PluginFixtures::Undetermined;
+        return PluginFixtures::Undetermined(None);
     }
     PluginFixtures::Missing
 }
@@ -551,6 +552,84 @@ pub(super) fn may_provide_any_fixture<'db>(
     search_scope
         .scopes(db)
         .any(|scope| unread_fixtures(db, scope).any_name)
+}
+
+/// what leaves the fixtures of `name` that `search_scope` provides unread, as the check pass
+/// names it: see [`unread_fixture_source`]
+pub(super) struct UnreadFixtureSource<'db> {
+    /// the first binding that may hold a fixture of the name the checker does not read
+    pub(super) binding: Option<Definition<'db>>,
+    /// every such binding holds a value of a dynamic type, or of a union with a dynamic element,
+    /// and nothing else of the scope is unread: a readable source of a dynamic value, as
+    /// `of = pytest.importorskip("of")` is
+    pub(super) dynamic: bool,
+}
+
+/// the bindings of `search_scope` that leave its fixtures of `name` unread (see
+/// [`module_fixtures`] and [`class_fixtures`]), read once the file is checked, for the report that
+/// names them: those of `name` and those that may hold a fixture of any name. a namespace write,
+/// a binding the checker does not reach, a declaration whose name is not read or a class that may
+/// gain attributes is a source of no binding, which is never dynamic
+pub(super) fn unread_fixture_source<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+    name: &Name,
+) -> UnreadFixtureSource<'db> {
+    let mut bindings: Vec<Definition<'db>> = Vec::new();
+    let mut structural = matches!(search_scope, FixtureSearchScope::Class(class) if class_may_gain_attributes(db, class));
+    for scope in search_scope.scopes(db) {
+        let table = place_table(db, scope);
+        for (symbol_id, symbol_bindings) in
+            use_def_map(db, scope).all_end_of_scope_symbol_bindings()
+        {
+            let symbol = table.symbol(symbol_id).name();
+            let resolution = end_of_scope_resolution(db, scope, symbol_bindings);
+            for definition in resolution.definitions().iter().copied() {
+                match unread_definition(db, definition, symbol) {
+                    UnreadDefinition::Read
+                    | UnreadDefinition::Unread(UnreadBinding::NotAFixture) => {}
+                    UnreadDefinition::Unnamed { .. } => {
+                        structural = true;
+                        bindings.push(definition);
+                    }
+                    UnreadDefinition::Pattern { pattern, .. } => {
+                        if pattern.matches(name) {
+                            structural = true;
+                            bindings.push(definition);
+                        }
+                    }
+                    UnreadDefinition::Unread(UnreadBinding::OwnName) => {
+                        if symbol == name {
+                            bindings.push(definition);
+                        }
+                    }
+                    UnreadDefinition::Unread(UnreadBinding::AnyName) => bindings.push(definition),
+                }
+            }
+        }
+        structural |= runtime_only_bindings(db, scope)
+            .any(|(_, binding)| !matches!(binding, UnreadBinding::NotAFixture))
+            || class_rebinds_unseen_names(db, scope)
+            || (scope.node(db).scope_kind().is_module() && {
+                let unbound = unbound_fixtures(db, scope.program_file(db));
+                unbound.unread.any_name
+                    || unbound.unread.may_expose(name)
+                    || unbound.may_rebind(name)
+            });
+    }
+    let dynamic = !structural
+        && !bindings.is_empty()
+        && bindings
+            .iter()
+            .all(|binding| match binding_type(db, *binding) {
+                // `json.loads(...) if ... else None` holds either a dynamic value or no fixture
+                Type::Union(union) => union.elements(db).iter().any(Type::is_dynamic),
+                ty => ty.is_dynamic(),
+            });
+    UnreadFixtureSource {
+        binding: bindings.first().copied(),
+        dynamic,
+    }
 }
 
 /// returns whether pytest may find attributes on `class` that neither its body nor the bodies of
@@ -6112,7 +6191,7 @@ def resource(): ...
         ) {
             PluginFixtures::Found(_) => "found",
             PluginFixtures::Missing => "missing",
-            PluginFixtures::Undetermined => "undetermined",
+            PluginFixtures::Undetermined(_) => "undetermined",
         }
     }
 

@@ -55,11 +55,11 @@ use super::closure::{
 };
 use super::fixtures::{FixtureScope, autouse_fixtures, fixture_declaration};
 use super::nodes::{CollectionNode, DirectNames, collecting_nodes, fixture_items};
-use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
+use super::plugins::{ITEM_HOOK, PluginScope, SessionPlugins, implements_hook, session_plugins};
 use super::values::{DirectValues, PassedValue, item_direct_values};
 use super::{
-    FixtureLookup, FixtureSource, Requester, collected_role, has_unreadable_parametrize,
-    inherited_class_patch_may_supply, lookup_in_classes_then_modules, may_be_supplied_otherwise,
+    FixtureLookup, FixtureSource, Requester, Unread, collected_role, has_unreadable_parametrize,
+    inherited_class_patch, lookup_in_classes_then_modules, may_be_supplied_otherwise,
     overridden_fixture, searched_conftests,
 };
 use crate::types::dedicated::role::FunctionFrameworkRole;
@@ -82,8 +82,8 @@ pub(super) enum SiteValue<'db> {
     Fixtures(Box<[(Definition<'db>, FixtureSource)]>),
     /// the values a `parametrize` mark of the item passes the name directly
     Direct(Box<[PassedValue<'db>]>),
-    /// a source the checker cannot read may pass the name
-    Undetermined,
+    /// a source the checker cannot read may pass the name: the one named
+    Undetermined(Unread<'db>),
 }
 
 /// what pytest passes each value site of one item (see the module docs)
@@ -100,12 +100,16 @@ struct ItemTree<'db> {
     /// something the replay does not read may request fixtures, so they may be set up in another
     /// order, and fixtures it did not set up may be
     open: bool,
+    /// a source the replay cannot read that may make the item otherwise, so that nothing it is
+    /// passed is known: every value site of the item is undetermined
+    given_up: Option<Unread<'db>>,
 }
 
-impl ItemTree<'_> {
-    fn open() -> Self {
+impl<'db> ItemTree<'db> {
+    fn given_up(unread: Unread<'db>) -> Self {
         Self {
             open: true,
+            given_up: Some(unread),
             ..Self::default()
         }
     }
@@ -124,6 +128,10 @@ pub(super) fn site_values<'db>(
         Some(FunctionFrameworkRole::PytestTest) => {
             for (node, _) in collecting_nodes(db, definition) {
                 let tree = item_tree(db, Item::new(db, node.clone(), definition));
+                if let Some(unread) = tree.given_up {
+                    values.push((node.clone(), definition, SiteValue::Undetermined(unread)));
+                    continue;
+                }
                 for (asked, value) in &tree.test {
                     if asked == name {
                         values.push((node.clone(), definition, value.clone()));
@@ -132,8 +140,17 @@ pub(super) fn site_values<'db>(
             }
         }
         Some(FunctionFrameworkRole::PytestFixture) => {
-            for (node, test) in fixture_items(db, definition) {
+            for (node, test, bounded) in fixture_items(db, definition) {
                 let tree = item_tree(db, Item::new(db, node.clone(), test));
+                // an item that is not read is passed what is not known wherever the fixture is set
+                // up for it. where the fixtures its node's tests use are not bounded either, that
+                // the fixture is set up for it at all is not known, which leaves nothing to verify
+                if let Some(unread) = tree.given_up {
+                    if bounded {
+                        values.push((node.clone(), test, SiteValue::Undetermined(unread)));
+                    }
+                    continue;
+                }
                 let mut found = false;
                 let mut from_fixtures = true;
                 for (fixture, asked, value) in &tree.fixtures {
@@ -238,7 +255,7 @@ fn site_value<'db>(lookup: &FixtureLookup<'db>) -> Option<SiteValue<'db>> {
                 .map(|(fixture, found)| (*fixture, found.source))
                 .collect(),
         )),
-        FixtureLookup::Undetermined => Some(SiteValue::Undetermined),
+        FixtureLookup::Undetermined(unread) => Some(SiteValue::Undetermined(*unread)),
         FixtureLookup::Request | FixtureLookup::Missing => None,
     }
 }
@@ -275,7 +292,7 @@ impl<'a, 'db> Levels<'a, 'db> {
                 ),
                 Some(FixtureLookup::Found(found)) => {
                     let mut further: FxIndexMap<Definition<'db>, _> = FxIndexMap::default();
-                    let mut undetermined = false;
+                    let mut undetermined = None;
                     for (fixture, _) in found {
                         // a fixture none of the node's scopes gives is a plugin's, whose order
                         // among the plugins is not read
@@ -284,18 +301,23 @@ impl<'a, 'db> Levels<'a, 'db> {
                                 further.extend(overridden.iter().cloned());
                             }
                             Some(FixtureLookup::Missing | FixtureLookup::Request) => {}
-                            Some(FixtureLookup::Undetermined) | None => undetermined = true,
+                            Some(FixtureLookup::Undetermined(unread)) => {
+                                undetermined.get_or_insert(unread);
+                            }
+                            None => {
+                                undetermined.get_or_insert(Unread::Plugins(self.node.module));
+                            }
                         }
                     }
-                    if undetermined {
-                        FixtureLookup::Undetermined
+                    if let Some(unread) = undetermined {
+                        FixtureLookup::Undetermined(unread)
                     } else if further.is_empty() {
                         FixtureLookup::Missing
                     } else {
                         FixtureLookup::Found(further.into_iter().collect())
                     }
                 }
-                Some(FixtureLookup::Undetermined) => FixtureLookup::Undetermined,
+                Some(FixtureLookup::Undetermined(unread)) => FixtureLookup::Undetermined(*unread),
                 Some(FixtureLookup::Missing | FixtureLookup::Request) => FixtureLookup::Missing,
             };
             self.found.push(next);
@@ -307,7 +329,7 @@ impl<'a, 'db> Levels<'a, 'db> {
 /// see [`ItemTree`]
 #[salsa::tracked(
     returns(ref),
-    cycle_initial = |_, _, _, _| ItemTree::open(),
+    cycle_initial = |_, _, _, _| ItemTree::given_up(Unread::Unsettled),
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
@@ -315,34 +337,39 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     let test = item.test(db);
     // a class that is not seen may give the test any fixture
     if node.open {
-        return ItemTree::open();
+        return ItemTree::given_up(Unread::UnseenClass(node.bindings.first().copied()));
     }
     let Some(test_function) = infer_definition_types(db, test).function_type(test) else {
-        return ItemTree::open();
+        return ItemTree::given_up(Unread::Signature(test));
     };
     let Some(arguments) = fixture_argument_names(db, test_function) else {
-        return ItemTree::open();
+        return ItemTree::given_up(Unread::Signature(test));
     };
     let module = node.module;
     let env = ProgramEnvironment::from_file(module);
     let sessions = session_plugins(db, module);
-    if sessions
-        .iter()
-        .any(|session| session.unreadable().is_some())
-    {
-        return ItemTree::open();
+    // a plugin that is not read may do anything to the item. one whose only unread part is a
+    // `pytest_generate_tests` hook that may parametrize any name passes a name directly at most,
+    // which a `parametrize` mark that passes it does too, and pytest refuses
+    if sessions.iter().any(SessionPlugins::plugins_unread) {
+        return ItemTree::given_up(Unread::Plugins(module));
     }
+    let generates_any = sessions
+        .iter()
+        .any(|session| session.unreadable().is_some());
     let conftests: Vec<ProgramFile<'db>> = searched_conftests(db, module)
         .iter()
         .map(|(conftest, _)| *conftest)
         .collect();
     // a hook that may make the item in pytest's place may make it with other fixtures
-    if conftests
+    if let Some(conftest) = conftests
         .iter()
-        .any(|conftest| implements_hook(db, PluginScope::Module(*conftest), ITEM_HOOK))
-        || sessions.iter().any(|session| session.item_hooks().other)
+        .find(|conftest| implements_hook(db, PluginScope::Module(**conftest), ITEM_HOOK))
     {
-        return ItemTree::open();
+        return ItemTree::given_up(Unread::ItemHook(Some(*conftest)));
+    }
+    if sessions.iter().any(|session| session.item_hooks().other) {
+        return ItemTree::given_up(Unread::ItemHook(None));
     }
 
     let mut open = false;
@@ -370,14 +397,14 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     }
     // a name a class patch may fill with a mock is one pytest leaves out of what it asks the
     // fixtures for (see `patch_may_fill`)
-    let patched: Vec<&Name> = arguments
+    let patched: Vec<(&Name, Definition<'db>)> = arguments
         .iter()
-        .filter(|name| patch_may_fill(db, &env, node, test_function, name))
+        .filter_map(|name| Some((name, patch_may_fill(db, &env, node, test_function, name)?)))
         .collect();
     initial.extend(
         arguments
             .iter()
-            .filter(|name| !patched.contains(name))
+            .filter(|name| !patched.iter().any(|(patched, _)| patched == name))
             .cloned(),
     );
     if sessions.iter().any(|session| session.item_hooks().anyio) && is_async(db, test_function) {
@@ -390,12 +417,18 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     }
 
     let direct = item_direct_values(db, test, node);
+    let unread_marks = if has_unreadable_parametrize(db, &env, test_function) {
+        Some(Unread::FunctionMarks(test))
+    } else {
+        direct.unread
+    };
     let mut replay = Replay {
         db,
         env: &env,
         node,
         direct: direct.names.iter().cloned().collect(),
-        unread_marks: direct.unread || has_unreadable_parametrize(db, &env, test_function),
+        unread_marks,
+        generates_any,
         levels: FxHashMap::default(),
         finished: FxHashMap::default(),
         set_up: FxHashSet::default(),
@@ -413,8 +446,11 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     }
     // the test is passed what pytest requested for it, before any fixture was being set up
     for argument in arguments {
-        if patched.contains(&argument) {
-            test_values.push((argument.clone(), SiteValue::Undetermined));
+        if let Some((_, patching)) = patched.iter().find(|(patched, _)| *patched == argument) {
+            test_values.push((
+                argument.clone(),
+                SiteValue::Undetermined(Unread::ClassPatch(*patching)),
+            ));
         } else if let Some(Some(value)) = requested.get(argument) {
             test_values.push((argument.clone(), value.clone()));
         }
@@ -424,12 +460,13 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         fixtures: replay.fixtures.into_boxed_slice(),
         abstract_fixtures: replay.abstract_fixtures.into_boxed_slice(),
         open: replay.open,
+        given_up: None,
     }
 }
 
-/// whether a `mock.patch` of a class may fill the parameter `name` of `test`, collected under
-/// `node`, with a mock: a patch of a class between the node's class and the one that defines the
-/// test (see [`super::inherited_class_patch_may_supply`]), or a patch of a class that collects the
+/// the class whose `mock.patch` may fill the parameter `name` of `test`, collected under `node`,
+/// with a mock, if one may: a patch of a class between the node's class and the one that defines the
+/// test (see [`super::inherited_class_patch`]), or a patch of a class that collects the
 /// test anywhere, where the function its class holds is a patch's wrapper already. a class patch
 /// patches each `test*` attribute `dir()` finds, and appends to the patches of a wrapper rather
 /// than wrapping it again (`_patch.decorate_callable`), so that patch reaches the test under every
@@ -449,14 +486,16 @@ fn patch_may_fill<'db>(
     node: &CollectionNode<'db>,
     test: FunctionType<'db>,
     name: &Name,
-) -> bool {
-    if inherited_class_patch_may_supply(db, env, &node.classes, test, name) {
-        return true;
+) -> Option<Definition<'db>> {
+    if let Some(patching) = inherited_class_patch(db, env, &node.classes, test, name) {
+        return Some(patching);
     }
-    is_patched(db, test) != Some(false)
-        && collecting_nodes(db, test.definition(db))
-            .iter()
-            .any(|(other, _)| inherited_class_patch_may_supply(db, env, &other.classes, test, name))
+    if is_patched(db, test) == Some(false) {
+        return None;
+    }
+    collecting_nodes(db, test.definition(db))
+        .iter()
+        .find_map(|(other, _)| inherited_class_patch(db, env, &other.classes, test, name))
 }
 
 /// the state of pytest's setup of one item (see the module docs)
@@ -466,8 +505,10 @@ struct Replay<'a, 'db> {
     node: &'a CollectionNode<'db>,
     /// what the item's `parametrize` marks pass directly, by name
     direct: FxHashMap<Name, DirectValues<'db>>,
-    /// whether a source of the item's marks is not read, which may pass any name
-    unread_marks: bool,
+    /// a source of the item's marks that is not read, which may pass any name
+    unread_marks: Option<Unread<'db>>,
+    /// a `pytest_generate_tests` hook of a plugin may parametrize any name
+    generates_any: bool,
     /// the levels of each name looked up so far
     levels: FxHashMap<Name, Vec<FixtureLookup<'db>>>,
     /// the fixtures of each name pytest finished setting up last
@@ -498,8 +539,8 @@ impl<'db> Replay<'_, 'db> {
         levels[index].clone()
     }
 
-    /// whether something other than a fixture or a `parametrize` mark that is read may pass `name`
-    fn supplied_otherwise(&self, name: &Name) -> bool {
+    /// what other than a fixture or a `parametrize` mark that is read may pass `name`, if anything
+    fn supplied_otherwise(&self, name: &Name) -> Option<Unread<'db>> {
         let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((self.node.module, true))
             .chain(
                 searched_conftests(self.db, self.node.module)
@@ -508,15 +549,18 @@ impl<'db> Replay<'_, 'db> {
             )
             .collect();
         self.unread_marks
-            || may_be_supplied_otherwise(
-                self.db,
-                self.env,
-                self.node.module,
-                &self.node.classes,
-                &modules,
-                name,
-                &Requester::Fixture(&DirectNames::default()),
-            )
+            .or_else(|| {
+                may_be_supplied_otherwise(
+                    self.db,
+                    self.env,
+                    self.node.module,
+                    &self.node.classes,
+                    &modules,
+                    name,
+                    &Requester::Fixture(&DirectNames::default()),
+                )
+            })
+            .or_else(|| self.generates_any.then_some(Unread::GenerateTests(None)))
     }
 
     /// the names pytest computes for the item from `initial`, in the order it requests them
@@ -540,7 +584,7 @@ impl<'db> Replay<'_, 'db> {
                     }),
                     FixtureLookup::Request
                     | FixtureLookup::Missing
-                    | FixtureLookup::Undetermined => Some(FixtureScope::Function),
+                    | FixtureLookup::Undetermined(_) => Some(FixtureScope::Function),
                 }
             };
             // a scope decided as pytest runs leaves the order unknown
@@ -598,11 +642,11 @@ impl<'db> Replay<'_, 'db> {
         if let Some(direct) = self.direct.get(name) {
             return Some(match direct {
                 DirectValues::Read(values) => SiteValue::Direct(values.clone()),
-                DirectValues::Unread => SiteValue::Undetermined,
+                DirectValues::Unread => SiteValue::Undetermined(Unread::MarkValues),
             });
         }
-        if self.supplied_otherwise(name) {
-            return Some(SiteValue::Undetermined);
+        if let Some(unread) = self.supplied_otherwise(name) {
+            return Some(SiteValue::Undetermined(unread));
         }
         if let Some(finished) = self.finished.get(name) {
             return Some(SiteValue::Fixtures(finished.clone()));
@@ -620,7 +664,7 @@ impl<'db> Replay<'_, 'db> {
                 self.finished.insert(name.clone(), fixtures.clone());
                 Some(SiteValue::Fixtures(fixtures))
             }
-            FixtureLookup::Undetermined => Some(SiteValue::Undetermined),
+            FixtureLookup::Undetermined(unread) => Some(SiteValue::Undetermined(unread)),
             FixtureLookup::Request | FixtureLookup::Missing => None,
         }
     }

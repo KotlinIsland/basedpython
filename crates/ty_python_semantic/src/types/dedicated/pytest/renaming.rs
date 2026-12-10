@@ -155,7 +155,7 @@ pub(super) fn read_parameter_request<'db>(
         },
         FixtureLookup::Request => ParameterRequest::Request,
         FixtureLookup::Missing => ParameterRequest::Missing,
-        FixtureLookup::Undetermined => ParameterRequest::Undetermined,
+        FixtureLookup::Undetermined(_) => ParameterRequest::Undetermined,
     })
 }
 
@@ -263,7 +263,7 @@ fn conflict_at<'db>(
                 return Some(FixtureRenameConflict::OverriddenBy(*other));
             }
         }
-        FixtureLookup::Request | FixtureLookup::Undetermined | FixtureLookup::Missing => {
+        FixtureLookup::Request | FixtureLookup::Undetermined(_) | FixtureLookup::Missing => {
             return Some(FixtureRenameConflict::Undetermined(None));
         }
     }
@@ -281,7 +281,7 @@ fn conflict_at<'db>(
                 None => FixtureRenameConflict::Undetermined(None),
             });
         }
-        FixtureLookup::Undetermined => return Some(FixtureRenameConflict::Undetermined(None)),
+        FixtureLookup::Undetermined(_) => return Some(FixtureRenameConflict::Undetermined(None)),
         FixtureLookup::Request | FixtureLookup::Missing => {}
     }
     match new.map(|new| lookup(0, None, new)) {
@@ -290,7 +290,7 @@ fn conflict_at<'db>(
             None => FixtureRenameConflict::Undetermined(None),
         }),
         Some(FixtureLookup::Request) => Some(FixtureRenameConflict::Taken(None)),
-        Some(FixtureLookup::Undetermined) => Some(FixtureRenameConflict::Undetermined(None)),
+        Some(FixtureLookup::Undetermined(_)) => Some(FixtureRenameConflict::Undetermined(None)),
         Some(FixtureLookup::Missing) | None => None,
     }
 }
@@ -465,7 +465,7 @@ fn request_conflict<'db>(
         FixtureLookup::Found(_) | FixtureLookup::Request | FixtureLookup::Missing => None,
         // a request of the fixture that may be given something else besides stays as it is, and
         // one of the new name may come to find it
-        FixtureLookup::Undetermined => Some(FixtureRenameConflict::Undetermined(Some(range))),
+        FixtureLookup::Undetermined(_) => Some(FixtureRenameConflict::Undetermined(Some(range))),
     }
 }
 

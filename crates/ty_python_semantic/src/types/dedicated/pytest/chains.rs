@@ -198,7 +198,7 @@ pub(super) fn may_ask_for<'db>(
             let mut levels: FxHashSet<Definition<'db>> = FxHashSet::default();
             while let Some(lookup) = lookups.pop() {
                 match lookup {
-                    FixtureLookup::Undetermined => return true,
+                    FixtureLookup::Undetermined(_) => return true,
                     FixtureLookup::Missing | FixtureLookup::Request => {}
                     FixtureLookup::Found(found) => {
                         for (asked, _) in found {
@@ -561,7 +561,9 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
             &self.modules,
             name,
             &Requester::Fixture(self.direct),
-        ) {
+        )
+        .is_some()
+        {
             return ReadAnswer::Unread;
         }
         match overridden_fixture(self.db, self.node, fixture, name) {
@@ -569,7 +571,9 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
                 ReadAnswer::Fixtures(found.iter().map(|(fixture, _)| *fixture).collect())
             }
             Some(FixtureLookup::Missing) => ReadAnswer::Recursive,
-            Some(FixtureLookup::Request | FixtureLookup::Undetermined) | None => ReadAnswer::Unread,
+            Some(FixtureLookup::Request | FixtureLookup::Undetermined(_)) | None => {
+                ReadAnswer::Unread
+            }
         }
     }
 
@@ -611,7 +615,7 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
                     pending.extend(found.iter().map(|(fixture, _)| *fixture));
                 }
                 FixtureLookup::Missing => {}
-                FixtureLookup::Request | FixtureLookup::Undetermined => return None,
+                FixtureLookup::Request | FixtureLookup::Undetermined(_) => return None,
             }
         }
         Some(levels)

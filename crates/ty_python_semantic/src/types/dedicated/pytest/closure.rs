@@ -45,7 +45,7 @@ use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, modul
 use super::nodes::{home_node, test_nodes};
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, home_lookup, lookup_fixture, marking_classes_of, overridden_fixture,
+    FixtureLookup, Unread, home_lookup, lookup_fixture, marking_classes_of, overridden_fixture,
     parametrize_marker, parametrized_names, requested_fixture_names, searched_conftests,
 };
 use crate::types::infer::original_class_type;
@@ -98,7 +98,7 @@ pub(super) fn home_fixture_closure<'db>(
     let lookup = |requester: Option<FunctionType<'db>>, name: &Name| match requester {
         None => home_lookup(db, test, name).clone(),
         Some(fixture) => overridden_fixture(db, &node, fixture.definition(db), name)
-            .unwrap_or(FixtureLookup::Undetermined),
+            .unwrap_or(FixtureLookup::Undetermined(Unread::Plugins(node.module))),
     };
     Some(
         closure_at(db, test, node.module, &node.classes, &lookup)?
@@ -181,7 +181,7 @@ pub(super) fn test_autouse_fixtures<'db>(
                         }
                     }
                 }
-                FixtureLookup::Undetermined => return None,
+                FixtureLookup::Undetermined(_) => return None,
                 FixtureLookup::Request | FixtureLookup::Missing => {}
             }
         }
@@ -276,7 +276,7 @@ fn closure_at<'db>(
                 }
             }
             FixtureLookup::Request | FixtureLookup::Missing => {}
-            FixtureLookup::Undetermined => return None,
+            FixtureLookup::Undetermined(_) => return None,
         }
     }
     Some(closure)

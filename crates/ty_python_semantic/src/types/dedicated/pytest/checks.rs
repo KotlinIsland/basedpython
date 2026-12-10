@@ -17,9 +17,9 @@ use ruff_python_ast::{self as ast, AnyNodeRef, ExprRef};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::ProgramFile;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
-use ty_python_core::semantic_index;
+use ty_python_core::{global_scope, place_table, semantic_index};
 
-use ty_python_core::definition::Definition;
+use ty_python_core::definition::{Definition, DefinitionKind};
 
 use super::collected_role;
 use super::fixture_values::fixture_value_request;
@@ -34,14 +34,17 @@ use super::{
     report_unknown_fixture, requested_fixture_names, requests_may_be_recursive, resolution_of,
     resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
+use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::diagnostic::{
     ABSTRACT_METHOD_CALL, DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INCONSISTENT_FIXTURE_TYPE,
     INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM, TypeCheckDiagnostics, UNKNOWN_FIXTURE,
+    UNVERIFIABLE_FIXTURE_TYPE,
 };
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
+    original_class_type,
 };
 use crate::types::signatures::Parameter;
 use crate::types::{FunctionType, ProgramEnvironment, Type, UnionType, binding_type};
@@ -283,11 +286,12 @@ impl<'db, 'a> Checks<'db, 'a> {
     /// fills by `name`, at each item it runs `function` for, a test or a fixture, against the type
     /// its body was typed with (see [`verification`]). a value the function's home gives it too is
     /// checked as the home is (see `check_fixture_annotation` and `check_parametrized_values`),
-    /// and a value of a gradual type, or one a source the checker cannot read passes, is not
+    /// and a value of a gradual type is not. where a source the checker cannot read may pass the
+    /// parameter, it is reported as `unverifiable-fixture-type` instead, unless its type is gradual
     ///
     /// returns whether the home's value is checked: whether some item passes the parameter what
-    /// its home gives it, or no item reaches it, so that the home is all that says what it may be
-    /// passed. a parameter annotated with what every test that uses a fixture gives it, though its
+    /// its home gives it, or no item whose value is read reaches it, so that the home is all that
+    /// says what it may be passed. a parameter annotated with what every test that uses a fixture gives it, though its
     /// home gives it something else, is passed nothing it does not admit
     fn check_item_values(
         &mut self,
@@ -306,19 +310,23 @@ impl<'db, 'a> Checks<'db, 'a> {
             .map(|(node, test, value)| {
                 let provided = match &value {
                     SiteValue::Fixtures(fixtures) => Some(provided_type(db, env, &node, fixtures)),
-                    SiteValue::Direct(_) | SiteValue::Undetermined => None,
+                    SiteValue::Direct(_) | SiteValue::Undetermined(_) => None,
                 };
                 (node, test, value, provided)
             })
             .collect();
-        let home_reached = items.is_empty()
+        // an item whose value is not read may pass the home's, so only the others decide whether
+        // no item reaches the site
+        let home_reached = items
+            .iter()
+            .all(|(_, _, value, _)| matches!(value, SiteValue::Undetermined(_)))
             || items.iter().any(|(_, _, value, provided)| match value {
                 SiteValue::Fixtures(_) => *provided == Some(home),
                 SiteValue::Direct(values) => matches!(
                     home_values,
                     Some(values::DirectValues::Read(home_values)) if home_values == values
                 ),
-                SiteValue::Undetermined => false,
+                SiteValue::Undetermined(_) => false,
             });
         let typed = binding_type(db, definition);
         // a body typed with a gradual type, or with a type variable such as an anonymous hole,
@@ -326,6 +334,13 @@ impl<'db, 'a> Checks<'db, 'a> {
         if typed.is_dynamic() || typed.has_typevar(db, env) {
             return home_reached;
         }
+        // a union with a dynamic element admits what a source that is not read passes as much as
+        // a gradual type does
+        let gradual = match typed {
+            Type::Union(union) => union.elements(db).iter().any(Type::is_dynamic),
+            _ => false,
+        };
+        let mut unverified: Vec<Unread<'db>> = Vec::new();
         let annotated = parameter.should_annotation_be_displayed()
             && !parameter.annotated_type().is_inferred_parameter_hole(db);
         let mut reported: Vec<Type<'db>> = Vec::new();
@@ -378,7 +393,19 @@ impl<'db, 'a> Checks<'db, 'a> {
                         Passed::Parametrized(first),
                     )
                 }
-                SiteValue::Undetermined => continue,
+                SiteValue::Undetermined(unread) => {
+                    if !gradual && !unverified.contains(unread) {
+                        unverified.push(*unread);
+                        let site = Site {
+                            function,
+                            name,
+                            range,
+                            typed,
+                        };
+                        self.report_unverifiable(scope, &site, &node, test, *unread);
+                    }
+                    continue;
+                }
             };
             if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
                 continue;
@@ -446,6 +473,69 @@ impl<'db, 'a> Checks<'db, 'a> {
             }
         }
         home_reached
+    }
+
+    /// reports `site`, which pytest passes what `unread` gives where it runs the test `test` under
+    /// `node`: a source that cannot be read, so the value cannot be verified. a binding of a
+    /// dynamic value is a source that is read, admitted as any value of a gradual type is
+    fn report_unverifiable(
+        &mut self,
+        scope: FileScopeId,
+        site: &Site<'db, '_>,
+        node: &CollectionNode<'db>,
+        test: Definition<'db>,
+        unread: Unread<'db>,
+    ) {
+        let (db, env) = (self.db, self.env);
+        let name = site.name;
+        // the rule is checked first, as describing the source reads the bindings of its scope
+        let Some(builder) = self
+            .context(scope)
+            .report_lint(&UNVERIFIABLE_FIXTURE_TYPE, site.range)
+        else {
+            return;
+        };
+        let Some(source) = describe_unread(db, unread, name) else {
+            return;
+        };
+        let Some((node_id, binding)) = node_id(db, node) else {
+            return;
+        };
+        let test_name = infer_definition_types(db, test)
+            .function_type(test)
+            .map(|test| format!("`{}`", test.name(db)));
+        let test_name = test_name.as_deref().unwrap_or("the test");
+        let item = if test == site.function.definition(db) {
+            format!("{test_name} is collected under `{node_id}`")
+        } else {
+            format!(
+                "Fixture `{}` is set up for {test_name} collected under `{node_id}`",
+                site.function.name(db)
+            )
+        };
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "{item}, where {}, so `{name}` cannot be verified against `{}`, \
+             the type its body was typed with",
+            source.description,
+            site.typed.display(db, env),
+        ));
+        if let Some((file, range)) = source.location {
+            diagnostic.annotate(
+                Annotation::secondary(Span::from(file.file(db)).with_range(range))
+                    .message("not read"),
+            );
+        }
+        if let Some(binding) = binding {
+            let module = parsed_module(db, binding.python_file(db)).load(db);
+            diagnostic.annotate(
+                Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                    .message("pytest collects the test through this name"),
+            );
+        }
+        diagnostic.info(
+            "annotate the parameter with a type every value pytest may pass it has, \
+             or with `Any` where that is not known",
+        );
     }
 
     /// reports each item of the test `function`, whose name is at `range`, where pytest calls a
@@ -747,6 +837,210 @@ fn provided_type<'db>(
         })
         .collect::<Option<_>>()?;
     Some(UnionType::from_elements(db, env, provided))
+}
+
+/// a value site: the parameter `name` of `function`, at `range`, whose body was typed with `typed`
+struct Site<'db, 'a> {
+    function: FunctionType<'db>,
+    name: &'a Name,
+    range: TextRange,
+    typed: Type<'db>,
+}
+
+/// a source of what pytest passes that the checker cannot read, as a report names it
+struct UnreadDescription<'db> {
+    /// a clause naming it, following "where"
+    description: String,
+    /// where it is written, where that is one place
+    location: Option<(ProgramFile<'db>, TextRange)>,
+}
+
+/// how a report names `unread`, which leaves what pytest passes `name` undetermined, `None` where
+/// it is a binding of a dynamic value, a source that is read (see
+/// [`fixtures::unread_fixture_source`])
+fn describe_unread<'db>(
+    db: &'db dyn Db,
+    unread: Unread<'db>,
+    name: &Name,
+) -> Option<UnreadDescription<'db>> {
+    let at = |definition: Definition<'db>| {
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        Some((
+            definition.program_file(db),
+            definition.focus_range(db, &module).range(),
+        ))
+    };
+    let (description, location) = match unread {
+        Unread::Fixtures(scope) => {
+            let (search_scope, holder) = match scope {
+                UnreadScope::Module(module) => (
+                    Some(fixtures::FixtureSearchScope::Scope(global_scope(
+                        db, module,
+                    ))),
+                    relative_path(db, module),
+                ),
+                UnreadScope::Class(class) => (
+                    original_class_type(db, class).map(fixtures::FixtureSearchScope::Class),
+                    definition_name(db, class),
+                ),
+            };
+            match search_scope {
+                Some(search_scope) => {
+                    let source = fixtures::unread_fixture_source(db, search_scope, name);
+                    if source.dynamic {
+                        return None;
+                    }
+                    (
+                        format!("`{holder}` may hold a fixture `{name}` the checker does not read"),
+                        source.binding.and_then(at),
+                    )
+                }
+                None => (
+                    format!("the class `{holder}` is not read, and may give `{name}` any fixture"),
+                    match scope {
+                        UnreadScope::Class(class) => at(class),
+                        UnreadScope::Module(_) => None,
+                    },
+                ),
+            }
+        }
+        Unread::Plugins(module) => {
+            let unreadable = plugins::session_plugins(db, module)
+                .iter()
+                .find_map(|session| session.unreadable());
+            (
+                match unreadable {
+                    Some(unreadable) => {
+                        format!("a plugin of the session may provide `{name}`, and {unreadable}")
+                    }
+                    None => format!("which plugin's fixture `{name}` pytest uses is not known"),
+                },
+                None,
+            )
+        }
+        Unread::Conftest(conftest) => (
+            format!(
+                "`{}` gives `{name}` only in the runs that load it",
+                relative_path(db, conftest)
+            ),
+            None,
+        ),
+        Unread::Marks {
+            holder,
+            file,
+            expression,
+        } => {
+            let description = match holder {
+                Some(holder) if matches!(holder.kind(db), DefinitionKind::Function(_)) => {
+                    format!(
+                        "a decorator of `{}` that is not read may apply a mark passing `{name}`",
+                        definition_name(db, holder)
+                    )
+                }
+                Some(holder) => format!(
+                    "a mark or decorator of `{}` that is not read may pass `{name}`",
+                    definition_name(db, holder)
+                ),
+                None => format!(
+                    "a mark of the `pytestmark` of `{}` that is not read may pass `{name}`",
+                    relative_path(db, file)
+                ),
+            };
+            let location = match (expression, holder) {
+                (Some(expression), _) => Some((file, expression)),
+                (None, Some(holder)) => at(holder),
+                (None, None) => None,
+            };
+            (description, location)
+        }
+        Unread::FunctionMarks(function) => (
+            format!(
+                "a `parametrize` mark of `{}` whose names are not read may pass `{name}`",
+                definition_name(db, function)
+            ),
+            at(function),
+        ),
+        Unread::MarkValues => (
+            format!("a `parametrize` mark passes `{name}` values that are not read"),
+            None,
+        ),
+        Unread::GenerateTests(Some(UnreadScope::Module(module))) => (
+            format!(
+                "a `pytest_generate_tests` hook of `{}` may parametrize `{name}`",
+                relative_path(db, module)
+            ),
+            None,
+        ),
+        Unread::GenerateTests(Some(UnreadScope::Class(class))) => (
+            format!(
+                "a `pytest_generate_tests` hook of `{}` may parametrize `{name}`",
+                definition_name(db, class)
+            ),
+            at(class),
+        ),
+        Unread::GenerateTests(None) => (
+            format!("a `pytest_generate_tests` hook of a plugin may parametrize `{name}`"),
+            None,
+        ),
+        Unread::ClassPatch(class) => (
+            format!(
+                "a `mock.patch` of `{}` may pass `{name}` a mock",
+                definition_name(db, class)
+            ),
+            at(class),
+        ),
+        Unread::Class(class) => (
+            format!(
+                "the class `{}` is not read, and may give `{name}` any fixture",
+                definition_name(db, class)
+            ),
+            at(class),
+        ),
+        Unread::UnseenClass(binding) => (
+            format!(
+                "a class the checker does not see is collected there, and may give `{name}` any \
+                 fixture"
+            ),
+            binding.and_then(at),
+        ),
+        Unread::ItemHook(Some(conftest)) => (
+            format!(
+                "a `pytest_pycollect_makeitem` hook of `{}` may make the item in pytest's place",
+                relative_path(db, conftest)
+            ),
+            None,
+        ),
+        Unread::ItemHook(None) => (
+            "a `pytest_pycollect_makeitem` hook of a plugin may make the item in pytest's place"
+                .to_string(),
+            None,
+        ),
+        Unread::Signature(function) => {
+            ("the test's signature is not read".to_string(), at(function))
+        }
+        Unread::Unsettled => (
+            format!("which fixture pytest gives `{name}` is not known"),
+            None,
+        ),
+    };
+    Some(UnreadDescription {
+        description,
+        location,
+    })
+}
+
+/// the name `definition` binds, a class or a function
+fn definition_name<'db>(db: &'db dyn Db, definition: Definition<'db>) -> String {
+    definition
+        .place(db)
+        .as_symbol()
+        .map(|symbol| {
+            place_table(db, definition.scope(db))
+                .symbol(symbol)
+                .name()
+                .to_string()
+        })
+        .unwrap_or_else(|| "a binding".to_string())
 }
 
 /// where a value pytest passes at an item comes from

@@ -67,7 +67,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::ast_node_ref::AstNodeRef;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
-use ty_python_core::{Program, ProgramFile, global_scope};
+use ty_python_core::{Program, ProgramFile, global_scope, semantic_index};
 
 use super::cases::{
     FixtureDecorator, LongStrings, MarkOrigin, MarkSite, ReadMarks, Reader, displayed_elements,
@@ -91,8 +91,9 @@ use super::nodes::{
 use super::plugins::{PluginScope, implements_hook, session_plugins};
 use super::project_index::{bound_names, importing_modules, module_index, project_modules};
 use super::{
-    FixtureLookup, Indirect, decorator_expression_type, is_installed, is_test_file,
-    lookup_in_classes_then_modules, overridden_fixture, overridden_in_module, searched_conftests,
+    FixtureLookup, Indirect, Unread, class_decorator_supplies_nothing, decorator_expression_type,
+    is_installed, is_test_file, lookup_in_classes_then_modules, overridden_fixture,
+    overridden_in_module, searched_conftests,
 };
 use crate::types::infer::{infer_expression_type_uncached, original_class_type};
 use crate::types::{ProgramEnvironment, Type, TypeContext};
@@ -142,8 +143,8 @@ pub(super) struct NodeMarks<'db> {
     node: CollectionNode<'db>,
     /// what each mark that is read passes, in the order pytest applies them
     pub(super) marks: Box<[MarkNames<'db>]>,
-    /// whether a source of marks is not read, which may parametrize any name
-    unread: bool,
+    /// a source of marks that is not read, which may parametrize any name: the first one
+    unread: Option<Unread<'db>>,
     /// whether something other than pytest's own collection may change the marks before pytest
     /// applies them, or what pytest passes the test (see [`values_may_be_changed`])
     changed: bool,
@@ -204,14 +205,24 @@ enum ChangeReading {
     Home,
     /// every one the check pass reads (see [`values_may_be_changed`])
     Check,
+    /// those of the home, as an item pytest runs is verified: a `pytest_generate_tests` hook that
+    /// may change the marks of `metafunc.definition` writes to the item's own state, which is
+    /// outside what is verified, so it leaves the marks that are read as they are
+    Item,
 }
 
 impl ChangeReading {
     fn values_may_be_changed<'db>(self, db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
         match self {
-            Self::Home => home_values_may_be_changed(db, module),
+            Self::Home | Self::Item => home_values_may_be_changed(db, module),
             Self::Check => values_may_be_changed(db, module),
         }
+    }
+
+    /// whether a hook that may change the marks of the test before pytest applies them is read as
+    /// changing them (see [`hooks_may_change_marks`])
+    fn reads_mark_hooks(self) -> bool {
+        self != Self::Item
     }
 }
 
@@ -234,27 +245,43 @@ fn node_marks<'db>(
         long_strings: LongStrings::Kept,
     };
     let mut marks = Vec::new();
-    let mut unread = false;
+    let mut unread: Option<Unread<'db>> = None;
+    let file = node.module;
     reader.each_mark(
         test,
         &node.classes,
         &mut |site, arguments| mark_names(&reader, version, site, arguments),
         &mut |read| {
             match read {
-                ReadMarks::Unknown => unread = true,
+                ReadMarks::Unknown(holder) => {
+                    unread.get_or_insert(Unread::Marks {
+                        holder,
+                        file: holder.map_or(file, |holder| holder.program_file(db)),
+                        expression: None,
+                    });
+                }
                 ReadMarks::Read {
                     site,
                     reading,
                     marks: count,
                     parametrize,
                 } => match reading {
-                    MarkReading::Unreadable => unread = true,
-                    // what `decorators_may_mark` lets through on a function gives it no mark
-                    MarkReading::NotAMark => unread |= site.origin != MarkOrigin::Function,
+                    MarkReading::Unreadable => {
+                        unread.get_or_insert(unread_mark(db, site));
+                    }
+                    // what `decorators_may_mark` lets through on a function gives it no mark, and
+                    // a class decorator that passes the tests nothing gives them none
+                    MarkReading::NotAMark => {
+                        if site.origin != MarkOrigin::Function
+                            && !class_decorator_supplies_nothing_at(db, &reader.env, site)
+                        {
+                            unread.get_or_insert(unread_mark(db, site));
+                        }
+                    }
                     MarkReading::Read => {
                         for names in parametrize {
                             let Some(mut names) = names else {
-                                unread = true;
+                                unread.get_or_insert(unread_mark(db, site));
                                 continue;
                             };
                             // the expression may hold one of several marks, which pass the
@@ -283,9 +310,55 @@ fn node_marks<'db>(
         unread,
         changed: node.open
             || marks_may_be_changed(db, node, test)
-            || hooks_may_change_marks(db, node.module, &node.classes)
+            || (reading.reads_mark_hooks()
+                && hooks_may_change_marks(db, node.module, &node.classes))
             || reading.values_may_be_changed(db, node.module),
     }
+}
+
+/// the mark expression at `site` that is not read, as [`Unread`] names it: of the function or the
+/// class it decorates, or of the `pytestmark` of the class body or module it is bound in
+fn unread_mark<'db>(db: &'db dyn Db, site: MarkSite<'db>) -> Unread<'db> {
+    let holder = match site.origin {
+        MarkOrigin::Function | MarkOrigin::Class => Some(site.definition),
+        MarkOrigin::Pytestmark => {
+            let index = semantic_index(db, site.definition.program_file(db));
+            index
+                .scope(site.definition.file_scope(db))
+                .node()
+                .as_class()
+                .map(|class| index.expect_single_definition(db, class))
+        }
+    };
+    Unread::Marks {
+        holder,
+        file: site.definition.program_file(db),
+        expression: Some(site.expression),
+    }
+}
+
+/// whether the expression at `site` is a decorator of a class that passes the tests of the class
+/// nothing (see [`class_decorator_supplies_nothing`])
+fn class_decorator_supplies_nothing_at<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    site: MarkSite<'db>,
+) -> bool {
+    let DefinitionKind::Class(class_ref) = site.definition.kind(db) else {
+        return false;
+    };
+    if site.origin != MarkOrigin::Class {
+        return false;
+    }
+    let parsed = parsed_module(db, site.definition.python_file(db)).load(db);
+    class_ref
+        .node(&parsed)
+        .decorator_list
+        .iter()
+        .find(|decorator| decorator.expression.range() == site.expression)
+        .is_some_and(|decorator| {
+            class_decorator_supplies_nothing(db, env, site.definition, decorator)
+        })
 }
 
 /// whether something other than pytest's own collection may change what pytest passes the tests
@@ -567,12 +640,14 @@ fn home_test_direct_values<'db>(
 }
 
 /// what the `parametrize` marks of the test the function `test` defines pass it directly when
-/// pytest collects it under `node`, as the check pass reads them (see [`ChangeReading::Check`]):
-/// each name a mark may pass directly, with what it passes, and whether a source of marks is not
-/// read, which may pass any name
+/// pytest collects it under `node`: each name a mark may pass directly, with what it passes, and
+/// the first source of marks that is not read, which may pass any name. what may change them is
+/// read off the node's module as an item's is (see [`ChangeReading::Item`]): a hook that sees the
+/// session's items to skip, deselect or reorder them leaves every item that runs as pytest made
+/// it, and one that writes to an item's or a mark's own state is outside what is verified
 pub(super) struct ItemDirectValues<'db> {
     pub(super) names: Box<[(Name, DirectValues<'db>)]>,
-    pub(super) unread: bool,
+    pub(super) unread: Option<Unread<'db>>,
 }
 
 /// see [`ItemDirectValues`]. none for a generator test, which pytest refuses or leaves out
@@ -584,11 +659,11 @@ pub(super) fn item_direct_values<'db>(
     if is_generator_test(db, test) {
         return ItemDirectValues {
             names: Box::default(),
-            unread: false,
+            unread: None,
         };
     }
     let version = installed_pytest_version(db, test.program_file(db).program(db));
-    let marks = node_marks(db, test, node, version, ChangeReading::Check);
+    let marks = node_marks(db, test, node, version, ChangeReading::Item);
     ItemDirectValues {
         names: direct_values_under(std::slice::from_ref(&marks)),
         unread: marks.unread,
@@ -753,7 +828,7 @@ pub(super) fn request_params<'db>(
                     FixtureLookup::Missing => {}
                     FixtureLookup::Found(_)
                     | FixtureLookup::Request
-                    | FixtureLookup::Undetermined => {
+                    | FixtureLookup::Undetermined(_) => {
                         found_as.push(name);
                     }
                 }
@@ -770,7 +845,7 @@ pub(super) fn request_params<'db>(
                 let marks = test_marks(db, test)
                     .iter()
                     .find(|marks| marks.node == *node)?;
-                if marks.unread || marks.changed {
+                if marks.unread.is_some() || marks.changed {
                     return None;
                 }
                 for passed in marks.marks.iter().flat_map(|mark| &mark.names) {
@@ -923,7 +998,7 @@ fn conftest_may_hand_on<'db>(
                         Some(FixtureLookup::Found(found)) => {
                             found.iter().any(|(found, _)| *found == fixture)
                         }
-                        Some(FixtureLookup::Request | FixtureLookup::Undetermined) => true,
+                        Some(FixtureLookup::Request | FixtureLookup::Undetermined(_)) => true,
                     }
             })
     })
@@ -965,7 +1040,7 @@ fn may_hand_on<'db>(
                     pending.push(*overridden);
                 }
             }
-            Some(FixtureLookup::Request | FixtureLookup::Undetermined) => return true,
+            Some(FixtureLookup::Request | FixtureLookup::Undetermined(_)) => return true,
         }
     }
     false

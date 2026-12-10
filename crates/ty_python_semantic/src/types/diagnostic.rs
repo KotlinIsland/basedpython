@@ -236,6 +236,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
+    registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
@@ -2343,6 +2344,50 @@ declare_lint! {
         summary: "detects a pytest parameter passed a value its body was not typed with where pytest runs it",
         status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a parameter of a pytest test, or of a fixture pytest sets up for a test, whose
+    /// value where pytest runs the test may come from something the checker cannot read, while
+    /// its body was typed with a type that is not gradual.
+    ///
+    /// `inconsistent-fixture-type` checks what pytest passes each parameter wherever it runs the
+    /// test. Where the value may come from a source that cannot be read, such as a `parametrize`
+    /// mark whose names are not static, a `pytest_generate_tests` hook that may parametrize the
+    /// name, whose values are not read, a fixture registered in a loop, a `mock.patch` of a subclass or a plugin the checker
+    /// cannot read, that check cannot be made. This rule reports such a parameter, naming the
+    /// source, unless its type is gradual: an unannotated parameter the place it is written in
+    /// gives no type, or one whose type includes `Any`.
+    ///
+    /// ## Why is this bad?
+    /// The body was checked against a type that nothing shows the parameter has where pytest
+    /// runs it, so a value of another type would go unnoticed.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// @pytest.fixture
+    /// def backend() -> int:
+    ///     return 1
+    ///
+    /// def pytest_generate_tests(metafunc):
+    ///     metafunc.parametrize(metafunc.fixturenames[0], ["memory"])
+    ///
+    /// def test_roundtrip(backend: int):  # warning: the hook may parametrize `backend`
+    ///     ...
+    /// ```
+    ///
+    /// Annotate the parameter with the type every source gives it, or with `Any` where that is
+    /// not known.
+    pub(crate) static UNVERIFIABLE_FIXTURE_TYPE = {
+        summary: "detects a pytest parameter whose value where pytest runs it comes from a source the checker cannot read",
+        status: LintStatus::stable("0.0.7"),
+        default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }
 }

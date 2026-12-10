@@ -51,6 +51,13 @@ def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None 
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
 ```
 
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
 `test_resolution.py`:
 
 ```py
@@ -114,6 +121,13 @@ class FixtureFunctionMarker:
 def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
 @overload
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
 ```
 
 `conftest.py`:
@@ -2119,6 +2133,7 @@ def replace(function: Callable[..., object]) -> Callable[..., object]:
     return function
 
 @identity
+# error: [unverifiable-fixture-type] "where a decorator of `test_identity` that is not read may apply a mark passing `number`"
 def test_identity(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     reveal_type(number)  # revealed: int
 
@@ -2142,6 +2157,7 @@ def passthrough(function):
     return function
 
 @passthrough
+# error: [unverifiable-fixture-type] "where a decorator of `test_passthrough` that is not read may apply a mark passing `number`"
 def test_passthrough(number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     reveal_type(number)  # revealed: int
 ```
@@ -3172,6 +3188,13 @@ def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None 
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
 ```
 
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
 `test_chained.py`:
 
 ```py
@@ -3434,6 +3457,7 @@ def backend() -> int:
     return 1
 
 @pytest.fixture
+# error: [unverifiable-fixture-type] "Fixture `client` is set up for `test_client` collected under `generated/test_generated.py`, where a `pytest_generate_tests` hook of `generated/test_generated.py` may parametrize `backend`, so `backend` cannot be verified against `int`, the type its body was typed with"
 def client(backend) -> None:
     reveal_type(backend)  # revealed: int
 ```
@@ -3948,6 +3972,313 @@ def db(db, helper) -> int:
 
 def test_db(db) -> None:
     reveal_type(db)  # revealed: int
+```
+
+## What pytest passes from a source the checker cannot read is reported as unverifiable
+
+Where the value pytest passes a parameter at a test it runs may come from something the checker
+cannot read, what the parameter is passed there cannot be checked against the type its body was
+typed with. The parameter is reported, naming that source, unless its type is gradual.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, TypeVar, overload
+
+Markable = TypeVar("Markable")
+
+class MarkDecorator:
+    @overload
+    def __call__(self, arg: Markable) -> Markable: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+A module that imports a test and registers fixtures in a loop may give the test any of them there:
+
+`loop/test_loop_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+
+# error: [unverifiable-fixture-type] "`test_x` is collected under `loop/test_loop_b.py`, where `loop/test_loop_b.py` may hold a fixture `impl` the checker does not read, so `impl` cannot be verified against `int`, the type its body was typed with"
+def test_x(impl) -> None:
+    reveal_type(impl)  # revealed: int
+```
+
+`loop/test_loop_b.py`:
+
+```py
+import pytest
+from test_loop_a import test_x
+
+for name in ["impl"]:
+    globals()[name] = pytest.fixture(lambda: "s", name=name)
+```
+
+A `pytest_generate_tests` hook that parametrizes a name it computes may parametrize any name:
+
+`hook/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    name = "d" + "b"
+    if name in metafunc.fixturenames:
+        metafunc.parametrize(name, ["s"])
+```
+
+`hook/test_hook.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+
+# error: [unverifiable-fixture-type] "`test_db` is collected under `hook/test_hook.py`, where a `pytest_generate_tests` hook of `hook/conftest.py` may parametrize `db`, so `db` cannot be verified against `int`, the type its body was typed with"
+def test_db(db: int) -> None: ...
+```
+
+A parameter of a gradual type takes whatever it is passed, so it is not reported: one the place it
+is written in gives no type, as the hook leaves `db` here, and one annotated with a union that holds
+`Any`:
+
+`hook/test_gradual.py`:
+
+```py
+from typing import Any
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+
+def test_unannotated(db) -> None:
+    reveal_type(db)  # revealed: db@test_unannotated
+
+def test_any(db: int | Any) -> None: ...  # ok
+```
+
+A `mock.patch` of a class patches each test method the class inherits, and adds its mock to the
+patches the method's function already carries. That function is the one every class that collects
+the test holds, so the parameter after the base's own patch is the subclass's mock under the base
+too:
+
+`test_class_patch.py`:
+
+```py
+from unittest import mock
+import pytest
+
+@pytest.fixture
+def fx() -> int:
+    return 1
+
+class TestBase:
+    @mock.patch("os.getcwd")
+    # error: [unverifiable-fixture-type] "`test_it` is collected under `test_class_patch.py::TestBase`, where a `mock.patch` of `TestPatched` may pass `fx` a mock, so `fx` cannot be verified against `int`, the type its body was typed with"
+    def test_it(self, getcwd, fx) -> None:
+        reveal_type(fx)  # revealed: int
+
+@mock.patch("os.getpid")
+class TestPatched(TestBase): ...
+```
+
+A binding whose value has a dynamic type, as one `json.loads` or `pytest.importorskip` gives, may
+hold a fixture of any name. That is a source that is read: its value is dynamic, which a parameter
+of any type admits, so a module that imports a test and holds one is not reported. pytest passes the
+test the `conftest.py`'s `impl` under both modules here:
+
+`dynamic/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+```
+
+`dynamic/test_dynamic_a.py`:
+
+```py
+def test_x(impl) -> None:
+    reveal_type(impl)  # revealed: int
+```
+
+`dynamic/test_dynamic_b.py`:
+
+```py
+import json
+from test_dynamic_a import test_x
+
+odf = json.loads("{}")
+```
+
+A binding that holds either a dynamic value or `None` is read the same way:
+
+`dynamic/test_dynamic_c.py`:
+
+```py
+import json
+import os
+from test_dynamic_a import test_x
+
+odf = json.loads("{}") if os.environ.get("ODF") is not None else None
+```
+
+A `pytest_generate_tests` hook that may add marks to `metafunc.definition`, here by handing it to a
+function the checker does not follow, writes to the item's own state, which is outside what is
+verified. The values of the marks that are read are checked as they are:
+
+`marks/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    configure(metafunc.definition)
+
+def configure(definition): ...
+```
+
+`marks/test_marks.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_p(x: int) -> None: ...  # ok
+```
+
+## A fixture asking for a plugin's fixture is passed it, behind which there is none
+
+A fixture of a plugin that asks for `request` may ask for any fixture while it is set up, so what a
+fixture asks for while that happens is checked at each fixture of its name that pytest may give.
+Here `tmp_path` hands `request` to a function, which may ask for any fixture through it. Behind a
+plugin's fixture of a name that no other plugin provides there is none, so a fixture that asks for
+pytest's own `tmp_path` is passed it and nothing else, and nothing about it is unverifiable:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path(request) -> bytes:
+    return make(request)
+
+def make(request) -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def workdir(tmp_path) -> bytes:  # ok
+    return tmp_path
+```
+
+`test_workdir.py`:
+
+```py
+def test_x(workdir) -> None:
+    reveal_type(workdir)  # revealed: bytes
 ```
 
 ## A test that asks for `request` may use any fixture it sees
@@ -4546,6 +4877,7 @@ class TestBase:
         reveal_type(impl)  # revealed: int
 
 class TestOpen:
+    # error: [unverifiable-fixture-type] "`test_open` is collected under `test_b.py::TestPicked`, where a class the checker does not see is collected there"
     def test_open(self, impl) -> None:
         reveal_type(impl)  # revealed: int
 ```
@@ -11288,6 +11620,10 @@ registry, so a parametrized parameter is not fixture-typed even when a fixture o
 ```toml
 [environment]
 python = "/.venv"
+
+[rules]
+# these stubs leave pytest's own plugins unread, which no test here is about
+unverifiable-fixture-type = "ignore"
 ```
 
 `/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
@@ -12076,7 +12412,7 @@ def test_wrong_box(b: Box[float]) -> None: ...
 ```
 
 A value holding a lambda is not read (see below), so it is not checked either, where an assignment
-of it is:
+of it is. The parameter is reported instead as one whose value cannot be verified:
 
 `test_unchecked_lambda.py`:
 
@@ -12088,7 +12424,8 @@ import pytest
 f: Callable[[int], str] = lambda v: v
 
 @pytest.mark.parametrize("g", [lambda v: v])
-def test_lambda(g: Callable[[int], str]) -> None: ...  # ok
+# error: [unverifiable-fixture-type] "where a `parametrize` mark passes `g` values that are not read"
+def test_lambda(g: Callable[[int], str]) -> None: ...
 ```
 
 A `.by` module's `float` holds no `int`, so there `[1]` is reported as its assignment is:
@@ -12140,7 +12477,7 @@ error[invalid-fixture-type]: `parametrize` passes `Literal["two"]` to `number`, 
 ```
 
 The values of a mark a variable holds are not all read, as they may be changed through it, so none
-is checked:
+is checked, and the parameter is reported as one whose value cannot be verified:
 
 `test_unchecked.py`:
 
@@ -12150,7 +12487,8 @@ import pytest
 held = pytest.mark.parametrize("x", ["a"])
 
 @held
-def test_held(x: int) -> None: ...  # ok
+# error: [unverifiable-fixture-type] "where a `parametrize` mark passes `x` values that are not read"
+def test_held(x: int) -> None: ...
 ```
 
 ## `request.param` holds what pytest passes the fixture
@@ -23636,6 +23974,7 @@ def test_it(resource, gadget) -> None:
     reveal_type(resource)  # revealed: resource@test_it
     reveal_type(gadget)  # revealed: bytes
 
+# error: [unverifiable-fixture-type] "where which plugin's fixture `resource` pytest uses is not known"
 def test_annotated(resource: bytes) -> None: ...
 ```
 
@@ -23755,7 +24094,8 @@ nested = pytest_widgets:Widget.plugin
 ```py
 from pytest_widgets import Widget
 
-def test_it(widget, anything) -> None:  # no diagnostic
+# error: [unverifiable-fixture-type] "where a plugin of the session may provide `widget`, and the `pytest11` entry point `nested` cannot be read"
+def test_it(widget, anything) -> None:
     reveal_type(widget)  # revealed: Widget
     reveal_type(anything)  # revealed: anything@test_it
 ```
@@ -25899,7 +26239,8 @@ def test_it(widget: mock.MagicMock) -> None:  # no diagnostic
 ```
 
 A `pytestmark` may parametrize every test of its module, and a `pytest_generate_tests` hook may
-parametrize any of them.
+parametrize any of them. Either is a source of the value the checker does not read, so the annotated
+parameter is reported as one whose value cannot be verified.
 
 `test_marked.py`:
 
@@ -25909,8 +26250,8 @@ from missing import marks  # error: [import-not-found]
 
 pytestmark = marks
 
-def test_it(widget: str) -> None:  # no diagnostic
-    ...
+# error: [unverifiable-fixture-type] "where a mark of the `pytestmark` of `test_marked.py` that is not read may pass `widget`"
+def test_it(widget: str) -> None: ...
 ```
 
 `test_generated.py`:
@@ -25919,8 +26260,8 @@ def test_it(widget: str) -> None:  # no diagnostic
 def pytest_generate_tests(metafunc):
     metafunc.parametrize("widget", ["a"])
 
-def test_it(widget: str) -> None:  # no diagnostic
-    ...
+# error: [unverifiable-fixture-type] "where a `pytest_generate_tests` hook of `test_generated.py` may parametrize `widget`"
+def test_it(widget: str) -> None: ...
 ```
 
 ### A fixture that overrides a plugin's receives the one it overrides
@@ -26414,6 +26755,13 @@ class FixtureFunctionMarker:
 def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
 @overload
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
 ```
 
 `conftest.by`:
