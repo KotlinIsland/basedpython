@@ -3322,8 +3322,9 @@ impl<'db> ParametrizedValue<'db> {
     }
 
     /// the value's type as the value of a binding that declares `declared`, `x: declared = value`
+    /// (see [`values::PassedValue::declared_as`])
     fn declared_as(&self, db: &'db dyn Db, declared: Type<'db>) -> Type<'db> {
-        values::binding_value_type(db, self.value.definition, self.value.node, Some(declared))
+        self.value.declared_as(db, declared)
     }
 }
 

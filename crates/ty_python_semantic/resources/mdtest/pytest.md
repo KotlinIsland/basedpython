@@ -12273,36 +12273,84 @@ class TestMarked:
         reveal_type(b)  # revealed: None
 ```
 
-A name is typed only where every value pytest may pass it is read. Value sets built by code rather
-than written out as a display, a mark a variable holds, whose lists may be changed through it, and a
-mark given no values, which pytest skips, leave the parameter as it was. So does an `indirect` that
-is not known, which may pass the name to the fixture instead:
+Value sets that are not written out as a display are the elements of the iterable pytest iterates,
+so a name takes the element type of the iterable: an enum class gives its members, a call its
+declared element type. For several names, pytest unpacks each element into them, so an element that
+is a tuple of as many elements gives each name the type at its position:
+
+`test_iterated.py`:
+
+```py
+import enum
+import pytest
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+def make() -> list[int]:
+    return [1]
+
+def pairs() -> list[tuple[int, str]]:
+    return [(1, "a")]
+
+CASES = [1, 2]
+
+@pytest.mark.parametrize("color", Color)
+def test_enum(color) -> None:
+    reveal_type(color)  # revealed: Color
+
+@pytest.mark.parametrize("x", make())
+def test_called(x) -> None:
+    reveal_type(x)  # revealed: int
+
+@pytest.mark.parametrize("x", [n for n in range(3)])
+def test_built(x) -> None:
+    reveal_type(x)  # revealed: int
+
+@pytest.mark.parametrize("x", CASES)
+def test_named(x) -> None:
+    reveal_type(x)  # revealed: int
+
+@pytest.mark.parametrize("x, y", pairs())
+def test_pairs(x, y) -> None:
+    reveal_type(x)  # revealed: int
+    reveal_type(y)  # revealed: str
+```
+
+An element that may be a `ParameterSet`, which pytest takes apart instead, and one that cannot be
+unpacked into the names precisely, leave the parameter as it was:
+
+`test_iterated_unread.py`:
+
+```py
+import pytest
+
+def rows() -> list[list[int]]:
+    return [[1, 2]]
+
+@pytest.mark.parametrize("x", [pytest.param(n) for n in range(3)])
+def test_parameter_sets(x) -> None:
+    reveal_type(x)  # revealed: x@test_parameter_sets
+
+@pytest.mark.parametrize("x, y", rows())
+def test_rows(x, y) -> None:
+    reveal_type(x)  # revealed: x@test_rows
+```
+
+A name is typed only where every value pytest may pass it is read. A mark a variable holds, whose
+lists may be changed through it, and a mark given no values, which pytest skips, leave the parameter
+as it was. So does an `indirect` that is not known, which may pass the name to the fixture instead:
 
 `test_unread.py`:
 
 ```py
 import pytest
 
-def make() -> list[int]:
-    return [1]
-
-CASES = [1, 2]
 held = pytest.mark.parametrize("x", [1])
 
 def indirect() -> bool:
     return False
-
-@pytest.mark.parametrize("x", [n for n in range(3)])
-def test_built(x) -> None:
-    reveal_type(x)  # revealed: x@test_built
-
-@pytest.mark.parametrize("x", make())
-def test_called(x) -> None:
-    reveal_type(x)  # revealed: x@test_called
-
-@pytest.mark.parametrize("x", CASES)
-def test_named(x) -> None:
-    reveal_type(x)  # revealed: x@test_named
 
 @held
 def test_held(x) -> None:
@@ -12527,6 +12575,29 @@ def test_missing_key(m: Movie) -> None: ...
 # error: [invalid-fixture-type] "`parametrize` passes `Box[str]` to `b`, which is annotated `Box[int | float]`"
 @pytest.mark.parametrize("b", [Box("s")])
 def test_wrong_box(b: Box[float]) -> None: ...
+```
+
+An element of an iterable pytest iterates has the type iterating it gives, whatever the annotation,
+and is reported at the iterable:
+
+`test_iterated.py`:
+
+```py
+import pytest
+
+def mixed() -> list[int | str]:
+    return [1, "a"]
+
+def lists() -> list[list[int]]:
+    return [[1]]
+
+# error: [invalid-fixture-type] "`parametrize` passes `int | str` to `x`, which is annotated `int`"
+@pytest.mark.parametrize("x", mixed())
+def test_mixed(x: int) -> None: ...
+
+# error: [invalid-fixture-type] "`parametrize` passes `list[int]` to `x`, which is annotated `list[int | float]`"
+@pytest.mark.parametrize("x", lists())
+def test_lists(x: list[float]) -> None: ...
 ```
 
 A value holding a lambda is not read (see below), so it is not checked either, where an assignment

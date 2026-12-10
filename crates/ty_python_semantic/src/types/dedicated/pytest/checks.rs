@@ -382,12 +382,7 @@ impl<'db, 'a> Checks<'db, 'a> {
                         // an annotated parameter types each value as the value of an assignment
                         // to the annotation would be, with the annotation as its context
                         let ty = if annotated {
-                            values::binding_value_type(
-                                db,
-                                value.definition,
-                                value.node,
-                                Some(typed),
-                            )
+                            value.declared_as(db, typed)
                         } else {
                             value.ty
                         };

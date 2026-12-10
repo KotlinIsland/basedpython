@@ -29,7 +29,10 @@
 //!   may be changed through the variable (see [`written_at`])
 //! - its value sets are a list or tuple display, each set a display or a call of `pytest.param`
 //!   that writes out as many values as there are names, and a value of one name is not a
-//!   `ParameterSet` held some other way (see [`Reader::may_be_parameter_set`])
+//!   `ParameterSet` held some other way (see [`Reader::may_be_parameter_set`]). or they are the
+//!   elements of an iterable that is not a display, each of a type that is no `ParameterSet` and,
+//!   for several names, a tuple of as many elements, which give each name its element type (see
+//!   [`iterated_values`])
 //! - each value is typed as the value of a binding of its own, `x = value` where the mark is
 //!   written, rather than by what the mark's call expects of it (see [`binding_value_type`]), and
 //!   holds no lambda, whose body is typed only by the statement that holds it (see
@@ -99,7 +102,8 @@ use crate::types::infer::{infer_expression_type_uncached, original_class_type};
 use crate::types::{ProgramEnvironment, Type, TypeContext};
 use crate::{Db, FxIndexSet};
 
-/// a value pytest passes, at the expression that writes it
+/// a value pytest passes, at the expression that writes it, or at the iterable pytest takes it
+/// from
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct PassedValue<'db> {
     /// the definition whose scope the expression is written in
@@ -107,8 +111,24 @@ pub(super) struct PassedValue<'db> {
     pub(super) range: TextRange,
     /// the expression's node, in the module of `definition`
     pub(super) node: NodeIndex,
-    /// its type as the value of an unannotated binding (see [`binding_value_type`])
+    /// its type as the value of an unannotated binding (see [`binding_value_type`]), or for an
+    /// element of an iterable, the type iterating it gives (see [`iterated_values`])
     pub(super) ty: Type<'db>,
+    /// whether the expression is an iterable whose elements pytest takes the value from, rather
+    /// than the value itself
+    iterated: bool,
+}
+
+impl<'db> PassedValue<'db> {
+    /// the value's type as the value of a binding that declares `declared`, `x: declared = value`.
+    /// an element of an iterable has the type iterating it gives whatever is declared
+    pub(super) fn declared_as(&self, db: &'db dyn Db, declared: Type<'db>) -> Type<'db> {
+        if self.iterated {
+            self.ty
+        } else {
+            binding_value_type(db, self.definition, self.node, Some(declared))
+        }
+    }
 }
 
 /// what one `parametrize` mark passes one of its names
@@ -451,7 +471,9 @@ fn mark_values<'db>(
     whole_sets: bool,
 ) -> Option<Vec<Option<Vec<PassedValue<'db>>>>> {
     let (definition, argvalues) = arguments.value("argvalues", 1)?;
-    let sets = displayed_elements(argvalues)?;
+    let Some(sets) = displayed_elements(argvalues) else {
+        return iterated_values(reader, definition, argvalues, names, whole_sets);
+    };
     if sets.is_empty() {
         return None;
     }
@@ -473,6 +495,69 @@ fn mark_values<'db>(
         }
     }
     Some(values)
+}
+
+/// the values the `parametrize` mark whose `argvalues` is `iterable`, an expression written in the
+/// scope of `definition` that is not a display, passes each of its `names` names: pytest iterates it
+/// and takes each element as a value set, so each name is passed what the element type of the
+/// iterable gives it. each set is the value of the one name where `whole_sets` says; otherwise
+/// pytest unpacks it into the names, which only a tuple of as many elements gives precisely
+///
+/// ```py
+/// @pytest.mark.parametrize("color", Color)              # `color` is `Color`
+/// @pytest.mark.parametrize("x, y", pairs())             # `pairs() -> list[tuple[int, str]]`
+/// ```
+///
+/// `None` where the element may be a `ParameterSet`, which pytest takes apart instead, as
+/// `[pytest.param(c) for c in Color]` makes, where the iterable cannot be iterated, where an
+/// element cannot be unpacked into the names precisely, and where the expression holds a lambda
+/// (see [`passed_value`])
+fn iterated_values<'db>(
+    reader: &Reader<'_, 'db>,
+    definition: Definition<'db>,
+    iterable: &ast::Expr,
+    names: usize,
+    whole_sets: bool,
+) -> Option<Vec<Option<Vec<PassedValue<'db>>>>> {
+    if any_over_expr(iterable, ast::Expr::is_lambda_expr) {
+        return None;
+    }
+    let db = reader.db;
+    let node = iterable.node_index().load();
+    let element = binding_value_type(db, definition, node, None)
+        .try_iterate(db, &reader.env)
+        .ok()?
+        .homogeneous_element_type(db, &reader.env);
+    if reader.type_may_be_parameter_set(element) {
+        return None;
+    }
+    let values: Vec<Type<'db>> = if whole_sets {
+        vec![element]
+    } else {
+        element
+            .try_iterate(db, &reader.env)
+            .ok()?
+            .as_fixed_length()?
+            .all_elements()
+            .to_vec()
+    };
+    if values.len() != names {
+        return None;
+    }
+    Some(
+        values
+            .into_iter()
+            .map(|ty| {
+                Some(vec![PassedValue {
+                    definition,
+                    range: iterable.range(),
+                    node,
+                    ty,
+                    iterated: true,
+                }])
+            })
+            .collect(),
+    )
 }
 
 /// the value `value` of the parameter set `set`, both written in the scope of `definition`, each
@@ -506,6 +591,7 @@ fn passed_value<'db>(
         range: value.range(),
         node,
         ty,
+        iterated: false,
     })
 }
 

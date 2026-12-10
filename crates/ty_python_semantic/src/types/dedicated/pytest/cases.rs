@@ -1077,6 +1077,22 @@ impl<'db> Reader<'_, 'db> {
                 matches!(base, ClassBase::Class(base) if base.class_literal(db) == parameter_set)
             });
         }
+        self.type_may_be_parameter_set(ty)
+    }
+
+    /// whether a value of type `ty` may be a `ParameterSet`: its type is not disjoint from it
+    pub(super) fn type_may_be_parameter_set(&self, ty: Type<'db>) -> bool {
+        let db = self.db;
+        let Some(parameter_set) = known_module_symbol(
+            db,
+            &self.env,
+            KnownModule::PytestMarkStructures,
+            "ParameterSet",
+        )
+        .place
+        .ignore_possibly_undefined() else {
+            return true;
+        };
         parameter_set
             .to_instance_approximation(db, &self.env)
             .is_none_or(|instance| !ty.is_disjoint_from(db, &self.env, instance))
