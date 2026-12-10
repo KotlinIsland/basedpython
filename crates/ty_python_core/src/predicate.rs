@@ -12,6 +12,7 @@ use ruff_db::PythonFile;
 use ruff_db::files::File;
 use ruff_index::{FrozenIndexVec, Idx, IndexVec};
 use ruff_python_ast::{self as ast, NodeIndex, Singleton, name::Name};
+use ruff_text_size::TextRange;
 
 use crate::ProgramFile;
 use crate::ast_ids::ExpressionNodeKey;
@@ -256,6 +257,9 @@ pub enum PredicateNode<'db> {
     ReadAsType {
         scope: ScopeId<'db>,
         bool_op: NodeIndex,
+        /// the operation's range, which tells an inference starting inside one of its operands
+        /// that it runs only where the operand is evaluated
+        range: TextRange,
     },
 }
 

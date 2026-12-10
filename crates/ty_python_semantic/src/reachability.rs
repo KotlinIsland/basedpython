@@ -195,6 +195,7 @@
 
 use crate::ProgramEnvironment;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::types::context_sensitive::case_name_pattern_type;
 use crate::types::creation;
@@ -222,13 +223,13 @@ use ruff_index::{Idx, IndexSlice};
 use ruff_python_ast as ast;
 use ruff_python_ast::NodeIndex;
 use ruff_python_ast::name::Name;
-use ruff_text_size::TextRange;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use ty_python_core::{
     BindingWithConstraints, DeclarationWithConstraint, DeclarationsIterator, EvaluationMode,
-    FileScopeId, NarrowingEvaluator, PredicateNarrowingTargets, ScopedDefinitionId, SemanticIndex,
-    Truthiness, UseDefMap,
+    FileScopeId, NarrowingEvaluator, PredicateNarrowingTargets, ProgramFile, ScopedDefinitionId,
+    SemanticIndex, Truthiness, UseDefMap,
     definition::{DefinitionKind, DefinitionState},
     expression::{Expression, ExpressionContext, ExpressionKind},
     narrowing_constraints::{
@@ -244,7 +245,7 @@ use ty_python_core::{
         InteriorNode, ReachabilityConstraints, ScopedReachabilityConstraintId,
     },
     scope::ScopeId,
-    use_def_map,
+    semantic_index, use_def_map,
 };
 
 /// Controls whether the inferred match subject type is expanded before narrowing it by preceding
@@ -913,7 +914,7 @@ fn evaluate_reachability_constraint<'db>(
         predicates,
         id,
         cache,
-        cache.map(|cache| cache as &dyn ReadsAsType),
+        cache.map(|cache| cache as &dyn ReadsAsType<'db>),
     )
 }
 
@@ -925,7 +926,7 @@ fn evaluate_reachability_constraint_reading<'db>(
     predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
     id: ScopedReachabilityConstraintId,
     cache: Option<&ReachabilityEvaluationCache<'db>>,
-    reads_as_type: Option<&dyn ReadsAsType>,
+    reads_as_type: Option<&dyn ReadsAsType<'db>>,
 ) -> Truthiness {
     if let Some(reachability) = terminal_reachability(id) {
         return reachability;
@@ -1045,13 +1046,113 @@ impl ReachabilitySegment {
 
 /// basedpython: which boolean operations the checker read as type expressions, as a reader of
 /// reachability is told it ([`PredicateNode::ReadAsType`])
-pub(crate) trait ReadsAsType {
-    fn reads_as_type(&self, bool_op: NodeIndex) -> bool;
+pub(crate) trait ReadsAsType<'db> {
+    /// whether the operation `bool_op`, spanning `range`, is read as a type expression
+    fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool;
 }
 
-impl<F: Fn(NodeIndex) -> bool> ReadsAsType for F {
-    fn reads_as_type(&self, bool_op: NodeIndex) -> bool {
+impl<'db, F: Fn(NodeIndex) -> bool> ReadsAsType<'db> for F {
+    fn reads_as_type(&self, _db: &'db dyn Db, bool_op: NodeIndex, _range: TextRange) -> bool {
         self(bool_op)
+    }
+}
+
+/// basedpython: how an inference starting from `root`, a node inside an operand of a boolean
+/// operation, takes that operation, which the inference of the code around it reads
+///
+/// the inference's code runs only where its operand is evaluated. read as a value, the operation
+/// gets to that operand only past its short-circuits, so where none gets there, as none gets to
+/// the lambda in `1 or (lambda: x)()`, the code runs only if the operation is read as a type and
+/// it is taken as one ([`operand_runs_only_as_type`]). otherwise it is taken as a value, as the
+/// lambda in `(lambda: x) or (x := None)` sees no `x` the short-circuit skips
+pub(crate) struct EnclosingReading<'db> {
+    file: ProgramFile<'db>,
+    root: TextRange,
+}
+
+impl<'db> EnclosingReading<'db> {
+    pub(crate) fn new(file: ProgramFile<'db>, root: TextRange) -> Self {
+        Self { file, root }
+    }
+
+    /// whether `bool_op`, spanning `range`, is taken as a type expression, `None` when it does
+    /// not enclose the root
+    pub(crate) fn reads_as_type(
+        &self,
+        db: &'db dyn Db,
+        bool_op: NodeIndex,
+        range: TextRange,
+    ) -> Option<bool> {
+        if range == self.root || !range.contains_range(self.root) {
+            return None;
+        }
+        Some(operand_holding_runs_only_as_type(
+            db, self.file, bool_op, self.root,
+        ))
+    }
+}
+
+/// whether the operand of `bool_op` holding `range` is reached only where the operation is read
+/// as a type
+fn operand_holding_runs_only_as_type<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    bool_op: NodeIndex,
+    range: TextRange,
+) -> bool {
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let ast::AnyRootNodeRef::Expr(ast::Expr::BoolOp(operation)) = module.get_by_index(bool_op)
+    else {
+        return false;
+    };
+    operation
+        .values
+        .iter()
+        .find(|operand| operand.range().contains_range(range))
+        .is_some_and(|operand| operand_runs_only_as_type(db, file, bool_op, operand.range()))
+}
+
+/// basedpython: whether the operand spanning `operand` of the boolean operation `bool_op` is
+/// reached only where the operation is read as a type: read as a value, the operation never
+/// gets to it. the operations around it are taken as an inference inside them takes them
+/// ([`EnclosingReading`]), every other as a value
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+fn operand_runs_only_as_type<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    bool_op: NodeIndex,
+    operand: TextRange,
+) -> bool {
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let ast::AnyRootNodeRef::Expr(operation) = module.get_by_index(bool_op) else {
+        return false;
+    };
+    let index = semantic_index(db, file);
+    let Some(scope) = index.try_expression_scope_id(&ast::ExprRef::from(operation)) else {
+        return false;
+    };
+    let reading = OperandAsValue {
+        file,
+        bool_op,
+        operand,
+    };
+    !is_range_reachable_reading(db, index, scope, operand, &reading)
+}
+
+/// reads `bool_op` as a value, and each operation around `operand` as an inference inside it
+/// takes it, so that only the short-circuits of those operations decide whether it is reached
+struct OperandAsValue<'db> {
+    file: ProgramFile<'db>,
+    bool_op: NodeIndex,
+    operand: TextRange,
+}
+
+impl<'db> ReadsAsType<'db> for OperandAsValue<'db> {
+    fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool {
+        bool_op != self.bool_op
+            && range != self.operand
+            && range.contains_range(self.operand)
+            && operand_holding_runs_only_as_type(db, self.file, bool_op, self.operand)
     }
 }
 
@@ -1063,7 +1164,7 @@ struct PredicateEvaluator<'a, 'db> {
     cache: Option<&'a TruthinessCache>,
     /// basedpython: what the checker read as a type, where the reader was told it. without it,
     /// every boolean operation is read as a value
-    reads_as_type: Option<&'a dyn ReadsAsType>,
+    reads_as_type: Option<&'a dyn ReadsAsType<'db>>,
 }
 
 impl<'a, 'db> PredicateEvaluator<'a, 'db> {
@@ -1089,10 +1190,10 @@ impl<'a, 'db> PredicateEvaluator<'a, 'db> {
     ) -> Truthiness {
         let predicate = &self.entries[id];
         // what the reader was told can grow while the region is inferred, so it is never cached
-        if let PredicateNode::ReadAsType { bool_op, .. } = predicate.node
+        if let PredicateNode::ReadAsType { bool_op, range, .. } = predicate.node
             && let Some(reads_as_type) = self.reads_as_type
         {
-            return Truthiness::from(reads_as_type.reads_as_type(bool_op))
+            return Truthiness::from(reads_as_type.reads_as_type(db, bool_op, range))
                 .negate_if(!predicate.is_positive);
         }
         let evaluate = || analyze_single(db, env, predicate);
@@ -1445,7 +1546,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
         self.predicates.cache = cache
             .filter(|cache| cache.primary_constraints == std::ptr::from_ref(constraints).addr())
             .map(|cache| &cache.primary_predicates);
-        self.predicates.reads_as_type = cache.map(|cache| cache as &dyn ReadsAsType);
+        self.predicates.reads_as_type = cache.map(|cache| cache as &dyn ReadsAsType<'db>);
         self
     }
 
@@ -2630,7 +2731,7 @@ pub(crate) fn is_unreachable_in_every_environment<'db>(
     db: &'db dyn Db,
     use_def: &UseDefMap<'db>,
     reachability: ScopedReachabilityConstraintId,
-    reads_as_type: &dyn ReadsAsType,
+    reads_as_type: &dyn ReadsAsType<'db>,
 ) -> bool {
     let predicates = use_def.predicates();
     walk_decision_diagram(use_def.reachability_constraints(), reachability, |atom| {
@@ -2639,8 +2740,8 @@ pub(crate) fn is_unreachable_in_every_environment<'db>(
             PredicateNode::IsNonTerminalCall(call) => {
                 analyze_non_terminal_call(db, call).negate_if(!predicate.is_positive)
             }
-            PredicateNode::ReadAsType { bool_op, .. } => {
-                Truthiness::from(reads_as_type.reads_as_type(bool_op))
+            PredicateNode::ReadAsType { bool_op, range, .. } => {
+                Truthiness::from(reads_as_type.reads_as_type(db, bool_op, range))
                     .negate_if(!predicate.is_positive)
             }
             _ => Truthiness::Ambiguous,
@@ -2945,7 +3046,7 @@ pub(crate) fn is_range_reachable_reading<'db>(
     index: &SemanticIndex<'db>,
     scope_id: FileScopeId,
     range: TextRange,
-    reads_as_type: &dyn ReadsAsType,
+    reads_as_type: &dyn ReadsAsType<'db>,
 ) -> bool {
     index.ancestor_scopes(scope_id).all(|(scope_id, _)| {
         let use_def = index.use_def_map(db, scope_id);
@@ -2961,7 +3062,7 @@ pub(crate) fn is_reachable_reading<'db>(
     db: &'db dyn Db,
     use_def: &UseDefMap<'db>,
     reachability: ScopedReachabilityConstraintId,
-    reads_as_type: &dyn ReadsAsType,
+    reads_as_type: &dyn ReadsAsType<'db>,
 ) -> bool {
     evaluate_reachability_constraint_reading(
         db,
@@ -3050,10 +3151,18 @@ pub(crate) struct ReachabilityEvaluationCache<'db> {
     /// read them as types, as the value inference of a `TypeForm` argument does before the
     /// argument is read as a type
     value_read_bool_ops: RefCell<FxHashSet<NodeIndex>>,
+    /// basedpython: how the region takes the boolean operations enclosing the node it starts
+    /// from, `None` for a region no operation encloses
+    enclosing: Option<Rc<EnclosingReading<'db>>>,
 }
 
-impl ReadsAsType for ReachabilityEvaluationCache<'_> {
-    fn reads_as_type(&self, bool_op: NodeIndex) -> bool {
+impl<'db> ReadsAsType<'db> for ReachabilityEvaluationCache<'db> {
+    fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool {
+        if let Some(enclosing) = &self.enclosing
+            && let Some(read_as_type) = enclosing.reads_as_type(db, bool_op, range)
+        {
+            return read_as_type;
+        }
         let read_as_type = self.type_read_bool_ops.borrow().contains(&bool_op);
         if !read_as_type {
             self.value_read_bool_ops.borrow_mut().insert(bool_op);
@@ -3070,9 +3179,11 @@ impl<'db> ReachabilityEvaluationCache<'db> {
     pub(crate) fn new(
         primary_scope: ScopeId<'db>,
         primary_constraints: &ReachabilityConstraints,
+        enclosing: Option<Rc<EnclosingReading<'db>>>,
     ) -> Self {
         Self {
             primary_scope,
+            enclosing,
             primary_constraints: std::ptr::from_ref(primary_constraints).addr(),
             primary_predicates: TruthinessCache::default(),
             entries: RefCell::new(FxHashMap::default()),
@@ -3313,10 +3424,8 @@ mod tests {
     use crate::db::tests::setup_db;
     use ruff_db::files::system_path_to_file;
     use ruff_db::system::DbWithWritableSystem as _;
-    use ty_python_core::ProgramFile;
     use ty_python_core::narrowing_constraints::InteriorNode;
     use ty_python_core::predicate::Predicates;
-    use ty_python_core::semantic_index;
 
     #[test]
     fn sparse_paths_reuse_checkpoint_segments() {
@@ -3412,7 +3521,7 @@ class TargetB:
             let end = use_def.end_of_scope_reachability();
             let uncached = evaluate_reachability_constraint(db, constraints, predicates, end, None);
             let env = ProgramEnvironment::from_scope(scope);
-            let cached = ReachabilityEvaluationCache::new(scope, constraints).evaluate(
+            let cached = ReachabilityEvaluationCache::new(scope, constraints, None).evaluate(
                 db,
                 &env,
                 constraints,

@@ -348,6 +348,15 @@ pub(crate) fn check_types_with(
     let index = semantic_index(db, file);
     let mut diagnostics = inferred_diagnostics(db, file);
 
+    // basedpython: a diagnostic inside an operand of a boolean operation that another inference
+    // reads is reported once the whole file says how each operation was read
+    let read_as_types: FxHashSet<_> = diagnostics.type_read_bool_ops().collect();
+    diagnostics.decide_reachability(|scope, range| {
+        crate::reachability::is_range_reachable_reading(db, index, scope, range, &|bool_op| {
+            read_as_types.contains(&bool_op)
+        })
+    });
+
     // basedpython: whether a name a lowering writes into code holds there the binding the
     // checker resolved is asked once the file is inferred
     for checks in runtime_reads::file_runtime_read_checks(db, file) {
@@ -437,8 +446,8 @@ fn inferred_diagnostics(db: &dyn Db, file: ProgramFile<'_>) -> TypeCheckDiagnost
     let mut reported = if legacy_aliases.is_empty() {
         FxHashSet::default()
     } else {
-        (&diagnostics)
-            .into_iter()
+        diagnostics
+            .iter_with_undecided()
             .filter_map(diagnostic_key)
             .collect()
     };
@@ -456,8 +465,10 @@ fn inferred_diagnostics(db: &dyn Db, file: ProgramFile<'_>) -> TypeCheckDiagnost
             diagnostic_key(diagnostic).is_none_or(|key| !reported.contains(&key))
         });
         reported.extend(
-            (&inference.context.diagnostics)
-                .into_iter()
+            inference
+                .context
+                .diagnostics
+                .iter_with_undecided()
                 .filter_map(diagnostic_key),
         );
         legacy_aliases.extend_from_slice(&inference.legacy_aliases);

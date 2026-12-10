@@ -45,7 +45,7 @@
 
 use crate::ProgramEnvironment;
 use itertools::Either;
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
@@ -1283,6 +1283,51 @@ impl<'db> InferenceRegion<'db> {
             | InferenceRegion::FunctionDefaults(definition)
             | InferenceRegion::Deferred(definition) => definition.scope(db),
             InferenceRegion::Scope(scope, _) => scope,
+        }
+    }
+
+    /// basedpython: the range of the node the region starts from, `None` for a module
+    fn root(self, db: &'db dyn Db, module: &ParsedModuleRef) -> Option<TextRange> {
+        match self {
+            InferenceRegion::Statement(statement) => {
+                Some(statement.node_ref(db).node(module).range())
+            }
+            InferenceRegion::Expression(expression, _) => {
+                Some(expression.node_ref(db).node(module).range())
+            }
+            InferenceRegion::Definition(definition)
+            | InferenceRegion::FunctionDecorators(definition)
+            | InferenceRegion::FunctionDefaults(definition)
+            | InferenceRegion::Deferred(definition) => {
+                Some(definition.full_range(db, module).range())
+            }
+            InferenceRegion::Scope(scope, _) => match scope.node(db) {
+                NodeWithScopeKind::Module => None,
+                NodeWithScopeKind::Class(class) | NodeWithScopeKind::ClassTypeParameters(class) => {
+                    Some(class.node(module).range())
+                }
+                NodeWithScopeKind::Function(function)
+                | NodeWithScopeKind::FunctionTypeParameters(function) => {
+                    Some(function.node(module).range())
+                }
+                NodeWithScopeKind::TypeAlias(alias)
+                | NodeWithScopeKind::TypeAliasTypeParameters(alias) => {
+                    Some(alias.node(module).range())
+                }
+                NodeWithScopeKind::Lambda(lambda) => Some(lambda.node(module).range()),
+                NodeWithScopeKind::ListComprehension(comprehension) => {
+                    Some(comprehension.node(module).range())
+                }
+                NodeWithScopeKind::SetComprehension(comprehension) => {
+                    Some(comprehension.node(module).range())
+                }
+                NodeWithScopeKind::DictComprehension(comprehension) => {
+                    Some(comprehension.node(module).range())
+                }
+                NodeWithScopeKind::GeneratorExpression(generator) => {
+                    Some(generator.node(module).range())
+                }
+            },
         }
     }
 }

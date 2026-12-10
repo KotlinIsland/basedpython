@@ -127,6 +127,29 @@ reveal_type(g(1 or A))  # revealed: 1 | A
 Y: TypeAlias = 1 or Absent  # error: [unresolved-reference]
 ```
 
+code an operand holds that is inferred apart from it, as the body of a lambda, a comprehension or
+the test of a conditional expression is, is checked too:
+
+```by
+# error: [invalid-type-form]
+# error: [unresolved-reference] "Name `missing_in_lambda` used when not defined"
+in_lambda = cast(1 or (lambda: missing_in_lambda)(), 1)
+# error: [invalid-type-form]
+# error: [unresolved-reference] "Name `missing_in_comprehension` used when not defined"
+in_comprehension = cast(1 or [missing_in_comprehension for _ in ()][0], 1)
+# error: [invalid-type-form]
+# error: [unresolved-reference] "Name `missing_in_test` used when not defined"
+in_test = cast(1 or (int if missing_in_test else str), 1)
+```
+
+each once, where an alias's value holds it:
+
+```by
+# error: [invalid-type-form]
+# error: [unresolved-reference] "Name `missing_in_alias` used when not defined"
+InAlias: TypeAlias = 1 or (lambda: missing_in_alias)()
+```
+
 ## a `TypeForm` argument
 
 a call infers an argument as a value before reading it as a type for a `TypeForm` parameter, and an
@@ -180,6 +203,30 @@ a value short-circuits, so the operand it skips is never evaluated:
 
 ```by
 y = 1 or undefined_name  # ok
+```
+
+and neither is the code it holds:
+
+```by
+y = 1 or (lambda: undefined_name)()  # ok
+y = 1 or [undefined_name for _ in ()]  # ok
+y = 1 or (2 if undefined_name else 3)  # ok
+```
+
+code an operand holds sees no binding the short-circuit skips, as the lambda here sees no `None`:
+
+```by
+def h() -> int:
+    x = 1
+    increment = (lambda: x + 1) or (x := None)  # ok
+    return increment()
+```
+
+and a condition inside an operand is checked as anywhere else:
+
+```by
+def k(p: int | None, b: int) -> None:
+    v = p and (not (None and "s")) and b  # error: [redundant-condition] "always falsy"
 ```
 
 and a variable holding the value is not a type:

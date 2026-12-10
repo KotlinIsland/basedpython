@@ -3,6 +3,7 @@ use std::{
     fmt,
     hint::cold_path,
     marker::PhantomData,
+    rc::Rc,
 };
 
 use drop_bomb::DebugDropBomb;
@@ -13,7 +14,7 @@ use ruff_db::{
     diagnostic::{Annotation, Diagnostic, DiagnosticId, IntoDiagnosticMessage, Severity, Span},
     files::File,
 };
-use ruff_python_ast::{self as ast, HasNodeIndex, PythonVersion};
+use ruff_python_ast::{self as ast, HasNodeIndex, NodeIndex, PythonVersion};
 use ruff_text_size::{Ranged, TextRange};
 use salsa::plumbing::{AsId, FromId, Id};
 
@@ -22,7 +23,7 @@ use super::{Type, TypeCheckDiagnostics, infer_definition_types};
 use crate::diagnostic::DiagnosticGuard;
 use crate::importer::Importer;
 use crate::lint::LintSource;
-use crate::reachability::is_range_reachable_reading;
+use crate::reachability::{EnclosingReading, ReadsAsType, is_range_reachable_reading};
 use crate::types::class::StaticClassLiteral;
 use crate::types::diagnostic::INVALID_TYPE_FORM;
 use crate::types::function::FunctionDecorators;
@@ -212,6 +213,10 @@ pub(crate) struct InferContext<'db, 'ast> {
     in_creation_reading: bool,
     check_file: OnceCell<bool>,
     no_type_check_ancestor: OnceCell<bool>,
+    /// basedpython: how the boolean operations enclosing the node this inference starts from
+    /// are taken, `None` for a module or for no one node. another inference reads them
+    /// ([`InferContext::range_reachability`])
+    enclosing: Option<Rc<EnclosingReading<'db>>>,
     /// This field tracks various flags that control how type inference should behave in the current context.
     pub(crate) inference_flags: InferenceFlags,
     _reading: ReadingGuard,
@@ -249,6 +254,7 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
             in_creation_reading: program.creation(db).is_some(),
             check_file: OnceCell::new(),
             no_type_check_ancestor: OnceCell::new(),
+            enclosing: None,
             inference_flags: InferenceFlags::empty(),
             _reading: ReadingGuard::enter(db, program),
             bomb: DebugDropBomb::new(
@@ -597,7 +603,22 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
     ///
     /// This checks both whether the scope itself is reachable and whether the
     /// specific statement or expression containing this range is reachable.
+    /// whether code here may run, taking code whose reachability is undecided as code that may
     pub(super) fn is_range_reachable(&self, range: TextRange) -> bool {
+        self.range_reachability(range) != RangeReachability::Unreachable
+    }
+
+    /// basedpython: starts the inference from `root`, so that the boolean operations enclosing
+    /// it are taken as [`EnclosingReading`] says
+    pub(super) fn set_root(&mut self, root: Option<TextRange>) {
+        self.enclosing = root.map(|root| Rc::new(EnclosingReading::new(self.program_file, root)));
+    }
+
+    pub(super) fn enclosing_reading(&self) -> Option<Rc<EnclosingReading<'db>>> {
+        self.enclosing.clone()
+    }
+
+    fn range_reachability(&self, range: TextRange) -> RangeReachability {
         let db = self.db;
         let index = semantic_index(self.db(), self.program_file);
         let scope_id = self.scope.file_scope_id(self.db());
@@ -605,9 +626,30 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         // were inferred, so it is known here for any diagnostic inside it. the record is copied
         // out so no borrow of the diagnostics is held while reachability is evaluated
         let type_read_bool_ops: Vec<_> = self.diagnostics.borrow().type_read_bool_ops().collect();
-        is_range_reachable_reading(db, index, scope_id, range, &|bool_op| {
-            type_read_bool_ops.contains(&bool_op)
-        })
+        let reading = RegionReading {
+            type_read_bool_ops: &type_read_bool_ops,
+            enclosing: self.enclosing.as_deref(),
+            enclosing_read_as_type: Cell::new(false),
+        };
+        if !is_range_reachable_reading(db, index, scope_id, range, &reading) {
+            return RangeReachability::Unreachable;
+        }
+        // an operation enclosing where this inference starts, as `1 or (lambda: x)()` encloses
+        // the lambda's, is read by the inference of the code around it. code that the operation
+        // read as a value would not reach runs only if that inference reads it as a type
+        if !reading.enclosing_read_as_type.get() {
+            return RangeReachability::Reachable;
+        }
+        let as_values = RegionReading {
+            type_read_bool_ops: &type_read_bool_ops,
+            enclosing: None,
+            enclosing_read_as_type: Cell::new(false),
+        };
+        if is_range_reachable_reading(db, index, scope_id, range, &as_values) {
+            RangeReachability::Reachable
+        } else {
+            RangeReachability::Undecided
+        }
     }
 
     /// Are we currently inferring types in a stub file?
@@ -694,6 +736,9 @@ pub(super) struct LintDiagnosticGuard<'db, 'ctx> {
 
     source: LintSource,
     message_override: Option<String>,
+    /// basedpython: the range whose reachability is decided once the file is inferred, for a
+    /// diagnostic inside a boolean operation another inference reads
+    undecided: Option<TextRange>,
 }
 
 impl LintDiagnosticGuard<'_, '_> {
@@ -824,8 +869,50 @@ impl Drop for LintDiagnosticGuard<'_, '_> {
             });
         }
 
-        self.ctx.diagnostics.borrow_mut().push(diag);
+        let mut diagnostics = self.ctx.diagnostics.borrow_mut();
+        match self.undecided {
+            Some(range) => {
+                diagnostics.push_undecided(diag, self.ctx.scope.file_scope_id(self.ctx.db), range);
+            }
+            None => diagnostics.push(diag),
+        }
     }
+}
+
+/// basedpython: how one inference reads the boolean operations whose operands code is in
+struct RegionReading<'a, 'db> {
+    type_read_bool_ops: &'a [NodeIndex],
+    /// how the operations enclosing where the inference starts are taken, `None` to take each
+    /// as a value
+    enclosing: Option<&'a EnclosingReading<'db>>,
+    /// whether an operation enclosing where the inference starts was taken as a type
+    enclosing_read_as_type: Cell<bool>,
+}
+
+impl<'db> ReadsAsType<'db> for RegionReading<'_, 'db> {
+    fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool {
+        if self.type_read_bool_ops.contains(&bool_op) {
+            return true;
+        }
+        let read_as_type = self
+            .enclosing
+            .and_then(|enclosing| enclosing.reads_as_type(db, bool_op, range))
+            .unwrap_or(false);
+        if read_as_type {
+            self.enclosing_read_as_type.set(true);
+        }
+        read_as_type
+    }
+}
+
+/// basedpython: whether code may run, as one inference can tell it
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RangeReachability {
+    Reachable,
+    Unreachable,
+    /// it depends on how a boolean operation the code is an operand of is read, which another
+    /// inference decides: the operation encloses the node this inference starts from
+    Undecided,
 }
 
 /// basedpython: the code a lint diagnostic is reported in
@@ -870,6 +957,8 @@ pub(super) struct LintDiagnosticGuardBuilder<'db, 'ctx> {
     source: LintSource,
     primary_range: TextRange,
     message_override: Option<(String, String)>,
+    /// whether the code it is reported in may run is decided once the file is inferred
+    undecided: bool,
 }
 
 impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
@@ -923,6 +1012,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
     ) -> Option<LintDiagnosticGuardBuilder<'db, 'ctx>> {
         let (severity, source) = Self::severity_and_source(ctx, lint_id)?;
 
+        let mut undecided = false;
         if !ctx.is_type_expression_explanation() {
             let suppressions = suppressions(ctx.db(), ctx.python_file());
             if let Some(suppression) = suppressions.find_suppression(range, lint_id) {
@@ -933,8 +1023,12 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
             // Suppress diagnostics in unreachable code. This checks both whether
             // the scope itself is unreachable and whether the specific statement or
             // expression containing this diagnostic is unreachable.
-            if reachability == Reachability::Reachable && !ctx.is_range_reachable(range) {
-                return None;
+            if reachability == Reachability::Reachable {
+                match ctx.range_reachability(range) {
+                    RangeReachability::Reachable => {}
+                    RangeReachability::Unreachable => return None,
+                    RangeReachability::Undecided => undecided = true,
+                }
             }
         }
 
@@ -945,6 +1039,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
             source,
             primary_range: range,
             message_override: None,
+            undecided,
         })
     }
 
@@ -982,6 +1077,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
             source: self.source,
             diag: Some(diag),
             message_override,
+            undecided: self.undecided.then_some(self.primary_range),
         }
     }
 

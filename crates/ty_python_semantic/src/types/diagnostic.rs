@@ -5325,6 +5325,18 @@ struct InferenceUses {
     /// index cannot tell which reading an operation has, so reachability asks this record
     /// ([`crate::reachability::is_range_reachable_reading`])
     type_read_bool_ops: FxHashSet<NodeIndex>,
+    /// diagnostics reported inside an operand of a boolean operation another inference reads,
+    /// as `x` in `a: 1 or (lambda: x)()`, which are reported once the file says whether the
+    /// operation was read as a type ([`TypeCheckDiagnostics::decide_reachability`])
+    undecided: Vec<UndecidedDiagnostic>,
+}
+
+/// basedpython: a diagnostic whose code's reachability is decided once the file is inferred
+#[derive(Clone, Eq, PartialEq, get_size2::GetSize)]
+struct UndecidedDiagnostic {
+    diagnostic: Diagnostic,
+    scope: FileScopeId,
+    range: TextRange,
 }
 
 /// reports a bare call of the reified generic function `name` whose specialization cannot be
@@ -5811,9 +5823,45 @@ impl TypeCheckDiagnostics {
     }
 
     pub(super) fn extend(&mut self, other: &TypeCheckDiagnostics) {
-        self.diagnostics.extend_from_slice(&other.diagnostics);
-        self.used_suppressions.extend(&other.used_suppressions);
-        self.extend_uses(other);
+        self.extend_filtered(other, |_| true);
+    }
+
+    /// basedpython: records a diagnostic whose code's reachability is decided once the file is
+    /// inferred
+    pub(super) fn push_undecided(
+        &mut self,
+        diagnostic: Diagnostic,
+        scope: FileScopeId,
+        range: TextRange,
+    ) {
+        self.uses_mut().undecided.push(UndecidedDiagnostic {
+            diagnostic,
+            scope,
+            range,
+        });
+    }
+
+    /// basedpython: reports each undecided diagnostic whose code `is_reachable` says may run
+    pub(crate) fn decide_reachability(
+        &mut self,
+        mut is_reachable: impl FnMut(FileScopeId, TextRange) -> bool,
+    ) {
+        let Some(uses) = &mut self.uses else {
+            return;
+        };
+        for undecided in std::mem::take(&mut uses.undecided) {
+            if is_reachable(undecided.scope, undecided.range) {
+                self.diagnostics.push(undecided.diagnostic);
+            }
+        }
+    }
+
+    /// every diagnostic, those whose code's reachability is undecided included
+    pub(crate) fn iter_with_undecided(&self) -> impl Iterator<Item = &Diagnostic> {
+        let undecided = self.uses.iter().flat_map(|uses| &uses.undecided);
+        self.diagnostics
+            .iter()
+            .chain(undecided.map(|undecided| &undecided.diagnostic))
     }
 
     fn extend_uses(&mut self, other: &TypeCheckDiagnostics) {
@@ -5866,6 +5914,14 @@ impl TypeCheckDiagnostics {
         );
         self.used_suppressions.extend(&other.used_suppressions);
         self.extend_uses(other);
+        if let Some(other_uses) = &other.uses {
+            let undecided = other_uses
+                .undecided
+                .iter()
+                .filter(|undecided| include(&undecided.diagnostic))
+                .cloned();
+            self.uses_mut().undecided.extend(undecided);
+        }
     }
 
     pub(super) fn extend_diagnostics(&mut self, diagnostics: impl IntoIterator<Item = Diagnostic>) {
@@ -5931,6 +5987,7 @@ impl TypeCheckDiagnostics {
             uses.runtime_read_checks.shrink_to_fit();
             uses.written_types.shrink_to_fit();
             uses.type_read_bool_ops.shrink_to_fit();
+            uses.undecided.shrink_to_fit();
         }
         self.diagnostics.shrink_to_fit();
     }
@@ -5946,7 +6003,12 @@ impl TypeCheckDiagnostics {
     /// whether anything was reported, suppressed or not. a recorded extension use is not a
     /// report
     pub(crate) fn has_reports(&self) -> bool {
-        !self.diagnostics.is_empty() || !self.used_suppressions.is_empty()
+        !self.diagnostics.is_empty()
+            || !self.used_suppressions.is_empty()
+            || self
+                .uses
+                .as_ref()
+                .is_some_and(|uses| !uses.undecided.is_empty())
     }
 
     fn iter(&self) -> std::slice::Iter<'_, Diagnostic> {

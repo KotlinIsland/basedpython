@@ -893,8 +893,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         module: &'ast ParsedModuleRef,
     ) -> Self {
         let scope = region.scope(db);
+        let mut context = InferContext::new(db, env, scope, file, program_file, module);
+        context.set_root(region.root(db, module));
         Self {
-            context: InferContext::new(db, env, scope, file, program_file, module),
+            context,
             index,
             region,
             scope,
@@ -947,6 +949,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Rc::new(ReachabilityEvaluationCache::new(
                     scope,
                     reachability_constraints,
+                    self.context.enclosing_reading(),
                 ))
             })
             .as_ref()

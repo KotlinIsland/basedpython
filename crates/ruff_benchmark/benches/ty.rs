@@ -1710,6 +1710,42 @@ fn benchmark_pytest_fixture_chain(criterion: &mut Criterion) {
     });
 }
 
+/// basedpython: in a `.by` file each operand after the first of a boolean operation is gated on a
+/// reading of the operation as a type, and the inference of an operand's own region asks how the
+/// operations around it are read. a deeply nested operation, read as a value or as a type, once
+/// answered that for every region afresh, which grew with the cube of the nesting. this is a
+/// regression benchmark for that
+fn benchmark_nested_boolean_operations(criterion: &mut Criterion) {
+    const DEPTH: usize = 60;
+    setup_rayon();
+
+    let mut value = String::from("m");
+    let mut annotation = String::from("A");
+    for index in 0..DEPTH {
+        value = format!("(p{} and {value})", index % 3);
+        annotation = format!(
+            "(B {} {annotation})",
+            if index % 2 == 0 { "or" } else { "and" }
+        );
+    }
+    let code = format!(
+        "class A: ...\nclass B: ...\n\ndef f(p0: int, p1: int, p2: int, m: int, a: {annotation}):\n    print({value})\n"
+    );
+    let files = [("/src/main.by".to_string(), code)];
+
+    criterion.bench_function("ty_micro[nested_boolean_operations]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_project(&files),
+            |case| {
+                let Case { db } = case;
+                let result = db.check();
+                assert_eq!(result.len(), 0);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn benchmark_recursive_callable_materialization(criterion: &mut Criterion) {
     for (leaf_depth, cycle_depth) in [(8, 8), (12, 10)] {
         // Implicit aliases in the leaf case expose shared callables directly, without an
@@ -3631,6 +3667,7 @@ criterion_group!(
     benchmark_nested_generic_materialization,
     benchmark_recursive_callable_materialization,
     benchmark_pytest_fixture_chain,
+    benchmark_nested_boolean_operations,
     benchmark_recursive_protocol_growing_specialization,
     benchmark_recursive_protocol_specialized_receiver,
     benchmark_async_context_manager_recursive_protocol,

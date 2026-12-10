@@ -5631,6 +5631,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 node: PredicateNode::ReadAsType {
                     scope: self.current_scope_id(),
                     bool_op: node.node_index().load(),
+                    range: node.range(),
                 },
                 is_positive: true,
             }));
