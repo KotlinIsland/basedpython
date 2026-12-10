@@ -30,8 +30,10 @@
 //! registers last, still receives it for every plugin there ever was
 //!
 //! `importlib.metadata` yields the entry points in the order the filesystem lists each search
-//! path, which nothing records, so the entry-point plugins form one group whose fixtures are
-//! equally viable rather than an order the checker would have to guess
+//! path, which nothing records, so the entry-point plugins form one group rather than an order the
+//! checker would have to guess. a fixture name two of them declare is undetermined, as which comes
+//! last, and wins, is not known. of two entry points of one name pluggy loads only the first it
+//! finds, so neither is certainly registered
 //!
 //! a plugin whose module does not resolve registers nothing, as pytest fails to import it. a plugin
 //! the checker cannot read — an entry point whose object is not a module or class it can read, a
@@ -73,8 +75,9 @@ use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_ma
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
-    AsyncioMode, AsyncioOptions, ConfiguredControls, IdOptions, ImportMode, IssuedWarning,
-    MarkerOptions, PluginArgument, PytestConfiguration, project_root, pytest_configurations,
+    AsyncioMode, AsyncioOptions, ConfiguredControls, ConftestCut, IdOptions, ImportMode,
+    IssuedWarning, MarkerOptions, PluginArgument, PytestConfiguration, project_root,
+    pytest_configurations,
 };
 use super::fixtures::{end_of_scope_definition, is_unresolved_import};
 use super::generated::{GENERATE_TESTS_HOOK, GeneratedArguments, module_generated_arguments};
@@ -103,7 +106,10 @@ pub(super) enum PluginScope<'db> {
 pub(super) struct SessionPlugins<'db> {
     /// the plugins in groups, latest registration first. an earlier group shadows a later one;
     /// the plugins within one group were registered in an order nothing records
-    groups: Box<[Box<[PluginScope<'db>]>]>,
+    groups: Box<[PluginGroup<'db>]>,
+    /// the plugins of an entry point that shares its name with another, of which only the one
+    /// found first loads (see [`Provenance::SharedEntryPointName`])
+    may_not_load: Box<[PluginScope<'db>]>,
     /// the first plugin the session may register that the checker cannot read
     unreadable: Option<UnreadablePlugin>,
     /// the first plugin the session may register that cannot be read for more than the arguments
@@ -113,10 +119,15 @@ pub(super) struct SessionPlugins<'db> {
     /// directly, which need no fixture
     generated: Box<[Name]>,
     awaited_fixtures: AwaitedFixtures,
+    /// whether a plugin other than pytest's own, pytest-asyncio's and anyio's, or a `conftest.py`
+    /// the session loads, may set a fixture up in pytest's place
+    fixture_setup: FixtureSetup,
     item_hooks: ItemHooks,
     /// the `conftest.py` files the session loads from the request file's directory up, nearest
     /// first
     conftests: Box<[ProgramFile<'db>]>,
+    /// whether the session certainly loads each of `conftests`
+    conftest_loading: ConftestLoading,
     /// the names the configuration's `usefixtures` option gives, which every test uses, or `None`
     /// when they are not known
     usefixtures: Option<Box<[Name]>>,
@@ -137,6 +148,28 @@ pub(super) struct SessionPlugins<'db> {
     before_pytest_9: bool,
     /// what the configuration says of the marks pytest refuses, `None` when it cannot be read
     marks: Option<ConfiguredMarks>,
+}
+
+/// plugins a session registers together: the entry points, or the plugins of the bindings of a
+/// module's `pytest_plugins` it may end with
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct PluginGroup<'db> {
+    plugins: Box<[PluginScope<'db>]>,
+    /// whether they are the plugins of the `pytest11` entry points, which pytest registers in the
+    /// order `importlib.metadata` finds the installed distributions, which nothing records
+    entry_points: bool,
+}
+
+impl<'db> PluginGroup<'db> {
+    pub(super) fn plugins(&self) -> &[PluginScope<'db>] {
+        &self.plugins
+    }
+
+    /// whether pytest registers the group's plugins in an order nothing records, so that which
+    /// of two fixtures of one name the group's plugins declare comes last, and wins, is not known
+    pub(super) fn is_unordered(&self) -> bool {
+        self.entry_points
+    }
 }
 
 /// what a session's configuration says of the marks pytest refuses as a test module is imported
@@ -236,6 +269,28 @@ struct AsyncioStops {
     generator_warning: bool,
 }
 
+/// who sets up the fixtures of a session's tests
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+enum FixtureSetup {
+    /// pytest, or pytest-asyncio and anyio, whose implementations of `pytest_fixture_setup` are read
+    #[default]
+    Pytest,
+    /// an implementation of `pytest_fixture_setup` that is not a wrapper may set any fixture up in
+    /// pytest's place
+    MayBeReplaced,
+}
+
+/// whether a session certainly loads each of the `conftest.py` files it finds
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+enum ConftestLoading {
+    /// every run of the session loads each of them
+    Certain,
+    /// a relative `--confcutdir` leaves which of them a run loads to the directory pytest is run
+    /// from (see [`ConftestBound::Invocation`])
+    #[default]
+    DependsOnInvocation,
+}
+
 /// which asynchronous fixtures the plugins of a session run, which they await
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
 pub(super) enum AwaitedFixtures {
@@ -285,7 +340,19 @@ impl<'db> SessionPlugins<'db> {
 
     /// the plugins in groups, latest registration first
     pub(super) fn groups(&self) -> impl Iterator<Item = &[PluginScope<'db>]> {
-        self.groups.iter().map(AsRef::as_ref)
+        self.groups.iter().map(PluginGroup::plugins)
+    }
+
+    /// the groups of plugins, latest registration first
+    pub(super) fn plugin_groups(&self) -> &[PluginGroup<'db>] {
+        &self.groups
+    }
+
+    /// whether `plugin` may not be registered though it is listed: it is the plugin of an entry
+    /// point that shares its name with another, of which only the one found first loads, or a
+    /// plugin such an entry point names
+    pub(super) fn may_not_load(&self, plugin: PluginScope<'db>) -> bool {
+        self.may_not_load.contains(&plugin)
     }
 
     /// why some fixture of the session cannot be known, if one cannot
@@ -306,6 +373,14 @@ impl<'db> SessionPlugins<'db> {
         self.awaited_fixtures
     }
 
+    /// whether a plugin of the session other than pytest's own, pytest-asyncio's and anyio's, or a
+    /// `conftest.py` it loads, implements `pytest_fixture_setup` other than as a wrapper (see
+    /// [`implements_non_wrapper_hook`]): such an implementation may set any fixture up in pytest's
+    /// place, and give the test what it likes
+    pub(super) fn may_replace_fixture_setup(&self) -> bool {
+        matches!(self.fixture_setup, FixtureSetup::MayBeReplaced)
+    }
+
     /// what the `pytest_pycollect_makeitem` hooks of the session's plugins may do to the fixtures a
     /// test uses. a `conftest.py` may implement the hook too
     pub(super) fn item_hooks(&self) -> ItemHooks {
@@ -316,6 +391,12 @@ impl<'db> SessionPlugins<'db> {
     /// first. pytest loads none above the directory of its configuration file
     pub(super) fn conftests(&self) -> &[ProgramFile<'db>] {
         &self.conftests
+    }
+
+    /// whether the session certainly loads each of [`Self::conftests`], rather than only some runs
+    /// of it
+    pub(super) fn loads_conftests_certainly(&self) -> bool {
+        matches!(self.conftest_loading, ConftestLoading::Certain)
     }
 
     /// the names of the fixtures the configuration's `usefixtures` option has every test use, as
@@ -373,10 +454,7 @@ impl<'db> SessionPlugins<'db> {
 
     /// the module of every registered plugin
     pub(super) fn files(&self, db: &'db dyn Db) -> impl Iterator<Item = ProgramFile<'db>> {
-        self.groups
-            .iter()
-            .flatten()
-            .map(move |scope| scope.file(db))
+        self.groups().flatten().map(move |scope| scope.file(db))
     }
 }
 
@@ -471,6 +549,7 @@ pub(super) fn session_plugins<'db>(
             request_file,
             &PytestConfiguration::default(),
             &[],
+            &ConftestBound::Below(None),
         )]);
     };
 
@@ -482,9 +561,12 @@ pub(super) fn session_plugins<'db>(
     .iter()
     .map(|configuration| {
         let stop = configuration.directory.as_deref();
-        let conftests = initial_conftests(db, request_file.program(db), directory, stop);
-        let mut session = session(db, request_file, configuration, &conftests);
-        if let Some(conftest) = initial_conftest_elsewhere(db, request_file, directory, stop) {
+        let bound = ConftestBound::of(configuration);
+        let conftests = initial_conftests(db, request_file.program(db), directory, &bound);
+        let mut session = session(db, request_file, configuration, &conftests, &bound);
+        if let Some(conftest) =
+            initial_conftest_elsewhere(db, request_file, directory, stop, &bound)
+        {
             if session.unread_plugin.is_none() {
                 session.unread_plugin = Some(UnreadablePlugin::ConftestElsewhere(conftest.clone()));
             }
@@ -492,10 +574,70 @@ pub(super) fn session_plugins<'db>(
                 session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
             }
         }
+        if conftests.iter().any(|conftest| {
+            implements_non_wrapper_hook(db, PluginScope::Module(*conftest), FIXTURE_SETUP_HOOK)
+        }) {
+            session.fixture_setup = FixtureSetup::MayBeReplaced;
+        }
         session.conftests = conftests.into_iter().rev().collect();
+        if matches!(bound, ConftestBound::Invocation) {
+            session.conftest_loading = ConftestLoading::DependsOnInvocation;
+        }
         session
     })
     .collect()
+}
+
+/// which of the `conftest.py` files in the directories of a module and above it a session loads
+/// (`PytestPluginManager._loadconftestmodules`): every one, unless `--noconftest` is given, but
+/// one in a directory above the `--confcutdir`, which defaults to the configuration file's
+/// directory (`Config._preparse`)
+enum ConftestBound {
+    /// none, as `--noconftest` says
+    None,
+    /// those in any directory but the ones above this, or every one where it is `None`, as there
+    /// is no configuration file. its directory then depends on the invocation, and every ancestor's
+    /// is taken
+    Below(Option<SystemPathBuf>),
+    /// which depends on the directory pytest is run from: pytest resolves a relative `--confcutdir`
+    /// against it, and refuses a run from one where it names no directory
+    Invocation,
+}
+
+impl ConftestBound {
+    fn of(configuration: &PytestConfiguration<'_>) -> Self {
+        let default = || ConftestBound::Below(configuration.directory.clone());
+        let ConfiguredControls::Read(controls) = &configuration.controls else {
+            return default();
+        };
+        if controls.noconftest {
+            return ConftestBound::None;
+        }
+        match &controls.confcutdir {
+            None => default(),
+            Some(ConftestCut::Directory(directory))
+                if SystemPath::new(&**directory).is_absolute() =>
+            {
+                // `absolutepath` normalises the path as `os.path.abspath` does
+                ConftestBound::Below(Some(SystemPath::absolute(&**directory, "/")))
+            }
+            // a `--confcutdir` given no value has pytest refuse every run, which then runs nothing,
+            // so what it would load is moot
+            Some(ConftestCut::Directory(_) | ConftestCut::Missing) => ConftestBound::Invocation,
+        }
+    }
+
+    /// whether the session may load a `conftest.py` in `directory`: pytest skips one only in a
+    /// directory above the `--confcutdir`, whichever directory that is (`_is_in_confcutdir`)
+    fn admits(&self, directory: &SystemPath) -> bool {
+        match self {
+            ConftestBound::None => false,
+            ConftestBound::Below(None) | ConftestBound::Invocation => true,
+            ConftestBound::Below(Some(cut)) => {
+                !(cut.starts_with(directory) && cut.as_path() != directory)
+            }
+        }
+    }
 }
 
 /// the session that runs `request_file` under one configuration
@@ -504,6 +646,7 @@ fn session<'db>(
     request_file: ProgramFile<'db>,
     configuration: &PytestConfiguration<'db>,
     conftests: &[ProgramFile<'db>],
+    bound: &ConftestBound,
 ) -> SessionPlugins<'db> {
     let mut session = Session::new(db, request_file.program(db));
     session.register_core_plugins();
@@ -534,7 +677,16 @@ fn session<'db>(
     }
     for conftest in conftests {
         session.import_path(*conftest);
-        session.consider_module(*conftest);
+        // the plugins of a `conftest.py` only some runs load are registered by those runs alone
+        if matches!(bound, ConftestBound::Invocation)
+            && binds_symbol(db, *conftest, "pytest_plugins")
+        {
+            session.mark_unreadable(UnreadablePlugin::ConftestElsewhere(Box::from(
+                conftest.file(db).path(db).as_str(),
+            )));
+        } else {
+            session.consider_module(*conftest);
+        }
     }
     session.register_legacy_tmpdir_plugin();
     if !conftests.contains(&request_file) {
@@ -597,27 +749,25 @@ pub(super) fn installed_plugins<'db>(
     session.finish(AsyncioMode::Unknown)
 }
 
-/// the `conftest.py` files from `stop` down to `directory`, outermost first: pytest loads the
-/// ones its configuration file's directory holds, and those below it, before it is configured.
-/// with no configuration file where that stops depends on the invocation, so `stop` is `None`
-/// and every ancestor's is taken
+/// the `conftest.py` files of `directory` and its ancestors that `bound` admits, outermost first:
+/// pytest loads them before it is configured, when it is asked to run a path in `directory`
 fn initial_conftests<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: &SystemPath,
-    stop: Option<&SystemPath>,
+    bound: &ConftestBound,
 ) -> Vec<ProgramFile<'db>> {
     let mut conftests = Vec::new();
     for ancestor in directory.ancestors() {
+        if !bound.admits(ancestor) {
+            continue;
+        }
         for extension in COLLECTED_EXTENSIONS {
             if let Ok(file) =
                 system_path_to_file(db, ancestor.join(format!("conftest.{extension}")))
             {
                 conftests.push(ProgramFile::new(db, file, program));
             }
-        }
-        if stop == Some(ancestor) {
-            break;
         }
     }
     conftests.reverse();
@@ -632,10 +782,14 @@ fn initial_conftest_elsewhere(
     request_file: ProgramFile<'_>,
     directory: &SystemPath,
     stop: Option<&SystemPath>,
+    bound: &ConftestBound,
 ) -> Option<Box<str>> {
     for ancestor in directory.ancestors() {
         for (name, file_type) in directory_listing(db, ancestor).ok()?.iter() {
-            if !name.starts_with("test") || file_type.is_file() {
+            if !name.starts_with("test")
+                || file_type.is_file()
+                || !bound.admits(&ancestor.join(name))
+            {
                 continue;
             }
             for extension in COLLECTED_EXTENSIONS {
@@ -699,6 +853,8 @@ struct Session<'db> {
     /// where the registrations happening come from
     registering: Provenance,
     next_group: usize,
+    /// the groups of entry points, registered in an order nothing records
+    entry_point_groups: FxHashSet<usize>,
     unreadable: Option<UnreadablePlugin>,
     unread_plugin: Option<UnreadablePlugin>,
     generated: Vec<Name>,
@@ -721,6 +877,7 @@ impl<'db> Session<'db> {
             conditional: false,
             registering: Provenance::Other,
             next_group: 0,
+            entry_point_groups: FxHashSet::default(),
             unreadable: None,
             unread_plugin: None,
             generated: Vec::new(),
@@ -897,11 +1054,31 @@ impl<'db> Session<'db> {
                     .iter()
                     .filter(|entry_point| &*entry_point.name == name)
                     .collect();
-            if !entry_points.is_empty() {
-                for entry_point in entry_points {
+            match entry_points.as_slice() {
+                [] => {}
+                [entry_point] => {
                     self.load_entry_point(entry_point);
+                    return;
                 }
-                return;
+                // pluggy loads the first of them it finds, and skips the rest as a plugin is
+                // registered under their name by then, so which loads is not known
+                entry_points => {
+                    let shared_group = self.shared_group;
+                    let group = shared_group.unwrap_or_else(|| {
+                        self.next_group += 1;
+                        self.next_group
+                    });
+                    self.shared_group = Some(group);
+                    self.entry_point_groups.insert(group);
+                    let registering =
+                        std::mem::replace(&mut self.registering, Provenance::SharedEntryPointName);
+                    for entry_point in entry_points {
+                        self.load_entry_point(entry_point);
+                    }
+                    self.registering = registering;
+                    self.shared_group = shared_group;
+                    return;
+                }
             }
         }
 
@@ -1040,6 +1217,7 @@ impl<'db> Session<'db> {
     fn load_entry_points(&mut self) {
         self.next_group += 1;
         self.shared_group = Some(self.next_group);
+        self.entry_point_groups.insert(self.next_group);
         let entry_points = entry_point_index(self.db, self.program.resolver_environment(self.db))
             .group(PYTEST_ENTRY_POINT_GROUP);
         // an entry point is skipped when a plugin is already registered under its name. two
@@ -1149,9 +1327,10 @@ impl<'db> Session<'db> {
                     && registration.provenance != Provenance::SharedEntryPointName;
             } else if Some(registration.scope) == anyio.map(PluginScope::Module) {
                 anyio_may_be_registered = true;
-            } else if implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK) {
-                return AwaitedFixtures::Unknown;
             }
+        }
+        if matches!(self.fixture_setup(), FixtureSetup::MayBeReplaced) {
+            return AwaitedFixtures::Unknown;
         }
         let always = match mode {
             _ if !asyncio_registered => AwaitedKinds::None,
@@ -1166,6 +1345,27 @@ impl<'db> Session<'db> {
             AsyncioMode::Auto | AsyncioMode::Unknown => AwaitedKinds::All,
         };
         AwaitedFixtures::Known { always, sometimes }
+    }
+
+    /// who sets up the session's fixtures, of its registered plugins: one other than pytest's own,
+    /// pytest-asyncio's and anyio's that implements `pytest_fixture_setup` other than as a wrapper
+    /// may set a fixture up in pytest's place (see [`implements_non_wrapper_hook`])
+    fn fixture_setup(&self) -> FixtureSetup {
+        let known = [
+            KnownModule::PytestAsyncioPlugin,
+            KnownModule::AnyioPytestPlugin,
+        ]
+        .map(|known| self.known_module_file(known).map(PluginScope::Module));
+        if self.registrations.iter().any(|registration| {
+            registration.registered
+                && registration.provenance != Provenance::Core
+                && !known.contains(&Some(registration.scope))
+                && implements_non_wrapper_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
+        }) {
+            FixtureSetup::MayBeReplaced
+        } else {
+            FixtureSetup::Pytest
+        }
     }
 
     /// what the `pytest_pycollect_makeitem` hooks of the plugins registered may do to the fixtures
@@ -1244,6 +1444,7 @@ impl<'db> Session<'db> {
 
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
+        let fixture_setup = self.fixture_setup();
         let item_hooks = self.item_hooks(asyncio_mode);
         let (case_hooks, asyncio_cases) = match self.asyncio_cases(asyncio_mode) {
             Some((asyncio_cases, asyncio)) => (self.case_hooks(asyncio), asyncio_cases),
@@ -1251,7 +1452,7 @@ impl<'db> Session<'db> {
         };
         let loop_factories = self.loop_factories();
         // the groups go latest first, while the plugins within one keep the index's order
-        let groups: Vec<Box<[PluginScope<'db>]>> = self
+        let groups: Vec<PluginGroup<'db>> = self
             .registrations
             .chunk_by(|first, second| first.group == second.group)
             .rev()
@@ -1262,18 +1463,39 @@ impl<'db> Session<'db> {
                         scopes.push(registration.scope);
                     }
                 }
-                scopes.into_boxed_slice()
+                PluginGroup {
+                    plugins: scopes.into_boxed_slice(),
+                    entry_points: group
+                        .first()
+                        .is_some_and(|first| self.entry_point_groups.contains(&first.group)),
+                }
             })
             .collect();
+        // a plugin registered otherwise too is certainly registered
+        let mut may_not_load: Vec<PluginScope<'db>> = Vec::new();
+        for registration in &self.registrations {
+            if registration.provenance == Provenance::SharedEntryPointName
+                && !may_not_load.contains(&registration.scope)
+                && !self.registrations.iter().any(|other| {
+                    other.scope == registration.scope
+                        && other.provenance != Provenance::SharedEntryPointName
+                })
+            {
+                may_not_load.push(registration.scope);
+            }
+        }
 
         SessionPlugins {
             groups: groups.into_boxed_slice(),
+            may_not_load: may_not_load.into_boxed_slice(),
             unreadable: self.unreadable,
             unread_plugin: self.unread_plugin,
             generated: self.generated.into_boxed_slice(),
             awaited_fixtures,
+            fixture_setup,
             item_hooks,
             conftests: Box::default(),
+            conftest_loading: ConftestLoading::Certain,
             usefixtures: Some(Box::default()),
             case_hooks,
             asyncio_cases,
@@ -1452,6 +1674,98 @@ fn binds_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
         || definitions
             .iter()
             .any(|definition| !is_unresolved_import(db, *definition))
+}
+
+/// whether the plugin `scope` may implement the hook `name` other than as a wrapper (see
+/// [`is_hook_wrapper`]): it binds that name to something other than a hook wrapper, or a module
+/// binds a function a `hookimpl(specname=...)` decorator registers under it that is not one
+///
+/// a wrapper runs around the other implementations, and the result it gives back is the hook's
+/// only where pytest reads that result. pytest gives a test the value `pytest_fixture_setup`
+/// caches on the fixture's definition rather than the hook's result, so a wrapper of it changes the
+/// value only by writing that state, as pytest-asyncio's and anyio's do to the fixture's function
+fn implements_non_wrapper_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, name: &str) -> bool {
+    match scope {
+        PluginScope::Module(file) => {
+            binds_non_wrapper_hook(db, global_scope(db, file), name)
+                || specnamed_hooks(db, file)
+                    .implementing(name)
+                    .any(|definition| !is_hook_wrapper(db, definition))
+        }
+        // pytest finds the hook on the class as `getattr` does, through the first class of its
+        // hierarchy that binds the name
+        PluginScope::Class(class) => {
+            for base in class.iter_mro(db) {
+                let base = match base {
+                    ClassBase::Dynamic(_) => return true,
+                    base => base
+                        .into_class()
+                        .and_then(|base| base.static_class_literal_and_specialization(db)),
+                };
+                if let Some((base, _)) = base
+                    && binds_hook(db, base.body_scope(db), name)
+                {
+                    return binds_non_wrapper_hook(db, base.body_scope(db), name);
+                }
+            }
+            false
+        }
+    }
+}
+
+/// whether `scope` binds the hook `name` to something other than a hook wrapper: a binding that is
+/// not a function is not known to be one. an import that fails binds nothing (see
+/// [`is_unresolved_import`])
+fn binds_non_wrapper_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
+    let table = place_table(db, scope);
+    let Some(symbol) = table
+        .symbol_id(name)
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    else {
+        return false;
+    };
+    let resolution = DefinitionResolution::from_bindings(
+        db,
+        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+    );
+    let definitions = resolution.definitions();
+    definitions.is_empty()
+        || definitions.iter().any(|definition| {
+            !is_unresolved_import(db, *definition) && !is_hook_wrapper(db, *definition)
+        })
+}
+
+/// whether `definition` is a function a `hookimpl(wrapper=True)` or `hookimpl(hookwrapper=True)`
+/// decorator marks as a hook wrapper, which pluggy runs around the other implementations of the
+/// hook. a value of the option that is not the literal `True` is not read
+fn is_hook_wrapper<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return false;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_file(definition.program_file(db));
+    function
+        .node(&module)
+        .decorator_list
+        .iter()
+        .any(|decorator| {
+            let ast::Expr::Call(call) = &decorator.expression else {
+                return false;
+            };
+            ["wrapper", "hookwrapper"].into_iter().any(|option| {
+                call.arguments.find_keyword(option).is_some_and(|keyword| {
+                    matches!(
+                        keyword.value,
+                        ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: true, .. })
+                    )
+                })
+            }) && is_hookimpl_marker(
+                db,
+                &env,
+                definition,
+                super::decorator_expression_type(db, definition, &call.func),
+            )
+        })
 }
 
 /// the names of `_pytest.config.default_plugins`, in registration order

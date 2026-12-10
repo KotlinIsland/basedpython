@@ -1307,6 +1307,11 @@ pub(super) struct PluginControls {
     pub(super) arguments: Box<[PluginArgument]>,
     /// whether `--disable-plugin-autoload` stops the `pytest11` entry points from loading
     pub(super) disables_autoload: bool,
+    /// whether `--noconftest` has pytest load no `conftest.py`
+    pub(super) noconftest: bool,
+    /// the last `--confcutdir`, which bounds the `conftest.py` files pytest loads in place of the
+    /// configuration file's directory
+    pub(super) confcutdir: Option<ConftestCut>,
     /// how `--import-mode` has pytest import a `conftest.py` or test module, which decides where
     /// the plugins they name are found. `None` for a value pytest refuses
     pub(super) import_mode: Option<ImportMode>,
@@ -1362,6 +1367,16 @@ pub(super) enum LeftOut {
     NodeId(Box<str>),
 }
 
+/// the value of a `--confcutdir` of `addopts`
+#[derive(Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum ConftestCut {
+    /// the directory, as written: pytest resolves a relative one against the directory it is run
+    /// from
+    Directory(Box<str>),
+    /// the option is given no value, which pytest refuses
+    Missing,
+}
+
 /// how pytest imports a `conftest.py` or test module (`_pytest.pathlib.ImportMode`)
 #[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize)]
 pub(super) enum ImportMode {
@@ -1389,6 +1404,8 @@ impl PluginControls {
     fn from_arguments(arguments: &[String]) -> Self {
         let mut plugin_arguments = Vec::new();
         let mut disables_autoload = false;
+        let mut noconftest = false;
+        let mut confcutdir = None;
         let mut import_mode = Some(ImportMode::Prepend);
         let mut left_out = Some(Vec::new());
         let mut mark_expression = None;
@@ -1425,7 +1442,17 @@ impl PluginControls {
                 match argument.as_str() {
                     "--" => options_ended = true,
                     "--disable-plugin-autoload" => disables_autoload = true,
+                    "--noconftest" => noconftest = true,
                     "--collect-only" | "--co" => collect_only = true,
+                    "--confcutdir" => {
+                        confcutdir = Some(
+                            arguments
+                                .next_if(|value| !value.starts_with('-'))
+                                .map_or(ConftestCut::Missing, |value| {
+                                    ConftestCut::Directory(Box::from(value.as_str()))
+                                }),
+                        );
+                    }
                     // pytest's parser takes no abbreviation of an option, refuses one that is
                     // not given a value (the next argument is not one when it is an option), and
                     // stops at the first value it refuses
@@ -1491,6 +1518,13 @@ impl PluginControls {
                         if let Some(value) = argument.strip_prefix("--import-mode=") {
                             import_mode = import_mode.and(ImportMode::from_value(value));
                         }
+                        if let Some(value) = argument.strip_prefix("--confcutdir=") {
+                            confcutdir = Some(if value.is_empty() {
+                                ConftestCut::Missing
+                            } else {
+                                ConftestCut::Directory(Box::from(value))
+                            });
+                        }
                         for option in ["--ignore", "--ignore-glob", "--deselect"] {
                             if let Some(value) = argument
                                 .strip_prefix(option)
@@ -1533,6 +1567,8 @@ impl PluginControls {
         Self {
             arguments: plugin_arguments.into_boxed_slice(),
             disables_autoload,
+            noconftest,
+            confcutdir,
             import_mode,
             left_out: left_out.map(Vec::into_boxed_slice),
             mark_expression,

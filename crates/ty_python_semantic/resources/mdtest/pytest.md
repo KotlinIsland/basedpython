@@ -10463,7 +10463,9 @@ def test_it(returned) -> None:
 ### Another `pytest_fixture_setup` may set an asynchronous fixture up in its place
 
 pytest-asyncio sets its fixtures up through the `pytest_fixture_setup` hook, which a `conftest.py`
-or another plugin can implement too, and set a fixture up otherwise.
+or another plugin can implement too, and set a fixture up otherwise. An implementation that is not a
+hook wrapper may set up any fixture in pytest's place, synchronous ones too, and give the test what
+it likes, so no fixture of the test is known:
 
 ```toml
 [environment]
@@ -10561,7 +10563,179 @@ def synchronous() -> int:
 
 def test_it(returned, synchronous) -> None:
     reveal_type(returned)  # revealed: returned@test_it
+    reveal_type(synchronous)  # revealed: synchronous@test_it
+```
+
+### A `pytest_fixture_setup` hook wrapper sets no fixture up in pytest's place
+
+A hook wrapper runs around the other implementations of `pytest_fixture_setup`, pytest's own among
+them. pytest gives the test the value that implementation caches on the fixture's definition, not
+the hook's result, so a wrapper leaves what the fixture provides to the implementations it wraps,
+whether a `conftest.py` or a plugin implements it, with `wrapper=True` or the older
+`hookwrapper=True`. pytest-asyncio still awaits its fixtures:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, wrapper: bool = False, hookwrapper: bool = False) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, wrapper: bool = False, hookwrapper: bool = False) -> Callable[[F], F]: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+from .plugin import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+@overload
+def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
+    return fixture_function
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`/.venv/<path-to-site-packages>/pytest_timing.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    yield
+```
+
+`/.venv/<path-to-site-packages>/pytest_timing-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+timing = pytest_timing
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(wrapper=True)
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`test_wrapped.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+@pytest.fixture
+def synchronous() -> int:
+    return 1
+
+def test_it(returned, synchronous) -> None:
+    reveal_type(returned)  # revealed: int
     reveal_type(synchronous)  # revealed: int
+```
+
+A wrapper option whose value is not the literal `True` is not read, so the implementation may not be
+a wrapper:
+
+`computed/conftest.py`:
+
+```py
+import pytest
+
+WRAP = True
+
+@pytest.hookimpl(wrapper=WRAP)
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`computed/test_computed.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def synchronous() -> int:
+    return 1
+
+def test_it(synchronous) -> None:
+    reveal_type(synchronous)  # revealed: synchronous@test_it
 ```
 
 ### anyio's `pytest_fixture_setup` passes what it awaits
@@ -22785,6 +22959,371 @@ def test_it(widget, gadget) -> None:  # error: [unknown-fixture] "No fixture nam
     reveal_type(widget)  # revealed: Widget
 ```
 
+### `--noconftest` loads no `conftest.py`
+
+Under `--noconftest` pytest loads no `conftest.py`, so their fixtures are not found, nor are those
+of the plugins their `pytest_plugins` name:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --noconftest
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+pytest_plugins = ["fixtures.shared"]
+
+@pytest.fixture
+def from_root() -> int:
+    return 1
+```
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def from_tests() -> str:
+    return ""
+```
+
+`tests/test_it.py`:
+
+```py
+def test_root(from_root) -> None:  # error: [unknown-fixture] "No fixture named `from_root` is defined"
+    reveal_type(from_root)  # revealed: from_root@test_root
+
+def test_tests(from_tests) -> None:  # error: [unknown-fixture] "No fixture named `from_tests` is defined"
+    ...
+def test_plugin(shared) -> None:  # error: [unknown-fixture] "No fixture named `shared` is defined"
+    ...
+```
+
+### `--confcutdir` bounds the `conftest.py` files pytest loads
+
+pytest loads no `conftest.py` in a directory above its `--confcutdir`, which is the configuration
+file's directory unless `addopts` gives another. One further in leaves out the `conftest.py` files
+between the two, and their plugins:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --confcutdir=/src/tests
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+pytest_plugins = ["fixtures.shared"]
+
+@pytest.fixture
+def from_root() -> int:
+    return 1
+```
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def from_tests() -> str:
+    return ""
+```
+
+`tests/test_it.py`:
+
+```py
+def test_tests(from_tests) -> None:
+    reveal_type(from_tests)  # revealed: str
+
+def test_root(from_root) -> None:  # error: [unknown-fixture] "No fixture named `from_root` is defined"
+    ...
+def test_plugin(shared) -> None:  # error: [unknown-fixture] "No fixture named `shared` is defined"
+    ...
+```
+
+### A `--confcutdir` further out loads the `conftest.py` files above the configuration
+
+A `--confcutdir` above the configuration file's directory has pytest load the `conftest.py` files in
+the directories between the two as well, and register their plugins:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+pytest_plugins = ["fixtures.shared"]
+
+@pytest.fixture
+def from_root() -> int:
+    return 1
+```
+
+`project/pytest.ini`:
+
+```text
+[pytest]
+addopts = --confcutdir=/
+```
+
+`project/tests/test_it.py`:
+
+```py
+def test_it(from_root, shared) -> None:
+    reveal_type(from_root)  # revealed: int
+    reveal_type(shared)  # revealed: bytes
+```
+
+### A relative `--confcutdir` depends on where pytest is run from
+
+pytest resolves a relative `--confcutdir` against the directory it is run from, which nothing
+records, so whether it loads any `conftest.py` is not known. Their fixtures are neither typed nor
+reported, and neither are the names the plugins their `pytest_plugins` may register might provide:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --confcutdir tests
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def shared() -> bytes:
+    return b""
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+pytest_plugins = ["fixtures.shared"]
+
+@pytest.fixture
+def from_root() -> int:
+    return 1
+```
+
+`tests/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def from_tests() -> str:
+    return ""
+```
+
+`tests/test_it.py`:
+
+```py
+def test_it(from_root, from_tests, shared, anything) -> None:
+    reveal_type(from_root)  # revealed: from_root@test_it
+    reveal_type(from_tests)  # revealed: from_tests@test_it
+    reveal_type(shared)  # revealed: shared@test_it
+```
+
 ### `pytest_plugins` in a `conftest.py`
 
 A `conftest.py` names further plugins in `pytest_plugins`: modules, or the names of entry points.
@@ -22851,11 +23390,107 @@ def test_it(shared) -> None:
     reveal_type(shared)  # revealed: bytes
 ```
 
-### Plugins registered in an unknown order are equally viable
+### A plugin module of the project is read as a `conftest.py` is
 
-pytest loads the entry points in the order the filesystem lists the installed distributions, which
-nothing records. When two plugins provide a fixture of the same name, either may be the one pytest
-uses, so the parameter receives the type of either.
+A module of the project that `pytest_plugins` names is the project's own code, so a fixture it
+declares without a return type provides what its body gives, as a `conftest.py`'s fixture does. A
+fixture of the plugin module sees the plugins of the session, the module among them, so one asks for
+another of the same module. A fixture the plugin module only imports from an installed module is
+third-party code, whose body is not read:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/remote_fixtures.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def remote():
+    return 1
+```
+
+`fixtures/shared.py`:
+
+```py
+import pytest
+
+from remote_fixtures import remote
+
+@pytest.fixture
+def engine():
+    return "sqlite://"
+
+@pytest.fixture
+def session(engine):
+    reveal_type(engine)  # revealed: str
+    return (engine, 1)
+
+@pytest.fixture
+def rows():
+    yield [1, 2]
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["fixtures.shared"]
+```
+
+`tests/test_shared.py`:
+
+```py
+def test_it(engine, session, rows, remote) -> None:
+    reveal_type(engine)  # revealed: str
+    reveal_type(session)  # revealed: tuple[str, int]
+    reveal_type(rows)  # revealed: list[int]
+    reveal_type(remote)  # revealed: remote@test_it
+```
+
+### A fixture two entry points declare is not known
+
+pytest loads the entry points in the order `importlib.metadata` finds the installed distributions,
+which is the order the filesystem lists them in, and nothing records. When two plugins provide a
+fixture of the same name, the one registered last wins, and which that is is not known, so the
+parameter is left unannotated, and the annotated one is not checked. A fixture only one of them
+provides is known:
 
 ```toml
 [environment]
@@ -22921,6 +23556,10 @@ import pytest
 @pytest.fixture
 def resource() -> str:
     return ""
+
+@pytest.fixture
+def gadget() -> bytes:
+    return b""
 ```
 
 `/.venv/<path-to-site-packages>/pytest_second-1.0.dist-info/entry_points.txt`:
@@ -22933,8 +23572,52 @@ second = pytest_second
 `test_resource.py`:
 
 ```py
-def test_it(resource) -> None:
-    reveal_type(resource)  # revealed: int | str
+def test_it(resource, gadget) -> None:
+    reveal_type(resource)  # revealed: resource@test_it
+    reveal_type(gadget)  # revealed: bytes
+
+def test_annotated(resource: bytes) -> None: ...
+```
+
+Of two entry points of one name, pluggy loads the one it finds first and skips the other, as a
+plugin is registered under the name by then. Neither is certainly registered, so a fixture only one
+of them provides is not known either: where the other loads, the name may be another plugin's
+fixture, or no fixture at all:
+
+`/.venv/<path-to-site-packages>/pytest_third/__init__.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tool() -> int:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest_third-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+shared = pytest_third
+```
+
+`/.venv/<path-to-site-packages>/pytest_fourth/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_fourth-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+shared = pytest_fourth
+```
+
+`test_tool.py`:
+
+```py
+def test_it(tool) -> None:
+    reveal_type(tool)  # revealed: tool@test_it
 ```
 
 ### A plugin that cannot be read leaves unknown names unreported
@@ -24876,8 +25559,8 @@ def test_it(tmp_path: str) -> None:  # no diagnostic
 
 ### An unannotated plugin fixture is gradual
 
-A plugin's fixture takes the type its declaration gives it. One that declares none resolves, and is
-left gradual: nothing is recovered from the body of a plugin's function.
+An installed plugin's fixture takes the type its declaration gives it. One that declares none
+resolves, and is left gradual: nothing is recovered from the body of an installed plugin's function.
 
 ```toml
 [environment]

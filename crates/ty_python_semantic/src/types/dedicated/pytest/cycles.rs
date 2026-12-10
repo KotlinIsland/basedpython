@@ -281,6 +281,8 @@ class Mixin:
         r#"
 import pytest
 
+pytest_plugins = ["tests.plugin_fixtures"]
+
 @pytest.fixture
 def client(db):
     return [db]
@@ -291,6 +293,36 @@ def other(client):
 
 def pytest_custom_hook():
     pass
+"#,
+    ),
+    // a plugin module of the project, which the conftest above names in `pytest_plugins`: what its
+    // unannotated fixtures provide is read from their bodies, which call the helpers a test module
+    // calls at module level, and ask for each other at their home, the session's plugins
+    (
+        "/src/tests/plugin_fixtures.py",
+        r#"
+import pytest
+
+from tests.helpers import Helper
+
+@pytest.fixture
+def made(built):
+    return Helper().run(built)
+
+@pytest.fixture
+def built():
+    return Helper().build("plugin")
+"#,
+    ),
+    (
+        "/src/tests/test_plugin_fixtures.py",
+        r#"
+from tests.helpers import Helper
+
+class TestMade:
+    def test_made(self, made, built):
+        self.seen = Helper().run(made)
+        return built
 "#,
     ),
     // the rest of what pytest's support reads off the project: a fixture named in a string, a mark

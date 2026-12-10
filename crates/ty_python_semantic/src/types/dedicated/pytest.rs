@@ -95,9 +95,9 @@ fn is_pytest_fixture<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
 /// the `conftest.py` files a request of `request_file` is looked up in after its own module,
 /// nearest first, each with whether every session that may run the file loads it
 ///
-/// pytest loads the ones from the test's directory up to its configuration file's directory (see
-/// [`plugins::SessionPlugins::conftests`]). a run of a directory above may use a configuration
-/// further out, and load conftests further out too
+/// pytest loads the ones from the test's directory up to its configuration file's directory, or
+/// its `--confcutdir`, and none under `--noconftest` (see [`plugins::SessionPlugins::conftests`]).
+/// a run of a directory above may use a configuration further out, and load other conftests
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 fn searched_conftests<'db>(
     db: &'db dyn Db,
@@ -105,17 +105,33 @@ fn searched_conftests<'db>(
 ) -> Box<[(ProgramFile<'db>, bool)]> {
     let env = ProgramEnvironment::from_file(request_file);
     let sessions = plugins::session_plugins(db, request_file);
-    let (Some(nearest), Some(outermost)) = (sessions.first(), sessions.last()) else {
-        return Box::default();
-    };
-    outermost
-        .conftests()
-        .iter()
-        .filter(|conftest| **conftest != request_file)
+    let mut conftests: Vec<ProgramFile<'db>> = Vec::new();
+    for session in sessions {
+        for conftest in session.conftests() {
+            if *conftest != request_file && !conftests.contains(conftest) {
+                conftests.push(*conftest);
+            }
+        }
+    }
+    // each is in the request file's directory or one above it, so the nearest is the deepest
+    conftests.sort_by_key(|conftest| {
+        std::cmp::Reverse(
+            conftest
+                .file(db)
+                .path(db)
+                .as_system_path()
+                .map_or(0, |path| path.components().count()),
+        )
+    });
+    conftests
+        .into_iter()
         .map(|conftest| {
+            let loaded_by_every_session = sessions.iter().all(|session| {
+                session.loads_conftests_certainly() && session.conftests().contains(&conftest)
+            });
             (
                 env.program_file_of(db, conftest.file(db)),
-                nearest.conftests().contains(conftest),
+                loaded_by_every_session,
             )
         })
         .collect()
@@ -1097,11 +1113,17 @@ fn lookup_in_modules<'db>(
     }
 
     match fixtures::plugin_fixtures(db, module, name, excluded) {
-        // the plugins providing these were registered in an order nothing records, so the
-        // parameter receives the value of any one of them
-        fixtures::PluginFixtures::Found(fixtures) => {
-            FixtureLookup::found(fixtures, FixtureSource::Plugin)
-        }
+        // several are found where the bindings of a module's `pytest_plugins` it may end with
+        // register different plugins, so the parameter receives the value of any one of them
+        fixtures::PluginFixtures::Found(fixtures) => FixtureLookup::Found(
+            fixtures
+                .into_iter()
+                .map(|(fixture, exposures)| {
+                    let source = FixtureSource::of_plugin_fixture(db, fixture);
+                    (fixture, FoundFixture { exposures, source })
+                })
+                .collect(),
+        ),
         fixtures::PluginFixtures::Missing => FixtureLookup::Missing,
         fixtures::PluginFixtures::Undetermined => FixtureLookup::Undetermined,
     }
@@ -1227,16 +1249,33 @@ fn inherited_class_patch_may_supply<'db>(
 /// where a fixture is declared, which decides what its type is read from
 #[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(in crate::types) enum FixtureSource {
-    /// the project's own code, whose fixture bodies are read for a type they do not annotate
+    /// the project's own code, whose fixture bodies are read for a type they do not annotate: a
+    /// class, a test module or a `conftest.py`, or a module of the project a session registers as
+    /// a plugin, as a `conftest.py`'s `pytest_plugins` does
     Project,
-    /// a plugin, which is third-party code, so nothing is recovered from a fixture's body
-    Plugin,
+    /// a plugin installed in the environment, which is third-party code, so nothing is recovered
+    /// from a fixture's body
+    InstalledPlugin,
+}
+
+impl FixtureSource {
+    /// the source of `fixture`, which a plugin of the session provides, by where it is declared:
+    /// a plugin of the project may expose a fixture an installed module declares, by importing it
+    fn of_plugin_fixture(db: &dyn Db, fixture: Definition<'_>) -> Self {
+        if is_installed(db, fixture.program_file(db)) {
+            FixtureSource::InstalledPlugin
+        } else {
+            FixtureSource::Project
+        }
+    }
 }
 
 /// the type a parameter bound to the fixture `definition` declares receives, or `None` when it
-/// cannot be derived: an unannotated or otherwise gradual return, a decorator between the fixture
-/// and its function, an asynchronous fixture no plugin is known to await, or a fixture that
-/// provides `Never`. `request_file` holds the function requesting it, whose session decides that
+/// cannot be derived: an installed plugin's fixture without a return type, a gradual return, a
+/// decorator between the fixture and its function, an asynchronous fixture no plugin is known to
+/// await, a fixture that provides `Never`, or one a hook may set up in pytest's place (see
+/// [`fixture_setup_may_be_replaced`]). `request_file` holds the function requesting it, whose
+/// session decides that
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. a coroutine function or an asynchronous generator function provides what
@@ -1249,10 +1288,14 @@ fn fixture_value_type<'db>(
     definition: Definition<'db>,
     source: FixtureSource,
 ) -> Option<Type<'db>> {
+    // a hook that sets the fixture up in pytest's place gives the test what it likes
+    if fixture_setup_may_be_replaced(db, request_file) {
+        return None;
+    }
     let function = fixtures::fixture_function(db, definition)?;
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
-    if matches!(source, FixtureSource::Plugin) && node.returns.is_none() {
+    if matches!(source, FixtureSource::InstalledPlugin) && node.returns.is_none() {
         return None;
     }
     // an `async def` that does not yield returns a coroutine of what its annotation says
@@ -1345,8 +1388,27 @@ fn first_type_argument<'db>(
 /// pass what it awaits. a fixture no plugin may await passes nothing under pytest 9, and is left
 /// unknown as one that provides `Never` is
 ///
-/// a `conftest.py` with its own `pytest_fixture_setup` may set a fixture up in their place, as may
-/// a plugin (see [`plugins::SessionPlugins::awaited_fixtures`])
+/// whether a hook may set up the fixtures a function of `request_file` asks for in pytest's place,
+/// in a session that may run that function: a `pytest_fixture_setup` that is not a wrapper, of a
+/// `conftest.py` above the file or a plugin other than pytest's own and the ones whose hooks are
+/// read (see [`plugins::SessionPlugins::may_replace_fixture_setup`]). pytest calls the hook through
+/// the test's node, so a `conftest.py` that serves another directory does not
+///
+/// ```py
+/// # conftest.py
+/// def pytest_fixture_setup(fixturedef, request):
+///     fixturedef.cached_result = ("replaced", None, None)
+///     return "replaced"                 # pytest's own implementation no longer runs
+/// ```
+fn fixture_setup_may_be_replaced<'db>(db: &'db dyn Db, request_file: ProgramFile<'db>) -> bool {
+    plugins::session_plugins(db, request_file)
+        .iter()
+        .any(plugins::SessionPlugins::may_replace_fixture_setup)
+}
+
+/// a `conftest.py` or another plugin with its own `pytest_fixture_setup` that is not a wrapper may
+/// set a fixture up in their place (see [`fixture_setup_may_be_replaced`]), and a plugin the checker
+/// cannot read may too (see [`plugins::SessionPlugins::awaited_fixtures`])
 fn awaited_by_plugin<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
@@ -1355,20 +1417,7 @@ fn awaited_by_plugin<'db>(
     let for_asyncio = fixtures::fixture_declaration(db, definition)
         .as_ref()
         .is_some_and(fixtures::FixtureDeclaration::is_for_asyncio);
-    let conftests_set_up = std::iter::once(request_file)
-        .chain(
-            searched_conftests(db, request_file)
-                .iter()
-                .map(|(conftest, _)| *conftest),
-        )
-        .any(|module| {
-            plugins::implements_hook(
-                db,
-                plugins::PluginScope::Module(module),
-                plugins::FIXTURE_SETUP_HOOK,
-            )
-        });
-    if conftests_set_up {
+    if fixture_setup_may_be_replaced(db, request_file) {
         return false;
     }
     let refuses_unawaited = fixtures::installed_pytest_version(db, request_file.program(db))

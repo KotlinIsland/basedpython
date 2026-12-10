@@ -213,7 +213,8 @@ pub(super) enum PluginFixtures<'db> {
     Missing,
     /// The session that names the file itself provides none, but one the checker cannot read
     /// (its [`super::plugins::UnreadablePlugin`] says why) or one under a configuration further
-    /// out may.
+    /// out may. Or which of the plugins that provide one pytest uses is not known: two entry
+    /// points provide one, or the entry point that does may not load.
     Undetermined,
 }
 
@@ -227,23 +228,35 @@ pub(super) fn plugin_fixtures<'db>(
     requester: Option<Definition<'db>>,
 ) -> PluginFixtures<'db> {
     for (index, session) in session_plugins(db, request_file).iter().enumerate() {
-        for group in session.groups() {
+        for group in session.plugin_groups() {
+            let plugins = group.plugins();
             // a binding of the name in a plugin registered later shadows the ones before it
-            if group
+            if plugins
                 .iter()
                 .any(|plugin| binds_unread_fixture(db, name, plugin.search_scope(db)))
             {
                 return PluginFixtures::Undetermined;
             }
-            let fixtures = fixtures_in_plugin_group(db, name, requester, group);
-            if !fixtures.is_empty() {
-                return if index == 0 {
-                    PluginFixtures::Found(fixtures)
-                } else {
-                    // a session under a configuration further out provides it
-                    PluginFixtures::Undetermined
-                };
+            let fixtures = fixtures_in_plugin_group(db, name, requester, plugins);
+            if fixtures.is_empty() {
+                continue;
             }
+            // a session under a configuration further out provides it
+            if index != 0
+                // pytest registers the entry points in the order it finds the distributions,
+                // which nothing records, so which of two fixtures of the name comes last is not
+                // known
+                || group.is_unordered() && fixtures.len() > 1
+                // the plugins that provide it may not load, as another entry point of their name
+                // loads in their place
+                || plugins.iter().all(|plugin| {
+                    session.may_not_load(*plugin)
+                        || fixtures_in_plugin_group(db, name, requester, &[*plugin]).is_empty()
+                })
+            {
+                return PluginFixtures::Undetermined;
+            }
+            return PluginFixtures::Found(fixtures);
         }
         if session.unreadable().is_some()
             || session.generates(name)
