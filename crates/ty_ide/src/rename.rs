@@ -760,6 +760,66 @@ def q():
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_fields_of_an_inherited_form_meta() {
+        // the derived `Meta` names no model of its own, and reads the one it derives from
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django import forms
+
+from shop.models import Item
+
+class ItemForm(forms.ModelForm):
+    class Meta:
+        model = Item
+        fields = ["title"]
+
+class DatedItemForm(ItemForm):
+    class Meta(ItemForm.Meta):
+        fields = ["title", "published"]
+"#,
+        );
+        builder
+            .site_packages(
+                "django/forms/__init__.pyi",
+                "from django.forms.models import ModelForm as ModelForm",
+            )
+            .site_packages(
+                "django/forms/models.pyi",
+                "class BaseModelForm: ...\n\
+                 class ModelForm(BaseModelForm): ...",
+            )
+            .source(
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Item(models.Model):
+    tit<CURSOR>le = models.CharField(max_length=200)
+    published = models.DateField()
+"#,
+            );
+        let test = builder.build();
+
+        assert_snapshot!(test.rename("name"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+          --> src/shop/models.py:5:5
+           |
+         5 |     title = models.CharField(max_length=200)
+           |     ^^^^^
+           |
+          ::: src/blog/queries.by:9:20
+           |
+         9 |         fields = ["title"]
+           |                    -----
+        10 |
+        11 | class DatedItemForm(ItemForm):
+        12 |     class Meta(ItemForm.Meta):
+        13 |         fields = ["title", "published"]
+           |                    -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
         // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
         // only with it

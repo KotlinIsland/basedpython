@@ -99,6 +99,31 @@ class AttributeFilter(django_filters.FilterSet):
         fields = ["qs", "form", "helper"]
 ```
 
+`FilterSetOptions` reads `model` off the `Meta` with `getattr`, so a `Meta` deriving from another
+filterset's names that filterset's model unless it names its own:
+
+`inherited_meta.py`:
+
+```py
+import django_filters
+
+from mdtest_snippet import Book
+
+class TitleFilter(django_filters.FilterSet):
+    class Meta:
+        model = Book
+        fields = ["title"]
+
+class AuthorFilter(TitleFilter):
+    class Meta(TitleFilter.Meta):
+        fields = ["title", "author__name"]  # ok
+
+class TypoFilter(TitleFilter):
+    class Meta(TitleFilter.Meta):
+        # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `fields`)"
+        fields = ["titel"]
+```
+
 The dict form maps each field to the lookups it is filtered by, and `get_field_parts` reads no
 lookup in the field's own path:
 

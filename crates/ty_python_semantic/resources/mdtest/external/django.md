@@ -739,6 +739,31 @@ class AttributeForm(forms.ModelForm[Post]):
         fields = ["media", "extra", "clean_extra"]
 ```
 
+`ModelFormOptions` reads each option off the `Meta` with `getattr`, so a `Meta` deriving from
+another form's `Meta` names that form's model unless it names its own:
+
+`inherited_meta.py`:
+
+```py
+from django import forms
+
+from mdtest_snippet import Post
+
+class PostForm(forms.ModelForm[Post]):
+    class Meta:
+        model = Post
+        fields = ["title"]
+
+class AuthorPostForm(PostForm):
+    class Meta(PostForm.Meta):
+        fields = ["title", "author"]  # ok
+
+class TypoPostForm(PostForm):
+    class Meta(PostForm.Meta):
+        # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `fields`)"
+        fields = ["titel"]
+```
+
 `fields_for_model` drops a name `Meta.exclude` lists before it reads `Meta.fields`, so where the
 `Meta` sets `exclude` too, `fields` isn't read; and an `exclude` entry that names nothing excludes
 nothing:

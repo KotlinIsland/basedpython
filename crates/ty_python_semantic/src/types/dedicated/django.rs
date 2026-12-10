@@ -9323,17 +9323,29 @@ fn is_meta_fields_entry_valid<'db>(
         })
 }
 
-/// the model a nested `Meta` names, read from its own `model = <Model>`
-/// binding. `None` when there is none, or it doesn't resolve to a model
+/// the model a nested `Meta` names, as `getattr(meta, "model")` reads it: from the first class
+/// of its mro binding `model`, so a `Meta` deriving from another names the other's model unless
+/// it binds its own. `None` when none binds it, or it doesn't resolve to a model
 pub(in crate::types) fn meta_model<'db>(
     db: &'db dyn Db,
     meta: StaticClassLiteral<'db>,
 ) -> Option<StaticClassLiteral<'db>> {
     let env = &ProgramEnvironment::from_file(meta.program_file(db));
-    own_body_binding(db, env, meta, "model")?
-        .as_class_literal()
-        .and_then(ClassLiteral::as_static)
-        .filter(|candidate| is_model(db, *candidate))
+    for class in meta.iter_mro(db, None) {
+        let class = match class {
+            ClassBase::Class(class) => class.class_literal(db).as_static()?,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return None,
+        };
+        let Some(bound) = own_binding(db, env, class, "model").ok()? else {
+            continue;
+        };
+        return bound
+            .as_class_literal()
+            .and_then(ClassLiteral::as_static)
+            .filter(|candidate| is_model(db, *candidate));
+    }
+    None
 }
 
 /// a model `Meta` option whose field names django checks with `Model._check_local_fields`
