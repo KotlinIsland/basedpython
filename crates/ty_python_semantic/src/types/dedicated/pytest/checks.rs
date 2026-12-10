@@ -37,8 +37,8 @@ use super::{
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::diagnostic::{
-    DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INCONSISTENT_FIXTURE_TYPE, INVALID_FIXTURE_TYPE,
-    MISSING_REQUEST_PARAM, TypeCheckDiagnostics, UNKNOWN_FIXTURE,
+    ABSTRACT_METHOD_CALL, DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INCONSISTENT_FIXTURE_TYPE,
+    INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM, TypeCheckDiagnostics, UNKNOWN_FIXTURE,
 };
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
@@ -157,6 +157,9 @@ impl<'db, 'a> Checks<'db, 'a> {
             return;
         }
         let scope = index.node_scope(NodeWithScopeRef::Function(node));
+        if collected_role(db, function) == Some(FunctionFrameworkRole::PytestTest) {
+            self.check_abstract_fixtures(definition.file_scope(db), function, node.name.range);
+        }
         let callable = function.signature(db);
         let Some(signature) = callable.iter().last() else {
             return;
@@ -443,6 +446,55 @@ impl<'db, 'a> Checks<'db, 'a> {
             }
         }
         home_reached
+    }
+
+    /// reports each item of the test `function`, whose name is at `range`, where pytest calls a
+    /// fixture that is an abstract method with a trivial body (see
+    /// [`verification::abstract_fixtures`])
+    fn check_abstract_fixtures(
+        &mut self,
+        scope: FileScopeId,
+        function: FunctionType<'db>,
+        range: TextRange,
+    ) {
+        let db = self.db;
+        let mut reported: Vec<Definition<'db>> = Vec::new();
+        for (node, fixture, name) in verification::abstract_fixtures(db, function.definition(db)) {
+            if reported.contains(&fixture) {
+                continue;
+            }
+            reported.push(fixture);
+            let Some((node_id, binding)) = node_id(db, &node) else {
+                continue;
+            };
+            let Some(builder) = self
+                .context(scope)
+                .report_lint(&ABSTRACT_METHOD_CALL, range)
+            else {
+                continue;
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`{}` is collected under `{node_id}`, where pytest calls the abstract fixture `{name}`",
+                function.name(db),
+            ));
+            let module = parsed_module(db, fixture.python_file(db)).load(db);
+            diagnostic.annotate(
+                Annotation::secondary(Span::from(fixture.focus_range(db, &module))).message(
+                    format_args!("`{name}` is an abstract method with a trivial body"),
+                ),
+            );
+            if let Some(binding) = binding {
+                let module = parsed_module(db, binding.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                        .message("pytest collects the test through this name"),
+                );
+            }
+            diagnostic.info(
+                "pytest collects a class `inspect.isabstract` doesn't call abstract, and calls \
+                 the fixture's function there, whose trivial body returns `None`",
+            );
+        }
     }
 
     /// checks what pytest refuses of a fixture's request of `name`, made by the parameter at

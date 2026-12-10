@@ -99,6 +99,23 @@ pub(super) fn class_abstractness<'db>(db: &'db dyn Db, class: ClassLiteral<'db>)
     }
 }
 
+/// whether the value `definition` binds is abstract as its `__isabstractmethod__` reads. a member
+/// basedpython's `abstract` keyword wraps reads through to an implementation later in the MRO,
+/// which this does not follow, so it is undetermined
+pub(super) fn definition_abstractness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> Abstractness {
+    match definition_value(db, env, definition, 0) {
+        Value::Plain {
+            forwards_to: Some(_),
+            ..
+        } => Abstractness::Undetermined,
+        value => value.abstractness(),
+    }
+}
+
 /// the names of a class's `__abstractmethods__`
 #[derive(Debug, Default, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 struct AbstractNames {

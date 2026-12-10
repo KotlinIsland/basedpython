@@ -5428,6 +5428,48 @@ class Base[M]:
         reveal_type(self.seen)  # revealed: Database
 ```
 
+pytest leaves out a class `inspect.isabstract` calls abstract, so a test class that inherits the
+abstract fixture without overriding it is collected only when it isn't an `abc.ABC`. There pytest
+calls the fixture's function, whose trivial body returns `None`, and the test that is set up with it
+is reported:
+
+`test_inherits_abstract.py`:
+
+```py
+from abc import abstractmethod
+import pytest
+
+class Database: ...
+
+class Base:
+    @pytest.fixture
+    @abstractmethod
+    def db(self) -> Database: ...
+
+    # snapshot: abstract-method-call
+    def test_shared(self, db) -> None:
+        reveal_type(db)  # revealed: Database
+
+class TestInherits(Base): ...
+```
+
+```snapshot
+error[abstract-method-call]: `test_shared` is collected under `test_inherits_abstract.py::TestInherits`, where pytest calls the abstract fixture `db`
+  --> src/test_inherits_abstract.py:12:9
+   |
+ 9 |     def db(self) -> Database: ...
+   |         -- `db` is an abstract method with a trivial body
+10 |
+11 |     # snapshot: abstract-method-call
+12 |     def test_shared(self, db) -> None:
+   |         ^^^^^^^^^^^
+13 |         reveal_type(db)  # revealed: Database
+14 |
+15 | class TestInherits(Base): ...
+   |       ------------ pytest collects the test through this name
+info: pytest collects a class `inspect.isabstract` doesn't call abstract, and calls the fixture's function there, whose trivial body returns `None`
+```
+
 ## A node pytest only may collect a test under never fails it
 
 A test pytest may collect under a node types its requests from that node too, but a request that

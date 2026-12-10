@@ -46,6 +46,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 
+use super::abstractness::{Abstractness, definition_abstractness};
 use super::arguments::{fixture_argument_names, is_patched};
 use super::chains::{asked_names, may_ask_for};
 use super::closure::{
@@ -93,6 +94,9 @@ struct ItemTree<'db> {
     /// what each name a fixture pytest sets up for the item asks for is passed, by the fixture's
     /// definition
     fixtures: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
+    /// the fixtures pytest sets up for the item that are abstract methods with a trivial body,
+    /// with the name it sets each up under (see [`abstract_fixtures`])
+    abstract_fixtures: Box<[(Definition<'db>, Name)]>,
     /// something the replay does not read may request fixtures, so they may be set up in another
     /// order, and fixtures it did not set up may be
     open: bool,
@@ -153,6 +157,36 @@ pub(super) fn site_values<'db>(
         Some(FunctionFrameworkRole::Composable) | None => {}
     }
     values
+}
+
+/// the fixtures pytest calls for the test `test` at each item it runs it for that are abstract
+/// methods with a trivial body, with the item's node and the name pytest sets each up under. a
+/// fixture declared abstract provides the type its function is annotated with (see
+/// [`super::abstractness`]), but pytest calls the function, whose trivial body gives back `None`.
+/// pytest collects no class `inspect.isabstract` says is abstract, so this is a class that is not
+/// an `abc.ABC`, or a fixture of a module:
+///
+/// ```py
+/// class Base:
+///     @pytest.fixture
+///     @abc.abstractmethod
+///     def db(self) -> Database: ...
+///
+/// class TestSub(Base):
+///     def test_db(self, db): ...  # pytest passes `None`
+/// ```
+pub(super) fn abstract_fixtures<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> Vec<(CollectionNode<'db>, Definition<'db>, Name)> {
+    let mut found = Vec::new();
+    for (node, _) in collecting_nodes(db, test) {
+        let tree = item_tree(db, Item::new(db, node.clone(), test));
+        for (fixture, name) in &tree.abstract_fixtures {
+            found.push((node.clone(), *fixture, name.clone()));
+        }
+    }
+    found
 }
 
 /// what a request of `name` that the fixture `fixture` makes may take at an item of `node` whose
@@ -367,6 +401,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         set_up: FxHashSet::default(),
         stack: Vec::new(),
         fixtures: Vec::new(),
+        abstract_fixtures: Vec::new(),
         open,
     };
     let order = replay.closure(&initial);
@@ -387,6 +422,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     ItemTree {
         test: test_values.into_boxed_slice(),
         fixtures: replay.fixtures.into_boxed_slice(),
+        abstract_fixtures: replay.abstract_fixtures.into_boxed_slice(),
         open: replay.open,
     }
 }
@@ -441,6 +477,7 @@ struct Replay<'a, 'db> {
     /// the names of the fixtures being set up, outermost first
     stack: Vec<Name>,
     fixtures: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
+    abstract_fixtures: Vec<(Definition<'db>, Name)>,
     open: bool,
 }
 
@@ -598,6 +635,12 @@ impl<'db> Replay<'_, 'db> {
             self.open = true;
             return;
         };
+        if let Some(function) = function
+            && definition_abstractness(self.db, self.env, fixture) == Abstractness::Abstract
+            && function.has_trivial_body(self.db)
+        {
+            self.abstract_fixtures.push((fixture, name.clone()));
+        }
         self.stack.push(name.clone());
         for asked in &asked {
             let value = self.request(asked);
