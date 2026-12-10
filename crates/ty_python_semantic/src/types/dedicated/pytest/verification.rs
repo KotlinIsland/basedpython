@@ -306,14 +306,7 @@ impl<'a, 'db> Levels<'a, 'db> {
                     let mut undetermined = None;
                     let mut dynamic = None;
                     for (fixture, _) in found {
-                        // a fixture none of the node's scopes gives is a plugin's, whose order
-                        // among the plugins is not read
-                        let Some(overridden) =
-                            replayed_override(db, self.node, *fixture, self.name)
-                        else {
-                            undetermined.get_or_insert(Unread::Plugins(self.node.module));
-                            continue;
-                        };
+                        let overridden = replayed_override(db, self.node, *fixture, self.name);
                         dynamic = dynamic.or(overridden.dynamic);
                         match overridden.lookup {
                             FixtureLookup::Found(overridden) => {

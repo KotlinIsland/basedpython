@@ -1060,23 +1060,25 @@ fn replayed_lookup<'db>(
 
 /// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
 /// asks for the name itself in the replay of an item (see [`replayed_lookup`]): the fixture it
-/// overrides. `None` where none of the node's scopes gives it, as for [`overridden_fixture`]
+/// overrides. a fixture none of the node's scopes gives is a plugin's, behind which are the
+/// fixtures of the plugins registered before it (see [`fixtures::plugin_fixtures_behind`])
 fn replayed_override<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
     fixture: Definition<'db>,
     name: &Name,
-) -> Option<ReplayedLookup<'db>> {
+) -> ReplayedLookup<'db> {
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
     let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
-        return overridden_fixture(db, node, fixture, name).map(|lookup| ReplayedLookup {
-            lookup,
+        let behind = fixtures::plugin_fixtures_behind(db, node.module, name, fixture);
+        return ReplayedLookup {
+            lookup: plugin_lookup(db, node.module, behind),
             dynamic: None,
-        });
+        };
     };
-    Some(replayed_lookup(db, node, position, Some(fixture), name))
+    replayed_lookup(db, node, position, Some(fixture), name)
 }
 
 /// the position of `scope` among `classes` then `modules`, as [`lookup_in_scopes`] counts them
@@ -1331,7 +1333,20 @@ fn lookup_in_modules<'db>(
         return FixtureLookup::Undetermined(Unread::Plugins(module));
     }
 
-    match fixtures::plugin_fixtures(db, module, name, excluded) {
+    plugin_lookup(
+        db,
+        module,
+        fixtures::plugin_fixtures(db, module, name, excluded),
+    )
+}
+
+/// the lookup `plugins`, the plugin fixtures of `module`'s session, answer
+fn plugin_lookup<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    plugins: fixtures::PluginFixtures<'db>,
+) -> FixtureLookup<'db> {
+    match plugins {
         // several are found where the bindings of a module's `pytest_plugins` it may end with
         // register different plugins, so the parameter receives the value of any one of them
         fixtures::PluginFixtures::Found(fixtures) => FixtureLookup::Found(

@@ -228,9 +228,58 @@ pub(super) fn plugin_fixtures<'db>(
     name: &Name,
     requester: Option<Definition<'db>>,
 ) -> PluginFixtures<'db> {
+    plugin_fixtures_from(db, request_file, name, requester, None)
+}
+
+/// what the plugin fixture `fixture`, of `request_file`'s session, finds when it asks for `name`,
+/// the name pytest found it under: the fixtures of the plugins registered before its own that
+/// provide one, which pytest finds behind it (`_get_active_fixturedef` steps one fixture further
+/// out). the order of the plugins the session registers one after another is known, as a module's
+/// `pytest_plugins` names them:
+///
+/// ```py
+/// pytest_plugins = ["fixtures.first", "fixtures.second"]  # `second`'s `db` asks for `first`'s
+/// ```
+///
+/// where another plugin registered together with `fixture`'s in an order nothing records provides
+/// one, which of them is behind it is not known
+pub(super) fn plugin_fixtures_behind<'db>(
+    db: &'db dyn Db,
+    request_file: ProgramFile<'db>,
+    name: &Name,
+    fixture: Definition<'db>,
+) -> PluginFixtures<'db> {
+    plugin_fixtures_from(db, request_file, name, Some(fixture), Some(fixture))
+}
+
+/// see [`plugin_fixtures`]. with `behind`, the groups of the first session are searched only from
+/// the one after the group that provides `behind` (see [`plugin_fixtures_behind`])
+fn plugin_fixtures_from<'db>(
+    db: &'db dyn Db,
+    request_file: ProgramFile<'db>,
+    name: &Name,
+    requester: Option<Definition<'db>>,
+    behind: Option<Definition<'db>>,
+) -> PluginFixtures<'db> {
     for (index, session) in session_plugins(db, request_file).iter().enumerate() {
+        // whether the groups searched are behind the one providing `behind`
+        let mut passed = behind.is_none() || index != 0;
         for group in session.plugin_groups() {
             let plugins = group.plugins();
+            if !passed {
+                if let Some(behind) = behind {
+                    let provided = fixtures_in_plugin_group(db, name, None, plugins);
+                    if provided.contains_key(&behind) {
+                        // another fixture of the name the group provides may be registered either
+                        // side of it
+                        if provided.len() > 1 {
+                            return PluginFixtures::Undetermined(None);
+                        }
+                        passed = true;
+                    }
+                }
+                continue;
+            }
             // a binding of the name in a plugin registered later shadows the ones before it
             if let Some(plugin) = plugins
                 .iter()
@@ -258,6 +307,10 @@ pub(super) fn plugin_fixtures<'db>(
                 return PluginFixtures::Undetermined(None);
             }
             return PluginFixtures::Found(fixtures);
+        }
+        // a fixture the session does not provide is behind something the checker does not read
+        if !passed {
+            return PluginFixtures::Undetermined(None);
         }
         if session.unreadable().is_some()
             || session.generates(name)

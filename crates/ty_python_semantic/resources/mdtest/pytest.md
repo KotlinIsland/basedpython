@@ -24000,6 +24000,89 @@ def test_it(engine, session, rows, remote) -> None:
     reveal_type(remote)  # revealed: remote@test_it
 ```
 
+### A plugin's fixture asking for its own name is given the one registered before it
+
+pytest registers the plugins a module's `pytest_plugins` names in the order it names them, and a
+fixture asking for its own name is given the fixture of that name behind it, here the one the plugin
+registered before its own provides, and nothing else:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`fixtures/__init__.py`:
+
+```py
+```
+
+`fixtures/first.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+```
+
+`fixtures/second.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db(db: int) -> str:  # ok
+    return str(db)
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["fixtures.first", "fixtures.second"]
+```
+
+`tests/test_db.py`:
+
+```py
+def test_it(db) -> None:
+    reveal_type(db)  # revealed: str
+```
+
 ### A fixture two entry points declare is not known
 
 pytest loads the entry points in the order `importlib.metadata` finds the installed distributions,
