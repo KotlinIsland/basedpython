@@ -4935,7 +4935,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// basedpython: `ty_extensions.LiteralRange[start, stop]`, the exact ints `v` with
     /// `start <= v < stop`. its arguments are values, as `Literal`'s are: an int literal, a
     /// negated one, or `None` for an open end
-    fn infer_range_type_expression(&mut self, subscript: &ast::ExprSubscript) -> Type<'db> {
+    pub(crate) fn infer_range_type_expression(
+        &mut self,
+        subscript: &ast::ExprSubscript,
+    ) -> Type<'db> {
         let arguments_slice = &*subscript.slice;
         let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
             && !tuple.is_anon_named_tuple

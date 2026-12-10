@@ -307,6 +307,25 @@ mod tests {
         );
     }
 
+    /// a range is a type form as a `Literal` is, and a union with one builds a
+    /// `types.UnionType` all the same
+    #[test]
+    fn a_union_with_a_range_is_spelled_out() {
+        let out = lowered(indoc! {"
+            from ty_extensions import LiteralRange
+            R = LiteralRange[0, 3] | None
+            S = LiteralRange[0, 3] | str
+        "});
+        assert!(
+            out.contains("R = Union[LiteralRange[0, 3], None]"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("S = Union[LiteralRange[0, 3], str]"),
+            "got:\n{out}"
+        );
+    }
+
     /// `isinstance` rejects a `typing.Union` and accepts a tuple, so the
     /// classinfo argument gets the other spelling
     #[test]

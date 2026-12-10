@@ -65,6 +65,31 @@ def f(a: LiteralRange[3, 10], b: LiteralRange[None, -1]):
     reveal_type(b)  # revealed: LiteralRange[None, -1]
 ```
 
+### As a value
+
+Written as a value, a range is a type form, as `Literal[1]` is. `isinstance` does not take one:
+
+```py
+from ty_extensions import LiteralRange
+
+reveal_type(LiteralRange[0, 3])  # revealed: <special-form 'LiteralRange[0, 3]'>
+
+def f(x: int):
+    isinstance(x, LiteralRange[0, 3])  # error: [invalid-argument-type]
+```
+
+`|` joins it into a union, which an alias can name:
+
+```py
+from ty_extensions import LiteralRange
+
+R = LiteralRange[0, 3] | None
+reveal_type(R)  # revealed: <types.UnionType special-form 'LiteralRange[0, 3] | None'>
+
+def f(x: R):
+    reveal_type(x)  # revealed: LiteralRange[0, 3] | None
+```
+
 ## Invalid ranges
 
 `LiteralRange` takes exactly two arguments:

@@ -782,6 +782,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         return Ok(Type::unknown());
                     }
                 },
+                // basedpython: a range is a literal type that holds many values, and written as a
+                // value it is the same kind of object `Literal[1]` is: a type form, which
+                // `isinstance` does not take, and which `|` joins into a union
+                SpecialFormType::LiteralRange => {
+                    let ty = self.infer_range_type_expression(subscript);
+                    return Ok(if ty.is_unknown() {
+                        ty
+                    } else {
+                        Type::KnownInstance(KnownInstanceType::Literal(InternedType::new(db, ty)))
+                    });
+                }
                 SpecialFormType::Annotated => {
                     return Ok(self
                         .parse_subscription_of_annotated_special_form(
