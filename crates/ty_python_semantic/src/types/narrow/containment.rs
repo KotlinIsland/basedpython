@@ -1,6 +1,8 @@
 use crate::Db;
 use crate::ProgramEnvironment;
-use crate::types::{ClassBase, IntersectionBuilder, KnownClass, Type, UnionBuilder};
+use crate::types::{
+    ClassBase, IntersectionBuilder, KnownClass, KnownInstanceType, Type, UnionBuilder,
+};
 
 enum ContainmentBehavior<'db> {
     /// Membership compares against the elements yielded by the wrapped type. Callers use
@@ -86,6 +88,9 @@ fn containment_behavior<'db>(
             }
         }
         Type::TypedDict(_) => ContainmentBehavior::ElementsOf(ty),
+        // basedpython: a `range(...)` call's result holds the values iterating it yields, its
+        // `RangeInstance::element_type`
+        Type::KnownInstance(KnownInstanceType::Range(_)) => ContainmentBehavior::ElementsOf(ty),
         Type::NominalInstance(instance) => {
             // Walk the MRO until we find either a visible override or a supported built-in
             // implementation.

@@ -1407,3 +1407,39 @@ def f(x: Range[0, 10], y: Range[0, 5]):
     if x not in (3,):
         reveal_type(x)  # revealed: Range[0, 3] | Range[4, 10]
 ```
+
+### Membership in a `range`
+
+`in range(...)` compares against the values iterating the range yields:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100], b: bool):
+    if x in range(11):
+        reveal_type(x)  # revealed: Range[0, 11]
+    if b in range(2):
+        reveal_type(b)  # revealed: bool
+    if b in range(1, 5):
+        reveal_type(b)  # revealed: Literal[True]
+```
+
+An `int` follows the equality rules, as it does for `x in (1, 2)`: by default, equality narrowing
+does not add the bools that compare equal to 0 and 1:
+
+```py
+def f(n: int):
+    if n in range(11):
+        reveal_type(n)  # revealed: Range[0, 11]
+```
+
+`not in` narrows only by a container whose elements are known one by one, which a range's are not,
+so it rules nothing out:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100]):
+    if x not in range(11):
+        reveal_type(x)  # revealed: Range[0, 100]
+```
