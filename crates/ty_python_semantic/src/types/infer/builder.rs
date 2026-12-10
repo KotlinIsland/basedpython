@@ -1134,6 +1134,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn extend_expression_unchecked(&mut self, inference: &ExpressionInference<'db>) {
         self.extend_expression_without_bindings(inference);
+        self.claim_expression_definitions(inference);
+    }
+
+    /// merges the bindings and declarations made while evaluating an expression, which belong
+    /// to the one region that owns it
+    ///
+    /// basedpython: a statement expression puts a statement inside an expression region, so a
+    /// region can hold declarations written in the scope around it, which the scope runs its
+    /// post-inference checks over and resolves the deferred parts of. a value shared by several
+    /// targets (`a = b = if c: ...`) is merged once for each of them, so only the statement
+    /// that owns it claims them, or the scope would see each one twice
+    fn claim_expression_definitions(&mut self, inference: &ExpressionInference<'db>) {
+        self.declarations.extend(inference.declarations());
+        self.deferred.extend(inference.deferred());
 
         if let Some(extra) = &inference.extra
             && self.region.collects_bindings()
@@ -1170,15 +1184,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// Merges expression results without claiming bindings owned by their enclosing statement.
+    ///
+    /// basedpython: nor the declarations, see [`Self::claim_expression_definitions`]
     fn extend_expression_without_bindings(&mut self, inference: &ExpressionInference<'db>) {
         self.extend_sorted(inference.expressions.iter().as_slice());
-
-        // basedpython: a statement expression puts a statement inside an expression region, so
-        // a region can hold definitions written in the scope around it. A declaration is never
-        // owned by the enclosing statement the way a binding is — the scope runs its
-        // post-inference checks over every declaration it sees, and resolves the deferred parts
-        self.declarations.extend(inference.declarations());
-        self.deferred.extend(inference.deferred());
 
         if let Some(extra) = &inference.extra {
             self.legacy_aliases
@@ -4150,14 +4159,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let shared_value = self.index.expression(value.as_ref());
 
-        if self.region.collects_bindings() {
-            // The statement owns every binding created while evaluating its shared value,
-            // including assignment expressions in lambda defaults.
-            let inference = self.standalone_expression_types(shared_value, TypeContext::default());
-            if let Some(extra) = &inference.extra {
-                self.bindings.extend(extra.bindings.iter().copied());
-            }
-        }
+        // The statement owns every binding created while evaluating its shared value,
+        // including assignment expressions in lambda defaults.
+        //
+        // basedpython: and every declaration a statement expression's suite makes there
+        let inference = self.standalone_expression_types(shared_value, TypeContext::default());
+        self.claim_expression_definitions(inference);
 
         for target in targets {
             self.report_implicit_declaration(target);

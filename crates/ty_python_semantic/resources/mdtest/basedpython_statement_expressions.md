@@ -437,6 +437,42 @@ c.m(True)
 reveal_type(c.x)  # revealed: int
 ```
 
+## a statement expression assigned to several targets may declare a name
+
+Each target of a chained assignment reads the one value, and the names its suite declares are
+declared once, in the scope around it.
+
+```by
+def g() -> int:
+    return 1
+
+a = b = if True:
+    def h() -> int:
+        return 2
+    h
+else:
+    g
+
+reveal_type(a)  # revealed: def h() -> int
+reveal_type(b)  # revealed: def h() -> int
+reveal_type(h)  # revealed: def h() -> int
+```
+
+The same holds when one of the targets unpacks the value.
+
+```by
+c, d = e = match 1:
+    case 1:
+        y: int = 1
+        (y, y)
+    case _:
+        (0, 0)
+
+reveal_type(c)  # revealed: 1
+reveal_type(e)  # revealed: (1, 1)
+reveal_type(y)  # revealed: 1
+```
+
 ## a nested compound statement in tail position supplies the branch's value
 
 ```by
