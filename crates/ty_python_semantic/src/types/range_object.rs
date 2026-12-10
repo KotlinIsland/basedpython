@@ -219,6 +219,11 @@ impl<'db> RangeInstance<'db> {
     /// the type of `len()` of the ranges: the smallest range holding every length, or the length
     /// as a literal when there is one. a length past `2**31 - 1` is no literal, since `len()`
     /// raises for it on some platform, and gives `None`
+    ///
+    /// only a single length is checked against that limit. a literal says the call was carried
+    /// out and gave that value, which ty relies on elsewhere to know an expression cannot raise
+    /// (see `ide_support::folds_to_a_literal`); a range of lengths says only that any value
+    /// `len()` returns lies inside it, which stays true when it raises instead
     pub(crate) fn len_type(self, db: &'db dyn Db) -> Option<Type<'db>> {
         let shape = self.shape(db);
         let ascending = shape.positive.map(|step| {

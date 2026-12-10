@@ -305,13 +305,18 @@ different instances can describe the same `range` object
 `Literal[False]`:
 
 - subtyping: every argument set of the source is contained in the target's
-    matching set, and their non-emptiness agrees or the target's is unknown. an
-    instance is a subtype of `range`, as today
+    matching set. an instance is a subtype of `range`, as today
 - an unknown argument set holds every value: it overlaps every set and is
     contained in no known one
-- disjointness: some pair of matching argument sets is disjoint, or one is
-    known empty and the other known non-empty. otherwise they overlap
+- disjointness: some pair of matching argument sets is disjoint. otherwise they
+    overlap
 - equivalence follows from subtyping both ways
+
+non-emptiness needs no clause of its own in either rule. it is read from the
+argument sets, so every range a source with contained sets stands for is one
+the target stands for, empty or not. an instance known empty and one known
+non-empty share no choice of arguments, and since each argument is chosen
+from its own set, some pair of their argument sets is disjoint
 
 when two range instances meet in a union, they merge into one whose argument
 sets are the joins of theirs. a merged instance describes a superset of each
