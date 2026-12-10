@@ -1,9 +1,12 @@
-//! basedpython: what the editor answers inside a string that names django model fields
+//! basedpython: what the editor answers inside a string that names django model fields, and in
+//! the name of a keyword that does, `place__icontains` in `filter(place__icontains="a")`
 //!
 //! a string is found to name fields the way the checker finds it: the code that reads it is
 //! asked for the strings it reads (see [`django::class_attribute_field_strings`] and
 //! [`django::queryset_call_field_strings`]), and the one under the cursor is read against its
-//! model with the very reading the checker reports from
+//! model with the very reading the checker reports from. a keyword is found among the keywords
+//! the checker reads (see [`django::queryset_call_field_keywords`]), and read as a string of the
+//! same text
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::find_node::covering_node;
@@ -176,9 +179,16 @@ fn target<'db>(
     }
 }
 
-/// the field string whose literal holds `offset`, found by asking the code around the literal
-/// for the strings it reads, and, `with_siblings`, the values of the other strings of the list,
-/// call or dict it is an entry of
+/// what holds a field string: a string literal, or the name of a keyword
+#[derive(Clone, Copy)]
+enum Holder<'a> {
+    Literal(&'a ast::ExprStringLiteral),
+    Keyword(&'a ast::Identifier),
+}
+
+/// the field string whose literal, or keyword name, holds `offset`, found by asking the code
+/// around it for the strings it reads, and, `with_siblings`, the values of the other strings of
+/// the list, call or dict a literal is an entry of
 fn field_string_at<'db>(
     model: &SemanticModel<'db>,
     offset: TextSize,
@@ -186,25 +196,34 @@ fn field_string_at<'db>(
 ) -> Option<(FieldString<'db>, Vec<Box<str>>)> {
     let db = model.db();
     let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
-    // a position outside a string has no need of the tree walk
-    if !parsed
-        .tokens(db)
-        .at_offset(offset)
-        .any(|token| token.kind() == TokenKind::String)
-    {
+    // a position outside a string or a name has no need of the tree walk. a soft keyword, as
+    // `type`, may be a keyword's name
+    if !parsed.tokens(db).at_offset(offset).any(|token| {
+        matches!(token.kind(), TokenKind::String | TokenKind::Identifier)
+            || token.kind().is_soft_keyword()
+    }) {
         return None;
     }
     let covering = covering_node(parsed.syntax().into(), TextRange::empty(offset));
     let ancestors: Vec<AnyNodeRef<'_>> = covering.ancestors().collect();
-    let (index, literal) = ancestors
+    let (index, holder) = ancestors
         .iter()
         .enumerate()
         .find_map(|(index, node)| match node {
-            AnyNodeRef::ExprStringLiteral(literal) => Some((index, *literal)),
+            AnyNodeRef::ExprStringLiteral(literal) => Some((index, Holder::Literal(literal))),
+            AnyNodeRef::Keyword(ast::Keyword {
+                arg: Some(name), ..
+            }) if name.range().contains_inclusive(offset) => Some((index, Holder::Keyword(name))),
             _ => None,
         })?;
-    let only = Some(literal.range());
+    let only = Some(match holder {
+        Holder::Literal(literal) => literal.range(),
+        Holder::Keyword(name) => name.range(),
+    });
     let siblings = || {
+        let Holder::Literal(literal) = holder else {
+            return Vec::new();
+        };
         if !with_siblings {
             return Vec::new();
         }
@@ -230,7 +249,7 @@ fn field_string_at<'db>(
     let find = |strings: Vec<FieldString<'db>>| {
         let string = strings
             .into_iter()
-            .find(|string| string.literal == literal.range())?;
+            .find(|string| Some(string.literal) == only)?;
         Some((string, siblings()))
     };
     let env = model.program_environment();
@@ -251,18 +270,18 @@ fn field_string_at<'db>(
                     let Type::BoundMethod(method) = method else {
                         continue;
                     };
-                    if let Some(string) = find(django::queryset_call_field_strings(
-                        db,
-                        &env,
-                        method,
-                        call,
-                        &expression_type,
-                        only,
-                    )) {
+                    let read = match holder {
+                        Holder::Literal(_) => django::queryset_call_field_strings,
+                        Holder::Keyword(_) => django::queryset_call_field_keywords,
+                    };
+                    if let Some(string) = find(read(db, &env, method, call, &expression_type, only))
+                    {
                         return Some(string);
                     }
                 }
             }
+            // a keyword names fields only as one of a queryset method's
+            _ if matches!(holder, Holder::Keyword(_)) && node.is_statement() => return None,
             AnyNodeRef::StmtAssign(ast::StmtAssign { targets, value, .. }) => {
                 let [ast::Expr::Name(name)] = targets.as_slice() else {
                     return None;

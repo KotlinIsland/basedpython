@@ -833,7 +833,7 @@ def q():
         );
 
         assert_snapshot!(test.rename("spot"), @r#"
-        info[rename]: Rename symbol (found 2 locations)
+        info[rename]: Rename symbol (found 3 locations)
          --> src/blog/queries.by:5:5
           |
         5 |     place = models.CharField(max_length=10)
@@ -841,7 +841,7 @@ def q():
         6 |
         7 | def q():
         8 |     Shelf.objects.update(place=models.F("place"))
-          |                                          -----
+          |                          -----           -----
         "#);
     }
 
@@ -1140,6 +1140,176 @@ class Shelf(models.Model):
           |
         6 |     Shelf.objects.order_by("book__title")
           |                             ----
+        "#);
+    }
+
+    #[test]
+    fn rename_django_field_rewrites_the_keywords_naming_it() {
+        // each keyword a queryset method reads as a field, and each segment of one naming it
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db.models.query_utils import Q
+
+from blog.models import Book
+from shelves.models import Shelf
+
+def q():
+    Shelf.objects.filter(place="a")
+    Shelf.objects.exclude(Q(place__icontains="a") | ~Q(place="b"))
+    Shelf.objects.get_or_create(place="a", defaults={"place": "b"})
+    Shelf.objects.update(place="b")
+    Shelf.objects.create(place="c")
+    Book.objects.filter(shelf__place="a")
+    # `Book` has no field `place`, and `dict` reads no field
+    Book.objects.filter(place="a")
+    dict(place="a")
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def filter(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def exclude(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def get_or_create(self, defaults: Any = None, **kwargs: Any) -> tuple[_M, bool]: ...\n\
+             \x20   def update(self, **kwargs: Any) -> int: ...\n\
+             \x20   def create(self, **kwargs: Any) -> _M: ...",
+        )
+        .site_packages(
+            "django/db/models/query_utils.pyi",
+            "from typing import Any\n\
+             \n\
+             class Q:\n\
+             \x20   def __init__(self, *args: Any, _connector: Any = None, _negated: bool = False, **kwargs: Any) -> None: ...\n\
+             \x20   def __or__(self, other: Q) -> Q: ...\n\
+             \x20   def __invert__(self) -> Q: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 9 locations)
+          --> src/shelves/models.py:7:5
+           |
+         7 |     place = models.CharField(max_length=10)
+           |     ^^^^^
+           |
+          ::: src/blog/queries.by:8:26
+           |
+         8 |     Shelf.objects.filter(place="a")
+           |                          -----
+         9 |     Shelf.objects.exclude(Q(place__icontains="a") | ~Q(place="b"))
+           |                             -----                      -----
+        10 |     Shelf.objects.get_or_create(place="a", defaults={"place": "b"})
+           |                                 -----                 -----
+        11 |     Shelf.objects.update(place="b")
+           |                          -----
+        12 |     Shelf.objects.create(place="c")
+           |                          -----
+        13 |     Book.objects.filter(shelf__place="a")
+           |                                -----
+        "#);
+    }
+
+    #[test]
+    fn rename_django_field_from_a_keyword_naming_it() {
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+from shelves.models import Shelf
+
+def q():
+    Shelf.objects.filter(place="a")
+    Book.objects.filter(shelf__pla<CURSOR>ce="a")
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:7:5
+          |
+        7 |     place = models.CharField(max_length=10)
+          |     ^^^^^
+          |
+         ::: src/blog/queries.by:6:26
+          |
+        6 |     Shelf.objects.filter(place="a")
+          |                          -----
+        7 |     Book.objects.filter(shelf__place="a")
+          |                                -----
+        "#);
+    }
+
+    #[test]
+    fn rename_django_field_rewrites_the_lookup_expressions_naming_it() {
+        // a lookup expression lowers to the keyword of its path, its leading name included
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(author.name == "a")
+    Book.objects.filter(auth<CURSOR>or == None)
+"#,
+        );
+
+        assert_snapshot!(test.rename("writer"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+          --> src/blog/models.py:10:5
+           |
+        10 |     author = models.ForeignKey(Author, on_delete=models.CASCADE)
+           |     ^^^^^^
+           |
+          ::: src/blog/queries.by:5:25
+           |
+         5 |     Book.objects.filter(author.name == "a")
+           |                         ------
+         6 |     Book.objects.filter(author == None)
+           |                         ------
         "#);
     }
 

@@ -29,10 +29,11 @@ use super::{
     property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
 use super::{
-    MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget, added_names,
-    added_names_read, django_queryset_method, is_method_own_keyword, list_or_tuple_elements,
-    manager_queryset_is_plain, prefetch_lookup, queryset_or_manager_lookup_models,
-    resolve_prefetch_related, resolve_select_related, resolve_update_kwarg, resolves_added_name,
+    KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
+    added_names, added_names_read, django_queryset_method, is_method_own_keyword,
+    list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
+    queryset_or_manager_lookup_models, resolve_prefetch_related, resolve_select_related,
+    resolve_update_kwarg, resolves_added_name,
 };
 use crate::Db;
 use crate::place::Place;
@@ -81,8 +82,13 @@ pub(in crate::types) enum FieldSite {
     CrudLookupField,
     /// a positional argument of `order_by()`, `values()`, `only()` and the like
     QuerysetFieldNames,
-    /// a key of a dict unpacked into the keywords of `filter()` and the like
+    /// a keyword of `filter()` and the like, of a `Q` given to one, or a key of a dict unpacked
+    /// into its keywords
     QuerysetLookup,
+    /// a keyword of `create()`
+    QuerysetCreate,
+    /// a keyword of `update()`
+    QuerysetUpdate,
     /// a relation `select_related()` joins
     QuerysetSelectRelated,
     /// a lookup `prefetch_related()` prefetches
@@ -130,6 +136,8 @@ impl FieldSite {
             Self::CrudLookupField => "the field an object's urls look it up by",
             Self::QuerysetFieldNames => "a field the query reads",
             Self::QuerysetLookup => "a lookup of the query",
+            Self::QuerysetCreate => "a field the row is created with",
+            Self::QuerysetUpdate => "a field the update sets",
             Self::QuerysetSelectRelated => "a relation the query joins",
             Self::QuerysetPrefetchRelated => "a relation the query prefetches",
             Self::QuerysetBulkUpdate => "a field the update sets",
@@ -213,13 +221,14 @@ pub(in crate::types) enum FieldReading<'db> {
     DateField { datetime: bool },
 }
 
-/// a string literal that names fields of a model, with what reads it
+/// a string literal that names fields of a model, with what reads it. the name of a keyword
+/// naming them, `place__icontains` in `filter(place__icontains="a")`, is read as one too
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) struct FieldString<'db> {
     pub(in crate::types) site: FieldSite,
     /// the attribute or method the string is given to, as a diagnostic names it
     pub(in crate::types) owner: Name,
-    /// the whole literal, quotes and all
+    /// the whole literal, quotes and all, or the keyword's name
     pub(in crate::types) literal: TextRange,
     /// the string's value
     pub(in crate::types) value: Box<str>,
@@ -1652,6 +1661,64 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
         }
     }
     found
+}
+
+/// the names of the keywords of a call of `bound_method` that name fields, where it calls a
+/// queryset method of django's, read as field strings: `place` in `filter(place="a")`,
+/// `update(place="b")`, `create(place="c")` and `filter(Q(place="d"))`. the checker reads each
+/// keyword with its value in place of these. `expression_type` answers the type of an expression
+/// of the call. with `only`, just the keyword whose name is at that range
+pub(in crate::types) fn queryset_call_field_keywords<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+    call: &ast::ExprCall,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    only: Option<TextRange>,
+) -> Vec<FieldString<'db>> {
+    let Some((method_name, kind)) = django_queryset_method(db, env, bound_method) else {
+        return Vec::new();
+    };
+    let self_instance = bound_method.self_instance(db);
+    let models: SmallVec<[StaticClassLiteral<'db>; 1]> =
+        queryset_or_manager_lookup_models(db, env, self_instance)
+            .into_iter()
+            .collect();
+    if models.is_empty() {
+        return Vec::new();
+    }
+    let names = added_names(db, env, self_instance);
+    let read = added_names_read(kind, method_name.as_str());
+    let is_added = |path: &str| resolves_added_name(db, env, names, read, &models, path);
+    queryset_call_keywords(
+        db,
+        env,
+        method_name.as_str(),
+        kind,
+        &call.arguments,
+        expression_type,
+        &is_added,
+    )
+    .into_iter()
+    .filter(|keyword| only.is_none_or(|only| only == keyword.name.range()))
+    .map(|keyword| {
+        let (site, reading) = match keyword.read {
+            KeywordRead::Lookup => (FieldSite::QuerysetLookup, FieldReading::Lookup),
+            KeywordRead::Create => (FieldSite::QuerysetCreate, FieldReading::ModelParam),
+            KeywordRead::Update => (FieldSite::QuerysetUpdate, FieldReading::ConcreteField),
+        };
+        FieldString {
+            site,
+            owner: method_name.clone(),
+            literal: keyword.name.range(),
+            value: keyword.name.as_str().into(),
+            text_start: Some(keyword.name.start()),
+            models: models.clone(),
+            reading,
+            checked: true,
+        }
+    })
+    .collect()
 }
 
 /// the names of the `F()` expressions among the arguments of a queryset method call, a call of

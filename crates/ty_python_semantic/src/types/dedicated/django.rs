@@ -76,7 +76,7 @@ mod field_strings;
 
 pub(in crate::types) use field_strings::{
     FieldString, class_attribute_field_strings, field_candidates, field_declaration, field_is_null,
-    queryset_call_field_strings,
+    queryset_call_field_keywords, queryset_call_field_strings,
 };
 
 pub(in crate::types) fn is_model(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
@@ -8311,6 +8311,75 @@ pub(in crate::types) fn is_method_own_keyword(method: &str, key: &str) -> bool {
     }
 }
 
+/// how a queryset method reads a keyword naming a field of its model
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum KeywordRead {
+    /// a lookup, as `filter()` reads its keywords and those of the `Q`s it is given
+    Lookup,
+    /// a field the row is created with, which `create()` hands to the model
+    Create,
+    /// a field `update()` sets
+    Update,
+}
+
+/// a keyword of a queryset method call that names a field of the model
+pub(in crate::types) struct FieldKeyword<'a> {
+    pub(in crate::types) keyword: &'a ast::Keyword,
+    pub(in crate::types) name: &'a ast::Identifier,
+    pub(in crate::types) read: KeywordRead,
+}
+
+/// the keywords of a call of django's queryset method `method`, of `kind`, that name fields of
+/// the model, each with how the method reads it: the call's own keywords, a keyword the method
+/// declares itself aside, and those of the `Q`s a lookup method is given (see
+/// [`q_lookup_keywords`]). a lookup or a field the row is created with that `is_added` says the
+/// queryset's chain added is left out, as it resolves before the model's fields do
+pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    method: &str,
+    kind: QuerysetMethodKind,
+    arguments: &'a ast::Arguments,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    is_added: &dyn Fn(&str) -> bool,
+) -> Vec<FieldKeyword<'a>> {
+    let read = match kind {
+        QuerysetMethodKind::Lookup => KeywordRead::Lookup,
+        QuerysetMethodKind::Create => KeywordRead::Create,
+        QuerysetMethodKind::Update => KeywordRead::Update,
+        _ => return Vec::new(),
+    };
+    let named = |keyword: &'a ast::Keyword| Some((keyword, keyword.arg.as_ref()?));
+    let mut found: Vec<FieldKeyword<'a>> = arguments
+        .keywords
+        .iter()
+        .filter_map(named)
+        .filter(|(_, name)| {
+            read == KeywordRead::Update
+                || !(is_method_own_keyword(method, name.as_str()) || is_added(name.as_str()))
+        })
+        .map(|(keyword, name)| FieldKeyword {
+            keyword,
+            name,
+            read,
+        })
+        .collect();
+    if read == KeywordRead::Lookup {
+        found.extend(
+            q_lookup_keywords(db, env, method, arguments, expression_type)
+                .into_iter()
+                .filter_map(named)
+                .filter(|(_, name)| !is_added(name.as_str()))
+                .map(|(keyword, name)| FieldKeyword {
+                    keyword,
+                    name,
+                    read,
+                }),
+        );
+    }
+    found
+}
+
 /// the outcome of resolving one lookup / field-name key against a model
 pub(in crate::types) enum FieldResolution<'db> {
     /// the leading segment names no field of `model`
@@ -9150,7 +9219,7 @@ pub(crate) fn lookup_call_models<'db>(
 /// resolve against the model as the call's own do: `filter(Q(title="x") | ~Q(pages__gt=1))`. the
 /// `Q` is followed through a call of django's `Q` itself, the `Q`s it is given positionally, and
 /// the `&`, `|`, `^` and `~` that combine `Q`s into a `Q`. a `Q` passed by name is not followed
-pub(in crate::types) fn q_lookup_keywords<'a, 'db>(
+fn q_lookup_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     method: &str,

@@ -4724,6 +4724,32 @@ def q():
     }
 
     #[test]
+    fn goto_definition_django_lookup_keyword_path_segment() {
+        // a keyword of `filter()` is a lookup, read as a string of the same text is
+        let test = django_lookup_test(
+            r#"
+from blog.models import Book
+
+def q():
+    return Book.objects.filter(author__na<CURSOR>me__icontains="x")
+"#,
+        );
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:5:40
+          |
+        5 |     return Book.objects.filter(author__name__icontains="x")
+          |                                        ^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/models.py:5:5
+          |
+        5 |     name = models.CharField(max_length=100)
+          |     ----
+        "#);
+    }
+
+    #[test]
     fn goto_definition_django_field_string_unknown_field() {
         let test = django_lookup_test(
             r#"

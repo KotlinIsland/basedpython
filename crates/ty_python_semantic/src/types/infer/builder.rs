@@ -13519,99 +13519,37 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         );
         self.report_django_field_strings(&strings);
 
-        match kind {
-            django::QuerysetMethodKind::Lookup | django::QuerysetMethodKind::Create => {
-                let is_create = kind == django::QuerysetMethodKind::Create;
-                for keyword in &call_expression.arguments.keywords {
-                    let Some(arg) = &keyword.arg else {
-                        continue; // `**kwargs` unpacking — can't check statically
-                    };
-                    let key = arg.as_str();
-                    if django::is_method_own_keyword(method_name.as_str(), key) || is_added(key) {
-                        continue;
-                    }
-                    let resolve = |model| {
-                        if is_create {
-                            django::resolve_create_kwarg(db, env, model, key)
-                        } else {
-                            django::resolve_lookup(db, env, model, key)
-                        }
-                    };
-                    let value_ty = self.expression_type(&keyword.value);
-                    if let Some(failure) = django::lookup_failure(
-                        db,
-                        env,
-                        &models,
-                        resolve,
-                        Some(value_ty),
-                        !is_create,
-                    ) {
-                        report(keyword.range(), key, failure);
-                    }
-                }
-
-                // the keywords of the `Q`s the call's positional arguments build
-                for keyword in django::q_lookup_keywords(
-                    db,
-                    env,
-                    method_name.as_str(),
-                    &call_expression.arguments,
-                    &expression_type,
-                ) {
-                    let Some(arg) = &keyword.arg else {
-                        continue;
-                    };
-                    let key = arg.as_str();
-                    if is_added(key) {
-                        continue;
-                    }
+        // the keywords the call names fields by, its own and those of the `Q`s it is given
+        for field_keyword in django::queryset_call_keywords(
+            db,
+            env,
+            method_name.as_str(),
+            kind,
+            &call_expression.arguments,
+            &expression_type,
+            &is_added,
+        ) {
+            let key = field_keyword.name.as_str();
+            let range = field_keyword.keyword.range();
+            let value_ty = self.try_expression_type(&field_keyword.keyword.value);
+            match field_keyword.read {
+                django::KeywordRead::Lookup => {
                     let resolve = |model| django::resolve_lookup(db, env, model, key);
-                    let value_ty = self.try_expression_type(&keyword.value);
                     if let Some(failure) =
                         django::lookup_failure(db, env, &models, resolve, value_ty, true)
                     {
-                        report(keyword.range(), key, failure);
+                        report(range, key, failure);
                     }
                 }
-
-                // basedpython: the same checks against the lookups the call's
-                // positional arguments spell as expressions
-                if !is_create && self.is_basedpython_file() {
-                    for lookup in django::lookup_expressions(
-                        db,
-                        env,
-                        self.file(),
-                        self.scope(),
-                        &models,
-                        &call_expression.arguments,
-                    ) {
-                        if is_added(&lookup.key) {
-                            continue;
-                        }
-                        let resolve = |model| django::resolve_lookup(db, env, model, &lookup.key);
-                        let value_ty = self.expression_type(lookup.value);
-                        if let Some(failure) =
-                            django::lookup_failure(db, env, &models, resolve, Some(value_ty), true)
-                        {
-                            report(lookup.argument.range(), &lookup.key, failure);
-                        }
+                django::KeywordRead::Create => {
+                    let resolve = |model| django::resolve_create_kwarg(db, env, model, key);
+                    if let Some(failure) =
+                        django::lookup_failure(db, env, &models, resolve, value_ty, false)
+                    {
+                        report(range, key, failure);
                     }
                 }
-            }
-            // the strings of these are read with the others above
-            django::QuerysetMethodKind::FieldNames
-            | django::QuerysetMethodKind::SelectRelated
-            | django::QuerysetMethodKind::PrefetchRelated
-            | django::QuerysetMethodKind::BulkUpdate
-            | django::QuerysetMethodKind::BulkCreate
-            | django::QuerysetMethodKind::InBulk
-            | django::QuerysetMethodKind::Dates => {}
-            django::QuerysetMethodKind::Update => {
-                for keyword in &call_expression.arguments.keywords {
-                    let Some(arg) = &keyword.arg else {
-                        continue; // `**kwargs` unpacking — can't check statically
-                    };
-                    let key = arg.as_str();
+                django::KeywordRead::Update => {
                     let not_concrete = models.iter().find_map(|model| {
                         match django::resolve_update_kwarg(db, env, *model, key) {
                             django::UpdateTarget::NotConcrete { model, segment } => {
@@ -13621,9 +13559,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         }
                     });
                     if let Some((model, segment)) = not_concrete {
-                        if let Some(builder) = self
-                            .context
-                            .report_lint(&INVALID_FIELD_LOOKUP, keyword.range())
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_FIELD_LOOKUP, range)
                         {
                             builder.into_diagnostic(format_args!(
                                 "`{segment}` of model `{model}` is not a concrete field, \
@@ -13638,14 +13575,50 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             django::FieldResolution::Resolved { operand: None }
                         }
                     };
-                    let value_ty = self.expression_type(&keyword.value);
                     if let Some(failure) =
-                        django::lookup_failure(db, env, &models, resolve, Some(value_ty), false)
+                        django::lookup_failure(db, env, &models, resolve, value_ty, false)
                     {
-                        report(keyword.range(), key, failure);
+                        report(range, key, failure);
                     }
                 }
             }
+        }
+
+        match kind {
+            // basedpython: the lookup checks against the lookups the call's positional
+            // arguments spell as expressions
+            django::QuerysetMethodKind::Lookup if self.is_basedpython_file() => {
+                for lookup in django::lookup_expressions(
+                    db,
+                    env,
+                    self.file(),
+                    self.scope(),
+                    &models,
+                    &call_expression.arguments,
+                ) {
+                    if is_added(&lookup.key) {
+                        continue;
+                    }
+                    let resolve = |model| django::resolve_lookup(db, env, model, &lookup.key);
+                    let value_ty = self.expression_type(lookup.value);
+                    if let Some(failure) =
+                        django::lookup_failure(db, env, &models, resolve, Some(value_ty), true)
+                    {
+                        report(lookup.argument.range(), &lookup.key, failure);
+                    }
+                }
+            }
+            // the strings and keywords of these are read with the others above
+            django::QuerysetMethodKind::Lookup
+            | django::QuerysetMethodKind::Create
+            | django::QuerysetMethodKind::Update
+            | django::QuerysetMethodKind::FieldNames
+            | django::QuerysetMethodKind::SelectRelated
+            | django::QuerysetMethodKind::PrefetchRelated
+            | django::QuerysetMethodKind::BulkUpdate
+            | django::QuerysetMethodKind::BulkCreate
+            | django::QuerysetMethodKind::InBulk
+            | django::QuerysetMethodKind::Dates => {}
             django::QuerysetMethodKind::Annotate => {
                 // `QuerySet._annotate` refuses a name of the model's fields only while the
                 // rows are the model's: after `values()` it refuses the names selected

@@ -10,7 +10,9 @@
 //! * Members can be visible outside the module, even when assigned inside a function.
 //! * Parameters can also have cross-file references through keyword argument labels.
 
-use crate::goto::{ClassCallName, Definitions, GotoTarget};
+use crate::goto::{
+    ClassCallName, Definitions, GotoTarget, django_lookup_definitions, find_goto_target,
+};
 use crate::{Db, ReferenceKind, ReferenceTarget};
 use memchr::memmem::Finder;
 use rayon::prelude::*;
@@ -230,7 +232,9 @@ pub(crate) fn references_to_each(
 }
 
 /// basedpython: where the field the django field string at `offset` names is declared, as the
-/// file and offset of the declaration's name, with the segment of the string `offset` is in
+/// file and offset of the declaration's name, with the segment of the string `offset` is in. a
+/// keyword's name naming fields, and the leading name of a basedpython lookup expression, are
+/// read as one too
 ///
 /// a search started in the string is the one started at the declaration, which the string takes
 /// part in. a segment that spans a relation from the model it points at is spelled by the
@@ -241,15 +245,26 @@ pub(crate) fn django_field_string_declaration<'db>(
     offset: TextSize,
 ) -> Option<(TextRange, ProgramFile<'db>, TextSize)> {
     let db = model.db();
-    let field = django_field_string_at(model, offset)?;
-    if field.targets.iter().any(|target| target.reverse) {
-        return None;
-    }
-    let mut definitions = field
-        .targets
-        .iter()
-        .flat_map(|target| &target.definitions)
-        .map(ResolvedDefinition::definition);
+    let (range, definitions) = if let Some(field) = django_field_string_at(model, offset) {
+        if field.targets.iter().any(|target| target.reverse) {
+            return None;
+        }
+        let definitions: Vec<_> = field
+            .targets
+            .into_iter()
+            .flat_map(|target| target.definitions)
+            .collect();
+        (field.range, definitions)
+    } else {
+        if !model.file().source_type(db).is_basedpython() {
+            return None;
+        }
+        let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
+        let goto_target = find_goto_target(model, &parsed, offset)?;
+        let definitions = django_lookup_definitions(model, &parsed, &goto_target)?;
+        (goto_target.range(), definitions.iter().cloned().collect())
+    };
+    let mut definitions = definitions.iter().map(ResolvedDefinition::definition);
     let declaration = definitions.next()??;
     if definitions.any(|definition| definition != Some(declaration)) {
         return None;
@@ -257,7 +272,7 @@ pub(crate) fn django_field_string_declaration<'db>(
     let file = ProgramFile::new(db, declaration.file(db), model.program_file().program(db));
     let module = parsed_module(db, file.python_file(db)).load(db);
     Some((
-        field.range,
+        range,
         file,
         declaration.focus_range(db, &module).range().start(),
     ))
@@ -947,6 +962,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
             AnyNodeRef::Keyword(keyword) => {
                 if let Some(arg) = &keyword.arg {
                     self.check_reference_identifier(arg);
+                    self.check_django_field_text(arg.as_str(), arg.start());
                 }
             }
             AnyNodeRef::StmtGlobal(global_stmt) => {
@@ -1129,12 +1145,15 @@ impl<'a> LocalReferencesFinder<'a> {
         // A search starting from an explicit fixture-name literal has no Python definitions.
         let ordinary_match = !fixture_match
             && self.search.target_definitions.iter().next().is_some()
-            && goto_target
+            && (goto_target
                 .definitions(self.model, self.search.import_alias_resolution)
                 .and_then(|definitions| {
                     definitions.goto_declaration(self.model, &goto_target, ClassCallName::Class)
                 })
-                .is_some_and(|definitions| self.search.target_definitions.intersects(&definitions));
+                .is_some_and(|definitions| {
+                    self.search.target_definitions.intersects(&definitions)
+                })
+                || self.is_django_lookup_root_of_target(&goto_target));
 
         if !fixture_match && !ordinary_match {
             return;
@@ -1252,6 +1271,18 @@ impl<'a> LocalReferencesFinder<'a> {
         }
     }
 
+    /// whether `goto_target` is the leading name of a basedpython django lookup expression that
+    /// names the target, `place` in `filter(place == "a")`, which nothing in its scope binds
+    fn is_django_lookup_root_of_target(&self, goto_target: &GotoTarget<'_>) -> bool {
+        let db = self.model.db();
+        if !self.model.file().source_type(db).is_basedpython() {
+            return false;
+        }
+        let parsed = parsed_module(db, self.model.program_file().python_file(db)).load(db);
+        django_lookup_definitions(self.model, &parsed, goto_target)
+            .is_some_and(|definitions| self.search.target_definitions.intersects(&definitions))
+    }
+
     /// Checks a string literal that may name the target as a field of a django model, or as a
     /// segment of a path of fields, e.g. `"title"` in `order_by("-title")` or in
     /// `filter(**{"book__title": ...})`. Each occurrence of the name is resolved as the
@@ -1261,14 +1292,21 @@ impl<'a> LocalReferencesFinder<'a> {
         let [part] = string_expr.value.as_slice() else {
             return;
         };
-        let target = self.search.target_text.as_str();
         let value = part.value.as_ref();
-        if target.is_empty() || !value.contains(target) {
-            return;
-        }
         let content = ast::StringLikePart::String(part).content_range();
         // the offsets of the value are the source's only where nothing in it is escaped
         if content.len().to_usize() != value.len() {
+            return;
+        }
+        self.check_django_field_text(value, content.start());
+    }
+
+    /// Checks `value`, the text of a string literal or of a keyword's name written from `start`,
+    /// that may name the target as a field of a django model, as
+    /// [`Self::check_django_field_string`] does: `place` in `filter(place__icontains="a")`
+    fn check_django_field_text(&mut self, value: &str, start: TextSize) {
+        let target = self.search.target_text.as_str();
+        if target.is_empty() || !value.contains(target) {
             return;
         }
         let Ok(target_len) = TextSize::try_from(target.len()) else {
@@ -1278,7 +1316,7 @@ impl<'a> LocalReferencesFinder<'a> {
             let Ok(index) = TextSize::try_from(index) else {
                 continue;
             };
-            let occurrence = TextRange::at(content.start() + index, target_len);
+            let occurrence = TextRange::at(start + index, target_len);
             let Some(field) = django_field_string_at(self.model, occurrence.start()) else {
                 continue;
             };
