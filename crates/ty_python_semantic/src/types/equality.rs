@@ -21,6 +21,7 @@ use super::{
     cyclic::ActiveRecursionDetector,
     enums::{enum_member_literals, enum_metadata},
     infer::RichCompareOperator,
+    int_range::IntInterval,
     literal::{LiteralComparisonKind, WideLiteralComparison},
 };
 
@@ -160,6 +161,13 @@ pub(super) fn equality_exclusion_constraint<'db>(
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
     let ty = ty.resolve_type_alias(db);
+    // basedpython: excluding everything equal to a literal of many values, such as a range,
+    // would rule out values the comparison only failed to match for one of them
+    if let Type::LiteralValue(literal) = ty
+        && !literal.kind().holds_one_value()
+    {
+        return None;
+    }
     builtin_literal_constraint(db, env, ty, ty, ComparisonOperator::Equality, false).or_else(|| {
         let mut evaluator = ComparisonEvaluator::new(db, env, soundness_policy);
         all_values_compare_equal(&mut evaluator, ty, ComparisonOperator::Equality)
@@ -972,6 +980,7 @@ fn is_builtin_literal_type(db: &dyn Db, ty: Type) -> bool {
         Type::LiteralValue(literal) => matches!(
             literal.kind(),
             LiteralValueTypeKind::Int(_)
+                | LiteralValueTypeKind::IntRange(_)
                 | LiteralValueTypeKind::Bool(_)
                 | LiteralValueTypeKind::String(_)
                 | LiteralValueTypeKind::Bytes(_)
@@ -1017,6 +1026,12 @@ fn builtin_literal_constraint<'db>(
         builtin_literals_equal_to(db, env, Type::LiteralValue(right), right.kind())?;
 
     if !condition_expects_equality {
+        // basedpython: the branch where an equality is false rules out the values equal to the
+        // right side only when it is one value. `x != y` with `y: Range[0, 10]` holds for `x = 3`
+        // when `y` was 5
+        if !right.kind().holds_one_value() {
+            return None;
+        }
         let equal_to_right = add_equal_enum_literals(
             db,
             env,
@@ -1063,9 +1078,17 @@ fn builtin_literals_equal_to<'db>(
         LiteralValueTypeKind::LiteralString
         | LiteralValueTypeKind::Enum(_)
         | LiteralValueTypeKind::Template(_) => return None,
-        // basedpython: a range holds many values, and the branch where an equality with one is
-        // false may still hold any of them, so it gives no exclusion set
-        LiteralValueTypeKind::IntRange(_) => return None,
+        // basedpython: a range equals its own values and the bools whose value it holds
+        LiteralValueTypeKind::IntRange(range) => {
+            let interval = range.interval(db);
+            let mut builder = UnionBuilder::new(db, env).add(literal_type);
+            for value in [false, true] {
+                if interval.contains_value(i64::from(value)) {
+                    builder = builder.add(Type::bool_literal(value));
+                }
+            }
+            builder
+        }
         // basedpython float/complex literals: equality spans int/float/complex
         // (`1 == 1.0 == 1+0j`), so an exact exclusion set cannot be enumerated
         LiteralValueTypeKind::Float(_) | LiteralValueTypeKind::Complex(_) => return None,
@@ -1701,7 +1724,13 @@ fn compare_literal_to_other<'db>(
 
     let literal_constraint = || {
         if !condition_expects_equality {
-            ComparisonResult::CanNarrow(literal_type.negate(db, &env))
+            // basedpython: only a literal of one value can be ruled out when the equality is
+            // false; a range on the other side may have been any of its values
+            if literal.holds_one_value() {
+                ComparisonResult::CanNarrow(literal_type.negate(db, &env))
+            } else {
+                ComparisonResult::Ambiguous
+            }
         } else if matches!(literal, LiteralValueTypeKind::Enum(_))
             && literal_semantics != KnownComparisonSemantics::Object
         {
@@ -2248,6 +2277,36 @@ fn known_literal_equality<'db>(
         | (LiteralValueTypeKind::Bool(right), LiteralValueTypeKind::Int(left)) => {
             Some(left.as_i64() == i64::from(right))
         }
+        // basedpython: a range against an int, a bool or a range compares by the values they
+        // share: equal when both are one shared value, which a range never is, and unequal when
+        // they share none
+        (
+            LiteralValueTypeKind::IntRange(_),
+            LiteralValueTypeKind::Int(_)
+            | LiteralValueTypeKind::Bool(_)
+            | LiteralValueTypeKind::IntRange(_),
+        )
+        | (
+            LiteralValueTypeKind::Int(_) | LiteralValueTypeKind::Bool(_),
+            LiteralValueTypeKind::IntRange(_),
+        ) => {
+            let left = IntInterval::of_operand_kind(db, left)?;
+            let right = IntInterval::of_operand_kind(db, right)?;
+            match left.intersection(right) {
+                None => Some(false),
+                Some(_) if left.is_single() && left == right => Some(true),
+                Some(_) => None,
+            }
+        }
+        // basedpython: `1.0 == 1`, so a float or complex literal may equal a range's value
+        (
+            LiteralValueTypeKind::IntRange(_),
+            LiteralValueTypeKind::Float(_) | LiteralValueTypeKind::Complex(_),
+        )
+        | (
+            LiteralValueTypeKind::Float(_) | LiteralValueTypeKind::Complex(_),
+            LiteralValueTypeKind::IntRange(_),
+        ) => None,
         (LiteralValueTypeKind::String(left), LiteralValueTypeKind::String(right)) => {
             Some(left.value(db) == right.value(db))
         }

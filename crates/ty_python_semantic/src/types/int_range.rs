@@ -72,7 +72,12 @@ impl IntInterval {
 
     /// the interval a literal holds, when it is an int literal or a range
     pub(crate) fn of_literal(db: &dyn Db, literal: LiteralValueType<'_>) -> Option<Self> {
-        match literal.kind() {
+        Self::of_literal_kind(db, literal.kind())
+    }
+
+    /// as [`Self::of_literal`], for a literal's kind
+    pub(crate) fn of_literal_kind(db: &dyn Db, literal: LiteralValueTypeKind<'_>) -> Option<Self> {
+        match literal {
             LiteralValueTypeKind::Int(value) => Some(Self::single(value.as_i64())),
             LiteralValueTypeKind::IntRange(range) => Some(range.interval(db)),
             LiteralValueTypeKind::Bool(_)
@@ -251,9 +256,14 @@ impl IntInterval {
     /// the values an arithmetic operand stands for: an int literal, a bool literal as its value
     /// (as the int literal folds take it), or a range
     pub(crate) fn of_operand(db: &dyn Db, literal: LiteralValueType<'_>) -> Option<Self> {
-        match literal.kind() {
+        Self::of_operand_kind(db, literal.kind())
+    }
+
+    /// as [`Self::of_operand`], for a literal's kind
+    pub(crate) fn of_operand_kind(db: &dyn Db, literal: LiteralValueTypeKind<'_>) -> Option<Self> {
+        match literal {
             LiteralValueTypeKind::Bool(value) => Some(Self::single(i64::from(value))),
-            _ => Self::of_literal(db, literal),
+            _ => Self::of_literal_kind(db, literal),
         }
     }
 

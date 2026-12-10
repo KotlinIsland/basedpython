@@ -1348,3 +1348,62 @@ def f(args: tuple[int, int]):
     for i in range(10, **{}):
         reveal_type(i)  # revealed: int
 ```
+
+## Narrowing
+
+### Equality
+
+`==` and `!=` against an int literal narrow a range:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 10]):
+    if x == 3:
+        reveal_type(x)  # revealed: Literal[3]
+    else:
+        reveal_type(x)  # revealed: Range[0, 3] | Range[4, 10]
+    if x != 3:
+        reveal_type(x)  # revealed: Range[0, 3] | Range[4, 10]
+    else:
+        reveal_type(x)  # revealed: Literal[3]
+```
+
+Against a range, the true branch of `==` keeps the shared values. The false branch rules nothing
+out: `x` may still be 3, when `y` was 5:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100], y: Range[0, 10], n: int):
+    if x == y:
+        reveal_type(x)  # revealed: Range[0, 10]
+    else:
+        reveal_type(x)  # revealed: Range[0, 100]
+    if x != y:
+        reveal_type(x)  # revealed: Range[0, 100]
+    if n != y:
+        reveal_type(n)  # revealed: int
+```
+
+A range equals the bools whose value it holds:
+
+```py
+from ty_extensions import Range
+
+def f(x: bool, y: Range[1, 10]):
+    if x == y:
+        reveal_type(x)  # revealed: Literal[True]
+```
+
+`not in` rules out only what equals one value:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 10], y: Range[0, 5]):
+    if x not in (y,):
+        reveal_type(x)  # revealed: Range[0, 10]
+    if x not in (3,):
+        reveal_type(x)  # revealed: Range[0, 3] | Range[4, 10]
+```
