@@ -5622,7 +5622,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 .exception_context_stack_manager
                 .has_active_exception_handler(self))
         .then(|| self.flow_snapshot());
-        let mut reachability_constraints = SmallVec::<[ScopedReachabilityConstraintId; 1]>::new();
+        // the gate this operand is reached under. named expressions can introduce new bindings
+        // that still need the earlier gates, so it is then the conjunction of every gate before
+        let mut gate: Option<ScopedReachabilityConstraintId> = None;
         let mut last_condition_flow_snapshots = None;
         let read_as_type = self.source_type.is_basedpython().then(|| {
             let predicate = self.add_predicate(PredicateOrLiteral::Predicate(Predicate {
@@ -5637,9 +5639,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         });
 
         for (index, value) in values.iter().enumerate() {
-            for id in &reachability_constraints {
+            if let Some(gate) = gate {
                 self.current_use_def_map_mut()
-                    .record_reachability_constraint(*id); // TODO: nicer API
+                    .record_reachability_constraint(gate);
             }
 
             let in_type_checking_block = self.in_type_checking_block;
@@ -5685,12 +5687,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     snapshots.push(self.flow_restore(continuation));
                 }
                 self.record_narrowing_constraint_id_for_places(predicate_id, &possibly_narrowed);
-                // The continuation carries the conditions that led to this operand. Named
-                // expressions can introduce new bindings that still need the earlier gates.
-                if !has_named_expression {
-                    reachability_constraints.clear();
-                }
-                reachability_constraints.push(reachability_constraint);
+                // The continuation carries the conditions that led to this operand
+                gate = Some(match gate {
+                    Some(previous) if has_named_expression => self
+                        .current_reachability_constraints_mut()
+                        .add_and_constraint(previous, reachability_constraint),
+                    _ => reachability_constraint,
+                });
             } else {
                 last_condition_flow_snapshots = self.take_condition_flow_snapshots(value);
             }
