@@ -120,9 +120,15 @@ fn legacy_type_alias_definition<'db>(
         }
         _ => return None,
     };
-    if !matches!(
-        value,
-        ast::Expr::Name(_)
+    // basedpython: a type is spelled by more forms than python's, `1`, `(int, str)` and `A or B`
+    // among them, so a declared alias reads whatever it is given as one. an implicit alias of
+    // such a form is a value, as `Z = 1 or 2` is
+    let declares_basedpython_alias =
+        annotation.is_some() && definition.file(db).source_type(db).is_basedpython();
+    if !declares_basedpython_alias
+        && !matches!(
+            value,
+            ast::Expr::Name(_)
             | ast::Expr::Attribute(_)
             | ast::Expr::Subscript(_)
             | ast::Expr::BinOp(_)
@@ -132,7 +138,8 @@ fn legacy_type_alias_definition<'db>(
                 op: ast::UnaryOp::Optional,
                 ..
             })
-    ) {
+        )
+    {
         return None;
     }
     if let Some(annotation) = annotation {

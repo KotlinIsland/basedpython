@@ -1225,4 +1225,52 @@ AliasIs: TypeAlias = RecursiveIs
 AliasGuard: TypeAlias = RecursiveGuard
 ```
 
+## basedpython type spellings
+
+in a `.by` file a declared alias reads its right-hand side as a type, whatever form spells it
+
+```by
+from typing import TypeAlias
+
+class A: ...
+class B: ...
+
+Either: TypeAlias = 1 or A
+Both: TypeAlias = A and B
+One: TypeAlias = 1
+Negative: TypeAlias = -1
+Pair: TypeAlias = (int, str)
+Converter: TypeAlias = (int) -> str
+
+def f(either: Either, both: Both, one: One, negative: Negative, pair: Pair, converter: Converter):
+    reveal_type(either)  # revealed: 1 | A
+    reveal_type(both)  # revealed: A & B
+    reveal_type(one)  # revealed: 1
+    reveal_type(negative)  # revealed: -1
+    reveal_type(pair)  # revealed: (int, str)
+    reveal_type(converter)  # revealed: (int, /) -> str
+```
+
+a right-hand side that spells no type is reported at the alias, and not again where it is used
+
+```by
+from typing import TypeAlias
+
+def make() -> int:
+    return 1
+
+Made: TypeAlias = make()  # error: [invalid-type-form] "Function calls are not allowed in type alias definitions"
+
+def g(made: Made):
+    reveal_type(made)  # revealed: Unknown
+```
+
+without the declaration, the same form is a value
+
+```by
+Value = 1 or 2
+
+def h(value: Value): ...  # error: [invalid-type-form] "Variable of type `1` is not allowed in a parameter annotation"
+```
+
 [type expression]: https://typing.python.org/en/latest/spec/annotations.html#type-and-annotation-expressions
