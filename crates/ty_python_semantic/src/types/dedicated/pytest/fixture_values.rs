@@ -30,16 +30,17 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::semantic_index;
 
 use super::chains::may_ask_for;
-use super::closure::fixture_closure;
+use super::closure::{fixture_closure, home_fixture_closure};
 use super::fixtures::fixture_declaration;
 use super::nodes::{
-    NodeTests, fixture_may_be_used, fixture_nodes, may_be_skipped, module_collection, test_nodes,
+    CollectionNode, NodeTests, fixture_may_be_used, fixture_nodes, home_node, may_be_skipped,
+    module_collection, test_nodes,
 };
-use super::values::{ParamsDeclaration, direct_values, params_declaration};
+use super::values::{ParamsDeclaration, direct_values, home_direct_values, params_declaration};
 use super::{
-    FixtureLookup, FixtureResolution, UnknownFixture, literal_requests, lookup_fixture,
-    marks_may_be_unread, may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names,
-    passed_type, resolution_of, values,
+    FixtureLookup, FixtureResolution, UnknownFixture, literal_requests, marks_may_be_unread,
+    may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names, passed_type,
+    resolution_of, values,
 };
 use super::{RoleReading, collected_role};
 use crate::Db;
@@ -97,10 +98,7 @@ fn getfixturevalue_request<'db>(
         return None;
     }
     let getfixturevalue = literal_requests::getfixturevalue_definition(db, env)?;
-    let roles = match reading {
-        Reading::Type => RoleReading::Home,
-        Reading::TypeAndFailure => RoleReading::Collected,
-    };
+    let roles = reading.roles();
     let called =
         literal_requests::getfixturevalue_call(db, scope, call, callee, getfixturevalue, roles)?;
     let function = called.requester?;
@@ -113,7 +111,7 @@ fn getfixturevalue_request<'db>(
         _ => literal.range(),
     };
     let value = named_value(db, env, function, &name, reading, || {
-        lookup_fixture(db, function, &name).clone()
+        roles.lookup(db, function, &name).clone()
     });
     let unknown = value
         .failure
@@ -165,6 +163,17 @@ pub(super) enum Reading {
     TypeAndFailure,
 }
 
+impl Reading {
+    /// how the role of a function is read: at its home for its body's type, and under every node
+    /// that may collect it where its failure is reported
+    fn roles(self) -> RoleReading {
+        match self {
+            Reading::Type => RoleReading::Home,
+            Reading::TypeAndFailure => RoleReading::Collected,
+        }
+    }
+}
+
 /// what a request of `name` by `function` gives, as `getfixturevalue` makes it
 pub(super) struct NamedValue<'db> {
     /// the type of what it gives, `None` where the checker cannot tell
@@ -176,6 +185,9 @@ pub(super) struct NamedValue<'db> {
 
 /// what a request of `name`, made by `function` as `getfixturevalue` makes it, gives: the values of
 /// a `parametrize` mark that passes a test the name directly, and otherwise what `lookup` finds
+///
+/// a [`Reading::Type`] reads the marks, the fixtures and pytest's request order at the function's
+/// home, where it is written, as its body is typed with what this gives
 pub(super) fn named_value<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -188,9 +200,13 @@ pub(super) fn named_value<'db>(
         ty: None,
         failure: None,
     };
-    let is_test = collected_role(db, function) == Some(FunctionFrameworkRole::PytestTest);
+    let is_test = reading.roles().role(db, function) == Some(FunctionFrameworkRole::PytestTest);
     if is_test {
-        match direct_values(db, function.definition(db), name) {
+        let direct = match reading {
+            Reading::Type => home_direct_values(db, function.definition(db), name),
+            Reading::TypeAndFailure => direct_values(db, function.definition(db), name),
+        };
+        match direct {
             Some(values::DirectValues::Read(values)) => {
                 return NamedValue {
                     ty: passed_type(db, env, values.iter().map(|value| value.ty)),
@@ -228,10 +244,10 @@ pub(super) fn named_value<'db>(
             .unwrap_or(ParamsDeclaration::None);
         if params != ParamsDeclaration::None {
             // the names a test may ask for before it runs, `None` where they are not bounded
-            let closure = if is_test {
-                fixture_closure(db, function)
-            } else {
-                None
+            let closure = match (is_test, reading) {
+                (false, _) => None,
+                (true, Reading::Type) => home_fixture_closure(db, function),
+                (true, Reading::TypeAndFailure) => fixture_closure(db, function),
             };
             match closure {
                 Some(closure) if closure.contains(name) => {}
@@ -250,11 +266,17 @@ pub(super) fn named_value<'db>(
         // in a cycle, which pytest refuses, and whose value the checker does not follow
         if !is_test {
             let definition = function.definition(db);
-            let cyclic = fixture_nodes(db, definition).iter().any(|(node, _)| {
+            let asks_back = |node: &CollectionNode<'db>| {
                 found
                     .iter()
                     .any(|(fixture, _)| may_ask_for(db, node, *fixture, definition))
-            });
+            };
+            let cyclic = match reading {
+                Reading::Type => asks_back(&home_node(db, definition)),
+                Reading::TypeAndFailure => fixture_nodes(db, definition)
+                    .iter()
+                    .any(|(node, _)| asks_back(node)),
+            };
             if cyclic {
                 return undetermined;
             }

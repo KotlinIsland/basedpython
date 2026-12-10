@@ -1388,9 +1388,17 @@ const MAKEMODULE_HOOK: &str = "pytest_pycollect_makemodule";
 /// (see [`super::plugins::ItemHooks`]), or a `-p no:python`, which has pytest collect no module at
 /// all. what of these is not read may
 pub(super) fn collection_may_be_replaced<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
-    if collection_hooks_may_affect(db, module) {
-        return true;
-    }
+    collection_hooks_may_affect(db, module) || home_collection_may_be_replaced(db, module)
+}
+
+/// [`collection_may_be_replaced`] as a body of `module` asks it, read off the module's home alone:
+/// the conftests above it and the session's plugins. the collection hooks the session's every
+/// conftest and plugin may implement (see [`collection_hooks_may_affect`]) are left out: skipping,
+/// deselecting or reordering items leaves every item that runs as pytest made it
+pub(super) fn home_collection_may_be_replaced<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+) -> bool {
     if module_hook_scopes(db, module)
         .iter()
         .any(|scope| implements_hook(db, *scope, MAKEMODULE_HOOK))
@@ -4482,7 +4490,7 @@ fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Defini
 }
 
 /// the node the test `test` declares is collected under where it is declared
-fn home_node<'db>(db: &'db dyn Db, test: Definition<'db>) -> CollectionNode<'db> {
+pub(super) fn home_node<'db>(db: &'db dyn Db, test: Definition<'db>) -> CollectionNode<'db> {
     let classes: Box<[Definition<'db>]> = enclosing_classes(db, test).collect();
     CollectionNode {
         module: test.program_file(db),

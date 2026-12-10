@@ -6,19 +6,22 @@
 //! def test_pair(x, y): ...  # `x` is `Literal[1] | float`, `y` is `Literal["a"] | None`
 //! ```
 //!
-//! a type is given only where every run of pytest, whichever modules it collects, passes a value
-//! of it, as far as what is read below says; anywhere else the parameter is left as it was
+//! a test's body is typed with what its marks pass it where it is written, its home: its module
+//! and the classes it is defined in, with what may change the marks read off that home alone (see
+//! [`home_direct_values`]). the check pass reads every node a run may collect the test under, and
+//! checks what each passes against the parameter. either gives a type only where every value is
+//! read, as far as what is read below says; anywhere else the parameter is left as it was
 //!
 //! pytest's own `pytest_generate_tests` hands each `parametrize` mark of a test to
 //! `Metafunc.parametrize`, which gives every name the mark passes directly a fixture of its own,
 //! found before any other fixture of the name. a name takes the values a mark passes it only where
 //! every one of them is read:
 //!
-//! - the test is read under every node a run may collect it under: those of a run with no path
-//!   given, and those of every module of the project a run may name, which pytest collects whatever
-//!   its name and wherever it is, that may hold the test: one that imports its module, maybe
-//!   through others (see [`super::project_index`]). a name some of those nodes parametrize and
-//!   others leave to a fixture is not typed
+//! - for the check pass, the test is read under every node a run may collect it under: those of a
+//!   run with no path given, and those of every module of the project a run may name, which pytest
+//!   collects whatever its name and wherever it is, that may hold the test: one that imports its
+//!   module, maybe through others (see [`super::project_index`]). a name some of those nodes
+//!   parametrize and others leave to a fixture is not read
 //! - the mark is read off the test, its classes or the module the test is collected from (see
 //!   [`Reader::each_mark`]), as one mark: an expression that may hold one of several marks may
 //!   pass the name or not
@@ -46,18 +49,16 @@
 //! is passed either
 //!
 //! `request.param` in a fixture holds what pytest passes the fixture's name indirectly: the values of
-//! the fixture's own `params`, and those of each `parametrize` mark of a test that may use the
-//! fixture and passes one of the names the fixture is registered under indirectly. it is typed
-//! where the tests of every module of the project that may pass one of those names, or that imports
-//! such a module, are read as above (see [`super::project_index`]), no `pytest_generate_tests` hook
-//! may parametrize them, and no nearer fixture of the name may hand the fixture its parameter by
-//! asking for the one it overrides, through a parameter or `request.getfixturevalue`
+//! the `params` of the nearest fixture of its name's chain that declares them, and those of each
+//! `parametrize` mark of a test that may use the fixture and passes one of the names the fixture is
+//! registered under indirectly. the fixture's body is typed with the `params` of the chain at its
+//! home (see [`home_request_params`]). the check pass reads whether pytest passes the fixture a
+//! parameter at all where the tests of every module of the project that may pass one of those
+//! names, or that imports such a module, are read as above (see [`request_params`])
 //!
 //! the marks and values are read without inferring a test's signature or body, but reading the
 //! modules that may collect a test infers what they bind, a star import of the fixture's module
-//! among them, which may infer a fixture whose type is recovered from a body that reads
-//! `request.param`. the queries settle that cycle by fixpoint, starting from values that are not
-//! read
+//! among them. the queries settle that cycle by fixpoint, starting from values that are not read
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::helpers::any_over_expr;
@@ -85,8 +86,8 @@ use super::generated::{GENERATE_TESTS_HOOK, class_hook_effects, module_hook_effe
 use super::marks::{MarkArguments, MarkReading};
 use super::nodes::{
     CollectionNode, collected_test_modules, collection_may_be_replaced,
-    fixture_setup_may_be_replaced, module_collection_when_named, project_conftests_may_change,
-    test_nodes,
+    fixture_setup_may_be_replaced, home_collection_may_be_replaced, home_node,
+    module_collection_when_named, project_conftests_may_change, test_nodes,
 };
 use super::plugins::{PluginScope, implements_hook, session_plugins};
 use super::project_index::{bound_names, importing_modules, module_index, project_modules};
@@ -190,19 +191,39 @@ pub(super) fn test_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> Box<[No
     nodes
         .into_iter()
         .map(|node| {
-            let mut marks = node_marks(db, test, node, version);
+            let mut marks = node_marks(db, test, node, version, ChangeReading::Check);
             marks.changed |= holders.is_none();
             marks
         })
         .collect()
 }
 
-/// the `parametrize` marks of the test the function `test` defines, collected under `node`
+/// which hooks and plugins are read for what may change the values pytest passes a test
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeReading {
+    /// those of the test's home only, as its body is typed (see [`home_values_may_be_changed`])
+    Home,
+    /// every one the check pass reads (see [`values_may_be_changed`])
+    Check,
+}
+
+impl ChangeReading {
+    fn values_may_be_changed<'db>(self, db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+        match self {
+            Self::Home => home_values_may_be_changed(db, module),
+            Self::Check => values_may_be_changed(db, module),
+        }
+    }
+}
+
+/// the `parametrize` marks of the test the function `test` defines, collected under `node`, with
+/// what may change them read as `reading` says
 fn node_marks<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
     node: &CollectionNode<'db>,
     version: Option<PytestVersion>,
+    reading: ChangeReading,
 ) -> NodeMarks<'db> {
     let options = IdOptions::default();
     let reader = Reader {
@@ -264,7 +285,7 @@ fn node_marks<'db>(
         changed: node.open
             || marks_may_be_changed(db, node, test)
             || hooks_may_change_marks(db, node.module, &node.classes)
-            || values_may_be_changed(db, node.module),
+            || reading.values_may_be_changed(db, node.module),
     }
 }
 
@@ -279,6 +300,15 @@ fn values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool
     collection_may_be_replaced(db, module)
         || fixture_setup_may_be_replaced(db, module)
         || *project_conftests_may_change(db, module.program(db))
+}
+
+/// [`values_may_be_changed`], as the body of a test or a fixture of `module` is typed: only the
+/// hooks of the module, the conftests above it and the session's plugins that may make its items
+/// or set their fixtures up in pytest's place (see [`home_collection_may_be_replaced`]). a hook
+/// that sees the session's tests to skip, deselect or reorder them leaves every item that runs as
+/// pytest made it, and one that writes to an item's own state is outside what the checker reads
+fn home_values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    home_collection_may_be_replaced(db, module) || fixture_setup_may_be_replaced(db, module)
 }
 
 /// what the `parametrize` mark given `arguments`, held at `site`, passes each of its names, `None`
@@ -499,7 +529,46 @@ fn test_direct_values<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> Box<[(Name, DirectValues<'db>)]> {
-    let nodes = test_marks(db, test);
+    direct_values_under(test_marks(db, test))
+}
+
+/// what the `parametrize` marks of the test the function `test` defines pass its parameter `name`
+/// directly where the test is written, as its body is typed: under its home node, its module and
+/// the classes it is defined in, with what may change them read off that home alone (see
+/// [`ChangeReading::Home`]). `None` where no mark that is read passes it so, which leaves it to a
+/// fixture
+pub(super) fn home_direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+    name: &Name,
+) -> Option<&'db DirectValues<'db>> {
+    home_test_direct_values(db, test)
+        .iter()
+        .find(|(passed, _)| passed == name)
+        .map(|(_, values)| values)
+}
+
+/// see [`home_direct_values`]
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn home_test_direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> Box<[(Name, DirectValues<'db>)]> {
+    if is_generator_test(db, test) {
+        return Box::default();
+    }
+    let version = installed_pytest_version(db, test.program_file(db).program(db));
+    let marks = node_marks(db, test, &home_node(db, test), version, ChangeReading::Home);
+    direct_values_under(std::slice::from_ref(&marks))
+}
+
+/// each name the `parametrize` marks read under `nodes` may pass the test directly, with what they
+/// pass it under every one of them (see [`direct_values`])
+fn direct_values_under<'db>(nodes: &[NodeMarks<'db>]) -> Box<[(Name, DirectValues<'db>)]> {
     let mut names: FxIndexSet<&Name> = FxIndexSet::default();
     for passed in nodes
         .iter()
@@ -543,23 +612,21 @@ fn test_direct_values<'db>(
         .collect()
 }
 
-/// what pytest may pass the fixture `fixture` declares as `request.param`, `None` where that is not
-/// all read (see the module docs)
-///
-/// what is read says too whether pytest passes the fixture a parameter at all: whether it declares
-/// `params`, and whether a `parametrize` mark of a test passes it one indirectly, which also has
-/// pytest set it up with the mark's scope
+/// whether pytest passes the fixture `fixture` declares a parameter, as the check pass reads it from
+/// every test of the project that may use it: whether it declares `params`, and whether a
+/// `parametrize` mark of a test passes it one indirectly, which also has pytest set it up with the
+/// mark's scope. `None` where that is not all read (see the module docs). the fixture's body is
+/// typed with what reaches it at its home (see [`home_request_params`])
 ///
 /// pytest registers a fixture under the name of each binding that holds it, so the names it may be
 /// passed under are its own and those the modules that import its module bind it to. the modules
 /// read are those of the project that may pass one of those names indirectly, or may declare or bind
 /// a fixture of one of them that may hand it its parameter, and those that import them (see
 /// [`super::project_index`]). every `return None` below is a source of the parameter that is not
-/// read, which leaves `request.param` as pytest declares it
+/// read
 ///
-/// the fixture's body reads `request.param`, so the fixture's type is recovered from what this
-/// reads, and the modules read here may hold the fixture through a star import, which infers it.
-/// the fixpoint starts from a `request.param` that is not read
+/// the modules read here may hold the fixture through a star import, which infers it, and the
+/// fixpoint starts from a parameter that is not read
 #[salsa::tracked(
     returns(as_ref),
     cycle_initial = |_, _, _, _| None,
@@ -568,7 +635,7 @@ fn test_direct_values<'db>(
 pub(super) fn request_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
-) -> Option<RequestParams<'db>> {
+) -> Option<RequestParams> {
     let file = fixture.program_file(db);
     let program = file.program(db);
     // a plugin's fixture serves the tests of any project that installs it
@@ -583,12 +650,11 @@ pub(super) fn request_params<'db>(
     let binding_name = &function.node(&module).name.id;
     let own_name = declaration.certain_name(binding_name)?;
     let names = fixture_names(db, program, fixture, binding_name, own_name)?;
-    let mut values: FxIndexSet<PassedValue<'db>> = FxIndexSet::default();
     let params = fixture_params(db, fixture)?;
     let declared = matches!(params, DeclaredParams::Values(_));
     let mut indirect = false;
     match params {
-        DeclaredParams::Values(params) => values.extend(params),
+        DeclaredParams::Values(_) => {}
         // a fixture asking for the one it overrides is handed what that one's `params` pass
         DeclaredParams::None
             if declared_parameter_names(db, fixture)?
@@ -682,36 +748,100 @@ pub(super) fn request_params<'db>(
                     // a mark whose `indirect` or values are not read may pass the name anything
                     if found_as.contains(&&passed.name) && passed.indirect? {
                         indirect = true;
-                        values.extend(passed.values.as_deref()?.iter().copied());
+                        passed.values.as_ref()?;
                     }
                 }
             }
         }
     }
-    Some(RequestParams {
-        declared,
-        indirect,
-        values: values.into_iter().collect(),
-    })
+    Some(RequestParams { declared, indirect })
+}
+
+/// what pytest may pass the fixture `fixture` declares as `request.param`, as its body is typed:
+/// the `params` of the first fixture along its name's chain at its home that declares any, where
+/// every value of them is read. the chain starts at the fixture and steps to the fixture it
+/// overrides while each asks for its own name, as pytest's own `pytest_generate_tests` reads it,
+/// which gives the name the parametrization of the nearest fixture of the chain that declares
+/// `params`
+///
+/// ```py
+/// # conftest.py
+/// @pytest.fixture(params=["eu", "us"])
+/// def region(request): ...
+///
+/// # test_regions.py
+/// @pytest.fixture
+/// def region(region, request):
+///     request.param  # `Literal["eu", "us"]`: the conftest's `params` reach the override
+/// ```
+///
+/// what reaches the fixture from anywhere else is not read here, and is checked where it reaches
+/// it: an override nearer a test declaring `params` of its own, and a `parametrize` mark passing
+/// the name indirectly. so `None` where no fixture of the chain declares `params`, where the chain
+/// is not read, where a hook of the home may parametrize the name or set the fixture up in pytest's
+/// place, and for a fixture of a module that is no scope of pytest's, beyond its own `params`
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn home_request_params<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Option<Box<[PassedValue<'db>]>> {
+    let file = fixture.program_file(db);
+    if is_installed(db, file) {
+        return None;
+    }
+    let declaration = fixture_declaration(db, fixture).as_ref()?;
+    let DefinitionKind::Function(function) = fixture.kind(db) else {
+        return None;
+    };
+    let module = parsed_module(db, fixture.python_file(db)).load(db);
+    let name = declaration
+        .certain_name(&function.node(&module).name.id)?
+        .clone();
+    if home_values_may_be_changed(db, file) {
+        return None;
+    }
+    let node = home_node(db, fixture);
+    if hooks_may_parametrize_at_home(db, node.module, &node.classes) {
+        return None;
+    }
+    let mut chain = vec![fixture];
+    loop {
+        let current = *chain.last()?;
+        if let DeclaredParams::Values(values) = fixture_params(db, current)? {
+            return Some(values.into_boxed_slice());
+        }
+        // pytest stops at a fixture that does not ask for the one it overrides
+        if !declared_parameter_names(db, current)?.contains(&name) || !is_test_file(db, file) {
+            return None;
+        }
+        let Some(FixtureLookup::Found(found)) = overridden_fixture(db, &node, current, &name)
+        else {
+            return None;
+        };
+        let [(overridden, _)] = &*found else {
+            return None;
+        };
+        if chain.contains(overridden) {
+            return None;
+        }
+        chain.push(*overridden);
+    }
 }
 
 /// what pytest passes a fixture as `request.param` (see [`request_params`])
 #[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
-pub(super) struct RequestParams<'db> {
+pub(super) struct RequestParams {
     /// whether the fixture declares `params`
     declared: bool,
     /// whether a `parametrize` mark of a test passes it a parameter indirectly
     indirect: bool,
-    /// every value pytest may pass it
-    values: Box<[PassedValue<'db>]>,
 }
 
-impl<'db> RequestParams<'db> {
-    /// every value pytest may pass the fixture, `None` where it passes none
-    pub(super) fn values(&self) -> Option<&[PassedValue<'db>]> {
-        (!self.values.is_empty()).then_some(&*self.values)
-    }
-
+impl RequestParams {
     /// whether pytest never passes the fixture a parameter: it declares no `params`, and no
     /// `parametrize` mark passes it one indirectly
     pub(super) fn is_never_passed(&self) -> bool {
@@ -934,6 +1064,18 @@ fn hooks_may_parametrize<'db>(
     module: ProgramFile<'db>,
     classes: &[Definition<'db>],
 ) -> bool {
+    hooks_may_parametrize_at_home(db, module, classes)
+        || *session_may_change_cases(db, module.program(db))
+}
+
+/// [`hooks_may_parametrize`], read off the home of a test of `module` collected under `classes`
+/// alone: the hooks of the module, its innermost class, the conftests above it and the session's
+/// plugins
+fn hooks_may_parametrize_at_home<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    classes: &[Definition<'db>],
+) -> bool {
     module_hook_effects(db, module).is_some()
         || classes.first().is_some_and(|class| {
             original_class_type(db, *class)
@@ -945,5 +1087,4 @@ fn hooks_may_parametrize<'db>(
         || session_plugins(db, module).iter().any(|session| {
             session.unreadable().is_some() || session.plugins_unread() || session.has_case_hooks()
         })
-        || *session_may_change_cases(db, module.program(db))
 }

@@ -17841,9 +17841,10 @@ def each(fn: (int) -> None) -> None:
         "#);
     }
 
-    /// a name `parametrize` passes is the mark's value rather than a fixture's, in the test and in
-    /// every fixture that test uses, so the test's parameter is hinted with the type of the values
-    /// and the parameter of the fixture asking for the name is not hinted
+    /// a name `parametrize` passes is the mark's value rather than a fixture's, so the test's
+    /// parameter is hinted with the type of the values. the fixture asking for the name is typed
+    /// where it is written, so its parameter is hinted with what its home gives it, the module's
+    /// `backend` fixture
     #[test]
     fn a_parametrized_parameter_is_hinted_with_its_values() {
         let mut test = pytest_inlay_hint_test(
@@ -17875,13 +17876,24 @@ def each(fn: (int) -> None) -> None:
             return "sqlite"
 
         @pytest.fixture
-        def user(backend) -> str:
+        def user(backend[: str]) -> str:
             return backend
 
         @pytest.mark.parametrize("backend", ["a"])
         def test_parametrized(backend[: Literal["a"]], user[: str]): ...
 
         ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:20
+           |
+        LL | def user(backend[: str]) -> str:
+           |                    ^^^
+
         info[inlay-hint-location]: Inlay Hint Target
           --> stdlib/typing.byi:LL:1
            |
@@ -17924,6 +17936,11 @@ def each(fn: (int) -> None) -> None:
         3  +
         4  | import pytest
         --------------------------------------------------------------------------------
+        10 | @pytest.fixture
+           - def user(backend) -> str:
+        11 + def user(backend: str) -> str:
+        12 |     return backend
+        13 |
         14 | @pytest.mark.parametrize("backend", ["a"])
            - def test_parametrized(backend, user): ...
         15 + def test_parametrized(backend: Literal["a"], user: str): ...

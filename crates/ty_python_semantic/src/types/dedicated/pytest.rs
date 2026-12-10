@@ -335,8 +335,8 @@ impl<'db> FixtureLookup<'db> {
 /// a plugin's fixture asking for the one it overrides are looked up from where they are declared
 /// (see [`lookup_from_declaration`])
 ///
-/// both the checker and navigation ask this, so that a parameter is typed by the fixtures navigation
-/// lands on
+/// the check pass and navigation ask this. a body is typed with what the function's home sees
+/// (see [`home_lookup`]), which this checks wherever else pytest collects it
 pub(in crate::types) fn lookup_fixture<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
@@ -528,6 +528,136 @@ fn fixture_lookup<'db>(
     RequestResolution {
         lookup,
         missing_under: None,
+    }
+}
+
+/// look up the fixture named `name` that `function`, a test or a fixture, requests, from its home:
+/// what its body is typed with
+///
+/// a test's home is the node it is written under, its module and the classes it is defined in, and
+/// a fixture's is the scope it is declared in: a class, a test module or a conftest, which sees the
+/// scopes outward from it and the session's plugins. a fixture of a module pytest reads as no scope
+/// of its own, such as a helper module whose fixtures test modules import, or of an installed
+/// plugin, sees the plugins alone. what pytest gives the function under any other node is checked
+/// there, never read here: a request this misses, or cannot decide, leaves the parameter as any
+/// unannotated one
+///
+/// a fixture's request of a name whose fixture at home overrides another, and asks, itself or
+/// through what it asks for, for the requesting fixture, is undetermined: pytest steps outward past
+/// every fixture of the name already being set up (see [`asked_while_overriding`]), so the request
+/// gets one fixture or the other depending on what asked first
+///
+/// ```py
+/// # conftest.py
+/// @pytest.fixture
+/// def db(): return "conftest"
+///
+/// # test_db.py
+/// @pytest.fixture
+/// def helper(db): ...         # the module's `db`, or the conftest's while the module's asks
+///
+/// @pytest.fixture
+/// def db(db, helper): ...
+/// ```
+pub(in crate::types) fn home_lookup<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> &'db FixtureLookup<'db> {
+    home_fixture_lookup(db, function, name.clone())
+}
+
+/// see [`home_lookup`]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
+)]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _, _| FixtureLookup::Undetermined,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn home_fixture_lookup<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: Name,
+) -> FixtureLookup<'db> {
+    let definition = function.definition(db);
+    let file = definition.program_file(db);
+    let env = &ProgramEnvironment::from_file(file);
+    let name = &name;
+    let node = nodes::home_node(db, definition);
+    let no_direct_names = nodes::DirectNames::default();
+    let (requester, is_own_name) = match function_framework_role(db, function) {
+        Some(FunctionFrameworkRole::PytestTest) => (Requester::Function(function), false),
+        Some(FunctionFrameworkRole::PytestFixture) => (
+            Requester::Fixture(&no_direct_names),
+            is_own_name(db, function, name),
+        ),
+        Some(FunctionFrameworkRole::Composable) | None => return FixtureLookup::Undetermined,
+    };
+    // the scopes the home searches: its module and the conftests above it, where pytest reads
+    // the module as a scope of its own
+    let modules: Vec<(ProgramFile<'db>, bool)> =
+        if is_test_file(db, file) && !is_installed(db, file) {
+            std::iter::once((file, true))
+                .chain(searched_conftests(db, file).iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let classes = &*node.classes;
+    // an override asks for the fixture it overrides, the next one outward from the scope that
+    // gives it under its name
+    let (start, excluded) = if is_own_name {
+        match registered_position(db, classes, &modules, name, definition) {
+            Some(position) => (position, Some(definition)),
+            // a fixture of a module that is no scope overrides one of the plugins
+            None if modules.is_empty() && classes.is_empty() => (0, Some(definition)),
+            // it is not found under its name at home
+            None => return FixtureLookup::Undetermined,
+        }
+    } else {
+        (0, None)
+    };
+    if may_be_supplied_otherwise(db, env, file, classes, &modules, name, &requester) {
+        return FixtureLookup::Undetermined;
+    }
+    for class in classes.iter().skip(start) {
+        match fixtures::class_fixtures(db, *class, name, excluded) {
+            fixtures::ScopeFixtures::Found(fixtures) => {
+                let lookup = FixtureLookup::found(fixtures, FixtureSource::Project);
+                return home_order(db, &node, definition, name, is_own_name, lookup);
+            }
+            fixtures::ScopeFixtures::Undetermined => return FixtureLookup::Undetermined,
+            fixtures::ScopeFixtures::Missing => {}
+        }
+    }
+    let skip = start.saturating_sub(classes.len());
+    // a module that is no scope of pytest's searches no module, and the session's plugins alone
+    let lookup = lookup_in_modules(db, file, &modules[skip..], excluded, name, true);
+    home_order(db, &node, definition, name, is_own_name, lookup)
+}
+
+/// `lookup`, of a request of `name` that `function` makes at its home `node`, with pytest's request
+/// order applied: a fixture asking for another name while a fixture found overrides one of that name
+/// and asks for it is undetermined (see [`home_lookup`])
+fn home_order<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    function: Definition<'db>,
+    name: &Name,
+    is_own_name: bool,
+    lookup: FixtureLookup<'db>,
+) -> FixtureLookup<'db> {
+    let lookup = NodeLookup::Lookup(lookup);
+    let is_fixture = fixtures::fixture_declaration(db, function).is_some();
+    if is_fixture && !is_own_name && asked_while_overriding(db, node, function, name, &lookup) {
+        return FixtureLookup::Undetermined;
+    }
+    match lookup {
+        NodeLookup::Lookup(lookup) => lookup,
+        NodeLookup::Unregistered => FixtureLookup::Undetermined,
     }
 }
 
@@ -919,6 +1049,28 @@ fn lookup_in_module_chain<'db>(
     excluded: Option<Definition<'db>>,
     name: &Name,
 ) -> FixtureLookup<'db> {
+    // which session a module of fixtures that is neither a test module nor a `conftest.py` is
+    // part of depends on what names it as a plugin
+    lookup_in_modules(
+        db,
+        module,
+        modules,
+        excluded,
+        name,
+        is_test_file(db, module),
+    )
+}
+
+/// look up `name` among the fixtures of `modules`, then, where `reads_plugins` says, among the
+/// plugins of `module`'s session
+fn lookup_in_modules<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    modules: &[(ProgramFile<'db>, bool)],
+    excluded: Option<Definition<'db>>,
+    name: &Name,
+    reads_plugins: bool,
+) -> FixtureLookup<'db> {
     let mut may_be_bound_otherwise = false;
     for (scope, loaded_by_every_session) in modules.iter().copied() {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
@@ -939,11 +1091,7 @@ fn lookup_in_module_chain<'db>(
         return FixtureLookup::Request;
     }
 
-    if may_be_bound_otherwise
-        // which session a module of fixtures that is neither a test module nor a `conftest.py` is
-        // part of depends on what names it as a plugin
-        || !is_test_file(db, module)
-    {
+    if may_be_bound_otherwise || !reads_plugins {
         return FixtureLookup::Undetermined;
     }
 
@@ -1086,8 +1234,8 @@ pub(in crate::types) enum FixtureSource {
 
 /// the type a parameter bound to the fixture `definition` declares receives, or `None` when it
 /// cannot be derived: an unannotated or otherwise gradual return, a decorator between the fixture
-/// and its function, or an asynchronous fixture no plugin is known to await. `request_file` holds
-/// the function requesting it, whose session decides that
+/// and its function, an asynchronous fixture no plugin is known to await, or a fixture that
+/// provides `Never`. `request_file` holds the function requesting it, whose session decides that
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. pytest itself refuses a coroutine function or an asynchronous generator
@@ -1146,7 +1294,11 @@ fn fixture_value_type<'db>(
         }
         None => provided,
     };
-    (!provided.is_dynamic() && !provided.has_typevar(db, env)).then_some(provided)
+    // a fixture that never returns, as a base fixture raising `NotImplementedError` for every
+    // directory to override does, gives the test that sets it up no value: what reaches a
+    // parameter of it comes from the overrides
+    (!provided.is_dynamic() && !provided.is_never() && !provided.has_typevar(db, env))
+        .then_some(provided)
 }
 
 /// the first type argument of `ty` as an instance of one of `classes`: what a generator annotated
@@ -2738,19 +2890,26 @@ pub(super) fn marking_classes_of<'db>(
 /// function, when pytest does not ask a fixture for the parameter, when the name
 /// is supplied by `parametrize` instead, or when no fixture resolves or the
 /// resolved one's type cannot be derived.
+///
+/// it is read off the function's home, where it is written (see [`home_lookup`] and
+/// [`values::home_direct_values`]): what pytest gives it anywhere else is checked there
 pub(in crate::types) fn injected_parameter_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
     name: &str,
 ) -> Option<Type<'db>> {
-    if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
+    let role = function_framework_role(db, function)?;
+    if !role.is_pytest() {
         return None;
     }
     let name = Name::new(name);
     // a name a `parametrize` mark passes a test directly is the mark's value, whichever fixture
     // of the name there is
-    if let Some(values) = parametrized_parameter_values(db, function, &name) {
+    if role == FunctionFrameworkRole::PytestTest
+        && requested_fixture_names(db, function).contains(&name)
+        && let Some(values) = values::home_direct_values(db, function.definition(db), &name)
+    {
         return match values {
             values::DirectValues::Read(values) => {
                 passed_type(db, env, values.iter().map(|value| value.ty))
@@ -2761,7 +2920,8 @@ pub(in crate::types) fn injected_parameter_type<'db>(
     if !is_fixture_request(db, function, &name) {
         return None;
     }
-    match resolve_fixture(db, env, function, &name) {
+    let file = env.program_file_of(db, function.file(db));
+    match resolution_of(db, env, file, home_lookup(db, function, &name)) {
         FixtureResolution::Resolved(fixture) => fixture.provided_type,
         FixtureResolution::Undetermined | FixtureResolution::Missing => None,
     }
@@ -2881,15 +3041,16 @@ fn request_owner<'db>(
         .role(db, function)
         .is_some_and(FunctionFrameworkRole::is_pytest)
         && matches!(
-            lookup_fixture(db, function, &receiver.id),
+            roles.lookup(db, function, &receiver.id),
             FixtureLookup::Request
         ))
     .then_some(function)
 }
 
 /// the type of `request.param`, read off `receiver`, of type `receiver_type`, in `file`: the union
-/// of what pytest may pass the fixture as its parameter, where `receiver` is the `request`
-/// parameter pytest gives a fixture and that is all read (see [`values`]). `None` anywhere else
+/// of what pytest may pass the fixture as its parameter at its home, where `receiver` is the
+/// `request` parameter pytest gives a fixture and that is all read (see
+/// [`values::home_request_params`]). `None` anywhere else
 pub(in crate::types) fn request_param_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2901,7 +3062,7 @@ pub(in crate::types) fn request_param_type<'db>(
     if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
         return None;
     }
-    let values = values::request_params(db, function.definition(db))?.values()?;
+    let values = values::home_request_params(db, function.definition(db))?;
     passed_type(db, env, values.iter().map(|value| value.ty))
 }
 
@@ -3125,6 +3286,21 @@ impl RoleReading {
         match self {
             Self::Home => function_framework_role(db, function),
             Self::Collected => collected_role(db, function),
+        }
+    }
+
+    /// what the request of `name` that `function` makes resolves to: at its home for inference
+    /// ([`home_lookup`]), under every node that may collect it for the check pass and the editor
+    /// ([`lookup_fixture`])
+    pub(in crate::types) fn lookup<'db>(
+        self,
+        db: &'db dyn Db,
+        function: FunctionType<'db>,
+        name: &Name,
+    ) -> &'db FixtureLookup<'db> {
+        match self {
+            Self::Home => home_lookup(db, function, name),
+            Self::Collected => lookup_fixture(db, function, name),
         }
     }
 }
@@ -3761,7 +3937,7 @@ fn is_available_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
 
 /// [`is_available_definition`], with every call before `definition` taken to return: whether a
 /// call ends its scope is never asked, which would infer the body of the function it calls
-fn is_available_at_home<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+pub(super) fn is_available_at_home<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let scope = definition.scope(db);
     let resolution = DefinitionResolution::from_bindings_assuming_calls_return(
         db,

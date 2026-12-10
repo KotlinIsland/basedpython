@@ -3189,13 +3189,13 @@ def test_it(outer) -> None:
     reveal_type(outer)  # revealed: str
 ```
 
-## A fixture's requests take what the tests that use it are given
+## A fixture's requests take what its home gives them
 
 pytest looks a fixture's requests up from the test that uses the fixture, not from where the fixture
-is declared. A parameter of a fixture is typed by what every test that may use the fixture would
-give it: a fixture that overrides the one the declaration sees, for a test that sees the override,
-widens the type, and a test that may pass the name some other way leaves it unknown. A test that
-does not use the fixture does not count.
+is declared, so a request may find a different fixture for each test. The fixture's body is typed
+with what its home gives it: the module and classes it is written in, the `conftest.py` files above
+them and the plugins. What a test elsewhere gives the name, by a fixture that overrides it or by
+parametrizing it, does not change the type the body reads.
 
 ```toml
 [environment]
@@ -3254,15 +3254,26 @@ def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None 
 def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
 ```
 
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
 `/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
 
 ```py
-default_plugins = ()
+default_plugins = ("tmpdir",)
 builtin_plugins = {*default_plugins, "pytester"}
 ```
 
-The only test that uses `client` sees a `backend` that overrides the `conftest.py` one, so that is
-what `client` is given:
+The only test that uses `client` sees a `backend` that overrides the `conftest.py` one, but
+`client`'s home sees the `conftest.py` fixture. A parameter annotated with what the tests give it
+takes that type instead:
 
 `overridden/conftest.py`:
 
@@ -3275,7 +3286,7 @@ def backend() -> int:
 
 @pytest.fixture
 def client(backend) -> None:
-    reveal_type(backend)  # revealed: str
+    reveal_type(backend)  # revealed: int
 
 @pytest.fixture
 def annotated_client(backend: str) -> None:  # ok
@@ -3294,7 +3305,7 @@ def backend() -> str:
 def test_client(client, annotated_client) -> None: ...
 ```
 
-A test that does not see the override is given the `conftest.py` fixture:
+Tests that see different fixtures of the name do not widen it either:
 
 `widened/conftest.py`:
 
@@ -3307,7 +3318,7 @@ def backend() -> int:
 
 @pytest.fixture
 def client(backend) -> None:
-    reveal_type(backend)  # revealed: int | str
+    reveal_type(backend)  # revealed: int
 ```
 
 `widened/test_widened.py`:
@@ -3328,7 +3339,7 @@ def test_client(client) -> None: ...
 def test_client(client) -> None: ...
 ```
 
-A test module that overrides `backend` but uses nothing that asks for it changes nothing:
+Nor does a test module that overrides `backend` but uses nothing that asks for it:
 
 `unused/conftest.py`:
 
@@ -3362,7 +3373,8 @@ def test_backend(backend) -> None: ...
 def test_client(client) -> None: ...
 ```
 
-A class's fixture overrides the module's for the tests of the class:
+A class's fixture overrides the module's for the tests of the class, but not where a fixture written
+outside the class is typed:
 
 `test_class_override.py`:
 
@@ -3375,7 +3387,7 @@ def backend() -> int:
 
 @pytest.fixture
 def client(backend) -> None:
-    reveal_type(backend)  # revealed: str
+    reveal_type(backend)  # revealed: int
 
 class TestClient:
     @pytest.fixture
@@ -3386,7 +3398,8 @@ class TestClient:
 ```
 
 A name a test's mark or its module's `pytest_generate_tests` parametrizes directly is passed to the
-fixtures it uses too, as whatever the parametrization holds:
+fixtures it uses too, as whatever the parametrization holds. Where the fixture is written, the name
+is still the fixture's:
 
 `test_parametrized.py`:
 
@@ -3399,7 +3412,7 @@ def backend() -> int:
 
 @pytest.fixture
 def client(backend) -> None:
-    reveal_type(backend)  # revealed: backend@client
+    reveal_type(backend)  # revealed: int
 
 @pytest.mark.parametrize("backend", [""])
 def test_client(client) -> None: ...
@@ -3416,7 +3429,7 @@ def backend() -> int:
 
 @pytest.fixture
 def client(backend) -> None:
-    reveal_type(backend)  # revealed: backend@client
+    reveal_type(backend)  # revealed: int
 ```
 
 `generated/test_generated.py`:
@@ -3429,11 +3442,155 @@ def pytest_generate_tests(metafunc):
 def test_client(client) -> None: ...
 ```
 
-## A test collected under several nodes takes what each gives it
+A `conftest.py` fixture may ask for a fixture that each directory below it declares for itself. Its
+home sees none, so the parameter is left unknown, and each test that uses the fixture finds one:
+
+`each/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def client(app) -> None:
+    reveal_type(app)  # revealed: app@client
+```
+
+`each/a/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def app() -> int:
+    return 1
+```
+
+`each/a/test_a.py`:
+
+```py
+def test_client(client) -> None: ...
+```
+
+`each/b/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def app() -> str:
+    return ""
+```
+
+`each/b/test_b.py`:
+
+```py
+def test_client(client) -> None: ...
+```
+
+pytest looks a name up stepping outward past each fixture of the name it is already setting up, so
+which fixture a request finds may depend on the order pytest makes the requests in. Here `helper`
+finds the `conftest.py` `db` when the override of `db` asks for it, but the override itself when a
+test asks for `helper` first, which pytest fails as a recursive dependency. Its `db` is left
+unknown, while the override's own `db` is the one it overrides:
+
+`order/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+```
+
+`order/test_order.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper(db):
+    reveal_type(db)  # revealed: db@helper
+    return db
+
+@pytest.fixture
+def db(db, helper) -> str:
+    reveal_type(db)  # revealed: int
+    return ""
+
+def test_db(db) -> None:
+    reveal_type(db)  # revealed: str
+```
+
+A fixture that provides `Never`, such as a base fixture that raises for each test module to
+override, gives no value, so a parameter it would fill where it is written is left unknown:
+
+`never/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend():
+    raise NotImplementedError
+
+@pytest.fixture
+def client(backend) -> None:
+    reveal_type(backend)  # revealed: backend@client
+```
+
+`never/test_memory.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return ""
+
+def test_client(client, backend) -> None:
+    reveal_type(backend)  # revealed: str
+```
+
+pytest reads a module that is neither a test module nor a `conftest.py`, such as one test modules
+import fixtures from, as no node of its own, so a fixture written there sees only the fixtures of
+plugins. A request of any other name is left unknown:
+
+`helpers/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> int:
+    return 1
+```
+
+`helpers/shared_fixtures.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def workspace(tmp_path, backend) -> None:
+    reveal_type(tmp_path)  # revealed: bytes
+    reveal_type(backend)  # revealed: backend@workspace
+```
+
+`helpers/test_workspace.py`:
+
+```py
+from helpers.shared_fixtures import workspace
+
+def test_workspace(workspace) -> None: ...
+```
+
+## A test collected under several nodes is typed where it is written
 
 pytest collects a test method again under every test class that inherits it, and a test function or
 class again in every test module that holds it, imported or not. It looks the test's requests up
-from each, so a parameter is typed by what any of them gives it.
+from each, and a request one of them leaves unanswered is reported, but the test's body is typed
+with what its home gives it: the module and classes it is written in.
 
 ```toml
 [environment]
@@ -3474,7 +3631,8 @@ default_plugins = ()
 builtin_plugins = {*default_plugins, "pytester"}
 ```
 
-`TestStr::test_impl` is given the `str` its class overrides `impl` with:
+`TestStr::test_impl` is given the `str` its class overrides `impl` with, which its body, written in
+`TestBase`, does not see:
 
 `test_inherited.py`:
 
@@ -3487,7 +3645,7 @@ class TestBase:
         return 1
 
     def test_impl(self, impl) -> None:
-        reveal_type(impl)  # revealed: int | str
+        reveal_type(impl)  # revealed: int
 
 class TestStr(TestBase):
     @pytest.fixture
@@ -3495,7 +3653,8 @@ class TestStr(TestBase):
         return ""
 ```
 
-A test module that imports a test class or a test function collects it again, with its own fixtures:
+A test module that imports a test class or a test function collects it again, with its own fixtures,
+which do not change the type either:
 
 `test_defining.py`:
 
@@ -3508,10 +3667,10 @@ def value() -> int:
 
 class TestShared:
     def test_method(self, value) -> None:
-        reveal_type(value)  # revealed: int | str
+        reveal_type(value)  # revealed: int
 
 def test_function(value) -> None:
-    reveal_type(value)  # revealed: int | str
+    reveal_type(value)  # revealed: int
 ```
 
 `test_importing.py`:
@@ -3626,7 +3785,8 @@ def test_typo(usr) -> None: ...  # error: [unknown-fixture] "No fixture named `u
 ## A test that asks for `request` may use any fixture it sees
 
 `request.getfixturevalue` looks a fixture up for the test by a name the checker does not read, so a
-fixture `test_b.py` imports is typed by what `test_b.py` gives it too:
+fixture `test_b.py` imports may be set up for a test of `test_b.py`, with `test_b.py`'s fixtures.
+Its body is typed with what its own module gives it:
 
 ```toml
 [environment]
@@ -3678,7 +3838,7 @@ def base() -> int:
 
 @pytest.fixture
 def impl(base):
-    reveal_type(base)  # revealed: int | str
+    reveal_type(base)  # revealed: int
     return base
 
 def test_uses(impl) -> None: ...
@@ -3881,7 +4041,8 @@ def test_derived(derived) -> None:
 ```
 
 A test collected under several nodes is reported where one of them finds no fixture of the name,
-though another does:
+though another does. The value is typed with what the test's home finds, here nothing, so it is left
+as pytest declares it:
 
 `test_abstract.py`:
 
@@ -3894,7 +4055,7 @@ class TestAbstract:
     def test_marked(self) -> None: ...
     def test_called(self, request) -> None:
         # error: [unknown-fixture] "No fixture named `only_in_subclass` is defined for the test collected under `test_abstract.py::TestAbstract`"
-        reveal_type(request.getfixturevalue("only_in_subclass"))  # revealed: int
+        reveal_type(request.getfixturevalue("only_in_subclass"))  # revealed: Any
 
 class TestConcrete(TestAbstract):
     @pytest.fixture
@@ -4074,7 +4235,8 @@ def test_called(request) -> None:
 ## A test module another names as a plugin gives its fixtures there
 
 A session that registers a test module as a plugin, as `pytest_plugins` in a `conftest.py` does,
-gives its fixtures to the tests of every module it runs:
+gives its fixtures to the tests of every module it runs, which look the fixtures' requests up with
+their own fixtures. A fixture's body is typed with what its own module gives it:
 
 ```toml
 [environment]
@@ -4132,7 +4294,7 @@ def base() -> int:
 
 @pytest.fixture
 def wrap(base):
-    reveal_type(base)  # revealed: int | str
+    reveal_type(base)  # revealed: int
     return base
 
 def test_a(wrap) -> None: ...
@@ -4154,7 +4316,8 @@ def test_b(wrap) -> None: ...
 
 `type("TestDynamic", (TestBase,), {})` holds the tests of `TestBase` and nothing else, so they are
 collected from `test_b.py` as `TestBase` would be. A class of a `type[...]` may be any subclass,
-whose attributes may give the tests any fixture:
+whose attributes may give the tests any fixture. Neither changes what the tests' bodies are typed
+with, which is what their home gives them:
 
 ```toml
 [environment]
@@ -4206,11 +4369,11 @@ def impl() -> int:
 
 class TestBase:
     def test_impl(self, impl) -> None:
-        reveal_type(impl)  # revealed: int | str
+        reveal_type(impl)  # revealed: int
 
 class TestOpen:
     def test_open(self, impl) -> None:
-        reveal_type(impl)  # revealed: impl@test_open
+        reveal_type(impl)  # revealed: int
 ```
 
 `test_b.py`:
@@ -6300,6 +6463,27 @@ def stop() -> NoReturn:
 
 def test_before(number, missing) -> None:  # no diagnostic
     reveal_type(number)  # revealed: int
+
+stop()
+```
+
+A fixture written before such a call is the module's fixture all the same:
+
+`stopping/test_fixture_before.py`:
+
+```py
+from typing import NoReturn
+import pytest
+
+def stop() -> NoReturn:
+    raise SystemExit
+
+@pytest.fixture
+def local() -> str:
+    return ""
+
+def test_local(local) -> None:
+    reveal_type(local)  # revealed: str
 
 stop()
 ```
@@ -8905,7 +9089,9 @@ async def test_coroutine(missing) -> None:  # error: [unknown-fixture] "No fixtu
 ### A test module outside `testpaths`
 
 Run from the directory of its configuration file, pytest looks only in `testpaths`, so a test
-declared outside them is collected only where a module in them holds it:
+declared outside them is collected only where a module in them holds it. Its body is typed where it
+is written, which pytest reads as no test module, so a fixture only the module that holds it
+declares leaves the parameter unknown:
 
 ```toml
 [environment]
@@ -9011,7 +9197,7 @@ from typing import reveal_type
 
 class TestSuite:
     def test_impl(self, impl) -> None:
-        reveal_type(impl)  # revealed: str
+        reveal_type(impl)  # revealed: impl@test_impl
 ```
 
 A first-party root below the configuration's directory, as a `src` layout has, is looked in only
@@ -11300,9 +11486,9 @@ def test_held(x: int) -> None: ...  # ok
 ## `request.param` holds what pytest passes the fixture
 
 pytest passes a fixture with `params` each of them as `request.param`, and a `parametrize` mark
-passes a fixture the values of the names it passes indirectly. `request.param` takes the union of
-their types, where the tests of every module a run may collect that may use the fixture are read,
-and the fixture's value then types the tests that use it:
+passes a fixture the values of the names it passes indirectly. Where the fixture is written,
+`request.param` takes the types of its `params`, and the fixture's value then types the tests that
+use it:
 
 ```toml
 [environment]
@@ -11401,11 +11587,22 @@ def number(request):
 
 def test_number(number) -> None:
     reveal_type(number)  # revealed: Literal[1, "a"]
+```
+
+The values a test's mark passes a fixture indirectly are not read where the fixture is written, so a
+fixture with no `params` leaves `request.param` as pytest declares it. An annotated local gives it a
+type:
+
+`test_indirect_only.py`:
+
+```py
+import pytest
 
 @pytest.fixture
 def user(request):
-    reveal_type(request.param)  # revealed: Literal["ann", "bob"]
-    return {"name": request.param}
+    reveal_type(request.param)  # revealed: Any
+    name: str = request.param
+    return {"name": name}
 
 @pytest.mark.parametrize("user", ["ann"], indirect=True)
 def test_ann(user) -> None:
@@ -11417,7 +11614,8 @@ def test_bob(user, other) -> None:
     reveal_type(other)  # revealed: Literal[1]
 ```
 
-A fixture with `params` that a mark passes values indirectly is handed those instead:
+A mark that passes a fixture with `params` values indirectly hands it those instead, but where the
+fixture is written `request.param` takes the types of its `params`:
 
 `test_level.py`:
 
@@ -11426,33 +11624,16 @@ import pytest
 
 @pytest.fixture(params=[1])
 def level(request):
-    reveal_type(request.param)  # revealed: Literal[1, "high"]
+    reveal_type(request.param)  # revealed: Literal[1]
     return request.param
 
 @pytest.mark.parametrize("level", ["high"], indirect=True)
 def test_level(level) -> None:
-    reveal_type(level)  # revealed: Literal[1, "high"]
+    reveal_type(level)  # revealed: Literal[1]
 ```
 
-`request.param` is left as pytest declares it where a test that may use the fixture has marks that
-are not read, or a hook may parametrize the tests:
-
-`test_unread_request.py`:
-
-```py
-import pytest
-
-def passing(function):
-    return function
-
-@pytest.fixture
-def handle(request):
-    reveal_type(request.param)  # revealed: Any
-    return request.param
-
-@passing
-def test_handle(handle) -> None: ...
-```
+`request.param` is left as pytest declares it where a hook of the fixture's own module or of a
+`conftest.py` above it may parametrize the tests:
 
 `generated/conftest.py`:
 
@@ -11475,8 +11656,8 @@ def port(request):
 def test_port(port) -> None: ...
 ```
 
-A fixture that overrides another of its name and asks for it is handed the parameter the overridden
-one is given, which is not read:
+pytest gives the parametrization to the name, so a fixture that overrides another of its name and
+asks for it reads the `params` of the fixture it overrides as its own `request.param`:
 
 `overriding/conftest.py`:
 
@@ -11495,7 +11676,7 @@ import pytest
 
 @pytest.fixture
 def base(base, request):
-    reveal_type(request.param)  # revealed: Any
+    reveal_type(request.param)  # revealed: Literal[1]
     return base
 
 def test_base(base) -> None: ...
@@ -11795,8 +11976,8 @@ def test_based(x, y) -> None:
     reveal_type(y)  # revealed: dict[str, float] | dict[Unknown, Unknown]
 ```
 
-The fixture a name is passed to indirectly still gives the test its value, and holds what the mark
-passes as `request.param`, typed the same way:
+The fixture a name is passed to indirectly still gives the test its value, and its `params` are
+typed the same way as its `request.param`:
 
 `test_indirect.py`:
 
@@ -11805,7 +11986,7 @@ import pytest
 
 @pytest.fixture(params=[{"k": 1}])
 def config(request):
-    reveal_type(request.param)  # revealed: dict[str, int] | list[str]
+    reveal_type(request.param)  # revealed: dict[str, int]
     return len(request.param)
 
 @pytest.mark.parametrize("config", [["a"]], indirect=True)
@@ -11959,9 +12140,9 @@ def test_empty_and_not(t) -> None:
 The values a mark passes are what pytest passes the test only where nothing else may change them. A
 hook that reaches the marks of a test may change the lists their values are written in:
 `metafunc.function`, `metafunc.module` and `metafunc.cls` hold the test's function, module and
-class, and a collector or an item holds them too. A hook that reaches an item may change the
-parameters of its case, and a `pytest_fixture_setup` may set a direct parametrization's own fixture
-up in pytest's place. A name pytest passes the tests of a module such a hook serves is left untyped:
+class, and a collector or an item holds them too. A `pytest_fixture_setup` may set a direct
+parametrization's own fixture up in pytest's place. A name pytest passes the tests of a module such
+a hook serves is left untyped:
 
 ```toml
 [environment]
@@ -12101,6 +12282,10 @@ def test_item(x) -> None:
     reveal_type(x)  # revealed: x@test_item
 ```
 
+A collection hook, which pytest calls with the collectors and items of the whole session, is not
+read where a test is written, so a `pytest_make_collect_report` or a `pytest_collection_modifyitems`
+that changes what a test is passed leaves the values typed:
+
 `report/conftest.py`:
 
 ```py
@@ -12117,7 +12302,7 @@ import pytest
 pytestmark = [pytest.mark.parametrize("m", [1])]
 
 def test_report(m) -> None:
-    reveal_type(m)  # revealed: m@test_report
+    reveal_type(m)  # revealed: Literal[1]
 ```
 
 `callspec/conftest.py`:
@@ -12135,8 +12320,10 @@ import pytest
 
 @pytest.mark.parametrize("s", [1])
 def test_callspec(s) -> None:
-    reveal_type(s)  # revealed: s@test_callspec
+    reveal_type(s)  # revealed: Literal[1]
 ```
+
+A `pytest_fixture_setup` is read where the test is written:
 
 `setup/conftest.py`:
 
@@ -12300,9 +12487,9 @@ def test_arity(x, z) -> None: ...
 ## The modules a run may collect a test from
 
 Which modules pytest collects depends on how it is run: a module outside `testpaths`, or one
-`python_files` does not name, is collected when a run names it. So the values of a name are those of
-every module of the project that may collect the test, and `request.param` holds what the tests of
-every module that may use the fixture pass it:
+`python_files` does not name, is collected when a run names it. A test's body is typed with the
+values its home passes, and a fixture's `request.param` with its own `params`, whichever modules
+collect the test or use the fixture with marks of their own:
 
 ```toml
 [environment]
@@ -12404,7 +12591,7 @@ import pytest
 
 @pytest.fixture
 def shared(request):
-    reveal_type(request.param)  # revealed: Literal[1, "root", "named"] | None
+    reveal_type(request.param)  # revealed: Any
     return request.param
 ```
 
@@ -12422,7 +12609,7 @@ pytestmark = pytest.mark.parametrize("m", [1])
 
 class TestOne:
     def test_method(self, m) -> None:
-        reveal_type(m)  # revealed: Literal[1, "b"]
+        reveal_type(m)  # revealed: Literal[1]
 ```
 
 `tests/test_shared.py`:
@@ -12466,8 +12653,8 @@ from tests.test_one import TestOne
 pytestmark = pytest.mark.parametrize("m", ["b"])
 ```
 
-A module that imports a fixture under another name registers it under that name too, and passes it
-values by that name:
+A module that imports a fixture under another name registers it under that name too, and may pass it
+values by that name, which do not change the type either:
 
 `test_alias_a.py`:
 
@@ -12476,7 +12663,7 @@ import pytest
 
 @pytest.fixture(params=[1, 2])
 def fx(request):
-    reveal_type(request.param)  # revealed: Literal[1, 2, "t", "u"]
+    reveal_type(request.param)  # revealed: Literal[1, 2]
     return request.param
 
 fz = fx
@@ -12617,7 +12804,9 @@ def test_backend(backend) -> None:
     reveal_type(backend)  # revealed: Literal["sqlite", "postgres"]
 ```
 
-A value of a mark may call the test itself, whose type is recovered from its body:
+A value of a mark may call the test itself, whose type is recovered from its body. Whether a
+`parametrize` mark passes `fx` a parameter is still read, as a `request.param` pytest never passes
+is reported, though the values are not where `fx` is written:
 
 `tests/test_cycle.py`:
 
@@ -12637,14 +12826,15 @@ def fx(request):
 
 @pytest.mark.parametrize("fx", [1], indirect=True)
 def test_b(fx) -> None:
-    reveal_type(fx)  # revealed: Literal[1]
+    reveal_type(fx)  # revealed: fx@test_b
 ```
 
 ## `request.param` of a fixture another of its name overrides
 
 A fixture that overrides another of its name hands it its own parameter when it asks for it, by a
-parameter or through `request.getfixturevalue`, which may look any name up. So the fixture it
-overrides is handed what is passed the overriding one, and its `request.param` is left untyped:
+parameter or through `request.getfixturevalue`, which may look any name up. The fixture it overrides
+does not see the override where it is written, so its `request.param` is left as pytest declares it,
+as is that of a fixture with no `params` that marks pass a parameter indirectly:
 
 ```toml
 [environment]
@@ -12743,7 +12933,7 @@ def shared(request):
 
 @pytest.fixture
 def other(request):
-    reveal_type(request.param)  # revealed: Literal[1]
+    reveal_type(request.param)  # revealed: Any
     return request.param
 ```
 

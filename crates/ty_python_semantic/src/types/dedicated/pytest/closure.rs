@@ -42,11 +42,11 @@ use super::arguments::{
 };
 use super::fixtures::{FixtureSearchScope, autouse_fixtures, fixture_function};
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
-use super::nodes::test_nodes;
+use super::nodes::{home_node, test_nodes};
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, lookup_fixture, marking_classes_of, parametrize_marker, parametrized_names,
-    requested_fixture_names, searched_conftests,
+    FixtureLookup, home_lookup, lookup_fixture, marking_classes_of, overridden_fixture,
+    parametrize_marker, parametrized_names, requested_fixture_names, searched_conftests,
 };
 use crate::types::infer::original_class_type;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
@@ -69,14 +69,42 @@ pub(super) fn fixture_closure<'db>(
     // pytest checks the marks of the test collected under each node against the names it computes
     // there, so a name any node's closure holds may be used
     let mut closure: FxIndexSet<Name> = FxIndexSet::default();
+    let lookup = |requester: Option<FunctionType<'db>>, name: &Name| {
+        lookup_fixture(db, requester.unwrap_or(test), name).clone()
+    };
     for (node, _) in test_nodes(db, test.definition(db)) {
         // a class that is not seen may hold autouse fixtures and marks
         if node.open {
             return None;
         }
-        closure.extend(closure_at(db, test, node.module, &node.classes)?);
+        closure.extend(closure_at(db, test, node.module, &node.classes, &lookup)?);
     }
     Some(closure.into_iter().collect())
+}
+
+/// [`fixture_closure`] at the home of `test`, the node it is written under, as its body is typed:
+/// every name is looked up from there (see [`home_lookup`])
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn home_fixture_closure<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+) -> Option<Box<[Name]>> {
+    let node = home_node(db, test.definition(db));
+    // a fixture asking for its own name asks for the one it overrides at the test's home
+    let lookup = |requester: Option<FunctionType<'db>>, name: &Name| match requester {
+        None => home_lookup(db, test, name).clone(),
+        Some(fixture) => overridden_fixture(db, &node, fixture.definition(db), name)
+            .unwrap_or(FixtureLookup::Undetermined),
+    };
+    Some(
+        closure_at(db, test, node.module, &node.classes, &lookup)?
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// a name pytest autouses a fixture by for a test, with the fixtures it sets up for that name
@@ -168,12 +196,14 @@ pub(super) fn test_autouse_fixtures<'db>(
 }
 
 /// the names pytest computes for `test` collected from `file` under `classes`, or `None` when they
-/// cannot be bounded
+/// cannot be bounded. `lookup` looks a name up for the test, or, given the fixture asking for its
+/// own name, for that fixture
 fn closure_at<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
     file: ProgramFile<'db>,
     classes: &[Definition<'db>],
+    lookup: &dyn Fn(Option<FunctionType<'db>>, &Name) -> FixtureLookup<'db>,
 ) -> Option<FxIndexSet<Name>> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
     let sessions = session_plugins(db, file);
@@ -218,26 +248,29 @@ fn closure_at<'db>(
             .into_iter()
             .collect();
     let ignored = certainly_direct_names(db, test, file, classes);
-    let mut seen: FxHashSet<(Name, Definition<'db>)> = FxHashSet::default();
-    let mut pending: Vec<(Name, FunctionType<'db>)> =
-        initial.into_iter().map(|name| (name, test)).collect();
+    let mut seen: FxHashSet<(Name, Option<Definition<'db>>)> = FxHashSet::default();
+    let mut pending: Vec<(Name, Option<FunctionType<'db>>)> =
+        initial.into_iter().map(|name| (name, None)).collect();
     while let Some((name, requester)) = pending.pop() {
-        if !seen.insert((name.clone(), requester.definition(db))) {
+        if !seen.insert((
+            name.clone(),
+            requester.map(|requester| requester.definition(db)),
+        )) {
             continue;
         }
         closure.insert(name.clone());
         if ignored.contains(&name) {
             continue;
         }
-        match lookup_fixture(db, requester, &name) {
+        match lookup(requester, &name) {
             FixtureLookup::Found(fixtures) => {
                 for (fixture, _) in fixtures {
-                    let (requests, function) = fixture_requests(db, *fixture)?;
+                    let (requests, function) = fixture_requests(db, fixture)?;
                     for request in requests {
                         if request == name {
-                            pending.push((request, function?));
+                            pending.push((request, Some(function?)));
                         } else {
-                            pending.push((request, test));
+                            pending.push((request, None));
                         }
                     }
                 }

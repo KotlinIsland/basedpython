@@ -66,11 +66,11 @@ use ty_python_core::place::PlaceTable;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::symbol::{ScopedSymbolId, Symbol};
 use ty_python_core::{
-    Program, ProgramFile, Truthiness, UseDefMap, global_scope, place_table, semantic_index,
-    use_def_map,
+    BindingWithConstraintsIterator, Program, ProgramFile, Truthiness, UseDefMap, global_scope,
+    place_table, semantic_index, use_def_map,
 };
 
-use super::is_available_definition;
+use super::is_available_at_home;
 use super::nodes::{module_hook_scopes, with_registered};
 use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
@@ -86,6 +86,26 @@ use crate::types::{
 use crate::{Db, FxIndexMap, FxIndexSet};
 
 mod names;
+
+/// the definitions that may supply a name of `scope` once it has run, from `bindings`, the name's
+/// bindings at the end of the scope, with every call before them taken to return (see
+/// [`DefinitionResolution::from_bindings_assuming_calls_return`])
+///
+/// whether a fixture is bound once its module or class body has run never asks whether a call
+/// before it ends the scope: that would infer the body of the function it calls, which may be a
+/// test or a fixture whose parameters are looked up among these very fixtures. a call that ends a
+/// module fails its import, and pytest then runs none of the module's fixtures
+fn end_of_scope_resolution<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    bindings: BindingWithConstraintsIterator<'db, 'db>,
+) -> DefinitionResolution<'db> {
+    DefinitionResolution::from_bindings_assuming_calls_return(
+        db,
+        &ProgramEnvironment::from_scope(scope),
+        bindings,
+    )
+}
 
 /// Resolves pytest fixtures requested by `parameter`.
 ///
@@ -422,8 +442,9 @@ fn binds_unread_fixture<'db>(
 )]
 fn scope_binds_unread_fixture<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: Name) -> bool {
     if let Some(symbol) = place_table(db, scope).symbol_id(&name) {
-        let resolution = DefinitionResolution::from_bindings(
+        let resolution = end_of_scope_resolution(
             db,
+            scope,
             use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
         );
         for definition in resolution.definitions().iter().copied() {
@@ -490,10 +511,8 @@ fn f_string_named_patterns<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[Na
         let Some(symbol_id) = table.symbol_id(symbol) else {
             continue;
         };
-        let resolution = DefinitionResolution::from_bindings(
-            db,
-            use_def.end_of_scope_symbol_bindings(symbol_id),
-        );
+        let resolution =
+            end_of_scope_resolution(db, scope, use_def.end_of_scope_symbol_bindings(symbol_id));
         for definition in resolution.definitions().iter().copied() {
             if let UnreadDefinition::Pattern { pattern, .. } =
                 unread_definition(db, definition, symbol)
@@ -784,8 +803,9 @@ fn imported_binding<'db>(
             name,
         } => (scope, symbol, name),
     };
-    let resolution = DefinitionResolution::from_bindings(
+    let resolution = end_of_scope_resolution(
         db,
+        scope,
         use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
     );
     let mut binding = UnreadBinding::NotAFixture;
@@ -1108,7 +1128,7 @@ fn module_fixture_candidates<'db>(
         .filter(|symbol| !index.is_computed(symbol))
         .filter_map(|symbol| table.symbol_id(symbol))
         .filter_map(|symbol| {
-            let candidate = symbol_fixture_candidate(db, table, use_def, symbol);
+            let candidate = symbol_fixture_candidate(db, scope, table, use_def, symbol);
             Some((symbol.as_u32(), candidate_named(db, &candidate, &name)?))
         });
     let computed = computed_name_candidates(db, scope)
@@ -1125,13 +1145,14 @@ fn module_fixture_candidates<'db>(
 /// the candidate [`fixture_name_candidates`] makes of the end-of-scope bindings of `symbol`
 fn symbol_fixture_candidate<'db>(
     db: &'db dyn Db,
+    scope: ScopeId<'db>,
     table: &'db PlaceTable,
     use_def: &'db UseDefMap<'db>,
     symbol: ScopedSymbolId,
 ) -> FixtureNameCandidate<'db> {
     let name = table.symbol(symbol).name();
     let resolution =
-        DefinitionResolution::from_bindings(db, use_def.end_of_scope_symbol_bindings(symbol));
+        end_of_scope_resolution(db, scope, use_def.end_of_scope_symbol_bindings(symbol));
     FixtureNameCandidate {
         name: name.clone(),
         exposures: fixture_exposures_from_symbol_definitions(db, name, resolution.definitions())
@@ -1160,7 +1181,7 @@ fn computed_name_candidates<'db>(
         .iter()
         .filter_map(|symbol| table.symbol_id(symbol))
         .map(|symbol| {
-            let candidate = symbol_fixture_candidate(db, table, use_def, symbol);
+            let candidate = symbol_fixture_candidate(db, scope, table, use_def, symbol);
             (symbol.as_u32(), candidate)
         })
         .collect()
@@ -1967,7 +1988,7 @@ pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Unre
 
     for (symbol_id, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let name = table.symbol(symbol_id).name();
-        let resolution = DefinitionResolution::from_bindings(db, bindings);
+        let resolution = end_of_scope_resolution(db, scope, bindings);
         for definition in resolution.definitions().iter().copied() {
             match unread_definition(db, definition, name) {
                 UnreadDefinition::Read | UnreadDefinition::Unread(UnreadBinding::NotAFixture) => {}
@@ -2672,7 +2693,7 @@ pub fn fixture_exposures_for_definition<'db>(
     let index = semantic_index(db, definition.program_file(db));
     let definition_scope = definition.file_scope(db);
     if !is_available_fixture_search_scope(db, index, definition_scope)
-        || !is_available_definition(db, definition)
+        || !is_available_at_home(db, definition)
     {
         return Vec::new();
     }
@@ -3056,7 +3077,7 @@ fn is_available_fixture_search_scope<'db>(
 
             let class_ref = index.scope(scope).node().expect_class();
             let definition = index.expect_single_definition(db, class_ref);
-            is_available_definition(db, definition)
+            is_available_at_home(db, definition)
         }),
         _ => false,
     }
@@ -3134,7 +3155,7 @@ pub(super) fn fixture_name_candidates<'db>(
     for (symbol_id, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let symbol = table.symbol(symbol_id);
         let name = symbol.name();
-        let resolution = DefinitionResolution::from_bindings(db, bindings);
+        let resolution = end_of_scope_resolution(db, scope, bindings);
         let exposures =
             fixture_exposures_from_symbol_definitions(db, name, resolution.definitions());
 
@@ -3869,8 +3890,9 @@ fn fixture_exposures_for_name_in_scope<'db>(
         return Box::default();
     };
 
-    let resolution = DefinitionResolution::from_bindings(
+    let resolution = end_of_scope_resolution(
         db,
+        scope,
         use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
     );
     fixture_exposures_from_symbol_definitions(db, &name, resolution.definitions())

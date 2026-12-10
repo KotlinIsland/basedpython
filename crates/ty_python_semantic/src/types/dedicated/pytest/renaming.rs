@@ -128,7 +128,8 @@ pub fn parameter_request<'db>(
     read_parameter_request(db, parameter, RoleReading::Collected)
 }
 
-/// [`parameter_request`], of a test or a fixture whose role is read as `roles` reads it
+/// [`parameter_request`], of a test or a fixture whose role, and the lookup of whose request, is
+/// read as `roles` reads it
 pub(super) fn read_parameter_request<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
@@ -147,7 +148,7 @@ pub(super) fn read_parameter_request<'db>(
     if !is_fixture_request(db, function, &name) {
         return None;
     }
-    Some(match lookup_fixture(db, function, &name) {
+    Some(match roles.lookup(db, function, &name) {
         FixtureLookup::Found(found) => match &**found {
             [(fixture, _)] => ParameterRequest::Fixture(*fixture),
             _ => ParameterRequest::Fixtures,
