@@ -229,6 +229,40 @@ pub(crate) fn references_to_each(
     found
 }
 
+/// basedpython: where the field the django field string at `offset` names is declared, as the
+/// file and offset of the declaration's name, with the segment of the string `offset` is in
+///
+/// a search started in the string is the one started at the declaration, which the string takes
+/// part in. a segment that spans a relation from the model it points at is spelled by the
+/// relation's related name rather than the field's, and one that names more than one declaration
+/// could only be renamed with all of them, so neither has one
+pub(crate) fn django_field_string_declaration<'db>(
+    model: &SemanticModel<'db>,
+    offset: TextSize,
+) -> Option<(TextRange, ProgramFile<'db>, TextSize)> {
+    let db = model.db();
+    let field = django_field_string_at(model, offset)?;
+    if field.targets.iter().any(|target| target.reverse) {
+        return None;
+    }
+    let mut definitions = field
+        .targets
+        .iter()
+        .flat_map(|target| &target.definitions)
+        .map(ResolvedDefinition::definition);
+    let declaration = definitions.next()??;
+    if definitions.any(|definition| definition != Some(declaration)) {
+        return None;
+    }
+    let file = ProgramFile::new(db, declaration.file(db), model.program_file().program(db));
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    Some((
+        field.range,
+        file,
+        declaration.focus_range(db, &module).range().start(),
+    ))
+}
+
 /// The search [`references`] makes for a target, prepared from what is at the target.
 struct PreparedSearch<'db> {
     search: LocalReferenceSearch<'db>,

@@ -4,7 +4,7 @@ use crate::goto::{ClassCallName, GotoTarget, find_goto_target};
 use crate::goto_implementation::implementations_at_each;
 use crate::module_rename::{FileMove, module_rename_edits};
 use crate::refactor::names::{BASEDPYTHON_WORDS, suggest_for_expression, to_snake_case};
-use crate::references::{ReferencesMode, references};
+use crate::references::{ReferencesMode, django_field_string_declaration, references};
 use crate::{Db, ReferenceTarget};
 use ruff_db::files::{File, FileRange};
 use ruff_db::source::source_text;
@@ -68,6 +68,17 @@ pub fn prepare_rename(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> P
         }
         FixtureAtOffset::Refused(why) => return PreparedRename::Refused(why),
         FixtureAtOffset::None => {}
+    }
+
+    // a string naming a django model field renames the field, and the string with it
+    if let Some((range, declared_in, declared_at)) = django_field_string_declaration(&model, offset)
+    {
+        return match prepare_rename(db, declared_in, declared_at) {
+            PreparedRename::Ready { placeholder, .. } => {
+                PreparedRename::Ready { range, placeholder }
+            }
+            unready => unready,
+        };
     }
 
     // Get the definitions for the symbol at the offset
@@ -241,6 +252,27 @@ pub fn rename_checked(
         FixtureAtOffset::None => {}
     }
 
+    // a string naming a django model field renames the field, and only where the string is among
+    // what that renames: a file outside the project naming a field of the project's isn't searched
+    if let Some((range, declared_in, declared_at)) = django_field_string_declaration(&model, offset)
+    {
+        if let PreparedRename::Refused(why) = prepare_rename(db, declared_in, declared_at) {
+            return Some(RenameOutcome::Refused(why));
+        }
+        let outcome = rename_checked(db, declared_in, declared_at, new_name)?;
+        if let RenameOutcome::Edits(edits) = &outcome
+            && !edits
+                .iter()
+                .any(|edit| edit.file() == file.file(db) && edit.range() == range)
+        {
+            return Some(RenameOutcome::Refused(format!(
+                "the string `{}` names the field, but can't be renamed with it",
+                &source_text(db, file.file(db))[range]
+            )));
+        }
+        return Some(outcome);
+    }
+
     // Get the definitions for the symbol at the offset
     let goto_target = find_goto_target(&model, &module, offset)?;
 
@@ -309,6 +341,9 @@ pub fn rename_extras(
     let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
     let module = parsed.load(db);
     let model = SemanticModel::new(db, file);
+    if let Some((_, declared_in, declared_at)) = django_field_string_declaration(&model, offset) {
+        return rename_extras(db, declared_in, declared_at, new_name);
+    }
     let Some(goto_target) = find_goto_target(&model, &module, offset) else {
         return Vec::new();
     };
@@ -712,6 +747,41 @@ def q():
     # `Book` has no field `place`, so neither string names the one above
     Book.objects.order_by("place")
     Shelf.objects.order_by("book__place")
+"#,
+        );
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+          --> src/blog/queries.by:7:5
+           |
+         7 |     place = models.CharField(max_length=10)
+           |     ^^^^^
+           |
+          ::: src/blog/queries.by:11:30
+           |
+        11 |     Shelf.objects.order_by("-place", "book__title")
+           |                              -----
+        12 |     Shelf.objects.filter(**{"place__icontains": "a"})
+           |                              -----
+        "#);
+    }
+
+    #[test]
+    fn rename_django_field_from_a_string_naming_it() {
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+def q():
+    Shelf.objects.order_by("-place", "book__title")
+    Shelf.objects.filter(**{"pla<CURSOR>ce__icontains": "a"})
+    Book.objects.order_by("place")
 "#,
         );
 

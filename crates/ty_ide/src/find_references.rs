@@ -1,6 +1,9 @@
 use crate::fixture_strings::fixture_string_at;
 use crate::goto::find_goto_target;
-use crate::references::{FixtureReferenceTarget, ReferencesMode, references, references_to_each};
+use crate::references::{
+    FixtureReferenceTarget, ReferencesMode, django_field_string_declaration, references,
+    references_to_each,
+};
 use crate::{Db, ReferenceTarget};
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast::AnyNodeRef;
@@ -42,6 +45,11 @@ pub fn find_references(
         return Some(references);
     }
 
+    // a string naming a django model field refers to the field, so its search is the field's
+    if let Some((_, declared_in, declared_at)) = django_field_string_declaration(&model, offset) {
+        return find_references(db, declared_in, declared_at, include_declaration);
+    }
+
     // Get the definitions for the symbol at the cursor position
     let goto_target = find_goto_target(&model, &module, offset)?;
     references(db, file, &goto_target, mode)
@@ -76,6 +84,11 @@ pub(crate) fn find_references_to_each(
             fixture_string_at(db, file, offset).and_then(|fixture| fixture.references(db, mode))
         {
             found[index] = Some(references);
+            goto_targets.push(None);
+        } else if let Some((_, declared_in, declared_at)) =
+            django_field_string_declaration(&model, offset)
+        {
+            found[index] = find_references(db, declared_in, declared_at, include_declaration);
             goto_targets.push(None);
         } else {
             goto_targets.push(find_goto_target(&model, &module, offset));
@@ -280,6 +293,62 @@ def q():
         12 |     Shelf.objects.filter(**{"place__icontains": "a"})
            |                              -----
         "#);
+    }
+
+    #[test]
+    fn references_from_a_django_field_string() {
+        // a string naming the field is searched from as the field's declaration is
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+def q():
+    Shelf.objects.order_by("-pla<CURSOR>ce", "book__title")
+    Shelf.objects.filter(**{"place__icontains": "a"})
+    Book.objects.order_by("place")
+"#,
+        );
+
+        assert_snapshot!(test.references(), @r#"
+        info[references]: Found 3 references
+          --> src/blog/queries.by:7:5
+           |
+         7 |     place = models.CharField(max_length=10)
+           |     -----
+           |
+          ::: src/blog/queries.by:11:30
+           |
+        11 |     Shelf.objects.order_by("-place", "book__title")
+           |                              -----
+        12 |     Shelf.objects.filter(**{"place__icontains": "a"})
+           |                              -----
+        "#);
+    }
+
+    #[test]
+    fn references_from_a_django_field_string_spanning_a_relation_backwards() {
+        // the segment is spelled by the relation's query name, `shelf`, not by the field `book`
+        let test = crate::goto_definition::test::django_lookup_test(
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+
+def q():
+    Book.objects.order_by("she<CURSOR>lf")
+"#,
+        );
+
+        assert_snapshot!(test.references(), @"No references found");
     }
 
     #[test]
