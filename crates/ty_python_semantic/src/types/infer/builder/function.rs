@@ -1010,6 +1010,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(decorator_inference.expression_types());
             self.deferred_name_loads
                 .extend(decorator_inference.deferred_name_loads.iter().copied());
+            self.type_expression_flags
+                .extend(decorator_inference.type_expression_flags());
             self.bindings.extend(decorator_inference.bindings());
             self.called_functions
                 .extend(decorator_inference.called_functions().iter().copied());

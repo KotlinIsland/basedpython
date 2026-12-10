@@ -600,6 +600,107 @@ mod tests {
         );
     }
 
+    // a value the checker reads as a type because a `TypeForm` is expected of it lowers as
+    // well: left as written, `g(1 or A)` hands `g` the value `1`
+
+    #[test]
+    fn type_form_values_lower() {
+        check(
+            indoc! {"
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                def g(t: TypeForm[object]) -> TypeForm[object]:
+                    return t
+                a = g(A and B)
+                b: TypeForm[A or B] = A and B
+                def h() -> TypeForm[object]:
+                    return A and B
+            "},
+            indoc! {"
+                from ty_extensions import Intersection
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                def g(t: TypeForm[object]) -> TypeForm[object]:
+                    return t
+                a = g(Intersection[A, B])
+                b: TypeForm[A | B] = Intersection[A, B]
+                def h() -> TypeForm[object]:
+                    return Intersection[A, B]
+            "},
+        );
+    }
+
+    #[test]
+    fn type_form_decorator_and_base_arguments_lower() {
+        check(
+            indoc! {"
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                def deco(t: TypeForm[object]) -> object: ...
+                def base(t: TypeForm[object]) -> type: ...
+                @deco(A and B)
+                def f() -> None: ...
+                class C:
+                    @deco(A and B)
+                    def m(self) -> None: ...
+                class D(base(A and B)): ...
+                class E(base(A and B) if True else object): ...
+            "},
+            indoc! {"
+                from ty_extensions import Intersection
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                def deco(t: TypeForm[object]) -> object: ...
+                def base(t: TypeForm[object]) -> type: ...
+                @deco(Intersection[A, B])
+                def f() -> None: ...
+                class C:
+                    @deco(Intersection[A, B])
+                    def m(self) -> None: ...
+                class D(base(Intersection[A, B])): ...
+                class E(base(Intersection[A, B]) if True else object): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn a_base_indexing_a_value_stays_a_value() {
+        check(
+            indoc! {"
+                class A: ...
+                bases = (A, A)
+                class C(bases[1 and 0]): ...
+            "},
+            indoc! {"
+                class A: ...
+                bases = (A, A)
+                class C(bases[1 and 0]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn a_value_satisfying_a_type_form_union_stays_a_value() {
+        check(
+            indoc! {"
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                a: TypeForm[A] | int = 1 and 2
+            "},
+            indoc! {"
+                from typing_extensions import TypeForm
+                class A: ...
+                class B: ...
+                a: TypeForm[A] | int = 1 and 2
+            "},
+        );
+    }
+
     #[test]
     fn newtype_base_lowers() {
         check(

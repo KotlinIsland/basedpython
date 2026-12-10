@@ -723,6 +723,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .nominal_class(self.db(), self.program_environment())
             .map_or(ty, Type::from);
         self.store_expression_type(base, base_ty);
+        self.store_type_expression_flags(base, TypeExpressionFlags::READ_AS_TYPE_FORM);
         Some(base_ty)
     }
 

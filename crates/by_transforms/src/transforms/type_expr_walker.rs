@@ -33,7 +33,7 @@
 //!    through as any other
 //! 10. `Callable[[P1, P2], R]` parameter list elements + return type
 //! 11. a callable type `(int) -> str` or an inline protocol written as a value
-//! 12. class base list
+//! 12. a class base that names or specializes a class. any other base is a value
 //! 13. the type-expression arguments of a typing construct that spells a type through a
 //!     call — `NewType("D", int)`, `TypeVar("T", bound=int)`, the functional
 //!     `NamedTuple` and `TypedDict`. which arguments those are is the type checker's
@@ -41,6 +41,8 @@
 //!     one this lowers without further change
 //! 14. the type a narrowing predicate `a is T` written as a type tests for — the `T` of
 //!     a return guard `def f(a) -> a is T`
+//! 15. a value the checker reads as a type expression because a `TypeForm` is expected
+//!     of it — the argument of `g(1 or A)` where `g` takes a `TypeForm[T]`
 
 use ruff_python_ast::helpers::declaration_annotation_type;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -633,8 +635,24 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                     self.visit_expr(&decorator.expression);
                 }
                 if let Some(arguments) = &c.arguments {
+                    // a base is a type where it names a class or specializes one, `list[A & B]`.
+                    // any other base is a value python evaluates, `show(A and B)` or
+                    // `bases[1 and 0]`, holding a type only where the checker reads one, as it
+                    // reads the tuple type of `class Row((*: int))`
                     for base in &arguments.args {
-                        self.visit_root(base, RootKind::Evaluated);
+                        let is_type = self.types.is_none()
+                            || match base {
+                                Expr::Name(_) | Expr::Attribute(_) => true,
+                                Expr::Subscript(subscript) => {
+                                    self.is_known_type_subscript(&subscript.value)
+                                }
+                                _ => false,
+                            };
+                        if is_type {
+                            self.visit_root(base, RootKind::Evaluated);
+                        } else {
+                            self.visit_expr(base);
+                        }
                     }
                     for kw in &arguments.keywords {
                         // class kwargs (e.g. `metaclass=Meta`) are runtime
@@ -662,6 +680,14 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                 self.visit_root(expr, RootKind::Application);
                 return;
             }
+        }
+        // a value the checker reads as a type because a `TypeForm` is expected of it
+        if self
+            .types
+            .is_some_and(|types| types.is_read_as_type_form(expr))
+        {
+            self.visit_root(expr, RootKind::Evaluated);
+            return;
         }
         // a callable type and an inline protocol are types wherever they stand
         if matches!(expr, Expr::CallableType(_) | Expr::ProtocolType(_)) {

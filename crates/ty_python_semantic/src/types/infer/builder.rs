@@ -9114,6 +9114,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             && let Some(ty) = self.infer_type_form_contextual_expression(expression, target)
         {
             self.store_expression_type(expression, ty);
+            if self.is_basedpython_file() {
+                self.store_type_expression_flags(
+                    expression,
+                    TypeExpressionFlags::READ_AS_TYPE_FORM,
+                );
+            }
             return ty;
         }
 
@@ -19248,13 +19254,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             region: _,
             cycle_recovery: _,
             qualifiers: _,
-            type_expression_flags: _,
+            type_expression_flags,
         } = self;
         let context = context.finish();
 
         FunctionDecoratorInference {
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
+            type_expression_flags: FrozenMap::from(type_expression_flags),
             expression_types: expressions.freeze(),
             bindings: bindings.into_boxed_slice(),
             called_functions: called_functions

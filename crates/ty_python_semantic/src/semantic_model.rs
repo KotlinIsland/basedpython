@@ -1360,6 +1360,20 @@ impl<'db> SemanticModel<'db> {
             .contains(TypeExpressionFlags::READ_DEFERRED)
     }
 
+    /// basedpython: whether inference reads `expr`, written where a value goes, as a type
+    /// expression, because the type it is expected to have is a `TypeForm`: the argument of
+    /// `g(1 or A)` where `g` takes a `TypeForm[T]`
+    pub fn is_read_as_type_form(&self, expr: &Expr) -> bool {
+        let file = self.program_file();
+        let index = semantic_index(self.db, file);
+        let Some(file_scope) = index.try_expression_scope_id(&ast::ExprRef::from(expr)) else {
+            return false;
+        };
+        infer_complete_scope_types(self.db, file_scope.to_scope_id(self.db, file))
+            .type_expression_flags(expr)
+            .contains(TypeExpressionFlags::READ_AS_TYPE_FORM)
+    }
+
     /// basedpython: whether an attribute access resolves through an *implicit
     /// receiver* — `x.fn` where `fn` names a receiver callable (`int.() -> str`)
     /// in scope rather than a member of `x`. The transpiler rewrites those to

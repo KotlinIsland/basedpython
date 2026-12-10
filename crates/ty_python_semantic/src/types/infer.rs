@@ -216,6 +216,12 @@ bitflags::bitflags! {
         /// may be bound only further on, and the transpiler writes it as the forward reference
         /// python reads lazily
         const READ_DEFERRED = 1 << 3;
+
+        /// basedpython: a value position inference reads as a type expression in place of a
+        /// value: the argument of `g(1 or A)` where `g` takes a `TypeForm[T]`, or a class base
+        /// spelled as a tuple type, `class Row((*: int))`. the transpiler writes it as the type
+        /// it spells
+        const READ_AS_TYPE_FORM = 1 << 4;
     }
 }
 
@@ -419,6 +425,9 @@ pub(crate) fn function_known_decorator_flags<'db>(
 pub(crate) struct FunctionDecoratorInference<'db> {
     expression_types: FrozenMap<ExpressionNodeKey, Type<'db>>,
     deferred_name_loads: FrozenSet<ExpressionNodeKey>,
+    /// basedpython: how the decorators' expressions are read, as the argument of `@deco(A and B)`
+    /// is read as a type where `deco` takes a `TypeForm`
+    type_expression_flags: FrozenMap<ExpressionNodeKey, TypeExpressionFlags>,
     bindings: Box<[(Definition<'db>, Type<'db>)]>,
     called_functions: Box<[FunctionType<'db>]>,
     legacy_aliases: Box<[Definition<'db>]>,
@@ -448,6 +457,12 @@ impl<'db> FunctionDecoratorInference<'db> {
 
     fn bindings(&self) -> impl ExactSizeIterator<Item = (Definition<'db>, Type<'db>)> + '_ {
         self.bindings.iter().copied()
+    }
+
+    fn type_expression_flags(
+        &self,
+    ) -> impl Iterator<Item = (ExpressionNodeKey, TypeExpressionFlags)> + '_ {
+        self.type_expression_flags.iter().copied()
     }
 
     fn called_functions(&self) -> &[FunctionType<'db>] {

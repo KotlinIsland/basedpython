@@ -668,6 +668,11 @@ pub(crate) trait TypeInfo {
     /// [`SemanticModel::is_read_deferred`]
     fn is_read_deferred(&self, expr: &Expr) -> bool;
 
+    /// whether the checker reads `expr`, written where a value goes, as a type expression,
+    /// because the type it is expected to have is a `TypeForm` — see
+    /// [`SemanticModel::is_read_as_type_form`]
+    fn is_read_as_type_form(&self, expr: &Expr) -> bool;
+
     /// whether every name `expr` reads holds, where it is written, the binding the checker
     /// resolved when the program runs, so `expr` can be written into code that runs there
     fn reads_names_bound_where_written(&self, expr: &Expr) -> bool;
@@ -1628,6 +1633,10 @@ impl TypeInfo for LoweringModel<'_> {
 
     fn is_read_deferred(&self, expr: &Expr) -> bool {
         SemanticModel::is_read_deferred(self, expr)
+    }
+
+    fn is_read_as_type_form(&self, expr: &Expr) -> bool {
+        SemanticModel::is_read_as_type_form(self, expr)
     }
 
     fn class_body_member_name(&self, name: &ExprName) -> Option<String> {
