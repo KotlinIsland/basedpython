@@ -693,6 +693,27 @@ assert not is_int(C())  # `bool` does not accept `int`
 assert is_true(C())  # `bool` does accept `Literal[True]`
 ```
 
+## a range type argument is checked
+
+A range has a runtime object of its own, which a reified annotation evaluates to, so a member
+specialized to a range is checked as a literal one is, against the range's ends, and the test is not
+an `erased-type-check`:
+
+```by
+from typing import Protocol
+from ty_extensions import LiteralRange
+
+class Getter[T](Protocol):
+    def get(self) -> T: ...
+
+class Holder[in out T](Protocol):
+    a: T
+
+def f(x: object):
+    reveal_type(x is Getter[LiteralRange[0, 3]])  # revealed: bool
+    reveal_type(x is Holder[LiteralRange[0, 3]])  # revealed: bool
+```
+
 ## a protocol mixing data and method members is checked
 
 A protocol with both data and method members is checked member by member — each contributes its own

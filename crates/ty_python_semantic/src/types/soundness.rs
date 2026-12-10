@@ -64,16 +64,7 @@ impl CheckTarget {
             Self::Class(name) => name.clone(),
             Self::NoneType => RuntimeSpelling::text("type(None)"),
             Self::ClassValue => RuntimeSpelling::helper(SpellingHelper::ClassValue),
-            Self::IntRange { start, stop } => {
-                let end = |end: Option<String>| end.unwrap_or_else(|| "None".to_owned());
-                let mut spelling = RuntimeSpelling::helper(SpellingHelper::IntRange);
-                spelling.push_str(&format!(
-                    "({}, {})",
-                    end(start.map(|start| start.to_string())),
-                    end(stop.map(|stop| stop.to_string())),
-                ));
-                spelling
-            }
+            Self::IntRange { start, stop } => RuntimeSpelling::int_range(*start, *stop),
             Self::AnyOf(parts) => {
                 let mut spelling = RuntimeSpelling::text("(");
                 spelling.push(&RuntimeSpelling::join(

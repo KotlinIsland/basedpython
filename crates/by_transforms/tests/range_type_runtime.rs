@@ -169,7 +169,7 @@ def test[T](x: object) -> bool:
 
 class Out[out T]:
     def __init__(self, v: T):
-        self.v = v
+        pass
 
 assert test[Out[LiteralRange[0, 10]]](Out[LiteralRange[2, 5]](3))
 assert test[Out[LiteralRange[0, 10]]](Out[LiteralRange[2, 3]](2))
@@ -204,6 +204,229 @@ fn a_range_type_argument_relates_as_the_checker_says() {
         ..Config::default()
     };
     run_program(&python, RANGE_VARIANCE_PROGRAM, &config);
+}
+
+/// a type argument solved to a range records the range rather than `int`, and a test or a checked
+/// cast against a specialization holding a range checks the range: a value recording `int` fits
+/// neither, as it fits neither to the checker. a protocol member specialized to a range is checked
+/// against the range a reified annotation evaluates to
+const SOLVED_RANGE_PROGRAM: &str = r#"
+import pickle
+from typing import Protocol
+from ty_extensions import LiteralRange
+
+class A[T]:
+    def __init__(self, v: T):
+        self.v = v
+
+def is_a(x: object) -> bool:
+    return x is A[LiteralRange[0, 3]]
+
+def casts(x: object) -> bool:
+    try:
+        x cast! A[LiteralRange[0, 3]]
+    except TypeError:
+        return False
+    return True
+
+def r() -> LiteralRange[0, 3]:
+    return 1
+
+assert is_a(A[LiteralRange[0, 3]](2))
+assert is_a(A(r())), "the solved type argument is the range"
+assert not is_a(A[int](99))
+assert not is_a(A[LiteralRange[0, 4]](2))
+assert casts(A[LiteralRange[0, 3]](2))
+assert not casts(A[int](99))
+assert is_a(pickle.loads(pickle.dumps(A(r())))), "a recorded range survives pickling"
+
+def is_pair(x: object) -> bool:
+    return x is tuple[LiteralRange[0, 3], str]
+
+assert is_pair((1, "a"))
+assert not is_pair((99, "a"))
+assert not is_pair((True, "a"))
+
+class Out[out T]:
+    def __init__(self, v: T):
+        pass
+
+def fits(x: object) -> bool:
+    return x is Out[LiteralRange[0, 10]]
+
+assert fits(Out[LiteralRange[2, 5]](3))
+assert fits(Out[1](1))
+assert not fits(Out[LiteralRange[0, 99]](3))
+assert not fits(Out[int](3))
+assert not fits(Out[True](True))
+
+class Getter[T](Protocol):
+    def get(self) -> T: ...
+
+class Holder[in out T](Protocol):
+    a: T
+
+class GetsSmall:
+    def get(self) -> LiteralRange[1, 3]:
+        return 1
+
+class GetsInt:
+    def get(self) -> int:
+        return 99
+
+class HoldsSmall:
+    a: LiteralRange[0, 3] = 1
+
+class HoldsInt:
+    a: int = 99
+
+def gets(x: object) -> bool:
+    return x is Getter[LiteralRange[0, 3]]
+
+def holds(x: object) -> bool:
+    return x is Holder[LiteralRange[0, 3]]
+
+assert gets(GetsSmall()), "a method return is covariant"
+assert not gets(GetsInt())
+assert holds(HoldsSmall()), "an invariant member is exact"
+assert not holds(HoldsInt())
+
+print("ok")
+"#;
+
+#[test]
+fn a_type_argument_solved_to_a_range_records_the_range() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    let config = Config {
+        min_version: python.version,
+        ..Config::default()
+    };
+    run_program(&python, SOLVED_RANGE_PROGRAM, &config);
+}
+
+/// a program's own `_by_int_range` is its own, and a range type argument still reaches the
+/// helper that makes the range
+const OWN_INT_RANGE_NAME_PROGRAM: &str = r#"
+from ty_extensions import LiteralRange
+
+_by_int_range = 5
+
+class A[T]:
+    def __init__(self, v: T):
+        self.v = v
+
+def r() -> LiteralRange[0, 3]:
+    return 1
+
+def is_a(x: object) -> bool:
+    return x is A[LiteralRange[0, 3]]
+
+assert is_a(A(r()))
+assert not is_a(A[int](99))
+assert _by_int_range == 5
+print("ok")
+"#;
+
+#[test]
+fn a_program_may_use_the_name_of_the_helper_that_makes_a_range() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    let config = Config {
+        min_version: python.version,
+        ..Config::default()
+    };
+    run_program(&python, OWN_INT_RANGE_NAME_PROGRAM, &config);
+}
+
+/// a module that both imports `LiteralRange` and checks a value against a range is given the
+/// runtime's range once: the definitions the soundness check needed are the ones
+/// `_ByLiteralRange` reads, so a range is the same object whichever made it, and pickles as a
+/// call of the one `_by_int_range`
+const ONE_RANGE_RUNTIME_PROGRAM: &str = r#"
+import pickle
+from typing import Any
+from ty_extensions import LiteralRange
+
+def f(a: Any) -> LiteralRange[0, 3]:
+    return a
+
+class A[T]:
+    def __init__(self, v: T):
+        self.v = v
+
+def is_a(x: object) -> bool:
+    return x is A[LiteralRange[0, 3]]
+
+assert f(1) == 1
+assert is_a(A(f(2)))
+small = LiteralRange[0, 3]
+assert pickle.loads(pickle.dumps(small)) === small
+print("ok")
+"#;
+
+#[test]
+fn a_module_is_given_the_range_runtime_once() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    let config = Config {
+        min_version: python.version,
+        ..Config::default()
+    };
+    let transpiled =
+        transpile(ONE_RANGE_RUNTIME_PROGRAM, &config).expect("transpile should succeed");
+    for definition in [
+        "class _ByIntRange(",
+        "_by_int_ranges = ",
+        "def _by_int_range(",
+    ] {
+        assert_eq!(
+            transpiled.matches(definition).count(),
+            1,
+            "`{definition}` in:\n{transpiled}"
+        );
+    }
+    assert!(!transpiled.contains("_by_int_range2"), "{transpiled}");
+    run_program(&python, ONE_RANGE_RUNTIME_PROGRAM, &config);
+}
+
+/// a reified type parameter solved to a range holds the range
+const SOLVED_RANGE_IN_A_CELL_PROGRAM: &str = r#"
+from ty_extensions import LiteralRange
+
+def r() -> LiteralRange[0, 3]:
+    return 1
+
+def solved[reified T](t: T, x: object) -> bool:
+    return x is T
+
+def first[reified T](t: T, x: object) -> T:
+    if x is T:
+        return x
+    return t
+
+assert solved(r(), 2)
+assert not solved(r(), 7)
+assert not solved(r(), True)
+assert first(r(), 7) == 1
+assert first(r(), 2) == 2
+print("ok")
+"#;
+
+/// reifying a type parameter needs python 3.12
+#[test]
+fn a_reified_type_parameter_solved_to_a_range_holds_the_range() {
+    let Some(python) = python(PythonVersion::PY312) else {
+        return;
+    };
+    let config = Config {
+        min_version: python.version,
+        ..Config::default()
+    };
+    run_program(&python, SOLVED_RANGE_IN_A_CELL_PROGRAM, &config);
 }
 
 /// transpile `program` with `config` and run its module-level `assert`s on `python`

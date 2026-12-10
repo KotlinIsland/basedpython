@@ -181,8 +181,15 @@ pub fn with_told_rows<'a>(python: &str, rows: impl Iterator<Item = &'a String>) 
 /// the helpers a module whose own code uses their names reads under names of their own
 /// ([`WrittenNames::helper`](crate::transforms::repeated_underscore::WrittenNames::helper)):
 /// the ones a checker's spelling of a type writes
-pub(crate) const READ_THROUGH_WRITTEN_NAMES: [Helper; 6] =
-    [LITERAL, VARIANCE, OUT, IN, SPECIALIZATION, CLASS_VALUE];
+pub(crate) const READ_THROUGH_WRITTEN_NAMES: [Helper; 7] = [
+    LITERAL,
+    VARIANCE,
+    OUT,
+    IN,
+    SPECIALIZATION,
+    CLASS_VALUE,
+    INT_RANGE,
+];
 
 mod global_reads;
 

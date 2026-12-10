@@ -330,6 +330,7 @@ fn transpile_with_report(
     let (final_output, lazy_columns) = run_lazy_import_phase(
         final_output,
         config,
+        written_names,
         &model.eagerly_imported_modules(),
         &model.eagerly_imported_names(),
         &quotes.texts(),
@@ -769,6 +770,7 @@ pub fn transpile_typed_with_report(
     let (final_output, lazy_columns) = run_lazy_import_phase(
         final_output,
         config,
+        written_names,
         &eager_imports,
         &eager_names,
         &quotes.texts(),
@@ -1210,11 +1212,16 @@ fn run_import_redirect_phase(
 /// the module is executing. `quotes` are the type expressions inside the forward
 /// references the lowering wrote as strings, recorded as it wrote them
 ///
+/// `authored` is the names of the module as it was written, which say what a helper this phase
+/// gives the module is read by, as they said for the helpers phase 0 gave it. `source` spells the
+/// names of those helpers already, so asking it would give the same helper a second name
+///
 /// A stub defers nothing: it is never executed, and deferring its imports would
 /// hand a checker a call result where the stub declares a module or a class
 fn run_lazy_import_phase(
     source: String,
     config: &Config,
+    authored: WrittenNames,
     eager: &[String],
     eager_names: &[String],
     quotes: &[String],
@@ -1334,7 +1341,7 @@ fn run_lazy_import_phase(
     if let Some(module) = config.runtime_module.as_deref()
         && !helpers.is_empty()
     {
-        let line = runtime::import_line(module, helpers.iter().copied(), written);
+        let line = runtime::import_line(module, helpers.iter().copied(), authored);
         let before = body.clone();
         let left_over = transforms::ast_driver::merge_into_own_imports(&mut body, vec![line]);
         if before != body {
@@ -1346,7 +1353,7 @@ fn run_lazy_import_phase(
             body = spliced;
         }
     } else {
-        let preamble = runtime_preamble(config, &helpers, &body, written);
+        let preamble = runtime_preamble(config, &helpers, &body, authored);
         if !preamble.is_empty() {
             let (spliced, columns) = splice_helpers_described(&body, &preamble);
             described = columns::compose(&columns, &described);
@@ -1442,7 +1449,17 @@ fn runtime_entries(
         ruff_python_parser::parse_unchecked_source(module, ruff_python_ast::PySourceType::Python);
     let code = transforms::repeated_underscore::CodeNames::of(parsed.suite());
     let written = transforms::repeated_underscore::WrittenNames::new(module).with_code(&code);
-    let definitions = runtime::inline(helpers.iter().copied(), parsed.suite(), written, as_written);
+    // a definition an earlier phase already pasted is there for these helpers to read too:
+    // `_ByLiteralRange` reads the `_by_int_range` a soundness check needed first
+    let pasted: HashSet<&str> = runtime::pasted_definitions(parsed.suite(), module)
+        .into_iter()
+        .map(|range| module[range].trim_end())
+        .collect();
+    let definitions: Vec<String> =
+        runtime::inline(helpers.iter().copied(), parsed.suite(), written, as_written)
+            .into_iter()
+            .filter(|definition| !pasted.contains(definition.trim_end()))
+            .collect();
     written
         .builtin_imports(&definitions.concat(), config.min_version.minor)
         .into_iter()

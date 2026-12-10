@@ -962,6 +962,9 @@ fn spell_type<'db>(
                 LiteralValueSpelling::Value(value) => Some(
                     RuntimeSpelling::literal(&value).telling(told_classes_of_type(db, env, ty)),
                 ),
+                LiteralValueSpelling::Type(spelling) => {
+                    Some(spelling.telling(told_classes_of_type(db, env, ty)))
+                }
                 LiteralValueSpelling::Unknown => None,
                 LiteralValueSpelling::NotRecordable => {
                     spell_type(db, env, file, literal.fallback_instance(db, env), cells)
@@ -1026,6 +1029,9 @@ fn spell_new_type_name<'db>(
 enum LiteralValueSpelling {
     /// the value, as a python expression
     Value(RuntimeSpelling),
+    /// a literal type of more than one value that the runtime has an object for, as the python
+    /// expression that makes it: a range is `_by_int_range(start, stop)`
+    Type(RuntimeSpelling),
     /// an enum member whose class has no spelling where the expression is written
     Unknown,
     /// a type the runtime has no way of telling apart from its class: a `float` or `complex`,
@@ -1059,8 +1065,14 @@ fn literal_value_spelling<'db>(
         LiteralValueTypeKind::LiteralString
         | LiteralValueTypeKind::Float(_)
         | LiteralValueTypeKind::Complex(_)
-        | LiteralValueTypeKind::Template(_)
-        | LiteralValueTypeKind::IntRange(_) => return LiteralValueSpelling::NotRecordable,
+        | LiteralValueTypeKind::Template(_) => return LiteralValueSpelling::NotRecordable,
+        LiteralValueTypeKind::IntRange(range) => {
+            let interval = range.interval(db);
+            return LiteralValueSpelling::Type(RuntimeSpelling::int_range(
+                interval.lower(),
+                interval.stop(),
+            ));
+        }
     })
 }
 
@@ -3459,7 +3471,7 @@ fn protocol_member_spelling<'db>(
     if let Type::LiteralValue(literal) = ty
         && !matches!(
             literal_value_spelling(db, env, file, literal, TypeParamCells::Written),
-            LiteralValueSpelling::Value(_)
+            LiteralValueSpelling::Value(_) | LiteralValueSpelling::Type(_)
         )
     {
         return None;

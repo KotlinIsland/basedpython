@@ -165,6 +165,19 @@ impl RuntimeSpelling {
         spelling
     }
 
+    /// the range `LiteralRange[start, stop]`, which the runtime makes with `_by_int_range`. `None` is an
+    /// open end, and `stop` is past `i64` for a range whose last value is `i64::MAX`
+    pub(crate) fn int_range(start: Option<i64>, stop: Option<i128>) -> Self {
+        let end = |end: Option<String>| end.unwrap_or_else(|| "None".to_owned());
+        let mut spelling = Self::helper(SpellingHelper::IntRange);
+        spelling.push_str(&format!(
+            "({}, {})",
+            end(start.map(|start| start.to_string())),
+            end(stop.map(|stop| stop.to_string())),
+        ));
+        spelling
+    }
+
     /// the `str` value `value`
     pub fn string(value: &str) -> Self {
         Self {
