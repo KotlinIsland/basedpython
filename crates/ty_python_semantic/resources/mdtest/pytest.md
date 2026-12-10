@@ -4139,10 +4139,76 @@ class TestBase:
 class TestPatched(TestBase): ...
 ```
 
+A `pytest_generate_tests` hook that may add marks to `metafunc.definition`, here by handing it to a
+function the checker does not follow, writes to the item's own state, which is outside what is
+verified. The values of the marks that are read are checked as they are:
+
+`marks/conftest.py`:
+
+```py
+def pytest_generate_tests(metafunc):
+    configure(metafunc.definition)
+
+def configure(definition): ...
+```
+
+`marks/test_marks.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_p(x: int) -> None: ...  # ok
+```
+
+## A binding of a dynamic value is passed beside the fixtures behind it
+
 A binding whose value has a dynamic type, as one `json.loads` or `pytest.importorskip` gives, may
-hold a fixture of any name. That is a source that is read: its value is dynamic, which a parameter
-of any type admits, so a module that imports a test and holds one is not reported. pytest passes the
-test the `conftest.py`'s `impl` under both modules here:
+hold a fixture of any name. That is a source that is read: where it holds a fixture of the name,
+pytest passes a value of a dynamic type, which a parameter of any type admits, and where it does
+not, pytest passes what the scopes further out give.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+pytest passes the test the `conftest.py`'s `impl` under both modules here, which is what its body
+was typed with, so a module that imports a test and holds such a binding is not reported:
 
 `dynamic/conftest.py`:
 
@@ -4182,26 +4248,78 @@ from test_dynamic_a import test_x
 odf = json.loads("{}") if os.environ.get("ODF") is not None else None
 ```
 
-A `pytest_generate_tests` hook that may add marks to `metafunc.definition`, here by handing it to a
-function the checker does not follow, writes to the item's own state, which is outside what is
-verified. The values of the marks that are read are checked as they are:
+The fixture behind the binding is checked as any other is. Here the `conftest.py`'s `db` provides a
+`str` wherever `db` holds no fixture, which a parameter annotated `int` does not admit, whether it
+is a test's, a fixture's, or a test's whose class holds the binding:
 
-`marks/conftest.py`:
-
-```py
-def pytest_generate_tests(metafunc):
-    configure(metafunc.definition)
-
-def configure(definition): ...
-```
-
-`marks/test_marks.py`:
+`behind/conftest.py`:
 
 ```py
 import pytest
 
-@pytest.mark.parametrize("x", [1, 2])
-def test_p(x: int) -> None: ...  # ok
+@pytest.fixture
+def db():
+    return "a string"
+```
+
+`behind/test_behind.py`:
+
+```py
+import json
+import pytest
+
+db = json.loads("{}").get("db")
+
+@pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `client` is set up for `test_client` collected under `behind/test_behind.py`, where `db` provides `Unknown | str`"
+def client(db: int) -> int:
+    return db
+
+def test_client(client) -> None: ...
+
+# error: [inconsistent-fixture-type] "`test_it` is collected under `behind/test_behind.py`, where `db` provides `Unknown | str`, but its body was typed with `int`"
+def test_it(db: int) -> None: ...
+
+class TestAttribute:
+    db = json.loads("{}").get("db")
+
+    # error: [inconsistent-fixture-type] "`test_class` is collected under `behind/test_behind.py::TestAttribute`, where `db` provides `Unknown | str`"
+    def test_class(self, db: int) -> None: ...
+```
+
+A source behind the binding that the checker cannot read is reported as unverifiable, as it would be
+without the binding:
+
+`unread/conftest.py`:
+
+```py
+import pytest
+
+for name in ["impl"]:
+    globals()[name] = pytest.fixture(lambda: "s", name=name)
+```
+
+`unread/test_unread_a.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def impl() -> int:
+    return 1
+
+# error: [unverifiable-fixture-type] "`test_x` is collected under `unread/test_unread_b.py`, where `unread/conftest.py` may hold a fixture `impl` the checker does not read"
+def test_x(impl) -> None:
+    reveal_type(impl)  # revealed: int
+```
+
+`unread/test_unread_b.py`:
+
+```py
+import json
+from test_unread_a import test_x
+
+data = json.loads("{}")
 ```
 
 ## A fixture asking for a plugin's fixture is passed it, behind which there is none

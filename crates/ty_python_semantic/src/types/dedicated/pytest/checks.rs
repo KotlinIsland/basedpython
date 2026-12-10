@@ -309,7 +309,16 @@ impl<'db, 'a> Checks<'db, 'a> {
             .into_iter()
             .map(|(node, test, value)| {
                 let provided = match &value {
-                    SiteValue::Fixtures(fixtures) => Some(provided_type(db, env, &node, fixtures)),
+                    // a binding of a dynamic value that may be the fixture passes a value of a
+                    // dynamic type, beside what the fixtures behind it provide
+                    SiteValue::Fixtures { fixtures, dynamic } => Some(
+                        provided_type(db, env, &node, fixtures).map(|provided| match dynamic {
+                            Some(_) => {
+                                UnionType::from_elements(db, env, [Type::unknown(), provided])
+                            }
+                            None => provided,
+                        }),
+                    ),
                     SiteValue::Direct(_) | SiteValue::Undetermined(_) => None,
                 };
                 (node, test, value, provided)
@@ -321,7 +330,7 @@ impl<'db, 'a> Checks<'db, 'a> {
             .iter()
             .all(|(_, _, value, _)| matches!(value, SiteValue::Undetermined(_)))
             || items.iter().any(|(_, _, value, provided)| match value {
-                SiteValue::Fixtures(_) => *provided == Some(home),
+                SiteValue::Fixtures { .. } => *provided == Some(home),
                 SiteValue::Direct(values) => matches!(
                     home_values,
                     Some(values::DirectValues::Read(home_values)) if home_values == values
@@ -346,7 +355,7 @@ impl<'db, 'a> Checks<'db, 'a> {
         let mut reported: Vec<Type<'db>> = Vec::new();
         for (node, test, value, provided) in items {
             let (passed, source) = match &value {
-                SiteValue::Fixtures(fixtures) => {
+                SiteValue::Fixtures { fixtures, dynamic } => {
                     let Some(Some(provided)) = provided else {
                         continue;
                     };
@@ -355,7 +364,10 @@ impl<'db, 'a> Checks<'db, 'a> {
                     }
                     (
                         provided,
-                        Passed::Fixture(fixtures.first().map(|(fixture, _)| *fixture)),
+                        Passed::Fixture {
+                            fixture: fixtures.first().map(|(fixture, _)| *fixture),
+                            dynamic: *dynamic,
+                        },
                     )
                 }
                 SiteValue::Direct(values) => {
@@ -433,7 +445,7 @@ impl<'db, 'a> Checks<'db, 'a> {
                 )
             };
             let mut diagnostic = match source {
-                Passed::Fixture(_) => builder.into_diagnostic(format_args!(
+                Passed::Fixture { .. } => builder.into_diagnostic(format_args!(
                     "{item}, where `{name}` provides `{}`, but its body was typed with `{}`",
                     passed.display(db, env),
                     typed.display(db, env),
@@ -446,14 +458,24 @@ impl<'db, 'a> Checks<'db, 'a> {
                 )),
             };
             match source {
-                Passed::Fixture(Some(fixture)) => {
-                    let module = parsed_module(db, fixture.python_file(db)).load(db);
-                    diagnostic.annotate(
-                        Annotation::secondary(Span::from(fixture.focus_range(db, &module)))
-                            .message(format_args!("the `{name}` pytest finds there")),
-                    );
+                Passed::Fixture { fixture, dynamic } => {
+                    if let Some(fixture) = fixture {
+                        let module = parsed_module(db, fixture.python_file(db)).load(db);
+                        diagnostic.annotate(
+                            Annotation::secondary(Span::from(fixture.focus_range(db, &module)))
+                                .message(format_args!("the `{name}` pytest finds there")),
+                        );
+                    }
+                    if let Some(dynamic) = dynamic {
+                        let module = parsed_module(db, dynamic.python_file(db)).load(db);
+                        diagnostic.annotate(
+                            Annotation::secondary(Span::from(dynamic.focus_range(db, &module)))
+                                .message(format_args!(
+                                    "found first where this holds a fixture `{name}`"
+                                )),
+                        );
+                    }
                 }
-                Passed::Fixture(None) => {}
                 Passed::Parametrized(value) => {
                     diagnostic.annotate(
                         Annotation::secondary(
@@ -1046,8 +1068,12 @@ fn definition_name<'db>(db: &'db dyn Db, definition: Definition<'db>) -> String 
 /// where a value pytest passes at an item comes from
 #[derive(Clone, Copy)]
 enum Passed<'db> {
-    /// a fixture, the first of those pytest may find
-    Fixture(Option<Definition<'db>>),
+    /// a fixture, the first of those pytest may find, and a binding of a dynamic value nearer than
+    /// it that may hold a fixture of the name
+    Fixture {
+        fixture: Option<Definition<'db>>,
+        dynamic: Option<Definition<'db>>,
+    },
     /// a `parametrize` mark of the item, of which the first value that does not fit
     Parametrized(PassedValue<'db>),
 }

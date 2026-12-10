@@ -991,6 +991,129 @@ fn overridden_in_module<'db>(
     ))
 }
 
+/// what the check pass's replay of an item finds for a request of a name from a node (see
+/// [`replayed_lookup`])
+#[derive(Debug, Clone)]
+struct ReplayedLookup<'db> {
+    /// what the scopes past every binding of a dynamic value give
+    lookup: FixtureLookup<'db>,
+    /// the first binding of a dynamic value passed over, which may hold a fixture of the name
+    dynamic: Option<Definition<'db>>,
+}
+
+/// look up `name` for the tests collected under `node`, as pytest finds it for an item, from the
+/// scope at `start`, with `excluded`, the fixture asking, left out (see [`lookup_in_scopes`])
+///
+/// a scope that may hold a fixture of the name only through a binding whose value has a dynamic
+/// type, as one `json.loads` or `pytest.importorskip` gives, is a source that is read: where the
+/// value is a fixture of the name it provides a value of a dynamic type, and where it is not, the
+/// scopes further out give the name. so the lookup passes over it, and the replay passes what those
+/// scopes give beside a dynamic value
+///
+/// ```py
+/// # conftest.py
+/// @pytest.fixture
+/// def db(): return "a string"
+///
+/// # test_a.py
+/// db = json.loads("{}").get("db")   # a fixture, or not
+///
+/// def test_it(db: int): ...          # passed `str` where `db` is not a fixture
+/// ```
+fn replayed_lookup<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    start: usize,
+    excluded: Option<Definition<'db>>,
+    name: &Name,
+) -> ReplayedLookup<'db> {
+    let env = ProgramEnvironment::from_file(node.module);
+    let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
+        .chain(searched_conftests(db, node.module).iter().copied())
+        .collect();
+    let mut start = start;
+    let mut dynamic = None;
+    loop {
+        let lookup = lookup_in_scopes(
+            db,
+            &env,
+            node.module,
+            &node.classes,
+            &modules,
+            start,
+            excluded,
+            name,
+            None,
+        );
+        if let FixtureLookup::Undetermined(Unread::Fixtures(scope)) = &lookup
+            && let Some(position) = scope_position(&node.classes, &modules, *scope)
+            && position >= start
+            && let Some(binding) = dynamic_fixture_binding(db, *scope, name)
+        {
+            dynamic.get_or_insert(binding);
+            start = position + 1;
+            continue;
+        }
+        return ReplayedLookup { lookup, dynamic };
+    }
+}
+
+/// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
+/// asks for the name itself in the replay of an item (see [`replayed_lookup`]): the fixture it
+/// overrides. `None` where none of the node's scopes gives it, as for [`overridden_fixture`]
+fn replayed_override<'db>(
+    db: &'db dyn Db,
+    node: &nodes::CollectionNode<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+) -> Option<ReplayedLookup<'db>> {
+    let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
+        .chain(searched_conftests(db, node.module).iter().copied())
+        .collect();
+    let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
+        return overridden_fixture(db, node, fixture, name).map(|lookup| ReplayedLookup {
+            lookup,
+            dynamic: None,
+        });
+    };
+    Some(replayed_lookup(db, node, position, Some(fixture), name))
+}
+
+/// the position of `scope` among `classes` then `modules`, as [`lookup_in_scopes`] counts them
+fn scope_position<'db>(
+    classes: &[Definition<'db>],
+    modules: &[(ProgramFile<'db>, bool)],
+    scope: UnreadScope<'db>,
+) -> Option<usize> {
+    match scope {
+        UnreadScope::Class(class) => classes.iter().position(|searched| *searched == class),
+        UnreadScope::Module(module) => modules
+            .iter()
+            .position(|(searched, _)| *searched == module)
+            .map(|position| classes.len() + position),
+    }
+}
+
+/// the first binding through which `scope` may hold a fixture of `name` the checker does not
+/// read, where every such binding holds a value of a dynamic type and nothing else of the scope is
+/// unread (see [`fixtures::unread_fixture_source`])
+fn dynamic_fixture_binding<'db>(
+    db: &'db dyn Db,
+    scope: UnreadScope<'db>,
+    name: &Name,
+) -> Option<Definition<'db>> {
+    let search_scope = match scope {
+        UnreadScope::Module(module) => {
+            fixtures::FixtureSearchScope::Scope(global_scope(db, module))
+        }
+        UnreadScope::Class(class) => {
+            fixtures::FixtureSearchScope::Class(original_class_type(db, class)?)
+        }
+    };
+    let source = fixtures::unread_fixture_source(db, search_scope, name);
+    if source.dynamic { source.binding } else { None }
+}
+
 /// the position, among the classes then the modules a lookup searches, of the last scope that
 /// gives `fixture` under `name`
 fn registered_position<'db>(

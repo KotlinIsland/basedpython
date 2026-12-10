@@ -34,6 +34,11 @@
 //!    for each fixture of the name still being set up (`_get_active_fixturedef`), so an override
 //!    asking for its own name is given the fixture it overrides
 //!
+//! a binding of a dynamic value nearer than the fixture found, as `json.loads` or
+//! `pytest.importorskip` gives, may hold a fixture of the name, which passes a value of a dynamic
+//! type: the request takes that beside what the fixtures behind the binding provide (see
+//! [`super::replayed_lookup`])
+//!
 //! where something the replay does not read may request a fixture, such as a `usefixtures` mark
 //! it cannot read or a `request` that escapes the functions that are read, the item is *open*: the
 //! fixtures may be set up in another order, so a fixture's request may also take what any level
@@ -58,9 +63,9 @@ use super::nodes::{CollectionNode, DirectNames, collecting_nodes, fixture_items}
 use super::plugins::{ITEM_HOOK, PluginScope, SessionPlugins, implements_hook, session_plugins};
 use super::values::{DirectValues, PassedValue, item_direct_values};
 use super::{
-    FixtureLookup, FixtureSource, Requester, Unread, collected_role, has_unreadable_parametrize,
-    inherited_class_patch, lookup_in_classes_then_modules, may_be_supplied_otherwise,
-    overridden_fixture, searched_conftests,
+    FixtureLookup, FixtureSource, ReplayedLookup, Requester, Unread, collected_role,
+    has_unreadable_parametrize, inherited_class_patch, may_be_supplied_otherwise, replayed_lookup,
+    replayed_override, searched_conftests,
 };
 use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
@@ -78,8 +83,13 @@ struct Item<'db> {
 /// what pytest passes a value site at an item
 #[derive(Debug, Clone, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) enum SiteValue<'db> {
-    /// what the fixtures pytest's resolution finds provide, each equally viable
-    Fixtures(Box<[(Definition<'db>, FixtureSource)]>),
+    /// what the fixtures pytest's resolution finds provide, each equally viable, beside a value of a
+    /// dynamic type where a binding of one nearer than them may hold a fixture of the name (see
+    /// [`super::replayed_lookup`])
+    Fixtures {
+        fixtures: Box<[(Definition<'db>, FixtureSource)]>,
+        dynamic: Option<Definition<'db>>,
+    },
     /// the values a `parametrize` mark of the item passes the name directly
     Direct(Box<[PassedValue<'db>]>),
     /// a source the checker cannot read may pass the name: the one named
@@ -156,7 +166,7 @@ pub(super) fn site_values<'db>(
                 for (fixture, asked, value) in &tree.fixtures {
                     if *fixture == definition && asked == name {
                         found = true;
-                        from_fixtures &= matches!(value, SiteValue::Fixtures(_));
+                        from_fixtures &= matches!(value, SiteValue::Fixtures { .. });
                         values.push((node.clone(), test, value.clone()));
                     }
                 }
@@ -222,10 +232,10 @@ fn levels_reaching<'db>(
     // the first level is always reachable, unless the fixture is one of the name
     let mut reachable = true;
     loop {
-        let lookup = levels.at(index).clone();
-        let FixtureLookup::Found(found) = &lookup else {
+        let level = levels.at(index).clone();
+        let FixtureLookup::Found(found) = &level.lookup else {
             if reachable {
-                values.extend(site_value(&lookup));
+                values.extend(site_value(&level));
             }
             break;
         };
@@ -236,7 +246,7 @@ fn levels_reaching<'db>(
             break;
         }
         if reachable {
-            values.extend(site_value(&lookup));
+            values.extend(site_value(&level));
         }
         reachable = found
             .iter()
@@ -246,17 +256,23 @@ fn levels_reaching<'db>(
     values
 }
 
-/// the value a request takes from `lookup`, `None` where no fixture answers it
-fn site_value<'db>(lookup: &FixtureLookup<'db>) -> Option<SiteValue<'db>> {
-    match lookup {
-        FixtureLookup::Found(found) => Some(SiteValue::Fixtures(
-            found
+/// the value a request takes from `level`, `None` where nothing answers it
+fn site_value<'db>(level: &ReplayedLookup<'db>) -> Option<SiteValue<'db>> {
+    match &level.lookup {
+        FixtureLookup::Found(found) => Some(SiteValue::Fixtures {
+            fixtures: found
                 .iter()
                 .map(|(fixture, found)| (*fixture, found.source))
                 .collect(),
-        )),
+            dynamic: level.dynamic,
+        }),
         FixtureLookup::Undetermined(unread) => Some(SiteValue::Undetermined(*unread)),
-        FixtureLookup::Request | FixtureLookup::Missing => None,
+        FixtureLookup::Request | FixtureLookup::Missing => {
+            level.dynamic.map(|dynamic| SiteValue::Fixtures {
+                fixtures: Box::default(),
+                dynamic: Some(dynamic),
+            })
+        }
     }
 }
 
@@ -267,7 +283,7 @@ struct Levels<'a, 'db> {
     node: &'a CollectionNode<'db>,
     name: &'a Name,
     /// the levels computed so far
-    found: Vec<FixtureLookup<'db>>,
+    found: Vec<ReplayedLookup<'db>>,
 }
 
 impl<'a, 'db> Levels<'a, 'db> {
@@ -280,45 +296,52 @@ impl<'a, 'db> Levels<'a, 'db> {
         }
     }
 
-    fn at(&mut self, index: usize) -> &FixtureLookup<'db> {
+    fn at(&mut self, index: usize) -> &ReplayedLookup<'db> {
         let db = self.db;
         while self.found.len() <= index {
-            let next = match self.found.last() {
-                None => lookup_in_classes_then_modules(
-                    db,
-                    self.node.module,
-                    &self.node.classes,
-                    self.name,
-                ),
+            let next = match self.found.last().map(|level| &level.lookup) {
+                None => replayed_lookup(db, self.node, 0, None, self.name),
                 Some(FixtureLookup::Found(found)) => {
                     let mut further: FxIndexMap<Definition<'db>, _> = FxIndexMap::default();
                     let mut undetermined = None;
+                    let mut dynamic = None;
                     for (fixture, _) in found {
                         // a fixture none of the node's scopes gives is a plugin's, whose order
                         // among the plugins is not read
-                        match overridden_fixture(db, self.node, *fixture, self.name) {
-                            Some(FixtureLookup::Found(overridden)) => {
+                        let Some(overridden) =
+                            replayed_override(db, self.node, *fixture, self.name)
+                        else {
+                            undetermined.get_or_insert(Unread::Plugins(self.node.module));
+                            continue;
+                        };
+                        dynamic = dynamic.or(overridden.dynamic);
+                        match overridden.lookup {
+                            FixtureLookup::Found(overridden) => {
                                 further.extend(overridden.iter().cloned());
                             }
-                            Some(FixtureLookup::Missing | FixtureLookup::Request) => {}
-                            Some(FixtureLookup::Undetermined(unread)) => {
+                            FixtureLookup::Missing | FixtureLookup::Request => {}
+                            FixtureLookup::Undetermined(unread) => {
                                 undetermined.get_or_insert(unread);
-                            }
-                            None => {
-                                undetermined.get_or_insert(Unread::Plugins(self.node.module));
                             }
                         }
                     }
-                    if let Some(unread) = undetermined {
+                    let lookup = if let Some(unread) = undetermined {
                         FixtureLookup::Undetermined(unread)
                     } else if further.is_empty() {
                         FixtureLookup::Missing
                     } else {
                         FixtureLookup::Found(further.into_iter().collect())
-                    }
+                    };
+                    ReplayedLookup { lookup, dynamic }
                 }
-                Some(FixtureLookup::Undetermined(unread)) => FixtureLookup::Undetermined(*unread),
-                Some(FixtureLookup::Missing | FixtureLookup::Request) => FixtureLookup::Missing,
+                Some(FixtureLookup::Undetermined(unread)) => ReplayedLookup {
+                    lookup: FixtureLookup::Undetermined(*unread),
+                    dynamic: None,
+                },
+                Some(FixtureLookup::Missing | FixtureLookup::Request) => ReplayedLookup {
+                    lookup: FixtureLookup::Missing,
+                    dynamic: None,
+                },
             };
             self.found.push(next);
         }
@@ -510,9 +533,9 @@ struct Replay<'a, 'db> {
     /// a `pytest_generate_tests` hook of a plugin may parametrize any name
     generates_any: bool,
     /// the levels of each name looked up so far
-    levels: FxHashMap<Name, Vec<FixtureLookup<'db>>>,
-    /// the fixtures of each name pytest finished setting up last
-    finished: FxHashMap<Name, Box<[(Definition<'db>, FixtureSource)]>>,
+    levels: FxHashMap<Name, Vec<ReplayedLookup<'db>>>,
+    /// what the fixtures of each name pytest finished setting up last pass
+    finished: FxHashMap<Name, SiteValue<'db>>,
     /// the fixtures set up, which pytest sets up once for the item
     set_up: FxHashSet<Definition<'db>>,
     /// the names of the fixtures being set up, outermost first
@@ -523,8 +546,10 @@ struct Replay<'a, 'db> {
 }
 
 impl<'db> Replay<'_, 'db> {
-    /// the fixtures of `name` at `index` levels out from the node
-    fn level(&mut self, name: &Name, index: usize) -> FixtureLookup<'db> {
+    /// the fixtures of `name` at `index` levels out from the node. a binding of a dynamic value
+    /// that may hold a fixture of the name holds one that may ask for any fixture, in any order,
+    /// so it leaves the item open
+    fn level(&mut self, name: &Name, index: usize) -> ReplayedLookup<'db> {
         let levels = self.levels.entry(name.clone()).or_default();
         if levels.len() <= index {
             let mut computed = Levels {
@@ -536,7 +561,9 @@ impl<'db> Replay<'_, 'db> {
             computed.at(index);
             *levels = computed.found;
         }
-        levels[index].clone()
+        let level = levels[index].clone();
+        self.open |= level.dynamic.is_some();
+        level
     }
 
     /// what other than a fixture or a `parametrize` mark that is read may pass `name`, if anything
@@ -578,7 +605,7 @@ impl<'db> Replay<'_, 'db> {
             let scope = if self.direct.contains_key(&name) {
                 Some(FixtureScope::Function)
             } else {
-                match self.level(&name, 0) {
+                match self.level(&name, 0).lookup {
                     FixtureLookup::Found(found) => found.first().and_then(|(fixture, _)| {
                         fixture_declaration(self.db, *fixture).as_ref()?.scope()
                     }),
@@ -616,7 +643,7 @@ impl<'db> Replay<'_, 'db> {
             return;
         }
         let index = index.unwrap_or(0);
-        let FixtureLookup::Found(found) = self.level(name, index) else {
+        let FixtureLookup::Found(found) = self.level(name, index).lookup else {
             return;
         };
         indices.insert(name.clone(), index + 1);
@@ -649,24 +676,18 @@ impl<'db> Replay<'_, 'db> {
             return Some(SiteValue::Undetermined(unread));
         }
         if let Some(finished) = self.finished.get(name) {
-            return Some(SiteValue::Fixtures(finished.clone()));
+            return Some(finished.clone());
         }
         let index = self.stack.iter().filter(|being| *being == name).count();
-        match self.level(name, index) {
-            FixtureLookup::Found(found) => {
-                let fixtures: Box<[(Definition<'db>, FixtureSource)]> = found
-                    .iter()
-                    .map(|(fixture, found)| (*fixture, found.source))
-                    .collect();
-                for (fixture, _) in &fixtures {
-                    self.set_up(*fixture, name);
-                }
-                self.finished.insert(name.clone(), fixtures.clone());
-                Some(SiteValue::Fixtures(fixtures))
+        let level = self.level(name, index);
+        let value = site_value(&level)?;
+        if let FixtureLookup::Found(found) = &level.lookup {
+            for (fixture, _) in found {
+                self.set_up(*fixture, name);
             }
-            FixtureLookup::Undetermined(unread) => Some(SiteValue::Undetermined(unread)),
-            FixtureLookup::Request | FixtureLookup::Missing => None,
+            self.finished.insert(name.clone(), value.clone());
         }
+        Some(value)
     }
 
     /// sets the fixture `fixture` up under `name`, requesting each name it asks for, unless it is
