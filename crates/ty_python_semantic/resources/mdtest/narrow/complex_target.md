@@ -988,7 +988,7 @@ Multiple conditions in an `and` chain:
 def _(x: list[int | None]):
     # Narrowing should persist through `and` chains
     if x[-1] is not None and x[-1] > 0:
-        reveal_type(x[-1])  # revealed: int
+        reveal_type(x[-1])  # revealed: int & ~Range[None, 1]
 ```
 
 Negative indices with tuples:

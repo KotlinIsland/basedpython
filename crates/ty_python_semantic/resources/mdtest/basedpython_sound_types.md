@@ -1000,13 +1000,14 @@ f("a")  # error: [invalid-argument-type]
 what it takes away is what the walk read off the body, so where the walk read nothing there is
 nothing for the narrowed use to fail against and nothing to take. that is what lets an `assert` be
 read from inside its own test: `isinstance(proto, int)` narrows `proto` for the arm beside it, and
-nothing else in this body asks anything of `proto` at all
+nothing else in this body asks anything of `proto` at all. the `assert` narrows by `proto <= 5` too,
+so the bound also leaves out the exact ints above 5
 
 ```py
 def opcode(proto):
     assert isinstance(proto, int) and proto <= 5
 
-reveal_type(opcode)  # revealed: def opcode(proto: some int)
+reveal_type(opcode)  # revealed: def opcode(proto: some int & ~Range[6, None])
 
 opcode(1)  # ok
 opcode("a")  # error: [invalid-argument-type]

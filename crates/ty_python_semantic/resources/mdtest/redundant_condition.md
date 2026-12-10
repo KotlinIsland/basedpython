@@ -83,7 +83,7 @@ def work(items: list[int]):
     filtered = (item for item in items if item < 42)
     if filtered:  # snapshot: redundant-condition
         pass
-    # error: [redundant-condition] "Object of type `GeneratorType[int, None, None]` is always truthy"
+    # error: [redundant-condition] "Object of type `GeneratorType[int & ~Range[42, None], None, None]` is always truthy"
     assert filtered
 ```
 
@@ -92,7 +92,7 @@ warning[redundant-condition]: A generator is always truthy
   --> src/mdtest_snippet.py:14:8
    |
 14 |     if filtered:  # snapshot: redundant-condition
-   |        ^^^^^^^^ Inferred type `GeneratorType[int, None, None]` is always truthy
+   |        ^^^^^^^^ Inferred type `GeneratorType[int & ~Range[42, None], None, None]` is always truthy
 help: Did you mean to use `any()`?
    |
 13 |     filtered = (item for item in items if item < 42)

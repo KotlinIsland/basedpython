@@ -118,8 +118,8 @@ mod tests {
         assert_snapshot!(
             RefactorTest::basedpython(
                 "
-                def <CURSOR>f(x: int) raises ValueError:
-                    if x < 0:
+                def <CURSOR>f(x: int, fail: bool) raises ValueError:
+                    if fail:
                         raise ValueError
                     return x
                 ",
@@ -129,8 +129,8 @@ mod tests {
         Add return annotation `-> int`
         ---
 
-        def f(x: int) -> int raises ValueError:
-            if x < 0:
+        def f(x: int, fail: bool) -> int raises ValueError:
+            if fail:
                 raise ValueError
             return x
         "

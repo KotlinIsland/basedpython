@@ -327,7 +327,7 @@ while random():
 ```py
 i = 0
 while (i := i + 1) < 1_000_000:
-    reveal_type(i)  # revealed: Range[1, None]
+    reveal_type(i)  # revealed: Range[1, 1000000]
 ```
 
 ### "Member" (as opposed to "symbol") places are also given loopback bindings
@@ -1039,7 +1039,7 @@ def escaped(limit: int) -> int:
             k = k + 1
             reveal_type(k)  # revealed: Range[1, None]
         px = px + 1
-        reveal_type(px)  # revealed: Range[1, None]
+        reveal_type(px)  # revealed: Range[1, 21]
     return px
 ```
 

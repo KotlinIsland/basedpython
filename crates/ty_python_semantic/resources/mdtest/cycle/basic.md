@@ -1459,12 +1459,12 @@ what a body requires of an unannotated parameter is read off the body, and the b
 against what that reading produced, so the two are settled by running them against each other until
 they agree.
 
-`assert isinstance(proto, int) and proto <= 5` says `proto` has to be an `int`. once that is
-`proto`'s bound, though, `isinstance(proto, int)` is statically true — and an arm of an `and` that
-is always true says nothing about which branch this is, so it is dropped and its narrowing goes with
-it. the round after that has nothing to say about `proto`, which puts the bound back where it
-started and lets the round after that find the narrowing again. neither round repeats the one before
-it.
+`assert isinstance(proto, int) and proto <= 5` says `proto` has to be an `int`, and not an exact int
+above 5. once that is `proto`'s bound, though, `isinstance(proto, int)` is statically true — and an
+arm of an `and` that is always true says nothing about which branch this is, so it is dropped and
+its narrowing goes with it. the round after that has nothing to say about `proto`, which puts the
+bound back where it started and lets the round after that find the narrowing again. neither round
+repeats the one before it.
 
 what the body requires is a fact about the body, so a requirement one round found is not taken away
 by a round that cannot find it.
@@ -1478,7 +1478,7 @@ def opcode(stack, proto):
     assert isinstance(proto, int) and proto <= 5
 
 def check():
-    reveal_type(opcode)  # revealed: def opcode(stack: some Sized, proto: some int)
+    reveal_type(opcode)  # revealed: def opcode(stack: some Sized, proto: some int & ~Range[6, None])
 ```
 
 ## a float literal a loop recomputes from itself

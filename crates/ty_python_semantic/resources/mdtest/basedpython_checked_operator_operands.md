@@ -93,7 +93,8 @@ class Loose:
 ## A `NotImplemented` for an operand inside the domain moves on
 
 a `return NotImplemented` reached with an operand the annotation takes hands that one back too, so
-the operation also takes whatever python asks next. the method declares it in its return type
+the operation also takes whatever python asks next. the method declares it in its return type. only
+an operand that can reach that `return` is handed back: `1 > 1` is false, so `Small() + 1` is `0`
 
 ```py
 from types import NotImplementedType
@@ -107,7 +108,8 @@ class Small:
         return 0
 
 # error: [unsupported-operator]
-Small() + 1
+Small() + 2
+Small() + 1  # ok
 ```
 
 ## Reassigning the operand

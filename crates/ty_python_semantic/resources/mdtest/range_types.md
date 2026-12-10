@@ -1351,6 +1351,249 @@ def f(args: tuple[int, int]):
 
 ## Narrowing
 
+### Ordering comparisons
+
+`<`, `<=`, `>` and `>=` narrow an int literal or a range to the values that can satisfy the
+comparison:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100]):
+    if x > 9:
+        reveal_type(x)  # revealed: Range[10, 100]
+    else:
+        reveal_type(x)  # revealed: Range[0, 10]
+    if x >= 10:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if x < 10:
+        reveal_type(x)  # revealed: Range[0, 10]
+    else:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if x <= 9:
+        reveal_type(x)  # revealed: Range[0, 10]
+```
+
+The operand being narrowed can be on either side:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100]):
+    if 9 < x:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if 10 <= x:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if 10 > x:
+        reveal_type(x)  # revealed: Range[0, 10]
+    if 9 >= x:
+        reveal_type(x)  # revealed: Range[0, 10]
+```
+
+A bool literal on the other side counts as its value:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100]):
+    if x > True:
+        reveal_type(x)  # revealed: Range[2, 100]
+    if x >= True:
+        reveal_type(x)  # revealed: Range[1, 100]
+    if x < True:
+        reveal_type(x)  # revealed: Literal[0]
+    if x <= True:
+        reveal_type(x)  # revealed: Range[0, 2]
+    if True < x:
+        reveal_type(x)  # revealed: Range[2, 100]
+    if True <= x:
+        reveal_type(x)  # revealed: Range[1, 100]
+    if True > x:
+        reveal_type(x)  # revealed: Literal[0]
+    if False >= x:
+        reveal_type(x)  # revealed: Literal[0]
+```
+
+Against a range, a branch keeps the values that satisfy the comparison for *some* value of it. In
+`x > y`, the true branch has `x > min(y)` and the false branch `x <= max(y)`:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100], y: Range[10, 20]):
+    if x > y:
+        reveal_type(x)  # revealed: Range[11, 100]
+    else:
+        reveal_type(x)  # revealed: Range[0, 20]
+    if x < y:
+        reveal_type(x)  # revealed: Range[0, 19]
+    else:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if x >= y:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if x <= y:
+        reveal_type(x)  # revealed: Range[0, 20]
+    if y < x:
+        reveal_type(x)  # revealed: Range[11, 100]
+    if y <= x:
+        reveal_type(x)  # revealed: Range[10, 100]
+    if y > x:
+        reveal_type(x)  # revealed: Range[0, 19]
+    if y >= x:
+        reveal_type(x)  # revealed: Range[0, 20]
+```
+
+The other operand is narrowed too, by the comparison read the other way round:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100], y: Range[10, 20]):
+    if x > y:
+        reveal_type(y)  # revealed: Range[10, 20]
+    if x < y:
+        reveal_type(y)  # revealed: Range[10, 20]
+    if y < 15:
+        reveal_type(y)  # revealed: Range[10, 15]
+    if 15 < y:
+        reveal_type(y)  # revealed: Range[16, 20]
+```
+
+A union of int literals is narrowed member by member:
+
+```py
+from typing import Literal
+
+def f(x: Literal[1, 5, 10]):
+    if x > 3:
+        reveal_type(x)  # revealed: Literal[5, 10]
+    else:
+        reveal_type(x)  # revealed: Literal[1]
+```
+
+An open end bounds nothing, so a comparison with it narrows only from the other end:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[0, 100], y: Range[50, None]):
+    if x < y:
+        reveal_type(x)  # revealed: Range[0, 100]
+    if x > y:
+        reveal_type(x)  # revealed: Range[51, 100]
+```
+
+A bool literal is kept when its value satisfies the comparison, and dropped otherwise:
+
+```py
+def f(x: bool):
+    if x > 0:
+        reveal_type(x)  # revealed: Literal[True]
+    else:
+        reveal_type(x)  # revealed: Literal[False]
+    if x < 5:
+        reveal_type(x)  # revealed: bool
+```
+
+### `int`
+
+An `int` may hold a value that is not an exact int: an instance of a subclass, which may override
+the comparison, or `True`. Only the exact ints that cannot satisfy the comparison are removed from
+it, which is sound whatever a subclass does. Both branches are narrowed the same way, so after the
+`if` the type joins back up to `int`:
+
+```py
+def f(x: int):
+    if x > 9:
+        reveal_type(x)  # revealed: int & ~Range[None, 10]
+    else:
+        reveal_type(x)  # revealed: int & ~Range[10, None]
+    reveal_type(x)  # revealed: int
+```
+
+A type variable bound to `int` is narrowed as `int` is:
+
+```py
+from typing import TypeVar
+
+T = TypeVar("T", bound=int)
+
+def f(x: T) -> T:
+    if x > 9:
+        reveal_type(x)  # revealed: T@f & ~Range[None, 10]
+    return x
+```
+
+`float` in an annotation is `int | float`, and its `int` is narrowed:
+
+```py
+def f(x: float):
+    if x > 9:
+        reveal_type(x)  # revealed: (int & ~Range[None, 10]) | float
+```
+
+### `final int`
+
+`final int` admits a value typed `int`, so it is narrowed as `int` is:
+
+```by
+def f(x: final int):
+    if x > 9:
+        reveal_type(x)  # revealed: final int & not Range[None, 10]
+```
+
+### Subclasses of `int`
+
+A subclass of `int` is left alone. An `IntEnum` member compares as its value, but is not an int
+literal, so it is not narrowed either:
+
+```py
+from enum import IntEnum
+
+class Color(IntEnum):
+    RED = 1
+    BLUE = 20
+
+class MyInt(int): ...
+
+def f(x: MyInt, c: Color):
+    if x > 9:
+        reveal_type(x)  # revealed: MyInt
+    if c > 9:
+        reveal_type(c)  # revealed: Color
+```
+
+### Chained comparisons
+
+A chained comparison narrows by each of its comparisons:
+
+```py
+from ty_extensions import Range
+
+def f(x: Range[-100, 100], n: int):
+    if 0 <= x < 10:
+        reveal_type(x)  # revealed: Range[0, 10]
+    if 0 <= n < 10:
+        reveal_type(n)  # revealed: int & ~Range[10, None] & ~Range[None, 0]
+```
+
+### Several bindings
+
+Each binding reaching the comparison is narrowed on its own type, so the binding of `5` is ruled out
+while the `Any` is left alone:
+
+```py
+from typing import Any
+
+def f(a: Any, c: bool):
+    if c:
+        x = a
+    else:
+        x = 5
+    if x > 9:
+        reveal_type(x)  # revealed: Any
+```
+
 ### Equality
 
 `==` and `!=` against an int literal narrow a range:
@@ -1442,4 +1685,39 @@ from ty_extensions import Range
 def f(x: Range[0, 100]):
     if x not in range(11):
         reveal_type(x)  # revealed: Range[0, 100]
+```
+
+### In a loop
+
+A loop whose comparison bound grows puts a growing range under a negation: `n < i` narrows `n` to
+`int & ~Range[k, None]`, where `k` is the largest value of `i` so far. The loop still reaches a
+fixed point, and the result holds every value `x` can have:
+
+```py
+def cond() -> bool:
+    return True
+
+def f(n: int):
+    i = 0
+    x = 0
+    while cond():
+        i += 1
+        if n < i:
+            x = n
+    reveal_type(x)  # revealed: int
+```
+
+A loop that resets its counter past a bound keeps that bound, since the counter only carries on when
+it is at most 100:
+
+```py
+def cond() -> bool:
+    return True
+
+x = 0
+while cond():
+    x += 1
+    if x > 100:
+        x = 0
+reveal_type(x)  # revealed: Range[0, 101]
 ```

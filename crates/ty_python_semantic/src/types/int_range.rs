@@ -76,7 +76,7 @@ impl IntInterval {
     }
 
     /// as [`Self::of_literal`], for a literal's kind
-    pub(crate) fn of_literal_kind(db: &dyn Db, literal: LiteralValueTypeKind<'_>) -> Option<Self> {
+    fn of_literal_kind(db: &dyn Db, literal: LiteralValueTypeKind<'_>) -> Option<Self> {
         match literal {
             LiteralValueTypeKind::Int(value) => Some(Self::single(value.as_i64())),
             LiteralValueTypeKind::IntRange(range) => Some(range.interval(db)),
@@ -445,7 +445,7 @@ pub(crate) enum End {
 }
 
 impl End {
-    pub(crate) fn finite(value: i64) -> Self {
+    fn finite(value: i64) -> Self {
         Self::Finite(i128::from(value))
     }
 
@@ -564,11 +564,11 @@ impl PlacedInterval {
 }
 
 impl IntervalSet {
-    pub(crate) fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.members.len()
     }
 

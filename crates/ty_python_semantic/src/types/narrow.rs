@@ -75,8 +75,26 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 
 mod containment;
+mod ordering;
 
 use self::containment::{elements_of, narrow_string_membership};
+use self::ordering::{excluded_by_ordering, narrow_by_ordering};
+
+/// the operator that compares the operands the other way round: `a < b` is `b > a`
+const fn reflected_comparison(op: ast::CmpOp) -> ast::CmpOp {
+    match op {
+        ast::CmpOp::Lt => ast::CmpOp::Gt,
+        ast::CmpOp::LtE => ast::CmpOp::GtE,
+        ast::CmpOp::Gt => ast::CmpOp::Lt,
+        ast::CmpOp::GtE => ast::CmpOp::LtE,
+        ast::CmpOp::Eq
+        | ast::CmpOp::NotEq
+        | ast::CmpOp::Is
+        | ast::CmpOp::IsNot
+        | ast::CmpOp::In
+        | ast::CmpOp::NotIn => op,
+    }
+}
 
 /// Return the type constraints that `test` would place on `symbol` if true and false.
 ///
@@ -1164,13 +1182,39 @@ enum NarrowingOperation<'db> {
     Intersection(Type<'db>),
     /// Narrow to this generic type while preserving type arguments already known about the subject.
     GenericFiltering(Type<'db>),
+    /// basedpython: remove the exact ints of this int literal or range from each member of the
+    /// subject that an ordering comparison narrows (see `narrow/ordering.rs`). which members
+    /// those are depends on the subject, so this is applied to the subject itself rather than
+    /// built into a type to intersect with it
+    Ordering(Type<'db>),
 }
 
 impl<'db> NarrowingOperation<'db> {
-    const fn ty(self) -> Type<'db> {
+    /// the type standing for this operation without a subject. an ordering narrows only members
+    /// it knows, so on its own it says nothing
+    fn standalone_type(self) -> Type<'db> {
         match self {
             Self::Intersection(ty) | Self::GenericFiltering(ty) => ty,
+            Self::Ordering(_) => Type::object(),
         }
+    }
+
+    /// `subject` narrowed by this operation
+    fn apply(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        subject: Type<'db>,
+    ) -> Type<'db> {
+        match self {
+            Self::Intersection(ty) => IntersectionType::from_two_elements(db, env, subject, ty),
+            Self::GenericFiltering(ty) => filter_generic_narrowing_constraint(db, env, subject, ty),
+            Self::Ordering(excluded) => narrow_by_ordering(db, env, subject, excluded),
+        }
+    }
+
+    fn is_never(self) -> bool {
+        self.standalone_type().is_never()
     }
 }
 
@@ -1191,14 +1235,8 @@ impl<'db> Conjunctions<'db> {
     }
 
     fn and_with(mut self, other: Self) -> Self {
-        if self
-            .conjuncts
-            .iter()
-            .any(|conjunct| conjunct.ty().is_never())
-            || other
-                .conjuncts
-                .iter()
-                .any(|conjunct| conjunct.ty().is_never())
+        if self.conjuncts.iter().any(|conjunct| conjunct.is_never())
+            || other.conjuncts.iter().any(|conjunct| conjunct.is_never())
         {
             return Self::singleton(Type::Never);
         }
@@ -1216,22 +1254,17 @@ impl<'db> Conjunctions<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Type<'db> {
-        if self.conjuncts.len() == 1 {
-            return self.conjuncts[0].ty();
+        if let [conjunct] = self.conjuncts.as_slice() {
+            return conjunct.standalone_type();
         }
 
         // Collapse shared union arms before distributing the next constraint over them.
-        self.conjuncts.iter().copied().fold(
-            Type::object(),
-            |accumulated, conjunct| match conjunct {
-                NarrowingOperation::Intersection(ty) => {
-                    IntersectionType::from_two_elements(db, env, accumulated, ty)
-                }
-                NarrowingOperation::GenericFiltering(ty) => {
-                    filter_generic_narrowing_constraint(db, env, accumulated, ty)
-                }
-            },
-        )
+        self.conjuncts
+            .iter()
+            .copied()
+            .fold(Type::object(), |accumulated, conjunct| {
+                conjunct.apply(db, env, accumulated)
+            })
     }
 }
 
@@ -1598,6 +1631,14 @@ impl<'db> NarrowingConstraint<'db> {
         ))
     }
 
+    /// basedpython: create a constraint removing the exact ints of `excluded`, an int literal or
+    /// range, from each member of the subject an ordering comparison narrows
+    fn ordering(excluded: Type<'db>) -> Self {
+        Self(NarrowingConstraintKind::Intersection(
+            NarrowingOperation::Ordering(excluded),
+        ))
+    }
+
     /// Create an intersection constraint that preserves generic arguments already known about
     /// the subject when narrowing it to a subclass.
     fn generic_filtering(constraint: Type<'db>) -> Self {
@@ -1777,7 +1818,7 @@ impl<'db> NarrowingConstraint<'db> {
             NarrowingConstraintKind::Intersection(operation)
             | NarrowingConstraintKind::Replacement(operation) => {
                 let mut union = UnionBuilder::new(db, env);
-                union.add_in_place(operation.ty());
+                union.add_in_place(operation.standalone_type());
                 union.build()
             }
             NarrowingConstraintKind::Empty => Type::Never,
@@ -4661,8 +4702,37 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             }
             ast::CmpOp::In => self.evaluate_expr_in(lhs_ty, rhs_ty),
             ast::CmpOp::NotIn => self.evaluate_expr_not_in(lhs_ty, rhs_ty),
-            _ => None,
+            // an ordering comparison narrows each binding's own type (see
+            // `evaluate_expr_compare_constraint`), and equality returned above
+            ast::CmpOp::Lt
+            | ast::CmpOp::LtE
+            | ast::CmpOp::Gt
+            | ast::CmpOp::GtE
+            | ast::CmpOp::Eq
+            | ast::CmpOp::NotEq => None,
         }
+    }
+
+    /// The constraint on `lhs_ty` in the branch where `lhs_ty op rhs_ty` has the truthiness
+    /// `is_positive`.
+    fn evaluate_expr_compare_constraint(
+        &self,
+        lhs_ty: Type<'db>,
+        rhs_ty: Type<'db>,
+        op: ast::CmpOp,
+        is_positive: bool,
+        soundness_policy: ComparisonSoundnessPolicy,
+    ) -> Option<NarrowingConstraint<'db>> {
+        let branch_op = if is_positive { op } else { op.negate() };
+        if matches!(
+            branch_op,
+            ast::CmpOp::Lt | ast::CmpOp::LtE | ast::CmpOp::Gt | ast::CmpOp::GtE
+        ) {
+            return excluded_by_ordering(self.db, branch_op, rhs_ty)
+                .map(|excluded| NarrowingConstraint::ordering(excluded.to_type(self.db, false)));
+        }
+        self.evaluate_expr_compare_op(lhs_ty, rhs_ty, op, is_positive, soundness_policy)
+            .map(NarrowingConstraint::intersection)
     }
 
     fn evaluate_expr_compare(
@@ -5243,7 +5313,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             // - `if x not in y`
             if narrowable_ast(left)
                 && let Some(narrowable) = PlaceExpr::try_from_expr(left)
-                && let Some(ty) = self.evaluate_expr_compare_op(
+                && let Some(constraint) = self.evaluate_expr_compare_constraint(
                     lhs_ty,
                     lhs_narrowing_rhs_ty,
                     *op,
@@ -5252,7 +5322,6 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 )
             {
                 let place = self.expect_place(&narrowable);
-                let constraint = NarrowingConstraint::intersection(ty);
                 constraints
                     .entry(place)
                     .and_modify(|existing| {
@@ -5267,31 +5336,32 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             // - `if y is x`
             // - `if y is not x`
             //
-            // `in` and `not in` are not symmetric, so we don't narrow the right-hand side.
+            // `in` and `not in` are not symmetric, so we don't narrow the right-hand side. an
+            // ordering comparison narrows it by the reflected operator: `3 < y` is `y > 3`
             if !matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn)
                 && narrowable_ast(right)
                 && let Some(narrowable) = PlaceExpr::try_from_expr(right)
-                && let Some(ty) = self.evaluate_expr_compare_op(
+                && let Some(constraint) = self.evaluate_expr_compare_constraint(
                     rhs_ty,
                     lhs_ty,
-                    *op,
+                    reflected_comparison(*op),
                     is_positive,
                     self.comparison_soundness_policy(),
                 )
             {
                 let place = self.expect_place(&narrowable);
-                let constraint = NarrowingConstraint::intersection(ty);
+                // Use the narrowed type for subsequent comparisons in a chain.
+                last_rhs_ty = Some(
+                    NarrowingConstraint::intersection(rhs_ty)
+                        .merge_constraint_and(constraint.clone())
+                        .evaluate_constraint_type(db, &self.env),
+                );
                 constraints
                     .entry(place)
                     .and_modify(|existing| {
                         *existing = existing.merge_constraint_and(constraint.clone());
                     })
                     .or_insert(constraint);
-
-                // Use the narrowed type for subsequent comparisons in a chain.
-                last_rhs_ty = Some(IntersectionType::from_two_elements(
-                    db, &self.env, rhs_ty, ty,
-                ));
             } else {
                 last_rhs_ty = Some(rhs_ty);
             }

@@ -176,7 +176,7 @@ for x in IntIterable():
 else:
     x = "foo"
 
-reveal_type(x)  # revealed: int | Literal["foo"]
+reveal_type(x)  # revealed: (int & ~Range[None, 6]) | Literal["foo"]
 ```
 
 ## With old-style iteration protocol
