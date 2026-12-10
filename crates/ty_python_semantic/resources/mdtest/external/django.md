@@ -2856,6 +2856,52 @@ Author.objects.only("-name")
 Author.objects.order_by("-?")
 ```
 
+## The value of an `in` or `range` lookup
+
+django's `in` and `range` lookups iterate their value, unless it is an expression django resolves,
+such as an `F()` or a queryset, and raise a `TypeError` for a value that is neither:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    pages = models.IntegerField()
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+def pick(count: int | None, counts: list[int]):
+    Book.objects.filter(pages__in=[1, 2])  # ok
+    Book.objects.filter(pages__in=counts)  # ok
+    Book.objects.filter(pages__range=(1, 5))  # ok
+    Book.objects.filter(pages__in=models.F("pages"))  # ok
+    Book.objects.filter(author__in=Author.objects.all())  # ok
+
+    # error: [invalid-field-lookup] "Value for `pages__in` has type `Literal[5]`, but `Book` expects an iterable or an expression"
+    Book.objects.filter(pages__in=5)
+    # error: [invalid-field-lookup] "Value for `pages__range` has type `Literal[5]`, but `Book` expects an iterable or an expression"
+    Book.objects.filter(pages__range=5)
+    # error: [invalid-field-lookup] "Value for `pages__in` has type `int | None`, but `Book` expects an iterable or an expression"
+    Book.objects.exclude(pages__in=count)
+    # error: [invalid-field-lookup] "Value for `author__in` has type `Literal[5]`, but `Book` expects an iterable or an expression"
+    Book.objects.filter(author__in=5)
+```
+
 ## `update()` keywords
 
 `update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a

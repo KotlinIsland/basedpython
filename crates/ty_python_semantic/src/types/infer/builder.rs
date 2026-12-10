@@ -13471,6 +13471,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         operand.display(db, env),
                     ));
                 }
+                django::LookupFailure::NotIterable { model, value_ty } => {
+                    builder.into_diagnostic(format_args!(
+                        "Value for `{key}` has type `{}`, but `{model}` expects an iterable \
+                         or an expression",
+                        value_ty.display(db, env),
+                    ));
+                }
             }
         };
 

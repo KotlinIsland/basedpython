@@ -8188,10 +8188,19 @@ pub(in crate::types) fn is_method_own_keyword(method: &str, key: &str) -> bool {
 pub(in crate::types) enum FieldResolution<'db> {
     /// the leading segment names no field of `model`
     Unknown { model: Box<str>, segment: Box<str> },
-    /// resolved; `operand` is the value type the lookup expects, or `None`
+    /// resolved; `operand` is what the lookup expects of its value, or `None`
     /// when the lookup has no statically-checkable operand (relations,
-    /// iterables, chained transforms, custom lookups)
-    Resolved { operand: Option<Type<'db>> },
+    /// chained transforms, custom lookups)
+    Resolved { operand: Option<LookupOperand<'db>> },
+}
+
+/// what a lookup expects of the value it is given
+pub(in crate::types) enum LookupOperand<'db> {
+    /// a value assignable to the type
+    Value(Type<'db>),
+    /// what django's `in` and `range` lookups take: an expression, which django resolves, or
+    /// else an iterable it reads the values of. anything else raises a `TypeError`
+    Iterable,
 }
 
 /// the first of the models a lookup is checked against that it fails for, and how
@@ -8204,6 +8213,12 @@ pub(in crate::types) enum LookupFailure<'db> {
         model: Box<str>,
         value_ty: Type<'db>,
         operand: Type<'db>,
+    },
+    /// the value, of type `value_ty`, is neither an expression nor an iterable, which the
+    /// lookup on `model` expects
+    NotIterable {
+        model: Box<str>,
+        value_ty: Type<'db>,
     },
 }
 
@@ -8224,7 +8239,29 @@ pub(in crate::types) fn lookup_failure<'db>(
             Some(LookupFailure::Unknown { model, segment })
         }
         FieldResolution::Resolved {
-            operand: Some(operand),
+            operand: Some(LookupOperand::Iterable),
+        } => {
+            let value_ty = value_ty?;
+            // django's `In` and `Range` take a value with a `resolve_expression` as it is, and
+            // iterate any other
+            let fails = |element: Type<'db>| {
+                element.try_iterate(db, env).is_err()
+                    && element
+                        .member(db, env, "resolve_expression")
+                        .place
+                        .is_undefined()
+            };
+            let fails = match value_ty {
+                Type::Union(union) => union.elements(db).iter().any(|element| fails(*element)),
+                _ => fails(value_ty),
+            };
+            fails.then(|| LookupFailure::NotIterable {
+                model: model.name(db).as_str().into(),
+                value_ty,
+            })
+        }
+        FieldResolution::Resolved {
+            operand: Some(LookupOperand::Value(operand)),
         } => {
             let value_ty = value_ty?;
             let operand = if nullable {
@@ -8474,22 +8511,21 @@ fn concrete_lookup_operand<'db>(
     env: &ProgramEnvironment<'db>,
     set_type: Type<'db>,
     lookups: &[&str],
-) -> Option<Type<'db>> {
+) -> Option<LookupOperand<'db>> {
     // chained transforms (`date__year`) can't be resolved statically here
     let [lookup] = lookups else {
         return None;
     };
-    match *lookup {
-        "exact" | "iexact" | "gt" | "gte" | "lt" | "lte" => Some(set_type),
+    let value = match *lookup {
+        "in" | "range" => return Some(LookupOperand::Iterable),
+        "exact" | "iexact" | "gt" | "gte" | "lt" | "lte" => set_type,
         "contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith"
-        | "regex" | "iregex" | "search" | "trigram_similar" => {
-            Some(KnownClass::Str.to_instance(db, env))
-        }
-        "isnull" => Some(KnownClass::Bool.to_instance(db, env)),
-        // `in`/`range` take iterables, date/time transforms chain further —
-        // skip rather than risk a false positive
-        _ => None,
-    }
+        | "regex" | "iregex" | "search" | "trigram_similar" => KnownClass::Str.to_instance(db, env),
+        "isnull" => KnownClass::Bool.to_instance(db, env),
+        // date/time transforms chain further — skip rather than risk a false positive
+        _ => return None,
+    };
+    Some(LookupOperand::Value(value))
 }
 
 /// django's built-in lookups that apply directly to a relation field
@@ -8644,7 +8680,8 @@ pub(in crate::types) fn walk_lookup<'db>(
             if index + 2 == segments.len() && is_relation_lookup(next) {
                 next_segment(SegmentNames::Lookup);
                 let operand = match next {
-                    "isnull" => Some(KnownClass::Bool.to_instance(db, env)),
+                    "isnull" => Some(LookupOperand::Value(KnownClass::Bool.to_instance(db, env))),
+                    "in" | "range" => Some(LookupOperand::Iterable),
                     _ => None,
                 };
                 return done(FieldResolution::Resolved { operand }, walked);
@@ -8666,7 +8703,7 @@ pub(in crate::types) fn walk_lookup<'db>(
         if is_last {
             return done(
                 FieldResolution::Resolved {
-                    operand: Some(field.set_type),
+                    operand: Some(LookupOperand::Value(field.set_type)),
                 },
                 walked,
             );
@@ -9103,7 +9140,7 @@ pub(in crate::types) fn resolve_create_kwarg<'db>(
     match field_ref(db, env, model, key) {
         Some(field) if field.is_relation => FieldResolution::Resolved { operand: None },
         Some(field) => FieldResolution::Resolved {
-            operand: Some(field.set_type),
+            operand: Some(LookupOperand::Value(field.set_type)),
         },
         None => FieldResolution::Unknown {
             model: model.name(db).as_str().into(),
