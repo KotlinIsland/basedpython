@@ -411,6 +411,21 @@ def f(
     reveal_type(a)  # revealed: int
 ```
 
+An int literal or range joined with an intersection that excludes some of its values leaves the
+exclusion as it is, so a join gives one type whichever order its members arrive in:
+
+```py
+from typing import Literal
+from ty_extensions import Intersection, Not, LiteralRange
+
+def f(x: int, flag: bool) -> Intersection[int, Not[LiteralRange[0, 10]]] | Literal[0, 5]:
+    y = x if x < 0 or x >= 10 else 0
+    reveal_type(y)  # revealed: (int & ~LiteralRange[0, 10]) | Literal[0]
+    z = y if flag else 5
+    reveal_type(z)  # revealed: (int & ~LiteralRange[0, 10]) | Literal[0, 5]
+    return z  # ok
+```
+
 ## Disjointness
 
 ```py
