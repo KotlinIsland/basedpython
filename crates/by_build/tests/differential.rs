@@ -30308,9 +30308,9 @@ fn a_class_answers_the_annotate_function_its_body_wrote() {
     // evaluates the annotations afresh at each call: a name the class body bound is read
     // out of the namespace the body ran in, where `Kind` was bound to the interpreted
     // `Node`, and every other name out of the module, where the compiled type stands.
-    // `many` is one `__annotations__` refuses, because the mapping settled at import
-    // holds the interpreted `Node`; a call evaluates it again and has no such trouble.
-    // below 3.14 there is no `__annotate__` and each of these answers its default
+    // `many` holds `Node` inside `list[...]`, and a call answers it with the compiled type
+    // as the mapping settled at import does. below 3.14 there is no `__annotate__` and each
+    // of these answers its default
     let Some(compiled) = agree_python_built(
         "annannotate",
         "\
@@ -30392,10 +30392,12 @@ class Later:
 #[test]
 fn an_annotation_that_could_hand_the_interpreted_class_back_is_refused() {
     // an annotation is subject to the rule every carried attribute is: a value that *is*
-    // an interpreted twin becomes the type standing in for it, and one that can still
-    // reach a twin cannot be carried at all. `Peer.peer` is the first and comes across
-    // pointing at the class under the name; `Deep.many` is the second — `list[Node]`
-    // holds the definition that is about to stop being `m.Node`.
+    // an interpreted twin becomes the type standing in for it, one whose parts can be
+    // reached is settled, and one that can still reach a twin by a route nothing knows
+    // cannot be carried at all. `Peer.peer` is the first and comes across pointing at the
+    // class under the name, as `Peer.many` comes across as `list[...]` of it; `Deep.many`
+    // is the last — a namespace object, holding the definition that is about to stop
+    // being `m.Node`.
     //
     // what is different about `__annotations__` is what happens then. an uncarried
     // attribute is absent, and absent is loud; an absent `__annotations__` is an empty
@@ -30412,6 +30414,9 @@ fn an_annotation_that_could_hand_the_interpreted_class_back_is_refused() {
     };
     let dir = Scratch::new("by_diff_annreach");
     let source = "\
+from types import SimpleNamespace
+
+
 class Node:
     def tag(self) -> str:
         return \"node\"
@@ -30420,13 +30425,14 @@ class Node:
 class Peer:
     peer: Node
     plain: list[int]
+    many: list[Node]
 
     def tag(self) -> str:
         return \"peer\"
 
 
 class Deep:
-    many: list[Node]
+    many: SimpleNamespace(kind=Node)
 
     def tag(self) -> str:
         return \"deep\"
@@ -30454,6 +30460,7 @@ class Deep:
         &dir,
         "import by_diff_annreach as m\n\
          print(m.Peer.__annotations__, m.Peer.__annotations__['peer'] is m.Node)\n\
+         print(m.Peer.__annotations__['many'].__args__[0] is m.Node)\n\
          print(hasattr(m.Deep, '__annotations__'))\n\
          try:\n\
          \x20   m.Deep.__annotations__\n\
@@ -30471,7 +30478,9 @@ class Deep:
     );
     assert_eq!(
         out,
-        "{'peer': <class 'by_diff_annreach.Node'>, 'plain': list[int]} True\n\
+        "{'peer': <class 'by_diff_annreach.Node'>, 'plain': list[int], \
+         'many': list[by_diff_annreach.Node]} True\n\
+         True\n\
          False\n\
          refused type object 'Deep' has no attribute '__annotations__'\n\
          sealed\n\

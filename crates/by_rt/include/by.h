@@ -4251,13 +4251,19 @@ typedef struct {
  * replaced it, and it is what keeps two holders of one object agreeing.
  *
  * every walk that is about classes tests `PyType_Check` on both halves of a pair before
- * using it, so a function pair sitting in the same arrays is passed over there */
+ * using it, so a function pair sitting in the same arrays is passed over there.
+ *
+ * `rebuilds` says a type expression holding a twin — `list[Node]`, `Node | None` — may be
+ * made again with the replacement in its place. it is set only for a class's annotations
+ * (see `By_CarryAnnotations`): anywhere else such a value is left as the body made it, so it
+ * goes on agreeing with every other holder of it, the module's own name among them */
 typedef struct {
     PyObject *const *twins;
     PyObject *const *types;
     const By_Field *const *layouts;
     Py_ssize_t count;
     PyObject *moved;
+    int rebuilds;
 } By_Twins;
 
 /* what a value carried onto an emitted type becomes, as a new reference — defined with the
@@ -7481,6 +7487,82 @@ static PyObject *By_MovedInstance(PyObject *value, const By_Twins *twins, int de
     return fresh;
 }
 
+/* a settled tuple, with each item settled at `depth` — the tuple itself where nothing moved,
+ * a settled copy where something did, and NULL where an item is refused
+ *
+ * a tuple cannot be written, so the copy is built and the original left for whoever else
+ * holds it. the copy is made only when something really moved */
+static PyObject *By_SettledTuple(PyObject *value, const By_Twins *twins, int depth) {
+    Py_ssize_t size = PyTuple_GET_SIZE(value), index;
+    PyObject *moved = NULL;
+    int settled = 1;
+    for (index = 0; index < size; index++) {
+        PyObject *item = PyTuple_GET_ITEM(value, index);
+        PyObject *stands = By_SettledValue(item, twins, depth);
+        if (stands == NULL) {
+            settled = 0;
+            continue;
+        }
+        if (stands != item) {
+            if (moved == NULL) {
+                Py_ssize_t at;
+                moved = PyTuple_New(size);
+                if (moved == NULL) {
+                    PyErr_Clear();
+                    Py_DECREF(stands);
+                    return NULL;
+                }
+                for (at = 0; at < size; at++) {
+                    PyTuple_SET_ITEM(moved, at, By_NewRef(PyTuple_GET_ITEM(value, at)));
+                }
+            }
+            Py_DECREF(PyTuple_GET_ITEM(moved, index));
+            PyTuple_SET_ITEM(moved, index, By_NewRef(stands));
+        }
+        Py_DECREF(stands);
+    }
+    if (!settled) {
+        Py_XDECREF(moved);
+        return NULL;
+    }
+    return moved != NULL ? moved : By_NewRef(value);
+}
+
+/* a part of a value that cannot be written, settled
+ *
+ * the arguments of `list[int]` are a tuple only that alias holds, so the tuple and the alias
+ * are one step into the value rather than two: `dict[str, list[int]]` reaches `int` at the
+ * depth it reaches `list[int]` */
+static PyObject *By_SettledPart(PyObject *part, const By_Twins *twins, int depth) {
+    return PyTuple_CheckExact(part) ? By_SettledTuple(part, twins, depth)
+                                    : By_SettledValue(part, twins, depth);
+}
+
+/* whether `value` is a `*tuple[...]`, which is what its `__unpacked__` says */
+static int By_IsUnpacked(PyObject *value) {
+    PyObject *flag = PyObject_GetAttrString(value, "__unpacked__");
+    int unpacked = flag != NULL && PyObject_IsTrue(flag) == 1;
+    Py_XDECREF(flag);
+    if (PyErr_Occurred()) PyErr_Clear();
+    return unpacked;
+}
+
+/* the union of `args`, made by the operator that wrote it: a union has no reduction, and
+ * `Node | None` is `Node.__or__(None)` however it was spelled */
+static PyObject *By_UnionOf(PyObject *args) {
+    PyObject *made;
+    Py_ssize_t at;
+    if (args == NULL || !PyTuple_Check(args) || PyTuple_GET_SIZE(args) < 2) return NULL;
+    made = By_NewRef(PyTuple_GET_ITEM(args, 0));
+    for (at = 1; made != NULL && at < PyTuple_GET_SIZE(args); at++) {
+        PyObject *next = PyNumber_Or(made, PyTuple_GET_ITEM(args, at));
+        Py_DECREF(made);
+        made = next;
+    }
+    if (made == NULL) PyErr_Clear();
+    return made;
+}
+
 static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int depth) {
     PyObject *replacement;
     Py_ssize_t index;
@@ -7494,8 +7576,9 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
      * recursion, and a value with nothing inside it is not a step into anything — reading
      * it costs the same at any depth, and refusing it would refuse whatever holds it. a
      * `True` sitting five levels down as a keyword default is how that was found: it took
-     * the whole `_registry` dict of `multiprocessing.managers` with it */
-    if (value == Py_None || PyBool_Check(value) || PyLong_Check(value)
+     * the whole `_registry` dict of `multiprocessing.managers` with it. `...` is one too,
+     * and is what `tuple[int, ...]` holds among its arguments */
+    if (value == Py_None || value == Py_Ellipsis || PyBool_Check(value) || PyLong_Check(value)
         || PyFloat_Check(value) || PyComplex_Check(value) || PyUnicode_Check(value)
         || PyBytes_Check(value)) {
         return By_NewRef(value);
@@ -7506,12 +7589,14 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         PyObject *moved = By_MovedInstance(value, twins, depth);
         if (moved != NULL) return moved;
     }
-    if (depth <= 0) return NULL;
     /* a class is safe as itself: every class this module's body wrote with a `class`
      * statement is among the twins, so one that is not is a class both the interpreted
      * module and this one hold the same object for. what it must not do is *stand* on a
      * twin — a class built at runtime over one has a base nothing else can reach, and its
-     * bases are not something this can rewrite */
+     * bases are not something this can rewrite.
+     *
+     * it is answered before the bound for the reason an atom is: nothing in it is walked,
+     * so `int` four levels into `dict[str, list[int | None]]` reads as it does at the top */
     if (PyType_Check(value)) {
         PyObject *mro = ((PyTypeObject *)value)->tp_mro;
         Py_ssize_t at;
@@ -7523,62 +7608,51 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         }
         return By_NewRef(value);
     }
+    if (depth <= 0) return NULL;
     /* the two parameterised forms python builds in C — `list[int]` and `int | None`. each
      * is an origin and a tuple of arguments and nothing besides, both read off a member
      * rather than through anything that runs. neither can be written, so one reaching a
-     * twin is refused rather than settled. `typing.Optional[int]` is a python object whose
-     * attribute access is python code, and is not among these */
+     * twin is refused — unless `rebuilds` allows it to be made again out of its settled
+     * parts, by the operation that made it: the subscript, `*` for an unpacked one, or `|`.
+     * `list[Node]` then becomes `list[...]` of the type standing for `Node` */
     if (Py_TYPE(value) == &Py_GenericAliasType || Py_TYPE(value) == By_UnionType()) {
-        static const char *const parts[] = {"__origin__", "__args__"};
-        int settled = 1;
+        static const char *const names[] = {"__origin__", "__args__"};
+        PyObject *parts[2] = {NULL, NULL};
+        PyObject *rebuilt = NULL;
+        int settled = 1, moved = 0;
         for (index = 0; index < 2; index++) {
-            PyObject *part = PyObject_GetAttrString(value, parts[index]);
+            PyObject *part = PyObject_GetAttrString(value, names[index]);
             if (part == NULL) {
                 PyErr_Clear();
                 continue;
             }
-            if (!By_SettlesInPlace(part, twins, depth - 1)) settled = 0;
+            parts[index] = By_SettledPart(part, twins, depth - 1);
+            if (parts[index] == NULL) settled = 0;
+            else if (parts[index] != part) moved = 1;
             Py_DECREF(part);
         }
-        return settled ? By_NewRef(value) : NULL;
-    }
-    /* a tuple cannot be written, so a settled copy is built and the original left for
-     * whoever else holds it. the copy is made only when something really moved */
-    if (PyTuple_Check(value)) {
-        Py_ssize_t size = PyTuple_GET_SIZE(value);
-        PyObject *moved = NULL;
-        int settled = 1;
-        for (index = 0; index < size; index++) {
-            PyObject *item = PyTuple_GET_ITEM(value, index);
-            PyObject *stands = By_SettledValue(item, twins, depth - 1);
-            if (stands == NULL) {
-                settled = 0;
-                continue;
+        if (settled && !moved) {
+            rebuilt = By_NewRef(value);
+        } else if (!twins->rebuilds) {
+            rebuilt = NULL;
+        } else if (settled && Py_TYPE(value) != &Py_GenericAliasType) {
+            rebuilt = By_UnionOf(parts[1]);
+        } else if (settled && parts[0] != NULL && parts[1] != NULL && PyTuple_Check(parts[1])) {
+            rebuilt = Py_GenericAlias(parts[0], parts[1]);
+            if (rebuilt != NULL && By_IsUnpacked(value)) {
+                /* `*tuple[int, ...]` is the one item iterating `tuple[int, ...]` yields */
+                PyObject *items = PyObject_GetIter(rebuilt);
+                Py_DECREF(rebuilt);
+                rebuilt = items == NULL ? NULL : PyIter_Next(items);
+                Py_XDECREF(items);
             }
-            if (stands != item) {
-                if (moved == NULL) {
-                    Py_ssize_t at;
-                    moved = PyTuple_New(size);
-                    if (moved == NULL) {
-                        PyErr_Clear();
-                        Py_DECREF(stands);
-                        return NULL;
-                    }
-                    for (at = 0; at < size; at++) {
-                        PyTuple_SET_ITEM(moved, at, By_NewRef(PyTuple_GET_ITEM(value, at)));
-                    }
-                }
-                Py_DECREF(PyTuple_GET_ITEM(moved, index));
-                PyTuple_SET_ITEM(moved, index, By_NewRef(stands));
-            }
-            Py_DECREF(stands);
+            if (rebuilt == NULL) PyErr_Clear();
         }
-        if (!settled) {
-            Py_XDECREF(moved);
-            return NULL;
-        }
-        return moved != NULL ? moved : By_NewRef(value);
+        Py_XDECREF(parts[0]);
+        Py_XDECREF(parts[1]);
+        return rebuilt;
     }
+    if (PyTuple_Check(value)) return By_SettledTuple(value, twins, depth - 1);
     if (PyList_Check(value)) {
         return By_SettleListItems(value, twins, depth - 1) ? By_NewRef(value)
                                                                         : NULL;
@@ -7777,12 +7851,19 @@ static PyObject *By_TwinReplacement(PyObject *value, const By_Twins *twins) {
  *
  * the values are subject to the same rule every carried attribute is — see
  * `By_TwinReplacement` — and where one of them fails it, the whole mapping is replaced by
- * the refusal rather than by a mapping missing an entry */
+ * the refusal rather than by a mapping missing an entry. so a type expression holding a
+ * class of the module, which is left as the body made it anywhere else, is made again here
+ * with the compiled type in the class's place (see `rebuilds` on `By_Twins`): the other
+ * answer is no mapping at all, and `peer: Node | None` is the most ordinary annotation
+ * there is */
 static inline int By_CarryAnnotations(PyObject *source, PyObject *target,
-                                      const By_Twins *twins) {
+                                      const By_Twins *module_twins) {
     PyObject *written = PyDict_GetItemString(source, BY_ANNOTATIONS);
     PyObject *carried;
+    By_Twins rebuilding = *module_twins;
+    const By_Twins *twins = &rebuilding;
     int failed;
+    rebuilding.rebuilds = 1;
     if (written == NULL) {
         PyErr_Clear();
         /* a body that wrote no annotation still answers an empty mapping */
@@ -7796,11 +7877,13 @@ static inline int By_CarryAnnotations(PyObject *source, PyObject *target,
         carried = PyDict_New();
         for (at = 0; carried != NULL && at < PyList_GET_SIZE(names); at++) {
             PyObject *key = PyList_GET_ITEM(names, at);
-            PyObject *value = PyDict_GetItem(written, key);
+            /* held rather than borrowed: settling can run arbitrary code */
+            PyObject *value = By_NewRef(PyDict_GetItem(written, key));
             PyObject *stands = value == NULL
                                    ? NULL
                                    : By_TwinReplacement(value, twins);
             int failed_here;
+            Py_XDECREF(value);
             if (stands == NULL) {
                 Py_DECREF(carried);
                 carried = By_LostAnnotations();
@@ -8688,11 +8771,11 @@ static int By_RemapTwinMethods(const By_Twins *twins) {
     }
 
     if (total > twins->count) {
+        wider = *twins;
         wider.twins = from;
         wider.types = to;
         wider.layouts = layouts;
         wider.count = total;
-        wider.moved = twins->moved;
         for (index = 0; index < twins->count; index++) {
             PyObject *type = twins->types[index];
             PyObject *dict;
