@@ -4547,11 +4547,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 arg.bottom_materialization(db, env)
             }
             SpecialFormType::TypeOf => {
+                // basedpython: a type expression describes a place, which reaches its value
+                // again after something may have advanced a generator in it
                 let type_of_type = self
                     .expect_single_argument(subscript, special_form)
                     .map_or_else(Type::unknown, |argument| {
                         self.infer_expression(argument, TypeContext::default())
-                    });
+                    })
+                    .forget_generator_items(db, env);
                 if arguments_slice.is_tuple_expr() {
                     self.store_expression_type(arguments_slice, type_of_type);
                 }

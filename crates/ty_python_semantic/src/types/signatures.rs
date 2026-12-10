@@ -8986,9 +8986,13 @@ fn parameter_default_type<'db>(db: &'db dyn Db, parameter: Definition<'db>) -> T
     };
     // Use the function's default inference so the default retains its annotation context.
     // Nested callable defaults still need the existing cycle-breaking normalization.
+    // basedpython: the default is one object every call is handed, which an earlier call
+    // may have advanced
+    let env = ProgramEnvironment::from_definition(function);
     infer_function_default_types(db, function)
         .expression_type(default)
-        .replace_parameter_defaults(db, &ProgramEnvironment::from_definition(function))
+        .replace_parameter_defaults(db, &env)
+        .forget_generator_items(db, &env)
 }
 
 /// whether `parameter`'s default is the `...` a declaration writes in place of a value it does

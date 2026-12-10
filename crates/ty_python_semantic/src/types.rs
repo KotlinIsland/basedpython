@@ -223,6 +223,7 @@ mod equality;
 pub mod exceptions;
 pub(crate) mod extensions;
 pub mod format;
+mod fresh_generator;
 pub(crate) mod function;
 mod generics;
 pub mod ide_support;
@@ -12660,6 +12661,7 @@ impl<'db> Type<'db> {
                 | TypeMapping::StubToRuntime(_)
                 | TypeMapping::RescopeReturnCallables(_)
                 | TypeMapping::AttachRegexGroups(_)
+                | TypeMapping::ForgetGeneratorItems
                 | TypeMapping::Promote(PromotionMode::Off, _)
                 | TypeMapping::Promote(
                     PromotionMode::On,
@@ -12708,7 +12710,8 @@ impl<'db> Type<'db> {
                 | TypeMapping::GeneralizeLocalTypes(_)
                 | TypeMapping::StubToRuntime(_)
                 | TypeMapping::RescopeReturnCallables(_)
-                | TypeMapping::AttachRegexGroups(_) => self,
+                | TypeMapping::AttachRegexGroups(_)
+                | TypeMapping::ForgetGeneratorItems => self,
                 TypeMapping::Materialize(materialization_kind) => match materialization_kind {
                     MaterializationKind::Top => Type::object(),
                     MaterializationKind::Bottom => Type::Never,
@@ -14315,6 +14318,11 @@ pub enum TypeMapping<'a, 'db> {
     /// stubs happen to put it (`Match[str] | None`, `Iterator[Match[str]]`, …).
     AttachRegexGroups(RegexGroups<'db>),
 
+    /// basedpython: drops the items of every fresh generator in the type, leaving
+    /// the plain generator instance, for a value that can be reached again after
+    /// something may have advanced it. see `Type::forget_generator_items`
+    ForgetGeneratorItems,
+
     /// This type mapping is used in return type inference. It "promotes" certain types to supertypes
     /// or to dynamic types in order to prevent nested definitions from leaking into the inferred
     /// return type.
@@ -14438,7 +14446,8 @@ impl<'db> TypeMapping<'_, 'db> {
             | TypeMapping::GeneralizeLocalTypes(_)
             | TypeMapping::StubToRuntime(_)
             | TypeMapping::RescopeReturnCallables(_)
-            | TypeMapping::AttachRegexGroups(_) => Some(context),
+            | TypeMapping::AttachRegexGroups(_)
+            | TypeMapping::ForgetGeneratorItems => Some(context),
             TypeMapping::BindSelf(binding) => {
                 if binding.binding_context().is_some() {
                     context.remove_self(db, binding.binding_context())
@@ -14507,7 +14516,8 @@ impl<'db> TypeMapping<'_, 'db> {
             | TypeMapping::GeneralizeLocalTypes(_)
             | TypeMapping::StubToRuntime(_)
             | TypeMapping::RescopeReturnCallables(_)
-            | TypeMapping::AttachRegexGroups(_) => self.clone(),
+            | TypeMapping::AttachRegexGroups(_)
+            | TypeMapping::ForgetGeneratorItems => self.clone(),
         }
     }
 

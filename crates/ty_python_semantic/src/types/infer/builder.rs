@@ -129,6 +129,7 @@ use crate::types::enums::{enum_ignored_names, is_enum_class_by_inheritance};
 use crate::types::exceptions::CallSolution;
 use crate::types::extensions;
 use crate::types::format;
+use crate::types::fresh_generator::{self, ItemCount};
 use crate::types::function::{
     FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral,
     is_overload_or_abstractmethod, report_revealed_type, same_module_uncached_raw_signature,
@@ -1964,6 +1965,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     value.node(self.module()),
                     TypeContext::default(),
                 );
+                let ty = ty.forget_generator_items(self.db(), self.program_environment());
                 self.bindings.insert(definition, ty);
             }
             DefinitionKind::Comprehension(comprehension) => {
@@ -2714,6 +2716,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
 
         self.declarations.insert(definition, declared_ty);
+        let inferred_ty = inferred_ty.forget_generator_items(db, self.program_environment());
         self.bindings.insert(definition, inferred_ty);
     }
 
@@ -11617,18 +11620,56 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let yield_type = self.comprehension_element_type(elt, inference);
 
         if evaluation_mode.is_async() {
-            KnownClass::AsyncGeneratorType.to_specialized_instance(
+            return KnownClass::AsyncGeneratorType.to_specialized_instance(
                 db,
                 env,
                 &[yield_type, Type::none(db, env)],
-            )
-        } else {
-            KnownClass::GeneratorType.to_specialized_instance(
-                db,
-                env,
-                &[yield_type, Type::none(db, env), Type::none(db, env)],
-            )
+            );
         }
+        let none = Type::none(db, env);
+        let arguments = [yield_type, none, none];
+        if let Some(count) = self
+            .generator_expression_item_count(generator, inference)
+            .and_then(ItemCount::known)
+            && let Some(class) =
+                KnownClass::GeneratorType.to_specialized_class_type(db, env, &arguments[..])
+        {
+            return Type::fresh_generator(db, class, count);
+        }
+        KnownClass::GeneratorType.to_specialized_instance(db, env, &arguments)
+    }
+
+    /// basedpython: how many items a synchronous generator expression yields, when
+    /// the things its clauses iterate fix it
+    fn generator_expression_item_count(
+        &self,
+        generator: &ast::ExprGenerator,
+        inference: &ScopeInference<'db>,
+    ) -> Option<ItemCount> {
+        if fresh_generator::rebinds_what_it_reads(generator) {
+            return None;
+        }
+        let db = self.db();
+        let env = self.program_environment();
+        let mut count = ItemCount::one();
+        for (index, comprehension) in generator.generators.iter().enumerate() {
+            // the first clause's iterable is evaluated where the generator is made,
+            // every later one inside it
+            let iterable = if index == 0 {
+                self.expression_type(&comprehension.iter)
+            } else {
+                inference.expression_type(&comprehension.iter)
+            };
+            count = count.times(iterable.try_iterate(db, env).ok()?.len())?;
+            if !comprehension.ifs.is_empty() {
+                count = count.filtered();
+            }
+        }
+        if generator.elt.is_starred_expr() {
+            let element = inference.expression_type(&generator.elt);
+            count = count.times(element.try_iterate(db, env).ok()?.len())?;
+        }
+        Some(count)
     }
 
     fn comprehension_element_type(
@@ -12424,6 +12465,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let default_ty = param.default().map(|default_expr| {
                         self.infer_expression(default_expr, TypeContext::default())
                             .replace_parameter_defaults(self.db(), env)
+                            .forget_generator_items(self.db(), env)
                     });
                     let parameter_base = Parameter::positional_only(Some(param.name().id.clone()))
                         .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
@@ -12443,6 +12485,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let default_ty = param.default().map(|default_expr| {
                         self.infer_expression(default_expr, TypeContext::default())
                             .replace_parameter_defaults(self.db(), env)
+                            .forget_generator_items(self.db(), env)
                     });
                     let parameter_base = Parameter::positional_or_keyword(param.name().id.clone())
                         .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
@@ -12470,6 +12513,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let default_ty = param.default().map(|default_expr| {
                         self.infer_expression(default_expr, TypeContext::default())
                             .replace_parameter_defaults(self.db(), env)
+                            .forget_generator_items(self.db(), env)
                     });
                     let parameter_base = Parameter::keyword_only(param.name().id.clone())
                         .with_inferred_type(Type::Dynamic(DynamicType::UnknownLambdaParameter))
@@ -12549,7 +12593,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let return_ty = if let Some(ty) = declared_return_ty {
             ty
         } else {
-            inference.expression_type(lambda_expression.body.as_ref())
+            inference
+                .expression_type(lambda_expression.body.as_ref())
+                .forget_generator_items(self.db(), env)
         };
         Type::Callable(CallableType::new(
             self.db(),
@@ -20646,6 +20692,9 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
         let db = builder.db();
         let place_table = builder.index.place_table(self.binding.file_scope(db));
 
+        // basedpython: the place reaches the value again, after something may have
+        // advanced a generator in it
+        let inferred_ty = inferred_ty.forget_generator_items(db, env);
         let mut bound_ty = inferred_ty;
 
         if self.qualifiers.contains(TypeQualifiers::FINAL) {

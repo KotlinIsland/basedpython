@@ -26,6 +26,7 @@ use crate::types::constraints::{
 };
 use crate::types::cyclic::{ActiveRecursionDetector, TypeIdentity};
 use crate::types::enums::is_single_member_enum;
+use crate::types::fresh_generator::ItemCount;
 use crate::types::generics::{Specialization, walk_specialization, walk_specialization_types};
 use crate::types::protocol_class::{
     ProtocolClass, has_all_protocol_members_defined, walk_protocol_instance_member,
@@ -130,6 +131,21 @@ impl<'db> Type<'db> {
 
     pub(crate) fn tuple(tuple: TupleType<'db>) -> Self {
         Type::NominalInstance(NominalInstanceType(NominalInstanceInner::ExactTuple(tuple)))
+    }
+
+    /// basedpython: an instance of the generator `class` that nothing else holds a
+    /// reference to yet, and which will yield `count` items
+    ///
+    /// this is a refinement of `Type::instance(db, class)` that only iteration
+    /// consults, see [`NominalInstanceInner::FreshGenerator`]
+    pub(super) fn fresh_generator(
+        db: &'db dyn Db,
+        class: ClassType<'db>,
+        count: ItemCount,
+    ) -> Self {
+        Type::NominalInstance(NominalInstanceType(NominalInstanceInner::FreshGenerator(
+            FreshGeneratorClass::new(db, class, count),
+        )))
     }
 
     pub fn homogeneous_tuple(
@@ -320,6 +336,9 @@ pub(super) fn walk_nominal_instance_type<'db, V: super::visitor::TypeVisitor<'db
         }
         NominalInstanceInner::SysVersionInfo => {}
         NominalInstanceInner::Regex(regex) => visitor.visit_type(db, regex.class(db).into()),
+        NominalInstanceInner::FreshGenerator(fresh) => {
+            visitor.visit_type(db, fresh.class(db).into());
+        }
     }
 }
 
@@ -397,6 +416,7 @@ impl<'db> NominalInstanceType<'db> {
         match self.0 {
             NominalInstanceInner::NonTuple(class) => Some(class.class(db)),
             NominalInstanceInner::Regex(regex) => Some(regex.class(db)),
+            NominalInstanceInner::FreshGenerator(fresh) => Some(fresh.class(db)),
             NominalInstanceInner::ExactTuple(_)
             | NominalInstanceInner::SysVersionInfo
             | NominalInstanceInner::Object => None,
@@ -412,6 +432,7 @@ impl<'db> NominalInstanceType<'db> {
             }
             NominalInstanceInner::Object => ClassType::object(db, env),
             NominalInstanceInner::Regex(regex) => regex.class(db),
+            NominalInstanceInner::FreshGenerator(fresh) => fresh.class(db),
         }
     }
 
@@ -460,6 +481,7 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::SysVersionInfo => Some(KnownClass::VersionInfo),
             NominalInstanceInner::Object => Some(KnownClass::Object),
             NominalInstanceInner::Regex(regex) => regex.class(db).known(db),
+            NominalInstanceInner::FreshGenerator(fresh) => fresh.class(db).known(db),
         }
     }
 
@@ -470,6 +492,25 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::Regex(regex) => Some(regex.groups(db)),
             _ => None,
         }
+    }
+
+    /// whether this is a fresh generator, see [`NominalInstanceInner::FreshGenerator`]
+    pub(super) const fn is_fresh_generator(self) -> bool {
+        matches!(self.0, NominalInstanceInner::FreshGenerator(_))
+    }
+
+    /// the items a fresh generator will yield: as many as its count says, each of the
+    /// type it yields
+    pub(super) fn fresh_generator_items(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<TupleType<'db>> {
+        let NominalInstanceInner::FreshGenerator(fresh) = self.0 else {
+            return None;
+        };
+        let yield_type = *fresh.class(db).specialization(db)?.types(db).first()?;
+        Some(fresh.count(db).items(db, env, yield_type))
     }
 
     pub(super) const fn is_exact_tuple(self) -> bool {
@@ -499,7 +540,9 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::SysVersionInfo => {
                 Some(Cow::Owned(TupleSpec::version_info_spec(db, env)))
             }
-            NominalInstanceInner::Object | NominalInstanceInner::Regex(_) => None,
+            NominalInstanceInner::Object
+            | NominalInstanceInner::Regex(_)
+            | NominalInstanceInner::FreshGenerator(_) => None,
             NominalInstanceInner::NonTuple(class) => {
                 let class = class.class(db);
                 // Avoid an expensive MRO traversal for common stdlib classes.
@@ -529,6 +572,7 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::SysVersionInfo | NominalInstanceInner::Object => false,
             NominalInstanceInner::NonTuple(class) => class.class(db).is_generic(),
             NominalInstanceInner::Regex(regex) => regex.class(db).is_generic(),
+            NominalInstanceInner::FreshGenerator(fresh) => fresh.class(db).is_generic(),
         }
     }
 
@@ -548,7 +592,8 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::NonTuple(_)
             | NominalInstanceInner::SysVersionInfo
             | NominalInstanceInner::Object
-            | NominalInstanceInner::Regex(_) => None,
+            | NominalInstanceInner::Regex(_)
+            | NominalInstanceInner::FreshGenerator(_) => None,
         }
     }
 
@@ -563,7 +608,8 @@ impl<'db> NominalInstanceType<'db> {
             NominalInstanceInner::ExactTuple(_)
             | NominalInstanceInner::SysVersionInfo
             | NominalInstanceInner::Object
-            | NominalInstanceInner::Regex(_) => return None,
+            | NominalInstanceInner::Regex(_)
+            | NominalInstanceInner::FreshGenerator(_) => return None,
         };
         let specialization = class.specialization(db)?;
         if !class.is_known(db, KnownClass::Slice) {
@@ -665,6 +711,14 @@ impl<'db> NominalInstanceType<'db> {
                     regex.groups(db),
                 ))))
             }
+            NominalInstanceInner::FreshGenerator(fresh) => {
+                let class = fresh
+                    .class(db)
+                    .normalize_recursive(db, normalizer, nested)?;
+                Some(Self(NominalInstanceInner::FreshGenerator(
+                    FreshGeneratorClass::new(db, class, fresh.count(db)),
+                )))
+            }
         }
     }
 
@@ -677,7 +731,8 @@ impl<'db> NominalInstanceType<'db> {
             // https://docs.python.org/3/reference/expressions.html#parenthesized-forms
             NominalInstanceInner::ExactTuple(_)
             | NominalInstanceInner::Object
-            | NominalInstanceInner::Regex(_) => false,
+            | NominalInstanceInner::Regex(_)
+            | NominalInstanceInner::FreshGenerator(_) => false,
             NominalInstanceInner::SysVersionInfo => true,
             NominalInstanceInner::NonTuple(class) => class
                 .class(db)
@@ -733,6 +788,18 @@ impl<'db> NominalInstanceType<'db> {
                 };
                 Type::regex_instance(db, transformed, groups)
             }
+            NominalInstanceInner::FreshGenerator(fresh) => {
+                let class =
+                    fresh
+                        .class(db)
+                        .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
+                if let TypeMapping::ForgetGeneratorItems = type_mapping {
+                    return Type::NominalInstance(Self(NominalInstanceInner::NonTuple(
+                        NominalInstanceClass::Plain(class),
+                    )));
+                }
+                Type::fresh_generator(db, class, fresh.count(db))
+            }
         }
     }
 
@@ -760,6 +827,15 @@ impl<'db> NominalInstanceType<'db> {
             }
             NominalInstanceInner::Regex(regex) => {
                 regex.class(db).find_legacy_typevars_impl(
+                    db,
+                    env,
+                    binding_context,
+                    typevars,
+                    visitor,
+                );
+            }
+            NominalInstanceInner::FreshGenerator(fresh) => {
+                fresh.class(db).find_legacy_typevars_impl(
                     db,
                     env,
                     binding_context,
@@ -1677,6 +1753,19 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             {
                 self.never()
             }
+            // basedpython: only iteration reads a fresh generator's items, so the relation,
+            // equivalence included, ignores them, except when simplifying a union: an element
+            // standing in for a fresh generator would claim its items for its own values
+            (source_inner, NominalInstanceInner::FreshGenerator(target_fresh))
+                if matches!(self.relation, TypeRelation::Redundancy { pure: false })
+                    && !matches!(
+                        source_inner,
+                        NominalInstanceInner::FreshGenerator(source_fresh)
+                            if source_fresh.count(db) == target_fresh.count(db)
+                    ) =>
+            {
+                self.never()
+            }
             _ => {
                 if let Some(result) = self.check_anon_named_tuple_pair(
                     db,
@@ -1973,7 +2062,28 @@ enum NominalInstanceInner<'db> {
     /// This is `NonTuple` plus a payload: every question about the type answers
     /// from the class, exactly as it would without the groups.
     Regex(RegexInstanceClass<'db>),
+    /// basedpython: a generator nothing else holds a reference to yet, together
+    /// with how many items it will yield
+    ///
+    /// this is `NonTuple` plus a payload: iterating it produces that many items of
+    /// the type it yields, and every other question answers from the class.
+    /// advancing the generator makes the payload stale, so it is only ever true of
+    /// the value an expression has just produced, and is dropped wherever that
+    /// value could be reached again (see [`Type::forget_generator_items`])
+    FreshGenerator(FreshGeneratorClass<'db>),
 }
+
+/// the class of a fresh generator, together with how many items it will yield
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+struct FreshGeneratorClass<'db> {
+    #[returns(copy)]
+    class: ClassType<'db>,
+    #[returns(copy)]
+    count: ItemCount,
+}
+
+// The Salsa heap is tracked separately.
+impl get_size2::GetSize for FreshGeneratorClass<'_> {}
 
 /// The class of a `re.Match` / `re.Pattern` instance, together with the capture
 /// groups of the pattern it came from.

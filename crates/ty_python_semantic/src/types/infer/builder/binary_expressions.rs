@@ -559,7 +559,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             tcx,
             state,
         )?;
-        Some(state.limit_tuple_addition_result(self.db(), self.program_environment(), result))
+        let env = self.program_environment();
+        // an operator is a dunder call, so its result forgets a generator's items as a call's
+        // does. the folded tuple `*` needs it most: `((g,) * 2)` holds one generator twice
+        Some(
+            state
+                .limit_tuple_addition_result(self.db(), env, result)
+                .forget_generator_items(self.db(), env),
+        )
     }
 
     #[expect(clippy::too_many_arguments)]

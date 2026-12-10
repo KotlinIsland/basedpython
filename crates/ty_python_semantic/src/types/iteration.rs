@@ -287,7 +287,10 @@ impl<'db> Type<'db> {
                 Type::RecursiveVar(_) => {
                     unreachable!("semantic operation on an unbound recursive variable")
                 }
-                Type::NominalInstance(nominal) => nominal.tuple_spec(db, env),
+                Type::NominalInstance(nominal) => match nominal.fresh_generator_items(db, env) {
+                    Some(items) => Some(Cow::Borrowed(items.tuple(db))),
+                    None => nominal.tuple_spec(db, env),
+                },
                 Type::NewTypeInstance(newtype) => non_async_special_case(db, env, newtype.concrete_base_type(db)),
                 Type::Overlapping(overlapping) => non_async_special_case(db, env, overlapping.value_type(db, env)),
                 Type::Restricted(restricted) => non_async_special_case(db, env, restricted.value_type(db)),

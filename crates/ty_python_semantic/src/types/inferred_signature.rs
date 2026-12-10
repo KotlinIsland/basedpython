@@ -164,6 +164,9 @@ pub(crate) fn return_type_from_body<'db>(
         expression_type,
     )
     .generalize_local_types(db, env, body_scope)
+    // basedpython: every call drops a generator's items from its result anyway, and a
+    // signature that kept them would be compared with ones that can't spell them
+    .forget_generator_items(db, env)
 }
 
 fn body_value_type<'db>(
@@ -321,11 +324,13 @@ pub(crate) fn inferred_parameter_default<'db>(
     let function = parameter_function_definition(db, parameter)?;
 
     // a default is inferred in a region of its own, separate from the rest of the signature,
-    // so that changing one does not invalidate everything that reads the signature
+    // so that changing one does not invalidate everything that reads the signature. it is one
+    // object every call is handed, which an earlier call may have advanced
     Some(
         infer_function_default_types(db, function)
             .expression_type(default)
-            .replace_parameter_defaults(db, env),
+            .replace_parameter_defaults(db, env)
+            .forget_generator_items(db, env),
     )
 }
 

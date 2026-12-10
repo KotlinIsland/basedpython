@@ -94,7 +94,12 @@ impl<'db> StaticClassLiteral<'db> {
     ) -> ImplicitAttribute<'db> {
         let ControlFlow::Continue(result) =
             Self::implicit_attribute_impl(db, attribute, |binding| {
-                ControlFlow::<Infallible, _>::Continue(implicit_attribute_binding_type(db, binding))
+                // basedpython: the attribute reaches the value again, after something may have
+                // advanced a generator in it
+                let ty = implicit_attribute_binding_type(db, binding).map(|ty| {
+                    ty.forget_generator_items(db, &ProgramEnvironment::from_definition(binding))
+                });
+                ControlFlow::<Infallible, _>::Continue(ty)
             });
         result
     }

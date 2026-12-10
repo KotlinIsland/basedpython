@@ -104,6 +104,32 @@ def pairs(n: int) -> tuple[int | str, ...]:
     return (1, "a") * n
 ```
 
+## generator expressions
+
+a generator expression that iterates something of known length yields a known
+number of items, so a tuple built from it has a known length:
+
+```by
+names = tuple(str(x) for x in (1, 2, 3))  # (str, str, str)
+a, b, c = (str(x) for x in (1, 2, 3))
+```
+
+each `for` clause runs once for every item of the clauses before it, so their
+counts multiply. a variable-length iterable such as `(int, *: int)` gives the
+generator a minimum number of items, and a clause with an `if` can drop any of
+them
+
+advancing a generator removes items from it, so the count is only known for a
+generator nothing has had the chance to advance. once it is bound to a name,
+used as a parameter default, or handed to a call that may give it back, its
+items are no longer known:
+
+```by
+g = (str(x) for x in (1, 2, 3))
+first = next(g)
+rest = tuple(g)  # (*: str)
+```
+
 ## syntax
 
 ```text

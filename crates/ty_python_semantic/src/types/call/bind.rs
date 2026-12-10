@@ -1738,6 +1738,10 @@ impl<'db> Bindings<'db> {
                 .iter()
                 .map(|element| element.return_type(db, env)),
         )
+        // basedpython: a declared return type can't spell a generator's items, so
+        // any the result carries came in through an argument the callee may have
+        // advanced
+        .forget_generator_items(db, env)
     }
 
     /// Whether this call returns `Never` only because it left a type variable unsolved.
