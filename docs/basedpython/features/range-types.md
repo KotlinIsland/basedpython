@@ -579,6 +579,12 @@ c: f"v{LiteralRange[0, 10]}" = "v-1"   # error
 
 ## at runtime
 
+each range is an object of its own at runtime, a class whose `isinstance` accepts
+the exact ints between its ends. in a `.by` file, `LiteralRange[0, 10]` evaluates
+to that class, so `get_type_hints` reads a range annotation as the range it names,
+and tells one range from another. `LiteralRange[5, 6]` evaluates to `Literal[5]`,
+as it reads to the checker
+
 a range annotation is emitted as written. a [type test](identity-swap.md)
 against a range in a `.by` file checks the value's class and its ends, with an
 open end left out:
@@ -593,9 +599,47 @@ type does. a [checked or safe cast](checked-cast.md) to a range runs the same
 test, so `a cast! LiteralRange[0, 10]` needs no `erased-cast-argument`, and so
 does a runtime [soundness check](soundness.md) of a value declared as a range
 
+a type argument that is a range, written or solved, is
+[recorded](type-reification.md) as the range, as a literal type argument is
+recorded as the literal. a [parametric type test](parametric-type-tests.md) or a
+cast against a specialization holding a range checks the range:
+
+```by
+from ty_extensions import LiteralRange
+
+class Box[T]:
+    def __init__(self, value: T):
+        self.value = value
+
+def small() -> LiteralRange[0, 3]:
+    return 1
+
+def is_small_box(x: object) -> bool:
+    return x is Box[LiteralRange[0, 3]]
+
+is_small_box(Box(small()))   # True: `Box(small())` is a `Box[LiteralRange[0, 3]]`
+is_small_box(Box[int](99))   # False
+```
+
 a template hole holding a range has no regular expression to test it with, so
 a cast to `f"id{LiteralRange[0, 10]}"` checks only that the value is a `str`,
 and is reported as `erased-cast-argument`
+
+## limitations
+
+- an `int` with ranges removed from it is not seen to fit a union whose members
+    cover what it removed between them. below, `x` is every int but -3 to -1 and 1
+    to 3. the first member of the union holds every int but -2 to 2, and `0` holds
+    the one value left over, so `x` fits, but the assignment is reported as an
+    error:
+
+    ```py
+    from typing import Literal
+    from ty_extensions import Intersection, LiteralRange, Not
+
+    def f(x: Intersection[int, Not[LiteralRange[-3, 0]], Not[LiteralRange[1, 4]]]):
+        y: Intersection[int, Not[LiteralRange[-2, 3]]] | Literal[0] = x  # error
+    ```
 
 ## not supported yet
 

@@ -77,8 +77,8 @@ the arguments are values, as they are in `Literal[...]`, so in a `.by` file the
 literal-type promotion must not rewrite `LiteralRange[3, 10]` into
 `LiteralRange[Literal[3], Literal[10]]`. `transforms/literal_types.rs` already
 exempts `Literal` and `Annotated` this way, and `LiteralRange` joins them. at runtime
-the import binds `LiteralRange = _TyExtMarker`, as every other `ty_extensions` name
-does
+the import binds `LiteralRange = _ByLiteralRange`, not the `_TyExtMarker` most other
+`ty_extensions` names are bound to: see [the runtime record](#the-runtime-record)
 
 ### display
 
@@ -504,17 +504,61 @@ comparisons narrow. existing mdtests that reveal those types will be updated
 
 ## other consumers
 
-- **reified type arguments**: a type parameter solved to a range is recorded
-    the way a template literal is: it is not recordable, and the runtime gets
-    its class, `int`. an exact runtime record is a later addition
+- **reified type arguments**: a type parameter solved to a range records the
+    range itself, `_by_int_range(start, stop)`. see
+    [the runtime record](#the-runtime-record)
 - **checked casts and soundness checks**: the range target above
-- **transpiler**: the `literal_types.rs` exemption. no reverse transform is
-    needed, since `LiteralRange[3, 10]` is spelled the same in both directions
+- **transpiler**: the `literal_types.rs` exemption, the `_ByLiteralRange`
+    binding, and the reverse transform below
 - **formatter, linter, semantic tokens**: no new syntax, nothing to do
 - **inlay hints**: `for i in range(3)` shows `LiteralRange[0, 3]`, through the existing
     type display
 - **docs**: a feature page, `features/range-types.md`, linked from the features
     index and the nav
+
+### the runtime record
+
+a range has one runtime object, the class `_by_int_range(start, stop)` makes, with
+`None` for an open end. the same range is the same object, so `A[LiteralRange[0, 3]]`
+is one alias wherever it is made. the class's metaclass answers `isinstance` with
+`type(v) is int` and the two comparisons, so a `bool` or an instance of an `int`
+subclass is not in it, as it is not to the checker. that one object is:
+
+- the target of a soundness check or a checked cast of a value declared as a range
+- the record of a type argument solved to a range. `spell_type` writes a range as
+    `_by_int_range(start, stop)`, where it writes `_by_lit(value)` for an int literal,
+    so with `r() -> LiteralRange[0, 3]`, `A(r())` builds `A[_by_int_range(0, 3)](...)`,
+    and a test or a cast against `A[LiteralRange[0, 3]]` refuses a value recording
+    `A[int]`. the checker relies on that when it narrows to the specialization and
+    folds `x.v is LiteralRange[0, 3]`
+- the value of a written `LiteralRange[start, stop]`. the `ty_extensions` import
+    binds `LiteralRange = _ByLiteralRange`, whose subscript returns the range, or
+    `_by_lit(start)` for a range of one value, which the checker reads as that
+    literal. `get_type_hints` reads an annotation as the range it names, a string
+    annotation included, and a type argument written as a range records it
+
+the relation the runtime asks of type arguments (`_by_is_sub`, under
+`_parametric_is`) is the checker's: a range is under a range holding its ends,
+under whatever an exact int is under, and under a union whose ranges and int
+literals cover it between them. an int literal is under a range holding its value,
+and `True` is under none. so a covariant `A[LiteralRange[0, 10]]` accepts a value
+recording `A[LiteralRange[2, 5]]` or `A[1]`, and refuses `A[LiteralRange[0, 99]]`,
+`A[int]` and `A[True]`, and an invariant one treats `LiteralRange[0, 2]` and
+`Literal[0, 1]` as the same argument
+
+a class pickles as a name its module holds, which a range is not, so a value
+recording one would not pickle. the runtime registers a `copyreg` reducer for the
+metaclass that pickles a range as the call that makes it: pickle consults
+`copyreg` before it pickles an instance of a metaclass by name
+
+the reverse transform turns `_by_int_range(start, stop)` in a type position, a type
+argument or the right side of a type test, back into `LiteralRange[start, stop]`,
+and `X = _ByLiteralRange` back into `from ty_extensions import LiteralRange as X`.
+a module that binds no such name, and nothing else called `LiteralRange`, is given
+the import. as a value, in a soundness check, the call stays
+
+the native backend declines a check against a range, as it declines every check
+it has no lowering for
 
 ## later
 
@@ -532,8 +576,8 @@ room to add it
 
 `len(x)` as `LiteralRange[0, None]`, `int(...)` as `LiteralRange[None, None]` (it returns an
 exact int), `enumerate`'s index, `abs`, the bitwise operators
-with a non-negative mask, `LiteralRange[0, N]` with a type parameter `N` (through
-`Type::Deferred`), and an exact runtime record for reified ranges
+with a non-negative mask, and `LiteralRange[0, N]` with a type parameter `N` (through
+`Type::Deferred`)
 
 ### strings and floats
 
