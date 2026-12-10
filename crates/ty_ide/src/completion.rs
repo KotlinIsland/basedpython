@@ -12990,6 +12990,71 @@ class Shelf(models.Model):
     }
 
     #[test]
+    fn django_model_form_fields_leave_out_a_field_that_isnt_editable() {
+        // `fields_for_model` refuses a model form naming a field that isn't editable
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django import forms
+
+from shop.models import Item
+
+class ItemForm(forms.ModelForm):
+    class Meta:
+        model = Item
+        fields = ["<CURSOR>"]
+"#,
+        );
+        builder
+            .site_packages(
+                "django/forms/__init__.pyi",
+                "from django.forms.models import ModelForm as ModelForm",
+            )
+            .site_packages(
+                "django/forms/models.pyi",
+                "class BaseModelForm: ...\n\
+                 class ModelForm(BaseModelForm): ...",
+            )
+            // django's `Field.__init__` takes `editable` by name
+            .site_packages(
+                "django/db/models/fields/__init__.pyi",
+                "from datetime import date\n\
+                 from typing import Any, Generic, TypeVar\n\
+                 \n\
+                 _ST = TypeVar(\"_ST\")\n\
+                 _GT = TypeVar(\"_GT\")\n\
+                 \n\
+                 class Field(Generic[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: Any\n\
+                 \x20   _pyi_private_get_type: Any\n\
+                 \x20   def __init__(self, *, editable: bool = True, **kwargs: Any) -> None: ...\n\
+                 \n\
+                 class CharField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: str\n\
+                 \x20   _pyi_private_get_type: str\n\
+                 \n\
+                 class DateField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: date\n\
+                 \x20   _pyi_private_get_type: date",
+            )
+            .source(
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Item(models.Model):
+    title = models.CharField(max_length=200)
+    slug = models.CharField(max_length=200, editable=False)
+    published = models.DateField()
+"#,
+            );
+
+        assert_snapshot!(builder.completion_test_builder().build().snapshot(), @"
+        published
+        title
+        ");
+    }
+
+    #[test]
     fn django_render_offers_the_projects_templates() {
         let builder = django_test_builder(
             r#"

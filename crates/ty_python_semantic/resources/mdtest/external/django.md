@@ -783,6 +783,75 @@ class BothForm(forms.ModelForm[Post]):
         exclude = ["titel", "nothing"]
 ```
 
+## Fields a model form can't name
+
+`fields_for_model` refuses a field that isn't editable with a `FieldError`, before it reads the
+fields the form declares: one given `editable=False`, one `auto_now` or `auto_now_add` makes so
+whatever `editable` says, and a `BinaryField`, which isn't editable unless it is given
+`editable=True`. a name `Meta.exclude` lists is dropped first:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django import forms
+from django.db import models
+from django.views.generic import CreateView
+
+class Entry(models.Model):
+    title = models.CharField(max_length=100)
+    slug = models.SlugField(editable=False)
+    created = models.DateTimeField(auto_now_add=True)
+    updated = models.DateTimeField(auto_now=True, editable=True)
+    published = models.DateField(auto_now=False)
+    data = models.BinaryField()
+    upload = models.BinaryField(editable=True)
+
+class EntryForm(forms.ModelForm[Entry]):
+    class Meta:
+        model = Entry
+        fields = ["title", "published", "upload"]  # ok
+
+class StampForm(forms.ModelForm[Entry]):
+    class Meta:
+        model = Entry
+        # error: [invalid-field-lookup] "`slug` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+        # error: [invalid-field-lookup] "`created` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+        # error: [invalid-field-lookup] "`updated` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+        # error: [invalid-field-lookup] "`data` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+        fields = ["slug", "created", "updated", "data"]
+
+class DeclaredForm(forms.ModelForm[Entry]):
+    created = forms.DateTimeField()
+
+    class Meta:
+        model = Entry
+        # error: [invalid-field-lookup] "`created` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+        fields = ["created"]
+
+class ExcludedForm(forms.ModelForm[Entry]):
+    class Meta:
+        model = Entry
+        fields = ["title", "slug"]
+        exclude = ["slug"]
+
+class NewEntry(CreateView):
+    model = Entry
+    # error: [invalid-field-lookup] "`slug` of model `Entry` is not an editable field, which a model form can't name (in `fields`)"
+    fields = ["title", "slug"]
+```
+
 ## The fields of an edit view's form
 
 `CreateView` and `UpdateView` make their form from `fields` with `modelform_factory()`, which raises

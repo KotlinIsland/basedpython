@@ -585,6 +585,9 @@ pub(in crate::types) struct FieldFacts {
     pub(in crate::types) symmetrical: Option<bool>,
     /// the string `to` is given as: `"self"`, `"Model"` or `"app_label.Model"`
     pub(in crate::types) lazy_to: Option<Box<str>>,
+    /// whether the field is editable, which `fields_for_model` makes a form field of only where
+    /// it is: `None` when that can't be told
+    pub(in crate::types) editable: Option<bool>,
 }
 
 /// which reading the arguments of a field constructor call are read in
@@ -702,6 +705,7 @@ fn field_facts_in<'db>(
         has_choices: false,
         symmetrical: Some(false),
         lazy_to: None,
+        editable: None,
     };
     let kind = definition.kind(db);
     let value = match &kind {
@@ -801,6 +805,38 @@ fn field_facts_in<'db>(
     } else {
         truth(symmetrical)
     };
+    // django's `DateField` and `TimeField` make a field `auto_now` or `auto_now_add` sets
+    // uneditable whatever `editable` says, `BinaryField` defaults it to false, and
+    // `GeneratedField` and `GenericRelation` are never editable
+    let class = reading
+        .expression_type(db, definition, &call.func)
+        .as_class_literal()
+        .and_then(ClassLiteral::as_static);
+    facts.editable = class.and_then(|class| {
+        let derives = |module: &str, name: &str| has_base_named(db, class, module, name);
+        if derives("django.db.models.fields.generated", "GeneratedField")
+            || derives("django.contrib.contenttypes.fields", "GenericRelation")
+        {
+            return Some(false);
+        }
+        if derives("django.db.models.fields", "DateField")
+            || derives("django.db.models.fields", "TimeField")
+        {
+            let auto = ["auto_now", "auto_now_add"].map(|name| match arguments.get(name) {
+                BoundArgument::Absent => Some(false),
+                bound => truth(bound),
+            });
+            match any_holds(auto) {
+                Some(true) => return Some(false),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        match arguments.get("editable") {
+            BoundArgument::Absent => Some(!derives("django.db.models.fields", "BinaryField")),
+            bound => truth(bound),
+        }
+    });
     facts
 }
 

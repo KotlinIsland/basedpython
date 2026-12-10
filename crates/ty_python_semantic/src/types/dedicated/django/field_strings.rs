@@ -238,6 +238,8 @@ pub(in crate::types) enum FieldFailure {
     NoAttribute { model: Box<str>, segment: Box<str> },
     /// `segment` of `model` is a many-to-many field or a reverse relation, which isn't concrete
     NotConcrete { model: Box<str>, segment: Box<str> },
+    /// `name` of `model` is a field that isn't editable, which a model form can't name
+    NotEditable { model: Box<str>, name: Box<str> },
 }
 
 impl<'db> FieldString<'db> {
@@ -306,6 +308,19 @@ impl<'db> FieldString<'db> {
                 FieldPath::single(model, names, 0..value.len(), failure)
             }
             FieldReading::FormField { declared } => {
+                // `fields_for_model` refuses a field that isn't editable before it reads the
+                // fields the form declares
+                if field_is_editable(db, model, value) == Some(false) {
+                    return FieldPath::single(
+                        model,
+                        SegmentNames::Field(Name::new(value)),
+                        0..value.len(),
+                        Some(FieldFailure::NotEditable {
+                            model: model.name(db).as_str().into(),
+                            name: value.into(),
+                        }),
+                    );
+                }
                 let (mut names, mut refused) = form_field(db, env, model, value);
                 if refused && let Some(form) = declared {
                     match form_declares(db, env, form, value) {
@@ -485,6 +500,10 @@ impl<'db> FieldString<'db> {
             }
             FieldFailure::NotConcrete { model, segment } => format!(
                 "`{segment}` of model `{model}` is not a concrete field, which `{owner}` can't set"
+            ),
+            FieldFailure::NotEditable { model, name } => format!(
+                "`{name}` of model `{model}` is not an editable field, which a model form can't \
+                 name (in `{owner}`)"
             ),
             FieldFailure::NotAttribute { model, name } => format!(
                 "`{name}` is a lookup on model `{model}`, but not an attribute of its instances \
@@ -1511,6 +1530,9 @@ pub(in crate::types) fn field_candidates<'db>(
                 FieldReading::LocalField { .. } => {
                     !super::is_many_to_many_instance(db, env, field.declared_ty)
                 }
+                FieldReading::FormField { .. } => {
+                    field_is_editable(db, model, name.as_str()) != Some(false)
+                }
                 _ => true,
             }
         })
@@ -1528,6 +1550,14 @@ pub(in crate::types) fn field_declaration<'db>(
         .fields(db, None, CodeGeneratorKind::Django)
         .get(name)?;
     Some((field.first_declaration?, field.declared_ty))
+}
+
+/// whether the field `model` declares, or inherits, as `name` is editable, `None` when that
+/// can't be told
+fn field_is_editable(db: &dyn Db, model: StaticClassLiteral<'_>, name: &str) -> Option<bool> {
+    let (field, _) = field_declaration(db, model, name)?;
+    let module = ruff_db::parsed::parsed_module(db, field.python_file(db)).load(db);
+    super::field_facts(db, field, &module).editable
 }
 
 /// whether the declaration `field` of `model` is of a field django gives `null=True`
