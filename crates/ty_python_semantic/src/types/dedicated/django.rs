@@ -10107,7 +10107,9 @@ pub(in crate::types) fn metaclass_consumes<'db>(
 /// whose `model` is `owner`, a model inheriting the manager included, and `get_queryset()` makes
 /// its querysets of that model. where the manager's class is generic over the model of the
 /// `BaseManager[_T]` it derives from, that type parameter is specialized with `model`, unless
-/// the manager was written with a model `model` isn't one of. `None` where nothing changes
+/// the manager was written with a model `model` isn't one of, and so is every other one still at
+/// the default it takes of the model written, as the queryset type of django-stubs from 6.1.3
+/// is. `None` where nothing changes
 pub(in crate::types) fn manager_read_through_model<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -10156,11 +10158,36 @@ pub(in crate::types) fn manager_read_through_model<'db>(
         .position(|variable| variable == *parameter)?;
     let types = alias.specialization(db).types(db);
     let written = *types.get(index)?;
-    if written == model || !model.is_assignable_to(db, env, written) {
+    // a construction no argument gave the model leaves it `Never`
+    if written == model || !(written.is_never() || model.is_assignable_to(db, env, written)) {
         return None;
     }
-    let mut types = types.to_vec();
-    types[index] = model;
+    let defaults_of = |model: Type<'db>| {
+        generic_context.specialize_partial(
+            db,
+            (0..types.len()).map(|position| (position == index).then_some(model)),
+        )
+    };
+    let (written_defaults, model_defaults) = (defaults_of(written), defaults_of(model));
+    let types: Vec<Type<'db>> = types
+        .iter()
+        .zip(
+            written_defaults
+                .types(db)
+                .iter()
+                .zip(model_defaults.types(db)),
+        )
+        .enumerate()
+        .map(|(position, (ty, (written_default, model_default)))| {
+            if position == index {
+                model
+            } else if ty == written_default {
+                *model_default
+            } else {
+                *ty
+            }
+        })
+        .collect();
     Some(Type::instance(
         db,
         env,

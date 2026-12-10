@@ -132,3 +132,51 @@ reveal_type(artist.features)  # revealed: ManyRelatedManager[Track, Unknown]
 # error: [invalid-assignment]
 track.artist = Album.objects.get(pk=1)
 ```
+
+## Managers
+
+From 6.1.3 a manager's class is generic over its queryset too, defaulting to `QuerySet` of its
+model. A manager a model's body binds is read through the model as a manager of that model, its
+queryset type included, as django's `ManagerDescriptor` gives it:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class TrackQuerySet(models.QuerySet["Track"]):
+    def liked(self) -> "TrackQuerySet":
+        return self.filter(liked=True)
+
+class Track(models.Model):
+    title = models.CharField(max_length=100)
+    liked = models.BooleanField(default=False)
+
+    entries = models.Manager()
+    via = models.Manager.from_queryset(TrackQuerySet)()
+    pub = TrackQuerySet.as_manager()
+
+reveal_type(Track.entries)  # revealed: Manager[Track, QuerySet[Track, Track]]
+reveal_type(Track.entries.all())  # revealed: QuerySet[Track, Track]
+reveal_type(Track.via)  # revealed: ManagerFromTrackQuerySet[Track, QuerySet[Track, Track]]
+reveal_type(Track.via.filter(title="t").liked())  # revealed: TrackQuerySet
+reveal_type(Track.pub)  # revealed: ManagerFromTrackQuerySet[Track, TrackQuerySet]
+
+Track.entries.filter(title="t")  # ok
+# error: [invalid-field-lookup]
+Track.entries.filter(titel="t")
+# error: [invalid-field-lookup]
+Track.via.filter(titel="t")
+```
