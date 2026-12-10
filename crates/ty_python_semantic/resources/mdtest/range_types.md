@@ -1069,6 +1069,55 @@ while cond():
 reveal_type(t)  # revealed: tuple[Literal[0], Literal["a"]] | tuple[LiteralRange[1, None], Literal["a"]]
 ```
 
+### A new literal in an invariant type argument
+
+An invariant type argument holding a growing range is given up, since no wider range can stand in
+for it. An int literal is not a growing range, even one that first appears after several rounds, so
+an argument holding it is kept. Here `Literal[1]` reaches `f1`'s return type only through four other
+functions:
+
+```py
+from typing import Generic, Literal, TypeVar
+
+T = TypeVar("T")
+
+class Box(Generic[T]):
+    v: T
+
+def zero() -> Box[Literal[0]]:
+    raise NotImplementedError
+
+def one() -> Box[Literal[1]]:
+    raise NotImplementedError
+
+def f1(n: int):
+    if n == 0:
+        return zero()
+    return f2(n - 1)
+
+def f2(n: int):
+    if n == 0:
+        return f1(n)
+    return f3(n - 1)
+
+def f3(n: int):
+    if n == 0:
+        return f2(n)
+    return f4(n - 1)
+
+def f4(n: int):
+    if n == 0:
+        return f3(n)
+    return f5(n - 1)
+
+def f5(n: int):
+    if n == 0:
+        return f4(n)
+    return one()
+
+reveal_type(f1(3))  # revealed: Box[Literal[0]] | Box[Literal[1]]
+```
+
 ### A range that grows into a literal
 
 A literal is never widened, so a loop can put a new literal just past a range in every round, and

@@ -1026,9 +1026,13 @@ impl StableEnds {
         )
     }
 
+    /// whether `ty` is a range with an end that is not stable. an int literal is never growing,
+    /// even one the previous round did not hold: it is never widened, so a literal that appears
+    /// in a later round leaves the type as precise as it was
     fn is_growing_range(&self, db: &dyn Db, ty: Type<'_>) -> bool {
-        IntInterval::of_type(db, ty)
-            .is_some_and(|interval| self.stability(interval) != (true, true))
+        IntInterval::of_type(db, ty).is_some_and(|interval| {
+            !interval.is_single() && self.stability(interval) != (true, true)
+        })
     }
 
     /// whether a range with a growing end sits anywhere in `ty`
@@ -1660,6 +1664,18 @@ mod tests {
             list(range(4)).widen_growing_ranges(&db, &env, list(range(4))),
             list(range(4))
         );
+    }
+
+    /// a literal is never widened, so one that a later round adds leaves the type as precise
+    /// as it was, and an invariant argument holding it is kept
+    #[test]
+    fn widening_keeps_an_invariant_argument_holding_a_new_literal() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let list = |element| KnownClass::List.to_specialized_instance(&db, &env, vec![element]);
+        let zero = list(Type::int_literal(0));
+        let current = UnionType::from_elements(&db, &env, [zero, list(Type::int_literal(1))]);
+        assert_eq!(current.widen_growing_ranges(&db, &env, zero), current);
     }
 
     #[test]
