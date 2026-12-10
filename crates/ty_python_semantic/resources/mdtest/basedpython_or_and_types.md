@@ -222,6 +222,20 @@ def h() -> int:
     return increment()
 ```
 
+a binding an operand makes is skipped with it on every iteration of a loop, even where a lambda in
+the loop reads the variable back:
+
+```by
+def g(n: int) -> None:
+    y = None
+    while n:
+        if y:
+            y = (lambda: y)()
+        y or (y := 3)
+        0 and (y := "s")
+        reveal_type(y)  # revealed: 3
+```
+
 and a condition inside an operand is checked as anywhere else:
 
 ```by

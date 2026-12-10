@@ -17,7 +17,7 @@ use crate::place_load::{
 };
 use crate::reachability::{
     NarrowingProjector, ReachabilityConstraintsExtension, ReachabilityEvaluationCache,
-    evaluate_reachability_with_cache,
+    evaluate_reachability_with_cache, reachability_by_readings,
 };
 use crate::types::check_order::InferredInCheckOrder;
 use crate::types::stub_implementation::stub_declared_type;
@@ -34,9 +34,7 @@ use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::narrowing_constraints::ScopedNarrowingConstraint;
 use ty_python_core::place::{PlaceExpr, ScopedPlaceId};
 use ty_python_core::predicate::{Predicate, ScopedPredicateId};
-use ty_python_core::reachability_constraints::{
-    ReachabilityConstraints, ScopedReachabilityConstraintId,
-};
+use ty_python_core::reachability_constraints::ReachabilityConstraints;
 use ty_python_core::scope::{FileScopeId, ScopeId};
 use ty_python_core::{
     BindingKind, BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
@@ -3103,9 +3101,7 @@ fn loop_header_reachability_impl<'db>(
     let use_exact_reachability = use_def.reachability_constraints().used_interiors().len()
         <= MAX_EXACT_LOOP_HEADER_REACHABILITY_NODES;
     for live_binding in live_bindings {
-        let reachability = if cycle_initial_cache.is_some() {
-            Truthiness::Ambiguous
-        } else if use_exact_reachability {
+        let reachability = if cycle_initial_cache.is_none() && use_exact_reachability {
             evaluate_reachability_with_cache(
                 db,
                 env,
@@ -3114,12 +3110,12 @@ fn loop_header_reachability_impl<'db>(
                 use_def.predicates(),
                 live_binding.reachability_constraint(),
             )
-        } else if live_binding.reachability_constraint()
-            == ScopedReachabilityConstraintId::ALWAYS_FALSE
-        {
-            Truthiness::AlwaysFalse
         } else {
-            Truthiness::Ambiguous
+            reachability_by_readings(
+                use_def.reachability_constraints(),
+                use_def.predicates(),
+                live_binding.reachability_constraint(),
+            )
         };
         // Skip unreachable bindings.
         if reachability.is_always_false() {

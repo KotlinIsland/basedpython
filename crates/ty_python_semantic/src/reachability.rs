@@ -964,6 +964,36 @@ fn evaluate_reachability_constraint_reading<'db>(
     .resolve(db, scope)
 }
 
+/// basedpython: the reachability of `id` decided only by its terminals and the readings of the
+/// boolean operations gating it, each read as a value as an evaluation answering no reading
+/// does ([`analyze_predicate`]), and `Ambiguous` where an atom only types decide is reached
+///
+/// a `.by` operand is gated on its short-circuit or on its operation being read as a type, so
+/// the walrus in `0 and (y := "s")` is reached under a reading atom alone, where in python the
+/// literal `0` already makes the gate `ALWAYS_FALSE`. the reading atoms are ordered above every
+/// other, so this follows one path
+pub(crate) fn reachability_by_readings(
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'_>>,
+    mut id: ScopedReachabilityConstraintId,
+) -> Truthiness {
+    loop {
+        if let Some(reachability) = terminal_reachability(id) {
+            return reachability;
+        }
+        let node = constraints.get_interior_node(id);
+        let predicate = &predicates[node.atom()];
+        if !matches!(predicate.node, PredicateNode::ReadAsType { .. }) {
+            return Truthiness::Ambiguous;
+        }
+        id = if predicate.is_positive {
+            node.if_false()
+        } else {
+            node.if_true()
+        };
+    }
+}
+
 /// Evaluates the normal continuation captured by a deferred `finally` predicate.
 ///
 /// Unlike other reachability predicates, a deferred `finally` predicate recursively evaluates
