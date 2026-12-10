@@ -4142,7 +4142,7 @@ mod tests {
     use ty_python_core::{global_scope, place_table, semantic_index};
 
     use super::super::closure::fixture_closure;
-    use super::super::plugins::{AwaitedFixtures, UnreadablePlugin, session_plugins};
+    use super::super::plugins::{AwaitedFixtures, AwaitedKinds, UnreadablePlugin, session_plugins};
     use super::Name;
     use super::{
         FixtureBinding, FixtureExposure, FixtureNameSource, PluginFixtures,
@@ -7050,8 +7050,8 @@ resource = None
         );
     }
 
-    /// which asynchronous fixtures pytest-asyncio is known to await in the session of `test`'s
-    /// main file
+    /// which asynchronous fixtures the plugins of the session of `test`'s main file are known to
+    /// await
     fn awaited_fixtures(test: &PytestTestCase) -> AwaitedFixtures {
         let file = system_path_to_file(&test.db, test.path).expect("test file exists");
         session_plugins(&test.db, test.db.program_file(file))[0].awaited_fixtures()
@@ -7109,7 +7109,13 @@ resource = None
     #[test]
     fn anyio_fixture_setup_hook_leaves_awaited_fixtures_known() {
         let test = asyncio_session_with_hooks("[pytest11]\nanyio = anyio.pytest_plugin\n");
-        assert_eq!(awaited_fixtures(&test), AwaitedFixtures::All);
+        assert_eq!(
+            awaited_fixtures(&test),
+            AwaitedFixtures::Known {
+                always: AwaitedKinds::All,
+                sometimes: AwaitedKinds::All,
+            }
+        );
     }
 
     /// basedpython: anyio's plugin is recognised by the module it is, not by the name it is

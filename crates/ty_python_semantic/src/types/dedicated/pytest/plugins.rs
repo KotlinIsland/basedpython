@@ -50,7 +50,9 @@
 //! asynchronous generator fixture when the test's fixture closure holds `anyio_backend`, and passes
 //! what it awaits from the fixture, as pytest-asyncio would; otherwise it leaves the fixture alone.
 //! whichever of the two hooks runs first, the test receives the awaited value, so anyio neither
-//! stops pytest-asyncio's fixtures from being known nor changes what they provide
+//! stops pytest-asyncio's fixtures from being known nor changes what they provide. a fixture
+//! neither awaits for a test is set up by pytest's own hook, which since pytest 9 fails the test
+//! rather than pass it the coroutine or asynchronous generator the function returns
 
 use ruff_db::files::{File, directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -234,18 +236,45 @@ struct AsyncioStops {
     generator_warning: bool,
 }
 
-/// which asynchronous fixtures pytest-asyncio is known to run in a session, which it awaits
+/// which asynchronous fixtures the plugins of a session run, which they await
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
 pub(super) enum AwaitedFixtures {
-    /// every fixture whose function is a coroutine function or an asynchronous generator function
-    All,
-    /// those `pytest_asyncio.fixture` declares
-    Declared,
-    /// none is known to be: pytest-asyncio may not be registered, its mode is not known, or a
-    /// plugin the checker cannot read or another plugin's `pytest_fixture_setup`, other than
-    /// anyio's, may set a fixture up in its place
+    /// the plugins that may set an asynchronous fixture up are pytest-asyncio's and anyio's,
+    /// which pass what they await from it, and pytest's own
+    Known {
+        /// the fixtures one of them awaits for every test that uses them: pytest-asyncio's, as
+        /// its mode says, where it is certainly registered
+        always: AwaitedKinds,
+        /// the fixtures one of them may await for some test: those pytest-asyncio may await, and
+        /// with anyio's plugin registered every one, which it awaits for a test whose fixtures
+        /// hold `anyio_backend`
+        sometimes: AwaitedKinds,
+    },
+    /// a plugin the checker cannot read, or another plugin's `pytest_fixture_setup`, may set a
+    /// fixture up in their place
     #[default]
     Unknown,
+}
+
+/// which asynchronous fixtures a plugin awaits
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize)]
+pub(super) enum AwaitedKinds {
+    None,
+    /// those `pytest_asyncio.fixture` declares
+    Declared,
+    /// every fixture whose function is a coroutine function or an asynchronous generator function
+    All,
+}
+
+impl AwaitedKinds {
+    /// whether these include a fixture that `pytest_asyncio.fixture` declares when `for_asyncio`
+    pub(super) fn includes(self, for_asyncio: bool) -> bool {
+        match self {
+            AwaitedKinds::None => false,
+            AwaitedKinds::Declared => for_asyncio,
+            AwaitedKinds::All => true,
+        }
+    }
 }
 
 impl<'db> SessionPlugins<'db> {
@@ -271,8 +300,8 @@ impl<'db> SessionPlugins<'db> {
         self.unread_plugin.is_some()
     }
 
-    /// which asynchronous fixtures pytest-asyncio is known to run and await, as far as the session's
-    /// plugins say. a `conftest.py` may implement `pytest_fixture_setup` too
+    /// which asynchronous fixtures the session's plugins run and await, as far as they say. a
+    /// `conftest.py` may implement `pytest_fixture_setup` too
     pub(super) fn awaited_fixtures(&self) -> AwaitedFixtures {
         self.awaited_fixtures
     }
@@ -1099,7 +1128,8 @@ impl<'db> Session<'db> {
         }
     }
 
-    /// which asynchronous fixtures pytest-asyncio runs under `mode`, given the plugins registered
+    /// which asynchronous fixtures pytest-asyncio, under `mode`, and anyio run, given the plugins
+    /// registered
     fn awaited_fixtures(&self, mode: AsyncioMode) -> AwaitedFixtures {
         if self.unreadable.is_some() {
             return AwaitedFixtures::Unknown;
@@ -1107,27 +1137,35 @@ impl<'db> Session<'db> {
         let asyncio = self.known_module_file(KnownModule::PytestAsyncioPlugin);
         let anyio = self.known_module_file(KnownModule::AnyioPytestPlugin);
         let mut asyncio_registered = false;
+        let mut asyncio_may_be_registered = false;
+        let mut anyio_may_be_registered = false;
         for registration in &self.registrations {
             if !registration.registered || registration.provenance == Provenance::Core {
                 continue;
             }
             if Some(registration.scope) == asyncio.map(PluginScope::Module) {
+                asyncio_may_be_registered = true;
                 asyncio_registered |= !registration.conditional
                     && registration.provenance != Provenance::SharedEntryPointName;
-            } else if Some(registration.scope) != anyio.map(PluginScope::Module)
-                && implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
-            {
+            } else if Some(registration.scope) == anyio.map(PluginScope::Module) {
+                anyio_may_be_registered = true;
+            } else if implements_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK) {
                 return AwaitedFixtures::Unknown;
             }
         }
-        if !asyncio_registered {
-            return AwaitedFixtures::Unknown;
-        }
-        match mode {
-            AsyncioMode::Auto => AwaitedFixtures::All,
-            AsyncioMode::Strict => AwaitedFixtures::Declared,
-            AsyncioMode::Unknown => AwaitedFixtures::Unknown,
-        }
+        let always = match mode {
+            _ if !asyncio_registered => AwaitedKinds::None,
+            AsyncioMode::Auto => AwaitedKinds::All,
+            AsyncioMode::Strict => AwaitedKinds::Declared,
+            AsyncioMode::Unknown => AwaitedKinds::None,
+        };
+        let sometimes = match mode {
+            _ if anyio_may_be_registered => AwaitedKinds::All,
+            _ if !asyncio_may_be_registered => AwaitedKinds::None,
+            AsyncioMode::Strict => AwaitedKinds::Declared,
+            AsyncioMode::Auto | AsyncioMode::Unknown => AwaitedKinds::All,
+        };
+        AwaitedFixtures::Known { always, sometimes }
     }
 
     /// what the `pytest_pycollect_makeitem` hooks of the plugins registered may do to the fixtures

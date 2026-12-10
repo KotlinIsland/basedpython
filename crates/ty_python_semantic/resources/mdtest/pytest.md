@@ -9797,8 +9797,10 @@ known to run it.
 ### Without a plugin to run it, an asynchronous fixture provides nothing known
 
 pytest itself does not run a coroutine function or an asynchronous generator function as a fixture:
-it fails the test that requests one. A plugin such as pytest-asyncio runs it instead, and passes on
-what it awaits, so with no plugin to do that the parameter is left gradual.
+since pytest 9 it fails the test that requests one, and an earlier pytest passes the test the
+coroutine or asynchronous generator the function returns. A plugin such as pytest-asyncio runs it
+instead, and passes on what it awaits. With no plugin to do that, no value reaches the parameter
+under pytest 9, and it is left gradual.
 
 ```toml
 [environment]
@@ -9814,6 +9816,12 @@ from _pytest.fixtures import fixture as fixture
 `/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
 
 ```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
@@ -10655,6 +10663,283 @@ async def returned() -> int:
 
 def test_it(returned) -> None:
     reveal_type(returned)  # revealed: int
+```
+
+### anyio's plugin alone, under pytest 9
+
+anyio awaits an asynchronous fixture only for a test whose fixtures include `anyio_backend`. pytest
+9 fails any other test that requests the fixture, so what reaches a test is always what anyio
+awaits:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`test_anyio_alone.py`:
+
+```py
+from typing import AsyncIterator
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+@pytest.fixture
+async def yielded() -> AsyncIterator[str]:
+    yield ""
+
+def test_it(returned, yielded) -> None:
+    reveal_type(returned)  # revealed: int
+    reveal_type(yielded)  # revealed: str
+```
+
+### anyio's plugin alone, under an earlier pytest
+
+An earlier pytest passes a test whose fixtures do not include `anyio_backend` the coroutine the
+fixture returns, so the parameter is left gradual:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 2)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`test_anyio_earlier.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+def test_it(returned) -> None:
+    reveal_type(returned)  # revealed: returned@test_it
+```
+
+### pytest-asyncio's strict mode beside anyio's plugin, under pytest 9
+
+In strict mode pytest-asyncio leaves a fixture `pytest.fixture` declares to the other plugins. anyio
+may await it, and pytest 9 fails any test it does not, so the fixture provides what it awaits:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`/.venv/<path-to-site-packages>/anyio/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
+
+```py
+def pytest_fixture_setup(fixturedef, request):
+    return (yield)
+```
+
+`/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+anyio = anyio.pytest_plugin
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+```
+
+`test_strict_anyio.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+async def plain() -> int:
+    return 1
+
+def test_it(plain) -> None:
+    reveal_type(plain)  # revealed: int
 ```
 
 ### Another plugin under anyio's name may set an asynchronous fixture up in its place

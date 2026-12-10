@@ -112,6 +112,37 @@ def test_with_backend(returned, yielded, anyio_backend) -> None:
     reveal_type(yielded)  # revealed: str
 ```
 
+## anyio's plugin alone passes what it awaits under pytest 9
+
+anyio awaits an asynchronous fixture for a test whose fixtures include `anyio_backend`, and pytest 9
+fails any other test that requests one, so the fixture provides what anyio awaits.
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "--disable-plugin-autoload -p anyio.pytest_plugin"
+```
+
+`test_anyio_alone.py`:
+
+```py
+import pytest
+from typing import AsyncIterator
+
+@pytest.fixture
+async def returned() -> int:
+    return 1
+
+@pytest.fixture
+async def yielded() -> AsyncIterator[str]:
+    yield ""
+
+def test_it(returned, yielded, anyio_backend) -> None:
+    reveal_type(returned)  # revealed: int
+    reveal_type(yielded)  # revealed: str
+```
+
 ## Another `pytest_fixture_setup` beside anyio's may set an asynchronous fixture up
 
 `pyproject.toml`:

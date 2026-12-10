@@ -1239,8 +1239,9 @@ pub(in crate::types) enum FixtureSource {
 /// provides `Never`. `request_file` holds the function requesting it, whose session decides that
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
-/// what it first yields. pytest itself refuses a coroutine function or an asynchronous generator
-/// function, so one provides what pytest-asyncio awaits from it, when that plugin runs it
+/// what it first yields. a coroutine function or an asynchronous generator function provides what
+/// pytest-asyncio or anyio awaits from it, when that is all a test may be passed (see
+/// [`awaited_by_plugin`])
 fn fixture_value_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1262,7 +1263,7 @@ fn fixture_value_type<'db>(
     let is_generator = index
         .node_scope(NodeWithScopeRef::Function(node))
         .is_generator_function(index);
-    if node.is_async && !awaited_by_asyncio(db, request_file, definition) {
+    if node.is_async && !awaited_by_plugin(db, request_file, definition) {
         return None;
     }
     let provided = match (node.is_async, is_generator) {
@@ -1332,12 +1333,21 @@ fn first_type_argument<'db>(
     })
 }
 
-/// whether pytest-asyncio awaits the asynchronous fixture `definition` declares when a function of
-/// `request_file` requests it, in every session that may run that function
+/// whether whatever a function of `request_file` is passed for the asynchronous fixture
+/// `definition` declares is what a plugin awaits from the fixture, in every session that may run
+/// that function
 ///
-/// a `conftest.py` with its own `pytest_fixture_setup` may set a fixture up in pytest-asyncio's
-/// place, as may a plugin (see [`plugins::SessionPlugins::awaited_fixtures`])
-fn awaited_by_asyncio<'db>(
+/// pytest-asyncio awaits the fixtures its mode says for every test, and anyio's plugin any fixture
+/// for a test whose fixtures hold `anyio_backend`. a fixture neither awaits for a test is set up by
+/// pytest's own hook. pytest 9 refuses it there, failing the test, so a fixture some plugin may
+/// await passes nothing else. an earlier pytest passes the test the coroutine or asynchronous
+/// generator itself, so under it only a fixture pytest-asyncio awaits for every test is known to
+/// pass what it awaits. a fixture no plugin may await passes nothing under pytest 9, and is left
+/// unknown as one that provides `Never` is
+///
+/// a `conftest.py` with its own `pytest_fixture_setup` may set a fixture up in their place, as may
+/// a plugin (see [`plugins::SessionPlugins::awaited_fixtures`])
+fn awaited_by_plugin<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
     definition: Definition<'db>,
@@ -1358,14 +1368,25 @@ fn awaited_by_asyncio<'db>(
                 plugins::FIXTURE_SETUP_HOOK,
             )
         });
-    !conftests_set_up
-        && plugins::session_plugins(db, request_file)
-            .iter()
-            .all(|session| match session.awaited_fixtures() {
-                plugins::AwaitedFixtures::All => true,
-                plugins::AwaitedFixtures::Declared => for_asyncio,
-                plugins::AwaitedFixtures::Unknown => false,
-            })
+    if conftests_set_up {
+        return false;
+    }
+    let refuses_unawaited = fixtures::installed_pytest_version(db, request_file.program(db))
+        .is_some_and(|version| version.is_at_least(9, 0));
+    let mut always = true;
+    let mut sometimes = false;
+    for session in plugins::session_plugins(db, request_file) {
+        let plugins::AwaitedFixtures::Known {
+            always: always_awaited,
+            sometimes: sometimes_awaited,
+        } = session.awaited_fixtures()
+        else {
+            return false;
+        };
+        always &= always_awaited.includes(for_asyncio);
+        sometimes |= sometimes_awaited.includes(for_asyncio);
+    }
+    always || (refuses_unawaited && sometimes)
 }
 
 /// whether a decorator of `function` is a `parametrize` mark whose names cannot be read
