@@ -51,9 +51,7 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::operand::Operand;
-use super::parametric_is::{
-    Place, PredicateRuntime, ProbeStrictness, build_predicate, int_range_test,
-};
+use super::parametric_is::{Place, PredicateRuntime, ProbeStrictness, build_predicate};
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
@@ -189,33 +187,18 @@ impl<'a> CastLower<'a> {
             // a `Literal` is a set of values, not a class: `isinstance` against
             // one raises, and testing the values' class would accept every other
             // value of it. the check is membership
-            Some(CastCheck::Members(members)) => {
-                let mut fragments = vec![
+            Some(CastCheck::Members(members)) => (
+                helper.as_predicate(),
+                vec![
                     Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
-                    Fragment::Lit(format!(" {CAST_VALUE_PARAM}: ")),
-                ];
-                let mut tests = Vec::new();
-                if !members.values.is_empty() {
-                    tests.push(vec![
-                        Fragment::Lit(format!("{CAST_VALUE_PARAM} in ")),
-                        Fragment::Code(format!(
-                            "({}{})",
-                            members.values.join(", "),
-                            if members.values.len() == 1 { "," } else { "" },
-                        )),
-                    ]);
-                }
-                for &(lower, upper) in &members.int_ranges {
-                    tests.push(int_range_test(self.written, &value_ref, lower, upper));
-                }
-                for (index, test) in tests.into_iter().enumerate() {
-                    if index > 0 {
-                        fragments.push(Fragment::Lit(" or ".to_owned()));
-                    }
-                    fragments.extend(test);
-                }
-                (helper.as_predicate(), fragments)
-            }
+                    Fragment::Lit(format!(" {CAST_VALUE_PARAM}: {CAST_VALUE_PARAM} in ")),
+                    Fragment::Code(format!(
+                        "({}{})",
+                        members.join(", "),
+                        if members.len() == 1 { "," } else { "" },
+                    )),
+                ],
+            ),
             _ => (helper, vec![Fragment::Operand(Operand::element(type_arg))]),
         }
     }

@@ -497,7 +497,7 @@ pub(crate) fn fragments_for_plan(
 
 /// `(type(value) is int and lower <= value <= upper)`, the test of a range target, with an open
 /// end left out of the comparison
-pub(crate) fn int_range_test(
+fn int_range_test(
     written: WrittenNames,
     value_ref: &dyn Fn(Place) -> Fragment,
     lower: Option<i64>,
