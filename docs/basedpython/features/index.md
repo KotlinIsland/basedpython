@@ -84,6 +84,8 @@ type-checking improvements with no new syntax — they work in `.by` and `.py` f
     stub declares
 - [precise unsolved type variables](precise-unsolved-typevars.md) — an unsolved type variable is
     `Never`, not `Unknown`
+- [precise raising literal operations](precise-raising-literal-operations.md) — `1 / 0` is `Never`,
+    not `float`
 - [lexical return callable type variables](lexical-return-callable-typevars.md) — a type variable
     only a returned callable mentions still belongs to the function
 - [regex group types](regex-groups.md) — type a match from the pattern it came from

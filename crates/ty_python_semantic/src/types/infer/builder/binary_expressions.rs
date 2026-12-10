@@ -1065,7 +1065,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     left_ty,
                     right_ty,
                     op,
-                    self.infers_float_literals(),
+                    self.literal_folding(),
                     state,
                 );
 
@@ -1313,12 +1313,14 @@ fn as_complex_operand<'db>(
 enum LiteralArithOutcome<'db> {
     /// A literal value was computed
     Literal(Type<'db>),
-    /// the operation is defined between the operands but has no literal result: it raises
-    /// (division by zero, an overflowing power), produces a nan, or produces a value that
-    /// depends on how cpython was compiled. widen to the union of the numeric types it can
-    /// produce rather than fall through to dunder dispatch, since the typeshed dunder may return
-    /// `Any` (e.g. `float.__pow__(float) -> Any`)
+    /// the operation is defined between the operands but has no literal result: it produces a
+    /// nan, or a value that depends on how cpython was compiled. widen to the union of the
+    /// numeric types it can produce rather than fall through to dunder dispatch, since the
+    /// typeshed dunder may return `Any` (e.g. `float.__pow__(float) -> Any`)
     Widen(KnownUnion),
+    /// the operation raises (division by zero, an overflowing power). the union is what it
+    /// would produce were it to return
+    Raises(KnownUnion),
     /// Op not supported on this type; fall through to dunder dispatch
     Unsupported,
 }
@@ -1341,9 +1343,8 @@ fn float_binary_op_result<'db>(a: f64, b: f64, op: ast::Operator) -> LiteralArit
             LiteralArithOutcome::Literal(Type::float_literal(result))
         }
         Evaluated::Complex => LiteralArithOutcome::Widen(KnownUnion::Complex),
-        Evaluated::Value(_) | Evaluated::Raises | Evaluated::Unknown => {
-            LiteralArithOutcome::Widen(KnownUnion::Float)
-        }
+        Evaluated::Raises => LiteralArithOutcome::Raises(KnownUnion::Float),
+        Evaluated::Value(_) | Evaluated::Unknown => LiteralArithOutcome::Widen(KnownUnion::Float),
     }
 }
 
@@ -1368,6 +1369,7 @@ fn complex_binary_op_result<'db>(
         Evaluated::Value((re, im)) if !re.is_nan() && !im.is_nan() => {
             LiteralArithOutcome::Literal(Type::complex_literal(db, re, im))
         }
+        Evaluated::Raises => LiteralArithOutcome::Raises(KnownUnion::Complex),
         _ => LiteralArithOutcome::Widen(KnownUnion::Complex),
     }
 }
@@ -1533,6 +1535,33 @@ pub(crate) fn literal_unary_op<'db>(
     }
 }
 
+/// basedpython: how a file folds an operation on literal operands
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LiteralFolding {
+    /// whether a float result folds to its float literal
+    pub(crate) float_literals: bool,
+    /// whether an operation that raises at runtime is `Never`, rather than the type it would
+    /// produce were it to return
+    pub(crate) raising_is_never: bool,
+}
+
+impl LiteralFolding {
+    /// how a `.by` file folds, and so how symbolic type arithmetic re-folds
+    pub(crate) const BASEDPYTHON: Self = Self {
+        float_literals: true,
+        raising_is_never: true,
+    };
+
+    /// the type of an operation that raises, given the type it would produce were it to return
+    fn raises<'db>(self, returns: impl FnOnce() -> Type<'db>) -> Type<'db> {
+        if self.raising_is_never {
+            Type::Never
+        } else {
+            returns()
+        }
+    }
+}
+
 /// basedpython: evaluate a binary operation on two literal operands, reusing the
 /// exact literal/type logic the value-expression inferrer uses (so `1 + 1` folds to
 /// `Literal[2]`, `0.1 + 0.2` keeps IEEE-754 semantics, and so on). returns `None`
@@ -1545,7 +1574,7 @@ pub(crate) fn literal_binary_op<'db>(
     left_ty: Type<'db>,
     right_ty: Type<'db>,
     op: ast::Operator,
-    float_literals: bool,
+    folding: LiteralFolding,
     state: &mut BinaryInferenceState<'db>,
 ) -> Option<Type<'db>> {
     let (Type::LiteralValue(left), Type::LiteralValue(right)) = (left_ty, right_ty) else {
@@ -1575,14 +1604,24 @@ pub(crate) fn literal_binary_op<'db>(
 
         (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(m), ast::Operator::Div) => Some(
             // basedpython: int/int true division produces a float literal when the
-            // divisor is non-zero and the file infers float literals. otherwise (or on
-            // division by zero) fall back to the float instance
+            // divisor is non-zero and the file infers float literals
             match int_true_divide(n.as_i64(), m.as_i64()) {
-                Evaluated::Value(quotient) if float_literals => Type::float_literal(quotient),
+                Evaluated::Value(quotient) if folding.float_literals => {
+                    Type::float_literal(quotient)
+                }
+                Evaluated::Raises => folding.raises(|| KnownClass::Float.to_instance(db, env)),
                 _ => KnownClass::Float.to_instance(db, env),
             },
         ),
 
+        (
+            LiteralValueTypeKind::Int(_),
+            LiteralValueTypeKind::Int(m),
+            ast::Operator::FloorDiv | ast::Operator::Mod,
+        ) if m.as_i64() == 0 => Some(folding.raises(|| KnownClass::Int.to_instance(db, env))),
+
+        // `i64::MIN // -1` overflows an i64 where it does not overflow python's int, so the two
+        // arms below give `int` when the result has no i64 to fold to
         (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(m), ast::Operator::FloorDiv) => {
             Some({
                 let mut q = n.as_i64().checked_div(m.as_i64());
@@ -1615,7 +1654,8 @@ pub(crate) fn literal_binary_op<'db>(
                 // to `float.__pow__`, each converted to the nearest float
                 #[expect(clippy::cast_precision_loss)]
                 match float_pow(n.as_i64() as f64, m.as_i64() as f64) {
-                    Evaluated::Value(power) if float_literals => Type::float_literal(power),
+                    Evaluated::Value(power) if folding.float_literals => Type::float_literal(power),
+                    Evaluated::Raises => folding.raises(|| KnownClass::Float.to_instance(db, env)),
                     _ => KnownClass::Float.to_instance(db, env),
                 }
             } else {
@@ -1738,7 +1778,7 @@ pub(crate) fn literal_binary_op<'db>(
             Type::int_literal(i64::from(b1)),
             right_ty,
             op,
-            float_literals,
+            folding,
             state,
         ),
 
@@ -1748,12 +1788,18 @@ pub(crate) fn literal_binary_op<'db>(
             left_ty,
             Type::int_literal(i64::from(b2)),
             op,
-            float_literals,
+            folding,
             state,
         ),
 
-        (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(m), ast::Operator::LShift)
-            if n.as_i64() == 0 && m.as_i64() >= 0 =>
+        (
+            LiteralValueTypeKind::Int(_),
+            LiteralValueTypeKind::Int(m),
+            ast::Operator::LShift | ast::Operator::RShift,
+        ) if m.as_i64() < 0 => Some(folding.raises(|| KnownClass::Int.to_instance(db, env))),
+
+        (LiteralValueTypeKind::Int(n), LiteralValueTypeKind::Int(_), ast::Operator::LShift)
+            if n.as_i64() == 0 =>
         {
             Some(Type::int_literal(0))
         }
@@ -1789,8 +1835,7 @@ pub(crate) fn literal_binary_op<'db>(
             let n = n.as_i64();
             let result = match u32::try_from(m.as_i64()) {
                 Ok(m) => Type::int_literal(n >> m.clamp(0, 63)),
-                Err(_) if m.as_i64() > 0 => Type::int_literal(if n >= 0 { 0 } else { -1 }),
-                Err(_) => KnownClass::Int.to_instance(db, env),
+                Err(_) => Type::int_literal(if n >= 0 { 0 } else { -1 }),
             };
             Some(result)
         }
@@ -1799,7 +1844,7 @@ pub(crate) fn literal_binary_op<'db>(
             // basedpython: literal arithmetic on float/complex (and mixed numeric).
             // f64 arithmetic preserves IEEE 754 semantics — `0.1 + 0.2` becomes
             // `Literal[0.30000000000000004]`, not `Literal[0.3]`. an operation that
-            // raises at runtime, or produces a nan, widens rather than folding
+            // produces a nan widens rather than folding
             let complex_involved = matches!(l, LiteralValueTypeKind::Complex(_))
                 || matches!(r, LiteralValueTypeKind::Complex(_));
             let float_involved = matches!(l, LiteralValueTypeKind::Float(_))
@@ -1827,9 +1872,12 @@ pub(crate) fn literal_binary_op<'db>(
                     // they can use without losing all type info.
                     //
                     // this does *not* consult `strict-float`: the union is sound for
-                    // every producer, the operations that raise and those whose float
-                    // or complex result has no literal
+                    // every producer, the operations whose float or complex result has
+                    // no literal
                     Some(union.to_type(db, env))
+                }
+                Some(LiteralArithOutcome::Raises(union)) => {
+                    Some(folding.raises(|| union.to_type(db, env)))
                 }
                 Some(LiteralArithOutcome::Unsupported) | None => {
                     let result = Type::try_call_bin_op_result(db, env, left_ty, op, right_ty)?;

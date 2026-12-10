@@ -134,6 +134,52 @@ fn ty_compatible_infers_a_float_literal_as_float() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A literal operation that raises is inferred as `Never` by default, and as the type it would
+/// produce under `ty-compatible`
+#[test]
+fn ty_compatible_infers_a_raising_literal_operation_as_its_return_type() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from typing import reveal_type
+
+            reveal_type(1 << -1)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:4:13
+      |
+    4 | reveal_type(1 << -1)
+      |             ^^^^^^^ `Never`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+     --> test.py:4:13
+      |
+    4 | reveal_type(1 << -1)
+      |             ^^^^^^^ `int`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// The `analysis` table still wins over the preset it started from
 #[test]
 fn analysis_beats_the_preset() -> anyhow::Result<()> {

@@ -445,11 +445,15 @@ impl std::ops::Deref for MdtestRuleSelection {
 /// operator dunders that use their operand without testing it, to exercise everything else.
 ///
 /// So is `float-literal-types`: the files inherited from ty reveal a float as `float`.
+///
+/// So is `precise-raising-literal-operations`: the files inherited from ty reveal `1 / 0` as
+/// `float`.
 fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
     AnalysisSettings {
         sound_types: false,
         checked_operator_operands: false,
         float_literal_types: false,
+        precise_raising_literal_operations: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }
@@ -478,6 +482,7 @@ fn mdtest_analysis_settings(
         precise_unsolved_typevars: precise_unsolved_typevars_default,
         checked_operator_operands: checked_operator_operands_default,
         float_literal_types: float_literal_types_default,
+        precise_raising_literal_operations: precise_raising_literal_operations_default,
         lexical_return_callable_typevars: lexical_return_callable_typevars_default,
         lexical_return_callable_typevars_in_typeshed:
             lexical_return_callable_typevars_in_typeshed_default,
@@ -556,6 +561,9 @@ fn mdtest_analysis_settings(
         float_literal_types: options
             .float_literal_types
             .unwrap_or(float_literal_types_default),
+        precise_raising_literal_operations: options
+            .precise_raising_literal_operations
+            .unwrap_or(precise_raising_literal_operations_default),
         lexical_return_callable_typevars: options
             .lexical_return_callable_typevars
             .unwrap_or(lexical_return_callable_typevars_default),

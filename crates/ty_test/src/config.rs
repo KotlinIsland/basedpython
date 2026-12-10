@@ -322,6 +322,9 @@ pub(crate) struct Analysis {
     /// see [`ty_python_semantic::AnalysisSettings::float_literal_types`]
     pub(crate) float_literal_types: Option<bool>,
 
+    /// see [`ty_python_semantic::AnalysisSettings::precise_raising_literal_operations`]
+    pub(crate) precise_raising_literal_operations: Option<bool>,
+
     pub(crate) lexical_return_callable_typevars: Option<bool>,
 
     pub(crate) lexical_return_callable_typevars_in_typeshed: Option<bool>,

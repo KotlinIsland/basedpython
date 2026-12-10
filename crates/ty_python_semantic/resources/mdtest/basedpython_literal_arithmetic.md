@@ -91,12 +91,12 @@ reveal_type(2 ** -1)  # revealed: 0.5
 reveal_type((-2) ** -3)  # revealed: -0.125
 ```
 
-`0 ** -1` raises `ZeroDivisionError`, so it does not fold (the function is never called, so the
-example runs)
+`0 ** -1` raises `ZeroDivisionError`, so it is `Never` (the function is never called, so the example
+runs)
 
 ```by
 def _():
-    reveal_type(0 ** -1)  # revealed: float
+    reveal_type(0 ** -1)  # revealed: Never
 ```
 
 ## bool promoted through float
@@ -177,24 +177,25 @@ reveal_type(1j % 2j)  # revealed: Unknown
 reveal_type(2j ** 2)  # revealed: complex
 ```
 
-## division by zero falls back to the instance
+## division by zero is `Never`
 
-floats: `1.0 / 0.0` raises at runtime, so no literal `inf` is produced
+`1.0 / 0` raises `ZeroDivisionError` rather than producing `inf`, so it is `Never` (see
+`basedpython_precise_raising_literal_operations.md`)
 
 ```by
 # error: [division-by-zero]
-reveal_type(1.0 / 0)  # revealed: int | float
+reveal_type(1.0 / 0)  # revealed: Never
 ```
 
-## a power that raises falls back
+## a power that raises is `Never`
 
 a power too large for a float raises `OverflowError`, rather than producing `inf` as a sum or a
 product does, and zero to a negative power raises `ZeroDivisionError`
 
 ```by
 def _():
-    reveal_type(10.0 ** 400)  # revealed: int | float
-    reveal_type(0.0 ** -1.0)  # revealed: int | float
+    reveal_type(10.0 ** 400)  # revealed: Never
+    reveal_type(0.0 ** -1.0)  # revealed: Never
 ```
 
 a power too small for a float is zero, without raising

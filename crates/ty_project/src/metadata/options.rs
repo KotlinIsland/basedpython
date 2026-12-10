@@ -3244,6 +3244,35 @@ pub struct AnalysisOptions {
     )]
     pub float_literal_types: Option<bool>,
 
+    /// Whether an operation on literal operands that raises at runtime is inferred as `Never`.
+    /// This is a basedpython feature.
+    ///
+    /// ```python
+    /// reveal_type(1 / 0)  # Never
+    /// reveal_type(1 << -1)  # Never
+    /// reveal_type(10.0 ** 400)  # Never
+    /// ```
+    ///
+    /// Only operands with literal types count: `x / 0` with `x: int` may reach a subclass's
+    /// `__truediv__`, so it keeps its ordinary type. A float operation needs float literal types,
+    /// which a `.py` file has under `float-literal-types`. An operation that returns a value with
+    /// no literal type, such as a nan, still widens.
+    ///
+    /// When set to `false`, an operation that raises falls back to the type it would produce were
+    /// it to return, such as `float` for `1 / 0`. A `.by` file infers `Never` either way.
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Infer `1 / 0` as `float`
+        precise-raising-literal-operations = false
+        "#
+    )]
+    pub precise_raising_literal_operations: Option<bool>,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function, as it is written.
     ///
@@ -3560,6 +3589,7 @@ impl AnalysisOptions {
             precise_unsolved_typevars,
             checked_operator_operands,
             float_literal_types,
+            precise_raising_literal_operations,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             overlapping_condition_exempt_types,
@@ -3587,6 +3617,7 @@ impl AnalysisOptions {
             precise_unsolved_typevars: precise_unsolved_typevars_default,
             checked_operator_operands: checked_operator_operands_default,
             float_literal_types: float_literal_types_default,
+            precise_raising_literal_operations: precise_raising_literal_operations_default,
             lexical_return_callable_typevars: lexical_return_callable_typevars_default,
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed_default,
@@ -3658,6 +3689,8 @@ impl AnalysisOptions {
             checked_operator_operands: checked_operator_operands
                 .unwrap_or(checked_operator_operands_default),
             float_literal_types: float_literal_types.unwrap_or(float_literal_types_default),
+            precise_raising_literal_operations: precise_raising_literal_operations
+                .unwrap_or(precise_raising_literal_operations_default),
             lexical_return_callable_typevars: lexical_return_callable_typevars
                 .unwrap_or(lexical_return_callable_typevars_default),
             lexical_return_callable_typevars_in_typeshed:

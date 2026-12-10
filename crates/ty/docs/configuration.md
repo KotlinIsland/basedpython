@@ -764,6 +764,51 @@ spelled bare (`int`).
 
 ---
 
+### `precise-raising-literal-operations`
+
+Whether an operation on literal operands that raises at runtime is inferred as `Never`.
+This is a basedpython feature.
+
+```python
+reveal_type(1 / 0)  # Never
+reveal_type(1 << -1)  # Never
+reveal_type(10.0 ** 400)  # Never
+```
+
+Only operands with literal types count: `x / 0` with `x: int` may reach a subclass's
+`__truediv__`, so it keeps its ordinary type. A float operation needs float literal types,
+which a `.py` file has under `float-literal-types`. An operation that returns a value with
+no literal type, such as a nan, still widens.
+
+When set to `false`, an operation that raises falls back to the type it would produce were
+it to return, such as `float` for `1 / 0`. A `.by` file infers `Never` either way.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Infer `1 / 0` as `float`
+    precise-raising-literal-operations = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Infer `1 / 0` as `float`
+    precise-raising-literal-operations = false
+    ```
+
+---
+
 ### `precise-unsolved-typevars`
 
 Whether a type variable that a call leaves unsolved is solved to `Never`. This is a
@@ -2866,6 +2911,57 @@ spelled bare (`int`).
     [overrides.analysis]
     # Accept a falsy `int` or `str` sharing a branch with another member
     overlapping-condition-exempt-types = ["int", "str"]
+    ```
+
+---
+
+#### `precise-raising-literal-operations`
+
+Whether an operation on literal operands that raises at runtime is inferred as `Never`.
+This is a basedpython feature.
+
+```python
+reveal_type(1 / 0)  # Never
+reveal_type(1 << -1)  # Never
+reveal_type(10.0 ** 400)  # Never
+```
+
+Only operands with literal types count: `x / 0` with `x: int` may reach a subclass's
+`__truediv__`, so it keeps its ordinary type. A float operation needs float literal types,
+which a `.py` file has under `float-literal-types`. An operation that returns a value with
+no literal type, such as a nan, still widens.
+
+When set to `false`, an operation that raises falls back to the type it would produce were
+it to return, such as `float` for `1 / 0`. A `.by` file infers `Never` either way.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Infer `1 / 0` as `float`
+    precise-raising-literal-operations = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Infer `1 / 0` as `float`
+    precise-raising-literal-operations = false
     ```
 
 ---

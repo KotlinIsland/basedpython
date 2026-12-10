@@ -349,6 +349,15 @@ pub struct AnalysisSettings {
     /// `.by` file infers float literals whatever this says.
     pub float_literal_types: bool,
 
+    /// Whether an operation on literal operands that raises at runtime is inferred as `Never`.
+    ///
+    /// `Never` is the precise answer for an operation that never produces a value: `1 / 0` raises
+    /// `ZeroDivisionError` and `1 << -1` raises `ValueError`. When this is disabled, such an
+    /// operation falls back to the type it would produce were it to return, such as `float` for
+    /// `1 / 0`. Only operands with literal types count. A `.by` file infers
+    /// `Never` whatever this says.
+    pub precise_raising_literal_operations: bool,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function.
     ///
@@ -476,6 +485,7 @@ impl AnalysisSettings {
             precise_unsolved_typevars: basedpython,
             checked_operator_operands: basedpython,
             float_literal_types: basedpython,
+            precise_raising_literal_operations: basedpython,
             lexical_return_callable_typevars: false,
             lexical_return_callable_typevars_in_typeshed: false,
             overlapping_condition_exempt_types: Box::default(),

@@ -245,7 +245,8 @@ mod attribute_assignment;
 mod awaitable;
 pub(crate) mod binary_expressions;
 pub(crate) use binary_expressions::{
-    fold_tuple_concat, fold_tuple_multiplication, literal_binary_op, literal_unary_op,
+    LiteralFolding, fold_tuple_concat, fold_tuple_multiplication, literal_binary_op,
+    literal_unary_op,
 };
 mod class;
 mod conditions;
@@ -1358,6 +1359,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// `.by` file, and in a `.py` file under `analysis.float-literal-types`
     fn infers_float_literals(&self) -> bool {
         self.is_basedpython_file() || self.settings().float_literal_types
+    }
+
+    /// how an operation on literal operands folds in this file
+    fn literal_folding(&self) -> LiteralFolding {
+        LiteralFolding {
+            float_literals: self.infers_float_literals(),
+            raising_is_never: self.is_basedpython_file()
+                || self.settings().precise_raising_literal_operations,
+        }
     }
 
     /// Whether the basedpython "fluid specializations" feature is active for this file.

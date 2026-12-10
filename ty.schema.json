@@ -293,6 +293,13 @@
             "$ref": "#/definitions/string"
           }
         },
+        "precise-raising-literal-operations": {
+          "description": "Whether an operation on literal operands that raises at runtime is inferred as `Never`.\nThis is a basedpython feature.\n\n```python\nreveal_type(1 / 0)  # Never\nreveal_type(1 << -1)  # Never\nreveal_type(10.0 ** 400)  # Never\n```\n\nOnly operands with literal types count: `x / 0` with `x: int` may reach a subclass's\n`__truediv__`, so it keeps its ordinary type. A float operation needs float literal types,\nwhich a `.py` file has under `float-literal-types`. An operation that returns a value with\nno literal type, such as a nan, still widens.\n\nWhen set to `false`, an operation that raises falls back to the type it would produce were\nit to return, such as `float` for `1 / 0`. A `.by` file infers `Never` either way.\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "precise-unsolved-typevars": {
           "description": "Whether a type variable that a call leaves unsolved is solved to `Never`. This is a\nbasedpython feature.\n\nA call can leave a type variable entirely unsolved, because no argument mentions it:\n\n```python\ndef f[T]() -> T: ...\n\na = f()\n```\n\n`Never` is the precise answer here: no value ever reaches that position, so nothing the\ncall returns can be observed at type `T`. When set to `false`, the type variable falls back\nto the gradual `Unknown` instead, which silences any error that would follow from the call\nsite.\n\nThis applies where the type variable is an output. Where it is instead written through or\npassed back in — the element of an invariant `list[T]`, the parameter of a returned\n`Callable[[T], R]` — `Never` would say that nothing can ever be put there, so an invariant\nor contravariant occurrence keeps the gradual `Unknown`.\n\nA PEP 696 default (`def f[T = str]()`) always takes priority, and a `ParamSpec`,\n`TypeVarTuple` or keyword-variadic pack is unaffected because `Never` is not a valid\nsolution for one.\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset.",
           "type": [

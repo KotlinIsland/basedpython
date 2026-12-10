@@ -41,8 +41,8 @@ use ruff_python_ast::name::Name;
 use super::Type;
 use super::infer::builder::binary_expressions::BinaryInferenceState;
 use super::infer::{
-    deferred_comparison, fold_tuple_concat, fold_tuple_multiplication, literal_binary_op,
-    literal_unary_op,
+    LiteralFolding, deferred_comparison, fold_tuple_concat, fold_tuple_multiplication,
+    literal_binary_op, literal_unary_op,
 };
 use super::visitor::{self, any_over_type};
 use crate::types::ProgramEnvironment;
@@ -534,7 +534,7 @@ fn evaluate<'db>(
                 *left,
                 *right,
                 op,
-                true,
+                LiteralFolding::BASEDPYTHON,
                 &mut BinaryInferenceState::default(),
             )
             // the same tuple folds the value inferrer applies: without them

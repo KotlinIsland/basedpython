@@ -153,6 +153,21 @@ def foo(data: Array[int]):
     reveal_type(extend(data))  # revealed: Array[int]
 ```
 
+## a specialization that raises is `Never`
+
+an operation that raises once its parameter is specialized folds to `Never`, as it does on values
+
+```by
+class Array[Dim: int]:
+    pass
+
+def split[Dim: int](a: Array[Dim]) -> Array[Dim // 0]:
+    raise NotImplementedError
+
+def foo(data: Array[5]):
+    reveal_type(split(data))  # revealed: Array[Never]
+```
+
 ## a body is checked against the operation, not its reduced form
 
 `I + 1` names one value per specialization, so a body has to produce *that* value. checking against
