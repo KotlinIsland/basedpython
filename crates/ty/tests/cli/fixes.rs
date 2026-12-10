@@ -493,7 +493,7 @@ fn display_only_fix() -> anyhow::Result<()> {
      --> display_only_fix.py:1:4
       |
     1 | if (x for x in range(3)): pass
-      |    ^^^^^^^^^^^^^^^^^^^^^ Inferred type `GeneratorType[int, None, None]` is always truthy
+      |    ^^^^^^^^^^^^^^^^^^^^^ Inferred type `GeneratorType[Range[0, 3], None, None]` is always truthy
     help: Did you mean to use `any()`?
       |
       - if (x for x in range(3)): pass
