@@ -90,6 +90,8 @@ pub(crate) struct LazyImport<'src> {
     pub(crate) needs_ty_ext_marker: bool,
     /// an `Intersection` assignment; the preamble must define what it is assigned
     pub(crate) needs_intersection: bool,
+    /// a `LiteralRange` assignment; the preamble must define what it is assigned
+    pub(crate) needs_literal_range: bool,
     /// True when `Character` was imported from `ty_extensions`. unlike the
     /// other type-only names, `Character` is a *concrete* runtime class
     /// (`class Character(str)`) that the grapheme accessors construct, so the
@@ -126,6 +128,7 @@ impl<'src> LazyImport<'src> {
             deferred: Vec::new(),
             needs_ty_ext_marker: false,
             needs_intersection: false,
+            needs_literal_range: false,
             needs_character_class: false,
         }
     }
@@ -387,6 +390,12 @@ impl<'src> LazyImport<'src> {
                     "Intersection" => {
                         self.needs_intersection = true;
                         lines.push(format!("{bind} = _ByIntersection"));
+                    }
+                    // `LiteralRange[0, 3]` evaluates to the range itself, which a type argument
+                    // records and `get_type_hints` reads
+                    "LiteralRange" => {
+                        self.needs_literal_range = true;
+                        lines.push(format!("{bind} = _ByLiteralRange"));
                     }
                     _ => {
                         self.needs_ty_ext_marker = true;
@@ -784,6 +793,7 @@ pub(crate) fn polyfill_helpers(
     needs_from: bool,
     needs_ty_ext: bool,
     needs_intersection: bool,
+    needs_literal_range: bool,
     needs_character_class: bool,
 ) -> Vec<crate::runtime::Helper> {
     let mut helpers = Vec::new();
@@ -801,6 +811,9 @@ pub(crate) fn polyfill_helpers(
     }
     if needs_intersection {
         helpers.push(crate::runtime::INTERSECTION);
+    }
+    if needs_literal_range {
+        helpers.push(crate::runtime::LITERAL_RANGE);
     }
     if needs_character_class {
         helpers.push(crate::runtime::CHARACTER);
@@ -1047,6 +1060,23 @@ mod tests {
         assert!(
             out.contains("Not = _TyExtMarker"),
             "non-Just markers should keep the marker binding, got:\n{out}"
+        );
+    }
+
+    /// `LiteralRange[0, 3]` is a type a value can be tested against and a type argument can
+    /// record, so the name is bound to what evaluates it to that range, under whatever name the
+    /// module imports it as
+    #[test]
+    fn ty_ext_literal_range_binds_to_the_range_form() {
+        let out = transpile_polyfill(
+            "from ty_extensions import LiteralRange, LiteralRange as Rg\na: LiteralRange[0, 3]\n",
+        );
+        assert!(
+            out.contains("LiteralRange = _ByLiteralRange")
+                && out.contains("Rg = _ByLiteralRange")
+                && out.contains("class _ByLiteralRange")
+                && !out.contains("_TyExtMarker"),
+            "got:\n{out}"
         );
     }
 

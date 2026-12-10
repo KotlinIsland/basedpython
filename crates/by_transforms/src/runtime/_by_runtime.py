@@ -298,10 +298,13 @@ class _by_class_value(metaclass=_ByClassValue):
 _by_class_value.__name__ = "type"
 
 
-# what a value the checker reads as a range, `LiteralRange[start, stop]`, is checked against: the
-# exact ints from `start` up to `stop`, with `None` for an open end. a `bool` is not one, nor an
-# instance of an `int` subclass, as neither is to the checker
+# a range, `LiteralRange[start, stop]`: the exact ints from `start` up to `stop`, with `None` for an
+# open end. a `bool` is not one, nor an instance of an `int` subclass, as neither is to the checker.
+# it is what a value the checker reads as a range is checked against, what a type argument solved
+# to a range records, and what a written `LiteralRange[start, stop]` evaluates to
 class _ByIntRange(type):
+    __by_int_range__ = True
+
     def __instancecheck__(cls, value):
         return (
             type(value) is int
@@ -313,14 +316,41 @@ class _ByIntRange(type):
 _by_int_ranges = {}
 
 
+# the same range is the same object, so `A[LiteralRange[0, 3]]` is one alias wherever it is made
 def _by_int_range(start, stop):
     found = _by_int_ranges.get((start, stop))
     if found is None:
+        # a class pickles as the name it is found under, and a range is found under none, so it
+        # pickles as the call that makes it. pickle asks `copyreg` before it treats an instance of
+        # a metaclass as a class, which it never asks the metaclass's `__reduce__` about. told
+        # `copyreg` as a range is made rather than as the runtime is imported: the program's
+        # modules are the first to import a module of the standard library's, which the project
+        # can have one of its own of
+        __import__("copyreg").pickle(
+            _ByIntRange, lambda cls: (_by_int_range, (cls.start, cls.stop))
+        )
         name = f"LiteralRange[{start}, {stop}]"
         found = _by_int_ranges.setdefault(
             (start, stop), _ByIntRange(name, (), {"start": start, "stop": stop})
         )
     return found
+
+
+# what `from ty_extensions import LiteralRange` binds: `LiteralRange[0, 3]` evaluates to the range
+# itself, so `get_type_hints` tells one range from another, and a type argument written as a range
+# records it. a range of one value is that value's literal type, as it is to the checker
+class _ByLiteralRange:
+    def __class_getitem__(cls, ends):
+        if not (
+            type(ends) is tuple
+            and len(ends) == 2
+            and all(end is None or type(end) is int for end in ends)
+        ):
+            raise TypeError("LiteralRange takes a start and a stop, each an int or None")
+        start, stop = ends
+        if start is not None and stop is not None and stop - start == 1:
+            return _by_lit(start)
+        return _by_int_range(start, stop)
 
 
 def _soundness_check(_v, _t):
@@ -1997,11 +2027,46 @@ def _by_finite_members(t):
         return tuple(t)
     return None
 
+def _by_int_range_ends(t):
+    # the `(start, stop)` of a range, asked of its metaclass rather than by identity: a module with
+    # nowhere to import this file from has its own copy of it
+    return (t.start, t.stop) if getattr(type(t), "__by_int_range__", False) else None
+
+def _by_int_range_is_sub(start, stop, b, seen):
+    # whether the exact ints from `start` up to `stop` are all in `b`: they are where an exact int
+    # is, and otherwise the ranges and int literals among the arms of `b` cover them between them
+    if _by_is_sub(int, b, seen):
+        return True
+    covers = []
+    for arm in _by_union_args(b) or (b,):
+        arm = _by_type_normal(arm)
+        ends = _by_int_range_ends(arm)
+        values = _by_literal_args(arm)
+        if ends is not None:
+            covers.append(ends)
+        elif values is not None:
+            covers.extend((value, value + 1) for value in values if type(value) is int)
+    # an open start sorts first, as it lies below every int
+    covers.sort(key=lambda ends: (ends[0] is not None, ends[0] or 0))
+    # the least value not covered yet, which is `None` while nothing below every int is
+    at = start
+    for lower, upper in covers:
+        if stop is not None and at is not None and at >= stop:
+            return True
+        if lower is not None and (at is None or lower > at):
+            return False
+        if upper is None:
+            return True
+        at = upper if at is None else max(at, upper)
+    return stop is not None and at is not None and at >= stop
+
 def _by_value_is_sub(value, b, seen):
     import typing
     arms = _by_union_args(b)
     if arms is not None:
         return any(_by_value_is_sub(value, _by_type_normal(arm), seen) for arm in arms)
+    if _by_int_range_ends(b) is not None:
+        return isinstance(value, b)
     values = _by_literal_args(b)
     if values is not None:
         return (type(value), value) in _by_literal_members(values)
@@ -2394,6 +2459,9 @@ def _by_is_sub(a, b, seen=None):
     conjuncts = _by_intersection_args(a)
     if conjuncts is not None:
         return any(_by_is_sub(conjunct, b, seen) for conjunct in conjuncts)
+    ends = _by_int_range_ends(a)
+    if ends is not None:
+        return _by_int_range_is_sub(*ends, b, seen)
     if a is getattr(typing, "LiteralString", _by_absent):
         return _by_is_sub(str, b, seen)
     arms = _by_union_args(b)
