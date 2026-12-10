@@ -18,12 +18,12 @@
 //! two values
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
 use crate::types::visitor::any_over_type;
 use crate::types::{LiteralValueType, LiteralValueTypeKind, Type};
 use crate::{Db, ProgramEnvironment};
 use ruff_python_ast as ast;
-use smallvec::SmallVec;
 use ty_python_core::Truthiness;
 
 /// a range of at least two exact `int`s, built only through [`IntInterval::to_type`]
@@ -543,10 +543,14 @@ fn floor_div(dividend: i128, divisor: i128) -> Option<i128> {
 /// member is a range exactly when a range was inserted somewhere in the run of touching values
 /// it spans. each member keeps the earliest position among the insertions it holds, so that the
 /// members can be listed in the order they came in
+///
+/// the members are kept sorted in a double-ended queue, so that adding a member below or above
+/// every other is as cheap as a lookup. a union is rebuilt from its members in the order they
+/// came in, which may be largest first or smallest first
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntervalSet {
     /// sorted by their lower ends
-    members: Vec<PlacedInterval>,
+    members: VecDeque<PlacedInterval>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -578,32 +582,81 @@ impl IntervalSet {
         self.members.iter().map(|member| member.interval)
     }
 
-    /// add the values of `interval`, a literal when it holds one value and a range otherwise
-    pub(crate) fn insert(&mut self, interval: IntInterval, position: usize) {
+    /// the index of the first member reaching `lower` or past it
+    fn first_reaching(&self, lower: i128) -> usize {
+        self.members
+            .partition_point(|member| member.wide_upper() < lower)
+    }
+
+    /// the members sharing a value with the values from `lower` to `upper`, in order
+    fn overlapping(&self, lower: i128, upper: i128) -> impl Iterator<Item = PlacedInterval> + '_ {
+        self.members
+            .range(self.first_reaching(lower)..)
+            .copied()
+            .take_while(move |member| member.wide_lower() <= upper)
+    }
+
+    /// add the values of `interval`, a literal when it holds one value and a range otherwise.
+    /// `removed` is told of each member the insertion replaces. the member it adds is returned,
+    /// or `None` when a member already held `interval`'s values
+    fn insert_with(
+        &mut self,
+        interval: IntInterval,
+        position: usize,
+        mut removed: impl FnMut(IntInterval),
+    ) -> Option<IntInterval> {
         let (lower, upper) = (wide_lower(interval.lower), wide_upper(interval.upper));
-        // the members overlapping or touching `interval` are a contiguous run from here
-        let start = self
+        // a union is rebuilt by adding its members in order, so most insertions land below or
+        // above every member without touching one
+        let placed = PlacedInterval { interval, position };
+        if self
             .members
-            .partition_point(|member| member.wide_upper() < lower.saturating_sub(1));
-        let run = self.members[start..]
-            .iter()
+            .back()
+            .is_none_or(|last| last.wide_upper() < lower.saturating_sub(1))
+        {
+            self.members.push_back(placed);
+            return Some(interval);
+        }
+        if self
+            .members
+            .front()
+            .is_some_and(|first| upper.saturating_add(1) < first.wide_lower())
+        {
+            self.members.push_front(placed);
+            return Some(interval);
+        }
+        // the members overlapping or touching `interval` are a contiguous run from here
+        let start = self.first_reaching(lower.saturating_sub(1));
+        let run = self
+            .members
+            .range(start..)
             .take_while(|member| member.wide_lower() <= upper.saturating_add(1))
             .count();
-        let neighbours = &mut self.members[start..start + run];
+        let neighbours = start..start + run;
 
         if interval.is_single() {
-            if let Some(member) = neighbours
-                .iter_mut()
-                .find(|member| member.interval.contains(interval))
+            if let Some(index) = neighbours
+                .clone()
+                .find(|&index| self.members[index].interval.contains(interval))
             {
+                let member = &mut self.members[index];
                 member.position = member.position.min(position);
-                return;
+                return None;
             }
-            if neighbours.iter().all(|member| member.interval.is_single()) {
-                let at = start + neighbours.partition_point(|member| member.wide_lower() < lower);
-                self.members
-                    .insert(at, PlacedInterval { interval, position });
-                return;
+            // two literals do not merge with each other
+            if self
+                .members
+                .range(neighbours.clone())
+                .all(|member| member.interval.is_single())
+            {
+                let at = start
+                    + self
+                        .members
+                        .range(neighbours)
+                        .take_while(|member| member.wide_lower() < lower)
+                        .count();
+                self.members.insert(at, placed);
+                return Some(interval);
             }
         }
 
@@ -617,11 +670,13 @@ impl IntervalSet {
             {
                 end += 1;
                 *next
-            } else if let Some(previous) = first.checked_sub(1).map(|index| self.members[index])
+            } else if let Some(previous) = first
+                .checked_sub(1)
+                .and_then(|index| self.members.get(index))
                 && previous.wide_upper() >= merged_lower.saturating_sub(1)
             {
                 first -= 1;
-                previous
+                *previous
             } else {
                 break;
             };
@@ -629,27 +684,33 @@ impl IntervalSet {
             merged_upper = merged_upper.max(absorbed.wide_upper());
             merged_position = merged_position.min(absorbed.position);
         }
-        let merged = PlacedInterval {
-            interval: IntInterval {
-                lower: narrow_end(merged_lower),
-                upper: narrow_end(merged_upper),
-            },
-            position: merged_position,
+        for absorbed in self.members.drain(first..end) {
+            removed(absorbed.interval);
+        }
+        let merged = IntInterval {
+            lower: narrow_end(merged_lower),
+            upper: narrow_end(merged_upper),
         };
-        self.members.splice(first..end, [merged]);
+        self.members.insert(
+            first,
+            PlacedInterval {
+                interval: merged,
+                position: merged_position,
+            },
+        );
+        Some(merged)
+    }
+
+    /// add the values of `interval`, a literal when it holds one value and a range otherwise
+    pub(crate) fn insert(&mut self, interval: IntInterval, position: usize) {
+        self.insert_with(interval, position, |_| {});
     }
 
     /// the values both sets hold. a piece is a literal when it holds one value
     pub(crate) fn overlap(&self, other: &Self) -> Self {
         let mut overlap = Self::default();
         for member in &self.members {
-            let start = other
-                .members
-                .partition_point(|candidate| candidate.wide_upper() < member.wide_lower());
-            for candidate in other.members[start..]
-                .iter()
-                .take_while(|candidate| candidate.wide_lower() <= member.wide_upper())
-            {
+            for candidate in other.overlapping(member.wide_lower(), member.wide_upper()) {
                 if let Some(piece) = member.interval.intersection(candidate.interval) {
                     overlap.insert(piece, member.position.min(candidate.position));
                 }
@@ -660,45 +721,48 @@ impl IntervalSet {
 
     /// the earliest position of a member sharing a value with `interval`
     fn earliest_overlapping(&self, interval: IntInterval) -> Option<usize> {
-        let start = self
-            .members
-            .partition_point(|member| member.wide_upper() < wide_lower(interval.lower));
-        self.members[start..]
-            .iter()
-            .take_while(|member| member.wide_lower() <= wide_upper(interval.upper))
+        self.overlapping(wide_lower(interval.lower), wide_upper(interval.upper))
             .map(|member| member.position)
             .min()
     }
 
+    /// call `piece` with each piece of `interval` that no member holds, as
+    /// [`IntInterval::uncovered_by`] gives them
+    fn for_each_uncovered(&self, interval: IntInterval, mut piece: impl FnMut(IntInterval)) {
+        let (lower, upper) = (wide_lower(interval.lower), wide_upper(interval.upper));
+        let mut cursor = lower;
+        for cover in self.overlapping(lower, upper) {
+            if cover.wide_lower() > cursor {
+                piece(IntInterval::from_wide_clamped(
+                    cursor,
+                    cover.wide_lower() - 1,
+                ));
+            }
+            if cover.wide_upper() >= upper {
+                return;
+            }
+            cursor = cursor.max(cover.wide_upper() + 1);
+        }
+        piece(IntInterval::from_wide_clamped(cursor, upper));
+    }
+
+    /// how many pieces of `interval` no member holds
+    fn uncovered_count(&self, interval: IntInterval) -> usize {
+        let mut count = 0;
+        self.for_each_uncovered(interval, |_| count += 1);
+        count
+    }
+
     /// the pieces of the members that `cut` holds none of, each with its member's position
     fn without(&self, cut: &Self) -> Vec<PlacedInterval> {
-        if cut.is_empty() {
-            return self.members.clone();
-        }
         let mut pieces = Vec::with_capacity(self.members.len());
         for member in &self.members {
-            let start = cut
-                .members
-                .partition_point(|covering| covering.wide_upper() < member.wide_lower());
-            let covers: SmallVec<[IntInterval; 4]> = cut.members[start..]
-                .iter()
-                .take_while(|covering| covering.wide_lower() <= member.wide_upper())
-                .map(|covering| covering.interval)
-                .collect();
-            if covers.is_empty() {
-                pieces.push(*member);
-            } else {
-                pieces.extend(
-                    member
-                        .interval
-                        .uncovered_by(&covers)
-                        .into_iter()
-                        .map(|interval| PlacedInterval {
-                            interval,
-                            position: member.position,
-                        }),
-                );
-            }
+            cut.for_each_uncovered(member.interval, |interval| {
+                pieces.push(PlacedInterval {
+                    interval,
+                    position: member.position,
+                });
+            });
         }
         pieces
     }
@@ -723,6 +787,10 @@ impl IntervalSet {
 pub(crate) struct IntSet {
     unpromotable: IntervalSet,
     promotable: IntervalSet,
+    /// how many pieces the promotable members fall into once the unpromotable values are cut out
+    /// of them. the union builder asks for the member count before every insertion, so the count
+    /// is kept up to date as the sets change rather than taken from scratch
+    promotable_pieces: usize,
     next_position: usize,
 }
 
@@ -735,14 +803,32 @@ impl IntSet {
         let position = self.next_position;
         self.next_position += 1;
         if promotable {
-            self.promotable.insert(interval, position);
+            let (cut, pieces) = (&self.unpromotable, &mut self.promotable_pieces);
+            let added = self.promotable.insert_with(interval, position, |removed| {
+                *pieces -= cut.uncovered_count(removed);
+            });
+            if let Some(added) = added {
+                self.promotable_pieces += self.unpromotable.uncovered_count(added);
+            }
+        } else if self.promotable.is_empty() {
+            self.unpromotable.insert(interval, position);
         } else {
             // a value also added as promotable keeps the place it was first added in
             let position = self
                 .promotable
                 .earliest_overlapping(interval)
                 .map_or(position, |earlier| earlier.min(position));
+            // the cut changes only on `interval`'s values, so only a promotable member holding
+            // some of them can fall into a different number of pieces
+            let overlapping_pieces = |set: &Self| -> usize {
+                set.promotable
+                    .overlapping(wide_lower(interval.lower), wide_upper(interval.upper))
+                    .map(|member| set.unpromotable.uncovered_count(member.interval))
+                    .sum()
+            };
+            let before = overlapping_pieces(self);
             self.unpromotable.insert(interval, position);
+            self.promotable_pieces = self.promotable_pieces - before + overlapping_pieces(self);
         }
     }
 
@@ -769,21 +855,17 @@ impl IntSet {
 
     /// one of the members, without listing them all
     pub(crate) fn any_member(&self) -> Option<(IntInterval, bool)> {
-        if let Some(member) = self.unpromotable.members.first() {
+        if let Some(member) = self.unpromotable.members.front() {
             return Some((member.interval, false));
         }
         self.promotable
             .members
-            .first()
+            .front()
             .map(|member| (member.interval, true))
     }
 
     pub(crate) fn member_count(&self) -> usize {
-        if self.unpromotable.is_empty() {
-            self.promotable.len()
-        } else {
-            self.unpromotable.len() + self.promotable.without(&self.unpromotable).len()
-        }
+        self.unpromotable.len() + self.promotable_pieces
     }
 
     /// keep the members, in the order [`Self::members`] lists them, for which `keep` says so
@@ -1302,7 +1384,36 @@ mod tests {
             ]
         );
         for permutation in insertions.iter().copied().permutations(insertions.len()) {
-            assert_eq!(sorted_members(&insert_all(&permutation)), expected);
+            let set = insert_all(&permutation);
+            assert_eq!(sorted_members(&set), expected);
+            assert_eq!(set.member_count(), expected.len());
+        }
+    }
+
+    /// the member count is kept up to date as values are inserted, and is the number of members
+    /// listed after every insertion
+    #[test]
+    fn int_set_member_count_follows_every_insertion() {
+        let single = IntInterval::single;
+        let insertions = [
+            (interval(Some(0), Some(20)), true),
+            (single(3), false),
+            (single(5), false),
+            (single(4), false),
+            (interval(Some(10), Some(12)), false),
+            (interval(Some(18), Some(30)), true),
+            (interval(Some(25), None), false),
+            (single(-1), true),
+            (interval(None, Some(-3)), false),
+            (interval(Some(-2), Some(2)), false),
+            (single(21), false),
+        ];
+        for permutation in insertions.iter().copied().permutations(5) {
+            let mut set = IntSet::default();
+            for (interval, promotable) in permutation {
+                set.insert(interval, promotable);
+                assert_eq!(set.member_count(), set.members().len(), "{set:?}");
+            }
         }
     }
 

@@ -2234,6 +2234,67 @@ fn benchmark_literal_union_aliases(criterion: &mut Criterion) {
     );
 }
 
+/// basedpython: unions of many int literals and ranges, which a union keeps as a set of intervals.
+fn benchmark_int_literal_unions(criterion: &mut Criterion) {
+    const NUM_MEMBERS: usize = 1000;
+    // A slow count of the members of a union holding both promotable and unpromotable literals
+    // grows with the square of the joins, so there are more of them than of the other members.
+    const NUM_JOINS: usize = 2 * NUM_MEMBERS;
+
+    // Each `|` builds a union of everything to its left, and the members arrive largest first.
+    let descending_literals = (0..NUM_MEMBERS)
+        .rev()
+        .map(|index| format!("Literal[{}]", 3 * index))
+        .join(" | ");
+    benchmark_micro_case(
+        criterion,
+        &format!("ty_micro[int_literal_union_descending_{NUM_MEMBERS}]"),
+        &format!(
+            "
+            from typing import Literal
+
+            def f(a: {descending_literals}): ...
+            "
+        ),
+    );
+
+    let descending_ranges = (0..NUM_MEMBERS)
+        .rev()
+        .map(|index| format!("LiteralRange[{}, {}]", 3 * index, 3 * index + 2))
+        .join(" | ");
+    benchmark_micro_case(
+        criterion,
+        &format!("ty_micro[int_range_union_descending_{NUM_MEMBERS}]"),
+        &format!(
+            "
+            from ty_extensions import LiteralRange
+
+            def f(a: {descending_ranges}): ...
+            "
+        ),
+    );
+
+    // The parameter's literal is unpromotable and every assigned literal is promotable, so the
+    // union at each join holds values of both kinds.
+    let mut joins = String::from(
+        "
+from typing import Literal
+
+def f(a: Literal[0], c: bool):
+    x = a
+",
+    );
+    for index in 0..NUM_JOINS {
+        writeln!(joins, "    if c:\n        x = {}", 3 * index + 1).ok();
+    }
+    joins.push_str("    y = [x]\n");
+    benchmark_micro_case(
+        criterion,
+        &format!("ty_micro[int_literal_joins_mixed_promotability_{NUM_JOINS}]"),
+        &joins,
+    );
+}
+
 /// Benchmark for narrowing a large union type through multiple match statements.
 ///
 /// This is extracted from egglog-python's `pretty.py`, where a ~30-class union type
@@ -3681,6 +3742,7 @@ criterion_group!(
     benchmark_nested_tuple_comparison,
     benchmark_union_construction,
     benchmark_literal_union_aliases,
+    benchmark_int_literal_unions,
     benchmark_large_union_narrowing,
     benchmark_class_or_pattern_captures,
     benchmark_mapping_class_pattern_fallthrough,
