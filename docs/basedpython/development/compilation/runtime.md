@@ -2007,7 +2007,8 @@ declared type — an `Any`, a generic call's result, an element read out of a co
 and a compiled module makes each of those [soundness checks](../../features/soundness.md)
 in the same place, against the same classes, raising the same `TypeError`. a check the
 value's own representation already proves is not made again: an element unboxed out of a
-`list[int]` passed the unbox's own test, which raises that `TypeError` itself.
+`list[int]` passed the unbox's own test, and one that fails it is refused by the module's
+`_soundness_check`, as the interpreted build refuses it.
 `--soundness` turns positions off for both builds, and a value held as an `object` — a
 return handed back as one, an optional, a container, an instance of a class the module
 does not lay out — then goes unchecked in both.
@@ -2054,6 +2055,74 @@ def read(v: object) -> object:
 
 
 read(Claims())  # python: "five"; compiled: TypeError
+```
+
+### a refused value and the frame that refused it
+
+python makes a soundness check by calling `_soundness_check`, and a refusal is raised from
+that function's frame. the traceback keeps the frame, and the frame holds the value it
+refused, so the value lives as long as anything holds the exception: to the end of the
+handler for a bare `except`, and for as long as a name, `sys.exc_info()` or a later
+exception's `__context__` keeps it. a compiled check refuses through the same function,
+the module's own `_soundness_check`, so the value is let go of at the same moment, and the
+traceback has the same entry, its frame holding `_v` and `_t`:
+
+```python
+class Noted:
+    def __del__(self) -> None:
+        log.append("del")
+
+
+class Fresh(list[float]):
+    def __getitem__(self, i):
+        return Noted()
+
+
+def first(xs: list[float]) -> float:
+    try:
+        return xs[0]
+    except TypeError:
+        log.append("refused")
+        return 0.0
+
+
+first(Fresh([0.0]))  # python and compiled: ["refused", "del"]
+```
+
+where answering the check runs python, an `__instancecheck__` of the class's own or an
+object's own `__class__`, the helper is what asks, so it runs once, as in python, and a
+check that passes there costs the helper's call, as it does in python. a check that an
+unboxed representation stands in for still decides by the object's type alone, as the
+section above describes, and calls the helper only to refuse: where the helper answers
+that the object is an instance after all, the refusal is raised anyway. what still differs:
+
+- in a build of a single file the helper is the module's interpreted twin, whose code is
+    compiled from the source the module embeds, so its entry names the file `<string>` and
+    quotes no line, where python names the module's `.py`, or the package's `_by_runtime.py`
+- a check on each element a loop draws is made inside `_soundness_iter` in python, and a
+    check on a class the module may not have bound yet inside `_soundness_once_bound`. a
+    compiled check refuses through `_soundness_check` alone, so the traceback has no entry
+    for either
+- a narrowing that stands in for a check python makes only once the class is bound does not
+    wait for the class, so it refuses with no entry for the helper, letting go of the value
+    before the handler runs
+- a check on a function's own parameter, the opt-in `parameters` position, where the
+    parameter is held as an `int`, `float`, `bool` or `str`, or as an instance of a class the
+    module lays out, is the narrowing the compiled function's python-facing wrapper makes,
+    which refuses with neither the function's entry nor the helper's, and lets go of the
+    argument when the caller does:
+
+```python
+# built with `--soundness all`
+def entry(n: int) -> int:
+    return n + 1
+
+
+try:
+    entry(Noted())
+except TypeError:
+    log.append("refused")
+# python: ["refused", "del"]; compiled: ["del", "refused"]
 ```
 
 ### a complex power held where a `float` is declared

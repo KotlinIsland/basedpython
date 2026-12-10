@@ -130,7 +130,7 @@ use by_ir::function::{
 };
 use by_ir::ops::{
     BinOp, BlockId, CmpOp, Concatenation, Conversion, ExactClass, LicenceKind, Mutation, Op,
-    RegisterId, SoundTarget, StandardError, Terminator, UnaryOp, Value,
+    RegisterId, SoundSpelling, SoundTarget, StandardError, Terminator, UnaryOp, Value,
 };
 use by_ir::rtype::{Primitive, RType};
 use evaluated_types::{Arm, TestTarget, TypeTest};
@@ -11687,6 +11687,7 @@ impl Lowering<'_, '_> {
                 src: Value::Register(answer),
                 to: ty.clone(),
                 proved: false,
+                check: None,
             });
         }
     }
@@ -13278,6 +13279,7 @@ impl Lowering<'_, '_> {
             src: manager,
             to: ty,
             proved: false,
+            check: None,
         });
         Value::Register(narrowed)
     }
@@ -14302,6 +14304,7 @@ impl Lowering<'_, '_> {
             src: Value::Register(raw),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         self.builder.assign(index, Value::Register(item));
         self.builder.terminate(Terminator::Goto(body));
@@ -14499,6 +14502,12 @@ impl Lowering<'_, '_> {
             Expr::Name(name) => {
                 let element_ty = self.peek_type(node.target.as_ref())?;
                 let value = self.coerce(stepped, &RType::OBJECT, &element_ty)?;
+                if let (Value::Register(register), Some(spelling)) = (
+                    &value,
+                    self.element_check_by_narrowing(&node.iter, &element_ty),
+                ) {
+                    self.narrowing_checks(*register, spelling);
+                }
                 let place = self.binding(name.id.as_str(), &element_ty);
                 self.write_place(&place, value, &element_ty)?;
             }
@@ -14655,11 +14664,13 @@ impl Lowering<'_, '_> {
         match &item_place {
             Some(place) => {
                 if self.narrowable_here(&element_ty) {
+                    let check = self.element_check_by_narrowing(&node.iter, &element_ty);
                     self.builder.push(Op::Unbox {
                         dest: item,
                         src: Value::Register(raw),
                         to: element_ty.clone(),
                         proved: false,
+                        check,
                     });
                 } else {
                     self.builder.assign(item, Value::Register(raw));
@@ -15783,6 +15794,7 @@ impl Lowering<'_, '_> {
                 src: value,
                 to: to.clone(),
                 proved: false,
+                check: None,
             });
             return Ok(Value::Register(dest));
         }
@@ -16920,6 +16932,7 @@ impl Lowering<'_, '_> {
     /// that a class decorator calls
     fn make_sound_check(&mut self, value: &Value, ty: &RType, check: &SiteCheck) -> Lowered<()> {
         let Some(target) = self.sound_plan(ty, check)? else {
+            self.check_by_narrowing(value, check);
             return Ok(());
         };
         if check.once_bound.is_empty() {
@@ -16947,6 +16960,84 @@ impl Lowering<'_, '_> {
         self.builder.terminate(Terminator::Goto(join));
         self.builder.switch_to(join);
         Ok(())
+    }
+
+    /// mark the narrowing that made `value` as the soundness check `check`, which the
+    /// representation it narrowed to proves: the narrowing's own test is the check, so its
+    /// refusal is to be the one `_soundness_check` makes
+    ///
+    /// only a narrowing that is the one operation writing `value` is the check: a value
+    /// written on several paths, or by an operation that is no narrowing, has nothing that
+    /// tested it alone. nor is a check python makes only once its classes are bound, which
+    /// the narrowing does not wait for
+    fn check_by_narrowing(&mut self, value: &Value, check: &SiteCheck) {
+        let (Value::Register(register), CheckKind::Isinstance(target)) = (value, &check.plan)
+        else {
+            return;
+        };
+        if check.once_bound.is_empty()
+            && let Some(spelling) = self.sound_spelling(target)
+        {
+            self.narrowing_checks(*register, spelling);
+        }
+    }
+
+    /// mark the narrowing that is the one operation writing `register` as the soundness
+    /// check whose target `spelling` spells
+    fn narrowing_checks(&mut self, register: RegisterId, spelling: SoundSpelling) {
+        if let Some(Op::Unbox {
+            proved: false,
+            check: slot @ None,
+            ..
+        }) = self.builder.sole_writer_mut(register)
+        {
+            *slot = Some(spelling);
+        }
+    }
+
+    /// the check on each element drawn from `iterable` that narrowing it to `narrowed` makes,
+    /// as [`Self::sound_spelling`] spells its target, or `None` where no such check is made
+    fn element_check_by_narrowing(
+        &self,
+        iterable: &Expr,
+        narrowed: &RType,
+    ) -> Option<SoundSpelling> {
+        let noted = self.rewrites.elements();
+        if noted.made_at(iterable.range()).is_some() || noted.leaves_out(iterable.range()) {
+            return None;
+        }
+        let check = self.soundness.elements(iterable)?;
+        let CheckKind::Isinstance(target) = &check.plan else {
+            return None;
+        };
+        if !check.once_bound.is_empty() || !self.proves(narrowed, target) {
+            return None;
+        }
+        self.sound_spelling(target)
+    }
+
+    /// the target of a soundness check spelled as the transpiled build reads it, from the
+    /// module's namespace: `None` where a name it reads is one this frame binds, which the
+    /// namespace does not hold
+    fn sound_spelling(&self, target: &CheckTarget) -> Option<SoundSpelling> {
+        Some(match target {
+            CheckTarget::Class(name) => {
+                let name = self.runtime_name(name).ok()?;
+                let root = name.split('.').next().unwrap_or(&name);
+                if !matches!(self.place(root), Some(Place::Global { .. }) | None) {
+                    return None;
+                }
+                SoundSpelling::Class(name)
+            }
+            CheckTarget::NoneType => SoundSpelling::NoneType,
+            CheckTarget::ClassValue => return None,
+            CheckTarget::AnyOf(parts) => SoundSpelling::AnyOf(
+                parts
+                    .iter()
+                    .map(|part| self.sound_spelling(part))
+                    .collect::<Option<_>>()?,
+            ),
+        })
     }
 
     /// whether a value held as `ty` is always an instance of `target`
@@ -18668,6 +18759,7 @@ impl Lowering<'_, '_> {
                             exact: false,
                         },
                         proved: false,
+                        check: None,
                     });
                     Value::Register(narrowed)
                 }
@@ -18721,6 +18813,7 @@ impl Lowering<'_, '_> {
                 src: Value::Register(answer),
                 to: ret.clone(),
                 proved: false,
+                check: None,
             });
         }
         self.builder.terminate(Terminator::Goto(join));
@@ -18771,6 +18864,7 @@ impl Lowering<'_, '_> {
                 src: Value::Register(boxed),
                 to: declared.clone(),
                 proved: false,
+                check: None,
             });
             return Ok((Value::Register(narrowed), declared));
         }
@@ -19172,6 +19266,12 @@ impl Lowering<'_, '_> {
             Expr::Name(name) => {
                 let element_ty = self.peek_type(target)?;
                 let value = self.coerce(stepped, &RType::OBJECT, &element_ty)?;
+                if let (Value::Register(register), Some(spelling)) = (
+                    &value,
+                    self.element_check_by_narrowing(&generator.iter, &element_ty),
+                ) {
+                    self.narrowing_checks(*register, spelling);
+                }
                 let place = self.binding(name.id.as_str(), &element_ty);
                 self.write_place(&place, value, &element_ty)?;
             }
@@ -19349,11 +19449,13 @@ impl Lowering<'_, '_> {
         match &item_place {
             Some(place) => {
                 if self.narrowable_here(&element_ty) {
+                    let check = self.element_check_by_narrowing(&generator.iter, &element_ty);
                     self.builder.push(Op::Unbox {
                         dest: item,
                         src: Value::Register(raw),
                         to: element_ty.clone(),
                         proved: false,
+                        check,
                     });
                 } else {
                     self.builder.assign(item, Value::Register(raw));
@@ -19548,6 +19650,7 @@ impl Lowering<'_, '_> {
             src: Value::Register(raw),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         self.store(counter, Value::Register(item), &RType::INT)?;
         self.builder.terminate(Terminator::Goto(body));

@@ -459,21 +459,45 @@ static inline size_t By_RefusalSlot(PyTypeObject *type, PyObject *cls) {
 }
 #endif
 
-/* `isinstance(o, cls)` for an object that is not exactly of class `cls`
+/* what [`By_SoundIsQuickOther`] answers where only asking python can say */
+#define BY_SOUND_ASKS 2
+
+/* whether `isinstance(o, cls)` asks what `type`'s own `__instancecheck__` asks: `cls` is
+ * a class whose own class is `type`, or one whose metaclass inherits `type`'s method */
+static int By_InstanceCheckIsTypes(PyObject *cls) {
+    static PyObject *dunder_instancecheck = NULL;
+    static PyObject *types_own = NULL;
+    if (Py_IS_TYPE(cls, &PyType_Type)) return 1;
+    if (!PyType_Check(cls)) return 0;
+    if (dunder_instancecheck == NULL) {
+        dunder_instancecheck = PyUnicode_InternFromString("__instancecheck__");
+        if (dunder_instancecheck == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        types_own = _PyType_Lookup(&PyType_Type, dunder_instancecheck);
+    }
+    return types_own != NULL && _PyType_Lookup(Py_TYPE(cls), dunder_instancecheck) == types_own;
+}
+
+/* [`By_SoundIsOther`] where answering runs nothing: 1 or 0, or `BY_SOUND_ASKS` where the
+ * answer is python's to give, an `__instancecheck__` or the object's own `__class__`, and
+ * -1 an error
  *
- * a class whose own class is `type` has no `__instancecheck__` to ask, and python's answer
- * for it is whether `o`'s type derives from `cls`, or failing that whether `o.__class__`
- * does. while `o`'s type reads attributes the generic way and its `__class__` is
- * `object`'s own descriptor, that second question answers `type(o)` again and runs nothing,
- * so the answer is the first one alone. this is the refusal an optional takes for `None`
- * on every read, and the call it saves looks `__class__` up and calls its getter */
-static int By_SoundIsOther(PyObject *o, PyObject *cls) {
+ * a class [`By_InstanceCheckIsTypes`] holds of has no `__instancecheck__` of its own to
+ * ask, and python's answer for it is whether `o`'s type derives from `cls`, which reads
+ * nothing, or failing that whether `o.__class__` does. while `o`'s type reads attributes
+ * the generic way and its `__class__` is `object`'s own descriptor, that second question
+ * answers `type(o)` again and runs nothing, so the answer is the first one alone. this is
+ * the refusal an optional takes for `None` on every read, and the call it saves looks
+ * `__class__` up and calls its getter */
+static int By_SoundIsQuickOther(PyObject *o, PyObject *cls) {
     static PyObject *dunder_class = NULL;
     static PyObject *object_class = NULL;
     PyTypeObject *type = Py_TYPE(o);
-    if (!Py_IS_TYPE(cls, &PyType_Type) || type->tp_getattro != PyObject_GenericGetAttr) {
-        return PyObject_IsInstance(o, cls);
-    }
+    if (!By_InstanceCheckIsTypes(cls)) return BY_SOUND_ASKS;
+    if (PyType_IsSubtype(type, (PyTypeObject *)cls)) return 1;
+    if (type->tp_getattro != PyObject_GenericGetAttr) return BY_SOUND_ASKS;
 #ifndef Py_GIL_DISABLED
     ByRefusal *refusal = &by_refusals[By_RefusalSlot(type, cls)];
     if (refusal->type == type && refusal->class_ == cls && refusal->version != 0
@@ -481,14 +505,13 @@ static int By_SoundIsOther(PyObject *o, PyObject *cls) {
         return 0;
     }
 #endif
-    if (PyType_IsSubtype(type, (PyTypeObject *)cls)) return 1;
     if (dunder_class == NULL) {
         dunder_class = PyUnicode_InternFromString("__class__");
         if (dunder_class == NULL) return -1;
         object_class = _PyType_Lookup(&PyBaseObject_Type, dunder_class);
     }
     if (object_class == NULL || _PyType_Lookup(type, dunder_class) != object_class) {
-        return PyObject_IsInstance(o, cls);
+        return BY_SOUND_ASKS;
     }
 #ifndef Py_GIL_DISABLED
     refusal->type = type;
@@ -498,12 +521,23 @@ static int By_SoundIsOther(PyObject *o, PyObject *cls) {
     return 0;
 }
 
+static int By_SoundIsOther(PyObject *o, PyObject *cls) {
+    int answer = By_SoundIsQuickOther(o, cls);
+    return answer == BY_SOUND_ASKS ? PyObject_IsInstance(o, cls) : answer;
+}
+
 /* python's `isinstance(o, cls)` for one class, taking an object of exactly that class
  * without a call. that is the first thing `PyObject_IsInstance` asks itself, so the
  * answer and everything the call would run are unchanged. -1 is an error */
 static inline int By_SoundIs(PyObject *o, PyObject *cls) {
     if (BY_LIKELY((PyObject *)Py_TYPE(o) == cls)) return 1;
     return By_SoundIsOther(o, cls);
+}
+
+/* [`By_SoundIs`] where answering runs nothing, and `BY_SOUND_ASKS` where it would */
+static inline int By_SoundIsQuick(PyObject *o, PyObject *cls) {
+    if (BY_LIKELY((PyObject *)Py_TYPE(o) == cls)) return 1;
+    return By_SoundIsQuickOther(o, cls);
 }
 
 /* the `TypeError` `_soundness_check` raises when `o` is not an instance of `target`,
@@ -535,12 +569,155 @@ BY_REFUSAL void By_SoundViolation(PyObject *o, PyObject *target) {
     Py_DECREF(got);
 }
 
-/* [`By_SoundViolation`] for a target of several classes, handed the tuple it builds, or
- * NULL where building it raised */
-BY_REFUSAL void By_SoundViolationOf(PyObject *o, PyObject *target) {
-    if (target == NULL) return;
-    By_SoundViolation(o, target);
+/* the function the module's python makes each soundness check with, `_soundness_check`,
+ * as the module binds it: a new reference, or NULL where it binds none, with an error set
+ * only where asking raised */
+static PyObject *By_SoundHelper(PyObject *globals) {
+    static PyObject *name = NULL;
+    PyObject *helper;
+    if (name == NULL && (name = PyUnicode_InternFromString("_soundness_check")) == NULL) {
+        return NULL;
+    }
+    if (globals == NULL) return NULL;
+    helper = PyDict_GetItemWithError(globals, name);
+    Py_XINCREF(helper);
+    return helper;
+}
+
+/* `_soundness_check(o, target)`, the call python's check is: 1 where it handed the value
+ * back, 0 where it raised, and -1 with nothing raised where the module binds no helper or
+ * binds one that handed back something else, which is no check this module's python wrote
+ *
+ * a refusal is then raised from the helper's own frame, which holds `o` as `_v`. the
+ * traceback keeps that frame, so `o` is let go of when python lets go of it: once nothing
+ * holds the exception, which is the end of the handler for a bare `except`, or later where
+ * something kept the exception, its traceback or `sys.exc_info()`. a reference is held
+ * across the call, since the check can run python that lets go of the object's other
+ * holders */
+static int By_SoundCall(PyObject *globals, PyObject *o, PyObject *target) {
+    PyObject *helper = By_SoundHelper(globals);
+    PyObject *args[2];
+    PyObject *answer;
+    if (helper == NULL) return PyErr_Occurred() ? 0 : -1;
+    args[0] = o;
+    args[1] = target;
+    Py_INCREF(o);
+    answer = PyObject_Vectorcall(helper, args, 2, NULL);
+    Py_DECREF(helper);
+    Py_DECREF(o);
+    if (answer == NULL) return 0;
+    Py_DECREF(answer);
+    return answer == o ? 1 : -1;
+}
+
+/* a soundness check [`By_SoundIsQuick`] could not answer yes to, made the way the module's
+ * python makes it: by its `_soundness_check`. so what only python can answer is asked once,
+ * by python's own check, and a refusal is the helper's — see [`By_SoundCall`]. a module that
+ * binds no helper of its own asks `isinstance` and builds the refusal here
+ *
+ * `target` is a class or a tuple of them, which this does not take a reference to. 0 where
+ * the check passes, -1 with the error set where it does not */
+BY_REFUSAL int By_SoundAsk(PyObject *globals, PyObject *o, PyObject *target) {
+    int is;
+    switch (By_SoundCall(globals, o, target)) {
+        case 1: return 0;
+        case 0: return -1;
+        default: break;
+    }
+    is = PyObject_IsInstance(o, target);
+    if (is == 0) By_SoundViolation(o, target);
+    return is == 1 ? 0 : -1;
+}
+
+/* [`By_SoundAsk`] for a target of several classes, handed the tuple it builds, or NULL
+ * where building it raised */
+BY_REFUSAL int By_SoundAskOf(PyObject *globals, PyObject *o, PyObject *target) {
+    int answer;
+    if (target == NULL) return -1;
+    answer = By_SoundAsk(globals, o, target);
     Py_DECREF(target);
+    return answer;
+}
+
+static inline PyObject *By_LookupDotted(PyObject *dict, const char *path);
+
+/* the target a soundness check spells at `*spelling`, which is left after it: a class the
+ * module resolves the way `LOAD_GLOBAL` does, with an attribute read for each `.`, `None`
+ * for `type(None)`, and a tuple as `(a,b)`. a new reference, or NULL with the error set */
+static PyObject *By_SoundTargetRead(PyObject *globals, const char **spelling) {
+    const char *at = *spelling;
+    size_t length;
+    char *name;
+    PyObject *found;
+    if (*at == '(') {
+        PyObject *parts = PyList_New(0);
+        PyObject *tuple;
+        if (parts == NULL) return NULL;
+        *spelling = at + 1;
+        while (**spelling != ')' && **spelling != '\0') {
+            PyObject *part = By_SoundTargetRead(globals, spelling);
+            if (part == NULL || PyList_Append(parts, part) < 0) {
+                Py_XDECREF(part);
+                Py_DECREF(parts);
+                return NULL;
+            }
+            Py_DECREF(part);
+            if (**spelling == ',') *spelling += 1;
+        }
+        if (**spelling == ')') *spelling += 1;
+        tuple = PyList_AsTuple(parts);
+        Py_DECREF(parts);
+        return tuple;
+    }
+    length = strcspn(at, ",)");
+    *spelling = at + length;
+    if (length == 4 && memcmp(at, "None", 4) == 0) {
+        return Py_NewRef((PyObject *)Py_TYPE(Py_None));
+    }
+    name = (char *)PyMem_Malloc(length + 1);
+    if (name == NULL) return PyErr_NoMemory();
+    memcpy(name, at, length);
+    name[length] = '\0';
+    found = By_LookupDotted(globals, name);
+    PyMem_Free(name);
+    return found;
+}
+
+/* the refusal of a narrowing that is the soundness check the module's python makes on the
+ * same value, made the way python makes it: `_soundness_check(o, target)`, with `target`
+ * read as `spelling` spells it, which is what python hands the helper — see
+ * [`By_SoundCall`]
+ *
+ * the helper asks python's `isinstance` once the narrowing has refused, so an object whose
+ * own `__class__` names a class it was not made by is asked about it once, as python asks.
+ * python takes such an object, and the narrowing cannot hold it, so it is refused after all
+ * with the narrowing's own words, `expected` being the class the narrowing tests for. so is
+ * every object where the module binds no helper */
+BY_REFUSAL void By_SoundRefused(PyObject *globals, PyObject *o, const char *spelling,
+                                PyObject *expected) {
+    PyObject *target;
+    int answer;
+    if (o == NULL) {
+        By_TypeError(((PyTypeObject *)expected)->tp_name, NULL);
+        return;
+    }
+    Py_INCREF(o);
+    target = By_SoundTargetRead(globals, &spelling);
+    answer = target == NULL ? 0 : By_SoundCall(globals, o, target);
+    Py_XDECREF(target);
+    if (answer != 0) By_SoundViolation(o, expected);
+    Py_DECREF(o);
+}
+
+/* the rest of a narrowing to `expected` that is a soundness check, once [`By_SoundIsExact`]
+ * has missed: 0 where `o` is an instance of a subclass, which the narrowing takes as well,
+ * and 1 where it is refused, by [`By_SoundRefused`], so the narrowing behind it is left
+ * nothing to refuse */
+BY_REFUSAL int By_SoundRefuses(PyObject *globals, PyObject *o, const char *spelling,
+                               PyTypeObject *expected) {
+    if (o != NULL && PyObject_TypeCheck(o, expected)) return 0;
+    By_SoundRefused(globals, o, spelling, (PyObject *)expected);
+    return 1;
 }
 
 /* whether a soundness check on a class the module may not have bound yet is made: 1 where
@@ -1661,6 +1838,12 @@ static PyObject *By_TwinDefault(PyObject *twin, Py_ssize_t position, const char 
  * error value would have to ask the thread whether an exception is set on every read */
 static inline int By_IsFloat(PyObject *o) { return o != NULL && PyFloat_Check(o); }
 
+/* whether `o` is exactly of class `type`, the test a narrowing that is a soundness check
+ * asks inline before [`By_SoundRefuses`] asks the rest out of line, as `By_UnboxInt` does */
+static inline int By_SoundIsExact(PyObject *o, PyTypeObject *type) {
+    return o != NULL && Py_IS_TYPE(o, type);
+}
+
 BY_COLD void By_UnboxFloatFailed(PyObject *o) { By_TypeError("float", o); }
 
 static inline double By_UnboxFloat(PyObject *o) {
@@ -2296,8 +2479,9 @@ static inline PyObject *By_LookupGlobal(PyObject *dict, PyObject *name) {
 
 /* the same resolution for a name that arrives as a C string
  *
- * every caller of this form is module init — a class body, an import, a decorator
- * — where interning once per call is not worth a slot to hold it. measuring the
+ * a caller of this form is module init — a class body, an import, a decorator — or
+ * the refusal of a soundness check, where interning once per call is not worth a slot
+ * to hold it. measuring the
  * name is safe where measuring a literal is not: what a frame can bind is an
  * identifier, and an identifier holds no NUL */
 static inline PyObject *By_LookupGlobalString(PyObject *dict, const char *name) {

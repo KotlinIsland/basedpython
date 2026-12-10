@@ -143,6 +143,20 @@ impl Effects {
             .unwrap_or_else(|| op_itself_runs_python(function, op, held))
     }
 
+    /// [`Self::op_runs_python`] on the way on to the next operation alone, leaving aside
+    /// python code `op` runs only to raise, which leaves through the block's error edge
+    ///
+    /// a narrowing that is a soundness check runs `_soundness_check` only to refuse
+    pub(crate) fn op_runs_python_unless_raising(
+        &self,
+        function: &Function,
+        op: &Op,
+        held: &Held,
+    ) -> bool {
+        call_runs_python(&self.summaries, function, op, held)
+            .unwrap_or_else(|| op_itself_runs_python_unless_raising(function, op, held))
+    }
+
     /// whether a native call to the function named `qualified` can run python code
     #[cfg(test)]
     fn call_runs_python(&self, qualified: &str) -> bool {
@@ -525,8 +539,8 @@ impl Held {
         written.clear();
         // a list changes only through python code or a call, and an element read before is
         // then no longer known to be held by it
-        let lists_may_change =
-            matches!(op, Op::CallNative { .. }) || op_itself_runs_python(function, op, self);
+        let lists_may_change = matches!(op, Op::CallNative { .. })
+            || op_itself_runs_python_unless_raising(function, op, self);
         let produced = op.dest().map(|dest| {
             let state = match self.produced(function, op, dest) {
                 Some(kind) => Some(State::Exact(kind)),
@@ -619,6 +633,16 @@ impl Held {
         for register in written {
             let met = meet_states(throughout.state(*register), self.state(*register));
             throughout.set(*register, met);
+        }
+        // what is known all through is what the way out is given, and python run to raise
+        // runs on the way out
+        if runs_python_only_raising(op) && throughout.has_elements {
+            for state in &mut throughout.states {
+                if *state == Some(State::Element) {
+                    *state = None;
+                }
+            }
+            throughout.has_elements = false;
         }
     }
 
@@ -884,6 +908,47 @@ fn overwrites_something_live(function: &Function, op: &Op, held: &Held) -> bool 
         .any(|register| !held.release_is_inert(function, register))
 }
 
+/// whether a narrowing to `to` can run python code
+///
+/// a narrowing is a type test, and the failure it raises names the type it found
+fn narrowing_runs_python(to: &RType) -> bool {
+    !matches!(
+        to,
+        RType::Primitive(
+            Primitive::Int
+                | Primitive::Float
+                | Primitive::Bool
+                | Primitive::None
+                | Primitive::Str
+                | Primitive::List
+        ) | RType::Instance { .. }
+    )
+}
+
+/// whether `op` runs python code only to raise, which leaves through the block's error
+/// edge: a narrowing that is a soundness check refuses through `_soundness_check`
+fn runs_python_only_raising(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unbox {
+            check: Some(_),
+            proved: false,
+            ..
+        }
+    )
+}
+
+/// [`op_itself_runs_python`] on the way on to the next operation alone, leaving aside what
+/// [`runs_python_only_raising`] runs
+fn op_itself_runs_python_unless_raising(function: &Function, op: &Op, held: &Held) -> bool {
+    match op {
+        Op::Unbox { to, .. } if runs_python_only_raising(op) => {
+            overwrites_something_live(function, op, held) || narrowing_runs_python(to)
+        }
+        _ => op_itself_runs_python(function, op, held),
+    }
+}
+
 /// whether `op` can run python code, leaving a native call's callee aside
 fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
     if overwrites_something_live(function, op, held) {
@@ -950,18 +1015,10 @@ fn op_itself_runs_python(function: &Function, op: &Op, held: &Held) -> bool {
             .value_type(array)
             .is_some_and(|ty| holds_no_reference(&ty)),
 
-        // a narrowing is a type test, and the failure it raises names the type it found
-        Op::Unbox { to, .. } => !matches!(
-            to,
-            RType::Primitive(
-                Primitive::Int
-                    | Primitive::Float
-                    | Primitive::Bool
-                    | Primitive::None
-                    | Primitive::Str
-                    | Primitive::List
-            ) | RType::Instance { .. }
-        ),
+        // a narrowing that is a soundness check refuses through the module's
+        // `_soundness_check`, which is python
+        Op::Unbox { .. } if runs_python_only_raising(op) => true,
+        Op::Unbox { to, .. } => narrowing_runs_python(to),
         // boxing a machine value builds an `int` or a `float`, neither of which the collector
         // tracks, or answers with a singleton; boxing an object is a new reference
         Op::Box { src, .. } => !matches!(
@@ -1433,6 +1490,7 @@ mod tests {
             src: Value::Register(answered),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Goto(join));
         builder.switch_to(join);
@@ -1686,6 +1744,7 @@ mod tests {
             src: Value::Register(other),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Goto(join));
         builder.switch_to(join);

@@ -8606,8 +8606,9 @@ fn an_element_unboxed_straight_off_a_list_agrees() {
     // missed bound, a protocol read — takes the operations as they were. so what is asked
     // here is where the borrowed path meets a failure: an element of the wrong type, an
     // index out of range, and a `list` subclass whose `__getitem__` hands back a fresh
-    // object with a finalizer, which python lets go of before the handler runs. only the
-    // exception's type is compared, since a `.by` unbox words its `TypeError` its own way
+    // object with a finalizer. the soundness check refuses that object from a frame of its
+    // own, which the exception's traceback keeps, so python lets go of it once the handler
+    // has run and the exception with it
     agree(
         "elementunbox",
         "\
@@ -8653,41 +8654,84 @@ def guarded(a: list[float], b: list[float], i: int, log: list[str]) -> str:
             "(lambda log: (m.guarded([3.0], [2.0], 0, log), log))([])",
             "(lambda log: (m.guarded([3.0, 'x'], [2.0, 2.0], 1, log), log))([])",
             "(lambda log: (m.guarded([3.0], [2.0], 9, log), log))([])",
-            "(lambda e: type(e).__name__)(_capture(lambda: m.pair_at([1.0, 'x'], [2.0, 3.0], 1)))",
+            "(lambda e: (type(e).__name__, str(e)))(_capture(lambda: m.pair_at([1.0, 'x'], [2.0, 3.0], 1)))",
+            "(lambda log: (m.guarded(type('S', (list,), {'__getitem__': lambda s, i: \
+           type('L', (), {'__del__': lambda o: log.append('del')})()})([0.0]), \
+           [1.0], 0, log), log))([])",
         ],
     );
 }
 
 #[test]
-fn a_finalized_element_refused_by_its_soundness_check_is_released_before_the_handler() {
-    // known divergence (native backlog N128-1): this pins the compiled leg's current,
-    // wrong answer. a `list` subclass's `__getitem__` hands back a fresh object with a
-    // finalizer, which the read's soundness check refuses. python's traceback keeps the
-    // object alive until the handler has run, so the interpreted leg logs
-    // `['type', 'del']`; the compiled leg releases it first. once N128-1 lands, fold this
-    // call back into `an_element_unboxed_straight_off_a_list_agrees`
-    let Some((_dir, answers)) = compiled_answers(
-        "elementunboxdel",
+fn a_value_a_soundness_check_refuses_lives_as_long_as_python_keeps_it() {
+    // python refuses from `_soundness_check`'s frame, which holds the value and which the
+    // exception's traceback keeps, so the value is let go of once nothing holds the
+    // exception: after a bare handler, or once a handler's caller drops the exception it
+    // was handed. an `__instancecheck__` the check needs is asked once, as python asks it
+    agree(
+        "refusedlifetime",
         "\
-def guarded(a: list[float], b: list[float], i: int, log: list[str]) -> str:
+from typing import Any
+
+
+seen: list[str] = []
+
+
+class Meta(type):
+    def __instancecheck__(cls, o: object) -> bool:
+        seen.append('instancecheck')
+        return type.__instancecheck__(cls, o)
+
+
+class Counted(metaclass=Meta):
+    pass
+
+
+def unwrap(v: Any) -> Counted:
+    return v
+
+
+def lengths(xs: list[str], log: list[str]) -> int:
+    n = 0
     try:
-        v = a[i] * b[i]
-        log.append('ok')
-        return str(v)
+        for x in xs:
+            n += len(x)
     except TypeError:
         log.append('type')
-        return 'type'
+    return n
+
+
+def number(make: Any, log: list[str]) -> int:
+    try:
+        n: int = make()
+        return n
+    except TypeError:
+        log.append('type')
+        return -1
+
+
+def kept(make: Any, log: list[str]) -> object:
+    try:
+        n: int = make()
+        return n
+    except TypeError as e:
+        log.append('type')
+        return e
 ",
-        Options::default(),
         &[
-            "(lambda log: (m.guarded(type('S', (list,), {'__getitem__': lambda s, i: \
-           type('L', (), {'__del__': lambda o: log.append('del')})()})([0.0]), \
-           [1.0], 0, log), log))([])",
+            "(m.seen.clear(), type(_capture(m.unwrap, 1)).__name__, list(m.seen))[1:]",
+            "(m.seen.clear(), type(m.unwrap(type('Sub', (m.Counted,), {})())).__name__, \
+             list(m.seen))[1:]",
+            "(m.seen.clear(), type(m.unwrap(m.Counted())).__name__, list(m.seen))[1:]",
+            "(lambda log: (m.lengths(type('S', (list,), {'__iter__': lambda s: \
+             (type('L', (), {'__del__': lambda o: log.append('del')})() for _ in range(1))})(), \
+             log), log))([])",
+            "(lambda log: (m.number(lambda: type('L', (), \
+             {'__del__': lambda o: log.append('del')})(), log), log))([])",
+            "(lambda log: ((lambda e: (type(e).__name__, list(log)))(m.kept(lambda: type('L', (), \
+             {'__del__': lambda o: log.append('del')})(), log)), log))([])",
         ],
-    ) else {
-        return;
-    };
-    assert_eq!(answers, ["('type', ['del', 'type'])"]);
+    );
 }
 
 #[test]

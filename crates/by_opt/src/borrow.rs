@@ -2087,6 +2087,7 @@ mod tests {
             src: Value::Register(held),
             to,
             proved: false,
+            check: None,
         });
         builder.push(Op::Len {
             dest: length,

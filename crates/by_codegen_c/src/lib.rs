@@ -32,8 +32,8 @@ use by_ir::function::{
 };
 use by_ir::mangle::mangle;
 use by_ir::ops::{
-    BinOp, BlockId, CmpOp, Concatenation, LicenceKind, Mutation, Op, RegisterId, SoundTarget,
-    Terminator, UnaryOp, Value,
+    BinOp, BlockId, CmpOp, Concatenation, LicenceKind, Mutation, Op, RegisterId, SoundSpelling,
+    SoundTarget, Terminator, UnaryOp, Value,
 };
 use by_ir::rtype::{Primitive, RType, tuple_mangle};
 
@@ -9319,6 +9319,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             src,
             to,
             proved,
+            check,
         } => {
             // a test standing over the operation has already asked what the check would
             // ask, so what is left of the narrowing is the static type: the value keeps
@@ -9332,6 +9333,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                     assign_owned(module, function, *dest, &taken)
                 };
             }
+            let refusal = sound_refusal(module, to, check.as_ref(), &value_expr(src), error_target);
             if function.register(*dest).is_some_and(|decl| decl.borrowed)
                 && let Some(check) = check_expr(module, to, &value_expr(src))
             {
@@ -9340,7 +9342,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 // waste: the borrow pass proved the source goes on holding the value
                 // across every use, so there is nothing here that was ever owned
                 return format!(
-                    "    {{ {ctype} by_t = {check};\n      \
+                    "{refusal}    {{ {ctype} by_t = {check};\n      \
                      if (BY_UNLIKELY(by_t == NULL)) goto {label};\n      \
                      {target} = by_t; }}\n",
                     ctype = function
@@ -9351,7 +9353,8 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 );
             }
             if *to == RType::FLOAT {
-                return unbox_float(function, *dest, &value_expr(src), error_target);
+                let unbox = unbox_float(function, *dest, &value_expr(src), error_target);
+                return format!("{refusal}{unbox}");
             }
             let call = match to {
                 RType::Primitive(Primitive::Int) => format!("By_UnboxInt({})", value_expr(src)),
@@ -9365,7 +9368,8 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 // the frontend narrows to nothing else
                 other => format!("({}) /* unreachable: unbox to {other} */", value_expr(src)),
             };
-            assign_checked(module, function, *dest, &call, error_target)
+            let unbox = assign_checked(module, function, *dest, &call, error_target);
+            format!("{refusal}{unbox}")
         }
         Op::TupleBuild { dest, items, moves } => {
             let Some(decl) = function.register(*dest) else {
@@ -11111,8 +11115,9 @@ impl ErrorEdge {
     }
 }
 
-/// [`Op::CheckSound`]: each class tried in the order `isinstance` tries a tuple's, the
-/// first answer that is not no deciding, and the refusal built only once the answer is no
+/// [`Op::CheckSound`]: each class tried in the order `isinstance` tries a tuple's, as far as
+/// answering runs nothing, the first yes passing. a no, and a class only python can answer
+/// for, go to the module's `_soundness_check`, which asks the rest and makes the refusal
 fn emit_check_sound(src: &Value, target: &SoundTarget, error_target: ErrorEdge) -> String {
     /// each class in order, as a C expression for the class object
     fn leaves(target: &SoundTarget, out: &mut Vec<String>) {
@@ -11148,28 +11153,89 @@ fn emit_check_sound(src: &Value, target: &SoundTarget, error_target: ErrorEdge) 
     );
     for (index, class) in classes.iter().enumerate() {
         let guard = if index == 0 { "" } else { "if (by_s == 0) " };
-        let _ = writeln!(out, "      {guard}by_s = By_SoundIs({object}, {class});");
+        let _ = writeln!(
+            out,
+            "      {guard}by_s = By_SoundIsQuick({object}, {class});"
+        );
     }
-    let refusal = match target {
+    let asked = match target {
         SoundTarget::AnyOf(_) => {
             let mut format = String::new();
             shape(target, &mut format);
             format!(
-                "By_SoundViolationOf({object}, Py_BuildValue({}, {}))",
+                "By_SoundAskOf(by_module_dict, {object}, Py_BuildValue({}, {}))",
                 c_string(&format),
                 classes.join(", ")
             )
         }
         SoundTarget::Class(_) | SoundTarget::NoneType => {
-            format!("By_SoundViolation({object}, {})", classes.join(", "))
+            format!(
+                "By_SoundAsk(by_module_dict, {object}, {})",
+                classes.join(", ")
+            )
         }
     };
     let _ = writeln!(
         out,
-        "      if (BY_UNLIKELY(by_s != 1)) {{ if (by_s == 0) {refusal}; goto {}; }} }}",
+        "      if (BY_UNLIKELY(by_s != 1) && (by_s < 0 || {asked} < 0)) goto {}; }}",
         error_label(error_target)
     );
     out
+}
+
+/// the refusal of an [`Op::Unbox`] that is a soundness check, written ahead of the unbox
+/// as a test of its own: where the test says no, the module's `_soundness_check` is handed
+/// `src` and the target `check` spells, and makes the refusal. the unbox behind it then
+/// passes its own test. nothing where the unbox is no soundness check, or tests nothing
+fn sound_refusal(
+    module: &ModuleIr,
+    to: &RType,
+    check: Option<&SoundSpelling>,
+    src: &str,
+    error_target: ErrorEdge,
+) -> String {
+    let Some(check) = check else {
+        return String::new();
+    };
+    let expected = match to {
+        RType::Primitive(Primitive::Int) => "&PyLong_Type".to_string(),
+        RType::Primitive(Primitive::Float) => "&PyFloat_Type".to_string(),
+        RType::Primitive(Primitive::Bool) => "&PyBool_Type".to_string(),
+        RType::Primitive(Primitive::None) => "Py_TYPE(Py_None)".to_string(),
+        RType::Primitive(Primitive::Str) => "&PyUnicode_Type".to_string(),
+        RType::Primitive(Primitive::List) => "&PyList_Type".to_string(),
+        RType::Instance { class, .. } => {
+            let Some(owner) = class_named(module, class) else {
+                return String::new();
+            };
+            format!(
+                "(PyTypeObject *){}_OBJ",
+                owner.type_name(module.name.dotted())
+            )
+        }
+        _ => return String::new(),
+    };
+    format!(
+        "    if (BY_UNLIKELY(!By_SoundIsExact({src}, {expected})) && By_SoundRefuses(by_module_dict, {src}, {}, {expected})) goto {};\n",
+        c_string(&sound_spelling_text(check)),
+        error_label(error_target)
+    )
+}
+
+/// a soundness check's target as `By_SoundRefused` reads it back
+fn sound_spelling_text(spelling: &SoundSpelling) -> String {
+    match spelling {
+        SoundSpelling::Class(name) => name.clone(),
+        SoundSpelling::NoneType => "None".to_string(),
+        SoundSpelling::AnyOf(parts) => format!(
+            "({})",
+            parts
+                .iter()
+                .map(sound_spelling_text)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
 }
 
 fn error_label(error_target: ErrorEdge) -> String {
@@ -11486,6 +11552,7 @@ fn borrowed_element_unbox(
             dest: unboxed,
             src: Value::Register(source),
             to,
+            check,
             ..
         },
         release @ Op::Release {
@@ -11529,11 +11596,13 @@ fn borrowed_element_unbox(
         return None;
     }
     let helper = unbox_owning_nothing_of_its_source(to)?;
+    let refusal = sound_refusal(module, to, check.as_ref(), "by_e", edge);
     let fast = if *to == RType::FLOAT {
         unbox_float(function, *unboxed, "by_e", edge)
     } else {
         assign_checked(module, function, *unboxed, &format!("{helper}(by_e)"), edge)
     };
+    let fast = format!("{refusal}{fast}");
     let slow = [read, unbox, release]
         .into_iter()
         .map(|op| emit_op(module, function, op, edge))
@@ -11591,6 +11660,7 @@ fn unboxed_global(function: &Function, ops: &[Op], edge: ErrorEdge) -> Option<St
             src: Value::Register(source),
             to,
             proved: false,
+            check: None,
         },
         Op::Release {
             value: Value::Register(released),
@@ -15769,6 +15839,7 @@ mod tests {
             src: Value::Register(a),
             to: RType::FLOAT,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Return(Value::Register(out)));
         let c = emit_module(&module_with(builder.finish()));
@@ -16685,6 +16756,7 @@ mod tests {
             src: Value::Register(boxed),
             to: ty,
             proved: false,
+            check: None,
         });
         builder.push(Op::Release {
             value: Value::Register(boxed),
@@ -16752,6 +16824,7 @@ mod tests {
             src: Value::Register(boxed),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.push(Op::Len {
             dest: length,

@@ -9,7 +9,8 @@ use std::fmt::Write;
 
 use crate::function::{Function, ModuleIr};
 use crate::ops::{
-    Concatenation, LicenceKind, Mutation, Op, RegisterId, SoundTarget, Terminator, UnaryOp, Value,
+    Concatenation, LicenceKind, Mutation, Op, RegisterId, SoundSpelling, SoundTarget, Terminator,
+    UnaryOp, Value,
 };
 
 /// render a whole module
@@ -109,6 +110,22 @@ fn sound_target(function: &Function, target: &SoundTarget) -> String {
             parts
                 .iter()
                 .map(|part| sound_target(function, part))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// a narrowing's soundness check target, spelled as the emitted refusal reads it
+fn sound_spelling(spelling: &SoundSpelling) -> String {
+    match spelling {
+        SoundSpelling::Class(name) => name.clone(),
+        SoundSpelling::NoneType => "None".to_string(),
+        SoundSpelling::AnyOf(parts) => format!(
+            "({})",
+            parts
+                .iter()
+                .map(sound_spelling)
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -442,9 +459,14 @@ fn print_op(function: &Function, op: &Op) -> String {
             src,
             to,
             proved,
+            check,
         } => {
             let how = if *proved { "narrow" } else { "unbox" };
-            format!("{} = {how} {} as {}", name(*dest), value(src), to)
+            let checking = check
+                .as_ref()
+                .map(|spelling| format!(" checking {}", sound_spelling(spelling)))
+                .unwrap_or_default();
+            format!("{} = {how} {} as {}{checking}", name(*dest), value(src), to)
         }
         Op::TupleBuild { dest, items, moves } => {
             let items = built_items(items, moves, value);

@@ -686,6 +686,7 @@ mod tests {
             src: Value::Register(p),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.push(Op::IntBinary {
             dest: answer,

@@ -234,6 +234,7 @@ mod tests {
             src: Value::Register(digits),
             to: RType::STR,
             proved: false,
+            check: None,
         });
         builder.push(Op::StrConcat {
             dest: out,
@@ -311,6 +312,7 @@ mod tests {
             src: Value::Register(digits),
             to: RType::STR,
             proved: false,
+            check: None,
         });
         builder.push(Op::StrConcat {
             dest: held,

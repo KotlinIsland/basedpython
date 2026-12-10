@@ -225,8 +225,18 @@ fn version(effects: &Effects, function: &mut Function, candidate: Candidate) -> 
             continue;
         };
         let block = &function.blocks[copy.index()];
+        // python an operation runs only to raise leaves the copy along with the exception,
+        // unless the copy holds the handler too
+        let handled_inside = block
+            .error_target
+            .is_some_and(|handler| copy_ids.contains(&handler));
         for (index, op) in block.ops.iter().enumerate() {
-            if effects.op_runs_python(function, op, &known) {
+            let runs = if handled_inside {
+                effects.op_runs_python(function, op, &known)
+            } else {
+                effects.op_runs_python_unless_raising(function, op, &known)
+            };
+            if runs {
                 exits.push((*copy, *original, index + 1));
                 break;
             }
@@ -703,7 +713,7 @@ fn reachable(function: &Function, start: BlockId) -> HashSet<BlockId> {
 mod tests {
     use by_ir::builder::FunctionBuilder;
     use by_ir::function::{Function, ModuleIr};
-    use by_ir::ops::{BinOp, CmpOp, Mutation, Op, Terminator, Value};
+    use by_ir::ops::{BinOp, CmpOp, Mutation, Op, SoundSpelling, Terminator, Value};
     use by_ir::rtype::{IntWidth, RType};
     use by_ir::verify::verify;
 
@@ -764,6 +774,7 @@ mod tests {
             src: Value::Register(answered),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Goto(guard));
 
@@ -885,6 +896,44 @@ mod tests {
             !ops.iter()
                 .any(|op| matches!(op, Op::BuiltinStands { .. } | Op::CallValue { .. })),
             "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrowing_that_refuses_through_the_soundness_helper_stays_in_the_copy() {
+        // the helper runs only to raise, and with no handler in the loop the exception
+        // leaves the copy along with it
+        let mut function = counting(false);
+        let Terminator::Goto(header) = function.blocks[0].terminator.clone() else {
+            return;
+        };
+        let hook = by_ir::ops::RegisterId(1);
+        let narrowed = by_ir::ops::RegisterId(function.registers.len());
+        function.registers.push(by_ir::function::RegisterDecl {
+            name: None,
+            ty: RType::FLOAT,
+            borrowed: false,
+            may_be_unassigned: false,
+        });
+        function.blocks[header.index()].ops.insert(
+            0,
+            Op::Unbox {
+                dest: narrowed,
+                src: Value::Register(hook),
+                to: RType::FLOAT,
+                proved: false,
+                check: Some(SoundSpelling::Class("float".to_string())),
+            },
+        );
+        let function = run(function);
+        assert_eq!(entry_tests(&function).len(), 1, "{function:?}");
+        let copy = fast_copy(&function);
+        assert!(
+            !copy.iter().any(|id| function.blocks[id.index()]
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::BuiltinStands { .. }))),
+            "{function:?}"
         );
     }
 
@@ -1090,6 +1139,7 @@ mod tests {
             src: Value::Register(answered),
             to: RType::INT,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Goto(join));
         builder.switch_to(join);

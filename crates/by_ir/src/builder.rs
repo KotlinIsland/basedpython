@@ -372,6 +372,28 @@ impl FunctionBuilder {
         ops.pop().map(|op| (op, source))
     }
 
+    /// the one operation that writes `dest`, or `None` where none does, or more than one,
+    /// or a terminator does
+    pub fn sole_writer_mut(&mut self, dest: RegisterId) -> Option<&mut Op> {
+        if self
+            .blocks
+            .iter()
+            .flatten()
+            .any(|block| block.terminator.dest() == Some(dest))
+        {
+            return None;
+        }
+        let mut writers = self
+            .blocks
+            .iter_mut()
+            .flatten()
+            .flat_map(|block| block.ops.iter_mut())
+            .chain(self.pending.iter_mut().flatten())
+            .filter(|op| op.dest() == Some(dest));
+        let writer = writers.next()?;
+        writers.next().is_none().then_some(writer)
+    }
+
     /// finish the current block. the first terminator wins, so a `return` inside
     /// an `if` arm is not overwritten by the arm's implicit jump
     pub fn terminate(&mut self, terminator: Terminator) {

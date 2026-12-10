@@ -859,6 +859,7 @@ mod tests {
             src: Value::Register(boxed),
             to: RType::STR,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Return(Value::Register(back)));
         let mut m = module(builder.finish());
@@ -888,6 +889,7 @@ mod tests {
             src: Value::Register(any),
             to: RType::STR,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Return(Value::Register(out)));
         let mut m = module(builder.finish());

@@ -78,7 +78,7 @@ fn prove(effects: &Effects, function: &mut Function) {
             }
             // the operation's own use of the object is the one the proof covers; what it
             // can do afterwards is what ends the proof for everything behind it
-            if effects.op_runs_python(function, op, &known) || writes(op, *object) {
+            if effects.op_runs_python_unless_raising(function, op, &known) || writes(op, *object) {
                 break;
             }
             known.step(function, op);
@@ -154,7 +154,8 @@ fn proved_on_entry(
         let mut stale = false;
         for (position, op) in block.ops.iter().enumerate() {
             if position > at
-                && (effects.op_runs_python(function, op, &known) || writes(op, proof.0))
+                && (effects.op_runs_python_unless_raising(function, op, &known)
+                    || writes(op, proof.0))
             {
                 stale = true;
                 break;
@@ -221,6 +222,7 @@ mod tests {
             src: Value::Register(subject),
             to: laid_out,
             proved: false,
+            check: None,
         });
         builder.assign(out, Value::Register(narrowed));
         builder.terminate(Terminator::Goto(join));

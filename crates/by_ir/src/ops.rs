@@ -464,6 +464,15 @@ pub enum Op {
         /// `by_opt`'s `proved_narrowings`, which finds the test for itself and gives
         /// the proof up again at the first operation that could run python
         proved: bool,
+        /// the soundness check the transpiled build makes on this value, where this
+        /// narrowing's own test is the check: an element unboxed out of a `list[float]`
+        /// passed the unbox's test, so nothing else asks
+        ///
+        /// a refusal is then python's own. the module's `_soundness_check` is handed the
+        /// object and the target spelled here, and it raises from its own frame, which
+        /// holds the object for as long as anything holds the exception — see
+        /// [`Op::CheckSound`]
+        check: Option<SoundSpelling>,
     },
     /// `lhs <op> rhs` where `lhs` is a double and `rhs` is any object, for the
     /// case where the checker has said the result is a `float`
@@ -490,6 +499,10 @@ pub enum Op {
     /// nothing verified meets a declared one: python's `isinstance(src, target)`,
     /// raising `TypeError: type soundness violation: expected …, got …` when the
     /// answer is no. `src` is handed on untouched either way
+    ///
+    /// an answer that only python can give, and a refusal, are the module's own
+    /// `_soundness_check`'s: python's check is a call of it, and its frame, which the
+    /// traceback keeps, holds the value it refused until the exception is let go of
     CheckSound { src: Value, target: SoundTarget },
     /// whether every one of `names` is bound in the module's namespace, asked as the
     /// transpiled build's `_soundness_once_bound` asks it before making a soundness check on
@@ -2511,6 +2524,20 @@ pub enum SoundTarget {
     AnyOf(Vec<SoundTarget>),
 }
 
+/// a soundness check's target as the transpiled build spells it: the second argument
+/// `_soundness_check` is handed, evaluated only where a narrowing standing in for the
+/// check refuses
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoundSpelling {
+    /// a class, read as the name resolves in the module's namespace and then its
+    /// builtins, with an attribute read for each `.`
+    Class(String),
+    /// `type(None)`
+    NoneType,
+    /// a tuple of them, which `isinstance` tries in order
+    AnyOf(Vec<SoundSpelling>),
+}
+
 impl SoundTarget {
     /// every class this target reads, in the order `isinstance` tries them
     pub(crate) fn classes(&self) -> Vec<&Value> {
@@ -2749,6 +2776,7 @@ mod tests {
                     exact: true,
                 },
                 proved: false,
+                check: None,
             },
         ];
         for op in reaching {

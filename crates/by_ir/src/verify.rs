@@ -3294,6 +3294,7 @@ mod tests {
             src: Value::Register(whole),
             to: RType::STR,
             proved: false,
+            check: None,
         });
         builder.terminate(Terminator::Return(Value::None));
         let mut function = builder.finish();
@@ -3307,6 +3308,7 @@ mod tests {
             src: Value::Register(whole),
             to: RType::INT,
             proved: false,
+            check: None,
         };
         let errors = verify(&function).unwrap_err();
         assert!(errors[0].message.contains("is borrowed"), "{errors:?}");

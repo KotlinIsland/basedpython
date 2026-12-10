@@ -505,6 +505,25 @@ def now(v: Any) -> Early:
 }
 
 #[test]
+fn a_narrowing_that_stands_in_for_a_soundness_check_refuses_as_the_check() {
+    // the representation an element is narrowed to proves the check, so no check is made
+    // apart from the narrowing, and the narrowing refuses as `_soundness_check` would
+    let ir = ir("\
+def at(xs: list[float], i: int) -> float:
+    return xs[i]
+
+def total(xs: list[str]) -> int:
+    n = 0
+    for x in xs:
+        n += len(x)
+    return n
+");
+    assert!(ir.contains("checking float"), "{ir}");
+    assert!(ir.contains("checking str"), "{ir}");
+    assert!(!ir.contains("check sound"), "{ir}");
+}
+
+#[test]
 fn a_function_reading_a_private_symbol_reads_the_name_the_module_binds() {
     // the lowering reads a module-level name through the namespace, and the module binds a
     // `private` symbol under the name its transpile decides, never the one the source wrote
