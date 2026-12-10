@@ -55,22 +55,19 @@ pub(super) fn excluded_by_ordering(
     }
 }
 
-/// `subject` without the exact ints of `excluded`, an int literal or range, in each member that
-/// an ordering comparison narrows
+/// `subject` without the exact ints of `excluded` in each member that an ordering comparison
+/// narrows
 pub(super) fn narrow_by_ordering<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     subject: Type<'db>,
-    excluded: Type<'db>,
+    excluded: IntInterval,
 ) -> Type<'db> {
-    let Some(interval) = IntInterval::of_type(db, excluded) else {
-        return subject;
-    };
     let narrowing = OrderingNarrowing {
         db,
         env,
-        excluded: interval,
-        excluded_type: excluded,
+        excluded,
+        excluded_type: excluded.to_type(db, false),
     };
     match subject.resolve_type_alias(db) {
         Type::Union(union) => union.map(db, env, |member| {

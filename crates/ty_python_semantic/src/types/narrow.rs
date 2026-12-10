@@ -14,6 +14,7 @@ use crate::types::creation;
 use crate::types::function::KnownFunction;
 use crate::types::infer::{ExpressionInference, infer_same_file_expression_type_in};
 use crate::types::inferred_narrowing::variable_scope_of;
+use crate::types::int_range::IntInterval;
 use crate::types::iteration::extract_literal_container_element_types;
 use crate::types::match_pattern::PatternCacheKey;
 use crate::types::narrowing_guards::{
@@ -1182,11 +1183,11 @@ enum NarrowingOperation<'db> {
     Intersection(Type<'db>),
     /// Narrow to this generic type while preserving type arguments already known about the subject.
     GenericFiltering(Type<'db>),
-    /// basedpython: remove the exact ints of this int literal or range from each member of the
+    /// basedpython: remove the exact ints of this interval from each member of the
     /// subject that an ordering comparison narrows (see `narrow/ordering.rs`). which members
     /// those are depends on the subject, so this is applied to the subject itself rather than
     /// built into a type to intersect with it
-    Ordering(Type<'db>),
+    Ordering(IntInterval),
 }
 
 impl<'db> NarrowingOperation<'db> {
@@ -1631,9 +1632,9 @@ impl<'db> NarrowingConstraint<'db> {
         ))
     }
 
-    /// basedpython: create a constraint removing the exact ints of `excluded`, an int literal or
-    /// range, from each member of the subject an ordering comparison narrows
-    fn ordering(excluded: Type<'db>) -> Self {
+    /// basedpython: create a constraint removing the exact ints of `excluded`
+    /// from each member of the subject an ordering comparison narrows
+    fn ordering(excluded: IntInterval) -> Self {
         Self(NarrowingConstraintKind::Intersection(
             NarrowingOperation::Ordering(excluded),
         ))
@@ -4729,7 +4730,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             ast::CmpOp::Lt | ast::CmpOp::LtE | ast::CmpOp::Gt | ast::CmpOp::GtE
         ) {
             return excluded_by_ordering(self.db, branch_op, rhs_ty)
-                .map(|excluded| NarrowingConstraint::ordering(excluded.to_type(self.db, false)));
+                .map(NarrowingConstraint::ordering);
         }
         self.evaluate_expr_compare_op(lhs_ty, rhs_ty, op, is_positive, soundness_policy)
             .map(NarrowingConstraint::intersection)
