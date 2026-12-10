@@ -18,6 +18,7 @@ use crate::{
         stub_implementation::stub_declared_type,
     },
 };
+use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ty_python_core::{
@@ -321,13 +322,12 @@ impl<'db> StaticClassLiteral<'db> {
             }
         } else if is_attribute_bound {
             Member {
-                inner: Place::bound(
-                    union_of_inferred_types
-                        .build()
-                        .promote_in(db, env, class_body_scope.file(db))
-                        .promote_singletons(db, env)
-                        .propagate_widened_inference(db, env),
-                )
+                inner: Place::bound(implicit_attribute_type(
+                    db,
+                    env,
+                    class_body_scope.file(db),
+                    union_of_inferred_types.build(),
+                ))
                 .with_provenance(provenance)
                 .with_qualifiers(qualifiers),
             }
@@ -341,6 +341,36 @@ impl<'db> StaticClassLiteral<'db> {
                 .then(|| AugmentedBindings::new(db, augmented_bindings.into_boxed_slice())),
         })
     }
+}
+
+/// the type an undeclared attribute declares when the methods of a class written in `file` assign
+/// it values of type `assigned`
+///
+/// ```python
+/// class Settings:
+///     def __init__(self):
+///         self.region = "eu"  # declares `str`
+///         self.parent = None  # declares `None | Unknown`
+///         self.size = (1, 2)  # declares `tuple[int, int]`
+/// ```
+///
+/// a literal widens to its class under the numeric and function model of `file`, a singleton such
+/// as `None` admits whatever a later assignment may store, and a tuple keeps its length. a class
+/// literal stays as it is here: a read promotes it where the class may hold another (see
+/// [`Type::promote_class_literals`])
+///
+/// basedpython: this is also what an unannotated pytest fixture provides, as if what it returns
+/// were assigned to such an attribute
+pub(in crate::types) fn implicit_attribute_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    assigned: Type<'db>,
+) -> Type<'db> {
+    assigned
+        .promote_in(db, env, file)
+        .promote_singletons(db, env)
+        .propagate_widened_inference(db, env)
 }
 
 /// Attributes assigned by instance methods or classmethods on a single class.

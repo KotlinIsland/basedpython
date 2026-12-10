@@ -9,8 +9,9 @@ pytest fills a test or fixture parameter by *name* from a registry: the function
 the `conftest.py` chain, then the plugins the session registers — pytest's own, and those of
 installed distributions. A parameter annotation that disagrees with the resolved fixture's type is
 an error; the fixture's provided type is its return annotation, with a yield fixture's `Iterator[T]`
-/ `Generator[T, ...]` unwrapped to `T`. An *unannotated* parameter takes that provided type instead
-of the implicit `Unknown` an ordinary parameter would get.
+/ `Generator[T, ...]` unwrapped to `T`, or without one what its body returns, promoted as an
+undeclared attribute's value is. An *unannotated* parameter takes that provided type instead of the
+implicit `Unknown` an ordinary parameter would get.
 
 ## Fixture resolution and type checking
 
@@ -4100,7 +4101,9 @@ def test_expected(request) -> None:
 ```
 
 pytest refuses to set a fixture declared with `params` up for a test that does not parametrize it,
-which it does only for a name the test asks for before it runs:
+which it does only for a name the test asks for before it runs. Where it does, the value is what the
+unannotated fixture provides, its returned `request.param` promoted as an undeclared attribute's
+value would be:
 
 `test_params.py`:
 
@@ -4116,7 +4119,7 @@ def test_outside(request) -> None:
     reveal_type(request.getfixturevalue("choice"))  # revealed: Any
 
 def test_inside(request, choice) -> None:
-    reveal_type(request.getfixturevalue("choice"))  # revealed: Literal[1, "a"]
+    reveal_type(request.getfixturevalue("choice"))  # revealed: int | str
 ```
 
 A name a module's `pytestmark` parametrizes is given its values, as the parameter is:
@@ -9618,6 +9621,88 @@ class TestMethods:
         reveal_type(decorated_method)  # revealed: decorated_method@test_it
 ```
 
+A fixture without a return annotation provides the type an undeclared attribute would declare if the
+fixture's value were assigned to it. The value may come from elsewhere where the test runs: an
+override of the fixture closer to the test, or a mark parametrizing its name. So a literal widens to
+its class, `None` admits more, and a class is read as `type[...]`, while a tuple keeps its length:
+
+`test_promoted.py`:
+
+```py
+import pytest
+
+class Database: ...
+
+@pytest.fixture
+def region():
+    return "eu"
+
+@pytest.fixture
+def nothing():
+    return None
+
+@pytest.fixture
+def pair():
+    return (1, "a")
+
+@pytest.fixture
+def database_class():
+    return Database
+
+def test_it(region, nothing, pair, database_class) -> None:
+    reveal_type(region)  # revealed: str
+    reveal_type(nothing)  # revealed: None | Unknown
+    reveal_type(pair)  # revealed: tuple[int, str]
+    reveal_type(database_class)  # revealed: type[Database]
+```
+
+A number widens under the numeric model of the file the fixture is written in, as an attribute's
+value does. A `.py` file reads `float` as `int | float` by default:
+
+`test_numeric.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def ratio():
+    return 1.5
+
+def test_it(ratio) -> None:
+    reveal_type(ratio)  # revealed: int | float
+```
+
+A `.by` file has no such special case:
+
+`test_numeric_by.by`:
+
+```by
+import pytest
+
+@pytest.fixture
+def ratio():
+    return 1.5
+
+def test_it(ratio):
+    reveal_type(ratio)  # revealed: float
+```
+
+A written return type is what the fixture provides, literal or not:
+
+`test_written.py`:
+
+```py
+from typing import Literal
+import pytest
+
+@pytest.fixture
+def region() -> Literal["eu"]:
+    return "eu"
+
+def test_it(region) -> None:
+    reveal_type(region)  # revealed: Literal["eu"]
+```
+
 Nothing solves a fixture's own type variables when pytest calls it, so they are unknown:
 
 `test_generic.py`:
@@ -9823,7 +9908,8 @@ def test_it(returned, yielded, from_conftest, untyped) -> None:
     reveal_type(returned)  # revealed: int
     reveal_type(yielded)  # revealed: str
     reveal_type(from_conftest)  # revealed: bytes
-    reveal_type(untyped)  # revealed: Literal[1]
+    # what an unannotated fixture awaits is promoted, as what a synchronous one returns is
+    reveal_type(untyped)  # revealed: int
 
 # error: [invalid-fixture-type] "Fixture `returned` provides `int`, but the parameter is annotated `str`"
 def test_annotated(returned: str) -> None: ...
@@ -11487,8 +11573,9 @@ def test_held(x: int) -> None: ...  # ok
 
 pytest passes a fixture with `params` each of them as `request.param`, and a `parametrize` mark
 passes a fixture the values of the names it passes indirectly. Where the fixture is written,
-`request.param` takes the types of its `params`, and the fixture's value then types the tests that
-use it:
+`request.param` takes the types of its `params`. An unannotated fixture that returns it provides
+what an undeclared attribute assigned that value would declare, so the tests that use it see the
+promoted type:
 
 ```toml
 [environment]
@@ -11586,7 +11673,7 @@ def number(request):
     return request.param
 
 def test_number(number) -> None:
-    reveal_type(number)  # revealed: Literal[1, "a"]
+    reveal_type(number)  # revealed: int | str
 ```
 
 The values a test's mark passes a fixture indirectly are not read where the fixture is written, so a
@@ -11615,7 +11702,8 @@ def test_bob(user, other) -> None:
 ```
 
 A mark that passes a fixture with `params` values indirectly hands it those instead, but where the
-fixture is written `request.param` takes the types of its `params`:
+fixture is written `request.param` takes the types of its `params`, and the fixture provides their
+promoted type:
 
 `test_level.py`:
 
@@ -11629,7 +11717,7 @@ def level(request):
 
 @pytest.mark.parametrize("level", ["high"], indirect=True)
 def test_level(level) -> None:
-    reveal_type(level)  # revealed: Literal[1]
+    reveal_type(level)  # revealed: int
 ```
 
 `request.param` is left as pytest declares it where a hook of the fixture's own module or of a
@@ -12693,7 +12781,8 @@ def test_fz(fz) -> None: ...
 
 A module that holds a fixture through a star import is read by what the import binds, which infers
 the fixture, whose type is recovered from a body that reads `request.param`. The two are settled
-together, starting from a `request.param` that is not read:
+together, starting from a `request.param` that is not read, and the fixture provides the promoted
+type of its `params`:
 
 ```toml
 [environment]
@@ -12801,7 +12890,7 @@ def backend(request):
 from tests.conftest import *
 
 def test_backend(backend) -> None:
-    reveal_type(backend)  # revealed: Literal["sqlite", "postgres"]
+    reveal_type(backend)  # revealed: str
 ```
 
 A value of a mark may call the test itself, whose type is recovered from its body. Whether a

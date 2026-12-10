@@ -32,6 +32,7 @@ use ty_python_core::scope::{NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index};
 
 use crate::place::known_module_symbol;
+use crate::types::class::implicit_attribute_type;
 use crate::types::context::{InferContext, LintDiagnosticGuardBuilder};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
@@ -1293,6 +1294,16 @@ fn fixture_value_type<'db>(
             provided.apply_specialization(db, context.unknown_specialization(db, None))
         }
         None => provided,
+    };
+    // an unannotated fixture provides what an undeclared attribute assigned its value declares,
+    // read as a test reads an attribute whose class may hold another: `return "eu"` provides
+    // `str`, as an override of the fixture or a mark parametrizing its name may pass the test
+    // another string. a written return type is what it says
+    let provided = if node.returns.is_none() {
+        implicit_attribute_type(db, env, function.file(db), provided)
+            .promote_class_literals(db, env)
+    } else {
+        provided
     };
     // a fixture that never returns, as a base fixture raising `NotImplementedError` for every
     // directory to override does, gives the test that sets it up no value: what reaches a

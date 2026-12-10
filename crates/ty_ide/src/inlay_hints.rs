@@ -18081,7 +18081,7 @@ def each(fn: (int) -> None) -> None:
     }
 
     /// a fixture with `params` is handed each of them as `request.param`, so what it returns of
-    /// them types the tests that use it
+    /// them, promoted as the value of an undeclared attribute is, types the tests that use it
     #[test]
     fn a_fixture_with_params_is_hinted_with_their_type() {
         let mut test = pytest_inlay_hint_test(
@@ -18107,7 +18107,7 @@ def each(fn: (int) -> None) -> None:
         def backend(request[: FixtureRequest]):
             return request.param
 
-        def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
+        def test_backend(backend[: str]): ...
 
         ---------------------------------------------
         info[inlay-hint-location]: Inlay Hint Target
@@ -18122,55 +18122,28 @@ def each(fn: (int) -> None) -> None:
           |                       ^^^^^^^^^^^^^^
 
         info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/typing.byi:LL:1
+          --> stdlib/builtins.byi:LL:7
            |
-        LL | Literal: _SpecialForm
-           | ^^^^^^^
+        LL | class str(Sequence[str]):
+           |       ^^^
         info: Source
           --> main2.py:LL:28
            |
-        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
-           |                            ^^^^^^^
-
-        info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/builtins.byi:LL:7
-           |
-        LL | class str(Sequence[str]):
-           |       ^^^
-        info: Source
-          --> main2.py:LL:36
-           |
-        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
-           |                                    ^^^^^^^^
-
-        info[inlay-hint-location]: Inlay Hint Target
-          --> stdlib/builtins.byi:LL:7
-           |
-        LL | class str(Sequence[str]):
-           |       ^^^
-        info: Source
-          --> main2.py:LL:46
-           |
-        LL | def test_backend(backend[: Literal["sqlite", "postgres"]]): ...
-           |                                              ^^^^^^^^^^
+        LL | def test_backend(backend[: str]): ...
+           |                            ^^^
 
         ---------------------------------------------
         info[inlay-hint-edit]: Inlay hint edits
         --> test_example.py:1:1
-           |
-        1  |
-        2  + from typing import Literal
-        3  +
-        4  | import pytest
-        5  |
-        6  | @pytest.fixture(params=["sqlite", "postgres"])
-           - def backend(request):
-        7  + def backend(request: pytest.FixtureRequest):
-        8  |     return request.param
-        9  |
-           - def test_backend(backend): ...
-        10 + def test_backend(backend: Literal["sqlite", "postgres"]): ...
-           |
+          |
+        4 | @pytest.fixture(params=["sqlite", "postgres"])
+          - def backend(request):
+        5 + def backend(request: pytest.FixtureRequest):
+        6 |     return request.param
+        7 |
+          - def test_backend(backend): ...
+        8 + def test_backend(backend: str): ...
+          |
         "#);
     }
 
