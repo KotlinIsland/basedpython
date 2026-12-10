@@ -23,10 +23,10 @@ use smallvec::SmallVec;
 use super::{
     AdminMiss, AdminOption, FieldResolution, LocalField, LocalFieldsOption, LookupField,
     SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers, admin_registered_models,
-    drf_view_model, field_ref, has_base_named, is_checked_model_admin, is_meta_fields_entry_valid,
-    is_model, is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
-    metaclass_has_base_named, model_class, own_binding, queryset_or_manager_model,
-    resolve_local_field, walk_lookup,
+    drf_view_model, field_ref, has_base_named, instance_static_class, is_checked_model_admin,
+    is_meta_fields_entry_valid, is_model, is_registered_model, member_definer_module,
+    meta_fields_declarer, meta_model, metaclass_has_base_named, model_class, own_binding,
+    property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
 use super::{
     MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget, added_names,
@@ -89,6 +89,17 @@ pub(in crate::types) enum FieldSite {
     QuerysetPrefetchRelated,
     /// a field `bulk_update()` sets
     QuerysetBulkUpdate,
+    /// a key of the `defaults` or `create_defaults` `get_or_create()` and `update_or_create()`
+    /// create a row with
+    QuerysetDefaults,
+    /// a field of the `update_fields` `bulk_create()` updates a conflicting row on
+    QuerysetConflictUpdate,
+    /// a field of the `unique_fields` `bulk_create()` tells a conflict by
+    QuerysetConflictUnique,
+    /// the `field_name` `in_bulk()` keys the rows by
+    QuerysetInBulk,
+    /// the field `dates()` or `datetimes()` truncates
+    QuerysetDates,
     /// the name of an `F()` given to a queryset method
     Expression,
 }
@@ -122,6 +133,11 @@ impl FieldSite {
             Self::QuerysetSelectRelated => "a relation the query joins",
             Self::QuerysetPrefetchRelated => "a relation the query prefetches",
             Self::QuerysetBulkUpdate => "a field the update sets",
+            Self::QuerysetDefaults => "a field the row is created with",
+            Self::QuerysetConflictUpdate => "a field a conflicting row is updated on",
+            Self::QuerysetConflictUnique => "a field a conflict is told by",
+            Self::QuerysetInBulk => "the field the rows are keyed by",
+            Self::QuerysetDates => "the field the dates are read from",
             Self::Expression => "a field the expression reads",
         }
     }
@@ -187,6 +203,14 @@ pub(in crate::types) enum FieldReading<'db> {
     PrefetchRelated,
     /// a name `bulk_update()` reads with `Options.get_field`, which must be a concrete field
     ConcreteField,
+    /// a name `Options.get_field` reads, `pk` aside, as `in_bulk()` reads its `field_name`
+    GetField,
+    /// a key `_extract_model_params` reads for a row `get_or_create()` creates: a name
+    /// `Options.get_field` knows, or a property with a setter
+    ModelParam,
+    /// the field `dates()` or `datetimes()` reads as an `F()` and truncates, which must be a
+    /// date field, or for `datetimes()` a datetime field
+    DateField { datetime: bool },
 }
 
 /// a string literal that names fields of a model, with what reads it
@@ -240,6 +264,12 @@ pub(in crate::types) enum FieldFailure {
     NotConcrete { model: Box<str>, segment: Box<str> },
     /// `name` of `model` is a field that isn't editable, which a model form can't name
     NotEditable { model: Box<str>, name: Box<str> },
+    /// `name` of `model` is no field of the `kind` the code reading it truncates
+    NotDate {
+        model: Box<str>,
+        name: Box<str>,
+        kind: &'static str,
+    },
 }
 
 impl<'db> FieldString<'db> {
@@ -425,6 +455,34 @@ impl<'db> FieldString<'db> {
                 };
                 read
             }
+            FieldReading::GetField => {
+                let names = lookup_names(db, env, model, value);
+                let failure = (names == SegmentNames::Unknown)
+                    .then(|| FieldFailure::unknown(db, model, value));
+                FieldPath::single(model, names, 0..value.len(), failure)
+            }
+            FieldReading::ModelParam => {
+                let mut names = lookup_names(db, env, model, value);
+                let mut failure = None;
+                if names == SegmentNames::Unknown {
+                    if property_constructor_parameters(db, env, model)
+                        .iter()
+                        .any(|(name, _)| name == value)
+                    {
+                        names = SegmentNames::Attribute(Name::new(value));
+                    } else {
+                        failure = Some(FieldFailure::unknown(db, model, value));
+                    }
+                }
+                FieldPath::single(model, names, 0..value.len(), failure)
+            }
+            FieldReading::DateField { datetime } => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                if read.failure.is_none() {
+                    read.failure = date_field_failure(db, env, &read, value, datetime);
+                }
+                read
+            }
             FieldReading::FilterPath { declared } => {
                 let mut read = filter_path(db, env, model, value);
                 // django-filter lets a list name a filter the filterset declares in place of a
@@ -498,9 +556,22 @@ impl<'db> FieldString<'db> {
             FieldFailure::NoAttribute { model, segment } => {
                 format!("Model `{model}` has no attribute `{segment}` (in `{owner}`)")
             }
-            FieldFailure::NotConcrete { model, segment } => format!(
-                "`{segment}` of model `{model}` is not a concrete field, which `{owner}` can't set"
-            ),
+            FieldFailure::NotConcrete { model, segment } => {
+                let refusal = if self.site == FieldSite::QuerysetConflictUnique {
+                    "can't name"
+                } else {
+                    "can't set"
+                };
+                format!(
+                    "`{segment}` of model `{model}` is not a concrete field, which `{owner}` \
+                     {refusal}"
+                )
+            }
+            FieldFailure::NotDate { model, name, kind } => {
+                format!(
+                    "`{name}` of model `{model}` is not a {kind} field, which `{owner}` truncates"
+                )
+            }
             FieldFailure::NotEditable { model, name } => format!(
                 "`{name}` of model `{model}` is not an editable field, which a model form can't \
                  name (in `{owner}`)"
@@ -629,6 +700,40 @@ fn lookup_path<'db>(
             .collect(),
         failure,
     }
+}
+
+/// why `dates()` or `datetimes()` refuses the field `path` reaches, `read` against a model:
+/// `TruncBase` refuses a field that is no `DateField` or `TimeField` with a `TypeError`, and one it
+/// can't truncate to its output, a `DateField` for `dates()` and a `DateTimeField` for
+/// `datetimes()`, with a `ValueError`. a path ending in a transform, or at a name whose field class
+/// can't be read, is left alone
+fn date_field_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    read: &FieldPath<'db>,
+    path: &str,
+    datetime: bool,
+) -> Option<FieldFailure> {
+    let (_, last) = read.segments.last()?;
+    if last.index + 1 != path.split("__").count() {
+        return None;
+    }
+    let SegmentNames::Field(name) = &last.names else {
+        return None;
+    };
+    let field = field_ref(db, env, last.model, name)?;
+    let class = instance_static_class(db, env, field.declared_type?)?;
+    let derives = |class_name| has_base_named(db, class, "django.db.models.fields", class_name);
+    let (kind, refused) = if datetime {
+        ("datetime", !derives("DateTimeField"))
+    } else {
+        ("date", !derives("DateField"))
+    };
+    refused.then(|| FieldFailure::NotDate {
+        model: last.model.name(db).as_str().into(),
+        name: path.rsplit("__").next().unwrap_or(path).into(),
+        kind,
+    })
 }
 
 /// what the single name `name` names on `model`, read as the first segment of a lookup
@@ -1280,6 +1385,33 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 })
                 .collect();
             found.extend(strings(FieldSite::QuerysetLookup, FieldReading::Lookup).of(&literals));
+            // `_extract_model_params` reads the keys of the values a row is created with
+            let defaults: &[(&str, usize)] = match method_name.as_str() {
+                "get_or_create" | "aget_or_create" => &[("defaults", 0)],
+                "update_or_create" | "aupdate_or_create" => {
+                    &[("defaults", 0), ("create_defaults", 1)]
+                }
+                _ => &[],
+            };
+            for (keyword, position) in defaults {
+                let Some(ast::Expr::Dict(dict)) =
+                    call.arguments.find_argument_value(keyword, *position)
+                else {
+                    continue;
+                };
+                let literals: Vec<&ast::ExprStringLiteral> = dict
+                    .items
+                    .iter()
+                    .filter_map(|item| item.key.as_ref()?.as_string_literal_expr())
+                    .collect();
+                found.extend(
+                    Strings {
+                        owner: keyword,
+                        ..strings(FieldSite::QuerysetDefaults, FieldReading::ModelParam)
+                    }
+                    .of(&literals),
+                );
+            }
         }
         QuerysetMethodKind::SelectRelated => {
             let literals: Vec<&ast::ExprStringLiteral> = call
@@ -1310,6 +1442,74 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 found.extend(
                     strings(FieldSite::QuerysetBulkUpdate, FieldReading::ConcreteField)
                         .of(&literals),
+                );
+            }
+        }
+        QuerysetMethodKind::BulkCreate => {
+            // `bulk_create()` hands back no rows before it reads the names
+            let empty = match call.arguments.find_argument_value("objs", 0) {
+                Some(ast::Expr::List(list)) => list.elts.is_empty(),
+                Some(ast::Expr::Tuple(tuple)) => tuple.elts.is_empty(),
+                _ => false,
+            };
+            let sites = [
+                ("update_fields", 4, FieldSite::QuerysetConflictUpdate),
+                ("unique_fields", 5, FieldSite::QuerysetConflictUnique),
+            ];
+            for (keyword, position, site) in sites {
+                let Some(fields) = call
+                    .arguments
+                    .find_argument_value(keyword, position)
+                    .filter(|_| !empty)
+                else {
+                    continue;
+                };
+                let literals: Vec<&ast::ExprStringLiteral> = list_or_tuple_elements(fields)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(ast::Expr::as_string_literal_expr)
+                    // `unique_fields` names the primary key `pk` too, which django replaces with
+                    // the key's own name
+                    .filter(|literal| {
+                        site != FieldSite::QuerysetConflictUnique || literal.value.to_str() != "pk"
+                    })
+                    .collect();
+                found.extend(
+                    Strings {
+                        owner: keyword,
+                        ..strings(site, FieldReading::ConcreteField)
+                    }
+                    .of(&literals),
+                );
+            }
+        }
+        QuerysetMethodKind::InBulk => {
+            if let Some(ast::Expr::StringLiteral(literal)) = call
+                .arguments
+                .find_keyword("field_name")
+                .map(|keyword| &keyword.value)
+            {
+                found.extend(
+                    Strings {
+                        owner: "field_name",
+                        ..strings(FieldSite::QuerysetInBulk, FieldReading::GetField)
+                    }
+                    .of(&[literal]),
+                );
+            }
+        }
+        QuerysetMethodKind::Dates => {
+            if let Some(ast::Expr::StringLiteral(literal)) =
+                call.arguments.find_argument_value("field_name", 0)
+                && !is_added(literal.value.to_str())
+            {
+                let datetime = method_name.as_str() == "datetimes";
+                found.extend(
+                    strings(
+                        FieldSite::QuerysetDates,
+                        FieldReading::DateField { datetime },
+                    )
+                    .of(&[literal]),
                 );
             }
         }

@@ -7557,6 +7557,12 @@ pub(in crate::types) enum QuerysetMethodKind {
     PrefetchRelated,
     /// `**kwargs` name the expressions `annotate()` and `alias()` add
     Annotate,
+    /// `update_fields` and `unique_fields` name the fields `bulk_create()` resolves a conflict on
+    BulkCreate,
+    /// `field_name` names the field `in_bulk()` keys the rows by
+    InBulk,
+    /// the first argument names the field `dates()` and `datetimes()` truncate
+    Dates,
 }
 
 fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
@@ -7571,6 +7577,9 @@ fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
         "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
         "annotate" | "alias" => Some(QuerysetMethodKind::Annotate),
+        "bulk_create" | "abulk_create" => Some(QuerysetMethodKind::BulkCreate),
+        "in_bulk" | "ain_bulk" => Some(QuerysetMethodKind::InBulk),
+        "dates" | "datetimes" => Some(QuerysetMethodKind::Dates),
         _ => None,
     }
 }
@@ -7974,11 +7983,15 @@ pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str)
             _ => AddedNamesRead::All,
         },
         QuerysetMethodKind::SelectRelated => AddedNamesRead::Relations,
+        // `dates()` and `datetimes()` read their field as an `F()`, which resolves an annotation
+        QuerysetMethodKind::Dates => AddedNamesRead::All,
         QuerysetMethodKind::Create
         | QuerysetMethodKind::Update
         | QuerysetMethodKind::BulkUpdate
         | QuerysetMethodKind::PrefetchRelated
-        | QuerysetMethodKind::Annotate => AddedNamesRead::None,
+        | QuerysetMethodKind::Annotate
+        | QuerysetMethodKind::BulkCreate
+        | QuerysetMethodKind::InBulk => AddedNamesRead::None,
     }
 }
 

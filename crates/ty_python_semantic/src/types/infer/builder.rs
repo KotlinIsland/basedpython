@@ -13569,7 +13569,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             django::QuerysetMethodKind::FieldNames
             | django::QuerysetMethodKind::SelectRelated
             | django::QuerysetMethodKind::PrefetchRelated
-            | django::QuerysetMethodKind::BulkUpdate => {}
+            | django::QuerysetMethodKind::BulkUpdate
+            | django::QuerysetMethodKind::BulkCreate
+            | django::QuerysetMethodKind::InBulk
+            | django::QuerysetMethodKind::Dates => {}
             django::QuerysetMethodKind::Update => {
                 for keyword in &call_expression.arguments.keywords {
                     let Some(arg) = &keyword.arg else {

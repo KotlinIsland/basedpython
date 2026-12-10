@@ -949,6 +949,65 @@ class Novel(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_names_get_or_create_bulk_create_in_bulk_and_dates_take() {
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shop.models import Novel
+
+def q(novels: list[Novel]):
+    Novel.objects.get_or_create(title="x", defaults={"published": None})
+    Novel.objects.bulk_create(novels, update_conflicts=True, update_fields=["published"])
+    Novel.objects.in_bulk([], field_name="published")
+    Novel.objects.dates("published", "year")
+"#,
+        );
+        builder
+            .source(
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Novel(models.Model):
+    title = models.CharField(max_length=100)
+    publi<CURSOR>shed = models.DateField()
+"#,
+            )
+            .site_packages(
+                "django/db/models/manager.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def get_or_create(self, defaults: Any = None, **kwargs: Any) -> tuple[_M, bool]: ...\n\
+             \x20   def bulk_create(self, objs: Any, batch_size: Any = None, ignore_conflicts: bool = False, update_conflicts: bool = False, update_fields: Any = None, unique_fields: Any = None) -> list[_M]: ...\n\
+             \x20   def in_bulk(self, id_list: Any = None, *, field_name: str = \"pk\") -> dict[Any, _M]: ...\n\
+             \x20   def dates(self, field_name: str, kind: str, order: str = \"ASC\") -> QuerySet[_M, Any]: ...",
+            );
+        let test = builder.build();
+
+        assert_snapshot!(test.rename("issued"), @r#"
+        info[rename]: Rename symbol (found 5 locations)
+         --> src/shop/models.py:6:5
+          |
+        6 |     published = models.DateField()
+          |     ^^^^^^^^^
+          |
+         ::: src/blog/queries.by:5:55
+          |
+        5 |     Novel.objects.get_or_create(title="x", defaults={"published": None})
+          |                                                       ---------
+        6 |     Novel.objects.bulk_create(novels, update_conflicts=True, update_fields=["published"])
+          |                                                                              ---------
+        7 |     Novel.objects.in_bulk([], field_name="published")
+          |                                           ---------
+        8 |     Novel.objects.dates("published", "year")
+          |                          ---------
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
         // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
         // only with it

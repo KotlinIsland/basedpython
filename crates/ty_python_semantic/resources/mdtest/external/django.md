@@ -3186,6 +3186,90 @@ book.save(update_fields=["titel"])
 book.refresh_from_db(fields=["titel"])
 ```
 
+## Field names given to `bulk_create()`, `in_bulk()` and `dates()`
+
+`bulk_create()` reads its `update_fields` and `unique_fields` with `Options.get_field` once it has
+rows to create, and raises for one that isn't concrete. `in_bulk()` reads its `field_name` the same
+way, and `dates()` and `datetimes()` read their field as an `F()` does, through relations, and
+refuse one they can't truncate: `dates()` takes a date or datetime field, `datetimes()` a datetime
+field.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+    born = models.DateTimeField()
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    published = models.DateField()
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    readers = models.ManyToManyField(Author, related_name="read")
+```
+
+`bulk.py`:
+
+```py
+from main import Book
+
+def _(books: list[Book]):
+    Book.objects.bulk_create(books, update_conflicts=True, update_fields=["title"], unique_fields=["pk"])  # ok
+    Book.objects.bulk_create([], update_conflicts=True, update_fields=["titel"])  # ok
+
+    # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `update_fields`)"
+    Book.objects.bulk_create(books, update_conflicts=True, update_fields=["titel"], unique_fields=["pk"])
+
+    # error: [invalid-field-lookup] "`readers` of model `Book` is not a concrete field, which `unique_fields` can't name"
+    Book.objects.bulk_create(books, update_conflicts=True, update_fields=["title"], unique_fields=["readers"])
+```
+
+`in_bulk.py`:
+
+```py
+from main import Book
+
+Book.objects.in_bulk([1], field_name="pk")  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `field_name`)"
+Book.objects.in_bulk(["x"], field_name="titel")
+```
+
+`dates.py`:
+
+```py
+from main import Book
+
+Book.objects.dates("published", "year")  # ok
+Book.objects.dates("author__born", "month")  # ok
+Book.objects.datetimes("author__born", "hour")  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `publishd` (in `dates`)"
+Book.objects.dates("publishd", "year")
+
+# error: [invalid-field-lookup] "`title` of model `Book` is not a date field, which `dates` truncates"
+Book.objects.dates("title", "year")
+
+# error: [invalid-field-lookup] "`published` of model `Book` is not a datetime field, which `datetimes` truncates"
+Book.objects.datetimes("published", "day")
+```
+
 ## Relation paths of `select_related` and `prefetch_related`
 
 `select_related()` follows forward foreign keys and one-to-one fields and the one-to-one relations
@@ -3721,7 +3805,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
 `settings.py`:
 
 ```py
-INSTALLED_APPS = ["mdtest_snippet"]
+INSTALLED_APPS = ["mdtest_snippet", "defaults"]
 ```
 
 ```py
@@ -3745,6 +3829,41 @@ Author.objects.get_or_create(nam="x", defaults={"age": 3})
 # and `defaults` is not a keyword of the plain lookup methods
 # error: [invalid-field-lookup] "Model `Author` has no field `defaults`"
 Author.objects.filter(defaults={"age": 3})
+```
+
+A row these methods create is made of the lookup keys and the values, whose keys django reads with
+`Options.get_field`, or as a property with a setter. It raises a `FieldError` for any other, a `__`
+path among them:
+
+`defaults.py`:
+
+```py
+from django.db import models
+
+from mdtest_snippet import Author
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+    @property
+    def heading(self) -> str:
+        return self.title
+
+    @heading.setter
+    def heading(self, value: str) -> None:
+        self.title = value
+
+Book.objects.get_or_create(title="x", defaults={"author_id": 1, "pk": 7, "heading": "y"})  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `defaults`)"
+Book.objects.get_or_create(author_id=1, defaults={"titel": "x"})
+
+# error: [invalid-field-lookup] "Model `Book` has no field `author__name` (in `defaults`)"
+Book.objects.get_or_create(title="x", defaults={"author__name": "y"})
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `create_defaults`)"
+Book.objects.update_or_create(author_id=1, create_defaults={"titel": "x"})
 ```
 
 ## Reverse relations in lookups
