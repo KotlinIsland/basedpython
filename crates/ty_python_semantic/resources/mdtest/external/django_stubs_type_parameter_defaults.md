@@ -180,3 +180,54 @@ Track.entries.filter(titel="t")
 # error: [invalid-field-lookup]
 Track.via.filter(titel="t")
 ```
+
+## The `objects` manager
+
+These stubs type the `objects` manager django gives a model with no manager of its own through a
+`__getattr__` on `ModelBase`, which django's `ModelBase` doesn't have. A model reads `objects` where
+django gives it to the model or a model it inherits from, and any other name it lacks is missing:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Restaurant(Place):
+    seats = models.IntegerField()
+
+class Track(models.Model):
+    title = models.CharField(max_length=100)
+
+    tracks = models.Manager()
+
+class Stamped(models.Model):
+    class Meta:
+        abstract = True
+
+reveal_type(Place.objects)  # revealed: Manager[Place, QuerySet[Place, Place]]
+reveal_type(Restaurant.objects)  # revealed: Manager[Restaurant, QuerySet[Restaurant, Restaurant]]
+
+# error: [missing-attribute] "Class `Track` has no attribute `objects`"
+Track.objects
+# error: [missing-attribute] "Class `Stamped` has no attribute `objects`"
+Stamped.objects
+# error: [missing-attribute] "Class `Place` has no attribute `Meta`"
+Place.Meta
+# error: [missing-attribute] "Class `Place` has no attribute `title`"
+Place.title
+```

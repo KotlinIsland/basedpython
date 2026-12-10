@@ -10399,6 +10399,13 @@ impl<'db> Type<'db> {
                     .member_lookup_with_policy_and_receiver(db, env, name, policy, None);
             }
 
+            // basedpython: a `__getattr__` the stubs declare where django has none
+            if dedicated::django::model_base_stub_getattr_answers(db, env, self, name)
+                == Some(false)
+            {
+                return Place::Undefined.into();
+            }
+
             let name_type = Type::string_literal(db, name);
             match self.try_call_dunder(
                 db,

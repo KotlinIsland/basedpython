@@ -10199,6 +10199,50 @@ pub(in crate::types) fn manager_read_through_model<'db>(
     ))
 }
 
+/// whether the `__getattr__` the class object `ty` falls back to for `name` may answer it, where
+/// that is the one django-stubs from 6.1 declare on `ModelBase`: `None` for any other
+///
+/// django's `ModelBase` has no `__getattr__`. the stubs declare one taking only `"objects"`, to
+/// type the manager django adds to a model with none of its own, so it answers `objects` only
+/// where django may have added it to the model or a model it inherits from, and no other name
+pub(in crate::types) fn model_base_stub_getattr_answers<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    name: &str,
+) -> Option<bool> {
+    let class = match ty {
+        Type::ClassLiteral(class) => class,
+        Type::GenericAlias(alias) => alias.origin(db),
+        Type::SubclassOf(subclass_of) => subclass_of
+            .subclass_of()
+            .into_class(db, env)?
+            .class_literal(db),
+        _ => return None,
+    };
+    let declarer = first_declarer(db, class_object(db, class.metaclass(db))?, "__getattr__")?;
+    if !is_class_named(db, declarer, "django.db.models.base", "ModelBase") {
+        return None;
+    }
+    if name != "objects" {
+        return Some(false);
+    }
+    let Some(model) = class.as_static() else {
+        return Some(true);
+    };
+    // the manager django gives a model is read through every model inheriting it
+    let gives = std::iter::once(Some(model))
+        .chain(mro_after(db, model))
+        .map(|class| {
+            let class = class?;
+            if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+                return Some(false);
+            }
+            adds_default_manager(db, known(db, env, class)?.twin)
+        });
+    Some(any_holds(gives) != Some(false))
+}
+
 /// whether django's `ModelBase` takes `class`'s class-body binding of a manager, to a `value_ty`
 /// value, out of the namespace and hands it to the manager's `contribute_to_class`, which sets
 /// the class attribute to a `ManagerDescriptor` giving the manager itself back on the class
