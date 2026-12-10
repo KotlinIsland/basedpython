@@ -2113,6 +2113,13 @@ def tagged_union_rebound_by_comparator(value: A | B | str):
         else:
             reveal_type(value)  # revealed: Literal["a"]
 
+def rebound_by_comparator(x: Literal[1, 2, 3]):
+    # the comparison reads the parameter, and the branch sees the binding of `1`
+    if x != (x := 1):
+        reveal_type(x)  # revealed: Literal[1]
+    else:
+        reveal_type(x)  # revealed: Literal[1]
+
 def tagged_union_with_unrelated_assignment(value: A | B):
     if value.tag == (tag := "a"):
         reveal_type(value)  # revealed: A

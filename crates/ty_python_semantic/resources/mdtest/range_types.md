@@ -1594,6 +1594,32 @@ def f(a: Any, c: bool):
         reveal_type(x)  # revealed: Any
 ```
 
+### A comparison that rebinds its operand
+
+An ordering comparison constrains the value it read, so a later binding in the same comparison is
+not narrowed by it:
+
+```py
+def f(x: int):
+    if x < (x := 100):
+        reveal_type(x)  # revealed: Literal[100]
+    else:
+        reveal_type(x)  # revealed: Literal[100]
+```
+
+Nor does a comparison narrow a binding a later operand of `and` makes. Below, `x > 3` says nothing
+about the `x` the walrus binds, which is below 0 at runtime when `f(5)` runs the body:
+
+```py
+def f(x: int):
+    if x > 3 and (x := x - 10) < 0:
+        reveal_type(x)  # revealed: int & ~LiteralRange[0, None]
+
+def g(x: int):
+    if (y := x) > 5 and (y := 0) == 0:
+        reveal_type(y)  # revealed: Literal[0]
+```
+
 ### Equality
 
 `==` and `!=` against an int literal narrow a range:

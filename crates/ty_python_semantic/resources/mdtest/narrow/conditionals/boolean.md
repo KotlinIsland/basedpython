@@ -235,3 +235,18 @@ if x := f():
 else:
     reveal_type(x)  # revealed: Literal[False]
 ```
+
+## An operand that rebinds a narrowed place
+
+A walrus in a later operand of `and` or `or` rebinds its target after the earlier operands narrowed
+it, so what they said about the old value does not narrow the new one:
+
+```py
+def f(x: int | str):
+    if isinstance(x, str) and (x := 0) == 0:
+        reveal_type(x)  # revealed: Literal[0]
+
+def g(x: int | str):
+    if not isinstance(x, str) or (x := "a"):
+        reveal_type(x)  # revealed: int | Literal["a"]
+```

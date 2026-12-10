@@ -5288,7 +5288,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     .narrows_negatively()
                     .then_some(rhs_ty)
                 };
-                if let Some(constraint_ty) = constraint {
+                if let Some(constraint_ty) = constraint
+                    && !rebound_after(left)
+                {
                     let place = self.expect_place(&narrowable);
                     let constraint = NarrowingConstraint::intersection(
                         constraint_ty.negate_if(self.db, &env, !positive),
@@ -5312,6 +5314,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             // - `if x in y`
             // - `if x not in y`
             if narrowable_ast(left)
+                && !rebound_after(left)
                 && let Some(narrowable) = PlaceExpr::try_from_expr(left)
                 && let Some(constraint) = self.evaluate_expr_compare_constraint(
                     lhs_ty,
@@ -5340,6 +5343,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             // ordering comparison narrows it by the reflected operator: `3 < y` is `y > 3`
             if !matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn)
                 && narrowable_ast(right)
+                && !rebound_after(right)
                 && let Some(narrowable) = PlaceExpr::try_from_expr(right)
                 && let Some(constraint) = self.evaluate_expr_compare_constraint(
                     rhs_ty,
@@ -6030,19 +6034,55 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         let inference =
             infer_expression_types_in(db, &self.env, expression, TypeContext::default());
         let env = self.env.clone();
+        // the places a walrus in each operand rebinds. a constraint an operand puts on a place
+        // describes its value as that operand saw it, so a later operand that rebinds the place
+        // leaves the constraint describing a binding that is gone: in
+        // `x > 3 and (x := x - 10) < 0`, the body sees the `x` the walrus bound, which `x > 3`
+        // says nothing about
+        let rebound: Vec<Vec<ScopedPlaceId>> = expr_bool_op
+            .values
+            .iter()
+            .map(|value| {
+                let mut targets = Vec::new();
+                any_over_expr(value, |part| {
+                    if let ast::Expr::Named(named) = part
+                        && let Some(target) = PlaceExpr::try_from_expr(&named.target)
+                        && let Some(place) = self.places().place_id(&target)
+                    {
+                        targets.push(place);
+                    }
+                    false
+                });
+                targets
+            })
+            .collect();
         let sub_constraints = expr_bool_op
             .values
             .iter()
+            .enumerate()
             // filter our arms with statically known truthiness
-            .filter(|expr| {
+            .filter(|(_, expr)| {
                 inference.expression_type(*expr).bool(db, &env)
                     != match expr_bool_op.op {
                         BoolOp::And => Truthiness::AlwaysTrue,
                         BoolOp::Or => Truthiness::AlwaysFalse,
                     }
             })
-            .map(|sub_expr| {
-                self.evaluate_expression_node_predicate(sub_expr, expression, is_positive)
+            .map(|(index, sub_expr)| {
+                let mut constraints =
+                    self.evaluate_expression_node_predicate(sub_expr, expression, is_positive);
+                if let Some(constraints) = constraints.as_mut() {
+                    let places = self.places();
+                    for target in rebound[index + 1..].iter().flatten() {
+                        constraints.retain(|place, _| {
+                            place != target
+                                && !places
+                                    .parents(places.place(*place))
+                                    .any(|parent| parent == *target)
+                        });
+                    }
+                }
+                constraints
             })
             .collect::<Vec<_>>();
         match (expr_bool_op.op, is_positive) {
