@@ -3,7 +3,8 @@
 From 6.1.3, `django-stubs` declares the types a field class sets and gets as defaults of its type
 parameters, and gives what `null=True` and a `to=` model make by constructor overloads whose `self`
 is annotated with the field they make. A field then reads as the stubs' own constructor makes it.
-Stubs that leave the field's types to their mypy plugin are covered in `django.md`.
+Stubs that leave the field's types to their mypy plugin are covered in
+`django_stubs_plugin_types.md`.
 
 ```toml
 [environment]

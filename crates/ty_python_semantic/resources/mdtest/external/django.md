@@ -14,7 +14,7 @@ python-version = "3.13"
 python-platform = "linux"
 
 [project]
-dependencies = ["django==6.0.7", "django-stubs==6.0.7"]
+dependencies = ["django==6.1.4", "django-stubs==6.1.3"]
 ```
 
 ## Basic model
@@ -102,7 +102,7 @@ from django.db import models
 class Author(models.Model):
     name = models.CharField(max_length=100)
 
-reveal_type(Author.objects)  # revealed: Manager[Author]
+reveal_type(Author.objects)  # revealed: Manager[Author, QuerySet[Author, Author]]
 reveal_type(Author.objects.get(pk=1))  # revealed: Author
 reveal_type(Author.objects.filter(name="x"))  # revealed: QuerySet[Author, Author]
 reveal_type(Author.objects.first())  # revealed: Author | None
@@ -117,7 +117,7 @@ reveal_type(Author.MultipleObjectsReturned)  # revealed: type[MultipleObjectsRet
 
 `as_manager()` and `from_queryset()` make the manager class django makes at runtime, with the
 queryset's methods, and every method that reaches the queryset returns the queryset class. A model's
-own manager is not checked against the `objects` manager the stubs declare on `Model`.
+own manager is not checked against the `objects` manager the stubs give a model.
 
 `manage.py`:
 
@@ -151,7 +151,7 @@ class Item(models.Model):
     via_from_queryset = models.Manager.from_queryset(ItemQuerySet)()
     subclassed = ItemManager()
 
-reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet[Item]
+reveal_type(Item.objects)  # revealed: ManagerFromItemQuerySet[Item, ItemQuerySet]
 reveal_type(Item.objects.cheap())  # revealed: ItemQuerySet
 reveal_type(Item.objects.filter(price=1).cheap())  # revealed: ItemQuerySet
 reveal_type(Item.objects.get(pk=1))  # revealed: Item
@@ -159,7 +159,7 @@ reveal_type(Item.via_from_queryset.cheap())  # revealed: ItemQuerySet
 reveal_type(Item.subclassed.priced(1).cheap())  # revealed: ItemQuerySet
 
 # django marks `QuerySet.delete` `queryset_only = True`
-# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet[Item]` has no attribute `delete`"
+# error: [missing-attribute] "Object of type `ManagerFromItemQuerySet[Item, ItemQuerySet]` has no attribute `delete`"
 Item.objects.delete()
 
 # error: [invalid-field-lookup] "Model `Item` has no field `nme`"
@@ -206,10 +206,10 @@ class Shelf(models.Model):
 class WideShelf(Shelf):
     pass
 
-reveal_type(Shelf.stock)  # revealed: Manager[Shelf]
+reveal_type(Shelf.stock)  # revealed: Manager[Shelf, QuerySet[Shelf, Shelf]]
 reveal_type(Shelf.stock.filter(width=1))  # revealed: QuerySet[Shelf, Shelf]
 reveal_type(Shelf.custom.get(pk=1))  # revealed: Shelf
-reveal_type(WideShelf.stock)  # revealed: Manager[WideShelf]
+reveal_type(WideShelf.stock)  # revealed: Manager[WideShelf, QuerySet[WideShelf, WideShelf]]
 
 # error: [invalid-field-lookup] "Model `Shelf` has no field `nme`"
 Shelf.stock.filter(nme=1)
@@ -293,11 +293,11 @@ class Post(models.Model):
     via_from_queryset = models.Manager.from_queryset(PublishedQuerySet)()
     published_posts = PublishedManager()
 
-reveal_type(Post.objects)  # revealed: ManagerFromPublishedQuerySet[Post]
+reveal_type(Post.objects)  # revealed: ManagerFromPublishedQuerySet[Post, PublishedQuerySet[Unknown, Unknown]]
 reveal_type(Post.objects.published())  # revealed: PublishedQuerySet[Post, Post]
 reveal_type(Post.objects.get(pk=1))  # revealed: Post
 reveal_type(Post.via_from_queryset.model)  # revealed: type[Post]
-reveal_type(Post.published_posts)  # revealed: PublishedManager[Post]
+reveal_type(Post.published_posts)  # revealed: PublishedManager[Post, QuerySet[Post, Post]]
 reveal_type(Post.published_posts.get(pk=1))  # revealed: Post
 
 # error: [invalid-field-lookup] "Model `Post` has no field `stat`"
@@ -614,7 +614,7 @@ def _(edit: EditPost, new: NewPost):
 ```
 
 a `get_form_class()` of the view's own returns whatever form it likes, so the form isn't read, and
-these stubs give it no default:
+the view takes the form type these stubs default to:
 
 `main/own.py`:
 
@@ -624,7 +624,6 @@ from django.views.generic import UpdateView
 from main.models import Post
 from main.views import PostForm
 
-# error: [missing-type-argument]
 class OwnFormClass(UpdateView):
     model = Post
 
@@ -1041,8 +1040,7 @@ def _(detail: PostDetail, titled: TitledPost):
 
 ## Field descriptor reads
 
-Unannotated field assignments get their descriptor specialization pinned at the constructor call
-(from the stubs' own `_pyi_private_set_type` / `_pyi_private_get_type` markers), so instance reads
+An unannotated field assignment reads as the field its constructor call makes, so instance reads
 resolve through the ordinary descriptor protocol:
 
 ```py
@@ -1053,7 +1051,7 @@ class Author(models.Model):
     age = models.IntegerField()
     birthday = models.DateField(null=True)
 
-reveal_type(Author.name)  # revealed: _FieldDescriptor[CharField[str | int | Combinable, str]]
+reveal_type(Author.name)  # revealed: _FieldDescriptor[CharField[str | int, str]]
 
 author = Author.objects.get(pk=1)
 reveal_type(author.name)  # revealed: str
@@ -1061,9 +1059,8 @@ reveal_type(author.age)  # revealed: int
 reveal_type(author.birthday)  # revealed: date | None
 ```
 
-A class that declares only one of the markers has the other `Field` declares, `Any`: a
-`DurationField` and a `BinaryField` declare only their get type, so they read as it, and are
-assigned anything:
+A `DurationField` reads as a `timedelta` and is assigned a string too, and a nullable `BinaryField`
+reads as its bytes or `None`:
 
 ```py
 from django.db import models
@@ -1116,7 +1113,7 @@ def _(book: Book):
 
 ## Foreign keys
 
-The `to=` model is substituted for the dynamic parts of the relation field's marker types:
+A relation field reads as its `to=` model:
 
 ```py
 from django.db import models
@@ -1191,7 +1188,7 @@ reveal_type(item.shelf_id)  # revealed: int
 reveal_type(item.parent_id)  # revealed: int | None
 reveal_type(item.tags)  # revealed: ManyRelatedManager[Tag, Tagging]
 reveal_type(item.tags.all())  # revealed: QuerySet[Tag, Tag]
-reveal_type(Shelf.objects.get(pk=1).items)  # revealed: RelatedManager[Item]
+reveal_type(Shelf.objects.get(pk=1).items)  # revealed: RelatedManager[Item, QuerySet[Item, Item]]
 
 Item.objects.filter(shelf__name="x")  # ok
 
@@ -1264,7 +1261,8 @@ class Stamped(models.Model):
         abstract = True
 
 class Article(models.Model):
-    writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, null=nullable(), related_name="+")  # ok
+    # these stubs deprecate a `null=` that isn't a literal
+    writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, null=nullable(), related_name="+")  # error: [deprecated]
 
 class Note(Stamped):
     # TODO: django checks the copy of `writer` a concrete model inherits, and refuses it here
@@ -1385,8 +1383,9 @@ Placeholder()  # ok
 ## Dynamic field facts degrade gracefully
 
 Without a settings module, the installed apps can't be told, so neither can the model a string `to=`
-other than `"self"` names. Neither can a non-literal `null=` be resolved statically. The field keeps
-its unpinned `Unknown` specialization instead of guessing:
+other than `"self"` names. Neither can a non-literal `null=` be resolved statically, which these
+stubs deprecate. The field keeps the gradual type the stubs' constructor gives it instead of
+guessing:
 
 ```py
 from django.db import models
@@ -1395,7 +1394,7 @@ def flag() -> bool:
     return True
 
 class Author(models.Model):
-    name = models.CharField(max_length=100, null=flag())
+    name = models.CharField(max_length=100, null=flag())  # error: [deprecated]
 
 class Book(models.Model):
     author = models.ForeignKey("Author", on_delete=models.CASCADE)
@@ -1403,7 +1402,7 @@ class Book(models.Model):
 author = Author.objects.get(pk=1)
 book = Book.objects.get(pk=1)
 reveal_type(author.name)  # revealed: Unknown
-reveal_type(book.author)  # revealed: Unknown
+reveal_type(book.author)  # revealed: Any
 ```
 
 ## Primary keys
@@ -1461,8 +1460,7 @@ To save a copy of a model instance, Django lets you clear its automatic primary 
 
 ```py
 def copy_book(book: Book):
-    # TODO: Allow clearing the automatic primary key. See https://github.com/astral-sh/ty/issues/4932
-    book.pk = None  # error: [invalid-assignment]
+    book.pk = None  # ok
     book._state.adding = True
     book.save()
 
@@ -1470,9 +1468,8 @@ def copy_book(book: Book):
     reveal_type(book.id)  # revealed: int
 
 def _(book: Book, key: int | None):
-    # TODO: Allow clearing the key through `id` and assigning an optional integer.
-    book.id = None  # error: [invalid-assignment]
-    book.pk = key  # error: [invalid-assignment]
+    book.id = None  # ok
+    book.pk = key  # ok
 ```
 
 A subclass inherits the primary key behavior of its parent.
@@ -1834,9 +1831,9 @@ def _(author: Author):
 
     reveal_type(author.id)  # revealed: int
 
-    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `Combinable | int | str | None`"
+    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `int | str | None | Combinable`"
     Author.objects.filter(pk=author)
-    # error: [invalid-field-lookup] "Value for `id` has type `Literal[b"3"]`, but `Author` expects `Combinable | int | str | None`"
+    # error: [invalid-field-lookup] "Value for `id` has type `Literal[b"3"]`, but `Author` expects `int | str | None | Combinable`"
     Author.objects.filter(id=b"3")
     Author(id=b"3")  # error: [invalid-argument-type]
     author.id = b"3"  # error: [invalid-assignment]
@@ -1856,7 +1853,7 @@ def _(token: Token):
     Shelf.objects.filter(pk=F("code"))  # ok
     Shelf(pk="a")  # ok
 
-    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Token` expects `str | UUID | None`"
+    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Token` expects `str | UUID | Combinable | None`"
     Token.objects.filter(pk=1)
     Shelf(pk=b"a")  # error: [invalid-argument-type]
 ```
@@ -2044,14 +2041,14 @@ def _(author: Author, book: Book, review: Review):
     Book(author_id="1", editor_id=Value(1))  # ok
     book.author_id = "1"  # ok
     book.editor_id = None  # ok
+    book.author_id = None  # ok
     Review.objects.create(book_id="9780000000000")  # ok
     review.book_id = F("book_id")  # ok
 
-    # error: [invalid-field-lookup] "Value for `author_id` has type `Author`, but `Book` expects `Combinable | int | str`"
+    # error: [invalid-field-lookup] "Value for `author_id` has type `Author`, but `Book` expects `int | str | None | Combinable`"
     Book.objects.create(isbn="9", author_id=author)
     Book(author_id=author)  # error: [invalid-argument-type]
     book.author_id = author  # error: [invalid-assignment]
-    book.author_id = None  # error: [invalid-assignment]
     review.book_id = b"9780000000000"  # error: [invalid-assignment]
 ```
 
@@ -2109,7 +2106,7 @@ class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
     contributors = models.ManyToManyField(Author)
 
-# revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | Combinable | None = ..., id: Combinable | int | str | None = ..., pk: Combinable | int | str | None = ...) -> None
+# revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | None | Combinable = ..., id: int | str | None | Combinable = ..., pk: int | str | None | Combinable = ...) -> None
 reveal_type(Author.__init__)
 
 author = Author(name="x")
@@ -2237,9 +2234,9 @@ class Profile(models.Model):
     author = models.OneToOneField(Author, on_delete=models.CASCADE)
 
 author = Author.objects.get(pk=1)
-reveal_type(author.book_set)  # revealed: RelatedManager[Book]
+reveal_type(author.book_set)  # revealed: RelatedManager[Book, QuerySet[Book, Book]]
 reveal_type(author.book_set.all())  # revealed: QuerySet[Book, Book]
-reveal_type(author.edited)  # revealed: RelatedManager[Book]
+reveal_type(author.edited)  # revealed: RelatedManager[Book, QuerySet[Book, Book]]
 reveal_type(author.profile)  # revealed: Profile
 
 # `related_name="+"` disables the reverse accessor
@@ -2306,8 +2303,8 @@ class Mention(models.Model):
 from library.models import Author
 
 def _(author: Author):
-    reveal_type(author.reviews)  # revealed: RelatedManager[Review]
-    reveal_type(author.mention_set)  # revealed: RelatedManager[Mention]
+    reveal_type(author.reviews)  # revealed: RelatedManager[Review, QuerySet[Review, Review]]
+    reveal_type(author.mention_set)  # revealed: RelatedManager[Mention, QuerySet[Mention, Mention]]
 
     Author.objects.filter(reviews__text="x", mention__id=1)  # no diagnostic
 
@@ -2364,7 +2361,7 @@ class Customer(AbstractUser):
 from accounts.models import Customer
 
 def _(customer: Customer):
-    reveal_type(customer.logentry_set)  # revealed: RelatedManager[LogEntry]
+    reveal_type(customer.logentry_set)  # revealed: RelatedManager[LogEntry, QuerySet[LogEntry, LogEntry]]
 
     # error: [missing-attribute]
     customer.entry_set
@@ -2419,8 +2416,8 @@ class Restaurant(Place):
     seats = models.IntegerField()
 
 author = Author.objects.get(pk=1)
-reveal_type(author.post_set)  # revealed: RelatedManager[Post]
-reveal_type(author.notes)  # revealed: RelatedManager[Note]
+reveal_type(author.post_set)  # revealed: RelatedManager[Post, QuerySet[Post, Post]]
+reveal_type(author.notes)  # revealed: RelatedManager[Note, QuerySet[Note, Note]]
 reveal_type(Place.objects.get(pk=1).restaurant)  # revealed: Restaurant
 
 # error: [missing-attribute]
@@ -2471,11 +2468,11 @@ class Category(models.Model):
     class Meta:
         default_related_name = "subcategories"
 
-reveal_type(Node.objects.get(pk=1).node_set)  # revealed: RelatedManager[Node]
+reveal_type(Node.objects.get(pk=1).node_set)  # revealed: RelatedManager[Node, QuerySet[Node, Node]]
 
 branch = Branch.objects.get(pk=1)
-reveal_type(branch.children)  # revealed: RelatedManager[Branch]
-reveal_type(branch.grafts)  # revealed: RelatedManager[Branch]
+reveal_type(branch.children)  # revealed: RelatedManager[Branch, QuerySet[Branch, Branch]]
+reveal_type(branch.grafts)  # revealed: RelatedManager[Branch, QuerySet[Branch, Branch]]
 
 # error: [missing-attribute]
 branch.branch_set
@@ -2483,7 +2480,7 @@ branch.branch_set
 reveal_type(Twin.objects.get(pk=1).twin)  # revealed: Twin
 
 category = Category.objects.get(pk=1)
-reveal_type(category.subcategories)  # revealed: RelatedManager[Category]
+reveal_type(category.subcategories)  # revealed: RelatedManager[Category, QuerySet[Category, Category]]
 
 # error: [missing-attribute]
 category.category_set
@@ -2520,7 +2517,7 @@ class Contact(models.Model):
 class Peer(models.Model):
     peers = models.ManyToManyField("Peer", symmetrical=True)
 
-reveal_type(Folder.objects.get(pk=1).folder_set)  # revealed: RelatedManager[Folder]
+reveal_type(Folder.objects.get(pk=1).folder_set)  # revealed: RelatedManager[Folder, QuerySet[Folder, Folder]]
 reveal_type(Contact.objects.get(pk=1).contact_set)  # revealed: ManyRelatedManager[Contact, Unknown]
 
 # error: [missing-attribute]
@@ -2546,8 +2543,8 @@ class Moved(models.Model):
 class Unlabelled(models.Model):
     parent = models.ForeignKey("blog.Unlabelled", null=True, on_delete=models.CASCADE, related_name="kids")
 
-reveal_type(Labelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Labelled]
-reveal_type(Unlabelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Unlabelled]
+reveal_type(Labelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Labelled, QuerySet[Labelled, Labelled]]
+reveal_type(Unlabelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Unlabelled, QuerySet[Unlabelled, Unlabelled]]
 
 # `shop.Moved` is another app's model
 # error: [missing-attribute]
@@ -2571,8 +2568,8 @@ class Tag(Tree):
     pass
 
 section = Section.objects.get(pk=1)
-reveal_type(section.section_children)  # revealed: RelatedManager[Section]
-reveal_type(section.section_set)  # revealed: RelatedManager[Section]
+reveal_type(section.section_children)  # revealed: RelatedManager[Section, QuerySet[Section, Section]]
+reveal_type(section.section_set)  # revealed: RelatedManager[Section, QuerySet[Section, Section]]
 
 # error: [missing-attribute]
 section.tag_children
@@ -2625,8 +2622,8 @@ class Pin(models.Model):
         app_label = "news"
 
 author = Author.objects.get(pk=1)
-reveal_type(author.blog_comment_set)  # revealed: RelatedManager[Comment]
-reveal_type(Comment.objects.get(pk=1).blog_replies)  # revealed: RelatedManager[Comment]
+reveal_type(author.blog_comment_set)  # revealed: RelatedManager[Comment, QuerySet[Comment, Comment]]
+reveal_type(Comment.objects.get(pk=1).blog_replies)  # revealed: RelatedManager[Comment, QuerySet[Comment, Comment]]
 
 # error: [missing-attribute]
 author.news_comment_set
@@ -2634,8 +2631,8 @@ author.news_comment_set
 # error: [missing-attribute]
 author.comment_set
 
-reveal_type(author.news_pins)  # revealed: RelatedManager[Pin]
-reveal_type(Pin.objects.get(pk=1).news_children)  # revealed: RelatedManager[Pin]
+reveal_type(author.news_pins)  # revealed: RelatedManager[Pin, QuerySet[Pin, Pin]]
+reveal_type(Pin.objects.get(pk=1).news_children)  # revealed: RelatedManager[Pin, QuerySet[Pin, Pin]]
 
 # error: [missing-attribute]
 author.blog_pins
@@ -2705,9 +2702,9 @@ class Letter(models.Model):
     author = PrefixFK(Author, on_delete=models.CASCADE)
 
 author = Author.objects.get(pk=1)
-reveal_type(author.note_named)  # revealed: RelatedManager[Note]
-reveal_type(author.essays)  # revealed: RelatedManager[Essay]
-reveal_type(author.prefixed)  # revealed: RelatedManager[Letter]
+reveal_type(author.note_named)  # revealed: RelatedManager[Note, QuerySet[Note, Note]]
+reveal_type(author.essays)  # revealed: RelatedManager[Essay, QuerySet[Essay, Essay]]
+reveal_type(author.prefixed)  # revealed: RelatedManager[Letter, QuerySet[Letter, Letter]]
 
 # error: [missing-attribute]
 author.books
@@ -2756,11 +2753,11 @@ class Node(models.Model):
     parent = PassFK("self", null=True, on_delete=models.CASCADE, related_name="children")
 
 author = Author.objects.get(pk=1)
-reveal_type(author.books)  # revealed: RelatedManager[Book]
-reveal_type(author.reviews)  # revealed: RelatedManager[Review]
-reveal_type(author.talk_set)  # revealed: RelatedManager[Talk]
+reveal_type(author.books)  # revealed: RelatedManager[Book, QuerySet[Book, Book]]
+reveal_type(author.reviews)  # revealed: RelatedManager[Review, QuerySet[Review, Review]]
+reveal_type(author.talk_set)  # revealed: RelatedManager[Talk, QuerySet[Talk, Talk]]
 reveal_type(author.bio)  # revealed: Profile
-reveal_type(Node.objects.get(pk=1).children)  # revealed: RelatedManager[Node]
+reveal_type(Node.objects.get(pk=1).children)  # revealed: RelatedManager[Node, QuerySet[Node, Node]]
 
 # error: [invalid-field-lookup] "Model `Author` has no field `book` (in lookup `book__id`)"
 Author.objects.filter(book__id=1)
@@ -3931,7 +3928,8 @@ class Shelf(models.Model):
 OPTIONS: dict[str, Any] = {"related_name": "items"}
 
 class Item(models.Model):
-    shelf = models.ForeignKey(Shelf, models.CASCADE, **OPTIONS)
+    # the options may hold a `null=` that isn't a literal, which these stubs deprecate
+    shelf = models.ForeignKey(Shelf, models.CASCADE, **OPTIONS)  # error: [deprecated]
 
 Shelf.objects.filter(items__id=1)  # no diagnostic
 Shelf.objects.filter(entries__id=1)  # no diagnostic
@@ -4443,7 +4441,7 @@ class Owned(models.Model):
 class Shop(Place, Owned):
     pass
 
-reveal_type(Author.objects.get(pk=1).shop_owned)  # revealed: RelatedManager[Shop]
+reveal_type(Author.objects.get(pk=1).shop_owned)  # revealed: RelatedManager[Shop, QuerySet[Shop, Shop]]
 Author.objects.filter(shop_owned__id=1)  # no diagnostic
 
 # error: [invalid-field-lookup] "Model `Author` has no field `place_owned` (in lookup `place_owned__id`)"
@@ -4580,8 +4578,8 @@ Place.objects.filter(voucher__code="x")  # no diagnostic
 CheapPlace.objects.filter(voucher__code="x")  # no diagnostic
 FancyPlace.objects.filter(voucher__code="x")  # no diagnostic
 
-reveal_type(Place.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher]
-reveal_type(FancyPlace.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher]
+reveal_type(Place.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher, QuerySet[Voucher, Voucher]]
+reveal_type(FancyPlace.objects.get(pk=1).voucher_set)  # revealed: RelatedManager[Voucher, QuerySet[Voucher, Voucher]]
 
 # error: [invalid-field-lookup] "Model `Voucher` has no field `cod` (in lookup `voucher__cod`)"
 Place.objects.filter(voucher__cod="x")
@@ -4664,7 +4662,7 @@ class Entry(models.Model):
     author = models.ForeignObject(Author, on_delete=models.CASCADE, from_fields=["author_ref"], to_fields=["id"])
 
 Author.objects.filter(entry__author_ref=1)  # no diagnostic
-reveal_type(Author.objects.get(pk=1).entry_set)  # revealed: RelatedManager[Entry]
+reveal_type(Author.objects.get(pk=1).entry_set)  # revealed: RelatedManager[Entry, QuerySet[Entry, Entry]]
 
 # error: [invalid-field-lookup] "Model `Entry` has no field `author_rf` (in lookup `entry__author_rf`)"
 Author.objects.filter(entry__author_rf=1)
@@ -4832,7 +4830,7 @@ class Thing(Base):
     team = models.ForeignKey(Team, on_delete=models.CASCADE)
 
 def _(team: Team):
-    reveal_type(team.thing_set)  # revealed: RelatedManager[Thing]
+    reveal_type(team.thing_set)  # revealed: RelatedManager[Thing, QuerySet[Thing, Thing]]
 
 Team.objects.filter(thing__id=1)  # no diagnostic
 
@@ -4933,7 +4931,7 @@ class Member(models.Model):
         abstract = Club.member_set is not None
 
 Club.objects.filter(member__id=1)  # no diagnostic
-reveal_type(Club().member_set)  # revealed: RelatedManager[Member]
+reveal_type(Club().member_set)  # revealed: RelatedManager[Member, QuerySet[Member, Member]]
 ```
 
 ### A self-dependent abstractness after a module-level call
@@ -6030,7 +6028,7 @@ class Post(models.Model):
     author = models.ForeignKey(Member, on_delete=models.CASCADE)
 
 def _(member: Member):
-    reveal_type(member.post_set)  # revealed: RelatedManager[Post]
+    reveal_type(member.post_set)  # revealed: RelatedManager[Post, QuerySet[Post, Post]]
 
 Member.objects.filter(post__id=1)  # no diagnostic
 
@@ -6051,7 +6049,7 @@ Guest.objects.filter(vist__id=1)
 
 # `AbstractUser` and the models it inherits from, `AbstractBaseUser` and `PermissionsMixin`, are all
 # abstract, so a user model copies their fields, and multi-table inheritance links it to none of them.
-# revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | Combinable | None = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., id: Combinable | int | str | None = ..., pk: Combinable | int | str | None = ...) -> None
+# revealed: (self: Guest, /, *, is_superuser: bool | Combinable = ..., password: str | int | Combinable = ..., last_login: str | date | None | Combinable = ..., username: str | int | Combinable = ..., first_name: str | int | Combinable = ..., last_name: str | int | Combinable = ..., email: str | Combinable = ..., is_staff: bool | Combinable = ..., is_active: bool | Combinable = ..., date_joined: str | date | Combinable = ..., id: int | str | None | Combinable = ..., pk: int | str | None | Combinable = ...) -> None
 reveal_type(Guest.__init__)
 
 # error: [missing-attribute] "Object of type `Guest` has no attribute `abstractuser_ptr`"
@@ -7834,7 +7832,7 @@ def _(row: Author) -> None:
     Book.objects.filter(author.pk == "3")  # ok
     Book.objects.filter(author_id == row)  # ok
 
-    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `Combinable | int | str | None`"
+    # error: [invalid-field-lookup] "Value for `pk` has type `Author`, but `Author` expects `int | str | None | Combinable`"
     Author.objects.filter(pk == row)
 ```
 
