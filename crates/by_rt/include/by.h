@@ -4253,7 +4253,7 @@ typedef struct {
  * every walk that is about classes tests `PyType_Check` on both halves of a pair before
  * using it, so a function pair sitting in the same arrays is passed over there.
  *
- * `rebuilds` says a type expression holding a twin — `list[Node]`, `Node | None` — may be
+ * `rebuilds` says a type expression holding a twin — `list[Node]`, `Optional[Node]` — may be
  * made again with the replacement in its place. it is set only for a class's annotations
  * (see `By_CarryAnnotations`): anywhere else such a value is left as the body made it, so it
  * goes on agreeing with every other holder of it, the module's own name among them */
@@ -4823,17 +4823,23 @@ static inline PyObject *By_MethodDescriptor(PyTypeObject *owner, PyMethodDef *de
     return PyDescr_NewMethod(owner, def);
 }
 
-/* what `type`'s own dict holds under `name`, borrowed, or NULL with nothing raised */
-static PyObject *By_OwnEntry(PyTypeObject *type, const char *name) {
-    PyObject *entry;
+/* `type`'s own dict, as a new reference, or NULL with nothing raised */
+static PyObject *By_TypeDict(PyTypeObject *type) {
 #if PY_VERSION_HEX >= 0x030C0000
     /* from 3.12 a builtin type keeps its dict outside the type */
     PyObject *dict = PyType_GetDict(type);
-    entry = dict == NULL ? NULL : PyDict_GetItemString(dict, name);
-    Py_XDECREF(dict);
+    if (dict == NULL) PyErr_Clear();
+    return dict;
 #else
-    entry = type->tp_dict == NULL ? NULL : PyDict_GetItemString(type->tp_dict, name);
+    return By_NewRef(type->tp_dict);
 #endif
+}
+
+/* what `type`'s own dict holds under `name`, borrowed, or NULL with nothing raised */
+static PyObject *By_OwnEntry(PyTypeObject *type, const char *name) {
+    PyObject *dict = By_TypeDict(type);
+    PyObject *entry = dict == NULL ? NULL : PyDict_GetItemString(dict, name);
+    Py_XDECREF(dict);
     if (entry == NULL) PyErr_Clear();
     return entry;
 }
@@ -7538,6 +7544,37 @@ static PyObject *By_SettledPart(PyObject *part, const By_Twins *twins, int depth
                                     : By_SettledValue(part, twins, depth);
 }
 
+/* `value` built again from its settled parts, by the recipe its own `__reduce__` gives, or
+ * NULL where that recipe is not a callable and the arguments to call it with
+ *
+ * that recipe is the type's own account of what it is made of, and it is what `pickle`
+ * builds the value again from: `typing.Optional[Node]` answers `getitem(Union, (Node,
+ * NoneType))` and `Annotated[Node, "m"]` answers `getitem(Annotated, (Node, "m"))`. it is
+ * asked for only of a value that cannot be written and holds a twin among its parts, so the
+ * answer is a new value equal to the old one in everything but the twin */
+static PyObject *By_RebuiltFromReduction(PyObject *value, const By_Twins *twins, int depth) {
+    PyObject *reduced = PyObject_CallMethod(value, "__reduce__", NULL);
+    PyObject *rebuilt = NULL;
+    if (reduced != NULL && PyTuple_CheckExact(reduced) && PyTuple_GET_SIZE(reduced) == 2
+        && PyTuple_CheckExact(PyTuple_GET_ITEM(reduced, 1))) {
+        PyObject *make = PyTuple_GET_ITEM(reduced, 0);
+        PyObject *parts = PyTuple_GET_ITEM(reduced, 1);
+        Py_ssize_t size = PyTuple_GET_SIZE(parts), at;
+        PyObject *settled = PyTuple_New(size);
+        int whole = settled != NULL && By_SettlesInPlace(make, twins, depth);
+        for (at = 0; whole && at < size; at++) {
+            PyObject *stands = By_SettledPart(PyTuple_GET_ITEM(parts, at), twins, depth);
+            if (stands == NULL) whole = 0;
+            else PyTuple_SET_ITEM(settled, at, stands);
+        }
+        if (whole) rebuilt = PyObject_Call(make, settled, NULL);
+        Py_XDECREF(settled);
+    }
+    Py_XDECREF(reduced);
+    if (rebuilt == NULL) PyErr_Clear();
+    return rebuilt;
+}
+
 /* whether `value` is a `*tuple[...]`, which is what its `__unpacked__` says */
 static int By_IsUnpacked(PyObject *value) {
     PyObject *flag = PyObject_GetAttrString(value, "__unpacked__");
@@ -7561,6 +7598,214 @@ static PyObject *By_UnionOf(PyObject *args) {
     }
     if (made == NULL) PyErr_Clear();
     return made;
+}
+
+/* whether `value` is one of the objects the `typing` module builds a type expression out
+ * of: a special form, a parameterised alias, a type variable or parameter specification,
+ * a `NewType`, a `type` statement's alias or a forward reference
+ *
+ * the classes are read off the module where it has already been imported, since a value
+ * of one of them cannot exist before that, and the test is the one `isinstance` makes
+ * without running any `__instancecheck__` */
+static int By_IsTypingValue(PyObject *value) {
+    static const char *const classes[] = {"_BaseGenericAlias", "_SpecialForm", "TypeVar",
+                                          "ParamSpec", "TypeVarTuple", "ParamSpecArgs",
+                                          "ParamSpecKwargs", "NewType", "TypeAliasType",
+                                          "ForwardRef", NULL};
+    static PyObject *name = NULL;
+    const char *const *at;
+    PyObject *typing;
+    int found = 0;
+    if (By_FixedName(&name, "typing", 6) == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    typing = PyImport_GetModule(name);
+    if (typing == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    for (at = classes; *at != NULL && !found; at++) {
+        PyObject *cls = PyObject_GetAttrString(typing, *at);
+        if (cls == NULL) {
+            PyErr_Clear();
+            continue;
+        }
+        found = PyType_Check(cls) && PyObject_TypeCheck(value, (PyTypeObject *)cls);
+        Py_DECREF(cls);
+    }
+    Py_DECREF(typing);
+    return found;
+}
+
+/* whether `value` reduces to a name, and is the global its module holds under that name
+ *
+ * that is what a `__reduce__` answering a string says to `pickle`: this object is not made
+ * of parts, it *is* `module.name`. it holds for every special form (`Optional`, `ClassVar`),
+ * every bare alias (`List`, `Callable`), and a type variable, a `NewType` or a `type`
+ * statement's alias written at the top of its module. it is checked rather than taken on
+ * trust, as `pickle` checks it: the name has to lead back to this very object, so one made
+ * in a function or a class body, whose name leads nowhere, is not one.
+ *
+ * such a value is what every holder of the name holds, the module's own namespace among
+ * them, so carrying it is carrying the answer python's holder of it gives */
+static int By_IsNamedGlobal(PyObject *value) {
+    static PyObject *dot = NULL;
+    PyObject *reduced = PyObject_CallMethod(value, "__reduce__", NULL);
+    PyObject *module_name = NULL, *names = NULL, *holder = NULL;
+    Py_ssize_t at;
+    int named = 0;
+    if (reduced == NULL || !PyUnicode_Check(reduced)) goto done;
+    module_name = PyObject_GetAttrString(value, "__module__");
+    if (module_name == NULL || !PyUnicode_Check(module_name)) goto done;
+    holder = PyImport_GetModule(module_name);
+    if (holder == NULL || By_FixedName(&dot, ".", 1) == NULL) goto done;
+    names = PyUnicode_Split(reduced, dot, -1);
+    for (at = 0; names != NULL && holder != NULL && at < PyList_GET_SIZE(names); at++) {
+        PyObject *next = PyObject_GetAttr(holder, PyList_GET_ITEM(names, at));
+        Py_DECREF(holder);
+        holder = next;
+    }
+    named = names != NULL && holder == value;
+done:
+    if (PyErr_Occurred()) PyErr_Clear();
+    Py_XDECREF(reduced);
+    Py_XDECREF(module_name);
+    Py_XDECREF(names);
+    Py_XDECREF(holder);
+    return named;
+}
+
+#if PY_VERSION_HEX >= 0x030C0000
+#define BY_SLOT_MEMBER Py_T_OBJECT_EX
+#else
+#define BY_SLOT_MEMBER T_OBJECT_EX
+#endif
+
+/* the `__slots__` entries `base` itself laid out, which are the member descriptors in its
+ * own dict that name it as their class — one copied in from another class is not its own */
+static PyObject *By_OwnSlots(PyTypeObject *base) {
+    PyObject *dict = By_TypeDict(base);
+    PyObject *slots = PyList_New(0);
+    PyObject *key, *member;
+    Py_ssize_t position = 0;
+    if (dict == NULL || slots == NULL) goto refused;
+    while (PyDict_Next(dict, &position, &key, &member)) {
+        if (Py_TYPE(member) != &PyMemberDescr_Type
+            || ((PyDescrObject *)member)->d_type != base) {
+            continue;
+        }
+        if (PyList_Append(slots, member) < 0) goto refused;
+    }
+    Py_DECREF(dict);
+    return slots;
+refused:
+    PyErr_Clear();
+    Py_XDECREF(dict);
+    Py_XDECREF(slots);
+    return NULL;
+}
+
+/* whether every byte an instance of `type` has past `object`'s is a `__slots__` entry, the
+ * instance dict or the weak reference list — so that its whole state is the dict and the
+ * slots, and reading those reads everything it holds
+ *
+ * that is the layout a class written in python has, and what the typing module's own
+ * classes are below 3.12. a type written in C keeps fields of its own that no member names,
+ * as 3.12's `TypeVar` keeps its bound, and its sizes do not add up */
+static int By_StateIsSlotsAndDict(PyTypeObject *type) {
+    Py_ssize_t accounted = PyBaseObject_Type.tp_basicsize, at, slot;
+    PyObject *mro = type->tp_mro;
+    if (type->tp_itemsize != 0 || mro == NULL || !PyTuple_Check(mro)) return 0;
+    if (type->tp_dictoffset > 0) accounted += (Py_ssize_t)sizeof(PyObject *);
+    if (type->tp_weaklistoffset > 0) accounted += (Py_ssize_t)sizeof(PyObject *);
+    for (at = 0; at < PyTuple_GET_SIZE(mro); at++) {
+        PyObject *slots = By_OwnSlots((PyTypeObject *)PyTuple_GET_ITEM(mro, at));
+        int objects = slots != NULL;
+        for (slot = 0; objects && slot < PyList_GET_SIZE(slots); slot++) {
+            PyMemberDescrObject *member = (PyMemberDescrObject *)PyList_GET_ITEM(slots, slot);
+            objects = member->d_member->type == BY_SLOT_MEMBER;
+        }
+        if (slots != NULL) accounted += PyList_GET_SIZE(slots) * (Py_ssize_t)sizeof(PyObject *);
+        Py_XDECREF(slots);
+        if (!objects) return 0;
+    }
+    return accounted == type->tp_basicsize;
+}
+
+/* a value of the typing module, settled through its state
+ *
+ * only one whose state is its dict and its slots is walked (see `By_StateIsSlotsAndDict`),
+ * and walked by reading those directly, so no `__getattr__` of its own runs. a value with
+ * nothing to move stands as itself. one holding a twin is a value python treats as
+ * immutable — `Optional[Node]` hashes and compares by what it is made of, and a cache in
+ * `typing` holds it — so it is never written: where `rebuilds` allows, it is built again
+ * from settled parts through `By_RebuiltFromReduction`, and anywhere else it is refused.
+ * `typing.Optional["Node"]` holds a forward reference, which is a string and the flags it
+ * was made with, and stands as itself */
+static PyObject *By_SettledTypingValue(PyObject *value, const By_Twins *twins, int depth) {
+    PyTypeObject *type = Py_TYPE(value);
+    PyObject *mro = type->tp_mro, *state = NULL;
+    Py_ssize_t at;
+    int settled = 1, moved = 0;
+    if (!By_StateIsSlotsAndDict(type)) return NULL;
+    /* the values first, then the walk: settling one can run arbitrary code */
+    state = PyList_New(0);
+    if (state == NULL) goto refused;
+    if (type->tp_dictoffset != 0) {
+        PyObject *dict = PyObject_GenericGetDict(value, NULL);
+        PyObject *values;
+        if (dict == NULL || !PyDict_Check(dict)) {
+            Py_XDECREF(dict);
+            goto refused;
+        }
+        values = PyDict_Values(dict);
+        Py_DECREF(dict);
+        if (values == NULL) goto refused;
+        for (at = 0; at < PyList_GET_SIZE(values); at++) {
+            if (PyList_Append(state, PyList_GET_ITEM(values, at)) < 0) {
+                Py_DECREF(values);
+                goto refused;
+            }
+        }
+        Py_DECREF(values);
+    }
+    for (at = 0; at < PyTuple_GET_SIZE(mro); at++) {
+        PyObject *slots = By_OwnSlots((PyTypeObject *)PyTuple_GET_ITEM(mro, at));
+        Py_ssize_t slot;
+        if (slots == NULL) goto refused;
+        for (slot = 0; slot < PyList_GET_SIZE(slots); slot++) {
+            PyMemberDescrObject *member = (PyMemberDescrObject *)PyList_GET_ITEM(slots, slot);
+            PyObject *held = PyMember_GetOne((const char *)value, member->d_member);
+            int failed;
+            if (held == NULL) {
+                /* a slot never written holds nothing */
+                PyErr_Clear();
+                continue;
+            }
+            failed = PyList_Append(state, held) < 0;
+            Py_DECREF(held);
+            if (failed) {
+                Py_DECREF(slots);
+                goto refused;
+            }
+        }
+        Py_DECREF(slots);
+    }
+    for (at = 0; at < PyList_GET_SIZE(state); at++) {
+        PyObject *held = PyList_GET_ITEM(state, at);
+        PyObject *stands = By_SettledPart(held, twins, depth - 1);
+        if (stands == NULL) settled = 0;
+        else if (stands != held) moved = 1;
+        Py_XDECREF(stands);
+    }
+    Py_DECREF(state);
+    if (!settled || (moved && !twins->rebuilds)) return NULL;
+    return moved ? By_RebuiltFromReduction(value, twins, depth - 1) : By_NewRef(value);
+refused:
+    PyErr_Clear();
+    Py_XDECREF(state);
+    return NULL;
 }
 
 static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int depth) {
@@ -7608,7 +7853,13 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         }
         return By_NewRef(value);
     }
-    if (depth <= 0) return NULL;
+    /* a special form, a type variable or an alias that is the global of its module under
+     * the name it pickles as is what every holder of that name holds — see
+     * `By_IsNamedGlobal` — so it is safe as itself on the terms a class is, and at any
+     * depth for the same reason. the rest of the typing module's values are settled below */
+    if (depth <= 0) {
+        return By_IsTypingValue(value) && By_IsNamedGlobal(value) ? By_NewRef(value) : NULL;
+    }
     /* the two parameterised forms python builds in C — `list[int]` and `int | None`. each
      * is an origin and a tuple of arguments and nothing besides, both read off a member
      * rather than through anything that runs. neither can be written, so one reaching a
@@ -7653,6 +7904,22 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         return rebuilt;
     }
     if (PyTuple_Check(value)) return By_SettledTuple(value, twins, depth - 1);
+    /* a code object holds nothing python chose but its constants, which the compiler only
+     * ever makes atoms, tuples and other code of — but `code.replace` takes any tuple, so
+     * they are read rather than assumed. it cannot be written, and the code a forward
+     * reference keeps for its string is where this is met */
+    if (PyCode_Check(value)) {
+        PyObject *constants = PyObject_GetAttrString(value, "co_consts");
+        int settled;
+        if (constants == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+        settled = PyTuple_CheckExact(constants)
+                  && By_SettlesInPlace(constants, twins, depth);
+        Py_DECREF(constants);
+        return settled ? By_NewRef(value) : NULL;
+    }
     if (PyList_Check(value)) {
         return By_SettleListItems(value, twins, depth - 1) ? By_NewRef(value)
                                                                         : NULL;
@@ -7787,7 +8054,8 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         Py_DECREF(part);
         return settled ? By_NewRef(value) : NULL;
     }
-    return NULL;
+    if (!By_IsTypingValue(value)) return NULL;
+    return By_IsNamedGlobal(value) ? By_NewRef(value) : By_SettledTypingValue(value, twins, depth);
 }
 
 /* settle whatever `value` reaches and discard the answer
@@ -7854,7 +8122,7 @@ static PyObject *By_TwinReplacement(PyObject *value, const By_Twins *twins) {
  * the refusal rather than by a mapping missing an entry. so a type expression holding a
  * class of the module, which is left as the body made it anywhere else, is made again here
  * with the compiled type in the class's place (see `rebuilds` on `By_Twins`): the other
- * answer is no mapping at all, and `peer: Node | None` is the most ordinary annotation
+ * answer is no mapping at all, and `peer: Optional[Node]` is the most ordinary annotation
  * there is */
 static inline int By_CarryAnnotations(PyObject *source, PyObject *target,
                                       const By_Twins *module_twins) {

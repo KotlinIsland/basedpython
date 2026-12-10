@@ -821,34 +821,36 @@ read itself names the compiled classes, and so does a type a compiled function e
 a class's annotations are the exception. the mapping is carried whole or not at all, so
 leaving a type in it as the body made it would leave the class with no `__annotations__`.
 each such type is made again instead, with the compiled classes in place of the interpreted
-ones — `list[Circle]` by subscripting and `Circle | Square` with `|` — so an annotation
-names what the module's names do. the one it holds is then not the object a module-level
-name for the same type holds, and does not equal it either, since that one still names the
-interpreted class:
+ones — a `typing` alias by the recipe it pickles with, `list[Circle]` by subscripting and
+`Circle | None` with `|` — so an annotation names what the module's names do. the one it
+holds is then not the object a module-level name for the same type holds, and does not equal
+it either, since that one still names the interpreted class:
 
 ```python
+from typing import Optional
+
+
 class Circle:
     pass
 
 
-class Square:
-    pass
-
-
-Shape = Circle | Square
+MaybeCircle = Optional[Circle]
 
 
 class Holder:
-    shape: Circle | Square
-    alias: Shape
+    shape: Optional[Circle]
+    alias: MaybeCircle
 
 
-Holder.__annotations__["shape"] == Circle | Square  # both: True
-Holder.__annotations__["alias"] is Shape  # python: True; compiled: False
+Holder.__annotations__["shape"] == Optional[Circle]  # both: True
+Holder.__annotations__["alias"] is MaybeCircle  # python: True; compiled: False
 ```
 
-an annotation written with the `typing` module's aliases, such as `Optional[Circle]`, still
-leaves its class with no `__annotations__`
+a special form, a type variable, a `NewType` or a `type` statement's alias defined at the
+top of a module is held as itself, being the very object its name holds. an annotation
+with no known way into what it holds still leaves its class with no `__annotations__`,
+whether or not it holds a class of the module: a type variable defined in a class body is
+one, and so is an `Annotated` whose metadata is an instance of a class
 
 a `property` cannot be written, and a copy of one is not the same value: it would lose the
 name a class body gave it, which its no-setter error quotes, and whether its doc came off

@@ -30302,6 +30302,132 @@ class Sub(Written):
 }
 
 #[test]
+fn a_class_answers_the_typing_annotations_its_body_wrote() {
+    // the typing module's special forms and aliases are python objects, not the two
+    // parameterisations python builds in C, and each is carried as the object the body
+    // wrote: one with no class of the module in it holds nothing to move. `T` is a type
+    // variable at the top of the module, which is what every holder of `m.T` holds, so it
+    // is carried as itself whatever its bound names. below 3.14 `typing.get_type_hints`
+    // reads the mapping out of the class's dict rather than through the attribute, and
+    // agrees too
+    let Some(compiled) = agree_python_built(
+        "anntyping",
+        "\
+import typing
+from typing import Annotated, Any, Callable, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import TypeVar, Union
+
+T = TypeVar(\"T\")
+B = TypeVar(\"B\", bound=\"Typed\")
+Id = typing.NewType(\"Id\", int)
+
+
+class Typed:
+    a: Optional[int]
+    b: Annotated[int, \"m\"]
+    c: Dict[str, List[Optional[int]]]
+    d: Literal[1, \"x\"]
+    e: Callable[[int], str]
+    f: ClassVar[int] = 3
+    g: Tuple[int, ...]
+    h: Any
+    i: T
+    j: List
+    k: Union[int, str, None]
+    l: B
+    n: Id
+    o: dict[str, list[int | None]]
+    p: Optional[\"Typed\"]
+
+    def tag(self) -> str:
+        return \"typed\"
+",
+        &[
+            "m.Typed.__annotations__",
+            "m.typing.get_type_hints(m.Typed)",
+            "m.typing.get_type_hints(m.Typed, include_extras=True)",
+            "(m.Typed.__annotations__['i'] is m.T, m.Typed.__annotations__['l'] is m.B, \
+             m.Typed.__annotations__['n'] is m.Id)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_anntyping as m\n\
+         print(type(m.Typed.tag).__name__)\n",
+    );
+    assert_eq!(out, "method_descriptor");
+}
+
+#[test]
+fn an_annotation_naming_a_class_of_the_module_names_the_compiled_type() {
+    // an annotation that holds a class of the module holds the interpreted definition the
+    // compiled type replaced, and none of these can be written: a typing alias hashes and
+    // compares by what it is made of, and `list[Node]` and `Node | None` are immutable. so
+    // each is made again out of its parts with the compiled type in the class's place —
+    // a typing alias by the recipe it pickles with, the two python builds in C by the
+    // subscript, `*` or `|` that wrote them. a forward reference is a string, and names
+    // whatever is under the name when it is evaluated
+    let Some(compiled) = agree_python_built(
+        "annmoved",
+        "\
+import typing
+from typing import Annotated, Callable, Dict, List, Optional, Tuple
+
+
+class Node:
+    def tag(self) -> str:
+        return \"node\"
+
+
+class Holds:
+    a: Optional[\"Node\"]
+    b: list[Node]
+    c: Annotated[Node, \"m\"]
+    d: Optional[Node]
+    e: List[Node]
+    f: Node | None
+    g: Dict[str, Tuple[Node, ...]]
+    h: Annotated[int, Node]
+    i: Callable[[Node], Node]
+    j: typing.Type[Node]
+    k: tuple[*tuple[Node, ...]]
+
+    def tag(self) -> str:
+        return \"holds\"
+",
+        &[
+            "m.Holds.__annotations__",
+            "m.typing.get_type_hints(m.Holds)",
+            "m.typing.get_type_hints(m.Holds, include_extras=True)",
+            "(lambda a: (a['b'] == list[m.Node], a['c'].__origin__ is m.Node, \
+             a['d'] == m.typing.Optional[m.Node], a['e'].__args__[0] is m.Node, \
+             a['f'] == (m.Node | None), a['g'].__args__[1].__args__[0] is m.Node, \
+             a['h'].__metadata__[0] is m.Node, a['i'].__args__ == (m.Node, m.Node), \
+             a['j'].__args__[0] is m.Node, a['k'].__args__[0].__args__[0] is m.Node)) \
+             (m.Holds.__annotations__)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    let out = run(
+        &python,
+        &compiled,
+        "import by_diff_annmoved as m\n\
+         print(type(m.Node.tag).__name__, type(m.Holds.tag).__name__)\n",
+    );
+    assert_eq!(out, "method_descriptor method_descriptor");
+}
+
+#[test]
 fn a_class_answers_the_annotate_function_its_body_wrote() {
     // 3.14 keeps the function a class body's annotations are computed by, and
     // `__annotate__` answers with it — `None` only for a class that wrote none. it
