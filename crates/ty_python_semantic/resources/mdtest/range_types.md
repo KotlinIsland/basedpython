@@ -942,6 +942,19 @@ def f(a: object):
     reveal_type(c)  # revealed: LiteralRange[None, 0] | None
 ```
 
+A template hole holding a range has no regular expression to check it with, so a cast to that
+template can check only that the value is a `str`:
+
+```by
+from ty_extensions import LiteralRange
+
+def f(a: object):
+    # error: [erased-cast-argument] "The pattern of `f"id{LiteralRange[0, 10]}"` is not checked at runtime"
+    b = a cast! f"id{LiteralRange[0, 10]}"
+    # error: [erased-cast-argument] "The pattern of `f"id{LiteralRange[0, 10]}"` is not checked at runtime"
+    c = a cast! LiteralRange[0, 3] | f"id{LiteralRange[0, 10]}"
+```
+
 ## Loops
 
 A loop that grows an int must still reach a fixed point, and a range can grow without bound as one

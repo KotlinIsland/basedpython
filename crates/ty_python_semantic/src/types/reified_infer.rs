@@ -3317,6 +3317,28 @@ fn template_pattern<'db>(
     Some(pattern)
 }
 
+/// a template literal type in `ty` whose pattern has no regular expression, a hole of a
+/// `LiteralRange` or a `Character` in it, so a runtime check of `ty` can test that a value is a
+/// `str` and nothing about which one
+pub(crate) fn unpatterned_template<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let found = std::cell::Cell::new(None);
+    any_over_type(db, env, ty, false, |part| {
+        let unpatterned = part
+            .as_literal_value()
+            .and_then(LiteralValueType::as_template)
+            .is_some_and(|template| template_pattern(db, env, template).is_none());
+        if unpatterned {
+            found.set(Some(part));
+        }
+        unpatterned
+    });
+    found.get()
+}
+
 /// Append `text` to `pattern` with every character python's `re` gives a
 /// meaning escaped, so the text matches itself.
 ///

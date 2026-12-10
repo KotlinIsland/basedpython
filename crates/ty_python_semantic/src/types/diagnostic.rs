@@ -3554,7 +3554,8 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks for a basedpython `cast` / `cast?` whose target type carries type
-    /// arguments that are erased at runtime.
+    /// arguments that are erased at runtime, or a template pattern no runtime
+    /// check can test.
     ///
     /// ## Why is this bad?
     /// A checked cast validates its value with `isinstance`, which can only test
@@ -3574,11 +3575,16 @@ declare_lint! {
     /// no runtime residue, so the whole cast — not just its arguments — is left
     /// unchecked.
     ///
+    /// A template literal type is checked with a regular expression. A hole that
+    /// no regular expression spells, a `LiteralRange` or a `Character`, leaves
+    /// only the `str` to check, and the pattern is assumed.
+    ///
     /// ## Example
     ///
     /// ```by
     /// from typing import Protocol
     /// from collections.abc import Callable
+    /// from ty_extensions import LiteralRange
     ///
     /// def f(x: object):
     ///     a = x cast! list[int]   # warning: only `list` is checked
@@ -3598,6 +3604,10 @@ declare_lint! {
     ///
     /// def h(x: object):
     ///     a = x cast! HasCb[int]  # warning: a callable member has no runtime check
+    ///
+    /// def t(x: object):
+    ///     a = x cast! f"id{int}"                  # ok — checked with a regular expression
+    ///     b = x cast! f"id{LiteralRange[0, 10]}"  # warning: only `str` is checked
     /// ```
     pub(crate) static ERASED_CAST_ARGUMENT = {
         summary: "detects casts whose type arguments cannot be checked at runtime",

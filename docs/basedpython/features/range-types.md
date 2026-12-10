@@ -557,7 +557,12 @@ open end left out:
 
 `type(x) is int` refuses a `bool` or an `int` subclass between the ends, as the
 type does. a [checked or safe cast](checked-cast.md) to a range runs the same
-test, so `a cast! LiteralRange[0, 10]` needs no `erased-cast-argument`
+test, so `a cast! LiteralRange[0, 10]` needs no `erased-cast-argument`, and so
+does a runtime [soundness check](soundness.md) of a value declared as a range
+
+a template hole holding a range has no regular expression to test it with, so
+a cast to `f"id{LiteralRange[0, 10]}"` checks only that the value is a `str`,
+and is reported as `erased-cast-argument`
 
 ## not supported yet
 

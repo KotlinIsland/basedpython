@@ -361,6 +361,21 @@ def f(a: f"a" f"{int}" "b") -> None:
     reveal_type(a)  # revealed: f"a{int}b"
 ```
 
+## a cast checks the pattern with a regular expression
+
+`cast!` and `cast?` test a value against the pattern with a regular expression. A `Character` hole
+is a grapheme cluster, which no regular expression spells, so a cast to its pattern can check only
+that the value is a `str`:
+
+```by
+from ty_extensions import Character
+
+def f(a: object):
+    b = a cast! f"id{int}"  # ok
+    # error: [erased-cast-argument] "The pattern of `f"id{Character}"` is not checked at runtime"
+    c = a cast! f"id{Character}"
+```
+
 ## a python file keeps the standard error
 
 ```py

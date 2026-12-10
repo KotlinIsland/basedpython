@@ -12882,6 +12882,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
         if !erases_type_arguments(db, env, self.file(), target) {
+            // a template literal type is checked with a regular expression, and a hole no regular
+            // expression spells leaves only the `str` to check
+            if let Some(template) =
+                crate::types::reified_infer::unpatterned_template(db, env, target)
+                && let Some(builder) = self.context.report_lint(&ERASED_CAST_ARGUMENT, type_arg)
+            {
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "The pattern of `{}` is not checked at runtime",
+                    template.display(db, env)
+                ));
+                diagnostic.info("a runtime check can only test `str`; the pattern is assumed");
+            }
             return;
         }
         let Some(builder) = self.context.report_lint(&ERASED_CAST_ARGUMENT, type_arg) else {
