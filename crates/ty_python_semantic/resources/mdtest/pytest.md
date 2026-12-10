@@ -5211,6 +5211,52 @@ class Base[M]:
         reveal_type(db)  # revealed: Database
 ```
 
+A fixture the base declares abstract, for each test class to override, provides its written return
+type. `abstractmethod` gives back the function it marks, so the fixture still calls that function:
+
+`test_declared_abstract.py`:
+
+```py
+from abc import ABC, abstractmethod
+import pytest
+
+class Database: ...
+
+class Base(ABC):
+    @pytest.fixture
+    @abstractmethod
+    def db(self) -> Database: ...
+    def test_shared(self, db) -> None:
+        reveal_type(db)  # revealed: Database
+
+class TestMemory(Base):
+    @pytest.fixture
+    def db(self) -> Database:
+        return Database()
+```
+
+`.by`'s `abstract` modifier does the same, and what a test assigns from the fixture declares the
+attribute it assigns:
+
+`test_declared_abstract_by.by`:
+
+```by
+import pytest
+
+class Database: ...
+
+class Base[M]:
+    @pytest.fixture
+    abstract def db(self) -> Database
+
+    def test_shared(self, db):
+        reveal_type(db)  # revealed: Database
+        self.seen = db
+
+    def test_seen(self):
+        reveal_type(self.seen)  # revealed: Database
+```
+
 ## A node pytest only may collect a test under never fails it
 
 A test pytest may collect under a node types its requests from that node too, but a request that

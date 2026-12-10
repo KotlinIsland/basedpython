@@ -3567,7 +3567,8 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
 
 /// Returns the function a fixture declaration wraps, when nothing else stands between the fixture
 /// and it: a function decorated by nothing but the fixture decorator, and in a class perhaps a
-/// `staticmethod` above it, or the function an assignment applies the fixture decorator to
+/// `staticmethod` above it or an `abstractmethod`, or the function an assignment applies the
+/// fixture decorator to
 ///
 /// A decorator below the fixture's changes what the fixture calls, so the function's own
 /// annotations no longer say what the fixture provides.
@@ -3602,7 +3603,31 @@ pub(super) fn fixture_function<'db>(
     let DefinitionKind::Function(function_ref) = function.kind(db) else {
         return None;
     };
-    if function_ref.node(&module).decorator_list.len() != decorators {
+    let node = function_ref.node(&module);
+    let known_decorators = function_known_decorators(db, function);
+    let basedpython = function
+        .program_file(db)
+        .file(db)
+        .source_type(db)
+        .is_basedpython();
+    // `abc.abstractmethod` marks the function it is given abstract and gives it back, as does
+    // `.by`'s `abstract` modifier, so pytest still calls the function they decorate
+    let passes_function = |decorator: &ast::Decorator| match &decorator.expression {
+        ast::Expr::Name(name) if basedpython && name.ctx == ast::ExprContext::Invalid => {
+            name.id == "abstract"
+        }
+        expression => matches!(
+            known_decorators.expression_type(expression),
+            Some(Type::FunctionLiteral(decorator))
+                if decorator.known(db) == Some(KnownFunction::AbstractMethod)
+        ),
+    };
+    let written = node
+        .decorator_list
+        .iter()
+        .filter(|decorator| !passes_function(decorator))
+        .count();
+    if written != decorators {
         return None;
     }
     infer_definition_types(db, function).function_type(function)
