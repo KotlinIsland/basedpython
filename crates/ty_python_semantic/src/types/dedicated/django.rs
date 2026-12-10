@@ -9055,6 +9055,91 @@ pub(crate) fn lookup_call_models<'db>(
     }
 }
 
+/// the keyword lookups of the `Q` objects a call of the queryset method `method` filters by
+///
+/// `filter()`, `exclude()` and `get()` read each positional argument as a `Q`, whose keywords
+/// resolve against the model as the call's own do: `filter(Q(title="x") | ~Q(pages__gt=1))`. the
+/// `Q` is followed through a call of django's `Q` itself, the `Q`s it is given positionally, and
+/// the `&`, `|`, `^` and `~` that combine `Q`s into a `Q`. a `Q` passed by name is not followed
+pub(in crate::types) fn q_lookup_keywords<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    method: &str,
+    arguments: &'a ast::Arguments,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Vec<&'a ast::Keyword> {
+    let mut found = Vec::new();
+    if accepts_lookup_expressions(method) {
+        for argument in &arguments.args {
+            collect_q_lookup_keywords(db, env, argument, expression_type, &mut found);
+        }
+    }
+    found
+}
+
+fn collect_q_lookup_keywords<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expr: &'a ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    found: &mut Vec<&'a ast::Keyword>,
+) {
+    match expr {
+        ast::Expr::Call(call) => {
+            let Some(Type::ClassLiteral(ClassLiteral::Static(class))) = expression_type(&call.func)
+            else {
+                return;
+            };
+            if !is_django_q(db, class) {
+                return;
+            }
+            for child in &call.arguments.args {
+                collect_q_lookup_keywords(db, env, child, expression_type, found);
+            }
+            found.extend(call.arguments.keywords.iter().filter(|keyword| {
+                keyword
+                    .arg
+                    .as_ref()
+                    .is_some_and(|arg| !matches!(arg.as_str(), "_connector" | "_negated"))
+            }));
+        }
+        ast::Expr::BinOp(ast::ExprBinOp {
+            left,
+            op: ast::Operator::BitAnd | ast::Operator::BitOr | ast::Operator::BitXor,
+            right,
+            ..
+        }) if is_q_instance(db, env, expression_type(expr)) => {
+            collect_q_lookup_keywords(db, env, left, expression_type, found);
+            collect_q_lookup_keywords(db, env, right, expression_type, found);
+        }
+        ast::Expr::UnaryOp(ast::ExprUnaryOp {
+            op: ast::UnaryOp::Invert,
+            operand,
+            ..
+        }) if is_q_instance(db, env, expression_type(expr)) => {
+            collect_q_lookup_keywords(db, env, operand, expression_type, found);
+        }
+        _ => {}
+    }
+}
+
+/// whether `ty` is an instance of django's `Q` itself
+fn is_q_instance<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Option<Type<'db>>,
+) -> bool {
+    ty.and_then(|ty| instance_static_class(db, env, ty))
+        .is_some_and(|class| is_django_q(db, class))
+}
+
+/// whether `class` is django's `Q` itself. a subclass of it may read its keywords otherwise
+fn is_django_q(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    class.name(db) == "Q"
+        && file_to_module(db, class.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db) == QUERY_UTILS_MODULE)
+}
+
 /// the keyword a lookup expression lowers to, as source ranges — the whole
 /// argument is replaced by `<key>=<value>`
 pub(crate) struct LookupLowering {

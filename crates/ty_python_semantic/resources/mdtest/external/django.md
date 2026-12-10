@@ -3028,6 +3028,51 @@ Book.objects.filter(**{"titel": "x"})
 Book.objects.exclude(**{"author__nme": "x"})
 ```
 
+## Lookups inside `Q` objects
+
+`filter()`, `exclude()` and `get()` take `Q` objects positionally, and django resolves a `Q`'s
+keywords against the model as it does the call's own, through the `Q`s it is given and the `&`, `|`,
+`^` and `~` that combine them:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+from django.db.models import Count, Q
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    pages = models.IntegerField()
+
+Book.objects.filter(Q(title="x") | ~Q(pages__in=[1, 2]))  # ok
+Book.objects.filter(Q(title="x", _connector=Q.OR, _negated=True))  # ok
+Book.objects.annotate(n=Count("id")).filter(Q(n__gt=1))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.filter(Q(titel="x"))
+
+# error: [invalid-field-lookup] "Value for `pages__in` has type `Literal[5]`, but `Book` expects an iterable or an expression"
+Book.objects.filter(Q(pages__in=5))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.exclude(Q(title="x") | Q(titel="y"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.get(~Q(Q(titel="x"), pages=1))
+```
+
 ## Field names an `F()` expression reads
 
 an `F()` given to a queryset method names a field of the query's model, or a name the query adds,

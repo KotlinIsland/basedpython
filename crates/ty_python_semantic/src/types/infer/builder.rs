@@ -13541,6 +13541,30 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
 
+                // the keywords of the `Q`s the call's positional arguments build
+                for keyword in django::q_lookup_keywords(
+                    db,
+                    env,
+                    method_name.as_str(),
+                    &call_expression.arguments,
+                    &expression_type,
+                ) {
+                    let Some(arg) = &keyword.arg else {
+                        continue;
+                    };
+                    let key = arg.as_str();
+                    if is_added(key) {
+                        continue;
+                    }
+                    let resolve = |model| django::resolve_lookup(db, env, model, key);
+                    let value_ty = self.try_expression_type(&keyword.value);
+                    if let Some(failure) =
+                        django::lookup_failure(db, env, &models, resolve, value_ty, true)
+                    {
+                        report(keyword.range(), key, failure);
+                    }
+                }
+
                 // basedpython: the same checks against the lookups the call's
                 // positional arguments spell as expressions
                 if !is_create && self.is_basedpython_file() {
