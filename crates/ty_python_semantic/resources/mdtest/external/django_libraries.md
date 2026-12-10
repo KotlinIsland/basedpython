@@ -60,6 +60,45 @@ class TypoFilter(django_filters.FilterSet):
         fields = ["titel", "author__nme"]
 ```
 
+A declared filter is one of the filterset's `declared_filters`: a filter its own body binds, or,
+where its body binds the name to nothing else, one a base declares. Any other attribute, `qs`,
+`form` and a method among them, is no filter:
+
+`declared.py`:
+
+```py
+import django_filters
+
+from mdtest_snippet import Book
+
+class BaseFilter(django_filters.FilterSet):
+    named = django_filters.CharFilter(field_name="author__name")
+
+class InheritedFilter(BaseFilter):
+    class Meta:
+        model = Book
+        fields = ["title", "named"]  # ok
+
+class HiddenFilter(BaseFilter):
+    named = 3
+
+    class Meta:
+        model = Book
+        # error: [invalid-field-lookup] "Model `Book` has no field `named` (in `fields`)"
+        fields = ["title", "named"]
+
+class AttributeFilter(django_filters.FilterSet):
+    def helper(self) -> int:
+        return 1
+
+    class Meta:
+        model = Book
+        # error: [invalid-field-lookup] "Model `Book` has no field `qs` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Book` has no field `form` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Book` has no field `helper` (in `fields`)"
+        fields = ["qs", "form", "helper"]
+```
+
 The dict form maps each field to the lookups it is filtered by, and `get_field_parts` reads no
 lookup in the field's own path:
 

@@ -695,6 +695,50 @@ class ReverseForm(forms.ModelForm[Author]):
         fields = ["name", "posts"]
 ```
 
+a field the form declares is one of its `declared_fields`: `DeclarativeFieldsMetaclass` walks the
+mro from `object`, adding a name a class binds to a form field and taking out one a class binds to
+`None`. any other attribute of the form or of django's form classes, a method included, is no field:
+
+`declared.py`:
+
+```py
+from django import forms
+
+from mdtest_snippet import Post
+
+class Notes(forms.Form):
+    note = forms.CharField()
+
+class KeptForm(Notes, forms.ModelForm[Post]):
+    # a binding that is neither a field nor `None` leaves the declared field as it was
+    note = 3
+
+    class Meta:
+        model = Post
+        fields = ["title", "note"]  # ok
+
+class RemovedForm(Notes, forms.ModelForm[Post]):
+    note = None
+
+    class Meta:
+        model = Post
+        # error: [invalid-field-lookup] "Model `Post` has no field `note` (in `fields`)"
+        fields = ["title", "note"]
+
+class AttributeForm(forms.ModelForm[Post]):
+    extra = 3
+
+    def clean_extra(self) -> int:
+        return 1
+
+    class Meta:
+        model = Post
+        # error: [invalid-field-lookup] "Model `Post` has no field `media` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Post` has no field `extra` (in `fields`)"
+        # error: [invalid-field-lookup] "Model `Post` has no field `clean_extra` (in `fields`)"
+        fields = ["media", "extra", "clean_extra"]
+```
+
 `fields_for_model` drops a name `Meta.exclude` lists before it reads `Meta.fields`, so where the
 `Meta` sets `exclude` too, `fields` isn't read; and an `exclude` entry that names nothing excludes
 nothing:

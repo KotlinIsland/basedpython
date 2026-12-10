@@ -283,15 +283,19 @@ impl<'db> FieldString<'db> {
             }
             FieldReading::FormField { declared } => {
                 let (mut names, mut refused) = form_field(db, env, model, value);
-                if refused
-                    && let Some(form) = declared
-                    && class_binds(db, form, value)
-                {
-                    names = SegmentNames::Declared {
-                        class: form,
-                        name: Name::new(value),
-                    };
-                    refused = false;
+                if refused && let Some(form) = declared {
+                    match form_declares(db, env, form, value) {
+                        Some(true) => {
+                            names = SegmentNames::Declared {
+                                class: form,
+                                name: Name::new(value),
+                            };
+                            refused = false;
+                        }
+                        // a binding that can't be read may declare it
+                        None => refused = false,
+                        Some(false) => {}
+                    }
                 }
                 let failure = refused.then(|| FieldFailure::unknown(db, model, value));
                 FieldPath::single(model, names, 0..value.len(), failure)
@@ -350,8 +354,18 @@ impl<'db> FieldString<'db> {
                 let mut read = filter_path(db, env, model, value);
                 // django-filter lets a list name a filter the filterset declares in place of a
                 // field
-                if declared.is_some_and(|filterset| class_binds(db, filterset, value)) {
+                if let Some(filterset) = declared
+                    && filterset_declares(db, env, filterset, value) != Some(false)
+                {
                     read.failure = None;
+                    if let [(_, segment)] = read.segments.as_mut_slice()
+                        && filterset_declares(db, env, filterset, value) == Some(true)
+                    {
+                        segment.names = SegmentNames::Declared {
+                            class: filterset,
+                            name: Name::new(value),
+                        };
+                    }
                 }
                 read
             }
@@ -1335,6 +1349,89 @@ pub(in crate::types) fn field_is_null<'db>(
 ) -> bool {
     let module = ruff_db::parsed::parsed_module(db, field.python_file(db)).load(db);
     super::field_facts(db, field, &module).null
+}
+
+/// whether `name` is among the `declared_fields` of `form`, as django's
+/// `DeclarativeFieldsMetaclass` collects them: walking the mro from `object`, a class binding
+/// `name` to a form field adds it and one binding it to `None` takes it out, and any other
+/// binding leaves it as it was. `None` where a binding that decides it can't be read
+fn form_declares<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    form: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<bool> {
+    for class in form.iter_mro(db, None) {
+        let class = match class {
+            ClassBase::Class(class) => class.class_literal(db).as_static()?,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return None,
+        };
+        let Some(bound) = own_binding(db, env, class, name).ok()? else {
+            continue;
+        };
+        if bound.is_none(db) {
+            return Some(false);
+        }
+        if instance_of(db, env, bound, "django.forms.fields", "Field")? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// whether `name` is among the `declared_filters` of `filterset`, as django-filter's
+/// `FilterSetMetaclass` collects them: a filter its own body binds, or else, where its body
+/// binds `name` to nothing at all, one a base declares, the first base first. `None` where a
+/// binding that decides it can't be read
+fn filterset_declares<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    filterset: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<bool> {
+    if let Some(bound) = own_binding(db, env, filterset, name).ok()? {
+        return instance_of(db, env, bound, "django_filters.filters", "Filter");
+    }
+    let mut undetermined = false;
+    for base in filterset.explicit_bases(db) {
+        let Some(base) = base.as_class_literal().and_then(ClassLiteral::as_static) else {
+            undetermined = true;
+            continue;
+        };
+        // only a filterset has `declared_filters`
+        if !has_base_named(db, base, "django_filters.filterset", "BaseFilterSet") {
+            continue;
+        }
+        match filterset_declares(db, env, base, name) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => undetermined = true,
+        }
+    }
+    (!undetermined).then_some(false)
+}
+
+/// whether `ty` is an instance of the class `module` declares as `name`, or of one deriving from
+/// it. `None` where the type doesn't tell
+fn instance_of<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    module: &str,
+    name: &str,
+) -> Option<bool> {
+    match ty {
+        Type::NominalInstance(instance) => Some(
+            instance
+                .class(db, env)
+                .class_literal(db)
+                .as_static()
+                .is_some_and(|class| has_base_named(db, class, module, name)),
+        ),
+        Type::Dynamic(_) | Type::Union(_) | Type::Intersection(_) | Type::TypeVar(_) => None,
+        _ => Some(false),
+    }
 }
 
 /// whether the body of `class`, or of a class it derives from, binds `name`
