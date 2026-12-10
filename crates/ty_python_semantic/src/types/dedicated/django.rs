@@ -9294,10 +9294,10 @@ pub(in crate::types) fn resolve_prefetch_related<'db>(
 /// a `prefetch_related()` argument whose lookup is a literal: a string, or a `Prefetch(...)` call
 pub(in crate::types) struct PrefetchLookup<'a> {
     /// the attributes the lookup follows
-    pub(in crate::types) through: &'a ast::ExprStringLiteral,
+    through: &'a ast::ExprStringLiteral,
     /// what django records the lookup as done under: the lookup itself, or for a single
     /// attribute stored elsewhere, its `to_attr`. `None` where that can't be read
-    pub(in crate::types) prefetch_to: Option<&'a str>,
+    prefetch_to: Option<&'a str>,
 }
 
 /// the literal lookup a `prefetch_related()` argument names, `call_class` answering the class a

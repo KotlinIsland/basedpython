@@ -888,6 +888,67 @@ class Item(Stamped):
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_relations_and_fields_a_queryset_method_names() {
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shop.models import Novel
+
+def q(novels: list[Novel]):
+    Novel.objects.order_by("author")
+    Novel.objects.select_related("author")
+    Novel.objects.prefetch_related("author")
+    Novel.objects.bulk_update(novels, ["author"])
+"#,
+        );
+        builder
+            .source(
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Writer(models.Model):
+    name = models.CharField(max_length=100)
+
+class Novel(models.Model):
+    auth<CURSOR>or = models.ForeignKey(Writer, on_delete=models.CASCADE)
+"#,
+            )
+            .site_packages(
+                "django/db/models/manager.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def order_by(self, *field_names: str) -> QuerySet[_M, _M]: ...\n\
+             \x20   def select_related(self, *fields: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def prefetch_related(self, *lookups: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def bulk_update(self, objs: Any, fields: Any) -> int: ...",
+            );
+        let test = builder.build();
+
+        assert_snapshot!(test.rename("writer"), @r#"
+        info[rename]: Rename symbol (found 5 locations)
+         --> src/shop/models.py:8:5
+          |
+        8 |     author = models.ForeignKey(Writer, on_delete=models.CASCADE)
+          |     ^^^^^^
+          |
+         ::: src/blog/queries.by:5:29
+          |
+        5 |     Novel.objects.order_by("author")
+          |                             ------
+        6 |     Novel.objects.select_related("author")
+          |                                   ------
+        7 |     Novel.objects.prefetch_related("author")
+          |                                     ------
+        8 |     Novel.objects.bulk_update(novels, ["author"])
+          |                                         ------
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_leaves_a_reverse_name_spelled_like_it() {
         // `related_name` names the relation from `Book`, so `"book"` read on `Book` is renamed
         // only with it

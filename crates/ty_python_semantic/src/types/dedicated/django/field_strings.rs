@@ -29,8 +29,10 @@ use super::{
     resolve_local_field, walk_lookup,
 };
 use super::{
-    MetaFieldsDeclarer, QuerysetMethodKind, added_names, added_names_read, django_queryset_method,
-    is_method_own_keyword, queryset_or_manager_lookup_models, resolves_added_name,
+    MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget, added_names,
+    added_names_read, django_queryset_method, is_method_own_keyword, list_or_tuple_elements,
+    manager_queryset_is_plain, prefetch_lookup, queryset_or_manager_lookup_models,
+    resolve_prefetch_related, resolve_select_related, resolve_update_kwarg, resolves_added_name,
 };
 use crate::Db;
 use crate::place::Place;
@@ -81,6 +83,12 @@ pub(in crate::types) enum FieldSite {
     QuerysetFieldNames,
     /// a key of a dict unpacked into the keywords of `filter()` and the like
     QuerysetLookup,
+    /// a relation `select_related()` joins
+    QuerysetSelectRelated,
+    /// a lookup `prefetch_related()` prefetches
+    QuerysetPrefetchRelated,
+    /// a field `bulk_update()` sets
+    QuerysetBulkUpdate,
     /// the name of an `F()` given to a queryset method
     Expression,
 }
@@ -111,6 +119,9 @@ impl FieldSite {
             Self::CrudLookupField => "the field an object's urls look it up by",
             Self::QuerysetFieldNames => "a field the query reads",
             Self::QuerysetLookup => "a lookup of the query",
+            Self::QuerysetSelectRelated => "a relation the query joins",
+            Self::QuerysetPrefetchRelated => "a relation the query prefetches",
+            Self::QuerysetBulkUpdate => "a field the update sets",
             Self::Expression => "a field the expression reads",
         }
     }
@@ -169,6 +180,12 @@ pub(in crate::types) enum FieldReading<'db> {
     FilterPath {
         declared: Option<StaticClassLiteral<'db>>,
     },
+    /// a `select_related()` path: forward relations that are foreign keys or one-to-one fields
+    SelectRelated,
+    /// a `prefetch_related()` lookup: attributes of the rows, through relations
+    PrefetchRelated,
+    /// a name `bulk_update()` reads with `Options.get_field`, which must be a concrete field
+    ConcreteField,
 }
 
 /// a string literal that names fields of a model, with what reads it
@@ -214,6 +231,12 @@ pub(in crate::types) enum FieldFailure {
     /// `name` is a lookup on `model` but no attribute of its instances, which the code reading
     /// it reads with `getattr`
     NotAttribute { model: Box<str>, name: Box<str> },
+    /// `segment` is a field of `model` that `select_related()` can't follow
+    NotFollowable { model: Box<str>, segment: Box<str> },
+    /// `segment` names no attribute of `model` a prefetch can follow
+    NoAttribute { model: Box<str>, segment: Box<str> },
+    /// `segment` of `model` is a many-to-many field or a reverse relation, which isn't concrete
+    NotConcrete { model: Box<str>, segment: Box<str> },
 }
 
 impl<'db> FieldString<'db> {
@@ -350,6 +373,42 @@ impl<'db> FieldString<'db> {
                     .map(FieldFailure::Admin);
                 read
             }
+            FieldReading::SelectRelated => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                read.failure =
+                    resolve_select_related(db, env, model, value).map(|failure| match failure {
+                        RelationPathFailure::Unknown { model, segment } => {
+                            FieldFailure::Unknown { model, segment }
+                        }
+                        RelationPathFailure::NotFollowable { model, segment } => {
+                            FieldFailure::NotFollowable { model, segment }
+                        }
+                    });
+                read
+            }
+            FieldReading::PrefetchRelated => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                read.failure = match resolve_prefetch_related(db, env, model, value) {
+                    Some(RelationPathFailure::Unknown { model, segment }) => {
+                        Some(FieldFailure::NoAttribute { model, segment })
+                    }
+                    Some(RelationPathFailure::NotFollowable { .. }) | None => None,
+                };
+                read
+            }
+            FieldReading::ConcreteField => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                read.failure = match resolve_update_kwarg(db, env, model, value) {
+                    UpdateTarget::NotConcrete { model, segment } => {
+                        Some(FieldFailure::NotConcrete { model, segment })
+                    }
+                    UpdateTarget::Field(FieldResolution::Unknown { model, segment }) => {
+                        Some(FieldFailure::Unknown { model, segment })
+                    }
+                    UpdateTarget::Field(FieldResolution::Resolved { .. }) => None,
+                };
+                read
+            }
             FieldReading::FilterPath { declared } => {
                 let mut read = filter_path(db, env, model, value);
                 // django-filter lets a list name a filter the filterset declares in place of a
@@ -410,8 +469,22 @@ impl<'db> FieldString<'db> {
                     "Model `{named}` has no field `{segment}` (in lookup `{}`)",
                     self.value
                 ),
+                FieldSite::QuerysetSelectRelated => format!(
+                    "Model `{named}` has no field `{segment}` ({})",
+                    self.within_path()
+                ),
                 _ => format!("Model `{named}` has no field `{segment}` (in `{owner}`)"),
             },
+            FieldFailure::NotFollowable { model, segment } => format!(
+                "`{segment}` of model `{model}` is not a foreign key or a one-to-one field ({})",
+                self.within_path()
+            ),
+            FieldFailure::NoAttribute { model, segment } => {
+                format!("Model `{model}` has no attribute `{segment}` (in `{owner}`)")
+            }
+            FieldFailure::NotConcrete { model, segment } => format!(
+                "`{segment}` of model `{model}` is not a concrete field, which `{owner}` can't set"
+            ),
             FieldFailure::NotAttribute { model, name } => format!(
                 "`{name}` is a lookup on model `{model}`, but not an attribute of its instances \
                  (in `{owner}`)"
@@ -438,6 +511,17 @@ impl<'db> FieldString<'db> {
                     model.name(db)
                 )
             }
+        }
+    }
+}
+
+impl FieldString<'_> {
+    /// where a diagnostic says the string is: a path is named beside the method it is given to
+    fn within_path(&self) -> String {
+        if self.value.contains("__") {
+            format!("in `{}` path `{}`", self.owner, self.value)
+        } else {
+            format!("in `{}`", self.owner)
         }
     }
 }
@@ -1164,6 +1248,86 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 })
                 .collect();
             found.extend(strings(FieldSite::QuerysetLookup, FieldReading::Lookup).of(&literals));
+        }
+        QuerysetMethodKind::SelectRelated => {
+            let literals: Vec<&ast::ExprStringLiteral> = call
+                .arguments
+                .args
+                .iter()
+                .filter_map(ast::Expr::as_string_literal_expr)
+                .filter(|literal| is_wanted(only, literal))
+                .filter(|literal| !is_added(literal.value.to_str()))
+                .collect();
+            found.extend(
+                strings(
+                    FieldSite::QuerysetSelectRelated,
+                    FieldReading::SelectRelated,
+                )
+                .of(&literals),
+            );
+        }
+        QuerysetMethodKind::BulkUpdate => {
+            if let Some(fields) = call.arguments.find_argument_value("fields", 1) {
+                let literals: Vec<&ast::ExprStringLiteral> = match fields {
+                    ast::Expr::Set(set) => &set.elts[..],
+                    _ => list_or_tuple_elements(fields).unwrap_or_default(),
+                }
+                .iter()
+                .filter_map(ast::Expr::as_string_literal_expr)
+                .collect();
+                found.extend(
+                    strings(FieldSite::QuerysetBulkUpdate, FieldReading::ConcreteField)
+                        .of(&literals),
+                );
+            }
+        }
+        QuerysetMethodKind::PrefetchRelated => {
+            // a queryset may already carry lookups that store attributes on its rows
+            // (`Prefetch(..., to_attr=...)`), which a later lookup of that name is skipped for.
+            // one `BaseManager.get_queryset` makes carries none
+            let plain = manager_queryset_is_plain(db, env, self_instance);
+            let call_class =
+                |call: &ast::ExprCall| expression_type(&call.func)?.as_class_literal()?.as_static();
+            // what django records as done by the time it reaches each lookup. a lookup that
+            // can't be read may record any name as done, which leaves those after it unchecked
+            let mut done: Option<Vec<&str>> = Some(Vec::new());
+            let mut checked = Vec::new();
+            let mut unchecked = Vec::new();
+            for argument in &call.arguments.args {
+                let Some(lookup) = prefetch_lookup(db, argument, call_class) else {
+                    done = None;
+                    continue;
+                };
+                let through = lookup.through.value.to_str();
+                let skipped = match (&mut done, lookup.prefetch_to) {
+                    (Some(done), Some(prefetch_to)) => {
+                        let skipped = done.contains(&prefetch_to);
+                        done.push(prefetch_to);
+                        if let Some((first, _)) = through.split_once("__") {
+                            done.push(first);
+                        }
+                        skipped
+                    }
+                    (done, _) => {
+                        *done = None;
+                        true
+                    }
+                };
+                if plain && !skipped {
+                    checked.push(lookup.through);
+                } else {
+                    unchecked.push(lookup.through);
+                }
+            }
+            let prefetch = |checked| Strings {
+                checked,
+                ..strings(
+                    FieldSite::QuerysetPrefetchRelated,
+                    FieldReading::PrefetchRelated,
+                )
+            };
+            found.extend(prefetch(true).of(&checked));
+            found.extend(prefetch(false).of(&unchecked));
         }
         _ => {}
     }

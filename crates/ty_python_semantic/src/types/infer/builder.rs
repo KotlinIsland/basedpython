@@ -13504,7 +13504,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
-            django::QuerysetMethodKind::FieldNames => {}
+            // the strings of these are read with the others above
+            django::QuerysetMethodKind::FieldNames
+            | django::QuerysetMethodKind::SelectRelated
+            | django::QuerysetMethodKind::PrefetchRelated
+            | django::QuerysetMethodKind::BulkUpdate => {}
             django::QuerysetMethodKind::Update => {
                 for keyword in &call_expression.arguments.keywords {
                     let Some(arg) = &keyword.arg else {
@@ -13545,54 +13549,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
-            django::QuerysetMethodKind::BulkUpdate => {
-                let Some(fields) = call_expression.arguments.find_argument_value("fields", 1)
-                else {
-                    return;
-                };
-                self.check_django_concrete_field_names(&models, fields, method_name.as_str());
-            }
-            django::QuerysetMethodKind::SelectRelated => {
-                for arg in &call_expression.arguments.args {
-                    let Some(literal) = arg.as_string_literal_expr() else {
-                        continue;
-                    };
-                    let path = literal.value.to_str();
-                    if is_added(path) {
-                        continue;
-                    }
-                    let Some(failure) = models
-                        .iter()
-                        .find_map(|model| django::resolve_select_related(db, env, *model, path))
-                    else {
-                        continue;
-                    };
-                    let Some(builder) = self
-                        .context
-                        .report_lint(&INVALID_FIELD_LOOKUP, literal.range())
-                    else {
-                        continue;
-                    };
-                    let within = if path.contains("__") {
-                        format!("in `{method_name}` path `{path}`")
-                    } else {
-                        format!("in `{method_name}`")
-                    };
-                    match failure {
-                        django::RelationPathFailure::Unknown { model, segment } => {
-                            builder.into_diagnostic(format_args!(
-                                "Model `{model}` has no field `{segment}` ({within})"
-                            ));
-                        }
-                        django::RelationPathFailure::NotFollowable { model, segment } => {
-                            builder.into_diagnostic(format_args!(
-                                "`{segment}` of model `{model}` is not a foreign key or a \
-                                 one-to-one field ({within})"
-                            ));
-                        }
-                    }
-                }
-            }
             django::QuerysetMethodKind::Annotate => {
                 // `QuerySet._annotate` refuses a name of the model's fields only while the
                 // rows are the model's: after `values()` it refuses the names selected
@@ -13619,51 +13575,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         builder.into_diagnostic(format_args!(
                             "The annotation `{name}` conflicts with a field of model `{}`",
                             model.name(db)
-                        ));
-                    }
-                }
-            }
-            django::QuerysetMethodKind::PrefetchRelated => {
-                // a queryset may already carry lookups that store attributes on its rows
-                // (`Prefetch(..., to_attr=...)`), which a later lookup of that name is
-                // skipped for. one `BaseManager.get_queryset` makes carries none
-                if !django::manager_queryset_is_plain(db, env, bound_method.self_instance(db)) {
-                    return;
-                }
-                let call_class = |call: &ast::ExprCall| {
-                    self.try_expression_type(&call.func)?
-                        .as_class_literal()?
-                        .as_static()
-                };
-                // what django records as done by the time it reaches each lookup
-                let mut done: Vec<&str> = Vec::new();
-                for arg in &call_expression.arguments.args {
-                    // a lookup that can't be read may record any name as done
-                    let Some(lookup) = django::prefetch_lookup(db, arg, call_class) else {
-                        break;
-                    };
-                    let Some(prefetch_to) = lookup.prefetch_to else {
-                        break;
-                    };
-                    let through = lookup.through.value.to_str();
-                    let skipped = done.contains(&prefetch_to);
-                    done.push(prefetch_to);
-                    if let Some((first, _)) = through.split_once("__") {
-                        done.push(first);
-                    }
-                    if skipped {
-                        continue;
-                    }
-                    if let Some(django::RelationPathFailure::Unknown { model, segment }) =
-                        models.iter().find_map(|model| {
-                            django::resolve_prefetch_related(db, env, *model, through)
-                        })
-                        && let Some(builder) = self
-                            .context
-                            .report_lint(&INVALID_FIELD_LOOKUP, lookup.through.range())
-                    {
-                        builder.into_diagnostic(format_args!(
-                            "Model `{model}` has no attribute `{segment}` (in `{method_name}`)"
                         ));
                     }
                 }
