@@ -528,7 +528,7 @@ def f(x: int | None) -> int:
 ```by
 def f(x: int) -> int:
     a = x if x > 0 else raise ValueError(x)
-    reveal_type(a)  # revealed: int & not Range[None, 1]
+    reveal_type(a)  # revealed: int & not LiteralRange[None, 1]
     return a
 ```
 

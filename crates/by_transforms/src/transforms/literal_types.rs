@@ -214,10 +214,10 @@ impl<'src> LiteralType<'src> {
                     return;
                 }
             };
-            // a `Range`'s ends are its bounds, written as values as a `Literal`'s are
+            // a `LiteralRange`'s ends are its bounds, written as values as a `Literal`'s are
             if matches!(
                 form,
-                Some(SpecialFormType::Literal | SpecialFormType::Range)
+                Some(SpecialFormType::Literal | SpecialFormType::LiteralRange)
             ) {
                 return;
             }
@@ -817,12 +817,12 @@ mod tests {
         );
     }
 
-    /// a `Range`'s ends are its bounds, not literal types of their own
+    /// a `LiteralRange`'s ends are its bounds, not literal types of their own
     #[test]
     fn range_arguments_unchanged() {
         check(
-            "from ty_extensions import Range\na: Range[3, 10]\nb: Range[None, -1]\n",
-            "from ty_extensions import Range\na: Range[3, 10]\nb: Range[None, -1]\n",
+            "from ty_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
+            "from ty_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
         );
     }
 

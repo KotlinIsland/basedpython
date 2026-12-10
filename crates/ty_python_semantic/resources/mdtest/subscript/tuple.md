@@ -607,7 +607,7 @@ def count(n: int, index: Literal[0, 1]):
     value = 0
     for _ in range(n):
         value = (0, value)[index] + 1
-    reveal_type(value)  # revealed: Range[0, None]
+    reveal_type(value)  # revealed: LiteralRange[0, None]
 ```
 
 ## Union subscript access with non-indexable type

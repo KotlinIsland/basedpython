@@ -2,7 +2,7 @@
 //!
 //! ```py
 //! for i in range(3, 10):
-//!     reveal_type(i)  # revealed: Range[3, 10]
+//!     reveal_type(i)  # revealed: LiteralRange[3, 10]
 //!
 //! reveal_type(11 in range(11))  # revealed: Literal[False]
 //! reveal_type(len(range(1, 10, 2)))  # revealed: Literal[5]

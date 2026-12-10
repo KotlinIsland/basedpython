@@ -397,9 +397,9 @@ impl TypePosWalker<'_> {
                 };
                 if matches!(
                     form,
-                    Some(SpecialFormType::Literal | SpecialFormType::Range)
+                    Some(SpecialFormType::Literal | SpecialFormType::LiteralRange)
                 ) {
-                    // `Literal[1, "a"]` and `Range[0, None]` arguments are value tokens, not
+                    // `Literal[1, "a"]` and `LiteralRange[0, None]` arguments are value tokens, not
                     // type expressions — don't descend
                     return;
                 }

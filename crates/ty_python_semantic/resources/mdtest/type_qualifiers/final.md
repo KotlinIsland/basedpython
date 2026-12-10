@@ -231,7 +231,7 @@ def build_classes(n: int):
             label: Final = C.label + "a"
             data: Final = C.data + b"a"
 
-    reveal_type(C.count)  # revealed: Range[0, None]
+    reveal_type(C.count)  # revealed: LiteralRange[0, None]
     reveal_type(C.label)  # revealed: str
     reveal_type(C.data)  # revealed: bytes
 ```

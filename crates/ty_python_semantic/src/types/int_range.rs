@@ -1,10 +1,10 @@
-//! basedpython integer range types: `ty_extensions.Range[start, stop]`, the set of exact `int`
-//! values `v` with `start <= v < stop`
+//! basedpython integer range types: `ty_extensions.LiteralRange[start, stop]`, the set of exact
+//! `int` values `v` with `start <= v < stop`
 //!
 //! ```py
-//! from ty_extensions import Range
+//! from ty_extensions import LiteralRange
 //!
-//! def f(x: Range[0, 10]): ...
+//! def f(x: LiteralRange[0, 10]): ...
 //! ```
 //!
 //! the values are exact `int`s, as a `Literal[1]` is: an instance of a subclass of `int` is not in
@@ -153,7 +153,8 @@ impl IntInterval {
     /// above it.
     ///
     /// `None` when a piece holds only values past what `i64` can bound from the other side, as
-    /// `Range[0, None]` without `Range[0, 2**63]` does: every int from `2**63` up has no spelling
+    /// `LiteralRange[0, None]` without `LiteralRange[0, 2**63]` does: every int from `2**63` up has
+    /// no spelling
     pub(crate) fn difference(self, other: Self) -> Option<[Option<Self>; 2]> {
         let (lower, upper) = (wide_lower(self.lower), wide_upper(self.upper));
         let (other_lower, other_upper) = (wide_lower(other.lower), wide_upper(other.upper));
@@ -175,9 +176,10 @@ impl IntInterval {
 
     /// the pieces of `self` that none of `covers` holds, given `covers` sorted by their lower ends.
     ///
-    /// a piece holding only ints past what `i64` can bound from the other side (`Range[0, None]`
-    /// without `Range[0, 2**63]`) has no spelling, and is given as the smallest range holding it,
-    /// which is one value larger. asking whether every piece lies somewhere stays sound with it
+    /// a piece holding only ints past what `i64` can bound from the other side
+    /// (`LiteralRange[0, None]` without `LiteralRange[0, 2**63]`) has no spelling, and is given as
+    /// the smallest range holding it, which is one value larger. asking whether every piece lies
+    /// somewhere stays sound with it
     pub(crate) fn uncovered_by(self, covers: &[Self]) -> Vec<Self> {
         let upper = wide_upper(self.upper);
         let mut cursor = wide_lower(self.lower);
@@ -532,10 +534,10 @@ fn floor_div(dividend: i128, divisor: i128) -> Option<i128> {
     }
 }
 
-/// a set of int literals and ranges in one canonical form: no two members overlap, a range
-/// touches no other member, and a literal may touch another literal. so `Range[0, 5] |
-/// Range[5, 9]` is held as `Range[0, 9]`, `Range[0, 5] | Literal[5]` as `Range[0, 6]`, and
-/// `Literal[0, 1]` as written
+/// a set of int literals and ranges in one canonical form: no two members overlap, a range touches
+/// no other member, and a literal may touch another literal. so
+/// `LiteralRange[0, 5] | LiteralRange[5, 9]` is held as `LiteralRange[0, 9]`, `LiteralRange[0, 5] | Literal[5]` as
+/// `LiteralRange[0, 6]`, and `Literal[0, 1]` as written
 ///
 /// the members are a function of the literals and ranges inserted, whatever their order: a
 /// member is a range exactly when a range was inserted somewhere in the run of touching values
@@ -708,8 +710,8 @@ impl IntervalSet {
 /// a value that is both promotable and unpromotable is unpromotable, so every value of the
 /// unpromotable set is cut out of the promotable set when the members are read, and an
 /// unpromotable value never drops into a promotable member. so an unpromotable `Literal[3]` next
-/// to a promotable `Range[0, 10]` gives an unpromotable `Literal[3]` and a promotable
-/// `Range[0, 3] | Range[4, 10]`
+/// to a promotable `LiteralRange[0, 10]` gives an unpromotable `Literal[3]` and a promotable
+/// `LiteralRange[0, 3] | LiteralRange[4, 10]`
 ///
 /// the promotable set is kept as inserted and only cut when it is read. cutting it on insertion
 /// would make the members depend on the order of insertion: a promotable range made only of
@@ -813,11 +815,11 @@ impl IntSet {
     }
 }
 
-/// basedpython: a union's elements with its int literals and ranges merged as one
-/// [`IntervalSet`] merges them, whatever their promotability, since promotability is not
-/// displayed. so an unpromotable `Literal[3]` between the promotable pieces `Range[0, 3]` and
-/// `Range[4, 10]` is shown as `Range[0, 10]`, while `Literal[0, 1]` is shown as written. a merged
-/// range takes the place of the earliest element it holds
+/// basedpython: a union's elements with its int literals and ranges merged as one [`IntervalSet`]
+/// merges them, whatever their promotability, since promotability is not displayed. so an
+/// unpromotable `Literal[3]` between the promotable pieces `LiteralRange[0, 3]` and
+/// `LiteralRange[4, 10]` is shown as `LiteralRange[0, 10]`, while `Literal[0, 1]` is shown as
+/// written. a merged range takes the place of the earliest element it holds
 ///
 /// `None` when no member merges
 pub(crate) fn merged_int_members<'db>(
@@ -871,13 +873,14 @@ pub(crate) fn merged_int_members<'db>(
 ///     i += 1
 /// ```
 ///
-/// gives `Literal[0, 1, 2, 3, 4]`, then the range `Range[0, 6]`, whose lower end is the literal 0
-/// and stays. a literal is never widened, so a loop can put a new one just past a range in every
-/// round, and a range that takes it in on the next round would have its end kept by a literal that
-/// was itself new: `Range[None, 8] | Literal[9]` becomes `Range[None, 10] | Literal[11]`, then
-/// `Range[None, 12] | Literal[13]`, and the rounds never settle. a range that holds a range of the
-/// previous round has grown out of it, so only the ends of the previous round's ranges keep its
-/// ends, and every closed end left is one of those
+/// gives `Literal[0, 1, 2, 3, 4]`, then the range `LiteralRange[0, 6]`, whose lower end is the
+/// literal 0 and stays. a literal is never widened, so a loop can put a new one just past a range
+/// in every round, and a range that takes it in on the next round would have its end kept by a
+/// literal that was itself new: `LiteralRange[None, 8] | Literal[9]` becomes
+/// `LiteralRange[None, 10] | Literal[11]`, then `LiteralRange[None, 12] | Literal[13]`, and the
+/// rounds never settle. a range that holds a range of the previous round has grown out of it, so
+/// only the ends of the previous round's ranges keep its ends, and every closed end left is one of
+/// those
 #[derive(Clone, Debug, Default, PartialEq, Eq, get_size2::GetSize)]
 pub(crate) struct StableEnds {
     /// the ranges of the previous type, each holding at least two values, without repeats
@@ -1186,7 +1189,7 @@ mod tests {
         );
 
         // promotability is not displayed, so the pieces are shown as the values they hold
-        assert_eq!(kept.display(&db, &env).to_string(), "Range[0, 10]");
+        assert_eq!(kept.display(&db, &env).to_string(), "LiteralRange[0, 10]");
         assert_eq!(
             kept.promote_numbers(&db, &env, crate::types::NumericPromotion::SpecialCase),
             KnownClass::Int.to_instance(&db, &env)
@@ -1464,8 +1467,8 @@ mod tests {
         let range = |lower, upper| interval(lower, upper).to_type(&db, true);
         let union = |left, right| UnionType::from_elements(&db, &env, [left, right]);
 
-        // `Range[None, 8] | Literal[9]` grows into `Range[None, 10]`, whose upper end is only the
-        // end of the literal it took in
+        // `LiteralRange[None, 8] | Literal[9]` grows into `LiteralRange[None, 10]`, whose upper end
+        // is only the end of the literal it took in
         assert_eq!(
             range(None, Some(9)).widen_growing_ranges(
                 &db,

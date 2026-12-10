@@ -1895,8 +1895,8 @@ pub enum ParametricIsPlan {
     /// regular expression, which spells the same language `matches_str` decides
     Pattern(String),
     /// basedpython: `type(value) is int and <lower> <= value <= <upper>` — a range target,
-    /// `Range[0, 10]`, which holds exactly the ints between its inclusive ends. an open end is
-    /// left out of the test
+    /// `LiteralRange[0, 10]`, which holds exactly the ints between its inclusive ends. an open end
+    /// is left out of the test
     IntRange {
         lower: Option<i64>,
         upper: Option<i64>,

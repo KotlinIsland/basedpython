@@ -130,7 +130,8 @@ pub enum CastCheck {
     Members(LiteralMembers),
 }
 
-/// basedpython: the values a `Literal` or `Range` target admits, as a checked cast tests them
+/// basedpython: the values a `Literal` or `LiteralRange` target admits, as a checked cast tests
+/// them
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiteralMembers {
     /// the python spellings of the single values, tested with `in`
@@ -140,7 +141,7 @@ pub struct LiteralMembers {
     pub int_ranges: Vec<(Option<i64>, Option<i64>)>,
 }
 
-/// basedpython: the values a `Literal` or `Range` target admits, when every arm
+/// basedpython: the values a `Literal` or `LiteralRange` target admits, when every arm
 /// of `ty` is a literal whose value has a spelling or a range.
 ///
 /// An enum member is deliberately excluded: its spelling depends on the enum's

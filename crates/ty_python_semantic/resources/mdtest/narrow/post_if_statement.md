@@ -64,7 +64,7 @@ def _(x: int | None):
     elif x > 50:
         x = 50
 
-    reveal_type(x)  # revealed: int & ~Range[51, None]
+    reveal_type(x)  # revealed: int & ~LiteralRange[51, None]
 ```
 
 ## Narrowing is preserved when a terminal branch prevents a path from flowing through

@@ -92,7 +92,7 @@ pub(crate) enum HoleShape {
     Int,
     /// exactly one extended grapheme cluster (`Character`)
     Grapheme,
-    /// the decimal rendering of an `int` inside a range, `Range[0, 10]`
+    /// the decimal rendering of an `int` inside a range, `LiteralRange[0, 10]`
     Range(IntInterval),
 }
 

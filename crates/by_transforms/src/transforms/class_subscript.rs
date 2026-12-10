@@ -156,7 +156,7 @@ impl ClassSubscripts<'_> {
         };
         if matches!(
             form,
-            Some(SpecialFormType::Literal | SpecialFormType::Range)
+            Some(SpecialFormType::Literal | SpecialFormType::LiteralRange)
         ) {
             return;
         }

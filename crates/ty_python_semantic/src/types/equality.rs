@@ -1027,8 +1027,8 @@ fn builtin_literal_constraint<'db>(
 
     if !condition_expects_equality {
         // basedpython: the branch where an equality is false rules out the values equal to the
-        // right side only when it is one value. `x != y` with `y: Range[0, 10]` holds for `x = 3`
-        // when `y` was 5
+        // right side only when it is one value. `x != y` with `y: LiteralRange[0, 10]` holds for
+        // `x = 3` when `y` was 5
         if !right.kind().holds_one_value() {
             return None;
         }

@@ -3290,10 +3290,10 @@ impl<'db> Type<'db> {
     ///     i += 1
     /// ```
     ///
-    /// grows `i` until the union limit makes its literals the range `Range[0, 5]`. its lower end
-    /// is the literal 0 of the previous round and stays, its upper end is new and opens, giving
-    /// `Range[0, None]`. every closed end left is an end of `previous`, so the ends cannot keep
-    /// moving
+    /// grows `i` until the union limit makes its literals the range `LiteralRange[0, 5]`. its lower
+    /// end is the literal 0 of the previous round and stays, its upper end is new and opens, giving
+    /// `LiteralRange[0, None]`. every closed end left is an end of `previous`, so the ends cannot
+    /// keep moving
     fn widen_growing_ranges(
         self,
         db: &'db dyn Db,

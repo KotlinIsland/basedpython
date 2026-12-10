@@ -1801,11 +1801,11 @@ mod tests {
     #[test]
     fn range_rhs_checks_class_and_ends() {
         let out = out(indoc! {"
-            from ty_extensions import Range
+            from ty_extensions import LiteralRange
 
             def f(x: object) -> None:
-                print(x is Range[0, 10])
-                print(x is Range[None, 9])
+                print(x is LiteralRange[0, 10])
+                print(x is LiteralRange[None, 9])
         "});
         assert!(
             out.contains("print((type(x) is int and 0 <= x <= 9))"),

@@ -7,7 +7,7 @@
 # so we'll still infer the correct type:
 
 # error: [invalid-syntax] "Expected `in`, found identifier"
-# revealed: Range[0, 3]
+# revealed: LiteralRange[0, 3]
 [reveal_type(a) for a range(3)]
 
 

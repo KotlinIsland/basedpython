@@ -119,7 +119,7 @@ what a type is allowed to say
 - [infinity and nan float literals](float-literals.md)
 - [literal type promotion](literal-types.md)
 - [template literal types](template-literal-types.md)
-- [integer range types (`Range[start, stop]`)](range-types.md) — the bounds of an `int`, from
+- [integer range types (`LiteralRange[start, stop]`)](range-types.md) — the bounds of an `int`, from
     `range(...)`, arithmetic and comparisons
 - [use-site type modifiers (`literal T`, `final T`)](type-modifiers.md)
 - [symbolic operations in types](symbolic-type-ops.md)

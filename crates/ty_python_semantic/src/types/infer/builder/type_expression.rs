@@ -4499,7 +4499,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
                 ty
             }
-            SpecialFormType::Range => self.infer_range_type_expression(subscript),
+            SpecialFormType::LiteralRange => self.infer_range_type_expression(subscript),
             SpecialFormType::Overlapping => {
                 let arguments = if let ast::Expr::Tuple(tuple) = arguments_slice
                     && !tuple.is_anon_named_tuple
@@ -4932,7 +4932,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
-    /// basedpython: `ty_extensions.Range[start, stop]`, the exact ints `v` with
+    /// basedpython: `ty_extensions.LiteralRange[start, stop]`, the exact ints `v` with
     /// `start <= v < stop`. its arguments are values, as `Literal`'s are: an int literal, a
     /// negated one, or `None` for an open end
     fn infer_range_type_expression(&mut self, subscript: &ast::ExprSubscript) -> Type<'db> {
@@ -4960,7 +4960,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 report_invalid_argument_number_to_special_form(
                     &self.context,
                     subscript,
-                    SpecialFormType::Range,
+                    SpecialFormType::LiteralRange,
                     arguments.len(),
                     2,
                 );
@@ -4973,7 +4973,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         ty
     }
 
-    /// read one argument of `Range`, reporting it when it is not an int literal or `None`
+    /// read one argument of `LiteralRange`, reporting it when it is not an int literal or `None`
     fn infer_range_end(&mut self, argument: &ast::Expr) -> Option<RangeEnd> {
         // `None` for a number that is not an int, `Some(None)` for an int past `u64`
         let magnitude = |number: &ast::ExprNumberLiteral| match &number.value {
@@ -5003,13 +5003,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         if end.is_none()
             && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, argument)
         {
-            builder.into_diagnostic("Type arguments for `Range` must be int literals or `None`");
+            builder.into_diagnostic(
+                "Type arguments for `LiteralRange` must be int literals or `None`",
+            );
         }
         end
     }
 
-    /// the type `Range[start, stop]` denotes, or `None` when the ends do not name a range
-    /// `Range` can spell, which is reported
+    /// the type `LiteralRange[start, stop]` denotes, or `None` when the ends do not name a range
+    /// `LiteralRange` can spell, which is reported
     fn range_from_ends(
         &mut self,
         subscript: &ast::ExprSubscript,
@@ -5034,7 +5036,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 report(
                     self,
                     start_node,
-                    "The start of a `Range` must be between `-2**63` and `2**63 - 1`",
+                    "The start of a `LiteralRange` must be between `-2**63` and `2**63 - 1`",
                 );
                 return None;
             }
@@ -5050,7 +5052,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 report(
                     self,
                     stop_node,
-                    "The stop of a `Range` must be between `-2**63` and `2**63`",
+                    "The stop of a `LiteralRange` must be between `-2**63` and `2**63`",
                 );
                 return None;
             }
@@ -5059,7 +5061,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             && i128::from(lower) >= stop
         {
             if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                builder.into_diagnostic("A `Range` must hold at least one value; use `Never`");
+                builder
+                    .into_diagnostic("A `LiteralRange` must hold at least one value; use `Never`");
             }
             return None;
         }
@@ -5071,7 +5074,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     report(
                         self,
                         stop_node,
-                        "A `Range` open below must stop above `-2**63`",
+                        "A `LiteralRange` open below must stop above `-2**63`",
                     );
                     return None;
                 };
@@ -5870,8 +5873,8 @@ fn is_keyword_variadic(elt: &ast::Expr) -> bool {
     }
 }
 
-/// basedpython: one end of a `Range[start, stop]` as written, before it is checked against what
-/// a range can spell
+/// basedpython: one end of a `LiteralRange[start, stop]` as written, before it is checked against
+/// what a range can spell
 #[derive(Copy, Clone, Debug)]
 enum RangeEnd {
     /// `None`

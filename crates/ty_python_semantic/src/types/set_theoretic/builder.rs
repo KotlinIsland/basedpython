@@ -150,10 +150,11 @@ fn has_unrelated_nominal_bound<'db>(
     })
 }
 
-/// basedpython: join `(T & ~A) | (T & ~B)`, whose negative parts differ only in their int
-/// literals and ranges, into `T & ~C`, where `C` is the overlap of those int sets: a value
-/// outside either set is outside their overlap. so `int & ~Range[None, 10] | int & ~Range[10,
-/// None]` is `int`, and `int & ~Range[0, 10] | int & ~Range[5, 15]` is `int & ~Range[5, 10]`
+/// basedpython: join `(T & ~A) | (T & ~B)`, whose negative parts differ only in their int literals
+/// and ranges, into `T & ~C`, where `C` is the overlap of those int sets: a value outside either
+/// set is outside their overlap. so `int & ~LiteralRange[None, 10] | int & ~LiteralRange[10, None]`
+/// is `int`, and `int & ~LiteralRange[0, 10] | int & ~LiteralRange[5, 15]` is
+/// `int & ~LiteralRange[5, 10]`
 ///
 /// the parts are compared by identity and the int sets by arithmetic, with no relation query,
 /// so this holds in cycle recovery too
@@ -334,8 +335,8 @@ fn normalize_covered_literal_exclusions<'db>(
     if literals.is_empty() {
         return false;
     }
-    // basedpython: the int literals and ranges cover an excluded int literal or range between
-    // them, as `Range[0, 5] | Range[5, 10]` covers `Literal[7]` and `Range[2, 8]`
+    // basedpython: the int literals and ranges cover an excluded int literal or range between them,
+    // as `LiteralRange[0, 5] | LiteralRange[5, 10]` covers `Literal[7]` and `LiteralRange[2, 8]`
     let mut ints = IntervalSet::default();
     for (position, ty) in types.iter().enumerate() {
         if let Some(interval) = IntInterval::of_type(db, *ty) {
@@ -2942,15 +2943,16 @@ impl<'db> InnerIntersectionBuilder<'db> {
     }
 
     /// basedpython: cut the negative int literals and ranges out of a positive range, leaving at
-    /// most two pieces of it for each, so that `Range[0, 10] & ~Literal[5]` is
-    /// `Range[0, 5] | Range[6, 10]`. the rest of the intersection applies to every piece.
+    /// most two pieces of it for each, so that `LiteralRange[0, 10] & ~Literal[5]` is
+    /// `LiteralRange[0, 5] | LiteralRange[6, 10]`. the rest of the intersection applies to every
+    /// piece.
     ///
     /// a truthiness guard is applied the same way, as 0 is the only falsy int: `AlwaysTruthy`
     /// (or `~AlwaysFalsy`) cuts 0 out of the range, and `AlwaysFalsy` (or `~AlwaysTruthy`) keeps
     /// only 0. every piece then answers the guard, so the guard is dropped
     ///
     /// a negative is left standing when a piece it leaves holds only ints no `i64` can bound
-    /// from the other side, as `Range[0, None] & ~Range[0, 2**63]` does
+    /// from the other side, as `LiteralRange[0, None] & ~LiteralRange[0, 2**63]` does
     fn split_int_range(
         &self,
         db: &'db dyn Db,

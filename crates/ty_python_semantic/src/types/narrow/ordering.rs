@@ -2,13 +2,13 @@
 //! int set: int literals, bool literals and ranges
 //!
 //! ```py
-//! from ty_extensions import Range
+//! from ty_extensions import LiteralRange
 //!
-//! def f(x: Range[0, 100], n: int):
+//! def f(x: LiteralRange[0, 100], n: int):
 //!     if x > 9:
-//!         reveal_type(x)  # revealed: Range[10, 100]
+//!         reveal_type(x)  # revealed: LiteralRange[10, 100]
 //!     if n > 9:
-//!         reveal_type(n)  # revealed: int & ~Range[None, 10]
+//!         reveal_type(n)  # revealed: int & ~LiteralRange[None, 10]
 //! ```
 //!
 //! against a set rather than one value, a branch keeps what is true for some value of it: in
@@ -21,8 +21,8 @@
 //! - a bool literal is dropped when its value is excluded
 //! - `int`, `final int` and a type variable bound or constrained to `int` may hold a value that is
 //!   not an exact int (a subclass instance, which may override the comparison, or `True`), so
-//!   they are intersected with the negated excluded set, `int & ~Range[None, 10]`, which keeps
-//!   every such value
+//!   they are intersected with the negated excluded set, `int & ~LiteralRange[None, 10]`, which
+//!   keeps every such value
 //! - any other member is left alone
 
 use std::slice;

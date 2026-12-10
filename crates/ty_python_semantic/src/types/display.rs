@@ -2639,12 +2639,12 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                         enum_literal.name(db)
                     )
                 }
-                // basedpython: a range is spelled as `ty_extensions.Range` takes it, with the
-                // half-open `stop` one past the largest value
+                // basedpython: a range is spelled as `ty_extensions.LiteralRange` takes it, with
+                // the half-open `stop` one past the largest value
                 LiteralValueTypeKind::IntRange(range) => {
                     let interval = range.interval(db);
-                    f.with_type(Type::SpecialForm(SpecialFormType::Range))
-                        .write_str("Range")?;
+                    f.with_type(Type::SpecialForm(SpecialFormType::LiteralRange))
+                        .write_str("LiteralRange")?;
                     f.write_char('[')?;
                     match interval.lower() {
                         Some(lower) => write!(f.with_type(self.ty), "{lower}")?,

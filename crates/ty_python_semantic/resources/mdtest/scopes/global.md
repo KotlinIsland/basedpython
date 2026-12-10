@@ -575,7 +575,7 @@ def f():
     global x
     x += 1
 
-reveal_type(x)  # revealed: Range[1, None]
+reveal_type(x)  # revealed: LiteralRange[1, None]
 ```
 
 ## Nested `global` bindings are visible in intervening scopes

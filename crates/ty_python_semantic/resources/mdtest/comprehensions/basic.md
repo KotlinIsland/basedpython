@@ -3,7 +3,7 @@
 ## Basic comprehensions
 
 ```py
-# revealed: Range[0, 3]
+# revealed: LiteralRange[0, 3]
 [reveal_type(x) for x in range(3)]
 
 class Row:
@@ -17,10 +17,10 @@ class Table:
 # revealed: tuple[int, range]
 [reveal_type((cell, row)) for row in Table() for cell in row]
 
-# revealed: Range[0, 3]
+# revealed: LiteralRange[0, 3]
 {reveal_type(x): 0 for x in range(3)}
 
-# revealed: Range[0, 3]
+# revealed: LiteralRange[0, 3]
 {0: reveal_type(x) for x in range(3)}
 ```
 
@@ -76,7 +76,7 @@ class InvalidBoolReturn:
 ## Nested comprehension
 
 ```py
-# revealed: tuple[Range[0, 3], Range[0, 3]]
+# revealed: tuple[LiteralRange[0, 3], LiteralRange[0, 3]]
 [[reveal_type((x, y)) for x in range(3)] for y in range(3)]
 ```
 
@@ -349,14 +349,14 @@ Iterating over an unbound iterable yields `Unknown`:
 # revealed: Unknown
 [reveal_type(z) for z in x]
 
-# error: [not-iterable] "Object of type `Range[0, 3]` is not iterable"
-# revealed: tuple[Range[0, 3], Unknown]
+# error: [not-iterable] "Object of type `LiteralRange[0, 3]` is not iterable"
+# revealed: tuple[LiteralRange[0, 3], Unknown]
 [reveal_type((x, z)) for x in range(3) for z in x]
 
 # error: [unresolved-reference] "Name `foo` used when not defined"
 foo
 foo = [
-    # revealed: tuple[Range[0, 3], Unknown]
+    # revealed: tuple[LiteralRange[0, 3], Unknown]
     reveal_type((x, z))
     for x in range(3)
     # error: [unresolved-reference] "Name `foo` used when not defined"
@@ -364,7 +364,7 @@ foo = [
 ]
 
 baz = [
-    # revealed: tuple[Range[0, 3], Unknown]
+    # revealed: tuple[LiteralRange[0, 3], Unknown]
     reveal_type((x, z))
     for x in range(3)
     # error: [unresolved-reference] "Name `baz` used when not defined"

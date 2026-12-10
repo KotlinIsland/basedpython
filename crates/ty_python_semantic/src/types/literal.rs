@@ -103,7 +103,7 @@ pub(crate) enum LiteralValueTypeKind<'db> {
     /// basedpython: the set of strings an f-string pattern produces, e.g.
     /// `f"v{int}"`. See [`TemplateLiteralType`].
     Template(TemplateLiteralType<'db>),
-    /// basedpython: a range of at least two exact ints, `Range[0, 10]`. See [`IntRangeType`]
+    /// basedpython: a range of at least two exact ints, `LiteralRange[0, 10]`. See [`IntRangeType`]
     IntRange(IntRangeType<'db>),
 }
 

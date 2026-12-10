@@ -1007,7 +1007,7 @@ so the bound also leaves out the exact ints above 5
 def opcode(proto):
     assert isinstance(proto, int) and proto <= 5
 
-reveal_type(opcode)  # revealed: def opcode(proto: some int & ~Range[6, None])
+reveal_type(opcode)  # revealed: def opcode(proto: some int & ~LiteralRange[6, None])
 
 opcode(1)  # ok
 opcode("a")  # error: [invalid-argument-type]

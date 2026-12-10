@@ -148,8 +148,8 @@ i = 0
 reveal_type(i)  # revealed: Literal[0]
 while random():
     i += 1
-    reveal_type(i)  # revealed: Range[1, None]
-reveal_type(i)  # revealed: Range[0, None]
+    reveal_type(i)  # revealed: LiteralRange[1, None]
+reveal_type(i)  # revealed: LiteralRange[0, None]
 ```
 
 ### A binding that didn't exist before the loop started
@@ -163,7 +163,7 @@ while i < 1_000_000:
         loop_only = 0
     i += 1
 # error: [possibly-unresolved-reference]
-reveal_type(loop_only)  # revealed: Range[0, None]
+reveal_type(loop_only)  # revealed: LiteralRange[0, None]
 ```
 
 ### A more complex example
@@ -327,7 +327,7 @@ while random():
 ```py
 i = 0
 while (i := i + 1) < 1_000_000:
-    reveal_type(i)  # revealed: Range[1, 1000000]
+    reveal_type(i)  # revealed: LiteralRange[1, 1000000]
 ```
 
 ### "Member" (as opposed to "symbol") places are also given loopback bindings
@@ -341,7 +341,7 @@ my_dict["x"] = 0
 reveal_type(my_dict["x"])  # revealed: Literal[0]
 while random():
     my_dict["x"] += 1
-reveal_type(my_dict["x"])  # revealed: Range[0, None]
+reveal_type(my_dict["x"])  # revealed: LiteralRange[0, None]
 ```
 
 ### `del` prevents bindings from reaching the loopback
@@ -514,7 +514,7 @@ def random() -> bool:
 x = 0
 while random():
     x, y = x + 1, None
-    reveal_type(x)  # revealed: Range[1, None]
+    reveal_type(x)  # revealed: LiteralRange[1, None]
 ```
 
 ### Avoid oscillations
@@ -1037,9 +1037,9 @@ def escaped(limit: int) -> int:
                 break
             zr = zr * zr + cr
             k = k + 1
-            reveal_type(k)  # revealed: Range[1, None]
+            reveal_type(k)  # revealed: LiteralRange[1, None]
         px = px + 1
-        reveal_type(px)  # revealed: Range[1, 21]
+        reveal_type(px)  # revealed: LiteralRange[1, 21]
     return px
 ```
 

@@ -5,36 +5,36 @@ program knows about an integer's bounds through iteration, arithmetic and
 comparisons
 
 ```py
-from ty_extensions import Range
+from ty_extensions import LiteralRange
 
 for i in range(3, 10):
-    reveal_type(i)      # Range[3, 10]
-    reveal_type(i + 1)  # Range[4, 11]
+    reveal_type(i)      # LiteralRange[3, 10]
+    reveal_type(i + 1)  # LiteralRange[4, 11]
 
 reveal_type(11 in range(11))  # Literal[False]
 
-def f(x: Range[0, 100]):
+def f(x: LiteralRange[0, 100]):
     if x > 9:
-        reveal_type(x)  # Range[10, 100]
+        reveal_type(x)  # LiteralRange[10, 100]
 ```
 
 ## the type
 
-`Range[start, stop]` is the set of exact `int` values `v` with
+`LiteralRange[start, stop]` is the set of exact `int` values `v` with
 `start <= v < stop`. the bounds read as `range()`'s own arguments, half-open, so
-the elements of `range(3, 10)` are `Range[3, 10]`
+the elements of `range(3, 10)` are `LiteralRange[3, 10]`
 
-- an end written `None` is open: `Range[10, None]` is every exact int from 10
-    up, `Range[None, 0]` every negative one
+- an end written `None` is open: `LiteralRange[10, None]` is every exact int from 10
+    up, `LiteralRange[None, 0]` every negative one
 - the values are exact `int`s, as a `Literal[1]` is: an instance of a subclass of
     `int` is not in a range, and neither is `True` or `False`. this matches
     `Literal`, where `Literal[1]` and `Literal[True]` are distinct, disjoint types
 - a range is a subtype of `int`, and is accepted where `final int` is
 - the bounds are `i64`, like int literals. an open end is unbounded, so
-    `Range[0, None]` also holds the ints past `i64::MAX` that no literal can
+    `LiteralRange[0, None]` also holds the ints past `i64::MAX` that no literal can
     name
 
-there is no step. `range(0, 10, 2)` yields `Range[0, 9]`, the interval its
+there is no step. `range(0, 10, 2)` yields `LiteralRange[0, 9]`, the interval its
 elements span. this is sound and loses only the gaps; see [a step](#a-step)
 for why it is left out of the first version
 
@@ -43,22 +43,22 @@ for why it is left out of the first version
 the constructor reduces what it is handed, so each set has one spelling where
 it can:
 
-- an empty range is `Never`: `Range[5, 5]`, `Range[5, 3]`
-- a range of one value is that literal: `Range[5, 6]` is `Literal[5]`
-- otherwise it is a range type of at least two values. `Range[None, None]`,
+- an empty range is `Never`: `LiteralRange[5, 5]`, `LiteralRange[5, 3]`
+- a range of one value is that literal: `LiteralRange[5, 6]` is `Literal[5]`
+- otherwise it is a range type of at least two values. `LiteralRange[None, None]`,
     every exact int, is a range type too. it is a subtype of `final int` and not
     the same type: `final int` admits any value whose class is `int`, including
     a value typed `int` (see `restriction_admits` in `types/restricted.rs`), so
     it cannot stand for a set of exact values
 
 a union of int literals is *not* rewritten into a range: `Literal[0, 1]` and
-`Range[0, 2]` are the same set written two ways, and the relations below treat
+`LiteralRange[0, 2]` are the same set written two ways, and the relations below treat
 them as equivalent. turning every literal union into a range would change the
 display of `Literal[...]` unions everywhere, including in `.py` files
 
 ### the special form
 
-`Range` is a `ty_extensions` special form, beside `UnsafeUnion`, `Not` and
+`LiteralRange` is a `ty_extensions` special form, beside `UnsafeUnion`, `Not` and
 `Intersection`. it takes exactly two arguments, each an int literal (a `-`
 before it is allowed) or `None`
 
@@ -66,24 +66,24 @@ before it is allowed) or `None`
     every range has a spelling, including one whose last value is `i64::MAX`.
     `-2**63` reaches the special form as a unary minus on a number past `i64`,
     and is read as `i64::MIN`
-- `Range[None, -2**63]` is non-empty but its last value is below `i64::MIN`,
+- `LiteralRange[None, -2**63]` is non-empty but its last value is below `i64::MIN`,
     so it has no representation and is an `invalid-type-form`
-- anything else is an `invalid-type-form`: one argument (`Range[10]` would read
+- anything else is an `invalid-type-form`: one argument (`LiteralRange[10]` would read
     as "the value 10"), three arguments, a bool, a float, a name
-- an empty range (`Range[5, 5]`) is an `invalid-type-form` too. it would mean
+- an empty range (`LiteralRange[5, 5]`) is an `invalid-type-form` too. it would mean
     `Never`, which has its own spelling, so writing it is a mistake
 
 the arguments are values, as they are in `Literal[...]`, so in a `.by` file the
-literal-type promotion must not rewrite `Range[3, 10]` into
-`Range[Literal[3], Literal[10]]`. `transforms/literal_types.rs` already
-exempts `Literal` and `Annotated` this way, and `Range` joins them. at runtime
-the import binds `Range = _TyExtMarker`, as every other `ty_extensions` name
+literal-type promotion must not rewrite `LiteralRange[3, 10]` into
+`LiteralRange[Literal[3], Literal[10]]`. `transforms/literal_types.rs` already
+exempts `Literal` and `Annotated` this way, and `LiteralRange` joins them. at runtime
+the import binds `LiteralRange = _TyExtMarker`, as every other `ty_extensions` name
 does
 
 ### display
 
-`Range[3, 10]`, `Range[10, None]`, `Range[None, 10]`, the same in `.py` and
-`.by` files. a union shows each member: `Range[0, 5] | Literal[7]`.
+`LiteralRange[3, 10]`, `LiteralRange[10, None]`, `LiteralRange[None, 10]`, the same in `.py` and
+`.by` files. a union shows each member: `LiteralRange[0, 5] | Literal[7]`.
 promotability is not part of the display, so the union's int members are shown
 as the canonical intervals of all their values together, whichever set (see
 [unions](#unions)) each value sits in
@@ -111,16 +111,16 @@ real work:
     overlaps the int literals inside it and the ranges it intersects
 - `splits_literals` (`set_theoretic/builder.rs`), which lets `reduce_literals`
     judge a whole literal group by its first member: a range against the int
-    group must split, or adding `Range[0, 10]` to `Literal[5, 100]` drops `100`
+    group must split, or adding `LiteralRange[0, 10]` to `Literal[5, 100]` drops `100`
 - `comparison_class` / `WideLiteralComparison` (`literal.rs`), which match
     values by key: a range has no single key, so `comparison_class` is `None`
 - `HoleShape::of` (`template.rs`), which reads a template hole's class: a
-    `Range[0, 10]` hole must not be shape `Int`, or `f"{int}"` is a subtype of
-    `f"{Range[0, 10]}"`. a range hole has its own shape carrying the bounds:
+    `LiteralRange[0, 10]` hole must not be shape `Int`, or `f"{int}"` is a subtype of
+    `f"{LiteralRange[0, 10]}"`. a range hole has its own shape carrying the bounds:
     a range shape is contained in the `Int` shape and in a wider range shape,
     never the reverse, and a string matches it when it is the decimal spelling of
     an int inside the bounds. its `regex()` is `None`, as for a hole no regex can
-    test, so a checked cast to `f"v{Range[0, 10]}"` is not given the `Int` regex
+    test, so a checked cast to `f"v{LiteralRange[0, 10]}"` is not given the `Int` regex
     that would accept `"v50"`
 - `literal_members` (`soundness.rs`), the runtime target for checked casts and
     soundness checks, which otherwise falls back to `isinstance(v, int)`: a range
@@ -133,7 +133,7 @@ real work:
 
 a range carries `LiteralFlags::PROMOTABLE` exactly where an int literal would,
 and promotes to `int` wherever an int literal promotes. without this,
-`[i for i in range(10)]` would infer `list[Range[0, 10]]`, and appending `-1`
+`[i for i in range(10)]` would infer `list[LiteralRange[0, 10]]`, and appending `-1`
 to it would be an error
 
 ## relations
@@ -151,8 +151,8 @@ with the other literal arms in `relation.rs`:
     the range is covered. otherwise each remaining piece is checked against the
     union's other members through the ordinary union arm, so a type variable, an
     `int` or a protocol in the union still gets its say. this is what makes
-    `Range[0, 2]` and `Literal[0, 1]` equivalent, and
-    `Range[0, 10] ≤ Range[0, 5] | Range[5, 10]`
+    `LiteralRange[0, 2]` and `Literal[0, 1]` equivalent, and
+    `LiteralRange[0, 10] ≤ LiteralRange[0, 5] | LiteralRange[5, 10]`
 - disjointness: a range is disjoint from an int literal outside it, from a
     range it does not overlap, from every bool literal, and from any class `int`
     is disjoint from
@@ -172,8 +172,8 @@ the element keeps two interval sets, the unpromotable values and the
 promotable ones, and these rules apply within each set:
 
 - a literal or range inside another member of the same set is dropped
-- members that overlap or touch merge: `Range[0, 5] | Range[5, 9]` is
-    `Range[0, 9]`, `Range[0, 5] | Literal[5]` is `Range[0, 6]`
+- members that overlap or touch merge: `LiteralRange[0, 5] | LiteralRange[5, 9]` is
+    `LiteralRange[0, 9]`, `LiteralRange[0, 5] | Literal[5]` is `LiteralRange[0, 6]`
 - two literals do not merge with each other, only with a range: `Literal[0, 1]`
     stays as written
 
@@ -181,8 +181,8 @@ across the two sets, promotability follows `Redundancy { pure: false }` and
 today's literal group, where a promotable value that is also unpromotable is
 unpromotable: every value the unpromotable set holds is cut out of the
 promotable set, and an unpromotable value is never dropped into a promotable
-member. so an unpromotable `Literal[3]` next to a promotable `Range[0, 10]`
-gives an unpromotable `Literal[3]` and a promotable `Range[0, 3] | Range[4, 10]`, and promoting the union still gives `int`
+member. so an unpromotable `Literal[3]` next to a promotable `LiteralRange[0, 10]`
+gives an unpromotable `Literal[3]` and a promotable `LiteralRange[0, 3] | LiteralRange[4, 10]`, and promoting the union still gives `int`
 
 - below the literal limit the members are a function of the set of values and
     flags added, not of the order they came in, because each set is canonical
@@ -195,7 +195,7 @@ gives an unpromotable `Literal[3]` and a promotable `Range[0, 3] | Range[4, 10]`
     does `final int`
 - two intersections with the same positive part whose negative parts differ
     only in their int sets join into one, negating the overlap of those sets:
-    `int & ~Range[None, 10] | int & ~Range[10, None]` is `int`. this is how the
+    `int & ~LiteralRange[None, 10] | int & ~LiteralRange[10, None]` is `int`. this is how the
     two branches of an ordering narrowing of `int` join back up when the
     narrowing formula itself does not reduce (a branch holding a call keeps a
     reachability atom)
@@ -240,7 +240,7 @@ folds sit both in `infer_binary_type_comparison_inner` and in
 `fold_literal_rich_comparison` (`infer/comparisons.rs`), the second copy that
 type expressions use. so they apply in value expressions and, through
 [symbolic type ops](../features/symbolic-type-ops.md), in type expressions too:
-`x: Range[0, 10] + 1` is `Range[1, 11]`
+`x: LiteralRange[0, 10] + 1` is `LiteralRange[1, 11]`
 
 ### arithmetic
 
@@ -257,7 +257,7 @@ bound. an open end is ±∞, with the limits these rules state
     as `x // 0` does on literals
 - `%` by a divisor that excludes 0: python's result has the divisor's sign and
     is smaller in magnitude. for a positive divisor whose largest value is `m`,
-    the result is `Range[0, m]`; if the divisor is one literal `m` and the
+    the result is `LiteralRange[0, m]`; if the divisor is one literal `m` and the
     dividend lies inside one period `[k*m, (k+1)*m)`, the result is the dividend
     shifted down by `k*m`. a negative divisor mirrors this. a divisor that may be
     0 gives `int`
@@ -269,7 +269,7 @@ bound. an open end is ±∞, with the limits these rules state
 
 `<`, `<=`, `>`, `>=`, `==`, `!=` between these operands give `Literal[True]`
 when every pair of values compares true, `Literal[False]` when none does, else
-`bool`. a bool operand counts as its value, so `Range[0, 5] == True` is
+`bool`. a bool operand counts as its value, so `LiteralRange[0, 5] == True` is
 `bool`. a comparison with anything else (a float literal, `int`) keeps today's
 dunder dispatch
 
@@ -325,11 +325,11 @@ from the payload the type answers three questions exactly:
     step yields values in `[start, stop - 1]`, a negative one in
     `[stop + 1, start]`; the element type is the hull of these over every
     allowed `start`, `stop` and step sign. so for a positive step it is
-    `Range[min(start), max(stop))`, for a negative step
-    `Range[min(stop) + 1, max(start) + 1)`, and for a step of either sign the
+    `LiteralRange[min(start), max(stop))`, for a negative step
+    `LiteralRange[min(stop) + 1, max(start) + 1)`, and for a step of either sign the
     hull of both. an unknown argument opens only the end it bounds, since a
     range iterator yields exact ints whatever its arguments were:
-    `range(len(xs))` iterates as `Range[0, None]`. a range known to be empty
+    `range(len(xs))` iterates as `LiteralRange[0, None]`. a range known to be empty
     iterates as `Never`. the hook is a new `KnownInstance` arm in `try_iterate`
     (`types/iteration.rs`)
 - **`in`**: `x in r` with an int literal, bool literal or range `x` is
@@ -371,7 +371,7 @@ each member of `x`'s type narrows on its own:
     hold a value that is not an exact int: an instance of a subclass, which may
     override the comparison, or `True`, or an `IntEnum` member (`final int`
     admits a value typed `int`). it becomes its intersection with the negated
-    excluded set: `x: int` under `x > 9` is `int & ~Range[None, 10]`. this is
+    excluded set: `x: int` under `x > 9` is `int & ~LiteralRange[None, 10]`. this is
     sound whatever the subclass does, and it is the same in both branches, so
     the join after the `if` is `int` again
 - any other member is left alone
@@ -397,25 +397,25 @@ ranges join in:
     `compare_literal_to_other`. that is only right when the right side is one
     value, so these produce a negative constraint only from a literal that
     `holds_one_value()`. a range gives none: in the else branch of `x == y` with
-    `y: Range[0, 10]`, `x` may still be 3, when `y` was 5. the same holds for
+    `y: LiteralRange[0, 10]`, `x` may still be 3, when `y` was 5. the same holds for
     `not in`
 
-so `x == 3` with `x: Range[0, 10]` narrows to `Literal[3]`, and `x != 3` to
-`Range[0, 3] | Range[4, 10]`
+so `x == 3` with `x: LiteralRange[0, 10]` narrows to `Literal[3]`, and `x != 3` to
+`LiteralRange[0, 3] | LiteralRange[4, 10]`
 
 ### `in range(...)`
 
 `containment_behavior` (`narrow/containment.rs`) gains an arm for the range
 instance, giving its iteration type as the elements. membership then narrows
 through equality with those elements, as it does for every container, so
-`x: bool` under `x in range(2)` keeps both bools, and `x: Range[0, 100]` under
-`x in range(11)` is `Range[0, 11]`. the `int` member follows the equality
+`x: bool` under `x in range(2)` keeps both bools, and `x: LiteralRange[0, 100]` under
+`x in range(11)` is `LiteralRange[0, 11]`. the `int` member follows the equality
 rules, as it does for `x in (1, 2)` today
 
 ## loops
 
 a loop that grows an int must still reach a fixed point. a range is one union
-member that can grow without bound (`Range[0, 3]`, `Range[0, 4]`, …), so no
+member that can grow without bound (`LiteralRange[0, 3]`, `LiteralRange[0, 4]`, …), so no
 member-counting limit ever stops it, and it can sit anywhere in a type: nested
 in a tuple, in a range instance's arguments
 
@@ -431,10 +431,10 @@ a range end is *stable* if a range of the previous type has that same end on
 that side. an int literal of the previous type counts as a range of one value,
 but only for a range that holds no range of the previous type, as one formed
 out of literals at the union limit does: `i = 0; while c: i += 1` gives
-`Literal[0, 1, 2, 3, 4]`, then `Range[0, 6]`, whose lower end 0 stays. a range
+`Literal[0, 1, 2, 3, 4]`, then `LiteralRange[0, 6]`, whose lower end 0 stays. a range
 that holds a previous range grew out of it, and only previous range ends keep
 its ends: otherwise a loop that puts a new literal just past a range every round
-(`Range[None, 8] | Literal[9]`, then `Range[None, 10] | Literal[11]`, ...)
+(`LiteralRange[None, 8] | Literal[9]`, then `LiteralRange[None, 10] | Literal[11]`, ...)
 would keep that range's end alive with a literal that was itself new. what is
 done with a range that has an unstable end depends on where it sits, since
 widening must make the whole type larger:
@@ -446,10 +446,10 @@ widening must make the whole type larger:
 - in a contravariant position (under a negation, a callable's parameter, a
     contravariant type argument), opening an end would make the type smaller.
     the range is replaced by `Never` there, which makes the enclosing type
-    larger: `int & ~Range[i, None]` becomes `int`
+    larger: `int & ~LiteralRange[i, None]` becomes `int`
 - in an invariant position, the type argument holding the range is replaced in
     the same pass by the marked `Unknown` that `widen_growing_inference` uses, so
-    a growing `Box[Range[0, k]]` stops in one round rather than waiting for that
+    a growing `Box[LiteralRange[0, k]]` stops in one round rather than waiting for that
     widening's own depth or width triggers
 
 position composes along the path from the root: a range under a negation
@@ -467,7 +467,7 @@ union limit, and nested structure by the existing width and depth limits
 - an end that stays put (`for i in range(3)` inside the loop) is kept
 - before `TAINTED_CYCLES`, previous iterations are still incomplete and are
     not compared, so `x = 0; while c: for i in range(3): x = i` keeps
-    `Range[0, 3]` (the `Literal[0]` lies inside it)
+    `LiteralRange[0, 3]` (the `Literal[0]` lies inside it)
 
 literals are not touched by it, so a loop that toggles `i = 1 - i` still
 infers `Literal[0, 1]`. a counting loop
@@ -476,25 +476,25 @@ infers `Literal[0, 1]`. a counting loop
 i = 0
 while cond():
     i += 1
-reveal_type(i)  # Range[0, None]
+reveal_type(i)  # LiteralRange[0, None]
 ```
 
 grows literals until the union limit, which now widens to the hull
-`Range[0, 5]`. its lower end, 0, is a literal in the previous type and stays;
-its upper end is not and opens: `Range[0, None]`, where it inferred `int`. widening has no
-narrowing pass after it, so `while i < 10: i += 1` ends with `Range[10, None]`,
+`LiteralRange[0, 5]`. its lower end, 0, is a literal in the previous type and stays;
+its upper end is not and opens: `LiteralRange[0, None]`, where it inferred `int`. widening has no
+narrowing pass after it, so `while i < 10: i += 1` ends with `LiteralRange[10, None]`,
 not `Literal[10]`. and a loop cycling through more values than the union limit,
 like `i = (i + 1) % 6`, reaches the hull before every value has appeared, so
 its upper end is unstable and opens. the intermediate `i + 1` is widened on its
 own too, and its lower end moves between rounds, so the result is
-`Range[None, None]`, not `Range[0, 6]`: sound, with both bounds lost
+`LiteralRange[None, None]`, not `LiteralRange[0, 6]`: sound, with both bounds lost
 
 ## scope across `.py` and `.by`
 
 nothing here depends on the file kind. ranges are sound everywhere, and the
 fork's practice is to keep the more accurate model when it diverges from
 upstream. visible changes in `.py` code: `for` over `range(...)` reveals a
-range rather than `int`, a counting loop reveals `Range[0, None]`, and ordering
+range rather than `int`, a counting loop reveals `LiteralRange[0, None]`, and ordering
 comparisons narrow. existing mdtests that reveal those types will be updated
 
 ## other consumers
@@ -504,9 +504,9 @@ comparisons narrow. existing mdtests that reveal those types will be updated
     its class, `int`. an exact runtime record is a later addition
 - **checked casts and soundness checks**: the range target above
 - **transpiler**: the `literal_types.rs` exemption. no reverse transform is
-    needed, since `Range[3, 10]` is spelled the same in both directions
+    needed, since `LiteralRange[3, 10]` is spelled the same in both directions
 - **formatter, linter, semantic tokens**: no new syntax, nothing to do
-- **inlay hints**: `for i in range(3)` shows `Range[0, 3]`, through the existing
+- **inlay hints**: `for i in range(3)` shows `LiteralRange[0, 3]`, through the existing
     type display
 - **docs**: a feature page, `features/range-types.md`, linked from the features
     index and the nav
@@ -515,7 +515,7 @@ comparisons narrow. existing mdtests that reveal those types will be updated
 
 ### a step
 
-`Range[start, stop, step]` would keep the gaps of `range(0, 10, 2)`. it stays
+`LiteralRange[start, stop, step]` would keep the gaps of `range(0, 10, 2)`. it stays
 out of the first version because a step does not stay within interval
 arithmetic: intersecting two stepped ranges needs the chinese remainder
 theorem, a union of stepped ranges (evens with odds) can be one range, and
@@ -525,9 +525,9 @@ room to add it
 
 ### more producers
 
-`len(x)` as `Range[0, None]`, `int(...)` as `Range[None, None]` (it returns an
+`len(x)` as `LiteralRange[0, None]`, `int(...)` as `LiteralRange[None, None]` (it returns an
 exact int), `enumerate`'s index, `abs`, the bitwise operators
-with a non-negative mask, `Range[0, N]` with a type parameter `N` (through
+with a non-negative mask, `LiteralRange[0, N]` with a type parameter `N` (through
 `Type::Deferred`), and an exact runtime record for reified ranges
 
 ### strings and floats

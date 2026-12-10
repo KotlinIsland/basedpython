@@ -1803,7 +1803,7 @@ fn editing_synthetic_bindings_updates_importers() -> anyhow::Result<()> {
         ("value = 1", "Literal[1]"),
         (
             "value = 1\nfor i in [1, 2]:\n    value += i",
-            "Range[2, None]",
+            "LiteralRange[2, None]",
         ),
         ("value = 1", "Literal[1]"),
         (

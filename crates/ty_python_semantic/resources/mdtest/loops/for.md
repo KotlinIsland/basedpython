@@ -44,26 +44,26 @@ reveal_type(x)  # revealed: Literal["foo"] | int
 for x in range(42):
     pass
 
-reveal_type(x)  # revealed: Range[0, 42]
+reveal_type(x)  # revealed: LiteralRange[0, 42]
 
 previous = "foo"
 
 for previous in range(1, 3):
     pass
 
-reveal_type(previous)  # revealed: Range[1, 3]
+reveal_type(previous)  # revealed: LiteralRange[1, 3]
 
 for descending in range(3, 0, -1):
     pass
 
-reveal_type(descending)  # revealed: Range[1, 4]
+reveal_type(descending)  # revealed: LiteralRange[1, 4]
 
 count = 42
 
 for from_count in range(count):
     pass
 
-reveal_type(from_count)  # revealed: Range[0, 42]
+reveal_type(from_count)  # revealed: LiteralRange[0, 42]
 ```
 
 Narrowing established by a non-empty loop remains available after the loop.
@@ -176,7 +176,7 @@ for x in IntIterable():
 else:
     x = "foo"
 
-reveal_type(x)  # revealed: (int & ~Range[None, 6]) | Literal["foo"]
+reveal_type(x)  # revealed: (int & ~LiteralRange[None, 6]) | Literal["foo"]
 ```
 
 ## With old-style iteration protocol
@@ -1717,8 +1717,8 @@ i = 0
 reveal_type(i)  # revealed: Literal[0]
 for _ in range(1_000_000):
     i += 1
-    reveal_type(i)  # revealed: Range[1, None]
-reveal_type(i)  # revealed: Range[1, None]
+    reveal_type(i)  # revealed: LiteralRange[1, None]
+reveal_type(i)  # revealed: LiteralRange[1, None]
 ```
 
 ### A binding that didn't exist before the loop started
@@ -1732,7 +1732,7 @@ for _ in range(1_000_000):
         loop_only = 0
     i += 1
 # error: [possibly-unresolved-reference]
-reveal_type(loop_only)  # revealed: Range[0, None]
+reveal_type(loop_only)  # revealed: LiteralRange[0, None]
 ```
 
 ### Nested loops with `break` and `continue`
@@ -1801,7 +1801,7 @@ my_dict["x"] = 0
 reveal_type(my_dict["x"])  # revealed: Literal[0]
 for _ in range(1_000_000):
     my_dict["x"] += 1
-reveal_type(my_dict["x"])  # revealed: Range[1, None]
+reveal_type(my_dict["x"])  # revealed: LiteralRange[1, None]
 ```
 
 ### `del` prevents bindings from reaching the loopback
@@ -1894,7 +1894,7 @@ for _ in range(1_000_000):
 x = 0
 for _ in range(1_000_000):
     x, y = x + 1, None
-    reveal_type(x)  # revealed: Range[1, None]
+    reveal_type(x)  # revealed: LiteralRange[1, None]
 ```
 
 ### Unpacking alongside a recursively growing value

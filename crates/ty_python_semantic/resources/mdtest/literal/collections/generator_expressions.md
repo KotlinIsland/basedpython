@@ -5,10 +5,10 @@
 We infer specialized `GeneratorType` instance types for generator expressions:
 
 ```py
-# revealed: GeneratorType[Range[0, 10], None, None]
+# revealed: GeneratorType[LiteralRange[0, 10], None, None]
 reveal_type(x for x in range(10))
 
-# revealed: GeneratorType[tuple[Range[0, 3], str], None, None]
+# revealed: GeneratorType[tuple[LiteralRange[0, 3], str], None, None]
 reveal_type((x, str(y)) for x in range(3) for y in range(3))
 ```
 
@@ -47,7 +47,7 @@ from typing import Iterator
 def process_numbers(x: Iterator[float]): ...
 
 numbers = (x for x in range(10))
-reveal_type(numbers)  # revealed: GeneratorType[Range[0, 10], None, None]
+reveal_type(numbers)  # revealed: GeneratorType[LiteralRange[0, 10], None, None]
 process_numbers(numbers)
 ```
 

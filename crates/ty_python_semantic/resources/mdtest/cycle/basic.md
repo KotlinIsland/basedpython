@@ -1478,7 +1478,7 @@ def opcode(stack, proto):
     assert isinstance(proto, int) and proto <= 5
 
 def check():
-    reveal_type(opcode)  # revealed: def opcode(stack: some Sized, proto: some int & ~Range[6, None])
+    reveal_type(opcode)  # revealed: def opcode(stack: some Sized, proto: some int & ~LiteralRange[6, None])
 ```
 
 ## a float literal a loop recomputes from itself
