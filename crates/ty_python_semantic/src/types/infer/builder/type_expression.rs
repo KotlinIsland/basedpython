@@ -5,7 +5,7 @@ use ruff_db::source::source_text;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
     UseSiteVariance, is_dotted_name, is_top_star_marker, top_star_marker_ranges_in_slice,
-    top_star_slice_elements, type_modifier_marker, use_site_variance_marker,
+    type_modifier_marker, use_site_variance_marker,
 };
 use ruff_python_ast::name::{Name, UnqualifiedName};
 use ruff_python_ast::token::parenthesized_range;
@@ -942,54 +942,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     );
                 }
 
-                // basedpython `X[*]` desugars to `Top[X[Any]]`. The slice is
-                // the parser-synthesized `Starred(Name(id="", ctx=Invalid))`
-                // marker, which can't resolve, so dispatch on the shape
-                // before falling through to the regular subscript path
-                if self.is_basedpython_file()
-                    && let Some(elts) = top_star_slice_elements(slice)
-                {
-                    let value_ty = self.infer_expression(value, TypeContext::default());
-                    let inner_ty = match value_ty {
-                        Type::ClassLiteral(class_literal) => {
-                            if class_literal.is_known(self.db(), KnownClass::Tuple) {
-                                // tuple has variadic typevars — treat any marker
-                                // as a homogeneous-Any tuple regardless of mix
-                                Type::homogeneous_tuple(self.db(), env, Type::any())
-                            } else {
-                                let db = self.db();
-                                let arg_types: Vec<Type<'db>> = elts
-                                    .iter()
-                                    .map(|elt| {
-                                        if is_top_star_marker(elt) {
-                                            Type::any()
-                                        } else {
-                                            self.infer_type_expression(elt)
-                                        }
-                                    })
-                                    .collect();
-                                let class_type =
-                                    class_literal.apply_specialization(db, |generic_context| {
-                                        let n = generic_context.len(db);
-                                        if arg_types.len() == n {
-                                            generic_context.specialize(db, arg_types.as_slice())
-                                        } else {
-                                            // arity mismatch — fall back to
-                                            // all-Any so we don't crash; the
-                                            // user gets a downstream error from
-                                            // normal subscription checking
-                                            generic_context
-                                                .specialize(db, vec![Type::any(); n].as_slice())
-                                        }
-                                    });
-                                Type::instance(db, env, class_type)
-                            }
-                        }
-                        _ => value_ty,
-                    };
-                    return inner_ty.top_materialization(self.db(), env);
-                }
-
                 // basedpython `typeof X` desugars to `ty_extensions.TypeOf[X]`
                 // for type inference. The synthetic value `Name("typeof")`
                 // doesn't resolve, so dispatch on the flag directly
@@ -1012,22 +964,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 } else {
                     (self.infer_expression(value, TypeContext::default()), None)
                 };
-
-                // basedpython: top-star marker nested inside the slice (e.g.
-                // `list[int | *]`). the marker arm returns `Any`, but the
-                // outer subscript still needs the top-materialization wrap
-                // that the direct/tuple form gets above
-                if self.is_basedpython_file()
-                    && !is_top_star_marker(slice)
-                    && top_star_slice_elements(slice).is_none()
-                    && !top_star_marker_ranges_in_slice(slice).is_empty()
-                    && (*is_typeof || is_dotted_name(value))
-                {
-                    let inner = self.infer_subscript_type_expression_no_store(
-                        subscript, slice, value_ty, definition,
-                    );
-                    return inner.top_materialization(self.db(), env);
-                }
 
                 if *is_typeof || is_dotted_name(value) {
                     // Preserve the flag for another `Unpack` so that nested unpacking emits a
@@ -2593,8 +2529,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     };
                     params.push(parameter.with_annotated_type(ty));
                 }
-                // `*: T` / `**: T` — an anonymous variadic
-                ast::Expr::Starred(starred) => {
+                // `*: T` / `**: T` — an anonymous variadic. a basedpython top-star marker is the
+                // type `*` written in a slice (`P[int, *]`), so it is a bare type below
+                ast::Expr::Starred(starred) if !is_top_star_marker(element) => {
                     let (ty, parameter) = match starred.value.as_ref() {
                         ast::Expr::Starred(inner) => {
                             // `(**TD)` / `(**P)` contribute the `TypedDict`'s keys or the
@@ -3120,15 +3057,22 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             self.context
                 .inference_flags
                 .set(InferenceFlags::IN_SUBSCRIPT_SLICE, prev_flag);
-            match kind {
+            let result = match kind {
                 Some(crate::types::MaterializationKind::Top) => {
-                    return result.top_materialization(self.db(), env);
+                    result.top_materialization(self.db(), env)
                 }
                 Some(crate::types::MaterializationKind::Bottom) => {
-                    return result.bottom_materialization(self.db(), env);
+                    result.bottom_materialization(self.db(), env)
                 }
-                None => {}
+                None => result,
+            };
+            // `X[..., *, ...]` is `Top[X[..., Any, ...]]`: each marker reads as `Any`, and the
+            // subscript it belongs to is top-materialized. which markers belong to this
+            // subscript is decided by the same helper the transpiler lowers them with
+            if !top_star_marker_ranges_in_slice(slice).is_empty() {
+                return result.top_materialization(self.db(), env);
             }
+            return result;
         }
         result
     }
@@ -3456,8 +3400,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 InferenceFlags::IN_VALID_UNPACK_CONTEXT,
                 previously_in_valid_unpack_context,
             );
-            // Determine if this element unpacks a tuple: either `*expr` or `Unpack[expr]`
-            let is_unpack = matches!(element, ast::Expr::Starred(_))
+            // Determine if this element unpacks a tuple: either `*expr` or `Unpack[expr]`. a
+            // basedpython top-star marker is a `Starred` too, but it is the element `Any`
+            let is_unpack = (element.is_starred_expr() && !is_top_star_marker(element))
                 || matches!(
                     element,
                     ast::Expr::Subscript(ast::ExprSubscript { value, .. })
@@ -3608,7 +3553,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 {
                     return TupleType::homogeneous(db, env, Type::unknown());
                 }
-                let single_element_is_unpack = matches!(single_element, ast::Expr::Starred(_))
+                let single_element_is_unpack = (single_element.is_starred_expr()
+                    && !is_top_star_marker(single_element))
                     || matches!(
                         single_element,
                         ast::Expr::Subscript(ast::ExprSubscript { value, .. })
@@ -3668,6 +3614,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             ast::Expr::Name(_) | ast::Expr::Attribute(_) | ast::Expr::StringLiteral(_) => {
                 infer_type_argument(self, slice)
             }
+            // basedpython `type[*]`: the marker reads as `Any`
+            ast::Expr::Starred(_) if is_top_star_marker(slice) => infer_type_argument(self, slice),
             ast::Expr::BinOp(binary)
                 if matches!(binary.op, ast::Operator::BitOr | ast::Operator::BitAnd) =>
             {

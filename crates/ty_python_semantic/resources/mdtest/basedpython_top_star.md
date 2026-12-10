@@ -77,6 +77,120 @@ def _(a: dict[str, int | *]):
     reveal_type(a["k"])  # revealed: object
 ```
 
+## tuple
+
+each `*` is one element, read as `Any`, so the tuple keeps its length:
+
+```by
+def _(a: tuple[*], b: tuple[int, *], c: tuple[int, *, str]):
+    reveal_type(a)  # revealed: (object,)
+    reveal_type(b)  # revealed: (int, object)
+    reveal_type(c)  # revealed: (int, object, str)
+
+def _(a: tuple[str, str]):
+    b: tuple[int, *] = a  # error: [invalid-assignment] "Object of type `(str, str)` is not assignable to `(int, object)`"
+```
+
+## type arguments are counted
+
+each `*` is one type argument, so the class's arity applies:
+
+```by
+def _(
+    a: list[*, *],  # error: [invalid-type-arguments] "Too many type arguments to class `list`: expected 1, got 2"
+    b: dict[*],  # error: [invalid-type-arguments] "No type argument provided for required type variable `Value` of class `dict`"
+    c: int[*],  # error: [invalid-type-form] "Non-generic class `int` cannot be specialized in a type expression"
+): ...
+```
+
+## typing aliases
+
+```by
+from typing import Dict, List
+
+def _(a: List[*], b: Dict[str, *]):
+    reveal_type(a)  # revealed: list[*]
+    reveal_type(b)  # revealed: dict[str, *]
+```
+
+## variadic type parameters
+
+a `*` beside an unpacked `TypeVarTuple` is one more element:
+
+```by
+class C[*Ts]: ...
+
+def _[*Ts](a: C[int, *], b: tuple[*Ts, *]):
+    reveal_type(a)  # revealed: C[int, object]
+    reveal_type(b)  # revealed: (*: Ts, object)
+```
+
+a `*` given to a `ParamSpec` is one positional parameter:
+
+```by
+class B[P: (*: *, **: *)]: ...
+
+def _(a: B[*], b: B[int, *]):
+    reveal_type(a)  # revealed: B[(object, /)]
+    reveal_type(b)  # revealed: B[(int, object, /)]
+```
+
+## type
+
+```by
+def _(a: type[*]):
+    reveal_type(a)  # revealed: type
+```
+
+## variable declaration
+
+a variable's annotation reads `*` as a parameter's does. assigning a value of type `Any` reveals the
+declared type:
+
+```by
+from typing import Any
+
+def _(value: Any):
+    x: dict[str, *] = value
+    reveal_type(x)  # revealed: dict[str, *]
+
+    y: list[*] = value
+    reveal_type(y)  # revealed: list[*]
+
+    z: list[int | *] = value
+    reveal_type(z[0])  # revealed: object
+```
+
+the declared type is the projection, so a `dict[*, *]` is checked against `dict[str, *]`, not
+`dict[str, Any]`:
+
+```by
+def _(o: dict[str, int], p: dict[*, *]):
+    x: dict[str, *] = o  # ok
+    y: dict[*, *] = p  # ok
+    z: dict[str, *] = p  # error: [invalid-assignment] "Object of type `dict[*, *]` is not assignable to `dict[str, *]`"
+```
+
+a type qualifier keeps its meaning around a projection:
+
+```by
+from typing import Any, ClassVar, Final
+
+class A:
+    x: ClassVar[list[*]] = []
+
+    def __init__(self, value: Any):
+        self.y: dict[str, *] = value
+
+reveal_type(A.x)  # revealed: list[*]
+reveal_type(A(1).y)  # revealed: dict[str, *]
+
+def _(value: Any):
+    z: Final[dict[str, *]] = value
+    reveal_type(z)  # revealed: dict[str, *]
+    z = value  # error: [invalid-assignment]
+```
+
 ## Top and Bottom nested in type position
 
 `ty_extensions.Top` and `Bottom` are normally used as wrappers (`Top[X]`, `Bottom[X]`). basedpython

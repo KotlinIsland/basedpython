@@ -3,7 +3,7 @@ use std::cell::Cell;
 use itertools::{Either, EitherOrBoth, Itertools};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::parsed::parsed_module;
-use ruff_python_ast::helpers::is_dotted_name;
+use ruff_python_ast::helpers::{is_dotted_name, is_top_star_marker};
 use ruff_python_ast::{self as ast, ArgOrKeyword, ExprContext, ParameterBorrow};
 use ruff_text_size::Ranged;
 use ty_module_resolver::file_to_module;
@@ -2135,6 +2135,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             ast::Expr::Name(name) if name.is_invalid() => return Err(()),
             _ if matches!(expr, ast::Expr::Name(_) | ast::Expr::Attribute(_))
+                || is_top_star_marker(expr)
                 || inferred_type.is_some()
                     && (expr.is_subscript_expr()
                         || self
