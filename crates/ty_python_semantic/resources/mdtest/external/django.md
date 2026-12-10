@@ -736,7 +736,8 @@ class AttributeForm(forms.ModelForm[Post]):
         # error: [invalid-field-lookup] "Model `Post` has no field `media` (in `fields`)"
         # error: [invalid-field-lookup] "Model `Post` has no field `extra` (in `fields`)"
         # error: [invalid-field-lookup] "Model `Post` has no field `clean_extra` (in `fields`)"
-        fields = ["media", "extra", "clean_extra"]
+        # error: [invalid-field-lookup] "Model `Post` has no field `prefix` (in `fields`)"
+        fields = ["media", "extra", "clean_extra", "prefix"]
 ```
 
 `ModelFormOptions` reads each option off the `Meta` with `getattr`, so a `Meta` deriving from

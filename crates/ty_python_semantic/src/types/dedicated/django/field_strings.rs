@@ -1429,7 +1429,15 @@ fn instance_of<'db>(
                 .as_static()
                 .is_some_and(|class| has_base_named(db, class, module, name)),
         ),
-        Type::Dynamic(_) | Type::Union(_) | Type::Intersection(_) | Type::TypeVar(_) => None,
+        Type::Union(union) => {
+            let mut answers = union
+                .elements(db)
+                .iter()
+                .map(|element| instance_of(db, env, *element, module, name));
+            let first = answers.next()??;
+            answers.all(|answer| answer == Some(first)).then_some(first)
+        }
+        Type::Dynamic(_) | Type::Intersection(_) | Type::TypeVar(_) => None,
         _ => Some(false),
     }
 }
