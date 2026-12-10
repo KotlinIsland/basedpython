@@ -7160,7 +7160,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
 `settings.py`:
 
 ```py
-INSTALLED_APPS = ["main", "removals", "concrete", "users", "declared"]
+INSTALLED_APPS = ["main", "removals", "concrete", "users", "declared", "replaced"]
 ```
 
 `main.py`:
@@ -7206,7 +7206,7 @@ class Undated:
     title = None
 
 class Method(Titled):
-    def title(self) -> str:  # error: [incompatible-attribute-override]
+    def title(self) -> str:  # ok
         return ""
 
 class MixinFirst(Undated, Titled):
@@ -7312,6 +7312,33 @@ class Undeclared(Declared):
 
 # error: [invalid-field-lookup] "Model `Undeclared` has no field `title`"
 Undeclared.objects.filter(title="x")
+```
+
+A model binding another field to the name has that field in place of the abstract model's, so the
+binding overrides nothing the abstract model binds, whichever field class it is. A field of a
+concrete parent's is not replaced, and django raises a `FieldError` for one the model declares of
+the same name.
+
+`replaced.py`:
+
+```py
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+
+from concrete import Post
+from main import Titled
+
+class Renumbered(Titled):
+    title = models.IntegerField()  # ok
+
+class NumberedUser(AbstractUser):
+    username = models.IntegerField(unique=True)  # ok
+
+class Clash(Post):
+    title = models.IntegerField()  # error: [incompatible-attribute-override]
+
+reveal_type(Renumbered().title)  # revealed: int
+Renumbered.objects.filter(title=1)  # ok
 ```
 
 ## Many-to-many reverse accessors

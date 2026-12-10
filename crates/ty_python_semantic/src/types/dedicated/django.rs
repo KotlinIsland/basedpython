@@ -10386,16 +10386,70 @@ pub(in crate::types) fn binding_replaces_stub_declared_field<'db>(
     declaring: StaticClassLiteral<'db>,
     name: &str,
 ) -> bool {
-    if model_base_makes(db, class) != Some(true)
-        || !is_model(db, declaring)
-        || !leaves_value_unsaid(db, declaring.body_scope(db), name)
+    model_base_makes(db, class) == Some(true)
+        && leaves_value_unsaid(db, declaring.body_scope(db), name)
+        && binds_undeclared_abstract_field(db, declaring, name)
+}
+
+/// whether the field the abstract model `declaring` binds to `name` stops being an attribute of
+/// the model `class`, whose own body binds the name, so that `class`'s binding overrides nothing of
+/// `declaring`'s
+///
+/// `ModelBase` copies the field only where the model binds no value of its name, as it does for
+/// `title = None`, so `code = IntegerField()` replaces an abstract parent's `code = CharField()`.
+/// what the parent declares of the name is still a contract its models keep, as is a field a
+/// concrete parent of `class` has as its own, which django reaches through the link to the parent
+/// rather than copying, and raises for a field of the same name the model declares
+pub(in crate::types) fn binding_replaces_abstract_field<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    declaring: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    if model_base_makes(db, class) != Some(true) {
+        return false;
+    }
+    let Some(model) = creation_class(db, class) else {
+        return false;
+    };
+    if matches!(
+        end_of_body_binding(db, &creation_env(db, model), model, name),
+        EndOfBodyBinding::Unbound
+    ) {
+        return false;
+    }
+    binds_undeclared_abstract_field(db, declaring, name)
+        && direct_model_bases(db, model).all(|parent| {
+            abstractness_for(db, model, parent) == Some(true)
+                || local_fields_for(db, model, parent).and_then(|fields| fields.has(db, name))
+                    == Some(false)
+        })
+}
+
+/// whether `declaring` is an abstract model whose class body certainly binds a field to `name` and
+/// declares nothing of it. a stub that leaves the value unsaid says nothing of either, so they are
+/// read from the class it describes
+fn binds_undeclared_abstract_field<'db>(
+    db: &'db dyn Db,
+    declaring: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    if !is_model(db, declaring)
         || creation_class(db, declaring).and_then(|declaring| model_abstractness(db, declaring))
             != Some(true)
     {
         return false;
     }
-    let Some(runtime) = runtime_class_body(db, declaring.definition(db)) else {
-        return false;
+    let runtime = if declaring.program_file(db).file(db).is_stub(db) {
+        if !leaves_value_unsaid(db, declaring.body_scope(db), name) {
+            return false;
+        }
+        let Some(runtime) = runtime_class_body(db, declaring.definition(db)) else {
+            return false;
+        };
+        runtime
+    } else {
+        declaring.body_scope(db)
     };
     let Some(symbol) = place_table(db, runtime).symbol_id(name) else {
         return false;

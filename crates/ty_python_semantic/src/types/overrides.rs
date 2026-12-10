@@ -1553,6 +1553,14 @@ fn check_class_declaration<'db>(
             continue;
         }
 
+        // basedpython: django's `ModelBase` doesn't copy an abstract parent's field a model binds
+        if let Some(model) = class.static_class_literal(db)
+            && let Some(parent) = superclass.static_class_literal(db)
+            && django::binding_replaces_abstract_field(db, model, parent, &member.name)
+        {
+            continue;
+        }
+
         // basedpython: whether the override establishes what the base asserts is a question of
         // soundness rather than of substitutability, so it is asked whichever override rules are
         // on, and before them: they would otherwise report the same override for the same reason
