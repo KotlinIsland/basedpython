@@ -10460,12 +10460,14 @@ def test_it(returned) -> None:
     reveal_type(returned)  # revealed: returned@test_it
 ```
 
-### Another `pytest_fixture_setup` may set an asynchronous fixture up in its place
+### A `pytest_fixture_setup` hook leaves what a fixture provides
 
-pytest-asyncio sets its fixtures up through the `pytest_fixture_setup` hook, which a `conftest.py`
-or another plugin can implement too, and set a fixture up otherwise. An implementation that is not a
-hook wrapper may set up any fixture in pytest's place, synchronous ones too, and give the test what
-it likes, so no fixture of the test is known:
+pytest sets every fixture up through the `pytest_fixture_setup` hook, which a `conftest.py` or a
+plugin can implement too, as a hook wrapper or not. pytest passes the test the value its own
+implementation caches on the fixture's definition and ignores what the hook returns, so another
+implementation could change the value only by writing that cache, which is pytest's own state and is
+not read. What a fixture provides is the same with the hook as without it. An implementation that
+only observes the setup returns `None`, and pytest's own implementation runs after it:
 
 ```toml
 [environment]
@@ -10504,151 +10506,39 @@ def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) 
 ```py
 default_plugins = ()
 builtin_plugins = {*default_plugins, "pytester"}
-```
-
-`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
-
-```py
-from .plugin import fixture as fixture
-```
-
-`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
-
-```py
-from typing import Any, Callable, TypeVar, overload
-
-F = TypeVar("F", bound=Callable[..., Any])
-
-@overload
-def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
-@overload
-def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
-def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
-    return fixture_function
-```
-
-`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
-
-```text
-[pytest11]
-asyncio = pytest_asyncio.plugin
-```
-
-`pyproject.toml`:
-
-```toml
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
 ```
 
 `conftest.py`:
 
 ```py
 def pytest_fixture_setup(fixturedef, request):
-    return None
+    print(f"setting up {fixturedef.argname}")
 ```
 
-`test_other_hook.py`:
+`test_observed.py`:
 
 ```py
 import pytest
 
 @pytest.fixture
-async def returned() -> int:
-    return 1
-
-@pytest.fixture
 def synchronous() -> int:
     return 1
 
-def test_it(returned, synchronous) -> None:
-    reveal_type(returned)  # revealed: returned@test_it
-    reveal_type(synchronous)  # revealed: synchronous@test_it
+def test_it(synchronous) -> None:
+    reveal_type(synchronous)  # revealed: int
 ```
 
-### A `pytest_fixture_setup` hook wrapper sets no fixture up in pytest's place
-
-A hook wrapper runs around the other implementations of `pytest_fixture_setup`, pytest's own among
-them. pytest gives the test the value that implementation caches on the fixture's definition, not
-the hook's result, so a wrapper leaves what the fixture provides to the implementations it wraps,
-whether a `conftest.py` or a plugin implements it, with `wrapper=True` or the older
-`hookwrapper=True`. pytest-asyncio still awaits its fixtures:
-
-```toml
-[environment]
-python = "/.venv"
-```
-
-`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
-
-```pyi
-from pluggy import HookimplMarker
-from _pytest.fixtures import fixture as fixture
-
-hookimpl: HookimplMarker
-```
-
-`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
-
-```pyi
-from typing import Any, Callable, TypeVar, overload
-
-F = TypeVar("F", bound=Callable[..., object])
-
-class HookimplMarker:
-    @overload
-    def __call__(self, function: F, *, wrapper: bool = False, hookwrapper: bool = False) -> F: ...
-    @overload
-    def __call__(self, function: None = None, *, wrapper: bool = False, hookwrapper: bool = False) -> Callable[[F], F]: ...
-```
-
-`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
-
-```pyi
-```
-
-`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
-
-```pyi
-from typing import Any, Callable, overload
-
-class FixtureFunctionDefinition: ...
-
-class FixtureFunctionMarker:
-    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
-
-@overload
-def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
-@overload
-def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
-```
-
-`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
-
-```py
-default_plugins = ()
-builtin_plugins = {*default_plugins, "pytester"}
-```
+A plugin's implementation is read the same way, and leaves pytest-asyncio's hook to await its
+fixtures:
 
 `/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
 
 ```py
-from .plugin import fixture as fixture
 ```
 
 `/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
 
 ```py
-from typing import Any, Callable, TypeVar, overload
-
-F = TypeVar("F", bound=Callable[..., Any])
-
-@overload
-def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
-@overload
-def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
-def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
-    return fixture_function
 ```
 
 `/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
@@ -10661,11 +10551,12 @@ asyncio = pytest_asyncio.plugin
 `/.venv/<path-to-site-packages>/pytest_timing.py`:
 
 ```py
-import pytest
+import time
 
-@pytest.hookimpl(hookwrapper=True)
+started = {}
+
 def pytest_fixture_setup(fixturedef, request):
-    yield
+    started[fixturedef.argname] = time.monotonic()
 ```
 
 `/.venv/<path-to-site-packages>/pytest_timing-1.0.dist-info/entry_points.txt`:
@@ -10682,17 +10573,7 @@ timing = pytest_timing
 asyncio_mode = "auto"
 ```
 
-`conftest.py`:
-
-```py
-import pytest
-
-@pytest.hookimpl(wrapper=True)
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
-```
-
-`test_wrapped.py`:
+`test_awaited.py`:
 
 ```py
 import pytest
@@ -10701,48 +10582,15 @@ import pytest
 async def returned() -> int:
     return 1
 
-@pytest.fixture
-def synchronous() -> int:
-    return 1
-
-def test_it(returned, synchronous) -> None:
+def test_it(returned) -> None:
     reveal_type(returned)  # revealed: int
-    reveal_type(synchronous)  # revealed: int
 ```
 
-A wrapper option whose value is not the literal `True` is not read, so the implementation may not be
-a wrapper:
+### anyio's plugin beside pytest-asyncio passes what it awaits
 
-`computed/conftest.py`:
-
-```py
-import pytest
-
-WRAP = True
-
-@pytest.hookimpl(wrapper=WRAP)
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
-```
-
-`computed/test_computed.py`:
-
-```py
-import pytest
-
-@pytest.fixture
-def synchronous() -> int:
-    return 1
-
-def test_it(synchronous) -> None:
-    reveal_type(synchronous)  # revealed: synchronous@test_it
-```
-
-### anyio's `pytest_fixture_setup` passes what it awaits
-
-anyio's plugin implements `pytest_fixture_setup` too. It takes over an asynchronous fixture of a
-test whose fixtures include `anyio_backend`, and passes what it awaits from the fixture, as
-pytest-asyncio does, so the fixture provides the same value whichever of the two sets it up.
+anyio's plugin takes over an asynchronous fixture of a test whose fixtures include `anyio_backend`,
+and passes what it awaits from the fixture, as pytest-asyncio does, so the fixture provides the same
+value whichever of the two sets it up.
 
 ```toml
 [environment]
@@ -10808,8 +10656,6 @@ asyncio = pytest_asyncio.plugin
 `/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
 ```
 
 `pyproject.toml`:
@@ -10898,8 +10744,6 @@ builtin_plugins = {*default_plugins, "pytester"}
 `/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
 ```
 
 `/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
@@ -10986,8 +10830,6 @@ builtin_plugins = {*default_plugins, "pytester"}
 `/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
 ```
 
 `/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
@@ -11085,8 +10927,6 @@ asyncio = pytest_asyncio.plugin
 `/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
 ```
 
 `/.venv/<path-to-site-packages>/anyio-4.16.0.dist-info/entry_points.txt`:
@@ -11116,9 +10956,12 @@ def test_it(plain) -> None:
     reveal_type(plain)  # revealed: int
 ```
 
-### Another plugin under anyio's name may set an asynchronous fixture up in its place
+### A plugin registered under anyio's name is not anyio's
 
-anyio's plugin is recognised by the module pytest loads, not by the name of its entry point.
+anyio's plugin is recognised by the module pytest loads, not by the name of its entry point. In
+strict mode pytest-asyncio leaves a fixture `pytest.fixture` declares to the other plugins, and the
+one registered as `anyio` here does not await it, so pytest 9 fails a test that requests it and no
+value reaches the parameter:
 
 ```toml
 [environment]
@@ -11134,6 +10977,12 @@ from _pytest.fixtures import fixture as fixture
 `/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
 
 ```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
 ```
 
 `/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
@@ -11184,22 +11033,11 @@ asyncio = pytest_asyncio.plugin
 `/.venv/<path-to-site-packages>/anyio/pytest_plugin.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return (yield)
-```
-
-`pyproject.toml`:
-
-```toml
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
 ```
 
 `/.venv/<path-to-site-packages>/hooks/__init__.py`:
 
 ```py
-def pytest_fixture_setup(fixturedef, request):
-    return None
 ```
 
 `/.venv/<path-to-site-packages>/hooks-1.0.dist-info/entry_points.txt`:
@@ -11209,17 +11047,24 @@ def pytest_fixture_setup(fixturedef, request):
 anyio = hooks
 ```
 
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+```
+
 `test_renamed.py`:
 
 ```py
 import pytest
 
 @pytest.fixture
-async def returned() -> int:
+async def plain() -> int:
     return 1
 
-def test_it(returned) -> None:
-    reveal_type(returned)  # revealed: returned@test_it
+def test_it(plain) -> None:
+    reveal_type(plain)  # revealed: plain@test_it
 ```
 
 ## Parametrized names are arguments, not fixtures
@@ -12754,9 +12599,8 @@ def test_empty_and_not(t) -> None:
 The values a mark passes are what pytest passes the test only where nothing else may change them. A
 hook that reaches the marks of a test may change the lists their values are written in:
 `metafunc.function`, `metafunc.module` and `metafunc.cls` hold the test's function, module and
-class, and a collector or an item holds them too. A `pytest_fixture_setup` may set a direct
-parametrization's own fixture up in pytest's place. A name pytest passes the tests of a module such
-a hook serves is left untyped:
+class, and a collector or an item holds them too. A name pytest passes the tests of a module such a
+hook serves is left untyped:
 
 ```toml
 [environment]
@@ -12937,7 +12781,10 @@ def test_callspec(s) -> None:
     reveal_type(s)  # revealed: Literal[1]
 ```
 
-A `pytest_fixture_setup` is read where the test is written:
+pytest passes a directly parametrized name through a fixture of its own, and gives the test the
+value its `pytest_fixture_setup` caches on that fixture's definition rather than what the hook
+returns. Another implementation of the hook changes the value only by writing that cache, which is
+pytest's own state and is not read, so the value stays typed:
 
 `setup/conftest.py`:
 
@@ -12954,7 +12801,7 @@ import pytest
 
 @pytest.mark.parametrize("s", [1])
 def test_setup(s) -> None:
-    reveal_type(s)  # revealed: s@test_setup
+    reveal_type(s)  # revealed: Literal[1]
 ```
 
 A hook that reads a `pytestmark`, of any object, may change the marks it holds, however it reached

@@ -38,9 +38,8 @@
 //!   code of the module or class body that binds the test (see [`marks_may_be_changed`]), no
 //!   `pytest_generate_tests` hook that reaches the test's item, function, class or module (see
 //!   [`hooks_may_change_marks`]), no hook or plugin that may collect the module in pytest's place,
-//!   or sees its collectors, items or reports and may write to what it reaches, and no
-//!   `pytest_fixture_setup` that may set the parametrization's own fixture up in pytest's place
-//!   (see [`values_may_be_changed`])
+//!   or sees its collectors, items or reports and may write to what it reaches (see
+//!   [`values_may_be_changed`])
 //!
 //! a mark that is not read, and a `pytest_generate_tests` hook, cannot pass the name values of
 //! their own: pytest fails a name parametrized twice, and the test then never runs. what a hook
@@ -86,8 +85,8 @@ use super::generated::{GENERATE_TESTS_HOOK, class_hook_effects, module_hook_effe
 use super::marks::{MarkArguments, MarkReading};
 use super::nodes::{
     CollectionNode, collected_test_modules, collection_may_be_replaced,
-    fixture_setup_may_be_replaced, home_collection_may_be_replaced, home_node,
-    module_collection_when_named, project_conftests_may_change, test_nodes,
+    home_collection_may_be_replaced, home_node, module_collection_when_named,
+    project_conftests_may_change, test_nodes,
 };
 use super::plugins::{PluginScope, implements_hook, session_plugins};
 use super::project_index::{bound_names, importing_modules, module_index, project_modules};
@@ -293,22 +292,23 @@ fn node_marks<'db>(
 /// it collects from `module`: a hook or plugin that may collect the module in its place, or that
 /// sees its collectors, items or reports and may write to what it reaches, which holds the marks
 /// of the tests, the lists their values are written in and the parameters pytest passes (see
-/// [`collection_may_be_replaced`] and [`project_conftests_may_change`]), or a
-/// `pytest_fixture_setup` that may set a fixture up in pytest's place (see
-/// [`fixture_setup_may_be_replaced`])
+/// [`collection_may_be_replaced`] and [`project_conftests_may_change`])
+///
+/// a `pytest_fixture_setup` hook does not change them: pytest passes the test the value its own
+/// implementation of the hook caches on the fixture's definition, not the hook's result, so
+/// another implementation changes the value only by writing that state, which is outside what the
+/// checker reads
 fn values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
-    collection_may_be_replaced(db, module)
-        || fixture_setup_may_be_replaced(db, module)
-        || *project_conftests_may_change(db, module.program(db))
+    collection_may_be_replaced(db, module) || *project_conftests_may_change(db, module.program(db))
 }
 
 /// [`values_may_be_changed`], as the body of a test or a fixture of `module` is typed: only the
 /// hooks of the module, the conftests above it and the session's plugins that may make its items
-/// or set their fixtures up in pytest's place (see [`home_collection_may_be_replaced`]). a hook
-/// that sees the session's tests to skip, deselect or reorder them leaves every item that runs as
-/// pytest made it, and one that writes to an item's own state is outside what the checker reads
+/// (see [`home_collection_may_be_replaced`]). a hook that sees the session's tests to skip,
+/// deselect or reorder them leaves every item that runs as pytest made it, and one that writes to
+/// an item's own state is outside what the checker reads
 fn home_values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
-    home_collection_may_be_replaced(db, module) || fixture_setup_may_be_replaced(db, module)
+    home_collection_may_be_replaced(db, module)
 }
 
 /// what the `parametrize` mark given `arguments`, held at `site`, passes each of its names, `None`

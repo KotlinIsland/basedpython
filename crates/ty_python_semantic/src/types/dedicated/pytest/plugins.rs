@@ -44,17 +44,23 @@
 //! and `metafunc.config` is ignored by decision (see [`super::generated`])
 //!
 //! pytest-asyncio sets up the asynchronous fixtures it runs through its `pytest_fixture_setup`
-//! hook. [`SessionPlugins::awaited_fixtures`] says which those are: they depend on its mode (see
-//! [`AsyncioMode`]), and are known only while no other plugin implements that hook, since one may
-//! set a fixture up in its place
+//! hook, a wrapper that swaps the fixture's function for one that awaits it.
+//! [`SessionPlugins::awaited_fixtures`] says which those are: they depend on its mode (see
+//! [`AsyncioMode`]), and are known only while every plugin of the session can be read
 //!
-//! anyio's plugin, `anyio.pytest_plugin`, is the exception. its hook takes over a coroutine or
-//! asynchronous generator fixture when the test's fixture closure holds `anyio_backend`, and passes
-//! what it awaits from the fixture, as pytest-asyncio would; otherwise it leaves the fixture alone.
-//! whichever of the two hooks runs first, the test receives the awaited value, so anyio neither
-//! stops pytest-asyncio's fixtures from being known nor changes what they provide. a fixture
-//! neither awaits for a test is set up by pytest's own hook, which since pytest 9 fails the test
-//! rather than pass it the coroutine or asynchronous generator the function returns
+//! anyio's plugin, `anyio.pytest_plugin`, does the same for a coroutine or asynchronous generator
+//! fixture when the test's fixture closure holds `anyio_backend`, and passes what it awaits from
+//! the fixture, as pytest-asyncio would; otherwise it leaves the fixture alone. whichever of the
+//! two hooks runs first, the test receives the awaited value, so anyio neither stops
+//! pytest-asyncio's fixtures from being known nor changes what they provide. a fixture neither
+//! awaits for a test is set up by pytest's own hook, which since pytest 9 fails the test rather
+//! than pass it the coroutine or asynchronous generator the function returns
+//!
+//! any other implementation of `pytest_fixture_setup`, a plugin's or a `conftest.py`'s, a wrapper
+//! or not, is not read. pytest passes the test the value its own implementation caches on the
+//! fixture's definition, not the hook's result, so another implementation changes that value only
+//! by writing the fixture's definition, which is pytest's own state and outside what the checker
+//! reads
 
 use ruff_db::files::{File, directory_listing, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -119,9 +125,6 @@ pub(super) struct SessionPlugins<'db> {
     /// directly, which need no fixture
     generated: Box<[Name]>,
     awaited_fixtures: AwaitedFixtures,
-    /// whether a plugin other than pytest's own, pytest-asyncio's and anyio's, or a `conftest.py`
-    /// the session loads, may set a fixture up in pytest's place
-    fixture_setup: FixtureSetup,
     item_hooks: ItemHooks,
     /// the `conftest.py` files the session loads from the request file's directory up, nearest
     /// first
@@ -269,17 +272,6 @@ struct AsyncioStops {
     generator_warning: bool,
 }
 
-/// who sets up the fixtures of a session's tests
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
-enum FixtureSetup {
-    /// pytest, or pytest-asyncio and anyio, whose implementations of `pytest_fixture_setup` are read
-    #[default]
-    Pytest,
-    /// an implementation of `pytest_fixture_setup` that is not a wrapper may set any fixture up in
-    /// pytest's place
-    MayBeReplaced,
-}
-
 /// whether a session certainly loads each of the `conftest.py` files it finds
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
 enum ConftestLoading {
@@ -305,8 +297,8 @@ pub(super) enum AwaitedFixtures {
         /// hold `anyio_backend`
         sometimes: AwaitedKinds,
     },
-    /// a plugin the checker cannot read, or another plugin's `pytest_fixture_setup`, may set a
-    /// fixture up in their place
+    /// a plugin the checker cannot read may be registered, so which plugins await a fixture is not
+    /// known
     #[default]
     Unknown,
 }
@@ -367,18 +359,9 @@ impl<'db> SessionPlugins<'db> {
         self.unread_plugin.is_some()
     }
 
-    /// which asynchronous fixtures the session's plugins run and await, as far as they say. a
-    /// `conftest.py` may implement `pytest_fixture_setup` too
+    /// which asynchronous fixtures the session's plugins run and await, as far as they say
     pub(super) fn awaited_fixtures(&self) -> AwaitedFixtures {
         self.awaited_fixtures
-    }
-
-    /// whether a plugin of the session other than pytest's own, pytest-asyncio's and anyio's, or a
-    /// `conftest.py` it loads, implements `pytest_fixture_setup` other than as a wrapper (see
-    /// [`implements_non_wrapper_hook`]): such an implementation may set any fixture up in pytest's
-    /// place, and give the test what it likes
-    pub(super) fn may_replace_fixture_setup(&self) -> bool {
-        matches!(self.fixture_setup, FixtureSetup::MayBeReplaced)
     }
 
     /// what the `pytest_pycollect_makeitem` hooks of the session's plugins may do to the fixtures a
@@ -573,11 +556,6 @@ pub(super) fn session_plugins<'db>(
             if session.unreadable.is_none() {
                 session.unreadable = Some(UnreadablePlugin::ConftestElsewhere(conftest));
             }
-        }
-        if conftests.iter().any(|conftest| {
-            implements_non_wrapper_hook(db, PluginScope::Module(*conftest), FIXTURE_SETUP_HOOK)
-        }) {
-            session.fixture_setup = FixtureSetup::MayBeReplaced;
         }
         session.conftests = conftests.into_iter().rev().collect();
         if matches!(bound, ConftestBound::Invocation) {
@@ -1329,9 +1307,6 @@ impl<'db> Session<'db> {
                 anyio_may_be_registered = true;
             }
         }
-        if matches!(self.fixture_setup(), FixtureSetup::MayBeReplaced) {
-            return AwaitedFixtures::Unknown;
-        }
         let always = match mode {
             _ if !asyncio_registered => AwaitedKinds::None,
             AsyncioMode::Auto => AwaitedKinds::All,
@@ -1345,27 +1320,6 @@ impl<'db> Session<'db> {
             AsyncioMode::Auto | AsyncioMode::Unknown => AwaitedKinds::All,
         };
         AwaitedFixtures::Known { always, sometimes }
-    }
-
-    /// who sets up the session's fixtures, of its registered plugins: one other than pytest's own,
-    /// pytest-asyncio's and anyio's that implements `pytest_fixture_setup` other than as a wrapper
-    /// may set a fixture up in pytest's place (see [`implements_non_wrapper_hook`])
-    fn fixture_setup(&self) -> FixtureSetup {
-        let known = [
-            KnownModule::PytestAsyncioPlugin,
-            KnownModule::AnyioPytestPlugin,
-        ]
-        .map(|known| self.known_module_file(known).map(PluginScope::Module));
-        if self.registrations.iter().any(|registration| {
-            registration.registered
-                && registration.provenance != Provenance::Core
-                && !known.contains(&Some(registration.scope))
-                && implements_non_wrapper_hook(self.db, registration.scope, FIXTURE_SETUP_HOOK)
-        }) {
-            FixtureSetup::MayBeReplaced
-        } else {
-            FixtureSetup::Pytest
-        }
     }
 
     /// what the `pytest_pycollect_makeitem` hooks of the plugins registered may do to the fixtures
@@ -1444,7 +1398,6 @@ impl<'db> Session<'db> {
 
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
-        let fixture_setup = self.fixture_setup();
         let item_hooks = self.item_hooks(asyncio_mode);
         let (case_hooks, asyncio_cases) = match self.asyncio_cases(asyncio_mode) {
             Some((asyncio_cases, asyncio)) => (self.case_hooks(asyncio), asyncio_cases),
@@ -1492,7 +1445,6 @@ impl<'db> Session<'db> {
             unread_plugin: self.unread_plugin,
             generated: self.generated.into_boxed_slice(),
             awaited_fixtures,
-            fixture_setup,
             item_hooks,
             conftests: Box::default(),
             conftest_loading: ConftestLoading::Certain,
@@ -1627,9 +1579,6 @@ fn installed_loop_factory_release<'db>(
     LoopFactoryRelease::of_version(&version)
 }
 
-/// the hook through which a plugin may set a fixture up in pytest's place
-pub(super) const FIXTURE_SETUP_HOOK: &str = "pytest_fixture_setup";
-
 /// the hook through which a plugin may make a test's item, or mark its function first
 pub(super) const ITEM_HOOK: &str = "pytest_pycollect_makeitem";
 
@@ -1674,98 +1623,6 @@ fn binds_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
         || definitions
             .iter()
             .any(|definition| !is_unresolved_import(db, *definition))
-}
-
-/// whether the plugin `scope` may implement the hook `name` other than as a wrapper (see
-/// [`is_hook_wrapper`]): it binds that name to something other than a hook wrapper, or a module
-/// binds a function a `hookimpl(specname=...)` decorator registers under it that is not one
-///
-/// a wrapper runs around the other implementations, and the result it gives back is the hook's
-/// only where pytest reads that result. pytest gives a test the value `pytest_fixture_setup`
-/// caches on the fixture's definition rather than the hook's result, so a wrapper of it changes the
-/// value only by writing that state, as pytest-asyncio's and anyio's do to the fixture's function
-fn implements_non_wrapper_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, name: &str) -> bool {
-    match scope {
-        PluginScope::Module(file) => {
-            binds_non_wrapper_hook(db, global_scope(db, file), name)
-                || specnamed_hooks(db, file)
-                    .implementing(name)
-                    .any(|definition| !is_hook_wrapper(db, definition))
-        }
-        // pytest finds the hook on the class as `getattr` does, through the first class of its
-        // hierarchy that binds the name
-        PluginScope::Class(class) => {
-            for base in class.iter_mro(db) {
-                let base = match base {
-                    ClassBase::Dynamic(_) => return true,
-                    base => base
-                        .into_class()
-                        .and_then(|base| base.static_class_literal_and_specialization(db)),
-                };
-                if let Some((base, _)) = base
-                    && binds_hook(db, base.body_scope(db), name)
-                {
-                    return binds_non_wrapper_hook(db, base.body_scope(db), name);
-                }
-            }
-            false
-        }
-    }
-}
-
-/// whether `scope` binds the hook `name` to something other than a hook wrapper: a binding that is
-/// not a function is not known to be one. an import that fails binds nothing (see
-/// [`is_unresolved_import`])
-fn binds_non_wrapper_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
-    let table = place_table(db, scope);
-    let Some(symbol) = table
-        .symbol_id(name)
-        .filter(|symbol| table.symbol(*symbol).is_bound())
-    else {
-        return false;
-    };
-    let resolution = DefinitionResolution::from_bindings(
-        db,
-        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
-    );
-    let definitions = resolution.definitions();
-    definitions.is_empty()
-        || definitions.iter().any(|definition| {
-            !is_unresolved_import(db, *definition) && !is_hook_wrapper(db, *definition)
-        })
-}
-
-/// whether `definition` is a function a `hookimpl(wrapper=True)` or `hookimpl(hookwrapper=True)`
-/// decorator marks as a hook wrapper, which pluggy runs around the other implementations of the
-/// hook. a value of the option that is not the literal `True` is not read
-fn is_hook_wrapper<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
-    let DefinitionKind::Function(function) = definition.kind(db) else {
-        return false;
-    };
-    let module = parsed_module(db, definition.python_file(db)).load(db);
-    let env = ProgramEnvironment::from_file(definition.program_file(db));
-    function
-        .node(&module)
-        .decorator_list
-        .iter()
-        .any(|decorator| {
-            let ast::Expr::Call(call) = &decorator.expression else {
-                return false;
-            };
-            ["wrapper", "hookwrapper"].into_iter().any(|option| {
-                call.arguments.find_keyword(option).is_some_and(|keyword| {
-                    matches!(
-                        keyword.value,
-                        ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: true, .. })
-                    )
-                })
-            }) && is_hookimpl_marker(
-                db,
-                &env,
-                definition,
-                super::decorator_expression_type(db, definition, &call.func),
-            )
-        })
 }
 
 /// the names of `_pytest.config.default_plugins`, in registration order

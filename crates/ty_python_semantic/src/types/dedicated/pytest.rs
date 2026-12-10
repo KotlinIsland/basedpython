@@ -1273,14 +1273,24 @@ impl FixtureSource {
 /// the type a parameter bound to the fixture `definition` declares receives, or `None` when it
 /// cannot be derived: an installed plugin's fixture without a return type, a gradual return, a
 /// decorator between the fixture and its function, an asynchronous fixture no plugin is known to
-/// await, a fixture that provides `Never`, or one a hook may set up in pytest's place (see
-/// [`fixture_setup_may_be_replaced`]). `request_file` holds the function requesting it, whose
-/// session decides that
+/// await, or a fixture that provides `Never`. `request_file` holds the function requesting it,
+/// whose session decides that
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. a coroutine function or an asynchronous generator function provides what
 /// pytest-asyncio or anyio awaits from it, when that is all a test may be passed (see
 /// [`awaited_by_plugin`])
+///
+/// a `pytest_fixture_setup` hook of a `conftest.py` or a plugin, a wrapper or not, leaves this as
+/// it is: pytest passes the test the value its own implementation of the hook caches on the
+/// fixture's definition, not the hook's result, so another implementation changes the value only
+/// by writing that state, which is outside what the checker reads
+///
+/// ```py
+/// # conftest.py
+/// def pytest_fixture_setup(fixturedef, request):
+///     print(fixturedef.argname)         # returns `None`, so pytest's own implementation runs
+/// ```
 fn fixture_value_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -1288,10 +1298,6 @@ fn fixture_value_type<'db>(
     definition: Definition<'db>,
     source: FixtureSource,
 ) -> Option<Type<'db>> {
-    // a hook that sets the fixture up in pytest's place gives the test what it likes
-    if fixture_setup_may_be_replaced(db, request_file) {
-        return None;
-    }
     let function = fixtures::fixture_function(db, definition)?;
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
@@ -1388,27 +1394,8 @@ fn first_type_argument<'db>(
 /// pass what it awaits. a fixture no plugin may await passes nothing under pytest 9, and is left
 /// unknown as one that provides `Never` is
 ///
-/// whether a hook may set up the fixtures a function of `request_file` asks for in pytest's place,
-/// in a session that may run that function: a `pytest_fixture_setup` that is not a wrapper, of a
-/// `conftest.py` above the file or a plugin other than pytest's own and the ones whose hooks are
-/// read (see [`plugins::SessionPlugins::may_replace_fixture_setup`]). pytest calls the hook through
-/// the test's node, so a `conftest.py` that serves another directory does not
-///
-/// ```py
-/// # conftest.py
-/// def pytest_fixture_setup(fixturedef, request):
-///     fixturedef.cached_result = ("replaced", None, None)
-///     return "replaced"                 # pytest's own implementation no longer runs
-/// ```
-fn fixture_setup_may_be_replaced<'db>(db: &'db dyn Db, request_file: ProgramFile<'db>) -> bool {
-    plugins::session_plugins(db, request_file)
-        .iter()
-        .any(plugins::SessionPlugins::may_replace_fixture_setup)
-}
-
-/// a `conftest.py` or another plugin with its own `pytest_fixture_setup` that is not a wrapper may
-/// set a fixture up in their place (see [`fixture_setup_may_be_replaced`]), and a plugin the checker
-/// cannot read may too (see [`plugins::SessionPlugins::awaited_fixtures`])
+/// in a session with a plugin the checker cannot read, which fixtures are awaited is not known
+/// (see [`plugins::SessionPlugins::awaited_fixtures`])
 fn awaited_by_plugin<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
@@ -1417,9 +1404,6 @@ fn awaited_by_plugin<'db>(
     let for_asyncio = fixtures::fixture_declaration(db, definition)
         .as_ref()
         .is_some_and(fixtures::FixtureDeclaration::is_for_asyncio);
-    if fixture_setup_may_be_replaced(db, request_file) {
-        return false;
-    }
     let refuses_unawaited = fixtures::installed_pytest_version(db, request_file.program(db))
         .is_some_and(|version| version.is_at_least(9, 0));
     let mut always = true;

@@ -143,11 +143,12 @@ def test_it(returned, yielded, anyio_backend) -> None:
     reveal_type(yielded)  # revealed: str
 ```
 
-## A `pytest_fixture_setup` wrapper beside anyio's leaves what an asynchronous fixture provides
+## A `pytest_fixture_setup` of a `conftest.py` leaves what a fixture provides
 
-A hook wrapper runs around pytest-asyncio's and anyio's implementations, and pytest gives the test
-the value they cache on the fixture's definition, not the hook's result, so the test still gets what
-they await:
+pytest passes the test the value its own `pytest_fixture_setup` caches on the fixture's definition,
+with pytest-asyncio's and anyio's hook wrappers around it, and ignores what the hook returns, so a
+`conftest.py` that implements the hook too, as a wrapper or not, leaves what each fixture provides
+as it was:
 
 `pyproject.toml`:
 
@@ -160,50 +161,11 @@ addopts = "--disable-plugin-autoload -p pytest_asyncio.plugin -p anyio.pytest_pl
 `conftest.py`:
 
 ```py
-import pytest
-
-@pytest.hookimpl(wrapper=True)
 def pytest_fixture_setup(fixturedef, request):
-    return (yield)
+    print(f"setting up {fixturedef.argname}")
 ```
 
-`test_other_hook.py`:
-
-```py
-import pytest
-
-@pytest.fixture
-async def returned() -> int:
-    return 1
-
-def test_it(returned) -> None:
-    reveal_type(returned)  # revealed: int
-```
-
-## Another `pytest_fixture_setup` may set any fixture up in pytest's place
-
-An implementation that is not a wrapper may set a fixture up instead of pytest-asyncio, anyio and
-pytest itself, so no fixture of a test it serves is known, synchronous ones included:
-
-`pyproject.toml`:
-
-```toml
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-addopts = "--disable-plugin-autoload -p pytest_asyncio.plugin -p anyio.pytest_plugin"
-```
-
-`replacing/conftest.py`:
-
-```py
-def pytest_fixture_setup(fixturedef, request):
-    if fixturedef.argname == "synchronous":
-        fixturedef.cached_result = ("replaced", fixturedef.cache_key(request), None)
-        return "replaced"
-    return None
-```
-
-`replacing/test_replaced.py`:
+`test_observed.py`:
 
 ```py
 import pytest
@@ -217,8 +179,8 @@ def synchronous() -> int:
     return 1
 
 def test_it(returned, synchronous) -> None:
-    reveal_type(returned)  # revealed: returned@test_it
-    reveal_type(synchronous)  # revealed: synchronous@test_it
+    reveal_type(returned)  # revealed: int
+    reveal_type(synchronous)  # revealed: int
 ```
 
 ## Without pytest-asyncio loaded nothing is awaited

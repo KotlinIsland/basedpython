@@ -72,9 +72,9 @@ use super::fixtures::{
 };
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
 use super::plugins::{
-    AsyncioItems, FIXTURE_SETUP_HOOK, ITEM_HOOK, PluginScope, SessionPlugins, binds_symbol,
-    implements_hook, is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions,
-    pluggy_class, session_plugins, specnamed_hooks,
+    AsyncioItems, ITEM_HOOK, PluginScope, SessionPlugins, binds_symbol, implements_hook,
+    is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions, pluggy_class,
+    session_plugins, specnamed_hooks,
 };
 use super::{COLLECTED_EXTENSIONS, decorator_direct_names, marking_classes_of, searched_conftests};
 use crate::place::definitions::DefinitionResolution;
@@ -1520,32 +1520,6 @@ pub(super) fn project_conftests_may_change<'db>(db: &'db dyn Db, program: Progra
     SESSION_COLLECTION_HOOKS
         .iter()
         .any(|hook| hooks_may_affect(db, &scopes, hook))
-}
-
-/// whether a `pytest_fixture_setup` hook that serves the tests of `module` may set a fixture up in
-/// pytest's place, as a direct parametrization's own fixture is: one of a `conftest.py` that applies
-/// to it, or of a plugin of its sessions, whose body may write to what it is given (see
-/// [`hooks_may_affect`]), or that is not read. pytest-asyncio's and anyio's set up only the
-/// asynchronous fixtures they run, and pytest-asyncio's event loops
-pub(super) fn fixture_setup_may_be_replaced<'db>(
-    db: &'db dyn Db,
-    module: ProgramFile<'db>,
-) -> bool {
-    let Some(path) = with_registered(db, module_hook_scopes(db, module)) else {
-        return true;
-    };
-    let scopes: Vec<PluginScope<'db>> =
-        path.into_iter()
-            .filter(|scope| match scope {
-                PluginScope::Module(file) => !file_to_module(db, file.resolver_file(db))
-                    .is_some_and(|plugin| {
-                        plugin.is_known(db, KnownModule::PytestAsyncioPlugin)
-                            || plugin.is_known(db, KnownModule::AnyioPytestPlugin)
-                    }),
-                PluginScope::Class(_) => true,
-            })
-            .collect();
-    hooks_may_affect(db, &scopes, FIXTURE_SETUP_HOOK)
 }
 
 /// the hooks of pytest-django's plugin that give a test the marks its django test class or method

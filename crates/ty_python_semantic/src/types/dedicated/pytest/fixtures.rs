@@ -7070,79 +7070,53 @@ resource = None
         session_plugins(&test.db, test.db.program_file(file))[0].awaited_fixtures()
     }
 
-    /// a session that registers pytest-asyncio in auto mode and the `pytest11` entry point
-    /// `entry_point`, beside anyio's plugin module and a module of other hooks
-    fn asyncio_session_with_hooks(entry_point: &'static str) -> PytestTestCase {
-        PytestTestCase::with_files(
-            "/src/test_example.py",
-            &[
-                (
-                    "/.venv/lib/python3.13/site-packages/pytest_asyncio/__init__.py",
-                    "",
-                ),
-                (
-                    "/.venv/lib/python3.13/site-packages/pytest_asyncio/plugin.py",
-                    "def fixture(fixture_function=None, **kwargs): ...",
-                ),
-                (
-                    "/.venv/lib/python3.13/site-packages/pytest_asyncio-1.0.dist-info/entry_points.txt",
-                    "[pytest11]\nasyncio = pytest_asyncio.plugin\n",
-                ),
-                ("/.venv/lib/python3.13/site-packages/anyio/__init__.py", ""),
-                (
-                    "/.venv/lib/python3.13/site-packages/anyio/pytest_plugin.py",
-                    r#"
-                    import pytest
-
-                    @pytest.hookimpl(hookwrapper=True)
-                    def pytest_fixture_setup(fixturedef, request):
-                        return (yield)
-                    "#,
-                ),
-                ("/.venv/lib/python3.13/site-packages/hooks/__init__.py", ""),
-                (
-                    "/.venv/lib/python3.13/site-packages/hooks/pytest_plugin.py",
-                    r#"
-                    def pytest_fixture_setup(fixturedef, request):
-                        return None
-                    "#,
-                ),
-                (
-                    "/.venv/lib/python3.13/site-packages/plugins-1.0.dist-info/entry_points.txt",
-                    entry_point,
-                ),
-                ("/src/pytest.ini", "[pytest]\nasyncio_mode = auto\n"),
-                ("/src/test_example.py", "def test_use(): ..."),
-            ],
-        )
-    }
-
-    /// basedpython: anyio's `pytest_fixture_setup` passes what it awaits from an asynchronous
-    /// fixture, as pytest-asyncio does, so it leaves the fixtures pytest-asyncio awaits known
+    /// basedpython: a `pytest_fixture_setup` of another plugin, which is not a wrapper, leaves the
+    /// fixtures pytest-asyncio awaits known, as pytest passes the test the value cached on the
+    /// fixture's definition rather than the hook's result. the plugin is not anyio's though it is
+    /// registered under anyio's name
     #[test]
-    fn anyio_fixture_setup_hook_leaves_awaited_fixtures_known() {
-        let test = asyncio_session_with_hooks("[pytest11]\nanyio = anyio.pytest_plugin\n");
-        assert_eq!(
-            awaited_fixtures(&test),
-            AwaitedFixtures::Known {
-                always: AwaitedKinds::All,
-                sometimes: AwaitedKinds::All,
-            }
-        );
-    }
-
-    /// basedpython: anyio's plugin is recognised by the module it is, not by the name it is
-    /// registered under, so another plugin's `pytest_fixture_setup` still may set a fixture up
-    #[test]
-    fn another_fixture_setup_hook_leaves_awaited_fixtures_unknown() {
+    fn another_fixture_setup_hook_leaves_awaited_fixtures_known() {
         for entry_point in [
             "[pytest11]\nhooks = hooks.pytest_plugin\n",
             "[pytest11]\nanyio = hooks.pytest_plugin\n",
         ] {
-            let test = asyncio_session_with_hooks(entry_point);
+            let test = PytestTestCase::with_files(
+                "/src/test_example.py",
+                &[
+                    (
+                        "/.venv/lib/python3.13/site-packages/pytest_asyncio/__init__.py",
+                        "",
+                    ),
+                    (
+                        "/.venv/lib/python3.13/site-packages/pytest_asyncio/plugin.py",
+                        "def fixture(fixture_function=None, **kwargs): ...",
+                    ),
+                    (
+                        "/.venv/lib/python3.13/site-packages/pytest_asyncio-1.0.dist-info/entry_points.txt",
+                        "[pytest11]\nasyncio = pytest_asyncio.plugin\n",
+                    ),
+                    ("/.venv/lib/python3.13/site-packages/hooks/__init__.py", ""),
+                    (
+                        "/.venv/lib/python3.13/site-packages/hooks/pytest_plugin.py",
+                        r#"
+                        def pytest_fixture_setup(fixturedef, request):
+                            return None
+                        "#,
+                    ),
+                    (
+                        "/.venv/lib/python3.13/site-packages/plugins-1.0.dist-info/entry_points.txt",
+                        entry_point,
+                    ),
+                    ("/src/pytest.ini", "[pytest]\nasyncio_mode = strict\n"),
+                    ("/src/test_example.py", "def test_use(): ..."),
+                ],
+            );
             assert_eq!(
                 awaited_fixtures(&test),
-                AwaitedFixtures::Unknown,
+                AwaitedFixtures::Known {
+                    always: AwaitedKinds::Declared,
+                    sometimes: AwaitedKinds::Declared,
+                },
                 "{entry_point}"
             );
         }
