@@ -257,6 +257,7 @@ mod overlapping;
 mod overrides;
 mod passed_operand;
 mod protocol_class;
+pub(crate) mod range_object;
 pub(crate) mod receivers;
 mod recursive;
 pub(crate) use recursive::RecursiveMapping;
@@ -7952,6 +7953,13 @@ impl<'db> Type<'db> {
                     .into()
                 }
 
+                Type::KnownInstance(KnownInstanceType::Range(range)) if name == "__contains__" => {
+                    Place::bound(Type::KnownBoundMethod(KnownBoundMethodType::RangeContains(
+                        range,
+                    )))
+                    .into()
+                }
+
                 Type::ClassLiteral(class)
                     if name == "lower_bound" && class.is_known(db, KnownClass::ConstraintSet) =>
                 {
@@ -8655,6 +8663,10 @@ impl<'db> Type<'db> {
         // Eagerly distribute over unions as a fast path to avoid building a large union of bound methods.
         if let Type::Union(union) = self {
             return union.try_map(db, env, |element| element.len(db, env));
+        }
+
+        if let Type::KnownInstance(KnownInstanceType::Range(range)) = self {
+            return range.len_type(db);
         }
 
         if let Type::LiteralValue(literal) = self
@@ -11218,7 +11230,7 @@ impl<'db> Type<'db> {
                 KnownInstanceType::FunctoolsPartial(_)
                 | KnownInstanceType::FunctoolsPartialCall(_)
                 | KnownInstanceType::MethodWrapper(_)
-                | KnownInstanceType::Range { .. } => Err(InvalidTypeExpressionError {
+                | KnownInstanceType::Range(_) => Err(InvalidTypeExpressionError {
                     invalid_expressions: smallvec_inline![InvalidTypeExpression::InvalidType(
                         *self, scope_id
                     )],
@@ -12000,6 +12012,7 @@ impl<'db> Type<'db> {
                 )
                 | Type::KnownBoundMethod(
                     KnownBoundMethodType::StrStartswith(_)
+                        | KnownBoundMethodType::RangeContains(_)
                         | KnownBoundMethodType::ConstraintSetLowerBound
                         | KnownBoundMethodType::ConstraintSetUpperBound
                         | KnownBoundMethodType::ConstraintSetEquality
@@ -12794,6 +12807,7 @@ impl<'db> Type<'db> {
             | Type::ModuleLiteral(_)
             | Type::KnownBoundMethod(
                 KnownBoundMethodType::StrStartswith(_)
+                | KnownBoundMethodType::RangeContains(_)
                 | KnownBoundMethodType::ConstraintSetLowerBound
                 | KnownBoundMethodType::ConstraintSetUpperBound
                 | KnownBoundMethodType::ConstraintSetEquality
@@ -13173,7 +13187,7 @@ impl<'db> Type<'db> {
                 | KnownInstanceType::NamedTupleSpec(_)
                 | KnownInstanceType::NewType(_)
                 | KnownInstanceType::Sentinel(_)
-                | KnownInstanceType::Range { .. }
+                | KnownInstanceType::Range(_)
                 | KnownInstanceType::FunctoolsPartial(_)
                 | KnownInstanceType::FunctoolsPartialCall(_) => {
                     // TODO: For some of these, we may need to try to find legacy typevars in inner types.
@@ -13195,6 +13209,7 @@ impl<'db> Type<'db> {
             | Type::WrapperDescriptor(_)
             | Type::KnownBoundMethod(
                 KnownBoundMethodType::StrStartswith(_)
+                | KnownBoundMethodType::RangeContains(_)
                 | KnownBoundMethodType::ConstraintSetLowerBound
                 | KnownBoundMethodType::ConstraintSetUpperBound
                 | KnownBoundMethodType::ConstraintSetEquality

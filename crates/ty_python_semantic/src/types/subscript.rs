@@ -67,7 +67,7 @@ pub(crate) fn specializes_on_subscript<'db>(db: &'db dyn Db, ty: Type<'db>) -> b
             | KnownInstanceType::Sentinel(_)
             | KnownInstanceType::NamedTupleSpec(_)
             | KnownInstanceType::FunctoolsPartial(_)
-            | KnownInstanceType::Range { .. }
+            | KnownInstanceType::Range(_)
             | KnownInstanceType::FunctoolsPartialCall(_)
             | KnownInstanceType::MethodWrapper(_) => false,
         },

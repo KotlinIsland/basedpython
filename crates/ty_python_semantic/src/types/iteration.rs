@@ -1,9 +1,9 @@
 use crate::Db;
 use crate::ProgramEnvironment;
 use crate::types::{
-    AwaitError, Bindings, CallArguments, CallDunderError, KnownClass, LintDiagnosticGuard,
-    LintDiagnosticGuardBuilder, LiteralValueTypeKind, Type, TypeContext, TypeVarBoundOrConstraints,
-    UnionType,
+    AwaitError, Bindings, CallArguments, CallDunderError, KnownClass, KnownInstanceType,
+    LintDiagnosticGuard, LintDiagnosticGuardBuilder, LiteralValueTypeKind, Type, TypeContext,
+    TypeVarBoundOrConstraints, UnionType,
     call::CallErrorKind,
     context::InferContext,
     diagnostic::{ITERATION_OVER_CHARACTER, NOT_ITERABLE},
@@ -337,6 +337,10 @@ impl<'db> Type<'db> {
                     LiteralValueTypeKind::IntRange(_) => None,
                     _ => None,
                 },
+                // basedpython: a `range(...)` result yields the values its arguments allow
+                Type::KnownInstance(KnownInstanceType::Range(range)) => {
+                    Some(Cow::Owned(TupleSpec::homogeneous(range.element_type(db))))
+                }
                 Type::Never => {
                     // The dunder logic below would have us return `tuple[Never, ...]`, which eagerly
                     // simplifies to `tuple[()]`. That will will cause us to emit false positives if we

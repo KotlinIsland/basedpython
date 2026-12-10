@@ -12,7 +12,7 @@ use ruff_python_ast::helpers::TypeModifier;
 
 mod arguments;
 pub(crate) mod bind;
-pub(super) use arguments::{Argument, CallArguments};
+pub(super) use arguments::{Argument, CallArgument, CallArguments};
 pub(super) use bind::{
     ArgumentParameter, Binding, Bindings, CallDiagnosticOverride, CallableBinding, MatchedArgument,
 };

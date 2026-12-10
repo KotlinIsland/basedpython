@@ -1081,3 +1081,270 @@ def r():
 
 reveal_type(r())  # revealed: Range[None, 6]
 ```
+
+## `range` objects
+
+A `range(...)` call records what it knew about each argument: the int literals, bool literals and
+ranges the argument's type allows, or nothing when its type is anything else. The `range` object is
+one choice of these values, so what the instance says about iteration, `in` and `len` holds for
+every choice.
+
+### Iteration
+
+Iterating gives the smallest range holding every value some choice of the arguments yields:
+
+```py
+reveal_type([*range(10)])  # revealed: list[int]
+
+for i in range(10):
+    reveal_type(i)  # revealed: Range[0, 10]
+
+for i in range(3, 10):
+    reveal_type(i)  # revealed: Range[3, 10]
+```
+
+A bool argument counts as its value:
+
+```py
+for i in range(True):
+    reveal_type(i)  # revealed: Literal[0]
+```
+
+An argument that is a range or a union of int literals contributes every value it holds:
+
+```py
+from typing import Literal
+from ty_extensions import Range
+
+def f(stop: Range[0, 5], start: Range[0, 5], far: Range[10, 20], two: Literal[2, 7]):
+    for i in range(stop):
+        reveal_type(i)  # revealed: Range[0, 4]
+    for i in range(start, far):
+        reveal_type(i)  # revealed: Range[0, 19]
+    for i in range(two):
+        reveal_type(i)  # revealed: Range[0, 7]
+```
+
+An argument whose values are unknown opens only the end it bounds, since a range yields exact ints
+whatever its arguments were:
+
+```py
+def f(n: int, xs: list[str]):
+    for i in range(n):
+        reveal_type(i)  # revealed: Range[0, None]
+    for i in range(len(xs)):
+        reveal_type(i)  # revealed: Range[0, None]
+    for i in range(n, 10):
+        reveal_type(i)  # revealed: Range[None, 10]
+```
+
+### Steps
+
+A step keeps the values between the ends, without the gaps between them:
+
+```py
+for i in range(0, 10, 2):
+    reveal_type(i)  # revealed: Range[0, 10]
+```
+
+A negative step counts down, from `start` to `stop + 1`:
+
+```py
+for i in range(10, 0, -1):
+    reveal_type(i)  # revealed: Range[1, 11]
+```
+
+A step of unknown sign gives the values of both directions. Here only counting up yields any:
+
+```py
+def f(step: int):
+    for i in range(0, 10, step):
+        reveal_type(i)  # revealed: Range[0, 10]
+    for i in range(10, 0, step):
+        reveal_type(i)  # revealed: Range[1, 11]
+```
+
+A step of 0 raises, so a call whose step can only be 0 is a plain `range`:
+
+```py
+from typing import Literal
+
+for i in range(0, 10, 0):
+    reveal_type(i)  # revealed: int
+
+def f(step: Literal[0, False]):
+    for i in range(0, 10, step):
+        reveal_type(i)  # revealed: int
+```
+
+### Empty ranges
+
+A range known to be empty yields nothing:
+
+```py
+def f(n: int):
+    reveal_type([*range(0)])  # revealed: list[Never]
+    reveal_type([*range(5, 0)])  # revealed: list[Never]
+    reveal_type([*range(0, 5, -1)])  # revealed: list[Never]
+    reveal_type(bool(range(0)))  # revealed: Literal[False]
+    reveal_type(bool(range(3)))  # revealed: Literal[True]
+    reveal_type(bool(range(n)))  # revealed: bool
+```
+
+A range known to be non-empty runs the body of a `for` loop at least once:
+
+```py
+from ty_extensions import Range
+
+def f(n: Range[1, 5]):
+    for i in range(n):
+        x = i
+    reveal_type(x)  # revealed: Range[0, 4]
+```
+
+### Membership
+
+`in` is answered by arithmetic for an int literal, a bool literal or a range: it is true when the
+value lies in every range the arguments allow, and false when it lies in none:
+
+```py
+reveal_type(10 in range(11))  # revealed: Literal[True]
+reveal_type(11 in range(11))  # revealed: Literal[False]
+reveal_type(-1 in range(11))  # revealed: Literal[False]
+reveal_type(11 not in range(11))  # revealed: Literal[True]
+reveal_type(5 in range(10, 0, -1))  # revealed: Literal[True]
+reveal_type(0 in range(10, 0, -1))  # revealed: Literal[False]
+```
+
+A bool is compared as its value, as `range.__contains__` does:
+
+```py
+reveal_type(True in range(2))  # revealed: Literal[True]
+reveal_type(False in range(1, 3))  # revealed: Literal[False]
+```
+
+When `start` and `step` are literals, the step decides too:
+
+```py
+reveal_type(4 in range(0, 10, 2))  # revealed: Literal[True]
+reveal_type(3 in range(0, 10, 2))  # revealed: Literal[False]
+reveal_type(9 in range(10, 0, -3))  # revealed: Literal[False]
+reveal_type(7 in range(10, 0, -3))  # revealed: Literal[True]
+```
+
+A value that lies in some of the ranges, or a range that only partly overlaps, gives `bool`:
+
+```py
+from ty_extensions import Range
+
+def f(n: int, step: int, inside: Range[0, 5], straddling: Range[5, 15]):
+    reveal_type(inside in range(10))  # revealed: Literal[True]
+    reveal_type(straddling in range(10))  # revealed: bool
+    reveal_type(inside in range(20, 30))  # revealed: Literal[False]
+    reveal_type(5 in range(n))  # revealed: bool
+    reveal_type(-1 in range(n))  # revealed: Literal[False]
+    reveal_type(3 in range(1, 10, step))  # revealed: bool
+    reveal_type(inside in range(0, 10, 2))  # revealed: bool
+```
+
+`range.__contains__` compares anything other than an exact int or bool with each element by `==`, so
+`1.0 in range(3)` is true. Such a value keeps the `bool` of `range.__contains__`:
+
+```py
+def f(n: int):
+    reveal_type(1.0 in range(3))  # revealed: bool
+    reveal_type(n in range(3))  # revealed: bool
+```
+
+### `len`
+
+`len()` gives the length, or the smallest range holding every length the arguments allow:
+
+```py
+from ty_extensions import Range
+
+def f(n: int, stop: Range[0, 5], step: int):
+    reveal_type(len(range(10)))  # revealed: Literal[10]
+    reveal_type(len(range(1, 10, 2)))  # revealed: Literal[5]
+    reveal_type(len(range(10, 0, -3)))  # revealed: Literal[4]
+    reveal_type(len(range(5, 0)))  # revealed: Literal[0]
+    reveal_type(len(range(stop)))  # revealed: Range[0, 5]
+    reveal_type(len(range(n)))  # revealed: Range[0, None]
+    reveal_type(len(range(1, 10, step)))  # revealed: Range[0, 10]
+```
+
+`len()` raises `OverflowError` for a length past `sys.maxsize`, which is `2**31 - 1` on some
+platforms, so a longer length is no literal:
+
+```py
+reveal_type(len(range(2**31 - 1)))  # revealed: Literal[2147483647]
+reveal_type(len(range(2**31)))  # revealed: int
+```
+
+### Identity
+
+Two different instances can describe the same `range` object, so `is` between them is not folded
+unless no range is one both stand for:
+
+```py
+def f(c: bool):
+    r1 = range(3)
+    r2 = r1 if c else range(5)
+    reveal_type(r1 is r2)  # revealed: bool
+    reveal_type(range(3) is range(5))  # revealed: Literal[False]
+```
+
+### Joining instances
+
+Two instances meeting in a union join into one whose argument sets are the joins of theirs:
+
+```py
+def f(c: bool):
+    r = range(3) if c else range(10)
+    reveal_type(r)  # revealed: range
+    for i in r:
+        reveal_type(i)  # revealed: Range[0, 10]
+    reveal_type(2 in r)  # revealed: Literal[True]
+    reveal_type(5 in r)  # revealed: bool
+    reveal_type(len(r))  # revealed: Range[3, 11]
+```
+
+### Promotion
+
+The values iterating yields are promotable, as int literals in a display are, and a range object
+promotes to `range`:
+
+```py
+reveal_type([i for i in range(10)])  # revealed: list[int]
+reveal_type([range(3)])  # revealed: list[range]
+```
+
+### A growing argument in a loop
+
+A range argument that grows in a loop is widened like any other range, so the loop reaches a fixed
+point:
+
+```py
+def cond() -> bool:
+    return True
+
+n = 0
+r = range(n)
+while cond():
+    n += 1
+    r = range(n)
+for i in r:
+    reveal_type(i)  # revealed: Range[0, None]
+```
+
+### Calls that stay a plain `range`
+
+A call with a starred or keyword argument is a plain `range`:
+
+```py
+def f(args: tuple[int, int]):
+    for i in range(*args):
+        reveal_type(i)  # revealed: int
+    for i in range(10, **{}):
+        reveal_type(i)  # revealed: int
+```

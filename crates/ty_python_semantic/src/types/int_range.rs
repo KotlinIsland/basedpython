@@ -257,18 +257,18 @@ impl IntInterval {
         }
     }
 
-    fn lower_end(self) -> End {
+    pub(crate) fn lower_end(self) -> End {
         self.lower.map_or(End::NegInf, End::finite)
     }
 
-    fn upper_end(self) -> End {
+    pub(crate) fn upper_end(self) -> End {
         self.upper.map_or(End::PosInf, End::finite)
     }
 
     /// the interval between two ends computed by arithmetic. an end past what `i64` can bound on
     /// its own side is open, which holds the true value; an end past `i64` on the other side
     /// (a lower end above `i64::MAX`) is moved back to the nearest `i64`, which still holds it
-    fn from_ends(lower: End, upper: End) -> Self {
+    pub(crate) fn from_ends(lower: End, upper: End) -> Self {
         let lower = match lower {
             End::NegInf => None,
             End::Finite(value) => i64::try_from(value)
@@ -428,14 +428,14 @@ pub(crate) enum IntervalArithmetic {
 /// an end of an interval in arithmetic: a value, or past every value on one side. the values come
 /// from `i64` ends, so a sum, product or quotient of two of them fits in `i128`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum End {
+pub(crate) enum End {
     NegInf,
     Finite(i128),
     PosInf,
 }
 
 impl End {
-    fn finite(value: i64) -> Self {
+    pub(crate) fn finite(value: i64) -> Self {
         Self::Finite(i128::from(value))
     }
 
@@ -451,7 +451,7 @@ impl End {
         if signum < 0 { End::NegInf } else { End::PosInf }
     }
 
-    fn negated(self) -> Self {
+    pub(crate) fn negated(self) -> Self {
         match self {
             End::NegInf => End::PosInf,
             End::Finite(value) => End::Finite(-value),
@@ -459,7 +459,7 @@ impl End {
         }
     }
 
-    fn plus(self, value: i128) -> Self {
+    pub(crate) fn plus(self, value: i128) -> Self {
         match self {
             End::Finite(end) => End::Finite(end + value),
             infinite => infinite,
@@ -467,7 +467,7 @@ impl End {
     }
 
     /// the sum of two lower ends, neither of which is `PosInf`
-    fn lower_sum(self, other: Self) -> Self {
+    pub(crate) fn lower_sum(self, other: Self) -> Self {
         match (self, other) {
             (End::Finite(left), End::Finite(right)) => End::Finite(left + right),
             _ => End::NegInf,
@@ -475,7 +475,7 @@ impl End {
     }
 
     /// the sum of two upper ends, neither of which is `NegInf`
-    fn upper_sum(self, other: Self) -> Self {
+    pub(crate) fn upper_sum(self, other: Self) -> Self {
         match (self, other) {
             (End::Finite(left), End::Finite(right)) => End::Finite(left + right),
             _ => End::PosInf,

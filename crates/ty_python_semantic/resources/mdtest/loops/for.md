@@ -44,26 +44,26 @@ reveal_type(x)  # revealed: Literal["foo"] | int
 for x in range(42):
     pass
 
-reveal_type(x)  # revealed: int
+reveal_type(x)  # revealed: Range[0, 42]
 
 previous = "foo"
 
 for previous in range(1, 3):
     pass
 
-reveal_type(previous)  # revealed: int
+reveal_type(previous)  # revealed: Range[1, 3]
 
 for descending in range(3, 0, -1):
     pass
 
-reveal_type(descending)  # revealed: int
+reveal_type(descending)  # revealed: Range[1, 4]
 
 count = 42
 
 for from_count in range(count):
     pass
 
-reveal_type(from_count)  # revealed: int
+reveal_type(from_count)  # revealed: Range[0, 42]
 ```
 
 Narrowing established by a non-empty loop remains available after the loop.

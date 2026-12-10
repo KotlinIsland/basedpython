@@ -2253,6 +2253,14 @@ impl<'db> Bindings<'db> {
                         }
                     }
 
+                    Type::KnownBoundMethod(KnownBoundMethodType::RangeContains(range)) => {
+                        if let [Some(element)] = overload.parameter_types()
+                            && let Some(truthiness) = range.contains(db, *element)
+                        {
+                            overload.set_return_type(Type::from_truthiness(db, env, truthiness));
+                        }
+                    }
+
                     Type::DataclassTransformer(params) => {
                         if let [Some(Type::FunctionLiteral(function))] = overload.parameter_types()
                         {

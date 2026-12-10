@@ -14,6 +14,7 @@ use crate::{
         function::FunctionDecorators,
         generics::{Specialization, walk_generic_context},
         newtype::NewType,
+        range_object::RangeInstance,
         typevar::TypeVarInstance,
         union_type_instance::{UnionTypeInstance, walk_union_type_instance},
         variance::VarianceInferable,
@@ -312,8 +313,8 @@ pub enum KnownInstanceType<'db> {
     /// the remaining callable signature after binding some arguments.
     FunctoolsPartial(FunctoolsPartialInstance<'db>),
 
-    /// A `range(...)` call result where we could determine whether it is non-empty.
-    Range { is_non_empty: bool },
+    /// basedpython: a `range(...)` call result, with what the call knew about its arguments
+    Range(RangeInstance<'db>),
 
     /// The bound `__call__` attribute of a precise `functools.partial(...)` result.
     FunctoolsPartialCall(FunctoolsPartialInstance<'db>),
@@ -340,8 +341,15 @@ pub(super) fn walk_known_instance_type<'db, V: visitor::TypeVisitor<'db> + ?Size
         KnownInstanceType::TypeAliasType(type_alias) => {
             visitor.visit_type_alias_object(db, type_alias);
         }
+        KnownInstanceType::Range(range) => {
+            for argument in [range.start(db), range.stop(db), range.step(db)]
+                .into_iter()
+                .flatten()
+            {
+                visitor.visit_type(db, argument);
+            }
+        }
         KnownInstanceType::Deprecated(_)
-        | KnownInstanceType::Range { .. }
         | KnownInstanceType::ConstraintSet(_)
         | KnownInstanceType::GenericContext(_)
         | KnownInstanceType::Specialization(_) => {
@@ -426,7 +434,7 @@ impl<'db> KnownInstanceType<'db> {
             Self::SubscriptedProtocol(context) => Some(Self::SubscriptedProtocol(context)),
             Self::SubscriptedGeneric(context) => Some(Self::SubscriptedGeneric(context)),
             Self::Deprecated(deprecated) => Some(Self::Deprecated(deprecated)),
-            Self::Range { is_non_empty } => Some(Self::Range { is_non_empty }),
+            Self::Range(range) => Some(Self::Range(range)),
             Self::ConstraintSet(set) => Some(Self::ConstraintSet(set)),
             Self::ConstraintSetSolution(solution) => Some(Self::ConstraintSetSolution(solution)),
             Self::TypeVar(typevar) => Some(Self::TypeVar(typevar)),
@@ -529,7 +537,7 @@ impl<'db> KnownInstanceType<'db> {
             Self::Sentinel(_) => KnownClass::Sentinel,
             Self::NamedTupleSpec(_) => KnownClass::Sequence,
             Self::FunctoolsPartial(_) => KnownClass::FunctoolsPartial,
-            Self::Range { .. } => KnownClass::Range,
+            Self::Range(_) => KnownClass::Range,
             Self::FunctoolsPartialCall(_) => KnownClass::MethodWrapperType,
             Self::MethodWrapper(wrapper) => wrapper.class(db),
         }
@@ -700,11 +708,24 @@ impl<'db> KnownInstanceType<'db> {
                     partial.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
                 ))
             }
-            KnownInstanceType::Range { .. } => match type_mapping {
+            KnownInstanceType::Range(range) => match type_mapping {
                 TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular { .. }) => {
                     self.instance_fallback(db, env)
                 }
-                _ => Type::KnownInstance(self),
+                _ => {
+                    let map = |argument: Option<Type<'db>>| {
+                        argument.map(|argument| {
+                            argument.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
+                        })
+                    };
+                    RangeInstance::of_arguments(
+                        db,
+                        env,
+                        map(range.start(db)),
+                        map(range.stop(db)),
+                        map(range.step(db)),
+                    )
+                }
             },
             KnownInstanceType::FunctoolsPartialCall(partial) => {
                 Type::KnownInstance(KnownInstanceType::FunctoolsPartialCall(

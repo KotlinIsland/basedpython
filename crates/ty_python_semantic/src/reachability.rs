@@ -2491,9 +2491,7 @@ fn analyze_non_empty_iterable<'db>(
     iterable: Expression<'db>,
 ) -> Truthiness {
     match infer_same_file_expression_type_in(db, env, iterable, TypeContext::default()) {
-        Type::KnownInstance(KnownInstanceType::Range { is_non_empty }) => {
-            Truthiness::from(is_non_empty)
-        }
+        Type::KnownInstance(KnownInstanceType::Range(range)) => range.non_emptiness(db),
         _ => Truthiness::Ambiguous,
     }
 }

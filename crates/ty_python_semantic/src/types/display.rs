@@ -2452,6 +2452,13 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                         )),
                         Some(literal.value(db)),
                     ),
+                    KnownBoundMethodType::RangeContains(range) => (
+                        KnownClass::Range.to_class_literal(db, self.env),
+                        "__contains__",
+                        "range",
+                        Type::KnownInstance(KnownInstanceType::Range(range)),
+                        None,
+                    ),
                     KnownBoundMethodType::ConstraintSetLowerBound => {
                         return f.write_str("bound method `ConstraintSet.lower_bound`");
                     }
@@ -5754,7 +5761,7 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
                     .fmt_detailed(f)?;
                 f.write_str("]")
             }
-            KnownInstanceType::Range { .. } => f
+            KnownInstanceType::Range(_) => f
                 .with_type(KnownClass::Range.to_class_literal(db, self.env))
                 .write_str("range"),
             KnownInstanceType::FunctoolsPartialCall(partial) => Type::Callable(partial.partial(db))

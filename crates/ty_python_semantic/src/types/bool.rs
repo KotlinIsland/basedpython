@@ -280,9 +280,7 @@ impl<'db> Type<'db> {
                 Truthiness::from(tracked_set.is_always_satisfied(db, env, TypeVarSet::All))
             }
 
-            Type::KnownInstance(KnownInstanceType::Range { is_non_empty }) => {
-                Truthiness::from(*is_non_empty)
-            }
+            Type::KnownInstance(KnownInstanceType::Range(range)) => range.non_emptiness(db),
 
             Type::PropertyInstance(property)
                 if let PropertyInstanceClass::Subclass(class) = property.instance_class(db) =>

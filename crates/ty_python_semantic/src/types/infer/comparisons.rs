@@ -383,6 +383,7 @@ impl<'db> Type<'db> {
                             NegativeRetention::Unstable,
                         ),
                         KnownBoundMethodType::StrStartswith(_)
+                        | KnownBoundMethodType::RangeContains(_)
                         | KnownBoundMethodType::ConstraintSetLowerBound
                         | KnownBoundMethodType::ConstraintSetUpperBound
                         | KnownBoundMethodType::ConstraintSetEquality
@@ -465,7 +466,7 @@ impl<'db> Type<'db> {
                     | KnownInstanceType::NewType(_)
                     | KnownInstanceType::Sentinel(_)
                     | KnownInstanceType::NamedTupleSpec(_)
-                    | KnownInstanceType::Range { .. }
+                    | KnownInstanceType::Range(_)
                     | KnownInstanceType::WrappedOptional(_)
                     | KnownInstanceType::WrappedOptionalClass(_),
                 ) => UpcastResult::stable(ty),

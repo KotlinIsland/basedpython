@@ -1838,18 +1838,16 @@ impl<'db> UnionBuilder<'db> {
                 continue;
             }
 
-            // The empty and non-empty range refinements are disjoint, but together they cover
-            // the ordinary `range` instance type.
+            // basedpython: two `range(...)` results join into one whose argument sets are the
+            // joins of theirs. it stands for every range either does, so what it says about
+            // iteration, `in` and `len` holds for both
             if let (
-                Type::KnownInstance(KnownInstanceType::Range { is_non_empty: left }),
-                Type::KnownInstance(KnownInstanceType::Range {
-                    is_non_empty: right,
-                }),
+                Type::KnownInstance(KnownInstanceType::Range(left)),
+                Type::KnownInstance(KnownInstanceType::Range(right)),
             ) = (ty, element_type)
-                && left != right
             {
                 reductions.to_remove.push(i);
-                ty = KnownClass::Range.to_instance(db, &self.env);
+                ty = left.join(db, &self.env, right);
                 continue;
             }
 

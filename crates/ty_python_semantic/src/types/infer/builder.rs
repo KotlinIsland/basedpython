@@ -66,7 +66,9 @@ use crate::types::call::bind::{
     ArgumentContextCache, ArgumentTypeContext, CallableDescription, CheckTypesMode, OverloadSet,
     inferable_typevar_occurrences, requires_overload_evaluation,
 };
-use crate::types::call::{Argument, Binding, Bindings, CallArguments, CallError, CallErrorKind};
+use crate::types::call::{
+    Argument, Binding, Bindings, CallArgument, CallArguments, CallError, CallErrorKind,
+};
 use crate::types::call_type_forms::CallTypeForm;
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
@@ -159,6 +161,7 @@ use crate::types::narrow::{
 };
 use crate::types::newtype::NewType;
 use crate::types::operator_domain::OperandRejection;
+use crate::types::range_object::RangeInstance;
 use crate::types::receivers;
 use crate::types::regex;
 use crate::types::reified_infer;
@@ -13322,19 +13325,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         )
     }
 
-    /// Infers a truthiness-refined `range` instance for literal built-in `range(...)` calls.
+    /// basedpython: the `range` instance of a built-in `range(...)` call that bound, recording
+    /// what the call knew about each argument (see [`RangeInstance`]).
     ///
-    /// The refinement only records whether the constructed range is statically non-empty. Dynamic
-    /// arguments, keyword arguments, starred arguments, shadowed `range` callables, and invalid
-    /// literal forms fall back to the ordinary `range` instance.
+    /// Keyword arguments, starred arguments, shadowed `range` callables, and a step that is the
+    /// literal 0 fall back to the ordinary `range` instance.
     ///
     /// This uses the argument types inferred by normal call binding; it does not re-infer
     /// arguments just to compute the refinement.
     ///
     /// ```python
-    /// range(3)        # known non-empty
-    /// range(3, 0, -1) # known non-empty
-    /// range(n)        # ordinary range
+    /// range(3)        # start 0, stop 3, step 1
+    /// range(3, 0, -1) # start 3, stop 0, step -1
+    /// range(n)        # start 0, stop unknown when `n: int`, step 1
     /// ```
     fn infer_builtin_range_instance_type(
         &self,
@@ -13342,43 +13345,42 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         arguments: &ast::Arguments,
         call_arguments: &CallArguments<'_, 'db>,
     ) -> Option<Type<'db>> {
+        let db = self.db();
         let Type::ClassLiteral(class) = callable_type else {
             return None;
         };
-        if !class.is_known(self.db(), KnownClass::Range)
+        if !class.is_known(db, KnownClass::Range)
             || !arguments.keywords.is_empty()
             || arguments.args.iter().any(ast::Expr::is_starred_expr)
         {
             return None;
         }
 
-        let int_literal = |argument_index: usize| {
+        let argument = |argument_index: usize| {
             call_arguments
-                .source_types(argument_index)?
-                .get_default()?
-                .as_int_literal()
+                .get(argument_index)
+                .and_then(CallArgument::source_type)
         };
-
-        let is_non_empty = match arguments.args.len() {
-            1 => int_literal(0)? > 0,
-            2 => int_literal(0)? < int_literal(1)?,
-            3 => {
-                let start = int_literal(0)?;
-                let stop = int_literal(1)?;
-                let step = int_literal(2)?;
-
-                match step.cmp(&0) {
-                    std::cmp::Ordering::Greater => start < stop,
-                    std::cmp::Ordering::Less => start > stop,
-                    std::cmp::Ordering::Equal => return None,
-                }
-            }
+        let (start, stop, step) = match arguments.args.len() {
+            1 => (
+                Some(Type::int_literal(0)),
+                argument(0),
+                Some(Type::int_literal(1)),
+            ),
+            2 => (argument(0), argument(1), Some(Type::int_literal(1))),
+            3 => (argument(0), argument(1), argument(2)),
             _ => return None,
         };
-
-        Some(Type::KnownInstance(KnownInstanceType::Range {
-            is_non_empty,
-        }))
+        if step.is_some_and(|step| RangeInstance::is_zero_step(db, step)) {
+            return None;
+        }
+        Some(RangeInstance::of_arguments(
+            db,
+            self.program_environment(),
+            start,
+            stop,
+            step,
+        ))
     }
 
     /// basedpython: fold a `float(...)` call over literal arguments into the float

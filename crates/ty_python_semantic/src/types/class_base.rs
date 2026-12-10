@@ -291,7 +291,7 @@ impl<'db> ClassBase<'db> {
                 | KnownInstanceType::LiteralStringAlias(_)
                 | KnownInstanceType::NamedTupleSpec(_)
                 | KnownInstanceType::Sentinel(_)
-                | KnownInstanceType::Range { .. }
+                | KnownInstanceType::Range(_)
                 | KnownInstanceType::FunctoolsPartial(_)
                 | KnownInstanceType::MethodWrapper(_)
                 | KnownInstanceType::FunctoolsPartialCall(_) => None,

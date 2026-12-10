@@ -423,6 +423,7 @@ impl<'db> Type<'db> {
             | Type::WrapperDescriptor(_)
             | Type::KnownBoundMethod(
                 KnownBoundMethodType::StrStartswith(_)
+                | KnownBoundMethodType::RangeContains(_)
                 | KnownBoundMethodType::ConstraintSetLowerBound
                 | KnownBoundMethodType::ConstraintSetUpperBound
                 | KnownBoundMethodType::ConstraintSetEquality
@@ -3209,6 +3210,13 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 Type::KnownInstance(KnownInstanceType::Sentinel(target_sentinel)),
             ) => self.when(source_sentinel.is_same_sentinel(db, target_sentinel)),
 
+            // basedpython: a `range(...)` result lies in another when every range it stands for
+            // is one the other stands for
+            (
+                Type::KnownInstance(KnownInstanceType::Range(source_range)),
+                Type::KnownInstance(KnownInstanceType::Range(target_range)),
+            ) => self.when(source_range.is_subset_of(db, target_range)),
+
             // A nominal descriptor annotation specifies the wrapped callable through `__func__`.
             // Comparing that contract directly preserves overloads and avoids replacing the
             // wrapped callable's parameter and return types with the default specialization.
@@ -5013,6 +5021,18 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                 Type::KnownInstance(KnownInstanceType::Sentinel(left_sentinel)),
                 Type::KnownInstance(KnownInstanceType::Sentinel(right_sentinel)),
             ) => self.when(!left_sentinel.is_same_sentinel(db, right_sentinel)),
+
+            // basedpython: two different `range(...)` results can describe the same `range`
+            // object (`r2 = r1 if c else range(5)`), so they are disjoint only when no range is
+            // one both stand for
+            (
+                Type::KnownInstance(KnownInstanceType::Range(left_range)),
+                Type::KnownInstance(KnownInstanceType::Range(right_range)),
+            ) => self.when(left_range.is_disjoint_from(db, right_range)),
+            (
+                Type::KnownBoundMethod(KnownBoundMethodType::RangeContains(left_range)),
+                Type::KnownBoundMethod(KnownBoundMethodType::RangeContains(right_range)),
+            ) => self.when(left_range.is_disjoint_from(db, right_range)),
 
             // Distinct wrapper types can describe the same descriptor when their wrapped types
             // overlap; they do not necessarily represent distinct objects.

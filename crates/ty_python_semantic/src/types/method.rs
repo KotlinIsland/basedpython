@@ -7,13 +7,15 @@ use crate::{
     Db, Program, ProgramEnvironment,
     types::{
         ApplyTypeMappingVisitor, CallableType, CallableTypes, InternedType, KnownClass,
-        LiteralValueType, LiteralValueTypeKind, Parameter, Parameters, PropertyInstanceType,
-        Signature, StringLiteralType, Type, TypeContext, TypeFormType, TypeMapping, UnionType,
+        KnownInstanceType, LiteralValueType, LiteralValueTypeKind, Parameter, Parameters,
+        PropertyInstanceType, Signature, StringLiteralType, Type, TypeContext, TypeFormType,
+        TypeMapping, UnionType,
         callable::CallableTypeKind,
         constraints::ConstraintSet,
         function::FunctionType,
         generics::GenericContext,
         known_instance::InternedConstraintSet,
+        range_object::RangeInstance,
         relation::TypeRelationChecker,
         signatures::CallableSignature,
         typevar::BoundTypeVarIdentity,
@@ -485,6 +487,10 @@ pub enum KnownBoundMethodType<'db> {
     /// this allows us to understand statically known branches for common tests such as
     /// `if sys.platform.startswith("freebsd")`.
     StrStartswith(StringLiteralType<'db>),
+    /// basedpython: method wrapper for `range.__contains__` on a `range(...)` result, which
+    /// answers `x in range(...)` by arithmetic when `x` is an int literal, a bool literal or an
+    /// integer range
+    RangeContains(RangeInstance<'db>),
 
     // ConstraintSet methods
     ConstraintSetLowerBound,
@@ -533,6 +539,9 @@ pub(super) fn walk_method_wrapper_type<'db, V: visitor::TypeVisitor<'db> + ?Size
                 db,
                 LiteralValueType::promotable(LiteralValueTypeKind::String(string_literal)).into(),
             );
+        }
+        KnownBoundMethodType::RangeContains(range) => {
+            visitor.visit_type(db, Type::KnownInstance(KnownInstanceType::Range(range)));
         }
         KnownBoundMethodType::ConstraintSetLowerBound
         | KnownBoundMethodType::ConstraintSetUpperBound
@@ -600,6 +609,7 @@ impl<'db> KnownBoundMethodType<'db> {
                 ))
             }
             KnownBoundMethodType::StrStartswith(_)
+            | KnownBoundMethodType::RangeContains(_)
             | KnownBoundMethodType::ConstraintSetLowerBound
             | KnownBoundMethodType::ConstraintSetUpperBound
             | KnownBoundMethodType::ConstraintSetEquality
@@ -628,7 +638,8 @@ impl<'db> KnownBoundMethodType<'db> {
             | KnownBoundMethodType::MethodTypeDunderGet(_)
             | KnownBoundMethodType::PropertyDunderGet(_)
             | KnownBoundMethodType::PropertyDunderSet(_)
-            | KnownBoundMethodType::PropertyDunderDelete(_) => KnownClass::MethodWrapperType,
+            | KnownBoundMethodType::PropertyDunderDelete(_)
+            | KnownBoundMethodType::RangeContains(_) => KnownClass::MethodWrapperType,
             KnownBoundMethodType::StrStartswith(_) => KnownClass::BuiltinFunctionType,
             KnownBoundMethodType::ConstraintSetLowerBound
             | KnownBoundMethodType::ConstraintSetUpperBound
@@ -778,6 +789,16 @@ impl<'db> KnownBoundMethodType<'db> {
                             ))
                             .with_default_type(Type::none(db, env)),
                     ]),
+                    KnownClass::Bool.to_instance(db, env),
+                )))
+            }
+
+            KnownBoundMethodType::RangeContains(_) => {
+                Either::Right(std::iter::once(Signature::new(
+                    Parameters::standard([Parameter::positional_only(Some(Name::new_static(
+                        "key",
+                    )))
+                    .with_annotated_type(Type::object())]),
                     KnownClass::Bool.to_instance(db, env),
                 )))
             }
@@ -997,6 +1018,11 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             }
 
             (
+                KnownBoundMethodType::RangeContains(source_range),
+                KnownBoundMethodType::RangeContains(target_range),
+            ) => self.when(source_range.is_subset_of(db, target_range)),
+
+            (
                 KnownBoundMethodType::ConstraintSetLowerBound,
                 KnownBoundMethodType::ConstraintSetLowerBound,
             )
@@ -1073,6 +1099,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 | KnownBoundMethodType::PropertyDunderSet(_)
                 | KnownBoundMethodType::PropertyDunderDelete(_)
                 | KnownBoundMethodType::StrStartswith(_)
+                | KnownBoundMethodType::RangeContains(_)
                 | KnownBoundMethodType::ConstraintSetLowerBound
                 | KnownBoundMethodType::ConstraintSetUpperBound
                 | KnownBoundMethodType::ConstraintSetEquality
@@ -1097,6 +1124,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 | KnownBoundMethodType::PropertyDunderSet(_)
                 | KnownBoundMethodType::PropertyDunderDelete(_)
                 | KnownBoundMethodType::StrStartswith(_)
+                | KnownBoundMethodType::RangeContains(_)
                 | KnownBoundMethodType::ConstraintSetLowerBound
                 | KnownBoundMethodType::ConstraintSetUpperBound
                 | KnownBoundMethodType::ConstraintSetEquality

@@ -11853,7 +11853,7 @@ def process(items: Collection[int]):
 
 
 # passing in a generator is now rejected:
-# error: [invalid-argument-type] "Expected `Collection[int]`, found `GeneratorType[int, None, None]`"
+# error: [invalid-argument-type] "Expected `Collection[int]`, found `GeneratorType[Never, None, None]`"
 process(x for x in range(42) if x > 43)
 ```
 

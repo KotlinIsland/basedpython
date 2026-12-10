@@ -5076,7 +5076,7 @@ _, mod.global_symbol = (..., 1)
     2,
 ]
 
-# error: [invalid-assignment] "Object of type `int` is not assignable to attribute `global_symbol` of type `str`"
+# error: [invalid-assignment] "Object of type `Range[0, 3]` is not assignable to attribute `global_symbol` of type `str`"
 for mod.global_symbol in range(3):
     pass
 ```

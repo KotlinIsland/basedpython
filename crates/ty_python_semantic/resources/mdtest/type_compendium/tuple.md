@@ -570,7 +570,7 @@ reveal_type(x)  # revealed: list[Literal[1, 2, 3]]
 from typing import Literal, Sequence
 
 x = (1, *range(3), 3)
-reveal_type(x)  # revealed: tuple[Literal[1], *tuple[int, ...], Literal[3]]
+reveal_type(x)  # revealed: tuple[Literal[1], *tuple[Range[0, 3], ...], Literal[3]]
 
 y = 1, 2
 
