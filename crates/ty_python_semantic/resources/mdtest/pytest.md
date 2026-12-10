@@ -9656,6 +9656,22 @@ def test_it(region, nothing, pair, database_class) -> None:
     reveal_type(database_class)  # revealed: type[Database]
 ```
 
+A generator fixture without an annotation provides what it yields, promoted the same way:
+
+`test_promoted_yield.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def connection():
+    yield "sqlite://"
+    print("closed")
+
+def test_it(connection) -> None:
+    reveal_type(connection)  # revealed: str
+```
+
 A number widens under the numeric model of the file the fixture is written in, as an attribute's
 value does. A `.py` file reads `float` as `int | float` by default:
 
@@ -9904,12 +9920,17 @@ async def yielded() -> AsyncIterator[str]:
 async def untyped():
     return 1
 
-def test_it(returned, yielded, from_conftest, untyped) -> None:
+@pytest.fixture
+async def untyped_yielded():
+    yield ""
+
+def test_it(returned, yielded, from_conftest, untyped, untyped_yielded) -> None:
     reveal_type(returned)  # revealed: int
     reveal_type(yielded)  # revealed: str
     reveal_type(from_conftest)  # revealed: bytes
     # what an unannotated fixture awaits is promoted, as what a synchronous one returns is
     reveal_type(untyped)  # revealed: int
+    reveal_type(untyped_yielded)  # revealed: str
 
 # error: [invalid-fixture-type] "Fixture `returned` provides `int`, but the parameter is annotated `str`"
 def test_annotated(returned: str) -> None: ...

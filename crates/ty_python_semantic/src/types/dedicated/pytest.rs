@@ -1271,7 +1271,9 @@ fn fixture_value_type<'db>(
             db,
             env,
             returned,
+            // `GeneratorType` is what a generator function without an annotation returns
             &[
+                KnownClass::GeneratorType,
                 KnownClass::Generator,
                 KnownClass::Iterator,
                 KnownClass::Iterable,
@@ -1284,7 +1286,11 @@ fn fixture_value_type<'db>(
             db,
             env,
             returned,
-            &[KnownClass::AsyncGenerator, KnownClass::AsyncIterator],
+            &[
+                KnownClass::AsyncGeneratorType,
+                KnownClass::AsyncGenerator,
+                KnownClass::AsyncIterator,
+            ],
         ),
     }?;
     // nothing solves the fixture's own type variables when pytest calls it, nor those of a class
