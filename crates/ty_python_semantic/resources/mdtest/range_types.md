@@ -104,6 +104,16 @@ def f(a: LiteralRange[10]): ...
 def g(a: LiteralRange[0, 10, 2]): ...
 ```
 
+A wrong number of arguments is the only error reported for the form, so a starred tuple, which is
+one argument, is reported once:
+
+```py
+from ty_extensions import LiteralRange
+
+# error: [invalid-type-form] "Special form `ty_extensions.LiteralRange` expected exactly 2 type arguments, got 1"
+def f(a: LiteralRange[*(0, 3)]): ...
+```
+
 Each argument is an int literal, with or without a `-`, or `None`:
 
 ```py
@@ -141,16 +151,16 @@ An end past `i64` has no representation:
 ```py
 from ty_extensions import LiteralRange
 
-# error: [invalid-type-form] "The start of a `LiteralRange` must be between `-2**63` and `2**63 - 1`"
+# error: [invalid-type-form] "The start of a `LiteralRange` must be between `-9223372036854775808` and `9223372036854775807`"
 def f(a: LiteralRange[9223372036854775808, None]): ...
 
-# error: [invalid-type-form] "The start of a `LiteralRange` must be between `-2**63` and `2**63 - 1`"
+# error: [invalid-type-form] "The start of a `LiteralRange` must be between `-9223372036854775808` and `9223372036854775807`"
 def g(a: LiteralRange[-9223372036854775809, 0]): ...
 
-# error: [invalid-type-form] "The stop of a `LiteralRange` must be between `-2**63` and `2**63`"
+# error: [invalid-type-form] "The stop of a `LiteralRange` must be between `-9223372036854775808` and `9223372036854775808`"
 def h(a: LiteralRange[0, 9223372036854775809]): ...
 
-# error: [invalid-type-form] "A `LiteralRange` open below must stop above `-2**63`"
+# error: [invalid-type-form] "A `LiteralRange` open below must stop above `-9223372036854775808`"
 def i(a: LiteralRange[None, -9223372036854775808]): ...
 ```
 

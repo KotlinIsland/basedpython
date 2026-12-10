@@ -4947,10 +4947,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         } else {
             std::slice::from_ref(arguments_slice)
         };
+        // a wrong number of arguments is reported for the form as a whole, so the arguments
+        // themselves are not checked: `LiteralRange[*(0, 3)]` gets one diagnostic, not two
+        let check_arguments = arguments.len() == 2;
         let ends: Vec<Option<RangeEnd>> = self.infer_as_evaluated(|builder| {
             arguments
                 .iter()
-                .map(|argument| builder.infer_range_end(argument))
+                .map(|argument| builder.infer_range_end(argument, check_arguments))
                 .collect()
         });
 
@@ -4976,8 +4979,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         ty
     }
 
-    /// read one argument of `LiteralRange`, reporting it when it is not an int literal or `None`
-    fn infer_range_end(&mut self, argument: &ast::Expr) -> Option<RangeEnd> {
+    /// read one argument of `LiteralRange`, reporting it, when `report` is set, if it is not an
+    /// int literal or `None`
+    fn infer_range_end(&mut self, argument: &ast::Expr, report: bool) -> Option<RangeEnd> {
         // `None` for a number that is not an int, `Some(None)` for an int past `u64`
         let magnitude = |number: &ast::ExprNumberLiteral| match &number.value {
             ast::Number::Int(int) => Some(int.as_u64().map(i128::from)),
@@ -5004,6 +5008,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             self.infer_expression(argument, TypeContext::default());
         }
         if end.is_none()
+            && report
             && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, argument)
         {
             builder.into_diagnostic(
@@ -5022,11 +5027,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         start: RangeEnd,
         stop: RangeEnd,
     ) -> Option<Type<'db>> {
-        let report = |builder: &Self, node: &ast::Expr, message: &str| {
+        // the limits are spelled as the int literals an argument can be, since a power such as
+        // `-2**63` is no argument `LiteralRange` accepts
+        let report = |builder: &Self, node: &ast::Expr, message: String| {
             if let Some(diagnostic) = builder.context.report_lint(&INVALID_TYPE_FORM, node) {
-                diagnostic.into_diagnostic(message.to_owned());
+                diagnostic.into_diagnostic(message);
             }
         };
+        let (min, max) = (i64::MIN, i64::MAX);
+        let past_max = i128::from(max) + 1;
         let [start_node, stop_node] = arguments else {
             return None;
         };
@@ -5039,23 +5048,21 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 report(
                     self,
                     start_node,
-                    "The start of a `LiteralRange` must be between `-2**63` and `2**63 - 1`",
+                    format!("The start of a `LiteralRange` must be between `{min}` and `{max}`"),
                 );
                 return None;
             }
         };
         let stop = match stop {
             RangeEnd::Open => None,
-            RangeEnd::Closed(value)
-                if (i128::from(i64::MIN)..=i128::from(i64::MAX) + 1).contains(&value) =>
-            {
-                Some(value)
-            }
+            RangeEnd::Closed(value) if (i128::from(min)..=past_max).contains(&value) => Some(value),
             RangeEnd::Closed(_) | RangeEnd::OutOfRange => {
                 report(
                     self,
                     stop_node,
-                    "The stop of a `LiteralRange` must be between `-2**63` and `2**63`",
+                    format!(
+                        "The stop of a `LiteralRange` must be between `{min}` and `{past_max}`"
+                    ),
                 );
                 return None;
             }
@@ -5077,7 +5084,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     report(
                         self,
                         stop_node,
-                        "A `LiteralRange` open below must stop above `-2**63`",
+                        format!("A `LiteralRange` open below must stop above `{min}`"),
                     );
                     return None;
                 };
