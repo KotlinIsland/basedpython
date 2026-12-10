@@ -39,6 +39,7 @@ use crate::django_registry::{
 };
 use crate::place::{
     ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
+    place_from_declarations,
 };
 use crate::stub_mapping::runtime_class_body;
 use crate::types::ProgramEnvironment;
@@ -10356,6 +10357,50 @@ pub(in crate::types) fn model_base_contributes_manager<'db>(
     metaclass_has_base_named(db, class, "django.db.models.base", "ModelBase")
         && model_base_makes(db, class) == Some(true)
         && is_manager(db, env, value_ty) == Some(true)
+}
+
+/// whether the declaration a stub makes of `name` in the body of `declaring`, an abstract model in
+/// the mro of the model `class`, leaves `class`'s body binding of the name alone
+///
+/// django's `ModelBase` copies a field of an abstract parent to a model only where the model binds
+/// no value of its name, so `username = None` in a user model removes the field. django-stubs from
+/// 6.1 declare the fields of `AbstractUser` with no value, where the class the stub describes
+/// binds a field to the name and declares nothing, so no declaration of django's governs what the
+/// model binds. a declaration the runtime class makes, as a project's abstract model may, still does
+pub(in crate::types) fn binding_replaces_stub_declared_field<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    declaring: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    if model_base_makes(db, class) != Some(true)
+        || !is_model(db, declaring)
+        || !leaves_value_unsaid(db, declaring.body_scope(db), name)
+        || creation_class(db, declaring).and_then(|declaring| model_abstractness(db, declaring))
+            != Some(true)
+    {
+        return false;
+    }
+    let Some(runtime) = runtime_class_body(db, declaring.definition(db)) else {
+        return false;
+    };
+    let Some(symbol) = place_table(db, runtime).symbol_id(name) else {
+        return false;
+    };
+    let use_def = use_def_map(db, runtime);
+    let env = ProgramEnvironment::from_scope(runtime);
+    if !place_from_declarations(db, &env, use_def.end_of_scope_symbol_declarations(symbol))
+        .ignore_conflicting_declarations()
+        .is_undefined()
+    {
+        return false;
+    }
+    match place_from_bindings(db, &env, use_def.end_of_scope_symbol_bindings(symbol)).place {
+        Place::Defined(bound) => {
+            bound.is_definitely_defined() && is_field_instance(db, &env, bound.ty)
+        }
+        Place::Undefined => false,
+    }
 }
 
 /// [`model_base_contributes_manager`] for a binding in the class body `scope`

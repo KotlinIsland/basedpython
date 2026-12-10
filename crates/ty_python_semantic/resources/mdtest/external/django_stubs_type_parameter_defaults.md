@@ -231,3 +231,38 @@ Place.Meta
 # error: [missing-attribute] "Class `Place` has no attribute `title`"
 Place.title
 ```
+
+## A user model removing a field
+
+These stubs declare the fields of `AbstractUser` and `AbstractBaseUser` with no value, where django
+binds each to a field and declares nothing. django copies a field of an abstract model to a model
+only where the model binds no value of its name, so a user model may remove one with `None`. A name
+the stubs declare that django binds no field to is still checked against its declaration:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "mdtest_snippet"]
+```
+
+```py
+from django.contrib.auth.models import AbstractUser
+
+class EmailUser(AbstractUser):
+    username = None  # ok
+    last_login = None  # ok
+    EMAIL_FIELD = 1  # error: [invalid-assignment]
+
+reveal_type(EmailUser.username)  # revealed: None | Unknown
+
+# error: [invalid-field-lookup] "Model `EmailUser` has no field `username`"
+EmailUser.objects.filter(username="x")
+```

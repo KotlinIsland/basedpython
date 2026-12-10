@@ -185,7 +185,13 @@ pub(super) fn inherited_class_body_declaration<'db>(
     }
 
     let class = nearest_enclosing_class(db, index, scope)?;
-    class_body_declaration_from_bases(db, &env, class, table.symbol(symbol).name()).map(Box::new)
+    let name = table.symbol(symbol).name();
+    class_body_declaration_from_bases(db, &env, class, name)
+        // basedpython: django's `ModelBase` doesn't copy an abstract parent's field a model binds
+        .filter(|inherited| {
+            !django::binding_replaces_stub_declared_field(db, class, inherited.class, name)
+        })
+        .map(Box::new)
 }
 
 pub(super) fn class_body_declaration_from_bases<'db>(
