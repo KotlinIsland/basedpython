@@ -1247,7 +1247,7 @@ fn inherited_class_patch_may_supply<'db>(
 }
 
 /// where a fixture is declared, which decides what its type is read from
-#[derive(Debug, Clone, Copy, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(in crate::types) enum FixtureSource {
     /// the project's own code, whose fixture bodies are read for a type they do not annotate: a
     /// class, a test module or a `conftest.py`, or a module of the project a session registers as
@@ -3074,6 +3074,32 @@ pub(in crate::types) fn parametrized_values<'db>(
     )
 }
 
+/// the values the `parametrize` marks of `function`, a test, pass its parameter `name` directly
+/// where it is written, its home, where every one of them is read (see
+/// [`values::home_direct_values`]): what its body is typed with
+pub(in crate::types) fn home_parametrized_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Option<Vec<ParametrizedValue<'db>>> {
+    if collected_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
+        || !requested_fixture_names(db, function).contains(name)
+    {
+        return None;
+    }
+    let values::DirectValues::Read(values) =
+        values::home_direct_values(db, function.definition(db), name)?
+    else {
+        return None;
+    };
+    Some(
+        values
+            .iter()
+            .map(|value| ParametrizedValue { value: *value })
+            .collect(),
+    )
+}
+
 /// the function, a test or a fixture, whose `request` parameter `receiver`, of type
 /// `receiver_type`, read in `file`, certainly is: the `FixtureRequest` pytest makes for it
 fn request_owner<'db>(
@@ -3407,6 +3433,7 @@ mod renaming;
 mod requesters;
 mod value_names;
 mod values;
+mod verification;
 
 pub use arguments::ParameterSlot;
 pub(in crate::types) use arguments::requested_fixture_names;

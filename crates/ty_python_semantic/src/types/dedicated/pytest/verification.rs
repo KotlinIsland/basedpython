@@ -1,0 +1,626 @@
+//! what pytest passes each function it calls for an item, replayed as pytest resolves it
+//!
+//! a test's or a fixture's body is typed with what its home gives it (see [`super::home_lookup`]),
+//! but pytest runs the test wherever it collects it, an *item*: a test under a node (see
+//! [`super::nodes`]). there the test's requests, and the requests of every fixture pytest sets up
+//! for it, may resolve to other fixtures, which may provide other types:
+//!
+//! ```py
+//! class TestBase:
+//!     @pytest.fixture
+//!     def impl(self) -> int: ...
+//!
+//!     def test_impl(self, impl): ...  # typed with `int`
+//!
+//! class TestStr(TestBase):
+//!     @pytest.fixture
+//!     def impl(self) -> str: ...      # `TestStr::test_impl` is passed a `str`
+//! ```
+//!
+//! so the check pass replays each item as pytest sets it up, and checks what each *value site*, a
+//! parameter pytest fills of the test or of a fixture it sets up, is passed against the type the
+//! body was typed with. pytest computes the names the item uses (`getfixtureclosure`): those of
+//! its autouse fixtures, its `usefixtures` marks and the configuration's `usefixtures` option, and
+//! the test's own, then each name the fixture found for one of them asks for in turn. it requests
+//! them in that order, sorted by scope, widest first (`_fillfixtures`), and each fixture it sets up
+//! requests its own names as it is set up. a request takes, in turn:
+//!
+//! 1. the values a `parametrize` mark of the item passes the name directly: pytest gives the name
+//!    a fixture of its own in place of every other, so every function of the item that asks for it
+//!    is passed those values
+//! 2. the fixture of the name already set up for the item, where there is one: pytest caches the
+//!    last one it finished by name (`FixtureRequest._fixture_defs`)
+//! 3. the fixture of the name pytest's lookup finds from the item's node, one level further out
+//!    for each fixture of the name still being set up (`_get_active_fixturedef`), so an override
+//!    asking for its own name is given the fixture it overrides
+//!
+//! where something the replay does not read may request a fixture, such as a `usefixtures` mark
+//! it cannot read or a `request` that escapes the functions that are read, the item is *open*: the
+//! fixtures may be set up in another order, so a fixture's request may also take what any level
+//! of the name gives it that it may be asked for under (see [`levels_reaching`])
+//!
+//! nothing here is reached from the inference of a body, which reads only the home
+
+use ruff_python_ast::name::Name;
+use rustc_hash::{FxHashMap, FxHashSet};
+use ty_python_core::ProgramFile;
+use ty_python_core::definition::{Definition, DefinitionKind};
+
+use super::arguments::{fixture_argument_names, is_patched};
+use super::chains::{asked_names, may_ask_for};
+use super::closure::{
+    ANYIO_BACKEND, added_fixture_names, fixture_requests, is_async, serving_scopes,
+    usefixtures_names,
+};
+use super::fixtures::{FixtureScope, autouse_fixtures, fixture_declaration};
+use super::nodes::{CollectionNode, DirectNames, collecting_nodes, fixture_items};
+use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
+use super::values::{DirectValues, PassedValue, item_direct_values};
+use super::{
+    FixtureLookup, FixtureSource, Requester, collected_role, has_unreadable_parametrize,
+    inherited_class_patch_may_supply, lookup_in_classes_then_modules, may_be_supplied_otherwise,
+    overridden_fixture, searched_conftests,
+};
+use crate::types::dedicated::role::FunctionFrameworkRole;
+use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
+use crate::{Db, FxIndexMap, FxIndexSet};
+
+/// a test pytest collects under a node
+#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+struct Item<'db> {
+    #[returns(ref)]
+    node: CollectionNode<'db>,
+    #[returns(copy)]
+    test: Definition<'db>,
+}
+
+/// what pytest passes a value site at an item
+#[derive(Debug, Clone, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) enum SiteValue<'db> {
+    /// what the fixtures pytest's resolution finds provide, each equally viable
+    Fixtures(Box<[(Definition<'db>, FixtureSource)]>),
+    /// the values a `parametrize` mark of the item passes the name directly
+    Direct(Box<[PassedValue<'db>]>),
+    /// a source the checker cannot read may pass the name
+    Undetermined,
+}
+
+/// what pytest passes each value site of one item (see the module docs)
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct ItemTree<'db> {
+    /// what each name the test asks for is passed
+    test: Box<[(Name, SiteValue<'db>)]>,
+    /// what each name a fixture pytest sets up for the item asks for is passed, by the fixture's
+    /// definition
+    fixtures: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
+    /// something the replay does not read may request fixtures, so they may be set up in another
+    /// order, and fixtures it did not set up may be
+    open: bool,
+}
+
+impl ItemTree<'_> {
+    fn open() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// what pytest passes the value site `name` of `function`, a test or a fixture, at each item it
+/// may run it for, with the item's node and test
+pub(super) fn site_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Vec<(CollectionNode<'db>, Definition<'db>, SiteValue<'db>)> {
+    let definition = function.definition(db);
+    let mut values = Vec::new();
+    match collected_role(db, function) {
+        Some(FunctionFrameworkRole::PytestTest) => {
+            for (node, _) in collecting_nodes(db, definition) {
+                let tree = item_tree(db, Item::new(db, node.clone(), definition));
+                for (asked, value) in &tree.test {
+                    if asked == name {
+                        values.push((node.clone(), definition, value.clone()));
+                    }
+                }
+            }
+        }
+        Some(FunctionFrameworkRole::PytestFixture) => {
+            for (node, test) in fixture_items(db, definition) {
+                let tree = item_tree(db, Item::new(db, node.clone(), test));
+                let mut found = false;
+                let mut from_fixtures = true;
+                for (fixture, asked, value) in &tree.fixtures {
+                    if *fixture == definition && asked == name {
+                        found = true;
+                        from_fixtures &= matches!(value, SiteValue::Fixtures(_));
+                        values.push((node.clone(), test, value.clone()));
+                    }
+                }
+                // in an open item the fixture may be set up while fixtures the replay did not
+                // follow are, so it may be passed what any level of the name it may be asked
+                // for under gives. a name the item parametrizes directly is passed the mark's
+                // values whenever it is asked for, whatever is being set up
+                if found && from_fixtures && tree.open {
+                    for value in levels_reaching(db, &node, definition, name) {
+                        values.push((node.clone(), test, value));
+                    }
+                }
+            }
+        }
+        Some(FunctionFrameworkRole::Composable) | None => {}
+    }
+    values
+}
+
+/// what a request of `name` that the fixture `fixture` makes may take at an item of `node` whose
+/// fixtures may be set up in any order: the fixture the lookup finds from the node, and the one
+/// further out than each fixture of the name that may ask for `fixture`, itself or through others,
+/// while it is still being set up. a fixture of the name asks for the one it overrides
+fn levels_reaching<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+) -> Vec<SiteValue<'db>> {
+    let mut values = Vec::new();
+    let mut levels = Levels::new(db, node, name);
+    let mut index = 0;
+    // the first level is always reachable, unless the fixture is one of the name
+    let mut reachable = true;
+    loop {
+        let lookup = levels.at(index).clone();
+        let FixtureLookup::Found(found) = &lookup else {
+            if reachable {
+                values.extend(site_value(&lookup));
+            }
+            break;
+        };
+        if found.iter().any(|(level, _)| *level == fixture) {
+            // it asks for the one it overrides, and only that
+            values.clear();
+            values.extend(site_value(levels.at(index + 1)));
+            break;
+        }
+        if reachable {
+            values.extend(site_value(&lookup));
+        }
+        reachable = found
+            .iter()
+            .any(|(level, _)| may_ask_for(db, node, *level, fixture));
+        index += 1;
+    }
+    values
+}
+
+/// the value a request takes from `lookup`, `None` where no fixture answers it
+fn site_value<'db>(lookup: &FixtureLookup<'db>) -> Option<SiteValue<'db>> {
+    match lookup {
+        FixtureLookup::Found(found) => Some(SiteValue::Fixtures(
+            found
+                .iter()
+                .map(|(fixture, found)| (*fixture, found.source))
+                .collect(),
+        )),
+        FixtureLookup::Undetermined => Some(SiteValue::Undetermined),
+        FixtureLookup::Request | FixtureLookup::Missing => None,
+    }
+}
+
+/// the fixtures of one name pytest's lookup finds from a node, nearest first: each level is what
+/// the fixtures of the one before it override
+struct Levels<'a, 'db> {
+    db: &'db dyn Db,
+    node: &'a CollectionNode<'db>,
+    name: &'a Name,
+    /// the levels computed so far
+    found: Vec<FixtureLookup<'db>>,
+}
+
+impl<'a, 'db> Levels<'a, 'db> {
+    fn new(db: &'db dyn Db, node: &'a CollectionNode<'db>, name: &'a Name) -> Self {
+        Self {
+            db,
+            node,
+            name,
+            found: Vec::new(),
+        }
+    }
+
+    fn at(&mut self, index: usize) -> &FixtureLookup<'db> {
+        let db = self.db;
+        while self.found.len() <= index {
+            let next = match self.found.last() {
+                None => lookup_in_classes_then_modules(
+                    db,
+                    self.node.module,
+                    &self.node.classes,
+                    self.name,
+                ),
+                Some(FixtureLookup::Found(found)) => {
+                    let mut further: FxIndexMap<Definition<'db>, _> = FxIndexMap::default();
+                    let mut undetermined = false;
+                    for (fixture, _) in found {
+                        // a fixture none of the node's scopes gives is a plugin's, whose order
+                        // among the plugins is not read
+                        match overridden_fixture(db, self.node, *fixture, self.name) {
+                            Some(FixtureLookup::Found(overridden)) => {
+                                further.extend(overridden.iter().cloned());
+                            }
+                            Some(FixtureLookup::Missing | FixtureLookup::Request) => {}
+                            Some(FixtureLookup::Undetermined) | None => undetermined = true,
+                        }
+                    }
+                    if undetermined {
+                        FixtureLookup::Undetermined
+                    } else if further.is_empty() {
+                        FixtureLookup::Missing
+                    } else {
+                        FixtureLookup::Found(further.into_iter().collect())
+                    }
+                }
+                Some(FixtureLookup::Undetermined) => FixtureLookup::Undetermined,
+                Some(FixtureLookup::Missing | FixtureLookup::Request) => FixtureLookup::Missing,
+            };
+            self.found.push(next);
+        }
+        &self.found[index]
+    }
+}
+
+/// see [`ItemTree`]
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| ItemTree::open(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
+    let node = item.node(db);
+    let test = item.test(db);
+    // a class that is not seen may give the test any fixture
+    if node.open {
+        return ItemTree::open();
+    }
+    let Some(test_function) = infer_definition_types(db, test).function_type(test) else {
+        return ItemTree::open();
+    };
+    let Some(arguments) = fixture_argument_names(db, test_function) else {
+        return ItemTree::open();
+    };
+    let module = node.module;
+    let env = ProgramEnvironment::from_file(module);
+    let sessions = session_plugins(db, module);
+    if sessions
+        .iter()
+        .any(|session| session.unreadable().is_some())
+    {
+        return ItemTree::open();
+    }
+    let conftests: Vec<ProgramFile<'db>> = searched_conftests(db, module)
+        .iter()
+        .map(|(conftest, _)| *conftest)
+        .collect();
+    // a hook that may make the item in pytest's place may make it with other fixtures
+    if conftests
+        .iter()
+        .any(|conftest| implements_hook(db, PluginScope::Module(*conftest), ITEM_HOOK))
+        || sessions.iter().any(|session| session.item_hooks().other)
+    {
+        return ItemTree::open();
+    }
+
+    let mut open = false;
+    let mut initial: Vec<Name> = Vec::new();
+    match serving_scopes(db, &node.classes, module, &conftests, sessions) {
+        Some(scopes) => {
+            for scope in scopes {
+                match autouse_fixtures(db, scope) {
+                    Some(names) => initial.extend(names),
+                    None => open = true,
+                }
+            }
+        }
+        None => open = true,
+    }
+    for session in sessions {
+        match session.usefixtures() {
+            Some(names) => initial.extend(names.iter().cloned()),
+            None => open = true,
+        }
+    }
+    match usefixtures_names(db, &env, test_function, module, &node.classes) {
+        Some(names) => initial.extend(names),
+        None => open = true,
+    }
+    // a name a class patch may fill with a mock is one pytest leaves out of what it asks the
+    // fixtures for (see `patch_may_fill`)
+    let patched: Vec<&Name> = arguments
+        .iter()
+        .filter(|name| patch_may_fill(db, &env, node, test_function, name))
+        .collect();
+    initial.extend(
+        arguments
+            .iter()
+            .filter(|name| !patched.contains(name))
+            .cloned(),
+    );
+    if sessions.iter().any(|session| session.item_hooks().anyio) && is_async(db, test_function) {
+        initial.push(Name::new_static(ANYIO_BACKEND));
+    }
+    // a name a `pytest_generate_tests` hook adds is one pytest requests too
+    match added_fixture_names(db, &node.classes, module, &conftests, sessions) {
+        Some(names) => initial.extend(names),
+        None => open = true,
+    }
+
+    let direct = item_direct_values(db, test, node);
+    let mut replay = Replay {
+        db,
+        env: &env,
+        node,
+        direct: direct.names.iter().cloned().collect(),
+        unread_marks: direct.unread || has_unreadable_parametrize(db, &env, test_function),
+        levels: FxHashMap::default(),
+        finished: FxHashMap::default(),
+        set_up: FxHashSet::default(),
+        stack: Vec::new(),
+        fixtures: Vec::new(),
+        open,
+    };
+    let order = replay.closure(&initial);
+    let mut test_values = Vec::new();
+    let mut requested: FxHashMap<Name, Option<SiteValue<'db>>> = FxHashMap::default();
+    for name in order {
+        let value = replay.request(&name);
+        requested.insert(name, value);
+    }
+    // the test is passed what pytest requested for it, before any fixture was being set up
+    for argument in arguments {
+        if patched.contains(&argument) {
+            test_values.push((argument.clone(), SiteValue::Undetermined));
+        } else if let Some(Some(value)) = requested.get(argument) {
+            test_values.push((argument.clone(), value.clone()));
+        }
+    }
+    ItemTree {
+        test: test_values.into_boxed_slice(),
+        fixtures: replay.fixtures.into_boxed_slice(),
+        open: replay.open,
+    }
+}
+
+/// whether a `mock.patch` of a class may fill the parameter `name` of `test`, collected under
+/// `node`, with a mock: a patch of a class between the node's class and the one that defines the
+/// test (see [`super::inherited_class_patch_may_supply`]), or a patch of a class that collects the
+/// test anywhere, where the function its class holds is a patch's wrapper already. a class patch
+/// patches each `test*` attribute `dir()` finds, and appends to the patches of a wrapper rather
+/// than wrapping it again (`_patch.decorate_callable`), so that patch reaches the test under every
+/// node that collects it
+///
+/// ```py
+/// class TestBase:
+///     @mock.patch("os.getcwd")
+///     def test_it(self, getcwd, fx): ...  # `fx` is a mock under `TestBase` too
+///
+/// @mock.patch("os.getpid")
+/// class TestPatched(TestBase): ...
+/// ```
+fn patch_may_fill<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    node: &CollectionNode<'db>,
+    test: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    if inherited_class_patch_may_supply(db, env, &node.classes, test, name) {
+        return true;
+    }
+    is_patched(db, test) != Some(false)
+        && collecting_nodes(db, test.definition(db))
+            .iter()
+            .any(|(other, _)| inherited_class_patch_may_supply(db, env, &other.classes, test, name))
+}
+
+/// the state of pytest's setup of one item (see the module docs)
+struct Replay<'a, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    node: &'a CollectionNode<'db>,
+    /// what the item's `parametrize` marks pass directly, by name
+    direct: FxHashMap<Name, DirectValues<'db>>,
+    /// whether a source of the item's marks is not read, which may pass any name
+    unread_marks: bool,
+    /// the levels of each name looked up so far
+    levels: FxHashMap<Name, Vec<FixtureLookup<'db>>>,
+    /// the fixtures of each name pytest finished setting up last
+    finished: FxHashMap<Name, Box<[(Definition<'db>, FixtureSource)]>>,
+    /// the fixtures set up, which pytest sets up once for the item
+    set_up: FxHashSet<Definition<'db>>,
+    /// the names of the fixtures being set up, outermost first
+    stack: Vec<Name>,
+    fixtures: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
+    open: bool,
+}
+
+impl<'db> Replay<'_, 'db> {
+    /// the fixtures of `name` at `index` levels out from the node
+    fn level(&mut self, name: &Name, index: usize) -> FixtureLookup<'db> {
+        let levels = self.levels.entry(name.clone()).or_default();
+        if levels.len() <= index {
+            let mut computed = Levels {
+                db: self.db,
+                node: self.node,
+                name,
+                found: std::mem::take(levels),
+            };
+            computed.at(index);
+            *levels = computed.found;
+        }
+        levels[index].clone()
+    }
+
+    /// whether something other than a fixture or a `parametrize` mark that is read may pass `name`
+    fn supplied_otherwise(&self, name: &Name) -> bool {
+        let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((self.node.module, true))
+            .chain(
+                searched_conftests(self.db, self.node.module)
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        self.unread_marks
+            || may_be_supplied_otherwise(
+                self.db,
+                self.env,
+                self.node.module,
+                &self.node.classes,
+                &modules,
+                name,
+                &Requester::Fixture(&DirectNames::default()),
+            )
+    }
+
+    /// the names pytest computes for the item from `initial`, in the order it requests them
+    /// (`getfixtureclosure`): each name once, in the order a walk of what each fixture asks for
+    /// meets it, sorted by the scope of the fixture found for it, widest first. a name a
+    /// `parametrize` mark passes directly has no fixture, and sorts as a function's
+    fn closure(&mut self, initial: &[Name]) -> Vec<Name> {
+        let mut closure: FxIndexSet<Name> = FxIndexSet::default();
+        let mut indices: FxHashMap<Name, usize> = FxHashMap::default();
+        for name in initial {
+            self.walk(name, &mut closure, &mut indices);
+        }
+        let mut sorted: Vec<(FixtureScope, Name)> = Vec::with_capacity(closure.len());
+        for name in closure {
+            let scope = if self.direct.contains_key(&name) {
+                Some(FixtureScope::Function)
+            } else {
+                match self.level(&name, 0) {
+                    FixtureLookup::Found(found) => found.first().and_then(|(fixture, _)| {
+                        fixture_declaration(self.db, *fixture).as_ref()?.scope()
+                    }),
+                    FixtureLookup::Request
+                    | FixtureLookup::Missing
+                    | FixtureLookup::Undetermined => Some(FixtureScope::Function),
+                }
+            };
+            // a scope decided as pytest runs leaves the order unknown
+            let scope = scope.unwrap_or_else(|| {
+                self.open = true;
+                FixtureScope::Function
+            });
+            sorted.push((scope, name));
+        }
+        sorted.sort_by_key(|(scope, _)| std::cmp::Reverse(*scope));
+        sorted.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// `traverse_fixture_closure`'s walk from `name`: a fixture asking for its own name asks for
+    /// the one it overrides, so each visit of a name goes one level further out
+    fn walk(
+        &mut self,
+        name: &Name,
+        closure: &mut FxIndexSet<Name>,
+        indices: &mut FxHashMap<Name, usize>,
+    ) {
+        let index = indices.get(name).copied();
+        // the nearest level was walked already
+        if index == Some(0) && closure.contains(name) {
+            return;
+        }
+        closure.insert(name.clone());
+        if self.direct.contains_key(name) || name == "request" {
+            return;
+        }
+        let index = index.unwrap_or(0);
+        let FixtureLookup::Found(found) = self.level(name, index) else {
+            return;
+        };
+        indices.insert(name.clone(), index + 1);
+        for (fixture, _) in &found {
+            let Some((asked, _)) = fixture_requests(self.db, *fixture) else {
+                self.open = true;
+                continue;
+            };
+            for asked in &asked {
+                self.walk(asked, closure, indices);
+            }
+        }
+        indices.insert(name.clone(), index);
+    }
+
+    /// what pytest passes a request of `name` made now, setting up the fixtures it finds, `None`
+    /// where no fixture answers it, which `unknown-fixture` reports, or where it is pytest's own
+    /// `request`
+    fn request(&mut self, name: &Name) -> Option<SiteValue<'db>> {
+        if name == "request" {
+            return None;
+        }
+        if let Some(direct) = self.direct.get(name) {
+            return Some(match direct {
+                DirectValues::Read(values) => SiteValue::Direct(values.clone()),
+                DirectValues::Unread => SiteValue::Undetermined,
+            });
+        }
+        if self.supplied_otherwise(name) {
+            return Some(SiteValue::Undetermined);
+        }
+        if let Some(finished) = self.finished.get(name) {
+            return Some(SiteValue::Fixtures(finished.clone()));
+        }
+        let index = self.stack.iter().filter(|being| *being == name).count();
+        match self.level(name, index) {
+            FixtureLookup::Found(found) => {
+                let fixtures: Box<[(Definition<'db>, FixtureSource)]> = found
+                    .iter()
+                    .map(|(fixture, found)| (*fixture, found.source))
+                    .collect();
+                for (fixture, _) in &fixtures {
+                    self.set_up(*fixture, name);
+                }
+                self.finished.insert(name.clone(), fixtures.clone());
+                Some(SiteValue::Fixtures(fixtures))
+            }
+            FixtureLookup::Undetermined => Some(SiteValue::Undetermined),
+            FixtureLookup::Request | FixtureLookup::Missing => None,
+        }
+    }
+
+    /// sets the fixture `fixture` up under `name`, requesting each name it asks for, unless it is
+    /// set up already
+    fn set_up(&mut self, fixture: Definition<'db>, name: &Name) {
+        if !self.set_up.insert(fixture) {
+            return;
+        }
+        let Some((asked, function)) = fixture_requests(self.db, fixture) else {
+            self.open = true;
+            return;
+        };
+        self.stack.push(name.clone());
+        for asked in &asked {
+            let value = self.request(asked);
+            // a fixture a call of `pytest.fixture` declares is checked through its function
+            if function.is_some()
+                && matches!(fixture.kind(self.db), DefinitionKind::Function(_))
+                && let Some(value) = value
+            {
+                self.fixtures.push((fixture, asked.clone(), value));
+            }
+        }
+        // the names it passes `getfixturevalue`, as it runs, and any name where its `request`
+        // escapes what is read
+        if asked.iter().any(|asked| asked == "request") {
+            match asked_names(self.db, fixture) {
+                Some(names) => {
+                    for extra in names.iter().filter(|extra| !asked.contains(extra)) {
+                        self.request(extra);
+                    }
+                }
+                None => self.open = true,
+            }
+        }
+        self.stack.pop();
+    }
+}

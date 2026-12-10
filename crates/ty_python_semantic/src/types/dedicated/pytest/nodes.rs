@@ -4302,6 +4302,39 @@ pub(super) fn test_nodes<'db>(
         .collect()
 }
 
+/// the nodes a run of pytest with no path given may collect the test `test` declares under, each
+/// with whether it certainly collects it there. unlike [`test_nodes`], the node where the test is
+/// written is among them only where pytest collects it there
+pub(super) fn collecting_nodes<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> &'db [(CollectionNode<'db>, bool)] {
+    project_collection(db, test.program_file(db).program(db))
+        .tests
+        .get(&test)
+        .map(AsRef::as_ref)
+        .unwrap_or_default()
+}
+
+/// every test pytest may collect under a node that sees the fixture `fixture` declares and whose
+/// tests may use it (see [`fixture_nodes`]), with the node
+pub(super) fn fixture_items<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Vec<(CollectionNode<'db>, Definition<'db>)> {
+    let mut items = Vec::new();
+    for (module, position) in seeing_nodes(db, fixture) {
+        if node_fixtures(db, module, position).is_some_and(|used| !used.contains(&fixture)) {
+            continue;
+        }
+        let Some(node) = module_collection(db, module).nodes.get(position) else {
+            continue;
+        };
+        items.extend(node.tests().map(|test| (node.node.clone(), test)));
+    }
+    items
+}
+
 /// whether pytest collects the method `definition` of a class it does not collect itself, through
 /// a class it collects that inherits it: `class TestStatic(Mixin)` collects `Mixin.test_z`
 pub(super) fn collected_through_subclass<'db>(

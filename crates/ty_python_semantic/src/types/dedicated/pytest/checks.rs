@@ -19,24 +19,32 @@ use ty_python_core::ProgramFile;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
 use ty_python_core::semantic_index;
 
+use ty_python_core::definition::Definition;
+
 use super::collected_role;
 use super::fixture_values::fixture_value_request;
+use super::nodes::CollectionNode;
+use super::values::{self, PassedValue};
+use super::verification::{self, SiteValue};
 use super::{
-    FixtureResolution, ParametrizedValue, UnknownFixture, direct_fixture_call, is_fixture_request,
-    is_own_name, missing_request_param, missing_under, parametrized_values, report_unknown_fixture,
-    requests_may_be_recursive, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
+    FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureResolution, FixtureSource,
+    ParametrizedValue, ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type,
+    home_lookup, home_parametrized_values, injected_parameter_type, is_fixture_request,
+    is_own_name, missing_request_param, missing_under, node_id, parametrized_values,
+    report_unknown_fixture, requested_fixture_names, requests_may_be_recursive, resolution_of,
+    resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::diagnostic::{
-    DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM,
-    TypeCheckDiagnostics, UNKNOWN_FIXTURE,
+    DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INCONSISTENT_FIXTURE_TYPE, INVALID_FIXTURE_TYPE,
+    MISSING_REQUEST_PARAM, TypeCheckDiagnostics, UNKNOWN_FIXTURE,
 };
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
 };
 use crate::types::signatures::Parameter;
-use crate::types::{FunctionType, ProgramEnvironment};
+use crate::types::{FunctionType, ProgramEnvironment, Type, UnionType, binding_type};
 use crate::{Db, FxIndexMap};
 
 /// reports what pytest refuses of each test and fixture of `file`, of each call of a fixture, of
@@ -161,9 +169,21 @@ impl<'db, 'a> Checks<'db, 'a> {
             let Some(name) = parameter.name() else {
                 continue;
             };
+            // whether what the function's home gives the parameter is checked: what any other
+            // node gives it is checked as each item is (see `check_item_values`)
+            let mut home_reached = true;
+            if let Some(definition) = parameter.definition()
+                && requested_fixture_names(db, function).contains(name)
+            {
+                let range = definition.focus_range(db, self.parsed).range();
+                home_reached =
+                    self.check_item_values(scope, function, parameter, definition, name, range);
+            }
             // a name a `parametrize` mark passes directly is no fixture's
-            if let Some(values) = parametrized_values(db, function, name) {
-                self.check_parametrized_values(scope, parameter, name, &values);
+            if parametrized_values(db, function, name).is_some() {
+                if home_reached && let Some(values) = home_parametrized_values(db, function, name) {
+                    self.check_parametrized_values(scope, parameter, name, &values);
+                }
                 continue;
             }
             if !is_fixture_request(db, function, name) {
@@ -185,45 +205,14 @@ impl<'db, 'a> Checks<'db, 'a> {
                 report_unknown_fixture(db, builder, name, UnknownFixture::Under(node, class));
             }
 
+            if home_reached
+                && let FixtureResolution::Resolved(fixture) =
+                    resolution_of(db, self.env, self.file, home_lookup(db, function, name))
+            {
+                self.check_fixture_annotation(scope, parameter, name, range, &fixture);
+            }
             match resolve_fixture(db, self.env, function, name) {
-                FixtureResolution::Resolved(fixture) => {
-                    // only an explicitly annotated parameter can disagree with its fixture; an
-                    // unannotated one adopts the fixture's type, whether it is left gradual or
-                    // given an anonymous hole
-                    if !parameter.should_annotation_be_displayed()
-                        || parameter.annotated_type().is_inferred_parameter_hole(db)
-                    {
-                        continue;
-                    }
-                    let Some(provided) = fixture.provided_type else {
-                        continue;
-                    };
-                    let declared = parameter.annotated_type();
-                    if provided.is_assignable_to(db, self.env, declared) {
-                        continue;
-                    }
-                    let env = self.env;
-                    let Some(builder) = self
-                        .context(scope)
-                        .report_lint(&INVALID_FIXTURE_TYPE, range)
-                    else {
-                        continue;
-                    };
-                    let mut diagnostic = builder.into_diagnostic(format_args!(
-                        "Fixture `{name}` provides `{}`, but the parameter is annotated `{}`",
-                        provided.display(db, env),
-                        declared.display(db, env),
-                    ));
-                    if let Some(fixture_definition) = fixture.definition {
-                        let fixture_module =
-                            parsed_module(db, fixture_definition.program_file(db).python_file(db))
-                                .load(db);
-                        let span = Span::from(fixture_definition.focus_range(db, &fixture_module));
-                        diagnostic
-                            .annotate(Annotation::secondary(span).message("fixture defined here"));
-                    }
-                }
-                FixtureResolution::Undetermined => {}
+                FixtureResolution::Resolved(_) | FixtureResolution::Undetermined => {}
                 FixtureResolution::Missing => {
                     // a fixture asking for its own name with nothing of it to override asks for
                     // itself, which pytest refuses as a recursive dependency rather than a fixture
@@ -241,6 +230,219 @@ impl<'db, 'a> Checks<'db, 'a> {
                 }
             }
         }
+    }
+
+    /// checks the annotation of `parameter`, which pytest fills from the fixture of `name`
+    /// `fixture` the function's home finds, against what the fixture provides. only an explicitly
+    /// annotated parameter can disagree with it; an unannotated one adopts its type, whether it
+    /// is left gradual or given an anonymous hole
+    fn check_fixture_annotation(
+        &mut self,
+        scope: FileScopeId,
+        parameter: &Parameter<'db>,
+        name: &Name,
+        range: TextRange,
+        fixture: &ResolvedFixture<'db>,
+    ) {
+        let (db, env) = (self.db, self.env);
+        if !parameter.should_annotation_be_displayed()
+            || parameter.annotated_type().is_inferred_parameter_hole(db)
+        {
+            return;
+        }
+        let Some(provided) = fixture.provided_type else {
+            return;
+        };
+        let declared = parameter.annotated_type();
+        if provided.is_assignable_to(db, env, declared) {
+            return;
+        }
+        let Some(builder) = self
+            .context(scope)
+            .report_lint(&INVALID_FIXTURE_TYPE, range)
+        else {
+            return;
+        };
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "Fixture `{name}` provides `{}`, but the parameter is annotated `{}`",
+            provided.display(db, env),
+            declared.display(db, env),
+        ));
+        if let Some(fixture_definition) = fixture.definition {
+            let fixture_module =
+                parsed_module(db, fixture_definition.program_file(db).python_file(db)).load(db);
+            let span = Span::from(fixture_definition.focus_range(db, &fixture_module));
+            diagnostic.annotate(Annotation::secondary(span).message("fixture defined here"));
+        }
+    }
+
+    /// checks what pytest passes `parameter`, defined by `definition` at `range`, which pytest
+    /// fills by `name`, at each item it runs `function` for, a test or a fixture, against the type
+    /// its body was typed with (see [`verification`]). a value the function's home gives it too is
+    /// checked as the home is (see `check_fixture_annotation` and `check_parametrized_values`),
+    /// and a value of a gradual type, or one a source the checker cannot read passes, is not
+    ///
+    /// returns whether the home's value is checked: whether some item passes the parameter what
+    /// its home gives it, or no item reaches it, so that the home is all that says what it may be
+    /// passed. a parameter annotated with what every test that uses a fixture gives it, though its
+    /// home gives it something else, is passed nothing it does not admit
+    fn check_item_values(
+        &mut self,
+        scope: FileScopeId,
+        function: FunctionType<'db>,
+        parameter: &Parameter<'db>,
+        definition: Definition<'db>,
+        name: &Name,
+        range: TextRange,
+    ) -> bool {
+        let (db, env) = (self.db, self.env);
+        let home = injected_parameter_type(db, env, function, name);
+        let home_values = values::home_direct_values(db, function.definition(db), name);
+        let items: Vec<_> = verification::site_values(db, function, name)
+            .into_iter()
+            .map(|(node, test, value)| {
+                let provided = match &value {
+                    SiteValue::Fixtures(fixtures) => Some(provided_type(db, env, &node, fixtures)),
+                    SiteValue::Direct(_) | SiteValue::Undetermined => None,
+                };
+                (node, test, value, provided)
+            })
+            .collect();
+        let home_reached = items.is_empty()
+            || items.iter().any(|(_, _, value, provided)| match value {
+                SiteValue::Fixtures(_) => *provided == Some(home),
+                SiteValue::Direct(values) => matches!(
+                    home_values,
+                    Some(values::DirectValues::Read(home_values)) if home_values == values
+                ),
+                SiteValue::Undetermined => false,
+            });
+        let typed = binding_type(db, definition);
+        // a body typed with a gradual type, or with a type variable such as an anonymous hole,
+        // takes whatever it is passed
+        if typed.is_dynamic() || typed.has_typevar(db, env) {
+            return home_reached;
+        }
+        let annotated = parameter.should_annotation_be_displayed()
+            && !parameter.annotated_type().is_inferred_parameter_hole(db);
+        let mut reported: Vec<Type<'db>> = Vec::new();
+        for (node, test, value, provided) in items {
+            let (passed, source) = match &value {
+                SiteValue::Fixtures(fixtures) => {
+                    let Some(Some(provided)) = provided else {
+                        continue;
+                    };
+                    if home == Some(provided) {
+                        continue;
+                    }
+                    (
+                        provided,
+                        Passed::Fixture(fixtures.first().map(|(fixture, _)| *fixture)),
+                    )
+                }
+                SiteValue::Direct(values) => {
+                    if let Some(values::DirectValues::Read(home_values)) = home_values
+                        && home_values == values
+                    {
+                        continue;
+                    }
+                    let mut passed = Vec::new();
+                    let mut first = None;
+                    for value in values {
+                        // an annotated parameter types each value as the value of an assignment
+                        // to the annotation would be, with the annotation as its context
+                        let ty = if annotated {
+                            values::binding_value_type(
+                                db,
+                                value.definition,
+                                value.node,
+                                Some(typed),
+                            )
+                        } else {
+                            value.ty
+                        };
+                        if ty.is_dynamic() || ty.is_assignable_to(db, env, typed) {
+                            continue;
+                        }
+                        first.get_or_insert(*value);
+                        passed.push(ty);
+                    }
+                    let Some(first) = first else {
+                        continue;
+                    };
+                    (
+                        UnionType::from_elements(db, env, passed),
+                        Passed::Parametrized(first),
+                    )
+                }
+                SiteValue::Undetermined => continue,
+            };
+            if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
+                continue;
+            }
+            reported.push(passed);
+            let Some((node_id, binding)) = node_id(db, &node) else {
+                continue;
+            };
+            let Some(builder) = self
+                .context(scope)
+                .report_lint(&INCONSISTENT_FIXTURE_TYPE, range)
+            else {
+                continue;
+            };
+            let test_name = infer_definition_types(db, test)
+                .function_type(test)
+                .map(|test| test.name(db).clone());
+            let test_name = test_name.as_ref().map_or("the test", Name::as_str);
+            let item = if test == function.definition(db) {
+                format!("`{test_name}` is collected under `{node_id}`")
+            } else {
+                format!(
+                    "Fixture `{}` is set up for `{test_name}` collected under `{node_id}`",
+                    function.name(db)
+                )
+            };
+            let mut diagnostic = match source {
+                Passed::Fixture(_) => builder.into_diagnostic(format_args!(
+                    "{item}, where `{name}` provides `{}`, but its body was typed with `{}`",
+                    passed.display(db, env),
+                    typed.display(db, env),
+                )),
+                Passed::Parametrized(_) => builder.into_diagnostic(format_args!(
+                    "{item}, where `parametrize` passes `{name}` `{}`, \
+                     but its body was typed with `{}`",
+                    passed.display(db, env),
+                    typed.display(db, env),
+                )),
+            };
+            match source {
+                Passed::Fixture(Some(fixture)) => {
+                    let module = parsed_module(db, fixture.python_file(db)).load(db);
+                    diagnostic.annotate(
+                        Annotation::secondary(Span::from(fixture.focus_range(db, &module)))
+                            .message(format_args!("the `{name}` pytest finds there")),
+                    );
+                }
+                Passed::Fixture(None) => {}
+                Passed::Parametrized(value) => {
+                    diagnostic.annotate(
+                        Annotation::secondary(
+                            Span::from(value.definition.program_file(db).file(db))
+                                .with_range(value.range),
+                        )
+                        .message("value passed here"),
+                    );
+                }
+            }
+            if let Some(binding) = binding {
+                let module = parsed_module(db, binding.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                        .message("pytest collects the test through this name"),
+                );
+            }
+        }
+        home_reached
     }
 
     /// checks what pytest refuses of a fixture's request of `name`, made by the parameter at
@@ -472,4 +674,34 @@ impl<'db, 'a> Checks<'db, 'a> {
             );
         }
     }
+}
+
+/// what the fixtures `fixtures`, found for an item of `node`, provide, `None` where one of them
+/// provides a type that cannot be derived (see [`fixture_value_type`])
+fn provided_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    node: &CollectionNode<'db>,
+    fixtures: &[(Definition<'db>, FixtureSource)],
+) -> Option<Type<'db>> {
+    let provided: Vec<Type<'db>> = fixtures
+        .iter()
+        .map(|(fixture, source)| {
+            // what a fixture provides is recovered from its body, whose own requests are typed the
+            // same way, so typing them goes as deep as the fixtures go
+            stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
+                fixture_value_type(db, env, node.module, *fixture, *source)
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(UnionType::from_elements(db, env, provided))
+}
+
+/// where a value pytest passes at an item comes from
+#[derive(Clone, Copy)]
+enum Passed<'db> {
+    /// a fixture, the first of those pytest may find
+    Fixture(Option<Definition<'db>>),
+    /// a `parametrize` mark of the item, of which the first value that does not fit
+    Parametrized(PassedValue<'db>),
 }

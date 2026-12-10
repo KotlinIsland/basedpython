@@ -3196,7 +3196,8 @@ pytest looks a fixture's requests up from the test that uses the fixture, not fr
 is declared, so a request may find a different fixture for each test. The fixture's body is typed
 with what its home gives it: the module and classes it is written in, the `conftest.py` files above
 them and the plugins. What a test elsewhere gives the name, by a fixture that overrides it or by
-parametrizing it, does not change the type the body reads.
+parametrizing it, does not change the type the body reads; pytest's setup of each test that uses the
+fixture is checked against it instead, and a value it does not admit is reported.
 
 ```toml
 [environment]
@@ -3286,6 +3287,7 @@ def backend() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `client` is set up for `test_client` collected under `overridden/test_overridden.py`, where `backend` provides `str`, but its body was typed with `int`"
 def client(backend) -> None:
     reveal_type(backend)  # revealed: int
 
@@ -3318,6 +3320,7 @@ def backend() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "where `backend` provides `str`, but its body was typed with `int`"
 def client(backend) -> None:
     reveal_type(backend)  # revealed: int
 ```
@@ -3387,6 +3390,7 @@ def backend() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "collected under `test_class_override.py::TestClient`, where `backend` provides `str`"
 def client(backend) -> None:
     reveal_type(backend)  # revealed: int
 
@@ -3412,6 +3416,7 @@ def backend() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `client` is set up for `test_client` collected under `test_parametrized.py`, where `parametrize` passes `backend` `Literal[""]`, but its body was typed with `int`"
 def client(backend) -> None:
     reveal_type(backend)  # revealed: int
 
@@ -3633,7 +3638,7 @@ builtin_plugins = {*default_plugins, "pytester"}
 ```
 
 `TestStr::test_impl` is given the `str` its class overrides `impl` with, which its body, written in
-`TestBase`, does not see:
+`TestBase`, does not see. pytest's setup of the test there is checked against the body's type:
 
 `test_inherited.py`:
 
@@ -3645,6 +3650,7 @@ class TestBase:
     def impl(self) -> int:
         return 1
 
+    # snapshot: inconsistent-fixture-type
     def test_impl(self, impl) -> None:
         reveal_type(impl)  # revealed: int
 
@@ -3654,8 +3660,23 @@ class TestStr(TestBase):
         return ""
 ```
 
+```snapshot
+error[inconsistent-fixture-type]: `test_impl` is collected under `test_inherited.py::TestStr`, where `impl` provides `str`, but its body was typed with `int`
+  --> src/test_inherited.py:9:25
+   |
+ 9 |     def test_impl(self, impl) -> None:
+   |                         ^^^^
+10 |         reveal_type(impl)  # revealed: int
+11 |
+12 | class TestStr(TestBase):
+   |       ------- pytest collects the test through this name
+13 |     @pytest.fixture
+14 |     def impl(self) -> str:
+   |         ---- the `impl` pytest finds there
+```
+
 A test module that imports a test class or a test function collects it again, with its own fixtures,
-which do not change the type either:
+which do not change the type either, and are checked against it:
 
 `test_defining.py`:
 
@@ -3667,9 +3688,11 @@ def value() -> int:
     return 1
 
 class TestShared:
+    # error: [inconsistent-fixture-type] "`test_method` is collected under `test_importing.py::TestShared`, where `value` provides `str`"
     def test_method(self, value) -> None:
         reveal_type(value)  # revealed: int
 
+# error: [inconsistent-fixture-type] "`test_function` is collected under `test_importing.py`, where `value` provides `str`"
 def test_function(value) -> None:
     reveal_type(value)  # revealed: int
 ```
@@ -3781,6 +3804,150 @@ def test_user(user) -> None:
     reveal_type(user)  # revealed: str
 
 def test_typo(usr) -> None: ...  # error: [unknown-fixture] "No fixture named `usr` is defined"
+```
+
+## What pytest passes a test where it collects it is checked as pytest sets the test up
+
+Each test pytest runs is set up as pytest sets it up: it requests the names the test uses in its
+order, and each fixture it sets up requests its own names as it is set up. What each parameter of
+the test, and of every fixture set up for it, is passed there is checked against the type its body
+was typed with.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, TypeVar, overload
+
+Markable = TypeVar("Markable")
+
+class MarkDecorator:
+    @overload
+    def __call__(self, arg: Markable) -> Markable: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+A subclass's `parametrize` mark applies to the tests it inherits, and passes its values in place of
+the fixture the test's body was typed with:
+
+`test_subclass_mark.py`:
+
+```py
+import pytest
+
+class TestBase:
+    @pytest.fixture
+    def x(self) -> int:
+        return 1
+
+    # error: [inconsistent-fixture-type] "`test_x` is collected under `test_subclass_mark.py::TestSub`, where `parametrize` passes `x` `Literal["a"]`, but its body was typed with `int`"
+    def test_x(self, x) -> None:
+        reveal_type(x)  # revealed: int
+
+@pytest.mark.parametrize("x", ["a"])
+class TestSub(TestBase): ...
+```
+
+An annotated parameter is checked the same way, against its annotation:
+
+`test_annotated.py`:
+
+```py
+import pytest
+
+class TestBase:
+    @pytest.fixture
+    def y(self) -> int:
+        return 1
+
+    # error: [inconsistent-fixture-type] "`test_y` is collected under `test_annotated.py::TestStr`, where `y` provides `str`, but its body was typed with `int`"
+    def test_y(self, y: int) -> None: ...
+
+class TestStr(TestBase):
+    @pytest.fixture
+    def y(self) -> str:
+        return ""
+```
+
+A fixture that overrides another and asks for it, then for a fixture that asks for the name in turn,
+has pytest give that fixture the overridden one, which it set up last. The module's `db` provides an
+`int`, but `helper` is passed the `conftest.py`'s `str`:
+
+`order/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> str:
+    return "conftest"
+```
+
+`order/test_order.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper(db: str) -> str:  # ok
+    return db
+
+@pytest.fixture
+def db(db, helper) -> int:
+    return 1
+
+def test_db(db) -> None:
+    reveal_type(db)  # revealed: int
 ```
 
 ## A test that asks for `request` may use any fixture it sees
@@ -4239,7 +4406,8 @@ def test_called(request) -> None:
 
 A session that registers a test module as a plugin, as `pytest_plugins` in a `conftest.py` does,
 gives its fixtures to the tests of every module it runs, which look the fixtures' requests up with
-their own fixtures. A fixture's body is typed with what its own module gives it:
+their own fixtures. A fixture's body is typed with what its own module gives it, which what the
+tests of another module pass it is checked against:
 
 ```toml
 [environment]
@@ -4296,6 +4464,7 @@ def base() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `wrap` is set up for `test_b` collected under `test_b.py`, where `base` provides `str`"
 def wrap(base):
     reveal_type(base)  # revealed: int
     return base
@@ -4320,7 +4489,8 @@ def test_b(wrap) -> None: ...
 `type("TestDynamic", (TestBase,), {})` holds the tests of `TestBase` and nothing else, so they are
 collected from `test_b.py` as `TestBase` would be. A class of a `type[...]` may be any subclass,
 whose attributes may give the tests any fixture. Neither changes what the tests' bodies are typed
-with, which is what their home gives them:
+with, which is what their home gives them. What `test_b.py`'s fixture gives the tests collected
+there is checked against it, and what a class that cannot be seen may give is not known:
 
 ```toml
 [environment]
@@ -4371,6 +4541,7 @@ def impl() -> int:
     return 1
 
 class TestBase:
+    # error: [inconsistent-fixture-type] "`test_impl` is collected under `test_b.py::TestDynamic`, where `impl` provides `str`"
     def test_impl(self, impl) -> None:
         reveal_type(impl)  # revealed: int
 

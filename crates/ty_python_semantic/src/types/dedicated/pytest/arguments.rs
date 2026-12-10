@@ -109,6 +109,14 @@ pub(in crate::types) fn fills_parameter<'db>(
     }
 }
 
+/// whether `mock.patch` decorators of `function`, a test, or of the class it is defined in, fill
+/// some of its parameters, or `None` when its signature is not read: the function pytest finds is
+/// then a patch's wrapper, whose list of patches a patch of a subclass appends to (see
+/// [`super::verification`])
+pub(super) fn is_patched<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Option<bool> {
+    Some(signature_reading(db, function)?.patched > 0)
+}
+
 /// what pytest drops from the parameters of a function it calls before it asks the fixtures for
 /// the rest
 struct SignatureReading {

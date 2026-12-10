@@ -29,6 +29,7 @@ const PROJECT_QUERIES: &[&str] = &[
     "collected_files",
     "collected_test_modules",
     "fixture_nodes",
+    "item_tree",
     "marked_tests",
     "marker_registry",
     "module_autouse_names",
@@ -377,9 +378,11 @@ class TestB(Base[str]):
     def item(self):
         return self.helper("b")
 
+    # overrides the base's `str` fixture with what its body returns, which the base's
+    # `test_shared` is checked against where `TestB` collects it
     @pytest.fixture
-    def db(self) -> str:
-        return "other"
+    def db(self):
+        return self.helper(1)
 
     def test_contract(self, client):
         return client

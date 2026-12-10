@@ -1362,6 +1362,16 @@
             }
           ]
         },
+        "inconsistent-fixture-type": {
+          "title": "detects a pytest parameter passed a value its body was not typed with where pytest runs it",
+          "description": "## What it does\nChecks what pytest passes the parameters of a test, and of every fixture it sets up for\nthe test, wherever it runs the test, against the types the bodies were typed with.\n\nA test's or a fixture's body is typed with what the place it is written in gives it: its\nmodule, the classes it is defined in, the `conftest.py` files above it and the plugins.\npytest runs the test again under every class that inherits it and in every module that\nimports it, and there a fixture of a subclass, of the importing module or of a\n`parametrize` mark there may pass a parameter something else. Each such test pytest runs\nis replayed as pytest sets it up, in the order it requests the fixtures, so a fixture\nasking for the name it overrides is passed the fixture it overrides, and a name a\n`parametrize` mark passes directly is passed its values in every fixture that asks for it.\n\nWhat the place a body is written in already gives it is checked by `invalid-fixture-type`.\n\n## Why is this bad?\nThe body was checked against a type the parameter does not have where pytest runs it, so\nerrors in it are hidden there.\n\n## Example\n\n```py\nimport pytest\n\nclass TestBase:\n    @pytest.fixture\n    def backend(self) -> int:\n        return 1\n\n    def test_roundtrip(self, backend):  # typed with `int`\n        ...\n\nclass TestStr(TestBase):  # error: `test_roundtrip` is passed a `str` here\n    @pytest.fixture\n    def backend(self) -> str:\n        return \"\"\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "inconsistent-mro": {
           "title": "detects class definitions with an inconsistent MRO",
           "description": "## What it does\n\nChecks for classes with an inconsistent [method resolution order] (MRO).\n\n## Why is this bad?\n\nClasses with an inconsistent MRO will raise a `TypeError` at runtime.\n\n## Examples\n\n```python\nclass A: ...\n\n\nclass B(A): ...\n\n\n# TypeError: Cannot create a consistent method resolution order\nclass C(A, B): ...  # error\n```\n\n[method resolution order]: https://docs.python.org/3/glossary.html#term-method-resolution-order",

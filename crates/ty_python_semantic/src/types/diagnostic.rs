@@ -235,6 +235,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
+    registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
@@ -2295,6 +2296,52 @@ declare_lint! {
     pub(crate) static INVALID_FIXTURE_TYPE = {
         summary: "detects a pytest parameter annotation incompatible with what pytest passes it",
         status: LintStatus::stable("0.0.1-alpha.36"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks what pytest passes the parameters of a test, and of every fixture it sets up for
+    /// the test, wherever it runs the test, against the types the bodies were typed with.
+    ///
+    /// A test's or a fixture's body is typed with what the place it is written in gives it: its
+    /// module, the classes it is defined in, the `conftest.py` files above it and the plugins.
+    /// pytest runs the test again under every class that inherits it and in every module that
+    /// imports it, and there a fixture of a subclass, of the importing module or of a
+    /// `parametrize` mark there may pass a parameter something else. Each such test pytest runs
+    /// is replayed as pytest sets it up, in the order it requests the fixtures, so a fixture
+    /// asking for the name it overrides is passed the fixture it overrides, and a name a
+    /// `parametrize` mark passes directly is passed its values in every fixture that asks for it.
+    ///
+    /// What the place a body is written in already gives it is checked by `invalid-fixture-type`.
+    ///
+    /// ## Why is this bad?
+    /// The body was checked against a type the parameter does not have where pytest runs it, so
+    /// errors in it are hidden there.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// import pytest
+    ///
+    /// class TestBase:
+    ///     @pytest.fixture
+    ///     def backend(self) -> int:
+    ///         return 1
+    ///
+    ///     def test_roundtrip(self, backend):  # typed with `int`
+    ///         ...
+    ///
+    /// class TestStr(TestBase):  # error: `test_roundtrip` is passed a `str` here
+    ///     @pytest.fixture
+    ///     def backend(self) -> str:
+    ///         return ""
+    /// ```
+    pub(crate) static INCONSISTENT_FIXTURE_TYPE = {
+        summary: "detects a pytest parameter passed a value its body was not typed with where pytest runs it",
+        status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

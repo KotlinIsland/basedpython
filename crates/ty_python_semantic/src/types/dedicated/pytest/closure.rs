@@ -284,7 +284,7 @@ fn closure_at<'db>(
 
 /// the scopes whose autouse fixtures serve `test`: the classes it is defined in, its module, the
 /// `conftest.py` files that may apply to it and the plugins of every session that may run it
-fn serving_scopes<'db>(
+pub(super) fn serving_scopes<'db>(
     db: &'db dyn Db,
     classes: &[Definition<'db>],
     file: ProgramFile<'db>,
@@ -314,7 +314,7 @@ fn serving_scopes<'db>(
 
 /// what the fixture `definition` declares asks for, with the function to look up from for what it
 /// overrides, or `None` when that is not known
-fn fixture_requests<'db>(
+pub(super) fn fixture_requests<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> Option<(Box<[Name]>, Option<FunctionType<'db>>)> {
@@ -333,7 +333,7 @@ fn fixture_requests<'db>(
 
 /// whether `test` is a coroutine function, as an `async def` with no decorator but marks, a
 /// `staticmethod`, a `classmethod` or a `unittest.mock` patch is
-fn is_async<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> bool {
+pub(super) fn is_async<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> bool {
     let module = parsed_module(db, test.python_file(db)).load(db);
     test.node(db, test.file(db), &module).is_async
 }
@@ -341,7 +341,7 @@ fn is_async<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> bool {
 /// the names the `usefixtures` marks of `test` give it, or `None` when it may have marks that are
 /// not read: from a decorator other than a mark, a `staticmethod`, a `classmethod` or a patch, a
 /// class decorator other than a mark, or a `pytestmark` holding something other than marks
-fn usefixtures_names<'db>(
+pub(super) fn usefixtures_names<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     test: FunctionType<'db>,
@@ -500,7 +500,7 @@ fn certainly_direct_names<'db>(
 /// the names the `pytest_generate_tests` hooks that run for `test` add to `metafunc.fixturenames`,
 /// or `None` when they may add any: the hooks of its module, of its class, of the `conftest.py`
 /// files that may apply to it and of the plugins of every session that may run it
-fn added_fixture_names<'db>(
+pub(super) fn added_fixture_names<'db>(
     db: &'db dyn Db,
     classes: &[Definition<'db>],
     file: ProgramFile<'db>,

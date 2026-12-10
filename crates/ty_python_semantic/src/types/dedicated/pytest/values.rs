@@ -566,6 +566,35 @@ fn home_test_direct_values<'db>(
     direct_values_under(std::slice::from_ref(&marks))
 }
 
+/// what the `parametrize` marks of the test the function `test` defines pass it directly when
+/// pytest collects it under `node`, as the check pass reads them (see [`ChangeReading::Check`]):
+/// each name a mark may pass directly, with what it passes, and whether a source of marks is not
+/// read, which may pass any name
+pub(super) struct ItemDirectValues<'db> {
+    pub(super) names: Box<[(Name, DirectValues<'db>)]>,
+    pub(super) unread: bool,
+}
+
+/// see [`ItemDirectValues`]. none for a generator test, which pytest refuses or leaves out
+pub(super) fn item_direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+    node: &CollectionNode<'db>,
+) -> ItemDirectValues<'db> {
+    if is_generator_test(db, test) {
+        return ItemDirectValues {
+            names: Box::default(),
+            unread: false,
+        };
+    }
+    let version = installed_pytest_version(db, test.program_file(db).program(db));
+    let marks = node_marks(db, test, node, version, ChangeReading::Check);
+    ItemDirectValues {
+        names: direct_values_under(std::slice::from_ref(&marks)),
+        unread: marks.unread,
+    }
+}
+
 /// each name the `parametrize` marks read under `nodes` may pass the test directly, with what they
 /// pass it under every one of them (see [`direct_values`])
 fn direct_values_under<'db>(nodes: &[NodeMarks<'db>]) -> Box<[(Name, DirectValues<'db>)]> {
