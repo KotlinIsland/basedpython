@@ -4772,6 +4772,40 @@ named_by_expression.order_by("author__nme")
 named_by_expression.order_by("tags__total")
 ```
 
+`default_alias` raises `TypeError` for an aggregate of anything but one named source expression, and
+so does the method given it: `Count("*")` counts `Star()`, which has no name, and a `filter` is a
+source expression beside the field. A keyword names the aggregate instead:
+
+`unnamed.py`:
+
+```py
+from django.db.models import Count, Q, Sum
+from main import Post
+
+def f(condition: Q | None):
+    Post.objects.annotate(rows=Count("*"))  # ok
+    Post.objects.annotate(Count("tags", filter=None))  # ok
+    # snapshot: unnamed-aggregate
+    Post.objects.annotate(Count("*"))
+    # error: [unnamed-aggregate] "`alias()` raises `TypeError` for an aggregate it can't name"
+    Post.objects.alias(Count("*"))
+    # error: [unnamed-aggregate] "`aggregate()` raises `TypeError` for an aggregate it can't name"
+    Post.objects.aggregate(Sum("pages", filter=Q(pages__gt=1)))
+
+    # a `filter` that may be `None` may leave one source expression
+    Post.objects.annotate(Count("tags", filter=condition))
+```
+
+```snapshot
+error[unnamed-aggregate]: `annotate()` raises `TypeError` for an aggregate it can't name
+ --> src/unnamed.py:8:27
+  |
+8 |     Post.objects.annotate(Count("*"))
+  |                           ^^^^^^^^^^
+info: django names an aggregate after the field it aggregates, and `Count("*")` aggregates none
+help: give it a name as a keyword argument, as `annotate(name=...)`
+```
+
 A project's aggregate is named by the `name` it gives, and is left alone where it makes its name
 otherwise. An aggregate `default_alias` can't name, such as `Count("*")`, which django refuses, and
 the names of a `**` argument, which come from a mapping, leave a queryset with names that aren't

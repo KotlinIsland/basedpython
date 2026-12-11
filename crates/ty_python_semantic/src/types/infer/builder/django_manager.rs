@@ -95,7 +95,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     ast::ArgOrKeyword::Arg(argument) => AddedNamesArgument {
                         kind: Argument::Positional,
                         ty: expression_type(argument),
-                        name: django::positional_annotation_name(db, argument, &expression_type),
+                        name: django::positional_annotation_name(
+                            db,
+                            env,
+                            argument,
+                            &expression_type,
+                        ),
                     },
                     ast::ArgOrKeyword::Keyword(keyword) => AddedNamesArgument {
                         kind: keyword

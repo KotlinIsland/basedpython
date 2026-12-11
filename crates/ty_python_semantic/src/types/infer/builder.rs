@@ -101,11 +101,12 @@ use crate::types::diagnostic::{
     NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
     SHARED_FIELD_DEFAULT, SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS,
-    UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL,
-    UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR,
-    USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
-    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
-    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
+    UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNNAMED_AGGREGATE,
+    UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD,
+    UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
+    autofix_with_notimplementederror, display_required_elements,
+    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
+    report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -13681,6 +13682,53 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         true
     }
 
+    /// basedpython: django's `annotate()`, `alias()` and `aggregate()` raise `TypeError` for a
+    /// positional aggregate they can't name (see [`django::positional_aggregate_alias`])
+    fn check_django_unnamed_aggregates(
+        &self,
+        bound_method: crate::types::BoundMethodType<'db>,
+        call_expression: &ast::ExprCall,
+    ) {
+        let db = self.db();
+        let env = self.program_environment();
+        let Some(function) = bound_method.function(db) else {
+            return;
+        };
+        let method = function.name(db).as_str();
+        if !matches!(method, "annotate" | "alias" | "aggregate")
+            || !django::runs_django_queryset_method(db, env, bound_method)
+        {
+            return;
+        }
+        let expression_type = |expression: &ast::Expr| self.try_expression_type(expression);
+        for argument in &call_expression.arguments.args {
+            let django::PositionalAlias::Refused(why) =
+                django::positional_aggregate_alias(db, env, argument, &expression_type)
+            else {
+                continue;
+            };
+            let Some(builder) = self.context.report_lint(&UNNAMED_AGGREGATE, argument) else {
+                continue;
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "`{method}()` raises `TypeError` for an aggregate it can't name"
+            ));
+            diagnostic.info(match why {
+                django::UnnamedAggregate::Star => {
+                    "django names an aggregate after the field it aggregates, and `Count(\"*\")` \
+                     aggregates none"
+                }
+                django::UnnamedAggregate::Filtered => {
+                    "django names an aggregate after the field it aggregates, and its `filter` is \
+                     aggregated beside it"
+                }
+            });
+            diagnostic.help(format_args!(
+                "give it a name as a keyword argument, as `{method}(name=...)`"
+            ));
+        }
+    }
+
     /// basedpython: django raises `TypeError` for a change to the query of a sliced queryset
     /// (see [`django::refused_on_sliced_queryset`])
     fn check_django_sliced_queryset_call(
@@ -15068,6 +15116,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     Type::BoundMethod(bound_method) => {
                         self.check_django_queryset_call(bound_method, call_expression);
                         self.check_django_sliced_queryset_call(bound_method, call_expression);
+                        self.check_django_unnamed_aggregates(bound_method, call_expression);
                         self.check_django_model_method_call(bound_method, call_expression);
                         self.check_django_get_field_call(bound_method, overload, call_expression);
                         self.check_django_signal_connect(bound_method, call_expression);

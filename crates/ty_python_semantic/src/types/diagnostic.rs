@@ -234,6 +234,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_FIELD_LOOKUP);
     registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
     registry.register_lint(&SLICED_QUERYSET_CHANGE);
+    registry.register_lint(&UNNAMED_AGGREGATE);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_SERIALIZER_FIELD);
     registry.register_lint(&INVALID_SIGNAL_RECEIVER);
@@ -2034,6 +2035,35 @@ declare_lint! {
     pub(crate) static SLICED_QUERYSET_CHANGE = {
         summary: "detects a change to the query of a django queryset a slice was taken of",
         status: LintStatus::stable("0.0.6"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for an aggregate given to django's `annotate()`, `alias()` or `aggregate()` as a
+    /// positional argument that django can't name.
+    ///
+    /// ## Why is this bad?
+    /// django names a positional aggregate by its `default_alias`, `"price__sum"` for
+    /// `Sum("price")`, which it gives only an aggregate of one named source expression. for any
+    /// other, as `Count("*")` or an aggregate given a `filter`, it raises `TypeError`.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// Book.objects.annotate(Count("*"))  # error: django can't name the aggregate
+    /// ```
+    ///
+    /// Give it a name as a keyword argument instead:
+    ///
+    /// ```py
+    /// Book.objects.annotate(rows=Count("*"))
+    /// ```
+    pub(crate) static UNNAMED_AGGREGATE = {
+        summary: "detects a positional aggregate django can't name",
+        status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

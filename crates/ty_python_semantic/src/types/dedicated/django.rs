@@ -9540,59 +9540,123 @@ fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
 }
 
 /// the name `annotate()` and `alias()` give `argument`, one of their positional arguments: its
-/// `default_alias`, where that is known. `expression_type` gives the type of an expression of it
-///
-/// django's `Aggregate.default_alias` is `"{source}__{name.lower()}"` for an aggregate with one
-/// source expression that has a `name`: a string, which `Func` makes an `F()` of, or an `F()`.
-/// `filter` and `order_by` are source expressions too where they aren't `None`, and a call
-/// `default_alias` raises for is refused by `annotate()` itself, so it adds no name
+/// `default_alias`, where that is known (see [`positional_aggregate_alias`])
 pub(in crate::types) fn positional_annotation_name<'db>(
     db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
     argument: &ast::Expr,
     expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
 ) -> Option<Name> {
+    match positional_aggregate_alias(db, env, argument, expression_type) {
+        PositionalAlias::Named(name) => Some(name),
+        PositionalAlias::Refused(_) | PositionalAlias::Unknown => None,
+    }
+}
+
+/// what django's `Aggregate.default_alias` gives a positional argument of `annotate()`,
+/// `alias()` or `aggregate()`, which names it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum PositionalAlias {
+    Named(Name),
+    /// `default_alias` raises `TypeError`, and so does the call given the argument
+    Refused(UnnamedAggregate),
+    /// what it gives can't be told
+    Unknown,
+}
+
+/// why an aggregate has no `default_alias`: it has a source expression that has no `name`, or
+/// more than one
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum UnnamedAggregate {
+    /// `Count("*")` counts `Star()`, which has no `name`
+    Star,
+    /// the aggregate's `filter` is a source expression beside the one it aggregates
+    Filtered,
+}
+
+/// [`PositionalAlias`] of `argument`, a positional argument of `annotate()`, `alias()` or
+/// `aggregate()`. `expression_type` gives the type of an expression of it
+///
+/// django's `Aggregate.default_alias` is `"{source}__{name.lower()}"` for an aggregate with one
+/// source expression that has a `name`: a string, which `Func` makes an `F()` of, or an `F()`.
+/// `filter` and `order_by` are source expressions too where they aren't `None`. it raises for
+/// any other, which is only told where the call certainly makes the aggregate: `Count("*")`,
+/// and an aggregate given a `filter` that is certainly not `None`, each given no other keyword
+pub(in crate::types) fn positional_aggregate_alias<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    argument: &ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> PositionalAlias {
     let static_class = |ty: Type<'db>| match ty {
         Type::ClassLiteral(class) => class.as_static(),
         Type::GenericAlias(alias) => alias.origin(db).as_static(),
         _ => None,
     };
-    let call = argument.as_call_expr()?;
-    let class = static_class(expression_type(&call.func)?)?;
+    let Some(call) = argument.as_call_expr() else {
+        return PositionalAlias::Unknown;
+    };
+    let Some(class) = expression_type(&call.func).and_then(static_class) else {
+        return PositionalAlias::Unknown;
+    };
     if !has_base_named(db, class, AGGREGATES_MODULE, "Aggregate") {
-        return None;
+        return PositionalAlias::Unknown;
     }
-    let alias = aggregate_alias(db, class).as_ref()?;
+    let Some(alias) = aggregate_alias(db, class).as_ref() else {
+        return PositionalAlias::Unknown;
+    };
     let arguments = &call.arguments;
     if arguments.args.iter().any(ast::Expr::is_starred_expr)
         || arguments.keywords.iter().any(|keyword| {
-            keyword.arg.as_ref().is_none_or(|name| {
-                matches!(name.as_str(), "filter" | "order_by")
-                    && !keyword.value.is_none_literal_expr()
-            })
+            keyword
+                .arg
+                .as_ref()
+                .is_none_or(|name| name == "order_by" && !keyword.value.is_none_literal_expr())
         })
     {
-        return None;
+        return PositionalAlias::Unknown;
     }
     let source = match alias.sources {
         AggregateSources::Positional => match &*arguments.args {
             [source] => source,
-            _ => return None,
+            _ => return PositionalAlias::Unknown,
         },
         AggregateSources::Expression | AggregateSources::Count => {
             match (&*arguments.args, arguments.find_keyword("expression")) {
                 ([source], None) => source,
                 ([], Some(keyword)) => &keyword.value,
-                _ => return None,
+                _ => return PositionalAlias::Unknown,
             }
         }
     };
+    // `Aggregate.__init__` refuses some keywords on some classes, so the aggregate is certainly
+    // made only where it is given none but `filter`
+    let made = arguments.keywords.iter().all(|keyword| {
+        keyword
+            .arg
+            .as_ref()
+            .is_some_and(|name| name == "filter" || name == "expression")
+    });
+    let filter = match arguments.find_keyword("filter") {
+        None => Some(false),
+        Some(keyword) if keyword.value.is_none_literal_expr() => Some(false),
+        Some(keyword) => expression_type(&keyword.value)
+            .filter(|ty| !Type::none(db, env).is_assignable_to(db, env, *ty))
+            .map(|_| true),
+    };
+    let star = alias.sources == AggregateSources::Count
+        && source
+            .as_string_literal_expr()
+            .is_some_and(|literal| literal.value.to_str() == "*");
+    match filter {
+        // `Count.__init__` raises `ValueError` for `"*"` given a `filter`
+        Some(true) if made && !star => return PositionalAlias::Refused(UnnamedAggregate::Filtered),
+        Some(false) if made && star => return PositionalAlias::Refused(UnnamedAggregate::Star),
+        Some(false) if !star => {}
+        _ => return PositionalAlias::Unknown,
+    }
     let source_name = match source {
-        // `Count("*")` counts `Star()`, which has no name
-        ast::Expr::StringLiteral(literal)
-            if !(alias.sources == AggregateSources::Count && literal.value.to_str() == "*") =>
-        {
-            literal.value.to_str()
-        }
+        ast::Expr::StringLiteral(literal) => literal.value.to_str(),
         ast::Expr::Call(f_call)
             if f_call.arguments.keywords.is_empty()
                 && let [ast::Expr::StringLiteral(literal)] = &*f_call.arguments.args
@@ -9606,9 +9670,9 @@ pub(in crate::types) fn positional_annotation_name<'db>(
         {
             literal.value.to_str()
         }
-        _ => return None,
+        _ => return PositionalAlias::Unknown,
     };
-    Some(Name::new(format!("{source_name}__{}", alias.suffix)))
+    PositionalAlias::Named(Name::new(format!("{source_name}__{}", alias.suffix)))
 }
 
 /// an argument of a call of a queryset method that adds names, as [`with_added_names`] reads it:
