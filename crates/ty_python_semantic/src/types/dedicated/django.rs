@@ -852,6 +852,24 @@ pub(in crate::types) enum RefusedOnDelete {
     SetDefault,
 }
 
+impl RefusedOnDelete {
+    /// what django refuses, the check refusing it, and how to satisfy it
+    pub(in crate::types) const fn explained(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::SetNull => (
+                "specifies `on_delete=SET_NULL`, but cannot be null",
+                "fields.E320",
+                "set `null=True` on the field, or change the `on_delete` rule",
+            ),
+            Self::SetDefault => (
+                "specifies `on_delete=SET_DEFAULT`, but has no default value",
+                "fields.E321",
+                "set a `default` on the field, or change the `on_delete` rule",
+            ),
+        }
+    }
+}
+
 /// the `on_delete` argument of `call`, a call of `callee` in the body of
 /// `model`, that django's `ForeignKey._check_on_delete` refuses, with the rule
 /// it gives
@@ -872,6 +890,18 @@ pub(in crate::types) fn refused_on_delete<'a, 'db>(
     if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
         return None;
     }
+    refused_on_delete_of(db, env, callee, call, expression_type)
+}
+
+/// [`refused_on_delete`] of a field of a model django registers, `env` the environment the call
+/// is read under
+fn refused_on_delete_of<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(RefusedOnDelete, &'a ast::Expr)> {
     let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
     if !is_django_module(db, field.file(db)) || !is_relation_field_class(db, field) {
         return None;
@@ -929,6 +959,18 @@ pub(in crate::types) fn abstract_relation_model<'a, 'db>(
     if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
         return None;
     }
+    abstract_relation_model_of(db, env, callee, call, expression_type)
+}
+
+/// [`abstract_relation_model`] of a field of a model django registers, `env` the environment the
+/// call is read under
+fn abstract_relation_model_of<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(StaticClassLiteral<'db>, &'a ast::Expr)> {
     let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
     if !is_django_module(db, field.file(db))
         || !(is_relation_field_class(db, field)
@@ -948,6 +990,94 @@ pub(in crate::types) fn abstract_relation_model<'a, 'db>(
         return None;
     }
     Some((target, to))
+}
+
+/// what django's system checks refuse in the copy of a field a model has from an abstract model
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum InheritedRefusal<'db> {
+    /// see [`refused_on_delete`]
+    OnDelete(RefusedOnDelete),
+    /// a relation to the abstract model, see [`abstract_relation_model`]
+    AbstractRelation(StaticClassLiteral<'db>),
+}
+
+/// a field the model `model` has as a copy of the field of an abstract model it inherits, that
+/// django's system checks refuse
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) struct RefusedInheritedField<'db> {
+    pub(in crate::types) name: Name,
+    /// the name of the abstract model declaring the field
+    pub(in crate::types) declarer: Name,
+    pub(in crate::types) refusal: InheritedRefusal<'db>,
+}
+
+/// the fields `model` has as copies of those of the abstract models it inherits that django's
+/// system checks refuse, read as [`refused_on_delete`] and [`abstract_relation_model`] read a
+/// field of the model's own body
+///
+/// django copies the fields of an abstract model into each model inheriting it, and checks the
+/// copies of the models it registers. an abstract model isn't registered, so its own field is
+/// never checked, nor is the copy an abstract subclass has
+pub(in crate::types) fn refused_inherited_fields<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Vec<RefusedInheritedField<'db>> {
+    if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
+        return Vec::new();
+    }
+    let Some(twin) = creation_class(db, model) else {
+        return Vec::new();
+    };
+    let body = twin.body_scope(db);
+    let reading = ArgumentReading::of_model(db, twin);
+    let mut refused = Vec::new();
+    for (name, field, certain) in local_field_entries(db, twin) {
+        if !certain || !matches!(field.kind, FieldKind::Django { .. }) {
+            continue;
+        }
+        let Some(definition) = field.first_declaration else {
+            continue;
+        };
+        if definition.scope(db) == body {
+            continue;
+        }
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        let Some(declarer) = definition.scope(db).node(db).as_class() else {
+            continue;
+        };
+        let declarer = declarer.node(&module).name.id.clone();
+        let value = match definition.kind(db) {
+            DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
+            DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+            _ => None,
+        };
+        let Some(call) = value.and_then(ast::Expr::as_call_expr) else {
+            continue;
+        };
+        let field_env = &reading.environment(db, definition);
+        let callee = reading.expression_type(db, definition, &call.func);
+        let expression_type =
+            |expression: &ast::Expr| reading.expression_type(db, definition, expression);
+        let mut refuse = |refusal| {
+            refused.push(RefusedInheritedField {
+                name: name.clone(),
+                declarer: declarer.clone(),
+                refusal,
+            });
+        };
+        if let Some((target, _)) =
+            abstract_relation_model_of(db, field_env, callee, call, expression_type)
+        {
+            refuse(InheritedRefusal::AbstractRelation(target));
+        }
+        if let Some((on_delete, _)) =
+            refused_on_delete_of(db, field_env, callee, call, expression_type)
+        {
+            refuse(InheritedRefusal::OnDelete(on_delete));
+        }
+    }
+    refused
 }
 
 /// the abstract model `class` is, where calling it reaches django's `Model.__init__`, which

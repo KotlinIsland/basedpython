@@ -23,15 +23,17 @@ use crate::{
         },
         conformance,
         context::InferContext,
+        dedicated::django,
         definition_expression_type,
         diagnostic::{
             ABSTRACT_METHOD_IN_FINAL_CLASS, CONFLICTING_METACLASS, CYCLIC_CLASS_DEFINITION,
             DUPLICATE_KW_ONLY, FINAL_WITHOUT_VALUE, INCONSISTENT_MRO, INVALID_ARGUMENT_TYPE,
             INVALID_ASSIGNMENT, INVALID_BASE, INVALID_DATACLASS, INVALID_DATACLASS_FIELD_ORDER,
-            INVALID_GENERIC_CLASS, INVALID_GENERIC_ENUM, INVALID_METACLASS, INVALID_NAMED_TUPLE,
-            INVALID_PROTOCOL, INVALID_TYPE_FORM, INVALID_TYPED_DICT_HEADER, IncompatibleBases,
-            SHADOWED_TYPE_VARIABLE, SUBCLASS_OF_DATACLASS_WITH_ORDER, SUBCLASS_OF_FINAL_CLASS,
-            SUBCLASS_OF_SEALED_CLASS, UNKNOWN_ARGUMENT, report_bad_frozen_dataclass_inheritance,
+            INVALID_GENERIC_CLASS, INVALID_GENERIC_ENUM, INVALID_METACLASS,
+            INVALID_MODEL_DEFINITION, INVALID_NAMED_TUPLE, INVALID_PROTOCOL, INVALID_TYPE_FORM,
+            INVALID_TYPED_DICT_HEADER, IncompatibleBases, SHADOWED_TYPE_VARIABLE,
+            SUBCLASS_OF_DATACLASS_WITH_ORDER, SUBCLASS_OF_FINAL_CLASS, SUBCLASS_OF_SEALED_CLASS,
+            UNKNOWN_ARGUMENT, report_bad_frozen_dataclass_inheritance,
             report_conflicting_metaclass_from_bases, report_duplicate_bases,
             report_inconsistent_generic_bases, report_instance_layout_conflict,
             report_invalid_attribute_assignment, report_invalid_named_tuple_field_qualifier,
@@ -61,6 +63,50 @@ use crate::{
 use ty_python_core::{
     SemanticIndex, attribute_scopes, definition::DefinitionKind, scope::ScopeId, semantic_index,
 };
+
+/// Report each field a model has as a copy of the field of an abstract model it inherits that
+/// django's system checks refuse (see [`django::refused_inherited_fields`]), on the model whose
+/// copy is checked.
+fn check_django_inherited_fields<'db>(
+    context: &InferContext<'db, '_>,
+    class: StaticClassLiteral<'db>,
+    class_node: &ast::StmtClassDef,
+) {
+    let db = context.db();
+    for refused in django::refused_inherited_fields(db, context.program_environment(), class) {
+        let Some(builder) = context.report_lint(&INVALID_MODEL_DEFINITION, class_node.name.range())
+        else {
+            continue;
+        };
+        let declarer = &refused.declarer;
+        let field = &refused.name;
+        match refused.refusal {
+            django::InheritedRefusal::OnDelete(on_delete) => {
+                let (refusal, check, hint) = on_delete.explained();
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "Field `{field}`, inherited from `{declarer}`, {refusal}"
+                ));
+                diagnostic.help(hint);
+                diagnostic.info(format_args!(
+                    "django's system checks refuse the copy of it `{}` has as `{check}`",
+                    class_node.name.id
+                ));
+            }
+            django::InheritedRefusal::AbstractRelation(target) => {
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "Field `{field}`, inherited from `{declarer}`, defines a relation with model \
+                     `{}`, which is abstract",
+                    target.name(db)
+                ));
+                diagnostic.help("relate the field to a concrete model");
+                diagnostic.info(format_args!(
+                    "django's system checks refuse the copy of it `{}` has as `fields.E300`",
+                    class_node.name.id
+                ));
+            }
+        }
+    }
+}
 
 /// Rejects slot layouts that fail while Python constructs the runtime class.
 ///
@@ -707,6 +753,7 @@ pub(crate) fn check_static_class_definitions<'db>(
             }
         },
         Ok(_) => {
+            check_django_inherited_fields(context, class, class_node);
             disjoint_bases.remove_redundant_entries(db);
 
             if disjoint_bases.len() > 1 {

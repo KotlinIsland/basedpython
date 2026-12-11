@@ -1288,7 +1288,9 @@ help: set `null=True` on the field, or change the `on_delete` rule
 ```
 
 django checks the fields of the models it registers, which an abstract model is not, and a value
-whose truth can't be told may be true.
+whose truth can't be told may be true. django copies the fields of an abstract model into each model
+inheriting it, and checks the copy a model it registers has, so the refusal is reported on that
+model:
 
 ```py
 from django.db import models
@@ -1309,8 +1311,20 @@ class Article(models.Model):
     # these stubs deprecate a `null=` that isn't a literal
     writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, null=nullable(), related_name="+")  # error: [deprecated]
 
+# error: [invalid-model-definition] "Field `writer`, inherited from `Stamped`, specifies `on_delete=SET_NULL`, but cannot be null"
 class Note(Stamped):
-    # TODO: django checks the copy of `writer` a concrete model inherits, and refuses it here
+    pass
+
+class Memo(Stamped):
+    # a field of the model's own replaces the copy
+    writer = models.ForeignKey(Writer, on_delete=models.SET_NULL, null=True, related_name="+")  # ok
+
+class Sketch(Stamped):  # ok
+    class Meta(Stamped.Meta):
+        abstract = True
+
+# error: [invalid-model-definition] "Field `writer`, inherited from `Stamped`, specifies `on_delete=SET_NULL`, but cannot be null"
+class Doodle(Sketch):
     pass
 ```
 
@@ -1350,7 +1364,8 @@ info: django's system checks refuse it as `fields.E300`
 help: relate the field to a concrete model
 ```
 
-django checks the fields of the models it registers, which an abstract model is not:
+django checks the fields of the models it registers, which an abstract model is not, and the copy of
+a field a registered model has from an abstract one:
 
 ```py
 from django.db import models
@@ -1367,8 +1382,11 @@ class Revisioned(models.Model):
     class Meta:
         abstract = True
 
+# error: [invalid-model-definition] "Field `draft`, inherited from `Revisioned`, defines a relation with model `Draft`, which is abstract"
 class Page(Revisioned):
-    # TODO: django checks the copy of `draft` a concrete model inherits, and refuses it here
+    pass
+
+class Leaf(Page):  # ok
     pass
 ```
 

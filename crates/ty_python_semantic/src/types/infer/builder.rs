@@ -4926,19 +4926,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         else {
             return;
         };
-        let (message, check, hint) = match refused {
-            django::RefusedOnDelete::SetNull => (
-                "Field specifies `on_delete=SET_NULL`, but cannot be null",
-                "fields.E320",
-                "set `null=True` on the field, or change the `on_delete` rule",
-            ),
-            django::RefusedOnDelete::SetDefault => (
-                "Field specifies `on_delete=SET_DEFAULT`, but has no default value",
-                "fields.E321",
-                "set a `default` on the field, or change the `on_delete` rule",
-            ),
-        };
-        let mut diagnostic = builder.into_diagnostic(message);
+        let (refusal, check, hint) = refused.explained();
+        let mut diagnostic = builder.into_diagnostic(format_args!("Field {refusal}"));
         diagnostic.info(format_args!(
             "django's system checks refuse it as `{check}`"
         ));
