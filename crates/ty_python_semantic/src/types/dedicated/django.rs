@@ -3309,6 +3309,225 @@ fn declares_manager<'db>(
     )
 }
 
+/// a manager django's `Model` reads off the model's `_meta`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize)]
+enum MetaManager {
+    /// `_default_manager`, `Options.default_manager`
+    Default,
+    /// `_base_manager`, `Options.base_manager`
+    Base,
+}
+
+impl MetaManager {
+    fn of_attribute(name: &str) -> Option<Self> {
+        match name {
+            "_default_manager" => Some(Self::Default),
+            "_base_manager" => Some(Self::Base),
+            _ => None,
+        }
+    }
+
+    const fn option(self) -> &'static str {
+        match self {
+            Self::Default => "default_manager_name",
+            Self::Base => "base_manager_name",
+        }
+    }
+}
+
+/// a manager name a `Meta` option gives
+enum MetaManagerName {
+    Unset,
+    Set(Name),
+}
+
+/// the manager name `option` of `model`'s `Meta` gives, `None` where it can't be told
+fn meta_manager_name<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    option: &str,
+) -> Option<MetaManagerName> {
+    match meta_option(db, model, option) {
+        MetaOption::Unset => Some(MetaManagerName::Unset),
+        MetaOption::Set(value) if value.is_none(db) => Some(MetaManagerName::Unset),
+        MetaOption::Set(value) => Some(MetaManagerName::Set(Name::new(
+            value.as_string_literal()?.value(db),
+        ))),
+        MetaOption::Unreadable => None,
+    }
+}
+
+/// the name of the manager of `model`, a class of the creation readings, that its `_meta`
+/// gives as `which`, by the attribute of the model holding it. `None` where it can't be told,
+/// and for `_base_manager` without a `base_manager_name`, which is a plain `Manager` django
+/// makes for the model
+///
+/// a name the model's `Meta` gives, or else the first parent's that its `_meta` has, names it:
+/// for the default manager, the first parent's only for a model with no managers of its own.
+/// the default manager is otherwise the first of the managers the models of the mro add, nearest
+/// first, and each model's in the order django made them, which `Options.managers` sorts by
+#[salsa::tracked(returns(clone), heap_size=ruff_memory_usage::heap_size)]
+fn meta_manager_attribute<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    which: MetaManager,
+) -> Option<Name> {
+    let _reading = ReadingGuard::enter(db, model.program_file(db).program(db));
+    if !model_registration(db, model)? {
+        return None;
+    }
+    // the models of the mro, each with whether it's `model` itself
+    let mut models = Vec::new();
+    for class in std::iter::once(Some(model)).chain(mro_after(db, model)) {
+        let class = class?;
+        if class.is_known(db, KnownClass::DjangoModel) {
+            continue;
+        }
+        match model_base_makes(db, class)? {
+            false => continue,
+            true if knows(db, model, class) => models.push(class),
+            true => return None,
+        }
+    }
+    let mut name = meta_manager_name(db, model, which.option())?;
+    let own_managers = local_managers(db, model, model)?;
+    if matches!(name, MetaManagerName::Unset)
+        && (which == MetaManager::Base || own_managers.is_empty())
+        && let Some(parent) = models.get(1)
+    {
+        name = meta_manager_name(db, *parent, which.option())?;
+    }
+    match (name, which) {
+        (MetaManagerName::Set(name), _) => Some(name),
+        (MetaManagerName::Unset, MetaManager::Base) => None,
+        (MetaManagerName::Unset, MetaManager::Default) => {
+            for class in models {
+                let managers = local_managers(db, model, class)?;
+                if let Some(first) = managers.into_iter().next() {
+                    return Some(first);
+                }
+                if adds_default_manager(db, class)? {
+                    return Some(Name::new_static("objects"));
+                }
+            }
+            None
+        }
+    }
+}
+
+/// the managers the body of `class` binds, which `ModelBase` adds to the managers of the model it
+/// makes, in the order django made them. `None` where that can't be told: a binding may be a
+/// manager, or one that isn't made by the statement binding it is among several, so its place in
+/// the order isn't known. the bindings are read as the statement making `model` reads them
+fn local_managers<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<Vec<Name>> {
+    let env = &creation_env(db, model);
+    let scope = class.body_scope(db);
+    let table = place_table(db, scope);
+    let reading = ArgumentReading::of_model(db, model);
+    let mut managers = Vec::new();
+    let mut ordered = true;
+    for (symbol, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
+        let definitions: Vec<_> = bindings
+            .clone()
+            .filter_map(|binding| match binding.binding {
+                DefinitionState::Defined(definition) => Some(definition),
+                _ => None,
+            })
+            .collect();
+        let defined = match place_from_bindings(db, env, bindings).place {
+            Place::Undefined => continue,
+            Place::Defined(defined) => defined,
+        };
+        match is_manager(db, env, defined.ty)? {
+            false => continue,
+            true if !defined.is_definitely_defined() => return None,
+            true => {}
+        }
+        let [definition] = definitions[..] else {
+            return None;
+        };
+        ordered &= makes_manager(db, reading, definition);
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        managers.push((
+            definition.full_range(db, &module).range().start(),
+            table.symbol(symbol).name().clone(),
+        ));
+    }
+    if managers.len() > 1 && !ordered {
+        return None;
+    }
+    managers.sort_by_key(|(start, _)| *start);
+    Some(managers.into_iter().map(|(_, name)| name).collect())
+}
+
+/// whether the value `definition` binds is a manager the statement makes: a call of a manager
+/// class, or of django's `QuerySet.as_manager`
+fn makes_manager<'db>(
+    db: &'db dyn Db,
+    reading: ArgumentReading,
+    definition: Definition<'db>,
+) -> bool {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+        _ => None,
+    };
+    let Some(call) = value.and_then(ast::Expr::as_call_expr) else {
+        return false;
+    };
+    match reading.expression_type(db, definition, &call.func) {
+        Type::ClassLiteral(_) | Type::GenericAlias(_) => true,
+        Type::BoundMethod(bound) => {
+            bound
+                .function(db)
+                .is_some_and(|function| function.name(db) == "as_manager")
+                && class_object(db, bound.self_instance(db)).is_some_and(|receiver| {
+                    first_declarer(db, receiver, "as_manager").is_some_and(|declarer| {
+                        is_class_named(db, declarer, "django.db.models.query", "QuerySet")
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// what `_default_manager` or `_base_manager` read off `ty`, a model class, gives: django's
+/// `ModelBase` declares each as a property giving the manager the model's `_meta` holds, which is
+/// read here as the attribute of the model naming it
+///
+/// `None` where which manager that is can't be told, where the attribute isn't a manager, for a
+/// plain `Manager` django makes, which the declaration already gives, and for `type[M]`, which
+/// may be a model of another manager
+pub(in crate::types) fn model_meta_manager<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    let which = MetaManager::of_attribute(name)?;
+    let Type::ClassLiteral(ClassLiteral::Static(class)) = ty else {
+        return None;
+    };
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return None;
+    }
+    let declarer = first_declarer(db, class_object(db, class.metaclass(db))?, name)?;
+    if !is_class_named(db, declarer, "django.db.models.base", "ModelBase") {
+        return None;
+    }
+    let manager = meta_manager_attribute(db, known(db, env, class)?.twin, which)?;
+    let manager = ty
+        .member(db, env, &manager)
+        .place
+        .ignore_possibly_undefined()?;
+    (is_manager(db, env, manager) == Some(true)).then_some(manager)
+}
+
 /// whether `ty` is an instance of a manager class, `None` when it may be
 fn is_manager<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> Option<bool> {
     match ty {

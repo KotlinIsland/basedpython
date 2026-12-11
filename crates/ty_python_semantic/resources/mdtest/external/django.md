@@ -166,6 +166,66 @@ Item.objects.delete()
 Item.objects.cheap().filter(nme=1)
 ```
 
+## The default manager
+
+`_default_manager` is the manager the model's `Meta.default_manager_name` names, or else the first
+manager declared in the mro: the nearest model's that declares one, in the order its body makes
+them. `_base_manager` is the manager `Meta.base_manager_name` names, and a plain `Manager` without
+one:
+
+```py
+from django.db import models
+
+class PostQuerySet(models.QuerySet["Post"]): ...
+class PostManager(models.Manager["Post"]): ...
+class Plain(models.Model): ...
+
+class Post(models.Model):
+    posts = PostManager()
+    published = PostQuerySet.as_manager()
+
+class SubPost(Post): ...
+
+reveal_type(Plain._default_manager)  # revealed: Manager[Plain, QuerySet[Plain, Plain]]
+reveal_type(Post._default_manager)  # revealed: PostManager
+reveal_type(SubPost._default_manager)  # revealed: PostManager
+reveal_type(Post._base_manager)  # revealed: Manager[Post, QuerySet[Post, Post]]
+```
+
+A manager the model declares comes before one an abstract model it inherits declares:
+
+```py
+class Named(models.Model):
+    named = PostManager()
+
+    class Meta:
+        abstract = True
+
+class Mixed(Named):
+    objects = models.Manager()
+
+reveal_type(Mixed._default_manager)  # revealed: Manager[Mixed, QuerySet[Mixed, Mixed]]
+```
+
+A model with no manager of its own reads the name its first parent's `Meta` gives:
+
+```py
+class Entry(models.Model):
+    entries = PostManager()
+    objects = models.Manager()
+
+    class Meta:
+        default_manager_name = "objects"
+        base_manager_name = "entries"
+
+class Inheriting(Entry): ...
+
+reveal_type(Entry._default_manager)  # revealed: Manager[Entry, QuerySet[Entry, Entry]]
+reveal_type(Entry._base_manager)  # revealed: PostManager
+reveal_type(Inheriting._default_manager)  # revealed: Manager[Inheriting, QuerySet[Inheriting, Inheriting]]
+reveal_type(Inheriting._base_manager)  # revealed: PostManager
+```
+
 ## Queryset methods the stubs leave off `Manager`
 
 django's `Manager` is a class `BaseManager.from_queryset(QuerySet)` makes, so it has every

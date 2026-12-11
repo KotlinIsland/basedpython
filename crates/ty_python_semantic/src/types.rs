@@ -8513,6 +8513,13 @@ impl<'db> Type<'db> {
                         return Place::bound(member).into();
                     }
 
+                    // basedpython: the manager django's `ModelBase` reads off a model's `_meta`
+                    if let Some(manager) =
+                        dedicated::django::model_meta_manager(db, env, this, name_str)
+                    {
+                        return Place::bound(manager).into();
+                    }
+
                     let class_attr_plain = this.class_object_member(db, env, name_str, policy);
 
                     let self_instance = receiver.to_instance_approximation(db, env).expect(
