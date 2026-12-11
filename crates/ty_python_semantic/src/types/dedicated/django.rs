@@ -11243,10 +11243,12 @@ pub(crate) fn module_model_classes<'db>(
         .map(|model| model.model)
 }
 
-/// what reading the field `name` off an instance of `model` gives, as the field class says,
-/// read as `model`'s reading reads the field: the ordinary reading gives a relation that names
-/// its model by a string, `ForeignKey("Author", ...)`, the model it names, as django resolves it
-/// once every model is registered. `None` where the field class leaves it unknown
+/// what reading the field `name` off an instance of `model` gives, read as `model`'s reading
+/// reads the field: the ordinary reading gives a relation that names its model by a string,
+/// `ForeignKey("Author", ...)`, the model it names, as django resolves it once every model is
+/// registered, and a many-to-many field the manager of the rows it relates. `None` where the read
+/// gives nothing known, and where it gives the field itself: django puts a descriptor in every
+/// field's place, so a field class with no `__get__` says nothing of the read
 pub(crate) fn field_instance_type<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
@@ -11256,7 +11258,11 @@ pub(crate) fn field_instance_type<'db>(
     let field = model
         .fields(db, None, CodeGeneratorKind::Django)
         .get(name)?;
-    field_get_type(db, &env, field.declared_ty).filter(|ty| !ty.is_dynamic())
+    Type::instance(db, &env, model.default_specialization(db))
+        .member(db, &env, name)
+        .place
+        .ignore_possibly_undefined()
+        .filter(|ty| !ty.is_dynamic() && *ty != field.declared_ty)
 }
 
 /// `class` as the creation readings read it, where django's additions to a

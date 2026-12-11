@@ -2203,6 +2203,93 @@ mod tests {
     }
 
     #[test]
+    fn a_many_to_many_field_has_the_type_a_read_of_it_gives() {
+        // a read off an instance gives the manager of the rows the field relates, whether the
+        // field names its model by the class or by a string
+        let stubs = [
+            (
+                "django/db/models/fields/__init__.pyi",
+                "
+                from typing import Any, Generic, TypeVar
+
+                _ST = TypeVar('_ST')
+                _GT = TypeVar('_GT')
+
+                class Field(Generic[_ST, _GT]):
+                    _pyi_private_set_type: Any
+                    _pyi_private_get_type: Any
+                    def __init__(self, **kwargs: Any) -> None: ...
+                    def __get__(self, instance: Any, owner: Any = None) -> _GT: ...
+
+                class CharField(Field[_ST, _GT]):
+                    _pyi_private_set_type: str
+                    _pyi_private_get_type: str
+                ",
+            ),
+            (
+                "django/db/models/fields/related.pyi",
+                "
+                from typing import Any, Generic, TypeVar
+                from django.db.models.fields import Field
+
+                _ST = TypeVar('_ST')
+                _GT = TypeVar('_GT')
+                _To = TypeVar('_To')
+                _Through = TypeVar('_Through')
+
+                class RelatedField(Field[_ST, _GT]): ...
+
+                class ForeignObject(RelatedField[_ST, _GT]): ...
+
+                class ForeignKey(ForeignObject[_ST, _GT]): ...
+
+                class OneToOneField(ForeignKey[_ST, _GT]): ...
+
+                class ManyRelatedManager(Generic[_To, _Through]): ...
+
+                class ManyToManyField(RelatedField[Any, Any], Generic[_To, _Through]):
+                    def __init__(self, to: type[_To] | str, related_name: str | None = None, through: type[_Through] | str | None = None, **kwargs: Any) -> None: ...
+                    def __get__(self, instance: Any, owner: Any = None) -> ManyRelatedManager[_To, _Through]: ...
+                ",
+            ),
+        ];
+        let installed: Vec<(&str, &str)> = DJANGO.iter().copied().chain(stubs).collect();
+        let mut test = TemplateTest::with_site_packages(
+            &[
+                MANAGE,
+                ("project/__init__.py", ""),
+                (
+                    "project/settings.py",
+                    "INSTALLED_APPS = ['django.contrib.auth', 'shop']\n",
+                ),
+                ("shop/__init__.py", ""),
+                (
+                    "shop/models.py",
+                    "
+                    from django.db import models
+
+                    class Tag(models.Model): ...
+
+                    class Book(models.Model):
+                        tags = models.ManyToManyField(Tag)
+                        labels = models.ManyToManyField('Tag', related_name='labelled')
+                    ",
+                ),
+                ("shop/admin.py", ""),
+            ],
+            &installed,
+        );
+        test.db.read_django_settings();
+        assert_eq!(
+            lines(&test, "    field"),
+            [
+                "    field tags @ shop/models.py:7 ManyToManyField: ManyRelatedManager[Tag, Unknown] manyToMany -> shop.Tag @ shop/models.py:4 reverse book_set",
+                "    field labels @ shop/models.py:8 ManyToManyField: ManyRelatedManager[Tag, Unknown] manyToMany -> shop.Tag @ shop/models.py:4 reverse labelled",
+            ]
+        );
+    }
+
+    #[test]
     fn a_field_whose_target_cannot_be_read_is_listed_without_a_relation() {
         let test = shop(
             "",
