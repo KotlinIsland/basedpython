@@ -69,6 +69,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Component;
 use ty_module_resolver::{
     DistributionName, EntryPoint, ImportingFile, KnownModule, ModuleName, SysPathAdditions,
     entry_point_index, file_to_module, installed_distribution_version, is_regular_package_at,
@@ -625,7 +626,10 @@ impl ConftestBound {
         match &controls.confcutdir {
             None => default(),
             Some(ConftestCut::Directory(directory))
-                if SystemPath::new(&**directory).is_absolute() =>
+                if names_one_directory(
+                    SystemPath::new(&**directory),
+                    configuration.directory.as_deref(),
+                ) =>
             {
                 // `absolutepath` normalises the path as `os.path.abspath` does
                 ConftestBound::Below(Some(SystemPath::absolute(&**directory, "/")))
@@ -647,6 +651,21 @@ impl ConftestBound {
             }
         }
     }
+}
+
+/// whether `path` names one directory whatever directory pytest is run from, as an absolute path
+/// does. a windows path with a root and no drive, `\src\tests`, is on the drive pytest is run from,
+/// which a file system whose paths have no drive, as the configuration's then has none, leaves
+/// to just one
+fn names_one_directory(path: &SystemPath, configuration: Option<&SystemPath>) -> bool {
+    path.is_absolute()
+        || (path.as_utf8_path().has_root()
+            && configuration.is_some_and(|configuration| {
+                !matches!(
+                    configuration.as_std_path().components().next(),
+                    Some(Component::Prefix(_))
+                )
+            }))
 }
 
 /// the session that runs `request_file` under one configuration
