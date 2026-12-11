@@ -508,9 +508,26 @@ fn whole_project(templates: &[(&str, &str)]) -> Result<TestServer> {
         .with_file(SystemPath::new("src/blog/__init__.py"), "")?
         .with_file(
             SystemPath::new("src/blog/urls.py"),
-            "from django.urls import path\n\napp_name = 'blog'\n\nurlpatterns = [path('<int:pk>/', detail, name='detail')]\n",
+            "from django.urls import path\nfrom blog.pages import detail\napp_name = 'blog'\n\nurlpatterns = [path('<int:pk>/', detail, name='detail')]\n",
         )?
-        .with_file(SystemPath::new("src/blog/views.py"), WHOLE_VIEWS)?;
+        .with_file(
+            SystemPath::new("src/blog/pages.py"),
+            "def detail(request, pk): ...\n",
+        )?
+        .with_file(SystemPath::new("src/blog/views.py"), WHOLE_VIEWS)?
+        .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_file(
+            SystemPath::new("src/django/urls/__init__.py"),
+            "from .base import reverse\nfrom .conf import include, path\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/urls/base.py"),
+            "def reverse(viewname, urlconf=None, args=None, kwargs=None, current_app=None): ...\n",
+        )?
+        .with_file(
+            SystemPath::new("src/django/urls/conf.py"),
+            "def include(arg, namespace=None): ...\n\n\ndef path(route, view, kwargs=None, name=None): ...\n",
+        )?;
 
     for (path, contents) in templates {
         builder = builder.with_file(SystemPath::new(path), contents)?;

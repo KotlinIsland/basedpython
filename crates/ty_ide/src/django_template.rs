@@ -597,6 +597,24 @@ pub(crate) mod tests {
         text.to_string().replace('\\', "/")
     }
 
+    /// where django defines what a url configuration is written with, for a site-packages
+    pub(crate) const DJANGO_URL_CONF: &[(&str, &str)] = &[
+        (
+            "django/urls/__init__.py",
+            "from django.urls.conf import include, path, re_path\n",
+        ),
+        (
+            "django/urls/conf.py",
+            "
+            def path(route, view, kwargs=None, name=None): ...
+
+            def re_path(route, view, kwargs=None, name=None): ...
+
+            def include(arg, namespace=None): ...
+            ",
+        ),
+    ];
+
     /// a project whose files are written out, with the cursor marked by
     /// `<CURSOR>` in at most one of them
     ///

@@ -272,7 +272,7 @@ fn attach(symbol: TemplateSymbol, open: &mut [TemplateSymbol], roots: &mut Vec<T
 
 #[cfg(test)]
 mod tests {
-    use crate::django_template::tests::{DJANGO_ADMIN, TemplateTest};
+    use crate::django_template::tests::{DJANGO_ADMIN, DJANGO_URL_CONF, TemplateTest};
 
     fn template(source: &str) -> TemplateTest {
         TemplateTest::new(&[("blog/templates/blog/post.html", source)])
@@ -381,10 +381,13 @@ mod tests {
                 (
                     "blog/views.py",
                     "
+                    from django.views.generic.base import View
+
+
                     def listing(request): ...
 
 
-                    class BookDetail: ...
+                    class BookDetail(View): ...
                     ",
                 ),
                 (
@@ -424,7 +427,23 @@ mod tests {
                     "{% partialdef card %}a{% endpartialdef %}{% block content %}b{% endblock %}",
                 ),
             ],
-            DJANGO_ADMIN,
+            &[
+                DJANGO_ADMIN,
+                DJANGO_URL_CONF,
+                &[
+                    ("django/views/__init__.py", ""),
+                    ("django/views/generic/__init__.py", ""),
+                    (
+                        "django/views/generic/base.py",
+                        "
+                        class View:
+                            @classmethod
+                            def as_view(cls, **initkwargs): ...
+                        ",
+                    ),
+                ],
+            ]
+            .concat(),
         )
     }
 

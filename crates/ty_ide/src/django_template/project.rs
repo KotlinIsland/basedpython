@@ -187,17 +187,8 @@ const URL_CALLEES: &[&str] = &["path", "re_path", "url"];
 /// the keyword those functions take the name by
 const URL_NAME_KEYWORD: &str = "name";
 
-/// the function that mounts another url configuration under a prefix
-const INCLUDE_CALLEE: &str = "include";
-
-/// the keyword an include gives its instance namespace by
-const NAMESPACE_KEYWORD: &str = "namespace";
-
 /// the name a module namespaces the routes it holds under
 const APP_NAME_VARIABLE: &str = "app_name";
-
-/// the name a url configuration module holds its routes under
-const URLPATTERNS_VARIABLE: &str = "urlpatterns";
 
 /// the separator django writes between a namespace and the name it qualifies
 pub(crate) const NAMESPACE_SEPARATOR: char = ':';
@@ -228,12 +219,6 @@ const ROUTER_ROOT_VIEW_ATTRIBUTE: &str = "root_view_name";
 
 /// how many base classes deep a router's class is followed
 const MAX_ROUTER_DEPTH: usize = 8;
-
-/// how many includes deep the url tree is walked
-///
-/// a real project nests a handful at most, and a urlconf that includes itself
-/// would nest for ever, so the walk stops here whatever it has found.
-const MAX_URLCONF_DEPTH: usize = 8;
 
 /// the decorator that gives one viewset method a route of its own
 const ACTION_DECORATOR: &str = "action";
@@ -1057,7 +1042,7 @@ fn is_stub(db: &dyn Db, file: File) -> bool {
 pub(crate) fn url_names(db: &dyn Db, project: Project) -> Box<[UrlName]> {
     walk_urls(db, project).map_or_else(
         || project_scan(db, project, flat_url_names),
-        |walk| walk.found.into_boxed_slice(),
+        |(found, _)| found.into_boxed_slice(),
     )
 }
 
@@ -1070,26 +1055,19 @@ pub(crate) fn url_names(db: &dyn Db, project: Project) -> Box<[UrlName]> {
 /// plausible.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn routes_are_authoritative(db: &dyn Db, project: Project) -> bool {
-    walk_urls(db, project).is_some_and(|walk| walk.complete)
+    walk_urls(db, project).is_some_and(|(_, complete)| complete)
 }
 
-/// the url tree walked from `ROOT_URLCONF`, for a project that names one
-fn walk_urls(db: &dyn Db, project: Project) -> Option<UrlWalk<'_>> {
+/// the url tree walked from `ROOT_URLCONF`, for a project that names one: the
+/// names it holds, and whether every route was read
+fn walk_urls(db: &dyn Db, project: Project) -> Option<(Vec<UrlName>, bool)> {
     let root = (*root_urlconf(db, project))?;
-
-    let mut walk = UrlWalk {
-        db,
-        found: Vec::new(),
-        visited: FxHashSet::default(),
-        complete: true,
-    };
-    walk.mount(root, URLPATTERNS_VARIABLE, "", Some(""), MAX_URLCONF_DEPTH);
+    let (mut found, complete) = super::url_tree::route_names(db, root);
 
     let mut seen = FxHashSet::default();
-    walk.found
-        .retain(|url| seen.insert((url.name.clone(), url.file, url.range)));
+    found.retain(|url| seen.insert((url.name.clone(), url.file, url.range)));
 
-    Some(walk)
+    Some((found, complete))
 }
 
 /// the module the project's url tree starts at
@@ -1117,150 +1095,20 @@ fn flat_url_names(db: &dyn Db, file: File) -> impl Iterator<Item = UrlName> {
     let conf = urlconf(db, file);
     let namespace = conf.app_name.clone().unwrap_or_default();
 
+    // an include is a tree the flat scan has no way to walk: the module it names
+    // contributes its own names when the scan reaches it
     conf.entries
         .iter()
-        .filter_map(move |entry| match &entry.kind {
-            UrlEntryKind::Route(route) => Some(mounted(route, &namespace, Some(""))),
-            // an include is a tree the flat scan has no way to walk: the module it
-            // names contributes its own names when the scan reaches it
-            UrlEntryKind::Include(_) => None,
-        })
-}
-
-/// walks the url tree, applying the namespace of every include it goes through
-struct UrlWalk<'db> {
-    db: &'db dyn Db,
-    found: Vec<UrlName>,
-    /// the module, list and namespace triples already walked
-    ///
-    /// a urlconf may include itself, directly or around a loop, and two includes
-    /// of one module under two namespaces are two different sets of names — so
-    /// it is the whole triple that decides whether there is anything left to do.
-    visited: FxHashSet<(File, CompactString, CompactString)>,
-    /// whether every module the walk met was read all the way through
-    complete: bool,
-}
-
-impl UrlWalk<'_> {
-    /// walk the routes `binding` of `file` holds, mounted under `namespace` and
-    /// behind the route pattern `prefix`
-    fn mount(
-        &mut self,
-        file: File,
-        binding: &str,
-        namespace: &str,
-        prefix: Option<&str>,
-        depth: usize,
-    ) {
-        if depth == 0 {
-            // a tree deeper than the walk goes is one whose names are not all here
-            self.complete = false;
-            return;
-        }
-        if !self.visited.insert((
-            file,
-            binding.to_compact_string(),
-            namespace.to_compact_string(),
-        )) {
-            return;
-        }
-
-        let db = self.db;
-        let conf = urlconf(db, file);
-        self.complete &= conf.complete;
-
-        // including a module mounts its `urlpatterns`, and a route the module
-        // writes outside any list at all is taken along rather than lost
-        let whole_module = binding == URLPATTERNS_VARIABLE;
-        let mut mounted_anything = false;
-
-        for entry in &conf.entries {
-            let is_mounted = match &entry.binding {
-                Some(bound) => bound == binding,
-                None => whole_module,
-            };
-            if !is_mounted {
-                continue;
-            }
-            mounted_anything = true;
-
-            match &entry.kind {
-                UrlEntryKind::Route(route) => self.found.push(mounted(route, namespace, prefix)),
-                UrlEntryKind::Include(include) => {
-                    self.follow(file, include, namespace, prefix, depth);
-                }
-            }
-        }
-
-        // a list this module never binds is one built somewhere the scan cannot
-        // read — by a helper, or by a router registering through a name of its
-        // own — so what it mounts is not in the answer
-        self.complete &= whole_module || mounted_anything;
-    }
-
-    /// walk what an include mounts, under the namespace it mounts it in
-    fn follow(
-        &mut self,
-        file: File,
-        include: &Include,
-        namespace: &str,
-        prefix: Option<&str>,
-        depth: usize,
-    ) {
-        let db = self.db;
-        let prefix = join_routes(prefix, include.prefix.as_deref());
-
-        match &include.target {
-            IncludeTarget::Local(binding) => {
-                let namespace = extend(namespace, include.namespace.as_deref());
-                self.mount(file, binding, &namespace, prefix.as_deref(), depth - 1);
-            }
-            IncludeTarget::Module(module) => {
-                let Some(included) = ModuleName::new(module)
-                    .and_then(|module| {
-                        resolve_real_module(
-                            self.db,
-                            ImportingFile::File(
-                                file,
-                                db.program_file(file).resolver_environment(db),
-                            ),
-                            &module,
-                        )
-                    })
-                    .and_then(|module| module.file(self.db))
-                else {
-                    // a urlconf that can't be reached holds names the walk will
-                    // never see
-                    self.complete = false;
-                    return;
-                };
-                // an include that names no namespace leaves the included module
-                // to name its own
-                let instance = include
-                    .namespace
-                    .clone()
-                    .or_else(|| urlconf(self.db, included).app_name.clone());
-                let namespace = extend(namespace, instance.as_deref());
-
-                self.mount(
-                    included,
-                    URLPATTERNS_VARIABLE,
-                    &namespace,
-                    prefix.as_deref(),
-                    depth - 1,
-                );
-            }
-        }
-    }
+        .map(move |entry| mounted(&entry.route, &namespace, Some("")))
 }
 
 /// one route pattern written after another, when both are known
-fn join_routes(prefix: Option<&str>, own: Option<&str>) -> Option<CompactString> {
+pub(super) fn join_routes(prefix: Option<&str>, own: Option<&str>) -> Option<CompactString> {
     Some(format!("{}{}", prefix?, own?).to_compact_string())
 }
 
 /// `prefix` with `namespace` qualified under it, as django writes it
-fn extend(prefix: &str, namespace: Option<&str>) -> CompactString {
+pub(super) fn extend(prefix: &str, namespace: Option<&str>) -> CompactString {
     match namespace {
         Some(namespace) if prefix.is_empty() => namespace.to_compact_string(),
         Some(namespace) => format!("{prefix}{NAMESPACE_SEPARATOR}{namespace}").to_compact_string(),
@@ -1269,7 +1117,7 @@ fn extend(prefix: &str, namespace: Option<&str>) -> CompactString {
 }
 
 /// `route` as it is reversed from under `namespace`, behind the pattern `prefix`
-fn mounted(route: &UrlName, namespace: &str, prefix: Option<&str>) -> UrlName {
+pub(super) fn mounted(route: &UrlName, namespace: &str, prefix: Option<&str>) -> UrlName {
     UrlName {
         name: extend(namespace, Some(&route.name)),
         route: join_routes(prefix, route.route.as_deref()).map(|route| route.as_str().into()),
@@ -2606,14 +2454,15 @@ impl PathEvaluator {
     }
 }
 
-/// what one url configuration module contributes
+/// the routes one module names, read on its own for the flat scan, and the routes
+/// a rest framework router of it registers
 ///
 /// the entries are read without a namespace applied: which namespace a name ends
 /// up under is for the include that reaches it to say, and one module reached
 /// two ways is namespaced two ways.
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 struct UrlConf {
-    /// the namespace an include of this module falls back to
+    /// the namespace the flat scan puts the module's names under
     app_name: Option<CompactString>,
     entries: Box<[UrlEntry]>,
     /// whether every route the module names was read
@@ -2635,42 +2484,49 @@ impl Default for UrlConf {
     }
 }
 
-/// one thing a url configuration module does
+/// a route a url configuration module names
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 struct UrlEntry {
     /// the module-level name it is bound under, `urlpatterns` most often
     ///
-    /// this is what tells an `include(router.urls)` which of the module's lists
-    /// it is mounting, and what keeps a list nothing mounts out of the answer.
+    /// this is what tells an `include(router.urls)` which router's
+    /// registrations it is mounting.
     binding: Option<CompactString>,
-    kind: UrlEntryKind,
+    route: UrlName,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-enum UrlEntryKind {
-    /// a route the module names itself
-    Route(UrlName),
-    /// a list of routes mounted under a namespace of its own
-    Include(Include),
+/// the routes the router bound to `name` in `file` registers, and whether every one of them was
+/// read
+///
+/// a router lists its `urls` only as it runs, so they are read off its registrations
+pub(super) fn router_routes<'db>(
+    db: &'db dyn Db,
+    file: File,
+    name: &str,
+) -> (Vec<&'db UrlName>, bool) {
+    let conf = urlconf(db, file);
+    let routes: Vec<&UrlName> = conf
+        .entries
+        .iter()
+        .filter(|entry| entry.binding.as_deref() == Some(name))
+        .map(|entry| &entry.route)
+        .collect();
+
+    // a name that registers nothing is a list built somewhere the scan cannot
+    // read, by a helper or by a router registering through a name of its own
+    let complete = conf.complete && !routes.is_empty();
+    (routes, complete)
 }
 
-/// another list of routes, and the namespace the including site gives it
-#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-struct Include {
-    target: IncludeTarget,
-    /// the `namespace=`, or the instance namespace the two-tuple form names
-    namespace: Option<CompactString>,
-    /// the route pattern the include is mounted behind, within this module
-    prefix: Option<CompactString>,
-}
+/// the view a route's view argument names, where it names one this can read
+pub(super) fn route_view(db: &dyn Db, file: File, argument: &Expr) -> Option<RouteView> {
+    let (callable, class_based) = view_callable(argument);
 
-/// what an include mounts
-#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
-enum IncludeTarget {
-    /// a urlconf named by its dotted module path, the project's or an installed one
-    Module(CompactString),
-    /// a list of routes bound in the same module
-    Local(CompactString),
+    Some(RouteView {
+        target: resolved_target(db, file, callable)?,
+        range: callable.range(),
+        class_based,
+    })
 }
 
 /// the url configuration one module holds
@@ -2683,13 +2539,7 @@ fn urlconf(db: &dyn Db, file: File) -> UrlConf {
     // and a module that only mounts other modules, or only builds a router,
     // spells the call that does it
     let names_a_route = mentions(db, file, URL_CALLEES) && mentions(db, file, &[URL_NAME_KEYWORD]);
-    if !names_a_route
-        && !mentions(
-            db,
-            file,
-            &[ROUTER_REGISTER_METHOD, INCLUDE_CALLEE, ROUTER_CLASS_SUFFIX],
-        )
-    {
+    if !names_a_route && !mentions(db, file, &[ROUTER_REGISTER_METHOD, ROUTER_CLASS_SUFFIX]) {
         return UrlConf::default();
     }
 
@@ -2735,61 +2585,7 @@ struct UrlVisitor<'db> {
 impl UrlVisitor<'_> {
     /// record `route` as a route of the list `binding`
     fn record(&mut self, binding: Option<CompactString>, route: UrlName) {
-        self.found.push(UrlEntry {
-            binding,
-            kind: UrlEntryKind::Route(route),
-        });
-    }
-
-    /// record that the list being bound mounts `target` under `namespace`
-    fn mounts(&mut self, target: IncludeTarget, namespace: Option<CompactString>) {
-        self.found.push(UrlEntry {
-            binding: self.binding.clone(),
-            kind: UrlEntryKind::Include(Include {
-                target,
-                namespace,
-                prefix: self.prefix.clone(),
-            }),
-        });
-    }
-
-    /// the url configuration an `include()` mounts
-    ///
-    /// `include("blog.urls")` mounts another module, `include(router.urls)` a
-    /// list of this one's, and either may be written as a `(target, namespace)`
-    /// pair. an explicit `namespace=` outranks the pair's, and both outrank the
-    /// included module's own `app_name`.
-    fn include_call(&mut self, call: &ast::ExprCall) {
-        if callee_name(&call.func).as_deref() != Some(INCLUDE_CALLEE) {
-            return;
-        }
-        let Some(argument) = call.arguments.args.first() else {
-            return;
-        };
-
-        let (target, instance) = match argument {
-            Expr::Tuple(pair) => match pair.elts.as_slice() {
-                [target, instance] => (target, string_literal(instance)),
-                _ => {
-                    self.complete = false;
-                    return;
-                }
-            },
-            _ => (argument, None),
-        };
-        let Some(target) = include_target(target) else {
-            // whatever this mounts, its names are not in the answer
-            self.complete = false;
-            return;
-        };
-
-        let namespace = call
-            .arguments
-            .find_keyword(NAMESPACE_KEYWORD)
-            .and_then(|keyword| string_literal(&keyword.value))
-            .or(instance);
-
-        self.mounts(target, namespace);
+        self.found.push(UrlEntry { binding, route });
     }
 
     /// the index route a router built by `call` serves of its own
@@ -2839,15 +2635,11 @@ impl UrlVisitor<'_> {
         };
 
         let route = join_routes(self.prefix.as_deref(), route_of(call).as_deref());
-        let view = call.arguments.args.get(1).and_then(|argument| {
-            let (callable, class_based) = view_callable(argument);
-
-            Some(RouteView {
-                target: resolved_target(self.db, self.file, callable)?,
-                range: callable.range(),
-                class_based,
-            })
-        });
+        let view = call
+            .arguments
+            .args
+            .get(1)
+            .and_then(|argument| route_view(self.db, self.file, argument));
         // `path(route, view, kwargs, name)`: whatever the third argument holds is
         // passed to the view alongside what the pattern captured
         let extra_arguments =
@@ -3177,47 +2969,12 @@ fn router_root_route(db: &dyn Db, file: File, expr: &Expr, depth: usize) -> Rout
     .unwrap_or(RouterRoot::Unknown)
 }
 
-/// what an include's first argument mounts
-fn include_target(expr: &Expr) -> Option<IncludeTarget> {
-    match expr {
-        Expr::StringLiteral(literal) => Some(IncludeTarget::Module(
-            literal.value.to_str().to_compact_string(),
-        )),
-        _ => Some(IncludeTarget::Local(local_binding(expr)?)),
-    }
-}
-
 /// the module-level name an expression is built from, `router` for `router.urls`
-fn local_binding(expr: &Expr) -> Option<CompactString> {
+pub(super) fn local_binding(expr: &Expr) -> Option<CompactString> {
     match expr {
         Expr::Name(name) => Some(name.id.to_compact_string()),
         Expr::Attribute(attribute) => local_binding(&attribute.value),
         _ => None,
-    }
-}
-
-/// the module-level lists a bound value is built out of
-///
-/// `urlpatterns = router.urls` and `urlpatterns = [*extra, *router.urls]` both
-/// mount another of the module's lists under no namespace of their own, which is
-/// exactly what an `include()` of that list would do.
-fn mounted_lists(expr: &Expr, found: &mut Vec<CompactString>) {
-    match expr {
-        Expr::Name(_) | Expr::Attribute(_) => found.extend(local_binding(expr)),
-        Expr::List(list) => list
-            .elts
-            .iter()
-            .for_each(|element| mounted_lists(element, found)),
-        Expr::Tuple(tuple) => tuple
-            .elts
-            .iter()
-            .for_each(|element| mounted_lists(element, found)),
-        Expr::Starred(starred) => mounted_lists(&starred.value, found),
-        Expr::BinOp(binary) if binary.op == ast::Operator::Add => {
-            mounted_lists(&binary.left, found);
-            mounted_lists(&binary.right, found);
-        }
-        _ => {}
     }
 }
 
@@ -3336,12 +3093,6 @@ impl<'ast> Visitor<'ast> for UrlVisitor<'_> {
         let binding = binding.to_compact_string();
         let outer = self.binding.replace(binding.clone());
 
-        let mut mounted = Vec::new();
-        mounted_lists(value, &mut mounted);
-        for target in mounted {
-            self.mounts(IncludeTarget::Local(target), None);
-        }
-
         // a router says which index route it serves where it is built
         if let Expr::Call(call) = value {
             self.router_root(&binding, call);
@@ -3359,7 +3110,6 @@ impl<'ast> Visitor<'ast> for UrlVisitor<'_> {
 
         self.path_call(call);
         self.router_registration(call);
-        self.include_call(call);
 
         // whatever this call holds — an `include()`, or a list of further routes —
         // django mounts behind this call's own pattern
@@ -4449,7 +4199,9 @@ pub(super) fn docstring_summary(body: &[Stmt]) -> Option<Box<str>> {
 mod tests {
     use ty_project::Db;
 
-    use crate::django_template::tests::{DJANGO_BUILTINS, TemplateTest, with_forward_slashes};
+    use crate::django_template::tests::{
+        DJANGO_BUILTINS, DJANGO_URL_CONF, TemplateTest, with_forward_slashes,
+    };
 
     use super::{
         RegistrationKind, context_for_template, context_processor_variables,
@@ -5252,7 +5004,7 @@ mod tests {
 
     /// a project whose settings say where its url tree starts
     fn routed(sources: &[(&str, &str)]) -> TemplateTest {
-        configured("ROOT_URLCONF = 'project.urls'", sources)
+        installed("ROOT_URLCONF = 'project.urls'", sources, DJANGO_URL_CONF)
     }
 
     #[test]
@@ -5260,12 +5012,20 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('blog/', include('blog.urls'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('blog/', include('blog.urls'))]
+                ",
             ),
             ("blog/__init__.py", ""),
             (
                 "blog/urls.py",
                 "
+                from django.urls import path
+
+                def index(request): ...
+
                 app_name = 'blog'
 
                 urlpatterns = [path('', index, name='index')]
@@ -5281,12 +5041,20 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('blog/', include('blog.urls', namespace='news'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('blog/', include('blog.urls', namespace='news'))]
+                ",
             ),
             ("blog/__init__.py", ""),
             (
                 "blog/urls.py",
                 "
+                from django.urls import path
+
+                def index(request): ...
+
                 app_name = 'blog'
 
                 urlpatterns = [path('', index, name='index')]
@@ -5303,6 +5071,8 @@ mod tests {
             (
                 "project/urls.py",
                 "
+                from django.urls import include, path
+
                 urlpatterns = [
                     path('blog/', include(('blog.urls', 'blog'))),
                     path('news/', include(('blog.urls', 'blog'), namespace='news')),
@@ -5312,7 +5082,13 @@ mod tests {
             ("blog/__init__.py", ""),
             (
                 "blog/urls.py",
-                "urlpatterns = [path('', index, name='index')]\n",
+                "
+                from django.urls import path
+
+                def index(request): ...
+
+                urlpatterns = [path('', index, name='index')]
+                ",
             ),
         ]);
 
@@ -5328,17 +5104,31 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('api/', include('api.urls', namespace='api'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('api/', include('api.urls', namespace='api'))]
+                ",
             ),
             ("api/__init__.py", ""),
             (
                 "api/urls.py",
-                "urlpatterns = [path('v1/', include('api.v1.urls'))]\n",
+                "
+                from django.urls import include, path
+
+                app_name = 'api'
+
+                urlpatterns = [path('v1/', include('api.v1.urls'))]
+                ",
             ),
             ("api/v1/__init__.py", ""),
             (
                 "api/v1/urls.py",
                 "
+                from django.urls import path
+
+                def listing(request): ...
+
                 app_name = 'v1'
 
                 urlpatterns = [path('books/', listing, name='books')]
@@ -5359,22 +5149,34 @@ mod tests {
             ",
             &[(
                 "project/urls.py",
-                "urlpatterns = [path('auth/', include('rest_framework.urls'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('auth/', include('rest_framework.urls'))]
+                ",
             )],
             &[
-                ("rest_framework/__init__.py", ""),
-                (
+                DJANGO_URL_CONF,
+                &[("rest_framework/__init__.py", "")],
+                &[(
                     "rest_framework/urls.py",
                     "
+                    from django.urls import path
+
+                    def login(request): ...
+
+                    def logout(request): ...
+
                     app_name = 'rest_framework'
 
                     urlpatterns = [
-                        path('login/', LoginView, name='login'),
-                        path('logout/', LogoutView, name='logout'),
+                        path('login/', login, name='login'),
+                        path('logout/', logout, name='logout'),
                     ]
                     ",
-                ),
-            ],
+                )],
+            ]
+            .concat(),
         );
 
         assert_eq!(
@@ -5388,7 +5190,11 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('api/', include('api.urls', namespace='api'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('api/', include('api.urls', namespace='api'))]
+                ",
             ),
             ("api/__init__.py", ""),
             (
@@ -5398,6 +5204,8 @@ mod tests {
 
                 router = DefaultRouter()
                 router.register('books', BookViewSet, basename='book')
+
+                app_name = 'api'
 
                 urlpatterns = router.urls
                 ",
@@ -5416,12 +5224,18 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('api/', include('api.urls'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('api/', include('api.urls'))]
+                ",
             ),
             ("api/__init__.py", ""),
             (
                 "api/urls.py",
                 "
+                from django.urls import include, path
+
                 class BookViewSet: ...
 
                 router = SimpleRouter()
@@ -5440,12 +5254,22 @@ mod tests {
         let test = routed(&[
             (
                 "project/urls.py",
-                "urlpatterns = [path('blog/', include('blog.urls'))]\n",
+                "
+                from django.urls import include, path
+
+                urlpatterns = [path('blog/', include('blog.urls'))]
+                ",
             ),
             ("blog/__init__.py", ""),
             (
                 "blog/urls.py",
                 "
+                from django.urls import path
+
+                def index(request): ...
+
+                def draft(request): ...
+
                 urlpatterns = [path('', index, name='index')]
 
                 unused = [path('draft/', draft, name='draft')]
@@ -5465,6 +5289,10 @@ mod tests {
         let test = routed(&[(
             "project/urls.py",
             "
+            from django.urls import include, path
+
+            def index(request): ...
+
             urlpatterns = [
                 path('again/', include('project.urls')),
                 path('', index, name='index'),

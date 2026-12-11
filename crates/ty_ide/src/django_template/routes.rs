@@ -454,7 +454,7 @@ mod tests {
     use ruff_db::system::SystemPathBuf;
     use ty_project::Db as _;
 
-    use crate::django_template::tests::TemplateTest;
+    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest};
 
     /// a django project whose url tree can be walked in full
     ///
@@ -497,11 +497,18 @@ mod tests {
                 ("blog/urls.py", urls),
             ],
             &[
-                ("django/__init__.py", ""),
-                ("django/urls/__init__.py", DJANGO_URLS),
-                ("django/views/__init__.py", ""),
-                ("django/views/generic/__init__.py", DJANGO_GENERIC),
-            ],
+                DJANGO_URL_CONF,
+                &[
+                    ("django/__init__.py", ""),
+                    ("django/views/__init__.py", ""),
+                    (
+                        "django/views/generic/__init__.py",
+                        "from django.views.generic.base import TemplateView, View\n",
+                    ),
+                    ("django/views/generic/base.py", DJANGO_GENERIC),
+                ],
+            ]
+            .concat(),
         )
     }
 
@@ -520,18 +527,12 @@ mod tests {
         def wrap(view) -> Any: ...
         ";
 
-    /// just enough of `django.urls` for a route to be written against it
-    const DJANGO_URLS: &str = "
-        def path(route, view, kwargs=None, name=None): ...
-
-        def re_path(route, view, kwargs=None, name=None): ...
-
-        def include(arg, namespace=None): ...
-        ";
-
     /// django's own class-based views, whose handlers all take `**kwargs`
     const DJANGO_GENERIC: &str = "
         class View:
+            @classmethod
+            def as_view(cls, **initkwargs): ...
+
             def setup(self, request, *args, **kwargs): ...
 
             def dispatch(self, request, *args, **kwargs): ...

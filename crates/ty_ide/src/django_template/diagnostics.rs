@@ -1775,7 +1775,15 @@ mod tests {
                 (
                     "blog/urls.py",
                     "
-                    from django.urls import path
+                    from django.urls import path, re_path
+
+                    def index(request): ...
+                    def detail(request, pk): ...
+                    def paged(request, slug, page): ...
+                    def titled(request, title): ...
+                    def keyed(request, key): ...
+                    def edit(request, rest): ...
+                    def archive(request, year): ...
 
                     app_name = 'blog'
 
@@ -1820,6 +1828,18 @@ mod tests {
             ],
             &[
                 ("django/__init__.py", ""),
+                (
+                    "django/urls/__init__.py",
+                    "from django.urls.conf import include, path, re_path",
+                ),
+                (
+                    "django/urls/conf.py",
+                    "
+                    def path(route, view, kwargs=None, name=None): ...
+                    def re_path(route, view, kwargs=None, name=None): ...
+                    def include(arg, namespace=None): ...
+                    ",
+                ),
                 ("django/db/__init__.py", ""),
                 (
                     "django/db/models/__init__.py",

@@ -93,6 +93,10 @@ fn django_project(files: &[(&str, &str)]) -> anyhow::Result<CliTest> {
             ("django/__init__.py", ""),
             (
                 "django/urls/__init__.py",
+                "from django.urls.conf import include, path\n",
+            ),
+            (
+                "django/urls/conf.py",
                 "def path(route, view, kwargs=None, name=None): ...\n\
                  def include(arg, namespace=None): ...\n",
             ),

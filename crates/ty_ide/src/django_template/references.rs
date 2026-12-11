@@ -103,7 +103,7 @@ fn targets(db: &dyn Db, mut found: Vec<Use>, include_declaration: bool) -> Vec<R
 
 #[cfg(test)]
 mod tests {
-    use crate::django_template::tests::TemplateTest;
+    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest};
 
     /// a whole django project, with `sources` written into it
     fn project(sources: &[(&str, &str)]) -> TemplateTest {
@@ -137,10 +137,18 @@ mod tests {
             ),
             ("blog/__init__.py", ""),
             (
+                "blog/pages.py",
+                "
+                def index(request): ...
+
+                def detail(request, pk): ...
+                ",
+            ),
+            (
                 "blog/urls.py",
                 "
                 from django.urls import path
-
+                from blog.pages import detail, index
                 app_name = 'blog'
 
                 urlpatterns = [path('<int:pk>/', detail, name='detail')]
@@ -149,7 +157,7 @@ mod tests {
         ];
         all.extend_from_slice(sources);
 
-        TemplateTest::with_site_packages(&all, &[])
+        TemplateTest::with_site_packages(&all, DJANGO_URL_CONF)
     }
 
     // -----------------------------------------------------------------------
@@ -467,7 +475,7 @@ mod tests {
                 "blog/urls.py",
                 "
                 from django.urls import path
-
+                from blog.pages import detail, index
                 app_name = 'blog'
 
                 urlpatterns = [path('<int:pk>/', detail, name='de<CURSOR>tail')]
