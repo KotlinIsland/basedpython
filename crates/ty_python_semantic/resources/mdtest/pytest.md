@@ -16195,6 +16195,19 @@ def test_rows(a, b) -> None: ...
 def test_concatenated(a, b) -> None: ...
 ```
 
+pytest runs none of the cases of a test whose mark it refuses, so it passes the test nothing to
+check against its annotations:
+
+`test_refused.py`:
+
+```py
+import pytest
+
+# error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+@pytest.mark.parametrize("a, b", [(1, 2), (3,)])
+def test_typed(a: int, b: int) -> None: ...
+```
+
 ### Names
 
 `request` names pytest's own fixture, and a name is passed once, by one mark or by all of them

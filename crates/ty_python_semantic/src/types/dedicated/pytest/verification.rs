@@ -47,6 +47,9 @@
 //! each fixture set up for the item is passed the parameter the item's case holds for the name it
 //! is set up under as its `request.param`, which is a value site too (see [`Replay::param`])
 //!
+//! an item whose collection pytest fails, as it does for a `parametrize` mark it refuses, runs none
+//! of its cases, so nothing is passed there (see [`super::failures::collection_fails`])
+//!
 //! pytest's own `pytest_pyfunc_call` calls the test with the values it set up. an implementation
 //! of a `conftest.py` or a plugin that is not a wrapper calls it in pytest's place, with whatever
 //! arguments it gives it, so the test's own value sites are undetermined there, while the fixtures
@@ -66,6 +69,7 @@ use super::closure::{
     ANYIO_BACKEND, added_fixture_names, fixture_requests, is_async, serving_scopes,
     usefixtures_names,
 };
+use super::failures::collection_fails;
 use super::fixtures::{FixtureScope, autouse_fixtures, fixture_declaration};
 use super::nodes::{CollectionNode, DirectNames, collecting_nodes, fixture_items};
 use super::plugins::{
@@ -485,6 +489,10 @@ impl<'a, 'db> Levels<'a, 'db> {
 fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     let node = item.node(db);
     let test = item.test(db);
+    // pytest fails the item's collection, and passes it nothing
+    if collection_fails(db, test, node) {
+        return ItemTree::default();
+    }
     // a class that is not seen may give the test any fixture
     if node.open {
         return ItemTree::given_up(Unread::UnseenClass(node.bindings.first().copied()));

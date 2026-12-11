@@ -324,7 +324,8 @@ def module_level(self) -> str:  # error: [unknown-fixture] "No fixture named `se
 ## The mocks `mock.patch` passes are not requests
 
 pytest leaves the parameters a patch fills with its mocks out of its requests, and resolves the
-rest, under any decorator that gives back the function it is applied to.
+rest, under any decorator that gives back the function it is applied to. A decorator that is not
+read may also apply a mark passing a parameter, so what pytest passes it under one is not verified.
 
 `test_patched.py`:
 
@@ -339,6 +340,7 @@ def passthrough(function):
     return function
 
 @passthrough
+# error: [unverifiable-fixture-type] "where a decorator of `test_passthrough` that is not read may apply a mark passing `tmp_path`"
 def test_passthrough(tmp_path, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
     reveal_type(tmp_path)  # revealed: Path
 ```

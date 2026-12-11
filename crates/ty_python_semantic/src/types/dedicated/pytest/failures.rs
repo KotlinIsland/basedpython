@@ -153,6 +153,24 @@ pub(super) fn module_failures<'db>(
     }
 }
 
+/// whether pytest fails collecting the test the function `test` defines under `node`, and so runs
+/// none of its cases there: importing the module certainly raises, or collecting the test under
+/// the node raises (see [`test_failures`]), and no hook or plugin may collect the module in
+/// pytest's place
+pub(super) fn collection_fails<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+    node: &CollectionNode<'db>,
+) -> bool {
+    let module = node.module;
+    !collection_may_be_replaced(db, module)
+        && (module_failures(db, module)
+            .import
+            .iter()
+            .any(|(_, runs)| *runs)
+            || !test_failures(db, module, test, node).is_empty())
+}
+
 /// the errors pytest raises collecting the test the function `test` defines from `module`, under
 /// `node`, in the order it raises them
 fn test_failures<'db>(
