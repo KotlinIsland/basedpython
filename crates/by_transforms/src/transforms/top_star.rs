@@ -14,13 +14,11 @@
 //!
 //! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
-use ruff_python_ast::helpers::{is_top_star_marker, top_star_marker_ranges_in_slice};
-use ruff_python_ast::{
-    AtomicNodeIndex, Expr, ExprContext, ExprName, ExprSubscript, ModModule, Stmt, name::Name,
-};
+use ruff_python_ast::helpers::top_star_marker_ranges_in_slice;
+use ruff_python_ast::{Expr, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::ast_driver::{AstPass, PassContext, render_expr};
+use super::ast_driver::{AstPass, Fragment, PassContext};
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions};
 
@@ -39,13 +37,13 @@ impl AstPass for TopStar<'_> {
         let mut state = State {
             top: self.written.imported("ty_extensions", "Top"),
             any: self.written.imported("typing", "Any"),
-            edits: Vec::new(),
+            templates: Vec::new(),
             needs_top: false,
             needs_any: false,
         };
         let body: &[Stmt] = &module.body;
         walk_type_positions(body, None, &mut state);
-        ctx.text_edits.extend(state.edits);
+        ctx.template_edits.extend(state.templates);
         if state.needs_top {
             ctx.required_imports
                 .push(self.written.import_from("ty_extensions", &["Top"]));
@@ -61,94 +59,41 @@ struct State {
     /// the names `ty_extensions.Top` and `typing.Any` are written under
     top: String,
     any: String,
-    edits: Vec<(TextRange, String)>,
+    templates: Vec<(TextRange, Vec<Fragment>)>,
     needs_top: bool,
     needs_any: bool,
 }
 
 impl TypeExprVisitor for State {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
-        if let Expr::Subscript(s) = expr
-            && !top_star_marker_ranges_in_slice(&s.slice).is_empty()
-        {
+        if let Expr::Subscript(s) = expr {
+            let mut markers = top_star_marker_ranges_in_slice(&s.slice);
+            if markers.is_empty() {
+                return Recurse::Descend;
+            }
             self.needs_top = true;
             self.needs_any = true;
-            let mut new_slice = (*s.slice).clone();
-            replace_markers_with_any(&mut new_slice, &self.any);
-            let inner = Expr::Subscript(ExprSubscript {
-                node_index: AtomicNodeIndex::NONE,
-                range: TextRange::default(),
-                value: s.value.clone(),
-                slice: Box::new(new_slice),
-                ctx: ExprContext::Load,
-                is_typeof: false,
-                is_type_decoration: false,
-            });
-            let outer = Expr::Subscript(ExprSubscript {
-                node_index: AtomicNodeIndex::NONE,
-                range: TextRange::default(),
-                value: Box::new(Expr::Name(ExprName {
-                    node_index: AtomicNodeIndex::NONE,
-                    range: TextRange::default(),
-                    id: Name::from(self.top.as_str()),
-                    ctx: ExprContext::Load,
-                })),
-                slice: Box::new(inner),
-                ctx: ExprContext::Load,
-                is_typeof: false,
-                is_type_decoration: false,
-            });
-            self.edits.push((expr.range(), render_expr(&outer)));
-            // we just replaced the whole subscript with `Top[…]` — telling
-            // the walker to stop avoids it descending into the original
-            // slice (which would re-fire on the same marker via nested
-            // subscripts but those rewrites are subsumed by our wide edit)
-            return Recurse::Stop;
+            markers.sort_by_key(|marker| marker.start());
+            // the subscript passes through as written but for its markers, so what lowers
+            // inside it, a name, a nested `X[*]`, is lowered there too
+            let mut fragments = vec![Fragment::Lit(format!("{}[", self.top))];
+            let mut cursor = s.start();
+            for marker in markers {
+                fragments.push(Fragment::Src(TextRange::new(cursor, marker.start())));
+                fragments.push(Fragment::Lit(self.any.clone()));
+                cursor = marker.end();
+            }
+            fragments.push(Fragment::Src(TextRange::new(cursor, s.end())));
+            fragments.push(Fragment::Lit("]".to_string()));
+            self.templates.push((expr.range(), fragments));
         }
         Recurse::Descend
     }
 }
 
-fn any_expr(any: &str) -> Expr {
-    Expr::Name(ExprName {
-        node_index: AtomicNodeIndex::NONE,
-        range: TextRange::default(),
-        id: Name::from(any),
-        ctx: ExprContext::Load,
-    })
-}
-
-/// Replace every top-star marker reachable from `expr` with an `Any` name,
-/// stopping at nested `Subscript` boundaries so markers bind to their
-/// enclosing subscript only
-fn replace_markers_with_any(expr: &mut Expr, any: &str) {
-    if is_top_star_marker(expr) {
-        *expr = any_expr(any);
-        return;
-    }
-    match expr {
-        Expr::Subscript(_) => {}
-        Expr::BinOp(b) => {
-            replace_markers_with_any(&mut b.left, any);
-            replace_markers_with_any(&mut b.right, any);
-        }
-        Expr::Tuple(t) => {
-            for elt in &mut t.elts {
-                replace_markers_with_any(elt, any);
-            }
-        }
-        Expr::UnaryOp(u) => replace_markers_with_any(&mut u.operand, any),
-        Expr::BoolOp(b) => {
-            for v in &mut b.values {
-                replace_markers_with_any(v, any);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::config::PythonVersion;
     use crate::python_passthrough::unchanged;
     use crate::{Config, transpile};
     use indoc::indoc;
@@ -354,6 +299,36 @@ mod tests {
                 from typing import Any
                 class C(Top[list[Any]]): ...
             "},
+        );
+    }
+
+    #[test]
+    fn nested_star() {
+        check(
+            "a: dict[*, list[*]]\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any
+                a: Top[dict[Any, Top[list[Any]]]]
+            "},
+        );
+    }
+
+    /// below 3.12 a type parameter is written as a module-level `TypeVarTuple` of its own name,
+    /// and the name is written so inside the subscript too
+    #[test]
+    fn type_parameter_inside() {
+        let out = transpile(
+            "def f[*Ts](a: tuple[*Ts, *]): ...\n",
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("def f(a: Top[tuple[*_Ts, Any]]): ..."),
+            "{out}"
         );
     }
 }
