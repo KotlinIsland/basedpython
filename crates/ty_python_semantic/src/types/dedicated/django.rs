@@ -1919,6 +1919,66 @@ fn constructs_by_init<'db>(
     definer("__new__").is_some_and(by_django_or_object) && definer("__init__").is_some()
 }
 
+const DISPATCHER_MODULE: &str = "django.dispatch.dispatcher";
+
+/// whether `function` is django's `receiver`, the decorator connecting the function it decorates
+/// to a signal, or to each of a list or tuple of them
+pub(in crate::types) fn is_django_receiver_decorator(
+    db: &dyn Db,
+    function: FunctionType<'_>,
+) -> bool {
+    function.name(db) == "receiver"
+        && file_to_module(db, function.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db) == DISPATCHER_MODULE)
+}
+
+/// whether `signal` is a signal connecting a receiver with django's `Signal.connect`, which
+/// refuses one that doesn't take `**kwargs`
+pub(in crate::types) fn connects_as_django_signal<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    signal: Type<'db>,
+) -> bool {
+    instance_static_class(db, env, signal).is_some_and(|class| {
+        has_base_named(db, class, DISPATCHER_MODULE, "Signal")
+            && member_definer_is_djangos(db, class, "connect")
+    })
+}
+
+/// whether `bound` is the `connect` of a django signal (see [`connects_as_django_signal`])
+pub(in crate::types) fn is_django_signal_connect<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound: BoundMethodType<'db>,
+) -> bool {
+    bound
+        .function(db)
+        .is_some_and(|function| function.name(db) == "connect")
+        && connects_as_django_signal(db, env, bound.self_instance(db))
+}
+
+/// whether a function or method `receiver` is known to take no `**kwargs`, as django's
+/// `func_accepts_kwargs` reads it off its signature. `false` for anything else, whose signature
+/// can't be told
+pub(in crate::types) fn receiver_refuses_kwargs(db: &dyn Db, receiver: Type<'_>) -> bool {
+    let function = match receiver {
+        Type::FunctionLiteral(function) => function,
+        Type::BoundMethod(bound) => match bound.function(db) {
+            Some(function) => function,
+            None => return false,
+        },
+        _ => return false,
+    };
+    if !function.overloads_and_implementation(db).0.is_empty() {
+        return false;
+    }
+    function
+        .last_definition_signature(db)
+        .parameters()
+        .keyword_variadic()
+        .is_none()
+}
+
 /// whether `file` belongs to the `django` package
 fn is_django_module(db: &dyn Db, file: File) -> bool {
     file_to_module(db, crate::types::context::chosen_resolver_file(db, file)).is_some_and(

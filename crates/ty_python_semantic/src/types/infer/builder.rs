@@ -92,20 +92,20 @@ use crate::types::diagnostic::{
     INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS, INVALID_DECLARATION,
     INVALID_ENUM_MEMBER_ANNOTATION, INVALID_FIELD_LOOKUP, INVALID_LEGACY_TYPE_VARIABLE,
     INVALID_MODEL_DEFINITION, INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_REGEX,
-    INVALID_REIFIED_TYPE_PARAM, INVALID_SERIALIZER_FIELD, INVALID_SUPER_ARGUMENT,
-    INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM, INVALID_TYPE_VARIABLE_CONSTRAINTS,
-    INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION, MISMATCHED_NEWTYPE_NAME,
-    MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME, MISSING_ATTRIBUTE,
-    MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION,
-    NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
-    POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR,
-    REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING, SLICED_QUERYSET_CHANGE,
-    TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS,
-    UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD,
-    UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
-    autofix_with_notimplementederror, display_required_elements,
-    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
-    report_attempted_instantiation_of_abstract_class,
+    INVALID_REIFIED_TYPE_PARAM, INVALID_SERIALIZER_FIELD, INVALID_SIGNAL_RECEIVER,
+    INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
+    INVALID_TYPE_VARIABLE_CONSTRAINTS, INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION,
+    MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
+    MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE,
+    NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST,
+    NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
+    POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
+    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
+    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE,
+    UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME,
+    YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
+    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
+    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -13920,6 +13920,74 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// Report a receiver connected to a django signal by its `connect` that takes no `**kwargs`
+    /// (see [`django::receiver_refuses_kwargs`]).
+    fn check_django_signal_connect(
+        &self,
+        bound_method: crate::types::BoundMethodType<'db>,
+        call_expression: &ast::ExprCall,
+    ) {
+        let db = self.db();
+        if !django::is_django_signal_connect(db, self.program_environment(), bound_method) {
+            return;
+        }
+        let Some(receiver) = call_expression.arguments.find_argument_value("receiver", 0) else {
+            return;
+        };
+        if django::receiver_refuses_kwargs(db, self.expression_type(receiver)) {
+            self.report_django_receiver_without_kwargs(receiver.range());
+        }
+    }
+
+    /// Report a function the `receiver` decorator `decorator` connects to a django signal that
+    /// takes no `**kwargs`, on its name `name` (see [`django::receiver_refuses_kwargs`]).
+    fn check_django_receiver_decorator(
+        &self,
+        decorator: &ast::Decorator,
+        decorated: Type<'db>,
+        name: &ast::Identifier,
+    ) {
+        let db = self.db();
+        let env = self.program_environment();
+        let ast::Expr::Call(call) = &decorator.expression else {
+            return;
+        };
+        let Some(Type::FunctionLiteral(function)) = self.try_expression_type(&call.func) else {
+            return;
+        };
+        if !django::is_django_receiver_decorator(db, function) {
+            return;
+        }
+        let Some(signal) = call.arguments.find_argument_value("signal", 0) else {
+            return;
+        };
+        // `receiver` connects the function to each signal of a list or tuple
+        let signals = match signal {
+            ast::Expr::List(list) => &list.elts[..],
+            ast::Expr::Tuple(tuple) => &tuple.elts[..],
+            signal => std::slice::from_ref(signal),
+        };
+        if signals.iter().any(|signal| {
+            self.try_expression_type(signal)
+                .is_some_and(|signal| django::connects_as_django_signal(db, env, signal))
+        }) && django::receiver_refuses_kwargs(db, decorated)
+        {
+            self.report_django_receiver_without_kwargs(name.range());
+        }
+    }
+
+    fn report_django_receiver_without_kwargs(&self, range: TextRange) {
+        let Some(builder) = self.context.report_lint(&INVALID_SIGNAL_RECEIVER, range) else {
+            return;
+        };
+        let mut diagnostic = builder.into_diagnostic("Signal receiver takes no `**kwargs`");
+        diagnostic.info(
+            "django's `Signal.connect` raises `ValueError` for it under `DEBUG`, and `send()` \
+             passes every receiver `signal=`, `sender=` and the signal's arguments by keyword",
+        );
+        diagnostic.help("add a `**kwargs` parameter");
+    }
+
     /// Refine a call of django's `Options.get_field` given a literal name to the field it gives,
     /// and report a name it raises `FieldDoesNotExist` for.
     fn check_django_get_field_call(
@@ -14856,6 +14924,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.check_django_sliced_queryset_call(bound_method, call_expression);
                         self.check_django_model_method_call(bound_method, call_expression);
                         self.check_django_get_field_call(bound_method, overload, call_expression);
+                        self.check_django_signal_connect(bound_method, call_expression);
                         self.check_regex_method_call(bound_method, overload, call_expression);
                     }
                     Type::Never => {

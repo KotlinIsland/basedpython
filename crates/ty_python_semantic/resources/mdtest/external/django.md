@@ -8299,6 +8299,81 @@ def view(request: HttpRequest):
     reveal_type(request.user)  # revealed: AbstractBaseUser | AnonymousUser
 ```
 
+## Signal receivers
+
+django's `Signal.connect` raises `ValueError` under `DEBUG` for a receiver that takes no `**kwargs`,
+and `send()` passes every receiver `signal=`, `sender=` and the signal's own arguments by keyword.
+The `receiver` decorator connects the function it decorates to a signal, or to each of a list of
+them:
+
+```py
+from django.db import models
+from django.db.models.signals import post_delete, post_save
+from django.dispatch import Signal, receiver
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+@receiver(post_save, sender=Book)
+def on_save(sender: type[Book], instance: Book, **kwargs: object) -> None: ...  # ok
+@receiver(post_save, sender=Book)
+def on_save_without_kwargs(sender: type[Book], instance: Book) -> None: ...  # snapshot: invalid-signal-receiver
+```
+
+```snapshot
+error[invalid-signal-receiver]: Signal receiver takes no `**kwargs`
+  --> src/mdtest_snippet.py:11:5
+   |
+11 | def on_save_without_kwargs(sender: type[Book], instance: Book) -> None: ...  # snapshot: invalid-signal-receiver
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+info: django's `Signal.connect` raises `ValueError` for it under `DEBUG`, and `send()` passes every receiver `signal=`, `sender=` and the signal's arguments by keyword
+help: add a `**kwargs` parameter
+```
+
+```py
+@receiver([post_save, post_delete], sender=Book)
+def on_change(sender: type[Book], instance: Book) -> None: ...  # error: [invalid-signal-receiver]
+
+class Handler:
+    def handle(self, sender: object) -> None: ...
+
+finished = Signal()
+
+def on_finish(sender: object) -> None: ...
+def on_finish_with_kwargs(sender: object, **kwargs: object) -> None: ...
+
+finished.connect(on_finish_with_kwargs)  # ok
+# error: [invalid-signal-receiver]
+finished.connect(on_finish)
+# error: [invalid-signal-receiver]
+post_save.connect(receiver=Handler().handle, sender=Book)
+```
+
+Nothing is reported for a receiver whose signature can't be told, or a signal whose `connect` isn't
+django's:
+
+```py
+from typing import Any, Callable
+
+def wrapped(handler: Callable[..., Any]) -> Callable[..., Any]:
+    return handler
+
+class Lenient(Signal):
+    def connect(
+        self, receiver: Callable[..., Any], sender: object = None, weak: bool = True, dispatch_uid: object = None
+    ) -> None: ...
+
+lenient = Lenient()
+
+@receiver(post_save)
+@wrapped
+def on_wrapped(sender: object) -> None: ...  # ok
+@receiver(lenient)
+def on_lenient(sender: object) -> None: ...  # ok
+
+lenient.connect(on_finish)  # ok
+```
+
 ## Model fields in a `.by` file
 
 A constructor call infers as `final CharField[…]` in basedpython, so everything a model's fields

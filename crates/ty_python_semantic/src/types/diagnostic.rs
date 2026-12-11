@@ -236,6 +236,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&SLICED_QUERYSET_CHANGE);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_SERIALIZER_FIELD);
+    registry.register_lint(&INVALID_SIGNAL_RECEIVER);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
@@ -2094,6 +2095,43 @@ declare_lint! {
     /// ```
     pub(crate) static INVALID_SERIALIZER_FIELD = {
         summary: "detects a drf serializer field drf raises on as it serializes",
+        status: LintStatus::stable("0.0.7"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks a receiver connected to a django signal, by the `receiver` decorator or the
+    /// signal's `connect`, for a `**kwargs` parameter.
+    ///
+    /// ## Why is this bad?
+    /// django's `Signal.connect` raises `ValueError` for a receiver that takes no `**kwargs`
+    /// under `DEBUG`, and `send()` passes every receiver `signal=`, `sender=` and the signal's
+    /// own arguments by keyword, so one that can't take them raises `TypeError` as the signal
+    /// is sent.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from django.db.models.signals import post_save
+    /// from django.dispatch import receiver
+    ///
+    /// @receiver(post_save)
+    /// def on_save(sender, instance):  # error: takes no `**kwargs`
+    ///     ...
+    /// ```
+    ///
+    /// Take the rest of the arguments as `**kwargs`:
+    ///
+    /// ```py
+    /// @receiver(post_save)
+    /// def on_save(sender, instance, **kwargs):
+    ///     ...
+    /// ```
+    pub(crate) static INVALID_SIGNAL_RECEIVER = {
+        summary: "detects a django signal receiver that takes no `**kwargs`",
         status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

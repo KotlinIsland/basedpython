@@ -1403,6 +1403,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     _ => {}
                 }
             }
+            self.check_django_receiver_decorator(decorator_node, inferred_ty, &function.name);
             let decorated_ty = inferred_ty;
             inferred_ty = self.apply_decorator(
                 *decorator_ty,
