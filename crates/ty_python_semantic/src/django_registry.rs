@@ -824,6 +824,15 @@ impl InstalledAppLabels {
             .map(|(_, label)| label.as_str())
     }
 
+    /// whether an installed app is labelled `label`: `None` where none of those known is and not
+    /// every one is known
+    pub(crate) fn installs(&self, label: &str) -> Option<bool> {
+        if self.app_labelled(label).is_some() {
+            return Some(true);
+        }
+        self.complete.then_some(false)
+    }
+
     /// the package of the app labelled `label`. django refuses two apps of one label, so where
     /// one is found it is the one, whatever the apps that aren't known are
     pub(crate) fn app_labelled(&self, label: &str) -> Option<&str> {

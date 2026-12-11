@@ -4891,7 +4891,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Report a relation field of a model's body that django's system checks refuse: one whose
     /// `on_delete` rule the field's own options refuse (see [`django::refused_on_delete`]), and
-    /// one to an abstract model (see [`django::abstract_relation_model`]).
+    /// one to a model the app registry doesn't hold (see [`django::refused_relation_model`]).
     fn check_django_relation_field(&self, value: &ast::Expr) {
         let ast::Expr::Call(call) = value else {
             return;
@@ -4908,16 +4908,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.try_expression_type(expression)
                 .unwrap_or(Type::unknown())
         };
-        if let Some((target, to)) =
-            django::abstract_relation_model(db, env, model, callee, call, expression_type)
+        if let Some((relation, to)) =
+            django::refused_relation_model(db, env, model, callee, call, expression_type)
             && let Some(builder) = self.context.report_lint(&INVALID_MODEL_DEFINITION, to)
         {
             let mut diagnostic = builder.into_diagnostic(format_args!(
-                "Field defines a relation with model `{}`, which is abstract",
-                target.name(db)
+                "Field defines a relation with model {}",
+                relation.described(db)
             ));
             diagnostic.info("django's system checks refuse it as `fields.E300`");
-            diagnostic.help("relate the field to a concrete model");
+            diagnostic.help(relation.hint());
         }
         let Some((refused, on_delete)) =
             django::refused_on_delete(db, env, model, callee, call, expression_type)

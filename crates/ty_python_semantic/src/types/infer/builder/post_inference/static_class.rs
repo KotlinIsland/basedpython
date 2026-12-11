@@ -110,16 +110,16 @@ fn check_django_inherited_fields<'db>(
                     class_node.name.id
                 ));
             }
-            django::InheritedRefusal::AbstractRelation(target) => {
+            django::InheritedRefusal::Relation(relation) => {
                 let Some(builder) = context.report_lint(&INVALID_MODEL_DEFINITION, range) else {
                     continue;
                 };
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "Field `{field}`, inherited from `{declarer}`, defines a relation with model \
-                     `{}`, which is abstract",
-                    target.name(db)
+                     {}",
+                    relation.described(db)
                 ));
-                diagnostic.help("relate the field to a concrete model");
+                diagnostic.help(relation.hint());
                 diagnostic.info(format_args!(
                     "django's system checks refuse the copy of it `{}` has as `fields.E300`",
                     class_node.name.id

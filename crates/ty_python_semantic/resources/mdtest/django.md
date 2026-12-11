@@ -2128,6 +2128,7 @@ from main import Author
 class Book(models.Model):
     author = models.ForeignKey(Author)
     editor = models.ForeignKey(Author, null=True, related_name="edited_books")
+    # error: [invalid-model-definition] "Field defines a relation with model `library.Series`, whose app `library` isn't installed"
     series = models.ForeignKey("library.Series")
 
 book = Book()
@@ -7845,6 +7846,7 @@ class Base(models.Model):
 
 class Refused(models.Model):
     missing = models.ForeignKey("Missing")
+    # error: [invalid-model-definition] "Field defines a relation with model `nowhere.Shelf`, whose app `nowhere` isn't installed"
     uninstalled = models.ForeignKey("nowhere.Shelf")
     dotted = models.ForeignKey("club.models.Shelf")
     # error: [invalid-model-definition] "Field defines a relation with model `Base`, which is abstract"

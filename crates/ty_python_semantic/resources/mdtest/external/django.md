@@ -1564,6 +1564,70 @@ class Page(Revisioned):
     pass
 ```
 
+## A lazy reference to an app that isn't installed
+
+The app registry holds only the models of the installed apps, so django's system checks refuse a
+relation naming a model of an app that isn't installed (`fields.E300`), whether or not such a model
+exists. The app label is matched exactly, as django matches it, and the fields checked are those of
+the models of the installed apps, which a model's `Meta.app_label` may leave out:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.contenttypes", "django.contrib.auth", "mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Entry(models.Model):
+    pass
+
+class Log(models.Model):
+    owner = models.ForeignKey("auth.User", on_delete=models.CASCADE, related_name="+")  # ok
+    entry = models.ForeignKey("mdtest_snippet.Entry", on_delete=models.CASCADE, related_name="+")  # ok
+    away = models.ForeignKey("nowhere.Item", on_delete=models.CASCADE, related_name="+")  # snapshot: invalid-model-definition
+    # error: [invalid-model-definition] "Field defines a relation with model `Auth.User`, whose app `Auth` isn't installed"
+    cased = models.OneToOneField("Auth.User", on_delete=models.CASCADE, related_name="+")
+    # error: [invalid-model-definition] "Field defines a relation with model `nowhere.tag`, whose app `nowhere` isn't installed"
+    tags = models.ManyToManyField("nowhere.tag", related_name="+")
+
+class Stamped(models.Model):
+    away = models.ForeignKey("nowhere.Item", on_delete=models.CASCADE, related_name="+")  # ok
+
+    class Meta:
+        abstract = True
+
+# error: [invalid-model-definition] "Field `away`, inherited from `Stamped`, defines a relation with model `nowhere.Item`, whose app `nowhere` isn't installed"
+class Stamp(Stamped):
+    pass
+
+# django checks the fields of the models of the installed apps alone
+class Unchecked(models.Model):
+    away = models.ForeignKey("nowhere.Item", on_delete=models.CASCADE, related_name="+")  # ok
+
+    class Meta:
+        app_label = "unchecked"
+```
+
+```snapshot
+error[invalid-model-definition]: Field defines a relation with model `nowhere.Item`, whose app `nowhere` isn't installed
+ --> src/mdtest_snippet.py:9:30
+  |
+9 |     away = models.ForeignKey("nowhere.Item", on_delete=models.CASCADE, related_name="+")  # snapshot: invalid-model-definition
+  |                              ^^^^^^^^^^^^^^
+info: django's system checks refuse it as `fields.E300`
+help: add the app to `INSTALLED_APPS`, or relate the field to a model of an installed app
+```
+
 ## Names a relation adds that clash
 
 django's system checks refuse a relation whose reverse accessor or reverse query name clashes with
@@ -2961,6 +3025,7 @@ class Moved(models.Model):
         app_label = "blog"
 
 class Unlabelled(models.Model):
+    # error: [invalid-model-definition] "Field defines a relation with model `blog.Unlabelled`, whose app `blog` isn't installed"
     parent = models.ForeignKey("blog.Unlabelled", null=True, on_delete=models.CASCADE, related_name="kids")
 
 reveal_type(Labelled.objects.get(pk=1).kids)  # revealed: RelatedManager[Labelled, QuerySet[Labelled, Labelled]]
@@ -7597,6 +7662,7 @@ class Shelf(models.Model):
 
 class Item(models.Model):
     name = models.CharField(max_length=100)
+    # error: [invalid-model-definition] "Field defines a relation with model `elsewhere.Shelf`, whose app `elsewhere` isn't installed"
     shelf = models.ForeignKey("elsewhere.Shelf", on_delete=models.CASCADE, related_name="items")
 
 Shelf.objects.filter(items__name="x")  # no diagnostic

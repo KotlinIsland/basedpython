@@ -946,37 +946,69 @@ fn refused_on_delete_of<'a, 'db>(
     Some((refused, on_delete))
 }
 
-/// the `to` argument of `call`, a call of `callee` in the body of `model`, where it is an abstract
-/// model, with that model: django's `RelatedField._check_relation_model_exists` refuses a relation
-/// to a model the app registry doesn't hold, and it holds no abstract model (`fields.E300`). a
-/// lazy reference naming one is read as [`lazy_abstract_model`] reads it
+/// why django's `RelatedField._check_relation_model_exists` refuses the model a relation field
+/// names, which the app registry doesn't hold (`fields.E300`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum RefusedRelation<'db> {
+    /// an abstract model, which the registry never holds
+    Abstract(StaticClassLiteral<'db>),
+    /// a lazy reference naming a model of an app that isn't installed, `label` its app label. the
+    /// registry holds only the models of the installed apps, whether or not the reference
+    /// resolves
+    NotInstalled { reference: String, label: String },
+}
+
+impl RefusedRelation<'_> {
+    /// the model, and why the registry doesn't hold it, as a diagnostic says it
+    pub(in crate::types) fn described(&self, db: &dyn Db) -> String {
+        match self {
+            Self::Abstract(model) => format!("`{}`, which is abstract", model.name(db)),
+            Self::NotInstalled { reference, label } => {
+                format!("`{reference}`, whose app `{label}` isn't installed")
+            }
+        }
+    }
+
+    pub(in crate::types) fn hint(&self) -> &'static str {
+        match self {
+            Self::Abstract(_) => "relate the field to a concrete model",
+            Self::NotInstalled { .. } => {
+                "add the app to `INSTALLED_APPS`, or relate the field to a model of an installed app"
+            }
+        }
+    }
+}
+
+/// the `to` argument of `call`, a call of `callee` in the body of `model`, where django's system
+/// checks refuse the model it names, with why (see [`RefusedRelation`]). a lazy reference is read
+/// as [`lazy_refused_model`] reads it
 ///
 /// as for [`refused_on_delete`], only a model django registers is checked, and only a relation
 /// field class of django's own
-pub(in crate::types) fn abstract_relation_model<'a, 'db>(
+pub(in crate::types) fn refused_relation_model<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     model: StaticClassLiteral<'db>,
     callee: Type<'db>,
     call: &'a ast::ExprCall,
     expression_type: impl Fn(&ast::Expr) -> Type<'db>,
-) -> Option<(StaticClassLiteral<'db>, &'a ast::Expr)> {
+) -> Option<(RefusedRelation<'db>, &'a ast::Expr)> {
     if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
         return None;
     }
-    abstract_relation_model_of(db, env, model, callee, call, expression_type)
+    refused_relation_model_of(db, env, model, callee, call, expression_type)
 }
 
-/// [`abstract_relation_model`] of a field `model`, a model django registers, has, `env` the
+/// [`refused_relation_model`] of a field `model`, a model django registers, has, `env` the
 /// environment the call is read under
-fn abstract_relation_model_of<'a, 'db>(
+fn refused_relation_model_of<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     model: StaticClassLiteral<'db>,
     callee: Type<'db>,
     call: &'a ast::ExprCall,
     expression_type: impl Fn(&ast::Expr) -> Type<'db>,
-) -> Option<(StaticClassLiteral<'db>, &'a ast::Expr)> {
+) -> Option<(RefusedRelation<'db>, &'a ast::Expr)> {
     let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
     if !is_django_module(db, field.file(db))
         || !(is_relation_field_class(db, field)
@@ -989,10 +1021,7 @@ fn abstract_relation_model_of<'a, 'db>(
         return None;
     };
     if let ast::Expr::StringLiteral(reference) = to {
-        return Some((
-            lazy_abstract_model(db, model, reference.value.to_str())?,
-            to,
-        ));
+        return Some((lazy_refused_model(db, model, reference.value.to_str())?, to));
     }
     let target = expression_type(to).as_class_literal()?.as_static()?;
     if !is_model(db, target)
@@ -1001,34 +1030,52 @@ fn abstract_relation_model_of<'a, 'db>(
     {
         return None;
     }
-    Some((target, to))
+    Some((RefusedRelation::Abstract(target), to))
 }
 
-/// the abstract model `reference`, the lazy reference a relation field of `model` gives, names,
-/// where the app registry holds no model it names: django's `resolve_relation` reads `"Model"` as
-/// a model of `model`'s app, and a reference the registry never resolves stays a string, which
-/// `_check_relation_model_exists` refuses (`fields.E300`), as `_check_lazy_references` does
-/// (`fields.E307`)
+/// why the app registry holds no model `reference`, the lazy reference a relation field of `model`
+/// gives, names: django's `resolve_relation` reads `"Model"` as a model of `model`'s app, and
+/// `"label.Model"` as a model of the app labelled `label`
 ///
-/// read against the models of the modules django imports as it is set up, where every installed
-/// app is known: `None` where one of them that isn't certainly abstract may be the model named
-fn lazy_abstract_model<'db>(
+/// a reference to a model of an app that isn't installed is refused where every installed app is
+/// known (`fields.E300`). one to an abstract model is read against the models of the modules
+/// django imports as it is set up: the registry never resolves it, and a reference it never
+/// resolves stays a string, which `_check_relation_model_exists` refuses (`fields.E300`), as
+/// `_check_lazy_references` does (`fields.E307`). `None` where one of the models of that name
+/// that isn't certainly abstract may be the model named
+///
+/// a reference to an installed app naming no model at all is left alone: a model may be made
+/// where no class statement makes it, by a field of a library's as its model is prepared among
+/// others
+fn lazy_refused_model<'db>(
     db: &'db dyn Db,
     model: StaticClassLiteral<'db>,
     reference: &str,
-) -> Option<StaticClassLiteral<'db>> {
+) -> Option<RefusedRelation<'db>> {
     if reference == RECURSIVE_RELATIONSHIP {
         return None;
     }
     let settings = db.django_settings_file()?;
     let labels = installed_app_labels(db, settings);
     let twin = creation_class(db, model)?;
+    let own = || registered_label(db, labels, twin);
     let (label, name) = match reference.split_once('.') {
         Some((label, name)) => (label.to_owned(), name),
-        None => (registered_label(db, labels, twin)?, reference),
+        None => (own()?, reference),
     };
     if name.contains('.') {
         return None;
+    }
+    // `_check_relation_model_exists` reads the fields of the models of the installed apps
+    // alone, and a model's `Meta.app_label` may name an app that isn't installed
+    if !labels.installs(&label)? {
+        if !labels.installs(&own()?)? {
+            return None;
+        }
+        return Some(RefusedRelation::NotInstalled {
+            reference: reference.to_owned(),
+            label,
+        });
     }
     let registry = project_registry(db, settings);
     if !registry.complete {
@@ -1059,7 +1106,9 @@ fn lazy_abstract_model<'db>(
     }
     let found = found?;
     // the class as the reading of the field sees it
-    Some(class_in_program(db, found, model.program_file(db).program(db)).unwrap_or(found))
+    Some(RefusedRelation::Abstract(
+        class_in_program(db, found, model.program_file(db).program(db)).unwrap_or(found),
+    ))
 }
 
 /// a field default django's `CheckFieldDefaultMixin._check_default` warns of as `fields.E010`: a
@@ -1311,8 +1360,8 @@ pub(in crate::types) fn reverse_name_clashes<'db>(
 pub(in crate::types) enum InheritedRefusal<'db> {
     /// see [`refused_on_delete`]
     OnDelete(RefusedOnDelete),
-    /// a relation to the abstract model, see [`abstract_relation_model`]
-    AbstractRelation(StaticClassLiteral<'db>),
+    /// a relation to a model the app registry doesn't hold, see [`refused_relation_model`]
+    Relation(RefusedRelation<'db>),
     /// see [`shared_field_default`]
     SharedDefault(SharedDefault),
 }
@@ -1328,7 +1377,7 @@ pub(in crate::types) struct RefusedInheritedField<'db> {
 }
 
 /// the fields `model` has as copies of those of the abstract models it inherits that django's
-/// system checks refuse, read as [`refused_on_delete`] and [`abstract_relation_model`] read a
+/// system checks refuse, read as [`refused_on_delete`] and [`refused_relation_model`] read a
 /// field of the model's own body
 ///
 /// django copies the fields of an abstract model into each model inheriting it, and checks the
@@ -1382,10 +1431,10 @@ pub(in crate::types) fn refused_inherited_fields<'db>(
                 refusal,
             });
         };
-        if let Some((target, _)) =
-            abstract_relation_model_of(db, field_env, model, callee, call, expression_type)
+        if let Some((relation, _)) =
+            refused_relation_model_of(db, field_env, model, callee, call, expression_type)
         {
-            refuse(InheritedRefusal::AbstractRelation(target));
+            refuse(InheritedRefusal::Relation(relation));
         }
         if let Some((on_delete, _)) =
             refused_on_delete_of(db, field_env, callee, call, expression_type)
