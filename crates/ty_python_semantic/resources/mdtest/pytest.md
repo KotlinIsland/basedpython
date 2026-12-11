@@ -1977,6 +1977,57 @@ def test_default(getcwd) -> None:  # ok
     ...
 ```
 
+A patch of a class patches each of its methods whose name starts with `patch.TEST_PREFIX`, `"test"`,
+which then takes the mocks of the class's patches too:
+
+`test_patched_class.py`:
+
+```py
+import os
+import pytest
+from unittest.mock import patch
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+@patch("os.getcwd")
+class TestPatched:
+    @patch.object(os, "listdir")
+    # error: [unknown-fixture] "No fixture named `missing` is defined"
+    def test_both(self, listdir, getcwd, number, missing) -> None:
+        reveal_type(number)  # revealed: int
+
+@patch("os.getcwd", "/")
+class TestReplaced:
+    def test_replaced(self, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+```
+
+A patch of a class patches the `test*` methods it inherits too. The number of mocks a subclass's
+patches pass an inherited method is not read, so under the subclass any parameter it passes by
+position may be one of them:
+
+`patched_base.py`:
+
+```py
+class PatchedBase:
+    # error: [unknown-fixture] "No fixture named `also_missing` is defined"
+    def test_inherited(self, getcwd, missing, *, also_missing) -> None: ...
+```
+
+`test_patched_subclass.py`:
+
+```py
+from unittest.mock import patch
+
+from patched_base import PatchedBase
+
+@patch("os.getcwd")
+class TestPatchedSubclass(PatchedBase):
+    pass
+```
+
 `patch.dict` passes nothing, and `patch.multiple` passes the mocks it makes by keyword, so pytest
 still asks a fixture for their names.
 
@@ -2794,8 +2845,7 @@ class TestPlain:
 ## A test class's marks and hook may supply arguments
 
 A `parametrize` mark on a test class, or on one of its bases, supplies its names to every test
-method, and a class's `pytestmark` or `pytest_generate_tests` method may supply any. A class
-decorator other than a mark may wrap the methods, as a class-level `mock.patch` does.
+method, and a class's `pytestmark` or `pytest_generate_tests` method may supply any.
 
 ```toml
 [environment]
@@ -2895,6 +2945,66 @@ class TestGenerated:
 class TestPatched:
     def test_it(self, getcwd) -> None:  # ok
         ...
+```
+
+`typing.final` gives back the class it marks, and a modifier of a `.by` class wraps none of its
+methods, so they supply nothing:
+
+`test_final.py`:
+
+```py
+from typing import final
+
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+@final
+class TestFinal:
+    def test_it(self, number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(number)  # revealed: int
+```
+
+`test_modifiers.by`:
+
+```by
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+final class TestFinal:
+    def test_it(self, number, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        reveal_type(number)  # revealed: int
+```
+
+Any other class decorator may wrap the methods and pass them anything. Its type does not say what it
+does to them, even where it declares that it returns the class it is given: such a decorator may
+mark each method as `parametrize` does.
+
+`test_other_decorators.py`:
+
+```py
+from typing import TypeVar
+
+import pytest
+
+T = TypeVar("T")
+
+def with_cases(cls: T) -> T:
+    return cls
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+@with_cases
+class TestDecorated:
+    def test_it(self, number, missing) -> None:  # ok
+        reveal_type(number)  # revealed: number@test_it
 ```
 
 ## Unannotated parameters take the fixture's type
@@ -4123,8 +4233,10 @@ def impl() -> str:
 
 ## A test method inherited from a class pytest does not collect
 
-pytest collects the test methods a collected class inherits from a class it does not collect itself,
-so they are typed and checked as the subclass's:
+pytest collects the test methods a collected class inherits from a class it does not collect itself.
+Such a method is not a test where it is written: the classes that inherit it may be anywhere in the
+project, so its parameters are typed as any function's are. What pytest gives them is still checked
+where a subclass collects the method:
 
 ```toml
 [environment]
@@ -4220,7 +4332,7 @@ def thing() -> int:
 
 class Mixin:
     def test_inherited(self, thing, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
-        reveal_type(thing)  # revealed: int
+        reveal_type(thing)  # revealed: thing@test_inherited
 
 class TestCollected(Mixin):
     pass
@@ -4253,14 +4365,14 @@ its own name, bound directly or through a call that returns it:
 ```py
 class Base:
     def helper(self, value, missing_aliased) -> None:  # error: [unknown-fixture]
-        reveal_type(value)  # revealed: int
+        reveal_type(value)  # revealed: value@helper
 
 def keep(function):
     return function
 
 class Kept:
     def other(self, value) -> None:
-        reveal_type(value)  # revealed: int
+        reveal_type(value)  # revealed: value@other
 ```
 
 `conftest.py`:
@@ -4317,6 +4429,620 @@ class TestCaptured:
 match None:
     case TestCaptured:  # error: [invalid-assignment]
         pass
+```
+
+## A test class pytest leaves out as abstract
+
+pytest leaves out a class `inspect.isabstract` says is abstract: one whose metaclass is `ABCMeta`
+and whose `__abstractmethods__` names a member. Its methods are not tests where they are written, so
+their parameters are typed as any function's are. `@abstractmethod` without `ABCMeta` makes no class
+abstract:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+```
+
+`test_abstract.py`:
+
+```py
+import abc
+
+class TestAbstract(abc.ABC):
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestImplemented(TestAbstract):
+    def make(self) -> int:
+        return 1
+
+    def test_own(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestWithoutABCMeta:
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+```
+
+`ABCMeta` reads each member's `__isabstractmethod__`. A `classmethod`, a `staticmethod` and a pytest
+mark keep the `__isabstractmethod__` of the function they are given, and a `property` has one of its
+accessors':
+
+`test_kept.py`:
+
+```py
+import abc
+import pytest
+
+class TestClassmethod(abc.ABC):
+    @classmethod
+    @abc.abstractmethod
+    def make(cls) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestMarked(abc.ABC):
+    @pytest.mark.slow
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestSetter(abc.ABC):
+    @property
+    def size(self) -> int:
+        return 1
+
+    @size.setter
+    @abc.abstractmethod
+    def size(self, value: int) -> None: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+`functools.cached_property` has no `__isabstractmethod__`, so it makes no member abstract:
+
+`test_cached.py`:
+
+```py
+import abc
+import functools
+
+class TestCached(abc.ABC):
+    @functools.cached_property
+    @abc.abstractmethod
+    def size(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+```
+
+Any other decorator is read without being applied: one whose declared return is the type of its
+argument gives that argument back, and the value any other returns is abstract as its return type's
+`__isabstractmethod__` says. A return type that declares no such attribute makes a concrete method's
+value concrete, but says nothing of an abstract one's: `functools.update_wrapper` copies the
+attribute onto the wrapper it makes, so a wrapper of `functools.wraps`, `functools.cache` or
+`functools.lru_cache` is as abstract as what it wraps, and a value of another type may be such a
+wrapper too. Where the types leave it unknown whether the class is abstract, it is unknown whether
+pytest collects it, and its methods are not tests where they are written:
+
+`test_decorated.py`:
+
+```py
+import abc
+import functools
+from typing import Any, Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+def keep(function: F) -> F:
+    return function
+
+def wrap(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    return wrapper
+
+class TestKept(abc.ABC):
+    @keep
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+
+class TestWrapped(abc.ABC):
+    @wrap
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+
+class TestCached(abc.ABC):
+    @functools.cache
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+```
+
+`functools.wraps(wrapped)` and `functools.update_wrapper(wrapper, wrapped)` update the wrapper's
+`__dict__` with the one of `wrapped`, where `abstractmethod` sets `__isabstractmethod__`, so the
+wrapper is abstract when `wrapped` is, and otherwise as it was:
+
+`test_wrapped.py`:
+
+```py
+import abc
+import functools
+
+@abc.abstractmethod
+def contract() -> int: ...
+def implementation() -> int:
+    return 1
+
+class TestWrapsAbstract(abc.ABC):
+    @functools.wraps(contract)
+    def make(self) -> int:
+        return 1
+
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+
+class TestWrapsConcrete(abc.ABC):
+    @functools.wraps(implementation)
+    def make(self) -> int:
+        return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+def build(self) -> int:
+    return 1
+
+class TestUpdated(abc.ABC):
+    make = functools.update_wrapper(build, contract)
+
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+```
+
+`test_decorated_types.py`:
+
+```py
+import abc
+import functools
+from typing import Any, Callable
+
+class Concrete:
+    def __call__(self) -> int:
+        return 1
+
+def make_concrete(function: Callable[..., Any]) -> Concrete:
+    return Concrete()
+
+def to_callable(function: Callable[..., Any]) -> Callable[..., Any]:
+    return function
+
+def wrap_typed(function: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return function(*args, **kwargs)
+
+    return wrapper
+
+class Flagged:
+    __isabstractmethod__: bool
+
+    def __call__(self) -> int:
+        return 1
+
+def flag(function: Callable[..., Any]) -> Flagged:
+    return Flagged()
+
+class TestReplacedConcrete(abc.ABC):
+    @make_concrete
+    def make(self) -> int:
+        return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestReplacedAbstract(abc.ABC):
+    @make_concrete
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestCallable(abc.ABC):
+    @to_callable
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestWrappedTyped(abc.ABC):
+    @wrap_typed
+    @abc.abstractmethod
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestFlagged(abc.ABC):
+    @flag
+    def make(self) -> int:
+        return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+`abstractmethod` sets `__isabstractmethod__` on whatever it is given, a class too:
+
+`test_abstract_class_member.py`:
+
+```py
+import abc
+
+class TestAbstractMember(abc.ABC):
+    @abc.abstractmethod
+    class Member: ...
+
+    def test_it(self, number, missing) -> None:  # no diagnostic
+        reveal_type(number)  # revealed: number@test_it
+```
+
+A name assigned a value is read the same way, a call given one value as a decorator applied to it:
+
+`test_assigned.py`:
+
+```py
+import abc
+
+def build(self) -> int:
+    return 1
+
+class TestAssigned(abc.ABC):
+    make = abc.abstractmethod(build)
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+A member a subclass inherits is abstract as `getattr` finds it on the subclass, so a base earlier in
+the MRO that binds the name concretely implements it, and `__getattr__` does not:
+
+`test_inherited_members.py`:
+
+```py
+import abc
+
+class Contract(abc.ABC):
+    @abc.abstractmethod
+    def make(self) -> int: ...
+
+class Implementation:
+    def make(self) -> int:
+        return 1
+
+class Fallback:
+    def __getattr__(self, name: str) -> int:
+        return 1
+
+class TestMixedIn(Implementation, Contract):
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestFallback(Fallback, Contract):
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+Each name of a class's `__slots__` is a member descriptor `type` puts in its namespace, which
+replaces an inherited abstract method. Where `__slots__` isn't read, whether it does is unknown:
+
+`test_slots.py`:
+
+```py
+import abc
+
+class Contract(abc.ABC):
+    @abc.abstractmethod
+    def make(self) -> int: ...
+
+def names() -> tuple[str, ...]:
+    return ("make",)
+
+class TestSlotted(Contract):
+    __slots__ = ("make",)
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestUnreadSlots(Contract):
+    __slots__ = names()
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+A name the class body may leave unbound is the class's own value where it is bound, and what the
+class inherits where it is not, so it is abstract only where both are:
+
+`test_maybe_unbound.py`:
+
+```py
+import abc
+import os
+import sys
+
+class Contract(abc.ABC):
+    @abc.abstractmethod
+    def make(self) -> int: ...
+
+class TestLoop(abc.ABC):
+    for _index in range(2):
+        pass
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestTry(abc.ABC):
+    try:
+        import os as _os
+    except ImportError:
+        pass
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestVersioned(abc.ABC):
+    if sys.version_info >= (3, 12):
+        def helper(self) -> int:
+            return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestConditional(abc.ABC):
+    if "FAST" in os.environ:
+        def helper(self) -> int:
+            return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestNeverRuns(abc.ABC):
+    while False:
+        value = 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestNeverRunsInherited(Contract):
+    while False:
+        make = 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+class TestMaybeImplemented(Contract):
+    if "FAST" in os.environ:
+        def make(self) -> int:
+            return 1
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
+Writing `__abstractmethods__` after the class is made leaves it unknown:
+
+`test_rewritten.py`:
+
+```py
+import abc
+
+class TestRewritten(abc.ABC):
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+
+TestRewritten.__abstractmethods__ = frozenset({"make"})
+```
+
+basedpython's `abstract class` gives the class no `ABCMeta`, so pytest collects a test class written
+so. An `abstract def` reads through to a member a later class of the MRO implements:
+
+`test_basedpython.by`:
+
+```by
+import abc
+
+abstract class TestPlain:
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+abstract class Contract(abc.ABC):
+    abstract def make(self) -> int
+
+class Implementation:
+    def make(self) -> int:
+        return 1
+
+class TestForwarded(Contract, Implementation):
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestUnimplemented(Contract):
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number
+```
+
+## A class that declares a fixture holds tests where it is written
+
+A class whose MRO declares a fixture is test code, whether or not pytest collects the class itself,
+as `Base` here, whose name is not one pytest collects. Its methods pytest would collect by their
+names are tests where they are written, and see the fixtures there:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_declared.py`:
+
+```py
+import pytest
+
+class Base:
+    @pytest.fixture
+    def db(self) -> str:
+        return "db"
+
+    def test_shared(self, db) -> None:
+        reveal_type(db)  # revealed: str
+
+    def helper(self, db) -> None:
+        reveal_type(db)  # revealed: db@helper
+
+class Derived(Base):
+    def test_derived(self, db) -> None:
+        reveal_type(db)  # revealed: str
+
+class Plain:
+    def test_plain(self, db) -> None:
+        reveal_type(db)  # revealed: db@test_plain
+```
+
+The class may be generic, as a base shared by test classes of different types often is:
+
+`test_declared_generic.by`:
+
+```by
+import pytest
+
+class Database: ...
+
+class Base[M]:
+    @pytest.fixture
+    def db(self) -> Database:
+        return Database()
+
+    def test_shared(self, db):
+        reveal_type(db)  # revealed: Database
 ```
 
 ## A node pytest only may collect a test under never fails it
@@ -5548,6 +6274,34 @@ pytest.importorskip("missing_module")
 ```py
 def test_under(missing) -> None:  # no diagnostic
     ...
+```
+
+A call that never returns ends the module's import, so pytest collects none of its tests. A test
+written before one is typed as a test all the same: whether a call returns is read off the function
+it calls, and that is not asked where the test is written:
+
+`stopping/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+```
+
+`stopping/test_typed_before.py`:
+
+```py
+from typing import NoReturn
+
+def stop() -> NoReturn:
+    raise SystemExit
+
+def test_before(number, missing) -> None:  # no diagnostic
+    reveal_type(number)  # revealed: int
+
+stop()
 ```
 
 ### `pytest.skip` as a function

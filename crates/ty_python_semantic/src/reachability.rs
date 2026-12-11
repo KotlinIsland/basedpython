@@ -3370,6 +3370,77 @@ impl<'db> PredicateReading<'db> for StatementReading<'_, 'db> {
     }
 }
 
+/// basedpython: walks `constraints` from `id` as the checker does, except that every
+/// statement-level call is taken to return
+///
+/// whether code after a call is reached then never asks what the call does, which may infer the
+/// body of the function it calls: a question asked from that body is answered without it
+pub(crate) fn evaluate_assuming_calls_return<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    constraints: &ReachabilityConstraints,
+    predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+    id: ScopedReachabilityConstraintId,
+) -> Truthiness {
+    let mut reading = CallsReturnReading {
+        db,
+        env,
+        continuations: FxHashMap::default(),
+    };
+    reading.walk(constraints, predicates, id)
+}
+
+/// the reading of a diagram that takes every statement-level call to return (see
+/// [`evaluate_assuming_calls_return`])
+struct CallsReturnReading<'a, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    continuations: FxHashMap<(ScopeId<'db>, ScopedReachabilityConstraintId), Truthiness>,
+}
+
+impl<'db> CallsReturnReading<'_, 'db> {
+    fn walk(
+        &mut self,
+        constraints: &ReachabilityConstraints,
+        predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+        id: ScopedReachabilityConstraintId,
+    ) -> Truthiness {
+        let db = self.db;
+        walk_decision_diagram(constraints, id, |atom| {
+            analyze_predicate(db, self, &predicates[atom])
+        })
+    }
+}
+
+impl<'db> PredicateReading<'db> for CallsReturnReading<'_, 'db> {
+    fn types(&self) -> Option<&ProgramEnvironment<'db>> {
+        Some(self.env)
+    }
+
+    fn statement_call(&mut self, _call: CallableAndCallExpr<'db>) -> Truthiness {
+        Truthiness::AlwaysTrue
+    }
+
+    fn continuation(
+        &mut self,
+        scope: ScopeId<'db>,
+        continuation: ScopedReachabilityConstraintId,
+    ) -> Truthiness {
+        if let Some(reachability) = self.continuations.get(&(scope, continuation)) {
+            return *reachability;
+        }
+        let use_def = use_def_map(self.db, scope);
+        let reachability = self.walk(
+            use_def.reachability_constraints(),
+            use_def.predicates(),
+            continuation,
+        );
+        self.continuations
+            .insert((scope, continuation), reachability);
+        reachability
+    }
+}
+
 pub(crate) trait DeclarationsIteratorExtension<'db> {
     /// Returns whether every reachable declaration is an annotated assignment.
     ///

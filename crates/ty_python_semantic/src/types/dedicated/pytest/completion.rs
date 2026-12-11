@@ -28,6 +28,7 @@ use ty_python_core::definition::Definition;
 use ty_python_core::{ProgramFile, global_scope, semantic_index};
 
 use super::arguments::{ParameterSlot, fills_parameter};
+use super::collected_role;
 use super::fixtures::{FixtureSearchScope, enclosing_classes, exposed_names};
 use super::literal_requests::{
     FixtureString, FunctionCollector, LookupKey, StringRequester, fixture_strings,
@@ -39,7 +40,7 @@ use super::{
     parametrized_names, passed_type, resolution_of, searched_conftests, values,
 };
 use crate::place::{Place, known_module_symbol};
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::infer::{infer_definition_types, original_class_type};
 use crate::types::{FunctionType, ProgramEnvironment, Type, UnionType};
 use crate::{Db, FxIndexMap, FxIndexSet};
@@ -74,7 +75,7 @@ pub fn fixture_parameter_completions<'db>(
     }
     let mut completions = function_completions(db, function, |name| wanted(name.as_str()));
     // a name a `parametrize` mark of a test passes it directly is one of its parameters
-    if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest) {
+    if collected_role(db, function) == Some(FunctionFrameworkRole::PytestTest) {
         let env = ProgramEnvironment::from_file(function.program_file(db));
         let definition = function.definition(db);
         for name in values::direct_names(db, definition) {
@@ -252,8 +253,7 @@ fn indirect_completions<'db>(
                 _ => continue,
             };
             let function_type = infer_definition_types(db, definition).function_type(definition)?;
-            if function_framework_role(db, function_type) != Some(FunctionFrameworkRole::PytestTest)
-            {
+            if collected_role(db, function_type) != Some(FunctionFrameworkRole::PytestTest) {
                 return None;
             }
             // pytest fails a name another `parametrize` mark of the test passes too
@@ -347,7 +347,7 @@ fn function_names<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> FxIndexS
     let mut scopes = FxIndexSet::default();
     let classes: Vec<Definition<'db>> = enclosing_classes(db, definition).collect();
     node_scopes(db, function.program_file(db), &classes, &mut scopes);
-    match function_framework_role(db, function) {
+    match collected_role(db, function) {
         Some(FunctionFrameworkRole::PytestTest) => {
             for (node, _) in test_nodes(db, definition) {
                 node_scopes(db, node.module, &node.classes, &mut scopes);

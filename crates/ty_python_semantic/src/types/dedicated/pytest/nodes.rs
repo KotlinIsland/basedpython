@@ -58,9 +58,9 @@ use super::applied::{AppliedMarks, decorator_applied, pytestmark_applied, scope_
 use super::arguments::decorators_may_mark;
 use super::closure::{ANYIO_BACKEND, MarkUses, mark_usefixtures, pytestmark_usefixtures};
 use super::collection::{
-    CollectionConventions, PytestTestKind, TestFlag, assigned_test_flag, class_collection_kind,
-    collection_conventions, defined_test_flag, fnmatch, is_excluded_test_function,
-    is_pytest_test_file, merged_conventions,
+    CollectionConventions, CollectionReading, PytestTestKind, TestFlag, assigned_test_flag,
+    class_collection_kind, collection_conventions, defined_test_flag, fnmatch,
+    is_excluded_test_function, is_pytest_test_file, merged_conventions,
 };
 use super::config::{
     ConfiguredControls, LeftOut, PluginArgument, PluginControls, Positional, PytestConfiguration,
@@ -372,7 +372,8 @@ impl<'db> Collector<'db> {
                     // that encloses it, and recurses until it fails with a `RecursionError`, so the
                     // walk is not taken again
                     if !classes.contains(&class)
-                        && class_collection_kind(db, class, name) == Some(PytestTestKind::Pytest)
+                        && class_collection_kind(db, class, name, CollectionReading::Check)
+                            == Some(PytestTestKind::Pytest)
                     {
                         self.collect_class(class, binding, enclosing, certain);
                     }
@@ -385,7 +386,7 @@ impl<'db> Collector<'db> {
                     }
                     if !classes.contains(&class)
                         && is_class_name
-                        && class_collection_kind(db, class, name)
+                        && class_collection_kind(db, class, name, CollectionReading::Check)
                             != Some(PytestTestKind::StdlibUnittest)
                     {
                         let enclosing = Enclosing {
@@ -4449,11 +4450,13 @@ fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Defini
                             }
                             continue;
                         }
-                        Collected::Class(class) => (class_collection_kind(db, class, name)
-                            == Some(PytestTestKind::Pytest))
-                        .then_some(class),
+                        Collected::Class(class) => {
+                            (class_collection_kind(db, class, name, CollectionReading::Check)
+                                == Some(PytestTestKind::Pytest))
+                            .then_some(class)
+                        }
                         Collected::Subclass(class) => (is_class_name
-                            && class_collection_kind(db, class, name)
+                            && class_collection_kind(db, class, name, CollectionReading::Check)
                                 != Some(PytestTestKind::StdlibUnittest))
                         .then_some(class),
                     };

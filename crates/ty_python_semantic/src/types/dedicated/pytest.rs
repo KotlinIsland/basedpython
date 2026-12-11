@@ -259,7 +259,7 @@ pub(in crate::types) fn direct_fixture_call<'db>(
     let module = parsed_module(db, file.python_file(db)).load(db);
     let definition = semantic_index(db, file).expect_single_definition(db, function.node(&module));
     let function = infer_definition_types(db, definition).function_type(definition)?;
-    if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest)
+    if !collected_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest)
         || !fixture_values::evaluated_whenever_run(db, function, scope, call)
     {
         return None;
@@ -470,7 +470,7 @@ fn fixture_lookup<'db>(
     let env = &ProgramEnvironment::from_file(function.program_file(db));
     let name = &name;
     let definition = function.definition(db);
-    let role = function_framework_role(db, function);
+    let role = collected_role(db, function);
     let lookups: Vec<NodeLookup<'db>> = match role {
         Some(FunctionFrameworkRole::PytestTest) => {
             return test_resolution(db, env, function, name, nodes::test_nodes(db, definition))
@@ -985,10 +985,94 @@ fn may_be_supplied_otherwise<'db>(
             })
         })
         || match requester {
-            Requester::Function(function) => has_unreadable_parametrize(db, env, *function),
+            Requester::Function(function) => {
+                has_unreadable_parametrize(db, env, *function)
+                    || inherited_class_patch_may_supply(db, env, classes, *function, name)
+            }
             Requester::Fixture(direct) => direct.may_pass(name),
         }
         || marks_may_supply(db, module, classes, name)
+}
+
+/// whether a `mock.patch` of a class deriving from the one that defines `function` may pass the
+/// test collected under `classes`, innermost first, the argument of its parameter `name`
+///
+/// a class-level patch patches each `test*` attribute `dir()` finds on the class, so the methods it
+/// inherits too, which take its mocks ahead of pytest's arguments, and pytest leaves as many names
+/// out of the ones it asks the fixtures for (`getfuncargnames`). those of the class that defines
+/// the method are counted where its signature is read (see [`arguments::fixture_argument_names`]),
+/// and a base's patches never reach it, but a subclass's may, and then any of its names may be
+/// left out
+///
+/// ```py
+/// class Base:
+///     def test_it(self, mocked): ...    # `mocked` is the mock under `TestPatched`
+///
+/// @mock.patch("os.getcwd")
+/// class TestPatched(Base): ...
+/// ```
+fn inherited_class_patch_may_supply<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    classes: &[Definition<'db>],
+    function: FunctionType<'db>,
+    name: &Name,
+) -> bool {
+    let Some(collecting) = classes.first() else {
+        return false;
+    };
+    let definition = function.definition(db);
+    let index = semantic_index(db, definition.program_file(db));
+    let defining = index
+        .scope(definition.file_scope(db))
+        .node()
+        .as_class()
+        .map(|class| index.expect_single_definition(db, class));
+    let module = parsed_module(db, function.python_file(db)).load(db);
+    let parameters = &function.node(db, function.file(db), &module).parameters;
+    // the mocks are passed by position
+    if !parameters
+        .posonlyargs
+        .iter()
+        .chain(&parameters.args)
+        .any(|parameter| parameter.parameter.name.id == *name)
+    {
+        return false;
+    }
+    let Some(class) = original_class_type(db, *collecting) else {
+        return true;
+    };
+    for base in class.iter_mro(db) {
+        let base = match base {
+            ClassBase::Class(base) => match base.static_class_literal(db) {
+                Some(base) => base.definition(db),
+                None => return true,
+            },
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return true,
+        };
+        if Some(base) == defining {
+            return false;
+        }
+        let DefinitionKind::Class(class_ref) = base.kind(db) else {
+            continue;
+        };
+        let parsed = parsed_module(db, base.python_file(db)).load(db);
+        if class_ref
+            .node(&parsed)
+            .decorator_list
+            .iter()
+            .any(|decorator| {
+                !matches!(
+                    arguments::class_mock_patch(db, env, base, decorator),
+                    arguments::MockPatch::NotAPatch | arguments::MockPatch::Passes(0)
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// where a fixture is declared, which decides what its type is read from
@@ -1168,6 +1252,9 @@ fn marked_names<'db>(
         let parsed = parsed_module(db, class.python_file(db)).load(db);
         let class_node = class_ref.node(&parsed);
         for decorator in &class_node.decorator_list {
+            if class_decorator_supplies_nothing(db, env, class, decorator) {
+                continue;
+            }
             if !is_mark(db, env, class, decorator)
                 || is_unreadable_parametrize(db, env, class, decorator)
             {
@@ -1181,6 +1268,40 @@ fn marked_names<'db>(
         names.extend(pytestmark_direct_names(db, env, body)?);
     }
     Some(names.into_boxed_slice())
+}
+
+/// whether `decorator` of the class `class` certainly passes the tests of the class no argument:
+///
+/// - `typing.final`, which sets `__final__` on the class and gives it back
+/// - a modifier of a `.by` class, `final class` or `data class`, which wraps none of its methods
+/// - a `unittest.mock` patch, whose mocks the signature pytest reads leaves out (see
+///   [`arguments::fixture_argument_names`])
+///
+/// any other decorator may do anything to the methods: a declared return of its argument's type
+/// says nothing about it, as `def with_cases(cls: T) -> T` may apply a `parametrize` mark to each
+fn class_decorator_supplies_nothing<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> bool {
+    let file = class.program_file(db).file(db);
+    if let ast::Expr::Name(name) = &decorator.expression
+        && name.ctx == ast::ExprContext::Invalid
+        && file.source_type(db).is_basedpython()
+    {
+        return true;
+    }
+    if let Type::FunctionLiteral(function) =
+        definition_expression_type(db, class, &decorator.expression)
+        && function.is_known(db, KnownFunction::Final)
+    {
+        return true;
+    }
+    !matches!(
+        arguments::class_mock_patch(db, env, class, decorator),
+        arguments::MockPatch::NotAPatch
+    )
 }
 
 /// whether `decorator` of the function or class `definition` defines is certainly a pytest mark,
@@ -2674,7 +2795,7 @@ fn parametrized_parameter_values<'db>(
     function: FunctionType<'db>,
     name: &Name,
 ) -> Option<&'db values::DirectValues<'db>> {
-    if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
+    if collected_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
         || !requested_fixture_names(db, function).contains(name)
     {
         return None;
@@ -2730,6 +2851,7 @@ fn request_owner<'db>(
     file: ProgramFile<'db>,
     receiver: &ast::ExprName,
     receiver_type: Type<'db>,
+    roles: RoleReading,
 ) -> Option<FunctionType<'db>> {
     if receiver.id != "request" {
         return None;
@@ -2755,7 +2877,9 @@ fn request_owner<'db>(
     let definition = semantic_index(db, parameter.program_file(db))
         .expect_single_definition(db, function.node(&module));
     let function = infer_definition_types(db, definition).function_type(definition)?;
-    (function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest)
+    (roles
+        .role(db, function)
+        .is_some_and(FunctionFrameworkRole::is_pytest)
         && matches!(
             lookup_fixture(db, function, &receiver.id),
             FixtureLookup::Request
@@ -2773,7 +2897,7 @@ pub(in crate::types) fn request_param_type<'db>(
     receiver: &ast::ExprName,
     receiver_type: Type<'db>,
 ) -> Option<Type<'db>> {
-    let function = request_owner(db, env, file, receiver, receiver_type)?;
+    let function = request_owner(db, env, file, receiver, receiver_type, RoleReading::Home)?;
     if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
         return None;
     }
@@ -2799,7 +2923,14 @@ pub(in crate::types) fn missing_request_param<'db>(
     receiver_type: Type<'db>,
 ) -> Option<FunctionType<'db>> {
     let file = scope.program_file(db);
-    let function = request_owner(db, env, file, receiver, receiver_type)?;
+    let function = request_owner(
+        db,
+        env,
+        file,
+        receiver,
+        receiver_type,
+        RoleReading::Collected,
+    )?;
     if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestFixture)
         && !values::request_params(db, function.definition(db))?.is_never_passed()
     {
@@ -2930,22 +3061,71 @@ fn is_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
     collection::collection_conventions(db, file).collects_file(db, file)
 }
 
-/// `true` if `function` is a test pytest collects and fills from the fixtures: a `test*`-named
-/// function at module level or in a collected test class of a collected test file, which is not a
-/// method of a `unittest.TestCase`
+/// `true` if `function` is a test at its home, which pytest fills from the fixtures: a
+/// `test*`-named function at module level or in a test class of a test file pytest collects there,
+/// which is not a method of a `unittest.TestCase`, or a method of a class that declares a fixture
+/// (see [`collection::declared_fixture_test`])
+///
+/// a method pytest collects only through a class deriving from its own is not a test at home: the
+/// classes that do are anywhere in the project, and what a body is typed with is read off where it
+/// is written (see [`collected_role`] for the check pass's reading)
 pub(in crate::types) fn is_test_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    is_test_definition(db, function.definition(db))
+    let definition = function.definition(db);
+    collection::home_pytest_test(db, definition)
+        .is_some_and(|test| test.kind() == collection::PytestTestKind::Pytest)
+        || collection::declared_fixture_test(db, definition)
 }
 
 /// `true` if the `def` `definition` declares a test pytest collects and fills from the fixtures,
-/// in the class it is defined in or through a class deriving from it (see [`is_test_function`])
-fn is_test_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+/// in the class it is defined in or through a class deriving from it, as the check pass reads
+/// collection
+fn is_collected_test_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     match collection::pytest_test_for_binding(db, definition) {
         Some(test) => test.kind() == collection::PytestTestKind::Pytest,
         None => nodes::collected_through_subclass(db, definition),
+    }
+}
+
+/// the role pytest gives `function` as the check pass and the editor read it: its role at home,
+/// or a test where pytest collects it elsewhere, through a class deriving from its own
+///
+/// the readers shared by inference and the check pass ask this, which is only ever the role at
+/// home for a function inference asks about: inference asks pytest only about a function its
+/// role at home ([`function_framework_role`]) says pytest manages, and this reads the project
+/// only for one it does not
+pub(in crate::types) fn collected_role<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<FunctionFrameworkRole> {
+    function_framework_role(db, function).or_else(|| {
+        is_collected_test_definition(db, function.definition(db))
+            .then_some(FunctionFrameworkRole::PytestTest)
+    })
+}
+
+/// which role a reader shared by inference, the check pass and the editor asks a function for,
+/// where it decides which functions it reads at all
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::types) enum RoleReading {
+    /// inference's: the role at home ([`function_framework_role`])
+    Home,
+    /// the check pass's and the editor's ([`collected_role`])
+    Collected,
+}
+
+impl RoleReading {
+    pub(in crate::types) fn role<'db>(
+        self,
+        db: &'db dyn Db,
+        function: FunctionType<'db>,
+    ) -> Option<FunctionFrameworkRole> {
+        match self {
+            Self::Home => function_framework_role(db, function),
+            Self::Collected => collected_role(db, function),
+        }
     }
 }
 
@@ -2954,6 +3134,7 @@ use ty_python_core::use_def_map;
 use crate::place::definitions::DefinitionResolution;
 use crate::types::may_exist_at_runtime;
 
+mod abstractness;
 mod applied;
 mod arguments;
 mod cases;
@@ -3490,7 +3671,7 @@ pub(in crate::types) fn test_marks_may_be_unread<'db>(
     function: FunctionType<'db>,
 ) -> bool {
     let test = function.definition(db);
-    function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest)
+    collected_role(db, function) == Some(FunctionFrameworkRole::PytestTest)
         && nodes::test_nodes(db, test)
             .iter()
             .any(|(node, _)| marks_may_be_unread(db, node, test))
@@ -3563,7 +3744,7 @@ pub fn is_autouse_fixture<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
 /// it is defined in, and a class it collects tests under
 pub fn is_collected_by_pytest<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     match definition.kind(db) {
-        DefinitionKind::Function(_) => is_test_definition(db, definition),
+        DefinitionKind::Function(_) => is_collected_test_definition(db, definition),
         DefinitionKind::Class(_) => nodes::collects_class(db, definition),
         _ => false,
     }
@@ -3574,6 +3755,18 @@ fn is_available_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
     let resolution = DefinitionResolution::from_bindings(
         db,
         use_def_map(db, definition.scope(db)).end_of_scope_bindings(definition.place(db)),
+    );
+    resolution.definitions().contains(&definition) && may_exist_at_runtime(db, definition)
+}
+
+/// [`is_available_definition`], with every call before `definition` taken to return: whether a
+/// call ends its scope is never asked, which would infer the body of the function it calls
+fn is_available_at_home<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let scope = definition.scope(db);
+    let resolution = DefinitionResolution::from_bindings_assuming_calls_return(
+        db,
+        &ProgramEnvironment::from_scope(scope),
+        use_def_map(db, scope).end_of_scope_bindings(definition.place(db)),
     );
     resolution.definitions().contains(&definition) && may_exist_at_runtime(db, definition)
 }

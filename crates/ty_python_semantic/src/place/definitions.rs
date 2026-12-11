@@ -5,12 +5,12 @@ use ty_python_core::{
     BindingWithConstraintsIterator, ProgramFile, global_scope, place_table, use_def_map,
 };
 
-use crate::Db;
 use crate::place::{Place, loop_header_reachability};
 use crate::place_load::{
     ImplicitPlaceLoad, PlaceLoadResolver, PlaceLoadSourceKind, ResolvedPlaceLoadSource,
 };
-use crate::reachability::ReachabilityConstraintsExtension;
+use crate::reachability::{ReachabilityConstraintsExtension, evaluate_assuming_calls_return};
+use crate::{Db, ProgramEnvironment};
 
 /// Returns the definitions that may supply a module global at the end of its scope.
 pub(crate) fn definitions_for_module_global<'db>(
@@ -61,6 +61,32 @@ impl<'db> DefinitionResolution<'db> {
     ) -> Self {
         let mut resolution = Self::new();
         resolution.add_bindings(db, bindings);
+
+        resolution
+    }
+
+    /// basedpython: [`Self::from_bindings`], with every statement-level call taken to return (see
+    /// [`evaluate_assuming_calls_return`])
+    pub(crate) fn from_bindings_assuming_calls_return(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        mut bindings: BindingWithConstraintsIterator<'db, 'db>,
+    ) -> Self {
+        let mut resolution = Self::new();
+        while let Some(binding) = bindings.next() {
+            if let DefinitionState::Defined(definition) = binding.binding
+                && !evaluate_assuming_calls_return(
+                    db,
+                    env,
+                    bindings.reachability_constraints(),
+                    bindings.predicates(),
+                    binding.reachability_constraint,
+                )
+                .is_always_false()
+            {
+                resolution.push_definition(db, definition);
+            }
+        }
 
         resolution
     }

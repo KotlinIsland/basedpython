@@ -35,15 +35,16 @@ use super::fixture_values::{Reading, named_value};
 use super::fixtures::FixtureExposure;
 use super::marks::MarkArguments;
 use super::nodes::{CollectionNode, collected_test_modules, module_collection, test_nodes};
-use super::renaming::{ParameterRequest, parameter_function, parameter_request};
+use super::renaming::{ParameterRequest, parameter_function, read_parameter_request};
 use super::{
     FixtureLookup, Indirect, NodeLookup, Requester, callable_definition, decorator_expression_type,
     has_unreadable_parametrize, is_mark_decorator, lookup_at_node, lookup_fixture,
     marks_may_be_unread, may_be_mark_decorator, may_be_mark_generator, may_be_xfailed,
     parametrize_argnames, parametrized_names, pytestmark_elements, test_resolution,
 };
+use super::{RoleReading, collected_role};
 use crate::place::{Place, known_module_symbol};
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::definition_resolution::visible_definitions_for_name;
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, original_class_type,
@@ -244,7 +245,7 @@ pub(super) fn unknown_fixture_strings<'db>(
         let mut missing: Option<Option<CollectionNode<'db>>> = None;
         for (function, marked) in tests {
             let definition = function.definition(db);
-            if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
+            if collected_role(db, function) != Some(FunctionFrameworkRole::PytestTest)
                 || parametrized_names(db, function).may_pass(&string.name)
                 || marked.iter().any(|node| {
                     marks_may_be_unread(db, node, definition)
@@ -874,7 +875,14 @@ fn named_requests<'a, 'db>(
         let type_of = |expression: &ast::Expr| inference.try_expression_type(expression);
 
         if let Some(getfixturevalue) = getfixturevalue
-            && let Some(called) = getfixturevalue_call(db, scope, call, callee, getfixturevalue)
+            && let Some(called) = getfixturevalue_call(
+                db,
+                scope,
+                call,
+                callee,
+                getfixturevalue,
+                RoleReading::Collected,
+            )
         {
             requests.push(NamedRequest {
                 range: called.argument.map_or(call.range(), Ranged::range),
@@ -1018,6 +1026,7 @@ fn request_owner<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
     receiver: &ast::Expr,
+    roles: RoleReading,
 ) -> Option<FunctionType<'db>> {
     let ast::Expr::Name(name) = receiver else {
         return None;
@@ -1026,8 +1035,8 @@ fn request_owner<'db>(
     let (Some(parameter), 1) = (definitions.first(), definitions.len()) else {
         return None;
     };
-    match parameter_request(db, *parameter)? {
-        ParameterRequest::Request => parameter_function(db, *parameter),
+    match read_parameter_request(db, *parameter, roles)? {
+        ParameterRequest::Request => parameter_function(db, *parameter, roles),
         ParameterRequest::Fixture(_)
         | ParameterRequest::Fixtures
         | ParameterRequest::Missing
@@ -1045,13 +1054,15 @@ pub(super) struct GetfixturevalueCall<'a, 'db> {
 }
 
 /// what `call`, made in `scope` on a callee of type `callee`, asks of `getfixturevalue`, the
-/// definition of `FixtureRequest.getfixturevalue`, when it may call it
+/// definition of `FixtureRequest.getfixturevalue`, when it may call it. the role of the test or
+/// the fixture it is called in is read as `roles` reads it
 pub(super) fn getfixturevalue_call<'a, 'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
     call: &'a ast::ExprCall,
     callee: Type<'db>,
     getfixturevalue: Definition<'db>,
+    roles: RoleReading,
 ) -> Option<GetfixturevalueCall<'a, 'db>> {
     let bound = called_getfixturevalue(db, callee, getfixturevalue)?;
     // `getfixturevalue(self, argname)`, called on a request or with one
@@ -1069,7 +1080,7 @@ pub(super) fn getfixturevalue_call<'a, 'db>(
     };
     Some(GetfixturevalueCall {
         argument,
-        requester: receiver.and_then(|receiver| request_owner(db, scope, receiver)),
+        requester: receiver.and_then(|receiver| request_owner(db, scope, receiver, roles)),
     })
 }
 

@@ -19,14 +19,17 @@ use ty_python_core::semantic_index;
 
 use ty_module_resolver::KnownModule;
 
+use super::collected_role;
 use super::fixtures::is_known_class_instance;
 use super::is_pytest_fixture;
 use crate::Db;
 use crate::place::known_module_symbol;
 use crate::types::call::CallArguments;
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::infer::{FunctionDecoratorInference, function_known_decorators};
-use crate::types::{FunctionType, KnownClass, ProgramEnvironment, Type};
+use crate::types::{
+    FunctionType, KnownClass, ProgramEnvironment, Type, definition_expression_type,
+};
 
 /// the names pytest certainly asks the fixtures for when it calls `function`, a test or a
 /// fixture, in the order of its parameters
@@ -120,7 +123,7 @@ fn signature_reading<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<SignatureReading> {
-    let role = function_framework_role(db, function)?;
+    let role = collected_role(db, function)?;
     let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
@@ -145,7 +148,19 @@ fn signature_reading<'db>(
 
     let (wrapping, receiver) = match role {
         FunctionFrameworkRole::PytestTest => {
-            let wrapping = decorators.wrapping(&node.decorator_list)?;
+            let mut wrapping = decorators.wrapping(&node.decorator_list)?;
+            // a `mock.patch` of the class patches each of its attributes whose name starts with
+            // `patch.TEST_PREFIX`, `"test"`, and passes the method the mocks it makes too
+            if let Some(class) = enclosing_class
+                && node.name.starts_with("test")
+            {
+                let patched = class_patches(db, class)?;
+                if patched > 0 && wrapping.descriptor.is_some() {
+                    // the patch sets a function in place of the `staticmethod` or `classmethod`
+                    return None;
+                }
+                wrapping.patched += patched;
+            }
             // pytest takes the function out of a `staticmethod` or `classmethod` it finds in the
             // class's `__dict__`, and hands `getfuncargnames` the class of a method unless what it
             // found there was a `staticmethod`
@@ -200,6 +215,39 @@ fn signature_reading<'db>(
     Some(SignatureReading {
         receiver,
         patched: wrapping.patched,
+    })
+}
+
+/// how many mocks the `mock.patch` decorators of the class `class` pass a method they patch, or
+/// `None` when one of them passes a number that cannot be read. a decorator that is no patch is
+/// read where the names a test's marks pass are (see [`super::marks_may_supply`])
+fn class_patches<'db>(db: &'db dyn Db, class: Definition<'db>) -> Option<usize> {
+    let DefinitionKind::Class(class_ref) = class.kind(db) else {
+        return Some(0);
+    };
+    let module = parsed_module(db, class.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_file(class.program_file(db));
+    let mut patched = 0;
+    for decorator in &class_ref.node(&module).decorator_list {
+        match class_mock_patch(db, &env, class, decorator) {
+            MockPatch::Passes(supplied) => patched += supplied,
+            MockPatch::Unread => return None,
+            MockPatch::NotAPatch => {}
+        }
+    }
+    Some(patched)
+}
+
+/// what `decorator` of the class `class` passes the methods it patches, as a `unittest.mock`
+/// patch (see [`mock_patch`])
+pub(super) fn class_mock_patch<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> MockPatch {
+    mock_patch(db, env, class, decorator, &|expression| {
+        Some(definition_expression_type(db, class, expression))
     })
 }
 
@@ -376,7 +424,7 @@ struct Wrapping {
 }
 
 /// what a decorator passes the function it wraps, as a `unittest.mock` patch
-enum MockPatch {
+pub(super) enum MockPatch {
     NotAPatch,
     /// this many mocks, ahead of pytest's arguments
     Passes(usize),
@@ -457,71 +505,14 @@ impl<'db> Decorators<'_, 'db> {
         Some(unbound)
     }
 
-    /// how many mocks `decorator`, a `unittest.mock` patch, passes the function it wraps ahead of
-    /// pytest's arguments
-    ///
-    /// a patch passes one when its `new` is the `mock.DEFAULT` sentinel, as it is when left out,
-    /// and pytest counts those it passes so (`num_mock_patch_args`). `patch.multiple` passes what
-    /// it makes by keyword and `patch.dict` passes nothing; both wrap the function all the same
     fn mock_patch(&self, decorator: &ast::Decorator) -> MockPatch {
-        let ast::Expr::Call(call) = &decorator.expression else {
-            return MockPatch::NotAPatch;
-        };
-        let definition = self.definition;
-        let is_patcher = |expression: &ast::Expr| {
-            is_known_class_instance(
-                self.db,
-                definition,
-                self.types.expression_type(expression),
-                "_patcher",
-                &[KnownModule::UnittestMock],
-            )
-        };
-        let new_position = if is_patcher(&call.func) {
-            1
-        } else if let ast::Expr::Attribute(method) = call.func.as_ref()
-            && is_patcher(&method.value)
-        {
-            match method.attr.as_str() {
-                "object" => 2,
-                "multiple" | "dict" => return MockPatch::Passes(0),
-                _ => return MockPatch::NotAPatch,
-            }
-        } else {
-            return MockPatch::NotAPatch;
-        };
-
-        if call.arguments.args.iter().any(ast::Expr::is_starred_expr)
-            || call
-                .arguments
-                .keywords
-                .iter()
-                .any(|keyword| keyword.arg.is_none())
-        {
-            return MockPatch::Unread;
-        }
-        let Some(new) = call.arguments.find_argument_value("new", new_position) else {
-            return MockPatch::Passes(1);
-        };
-        // the stubs leave `DEFAULT` dynamic, so only a `new` that cannot be the sentinel is known
-        // not to be it
-        let sentinel = known_module_symbol(
+        mock_patch(
             self.db,
             self.env,
-            KnownModule::UnittestMock,
-            "_SentinelObject",
+            self.definition,
+            decorator,
+            &|expression| self.types.expression_type(expression),
         )
-        .place
-        .ignore_possibly_undefined()
-        .and_then(|sentinel| sentinel.to_instance_approximation(self.db, self.env));
-        let is_not_sentinel = sentinel
-            .zip(self.types.expression_type(new))
-            .is_some_and(|(sentinel, new)| new.is_disjoint_from(self.db, self.env, sentinel));
-        if is_not_sentinel {
-            MockPatch::Passes(0)
-        } else {
-            MockPatch::Unread
-        }
     }
 
     /// whether `decorator`, applied to the `def`, gives back that very function: its type says the
@@ -551,6 +542,73 @@ impl<'db> Decorators<'_, 'db> {
     /// holds
     fn is_mark(&self, decorator: &ast::Decorator) -> bool {
         super::is_mark(self.db, self.env, self.definition, decorator)
+    }
+}
+
+/// how many mocks `decorator`, a `unittest.mock` patch, passes the function it wraps ahead of
+/// pytest's arguments
+///
+/// a patch passes one when its `new` is the `mock.DEFAULT` sentinel, as it is when left out,
+/// and pytest counts those it passes so (`num_mock_patch_args`). `patch.multiple` passes what
+/// it makes by keyword and `patch.dict` passes nothing; both wrap the function all the same
+fn mock_patch<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    decorator: &ast::Decorator,
+    type_of: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> MockPatch {
+    let ast::Expr::Call(call) = &decorator.expression else {
+        return MockPatch::NotAPatch;
+    };
+    let is_patcher = |expression: &ast::Expr| {
+        is_known_class_instance(
+            db,
+            definition,
+            type_of(expression),
+            "_patcher",
+            &[KnownModule::UnittestMock],
+        )
+    };
+    let new_position = if is_patcher(&call.func) {
+        1
+    } else if let ast::Expr::Attribute(method) = call.func.as_ref()
+        && is_patcher(&method.value)
+    {
+        match method.attr.as_str() {
+            "object" => 2,
+            "multiple" | "dict" => return MockPatch::Passes(0),
+            _ => return MockPatch::NotAPatch,
+        }
+    } else {
+        return MockPatch::NotAPatch;
+    };
+
+    if call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || call
+            .arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+    {
+        return MockPatch::Unread;
+    }
+    let Some(new) = call.arguments.find_argument_value("new", new_position) else {
+        return MockPatch::Passes(1);
+    };
+    // the stubs leave `DEFAULT` dynamic, so only a `new` that cannot be the sentinel is known
+    // not to be it
+    let sentinel = known_module_symbol(db, env, KnownModule::UnittestMock, "_SentinelObject")
+        .place
+        .ignore_possibly_undefined()
+        .and_then(|sentinel| sentinel.to_instance_approximation(db, env));
+    let is_not_sentinel = sentinel
+        .zip(type_of(new))
+        .is_some_and(|(sentinel, new)| new.is_disjoint_from(db, env, sentinel));
+    if is_not_sentinel {
+        MockPatch::Passes(0)
+    } else {
+        MockPatch::Unread
     }
 }
 

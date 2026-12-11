@@ -19,6 +19,7 @@ use ty_python_core::ProgramFile;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
 use ty_python_core::semantic_index;
 
+use super::collected_role;
 use super::fixture_values::fixture_value_request;
 use super::{
     FixtureResolution, ParametrizedValue, UnknownFixture, direct_fixture_call, is_fixture_request,
@@ -26,7 +27,7 @@ use super::{
     requests_may_be_recursive, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
 use crate::types::context::InferContext;
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::diagnostic::{
     DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM,
     TypeCheckDiagnostics, UNKNOWN_FIXTURE,
@@ -144,7 +145,7 @@ impl<'db, 'a> Checks<'db, 'a> {
         else {
             return;
         };
-        if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
+        if !collected_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
             return;
         }
         let scope = index.node_scope(NodeWithScopeRef::Function(node));
@@ -450,7 +451,7 @@ impl<'db, 'a> Checks<'db, 'a> {
             return;
         };
         let name = function.name(db);
-        if function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestFixture) {
+        if collected_role(db, function) == Some(FunctionFrameworkRole::PytestFixture) {
             let mut diagnostic = builder.into_diagnostic(format_args!(
                 "`request.param` is read, but pytest passes fixture `{name}` no parameter"
             ));

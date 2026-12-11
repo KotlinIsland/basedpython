@@ -41,8 +41,9 @@ use super::{
     marks_may_be_unread, may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names,
     passed_type, resolution_of, values,
 };
+use super::{RoleReading, collected_role};
 use crate::Db;
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::infer::infer_definition_types;
 use crate::types::{FunctionType, ProgramEnvironment, Type};
 
@@ -96,7 +97,12 @@ fn getfixturevalue_request<'db>(
         return None;
     }
     let getfixturevalue = literal_requests::getfixturevalue_definition(db, env)?;
-    let called = literal_requests::getfixturevalue_call(db, scope, call, callee, getfixturevalue)?;
+    let roles = match reading {
+        Reading::Type => RoleReading::Home,
+        Reading::TypeAndFailure => RoleReading::Collected,
+    };
+    let called =
+        literal_requests::getfixturevalue_call(db, scope, call, callee, getfixturevalue, roles)?;
     let function = called.requester?;
     let ast::Expr::StringLiteral(literal) = called.argument? else {
         return None;
@@ -182,7 +188,7 @@ pub(super) fn named_value<'db>(
         ty: None,
         failure: None,
     };
-    let is_test = function_framework_role(db, function) == Some(FunctionFrameworkRole::PytestTest);
+    let is_test = collected_role(db, function) == Some(FunctionFrameworkRole::PytestTest);
     if is_test {
         match direct_values(db, function.definition(db), name) {
             Some(values::DirectValues::Read(values)) => {
@@ -426,7 +432,7 @@ impl<'ast> StatementVisitor<'ast> for Returns {
 /// those. a `skipif` mark skips on a condition read at runtime, so any skip mark counts
 fn may_be_expected_to_fail<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
     let definition = function.definition(db);
-    match function_framework_role(db, function) {
+    match collected_role(db, function) {
         Some(FunctionFrameworkRole::PytestTest) => {
             test_nodes(db, definition).iter().any(|(node, _)| {
                 may_be_xfailed(db, node, definition)

@@ -59,8 +59,9 @@ use super::{
     FixtureLookup, fixtures, is_fixture_request, is_test_file, listed_parametrize_names,
     lookup_fixture, lookup_in_scopes, parametrized_names, registered_position, searched_conftests,
 };
+use super::{RoleReading, collected_role};
 use crate::Db;
-use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
+use crate::types::dedicated::role::FunctionFrameworkRole;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
 
 /// why renaming a fixture would change what a request resolves to
@@ -124,13 +125,22 @@ pub fn parameter_request<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
 ) -> Option<ParameterRequest<'db>> {
+    read_parameter_request(db, parameter, RoleReading::Collected)
+}
+
+/// [`parameter_request`], of a test or a fixture whose role is read as `roles` reads it
+pub(super) fn read_parameter_request<'db>(
+    db: &'db dyn Db,
+    parameter: Definition<'db>,
+    roles: RoleReading,
+) -> Option<ParameterRequest<'db>> {
     let name = parameter.place(db).as_symbol().map(|symbol| {
         place_table(db, parameter.scope(db))
             .symbol(symbol)
             .name()
             .clone()
     })?;
-    let function = parameter_function(db, parameter)?;
+    let function = parameter_function(db, parameter, roles)?;
     if fixture_argument_names(db, function).is_none() {
         return Some(ParameterRequest::Undetermined);
     }
@@ -148,10 +158,12 @@ pub fn parameter_request<'db>(
     })
 }
 
-/// the test or the fixture the parameter `parameter` declares is a parameter of
+/// the test or the fixture the parameter `parameter` declares is a parameter of, its role read as
+/// `roles` reads it
 pub(super) fn parameter_function<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
+    roles: RoleReading,
 ) -> Option<FunctionType<'db>> {
     let DefinitionKind::Parameter(_) = parameter.kind(db) else {
         return None;
@@ -160,7 +172,8 @@ pub(super) fn parameter_function<'db>(
     let function = index.scope(parameter.file_scope(db)).node().as_function()?;
     let definition = index.expect_single_definition(db, function);
     let function = infer_definition_types(db, definition).function_type(definition)?;
-    function_framework_role(db, function)
+    roles
+        .role(db, function)
         .is_some_and(FunctionFrameworkRole::is_pytest)
         .then_some(function)
 }
@@ -310,7 +323,7 @@ pub fn fixture_rename_conflict_in_file<'db>(
         else {
             continue;
         };
-        if !function_framework_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
+        if !collected_role(db, function).is_some_and(FunctionFrameworkRole::is_pytest) {
             continue;
         }
         let Some(requested) = fixture_argument_names(db, function) else {

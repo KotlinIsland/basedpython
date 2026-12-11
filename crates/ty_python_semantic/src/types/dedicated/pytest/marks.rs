@@ -20,8 +20,8 @@ use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::place::PlaceExprRef;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::{
-    EnclosingSnapshotResult, ProgramFile, Truthiness, global_scope, place_table, semantic_index,
-    use_def_map,
+    EnclosingSnapshotResult, ProgramFile, Truthiness, UseDefMap, global_scope, place_table,
+    semantic_index, use_def_map,
 };
 
 use super::nodes::runtime_name;
@@ -415,6 +415,90 @@ pub(super) fn value_definitions<'db>(
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let name = import.alias(&module).name.id.clone();
     imported_definitions(db, definition, import.import(&module), &name)
+}
+
+/// the definitions of `name` that `scope`, a module or a class body, may hold once it has run at
+/// runtime, with whether it may hold none. `None` when what it holds is not read
+///
+/// a binding the checker takes never to run but that may run at runtime may be what the scope
+/// holds, wherever it is: it is one more value the name may have. a binding the checker takes to be
+/// what the scope holds that never runs at runtime leaves what the name holds there unread, as it
+/// may be one the checker takes that binding to replace. a loop's header stands for the bindings
+/// that reach the top of the loop from its body, which are what it gives
+pub(super) fn end_of_scope_runtime_definitions<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    name: &Name,
+) -> Option<(Vec<Definition<'db>>, bool)> {
+    let table = place_table(db, scope);
+    let Some(symbol) = table.symbol_id(name) else {
+        return Some((Vec::new(), true));
+    };
+    let use_def = use_def_map(db, scope);
+    let mut definitions = Vec::new();
+    let mut may_be_unbound = false;
+    for binding in use_def.end_of_scope_symbol_bindings(symbol) {
+        match binding.binding {
+            DefinitionState::Defined(definition) => {
+                if let DefinitionKind::LoopHeader(_) = definition.kind(db) {
+                    loop_header_definitions(db, use_def, definition, &mut definitions);
+                    continue;
+                }
+                if !definition_may_run(db, definition) {
+                    return None;
+                }
+                if !definitions.contains(&definition) {
+                    definitions.push(definition);
+                }
+            }
+            DefinitionState::Undefined | DefinitionState::Deleted => may_be_unbound = true,
+        }
+    }
+    let unreachable = unreachable_runtime_definitions(db, scope);
+    let start = unreachable.partition_point(|(bound, _)| bound < name);
+    for (_, definition) in unreachable[start..]
+        .iter()
+        .take_while(|(bound, _)| bound == name)
+    {
+        if !definitions.contains(definition) {
+            definitions.push(*definition);
+        }
+    }
+    Some((definitions, may_be_unbound))
+}
+
+/// add to `definitions` those that may run at runtime among the ones that reach the top of the loop
+/// whose header is `header` from its body. one that never runs leaves the name holding what it held
+/// before, which reaches the end of the loop by the other ways into it
+fn loop_header_definitions<'db>(
+    db: &'db dyn Db,
+    use_def: &UseDefMap<'db>,
+    header: Definition<'db>,
+    definitions: &mut Vec<Definition<'db>>,
+) {
+    let mut pending = vec![header];
+    let mut seen = vec![header];
+    while let Some(header) = pending.pop() {
+        let DefinitionKind::LoopHeader(kind) = header.kind(db) else {
+            continue;
+        };
+        for live in use_def
+            .loop_header(kind.loop_header_id())
+            .bindings_for_place(kind.place())
+        {
+            let Some(definition) = use_def.definition(live.binding()).definition() else {
+                continue;
+            };
+            if let DefinitionKind::LoopHeader(_) = definition.kind(db) {
+                if !seen.contains(&definition) {
+                    seen.push(definition);
+                    pending.push(definition);
+                }
+            } else if definition_may_run(db, definition) && !definitions.contains(&definition) {
+                definitions.push(definition);
+            }
+        }
+    }
 }
 
 /// the definitions of `name` a module binds once it has run that may run at runtime

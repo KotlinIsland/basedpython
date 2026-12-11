@@ -98,6 +98,10 @@ impl FunctionFrameworkRole {
 /// `None` for an ordinary function. a function that is both a fixture and
 /// named like a test classifies as a fixture: the decorator is explicit,
 /// the name convention is incidental
+///
+/// a test is one where it is written (see [`pytest::is_test_function`]), which
+/// is what its body is typed with. the check pass and the editor read pytest's
+/// collection across the project through `pytest::collected_role`
 #[salsa::tracked(
     returns(copy),
     cycle_initial = |_, _, _, _| None,

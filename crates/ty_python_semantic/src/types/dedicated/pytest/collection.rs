@@ -74,7 +74,9 @@
 
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::StmtClassDef;
+use ruff_python_ast::name::Name;
 use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashSet;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{ScopeId, ScopeKind};
 use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use_def_map};
@@ -82,9 +84,11 @@ use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_python_core::Program;
 
+use super::abstractness::{Abstractness, class_abstractness};
 use super::config::{
     ConfiguredOptions, ListOption, PytestConfiguration, project_root, pytest_configurations,
 };
+use super::marks::end_of_scope_runtime_definitions;
 use super::nodes::binds_one_value;
 use crate::Db;
 use crate::place::definitions::DefinitionResolution;
@@ -202,9 +206,12 @@ pub fn pytest_tests_in_file<'db>(
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn unittest_tests_in_file<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[PytestTest<'db>]> {
     tests_in_file(db, file, |binding| {
-        test_for_binding(db, binding, |class| {
-            is_unittest_test_class(db, class).then_some(PytestTestKind::StdlibUnittest)
-        })
+        test_for_binding(
+            db,
+            binding,
+            |class| is_unittest_test_class(db, class).then_some(PytestTestKind::StdlibUnittest),
+            CollectionReading::Check,
+        )
         .filter(|test| test.enclosing_class.is_some())
     })
 }
@@ -325,11 +332,68 @@ pub(crate) fn pytest_test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
 ) -> Option<PytestTest<'db>> {
+    pytest_test_read(db, binding, CollectionReading::Check)
+}
+
+/// [`pytest_test_for_binding`] as a body may ask it (see [`CollectionReading::Home`])
+#[salsa::tracked(returns(as_ref), cycle_initial = |_, _, _, _| None)]
+pub(super) fn home_pytest_test<'db>(
+    db: &'db dyn Db,
+    binding: Definition<'db>,
+) -> Option<PytestTest<'db>> {
+    pytest_test_read(db, binding, CollectionReading::Home)
+}
+
+fn pytest_test_read<'db>(
+    db: &'db dyn Db,
+    binding: Definition<'db>,
+    reading: CollectionReading,
+) -> Option<PytestTest<'db>> {
     if !is_pytest_test_file(db, binding.program_file(db)) {
         return None;
     }
 
-    test_for_binding(db, binding, |class| pytest_test_class_kind(db, class))
+    test_for_binding(
+        db,
+        binding,
+        |class| pytest_test_class_kind(db, class, reading),
+        reading,
+    )
+}
+
+/// how a question about pytest's collection is read
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CollectionReading {
+    /// as a body may ask it, whose types may depend on the answer: whether a definition is bound
+    /// once its scope has run is decided with every call before it taken to return, and a class
+    /// whose abstractness is undetermined is not collected. a call that ends a module fails its
+    /// import, which the check pass reports, and deciding it would infer the body of the function
+    /// it calls
+    Home,
+    /// as the check pass and the editor read it: a call that never returns ends its scope there,
+    /// and a class whose abstractness is undetermined is collected, as the items it may hold are
+    /// verified
+    Check,
+}
+
+impl CollectionReading {
+    /// whether `definition` remains bound in its defining scope and may exist at runtime
+    pub(super) fn is_available(self, db: &dyn Db, definition: Definition<'_>) -> bool {
+        match self {
+            Self::Home => super::is_available_at_home(db, definition),
+            Self::Check => super::is_available_definition(db, definition),
+        }
+    }
+
+    /// whether pytest leaves a class out as abstract, where `inspect.isabstract` says
+    /// `abstractness`
+    const fn leaves_out(self, abstractness: Abstractness) -> bool {
+        match abstractness {
+            Abstractness::Abstract => true,
+            Abstractness::Concrete => false,
+            Abstractness::Undetermined => matches!(self, Self::Home),
+        }
+    }
 }
 
 /// The test `binding` exposes, where `class_kind` says which classes tests are collected under and
@@ -338,6 +402,7 @@ fn test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
     class_kind: impl Fn(Definition<'db>) -> Option<PytestTestKind>,
+    reading: CollectionReading,
 ) -> Option<PytestTest<'db>> {
     let symbol = binding.place(db).as_symbol()?;
     let table = place_table(db, binding.scope(db));
@@ -366,7 +431,7 @@ fn test_for_binding<'db>(
     {
         return None;
     }
-    if !super::is_available_definition(db, binding) {
+    if !reading.is_available(db, binding) {
         return None;
     }
 
@@ -536,25 +601,31 @@ fn enclosing_scope<'db>(
 fn pytest_test_class_kind<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
+    reading: CollectionReading,
 ) -> Option<PytestTestKind> {
     let DefinitionKind::Class(class_ref) = definition.kind(db) else {
         return None;
     };
-    if !super::is_available_definition(db, definition) {
+    if !reading.is_available(db, definition) {
         return None;
     }
 
     match enclosing_scope(db, definition)? {
         EnclosingScope::Module => {}
         EnclosingScope::Class(parent) => {
-            if pytest_test_class_kind(db, parent) != Some(PytestTestKind::Pytest) {
+            if pytest_test_class_kind(db, parent, reading) != Some(PytestTestKind::Pytest) {
                 return None;
             }
         }
     }
 
     let module = parsed_module(db, definition.python_file(db)).load(db);
-    class_collection_kind(db, definition, class_ref.node(&module).name.as_str())
+    class_collection_kind(
+        db,
+        definition,
+        class_ref.node(&module).name.as_str(),
+        reading,
+    )
 }
 
 /// Returns how pytest collects the tests of the class `definition` defines when it finds the class
@@ -562,11 +633,12 @@ fn pytest_test_class_kind<'db>(
 /// `python_classes` says (see [`CollectionConventions`]) that
 /// inherits both constructors from `object`, [`PytestTestKind::StdlibUnittest`] for a
 /// `unittest.TestCase` subclass, and `None` for an abstract class, one with a falsy `__test__` or
-/// one whose type is not known.
+/// one whose type is not known. whether it is abstract is read as `reading` reads it
 pub(super) fn class_collection_kind<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     name: &str,
+    reading: CollectionReading,
 ) -> Option<PytestTestKind> {
     let class = original_class_type(db, definition)?;
     let env = ProgramEnvironment::from_file(definition.program_file(db));
@@ -577,7 +649,7 @@ pub(super) fn class_collection_kind<'db>(
         return None;
     }
 
-    if is_abstract(db, &env, class) {
+    if reading.leaves_out(class_abstractness(db, class)) {
         return None;
     }
 
@@ -596,6 +668,94 @@ pub(super) fn class_collection_kind<'db>(
     has_default_pytest_constructors(db, class).then_some(PytestTestKind::Pytest)
 }
 
+/// whether the `def` `definition` is a test at home because its class declares a fixture, where
+/// pytest does not collect the class itself: a method pytest would collect by its name, as a test
+/// of a class it collects is (see [`test_for_binding`]), of a class whose MRO declares a fixture
+/// (see [`declares_fixture`])
+///
+/// ```py
+/// class Base:                  # not collected: its name doesn't match `python_classes`
+///     @pytest.fixture
+///     def db(self) -> Database: ...
+///
+///     def test_shared(self, db): ...   # a test at home, `db` is `Database`
+/// ```
+///
+/// declaring a fixture is evidence the class is test code, which a subclass pytest collects
+/// inherits the method from with the fixture or an override of it
+pub(super) fn declared_fixture_test<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    if !matches!(definition.kind(db), DefinitionKind::Function(_)) {
+        return false;
+    }
+    let Some(EnclosingScope::Class(class)) = enclosing_scope(db, definition) else {
+        return false;
+    };
+    let Some(symbol) = definition.place(db).as_symbol() else {
+        return false;
+    };
+    let name = place_table(db, definition.scope(db)).symbol(symbol).name();
+    let collected = match assigned_test_flag(db, definition.scope(db), name)
+        .unwrap_or_else(|| defined_test_flag(db, definition))
+    {
+        TestFlag::Collected => true,
+        TestFlag::LeftOut => false,
+        TestFlag::ByName => {
+            collection_conventions(db, definition.program_file(db)).collects_function_name(name)
+        }
+    };
+    collected
+        && CollectionReading::Home.is_available(db, definition)
+        && !is_excluded_test_function(db, definition)
+        && super::fixtures::fixture_declaration(db, definition).is_none()
+        && original_class_type(db, class)
+            .is_some_and(|class| !is_unittest_test_case(db, class) && declares_fixture(db, class))
+}
+
+/// whether the MRO of `class` declares a fixture: a fixture pytest's `dir()` and `getattr` find on
+/// the class, the binding of a name in the first class of the MRO that binds it, read off its
+/// decorator or the `pytest.fixture(...)` call it is assigned (see
+/// [`super::fixtures::fixture_declaration`]). a binding that is neither is not read through its
+/// type, which would apply decorators to the class's other methods
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+fn declares_fixture<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
+    let mut classes = Vec::new();
+    for base in class.iter_mro(db) {
+        match base {
+            ClassBase::Class(base) => match base.static_class_literal(db) {
+                Some(base) => classes.push(base),
+                // the namespace of a class made at runtime is not read
+                None => return false,
+            },
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => {}
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => return false,
+        }
+    }
+    let mut seen: FxHashSet<&Name> = FxHashSet::default();
+    for base in &classes {
+        let scope = base.body_scope(db);
+        for symbol in place_table(db, scope).symbols() {
+            let name = symbol.name();
+            if seen.contains(name) {
+                continue;
+            }
+            let Some((definitions, _)) = end_of_scope_runtime_definitions(db, scope, name) else {
+                continue;
+            };
+            if definitions.is_empty() {
+                continue;
+            }
+            seen.insert(name);
+            if definitions
+                .iter()
+                .any(|definition| super::fixtures::fixture_declaration(db, *definition).is_some())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns whether `definition` is a class whose methods unittest's loader collects: a
 /// `unittest.TestCase` subclass at module scope that can be instantiated.
 fn is_unittest_test_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
@@ -606,29 +766,9 @@ fn is_unittest_test_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
             Some(EnclosingScope::Module)
         )
         && original_class_type(db, definition).is_some_and(|class| {
-            let env = ProgramEnvironment::from_file(definition.program_file(db));
-            is_unittest_test_case(db, class) && !is_abstract(db, &env, class)
+            is_unittest_test_case(db, class)
+                && !CollectionReading::Check.leaves_out(class_abstractness(db, class))
         })
-}
-
-/// Returns whether `class` cannot be instantiated at runtime.
-///
-/// The subtype check models `isinstance(cls, ABCMeta)`. Inheriting from ABC supplies this
-/// metaclass; @abstractmethod alone does not make a class abstract at runtime.
-/// Exclude classes with explicitly abstract members that have not been concretely overridden.
-/// Implicit abstract methods in protocols affect only type checking and are ignored here.
-/// Custom metaclass behavior is approximated.
-fn is_abstract<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    class: ClassLiteral<'db>,
-) -> bool {
-    Type::ClassLiteral(class).is_subtype_of(db, env, KnownClass::ABCMeta.to_instance(db, env))
-        && class
-            .identity_specialization(db)
-            .abstract_methods(db)
-            .values()
-            .any(|method| method.kind.is_explicit())
 }
 
 /// Returns whether `class` inherits both constructors from `object`.
