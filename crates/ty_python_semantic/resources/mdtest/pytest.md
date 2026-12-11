@@ -13630,6 +13630,19 @@ def test_callspec(s) -> None:
     reveal_type(s)  # revealed: Literal[1]
 ```
 
+and a value the parameter's annotation does not admit is reported where it is written, as it is
+anywhere else:
+
+`callspec/test_callspec_annotated.py`:
+
+```py
+import pytest
+
+# error: [invalid-fixture-type] "`parametrize` passes `Literal[b"x"]` to `t`, which is annotated `str`"
+@pytest.mark.parametrize("t", [b"x"])
+def test_annotated(t: str) -> None: ...
+```
+
 pytest passes a directly parametrized name through a fixture of its own, and gives the test the
 value its `pytest_fixture_setup` caches on that fixture's definition rather than what the hook
 returns. Another implementation of the hook changes the value only by writing that cache, which is

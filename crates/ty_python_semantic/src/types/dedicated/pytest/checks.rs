@@ -185,11 +185,14 @@ impl<'db, 'a> Checks<'db, 'a> {
                 home_reached =
                     self.check_item_values(scope, function, parameter, definition, name, range);
             }
-            // a name a `parametrize` mark passes directly is no fixture's
-            if parametrized_values(db, function, name).is_some() {
-                if home_reached && let Some(values) = home_parametrized_values(db, function, name) {
-                    self.check_parametrized_values(scope, parameter, name, &values);
-                }
+            // a name a `parametrize` mark passes directly is no fixture's. what the home passes is
+            // checked wherever it is read, though another node's marks may not be: those nodes are
+            // checked as their items are
+            let home_values = home_parametrized_values(db, function, name);
+            if home_reached && let Some(values) = &home_values {
+                self.check_parametrized_values(scope, parameter, name, values);
+            }
+            if home_values.is_some() || parametrized_values(db, function, name).is_some() {
                 continue;
             }
             if !is_fixture_request(db, function, name) {
