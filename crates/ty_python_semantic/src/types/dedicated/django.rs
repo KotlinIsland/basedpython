@@ -9117,28 +9117,75 @@ impl<'db> LookupField<'db> {
     }
 }
 
-/// the operand type a single recognized lookup expects on a concrete field of
+/// the operand type a single recognized lookup expects on a concrete field whose lookups take
 /// `set_type`; `None` for lookups without a checkable operand
 fn concrete_lookup_operand<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     set_type: Type<'db>,
+    containment: ContainmentLookups,
     lookups: &[&str],
 ) -> Option<LookupOperand<'db>> {
     // chained transforms (`date__year`) can't be resolved statically here
     let [lookup] = lookups else {
         return None;
     };
-    let value = match *lookup {
-        "in" | "range" => return Some(LookupOperand::Iterable),
-        "exact" | "iexact" | "gt" | "gte" | "lt" | "lte" => set_type,
-        "contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith"
-        | "regex" | "iregex" | "search" | "trigram_similar" => KnownClass::Str.to_instance(db, env),
-        "isnull" => KnownClass::Bool.to_instance(db, env),
+    let value = match (*lookup, containment) {
+        ("in" | "range", _) => return Some(LookupOperand::Iterable),
+        ("exact" | "iexact" | "gt" | "gte" | "lt" | "lte", _)
+        | ("contains" | "contained_by", ContainmentLookups::Value) => set_type,
+        ("contains", ContainmentLookups::Unchecked) | ("contained_by", _) => return None,
+        (
+            "contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith"
+            | "regex" | "iregex" | "search" | "trigram_similar",
+            _,
+        ) => KnownClass::Str.to_instance(db, env),
+        ("isnull", _) => KnownClass::Bool.to_instance(db, env),
         // date/time transforms chain further — skip rather than risk a false positive
         _ => return None,
     };
     Some(LookupOperand::Value(value))
+}
+
+/// the classes of the `contains` and `contained_by` lookups django registers on a field
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainmentLookups {
+    /// `Field`'s own: `contains` is a text `LIKE`, and no `contained_by` is registered
+    Text,
+    /// `JSONField`'s `DataContains` and `ContainedBy`, `ArrayField`'s `ArrayContains` and
+    /// `ArrayContainedBy`, and `HStoreField`'s `DataContains` and `ContainedBy`, which prepare
+    /// their value as the field prepares its own
+    Value,
+    /// `RangeField`'s `RangeContains`, which takes an element of the range as well as a range
+    Unchecked,
+}
+
+impl ContainmentLookups {
+    /// read off the nearest class of the field's mro that registers lookups of its own
+    fn of<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, field: &FieldRef<'db>) -> Self {
+        field
+            .declared_type
+            .and_then(|ty| nominal_class(db, env, ty))
+            .and_then(|class| {
+                class
+                    .iter_mro(db)
+                    .filter_map(ClassBase::into_class)
+                    .find_map(|ancestor| {
+                        let named = |module, name| is_class_named(db, ancestor, module, name);
+                        if named("django.db.models.fields.json", "JSONField")
+                            || named("django.contrib.postgres.fields.array", "ArrayField")
+                            || named("django.contrib.postgres.fields.hstore", "HStoreField")
+                        {
+                            Some(Self::Value)
+                        } else if named("django.contrib.postgres.fields.ranges", "RangeField") {
+                            Some(Self::Unchecked)
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .unwrap_or(Self::Text)
+    }
 }
 
 /// django's built-in lookups that apply directly to a relation field
@@ -9329,7 +9376,9 @@ pub(in crate::types) fn walk_lookup<'db>(
             model,
             names: SegmentNames::Lookup,
         }));
-        let operand = concrete_lookup_operand(db, env, value_type, &segments[index + 1..]);
+        let containment = ContainmentLookups::of(db, env, &field);
+        let operand =
+            concrete_lookup_operand(db, env, value_type, containment, &segments[index + 1..]);
         return done(FieldResolution::Resolved { operand }, walked);
     }
 }

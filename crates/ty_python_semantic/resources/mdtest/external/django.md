@@ -3080,6 +3080,39 @@ Flag.objects.filter(strict=1)
 Flag.objects.filter(count=datetime.date(2020, 1, 1))
 ```
 
+## The value of a `contains` lookup on a `JSONField`
+
+`JSONField` registers lookups of its own for `contains` and `contained_by`, which take a json value
+and prepare it as the field prepares its own, where a text field's `contains` takes a string to
+match:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Doc(models.Model):
+    data = models.JSONField()
+    title = models.CharField(max_length=10)
+
+Doc.objects.filter(data__contains={"a": 1})  # ok
+Doc.objects.filter(data__contains=[1, 2])  # ok
+Doc.objects.filter(data__contained_by={"a": 1})  # ok
+Doc.objects.filter(title__contains="a")  # ok
+```
+
 ## A negative index of a queryset
 
 django's `QuerySet.__getitem__` raises `ValueError` for a negative index, and for a slice with a
