@@ -23,7 +23,7 @@ use ty_python_core::{global_scope, place_table, semantic_index};
 use ty_python_core::definition::{Definition, DefinitionKind};
 
 use super::collected_role;
-use super::fixture_values::fixture_value_request;
+use super::fixture_values::{fixture_value_request, home_fixture_value_request};
 use super::nodes::CollectionNode;
 use super::values::{self, PassedValue};
 use super::verification::{self, SiteValue};
@@ -75,6 +75,7 @@ pub(in crate::types) fn report_function_checks(
         parsed: &parsed,
         contexts: FxIndexMap::default(),
         request_params_checked: FxHashSet::default(),
+        fixture_values_checked: FxHashSet::default(),
     };
     for function in nodes.functions {
         checks.check_function(function);
@@ -134,6 +135,9 @@ struct Checks<'db, 'a> {
     /// the fixtures whose `request.param` was checked at the items that set them up, at the
     /// first read of it
     request_params_checked: FxHashSet<FunctionType<'db>>,
+    /// the functions and names whose `getfixturevalue` was checked at the items that run the
+    /// function, at the first call of it
+    fixture_values_checked: FxHashSet<(FunctionType<'db>, Name)>,
 }
 
 impl<'db, 'a> Checks<'db, 'a> {
@@ -521,7 +525,13 @@ impl<'db, 'a> Checks<'db, 'a> {
         else {
             return;
         };
-        let Some(source) = describe_unread(db, unread, name) else {
+        // a hook calling the test in pytest's place passes `getfixturevalue` its own `request`
+        let request = Name::new_static("request");
+        let described = match (site.kind, unread) {
+            (SiteKind::FixtureValue, Unread::CallHook(_)) => &request,
+            _ => name,
+        };
+        let Some(source) = describe_unread(db, unread, described) else {
             return;
         };
         let Some((node_id, binding)) = node_id(db, node) else {
@@ -540,8 +550,9 @@ impl<'db, 'a> Checks<'db, 'a> {
             )
         };
         let shown = match site.kind {
-            SiteKind::Parameter => name.as_str(),
-            SiteKind::RequestParam => "request.param",
+            SiteKind::Parameter => name.to_string(),
+            SiteKind::RequestParam => "request.param".to_string(),
+            SiteKind::FixtureValue => format!("getfixturevalue(\"{name}\")"),
         };
         let mut diagnostic = builder.into_diagnostic(format_args!(
             "{item}, where {}, so `{shown}` cannot be verified against `{}`, \
@@ -570,6 +581,10 @@ impl<'db, 'a> Checks<'db, 'a> {
             SiteKind::RequestParam => diagnostic.info(
                 "`request.param` is typed with the `params` declared along the fixture's chain \
                  where it is written",
+            ),
+            SiteKind::FixtureValue => diagnostic.info(
+                "`getfixturevalue` is typed with what the place the function is written in gives \
+                 the name",
             ),
         }
     }
@@ -790,6 +805,9 @@ impl<'db, 'a> Checks<'db, 'a> {
         {
             report_unknown_fixture(db, builder, &request.name, unknown);
         }
+        if let Some(request) = home_fixture_value_request(db, self.env, scope_id, call, callee) {
+            self.check_fixture_value_items(scope, &request);
+        }
     }
 
     /// checks `request.param` read off the `request` of a test or of a fixture pytest never passes
@@ -957,6 +975,152 @@ impl<'db> Checks<'db, '_> {
     }
 }
 
+impl<'db> Checks<'db, '_> {
+    /// checks what `request` gives at each item that runs its requester, a test or a fixture,
+    /// against the type the call was typed with, what the requester's home gives the name (see
+    /// [`verification::fixture_value_values`]). where a source the checker cannot read may give
+    /// it, it is reported as `unverifiable-fixture-type` instead, unless that type is gradual.
+    /// every call of one name in one function gives alike, so only the first is reported
+    fn check_fixture_value_items(
+        &mut self,
+        scope: FileScopeId,
+        request: &super::fixture_values::FixtureValueRequest<'db>,
+    ) {
+        let (db, env) = (self.db, self.env);
+        let Some(typed) = request.ty else {
+            return;
+        };
+        let function = request.requester;
+        let name = &request.name;
+        if typed.is_dynamic()
+            || typed.has_typevar(db, env)
+            || !self.fixture_values_checked.insert((function, name.clone()))
+        {
+            return;
+        }
+        let gradual = match typed {
+            Type::Union(union) => union.elements(db).iter().any(Type::is_dynamic),
+            _ => false,
+        };
+        let mut unverified: Vec<Unread<'db>> = Vec::new();
+        let mut reported: Vec<Type<'db>> = Vec::new();
+        for (node, test, value) in verification::fixture_value_values(db, function, name) {
+            let (passed, fixture, dynamic, parametrized) = match &value {
+                SiteValue::Fixtures { fixtures, dynamic } => {
+                    let Some(provided) = provided_type(db, env, &node, fixtures) else {
+                        continue;
+                    };
+                    let provided = match dynamic {
+                        Some(_) => UnionType::from_elements(db, env, [Type::unknown(), provided]),
+                        None => provided,
+                    };
+                    (
+                        provided,
+                        fixtures.first().map(|(fixture, _)| *fixture),
+                        *dynamic,
+                        None,
+                    )
+                }
+                SiteValue::Direct(values) => {
+                    let passed: Vec<Type<'db>> = values
+                        .iter()
+                        .map(|value| value.ty)
+                        .filter(|ty| !ty.is_dynamic() && !ty.is_assignable_to(db, env, typed))
+                        .collect();
+                    let first = values.iter().find(|value| {
+                        !value.ty.is_dynamic() && !value.ty.is_assignable_to(db, env, typed)
+                    });
+                    let Some(first) = first else {
+                        continue;
+                    };
+                    (
+                        UnionType::from_elements(db, env, passed),
+                        None,
+                        None,
+                        Some(*first),
+                    )
+                }
+                SiteValue::Undetermined(unread) => {
+                    if !gradual && !unverified.contains(unread) {
+                        unverified.push(*unread);
+                        let site = Site {
+                            function,
+                            name,
+                            range: request.range,
+                            typed,
+                            kind: SiteKind::FixtureValue,
+                        };
+                        self.report_unverifiable(scope, &site, &node, test, *unread);
+                    }
+                    continue;
+                }
+            };
+            if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
+                continue;
+            }
+            reported.push(passed);
+            let Some((node_id, binding)) = node_id(db, &node) else {
+                continue;
+            };
+            let Some(builder) = self
+                .context(scope)
+                .report_lint(&INCONSISTENT_FIXTURE_TYPE, request.range)
+            else {
+                continue;
+            };
+            let test_name = infer_definition_types(db, test)
+                .function_type(test)
+                .map(|test| test.name(db).clone());
+            let test_name = test_name.as_ref().map_or("the test", Name::as_str);
+            let item = if test == function.definition(db) {
+                format!("`{test_name}` is collected under `{node_id}`")
+            } else {
+                format!(
+                    "Fixture `{}` is set up for `{test_name}` collected under `{node_id}`",
+                    function.name(db)
+                )
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "{item}, where `getfixturevalue(\"{name}\")` gives `{}`, \
+                 but its body was typed with `{}`",
+                passed.display(db, env),
+                typed.display(db, env),
+            ));
+            if let Some(fixture) = fixture {
+                let module = parsed_module(db, fixture.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(fixture.focus_range(db, &module)))
+                        .message(format_args!("the `{name}` pytest finds there")),
+                );
+            }
+            if let Some(dynamic) = dynamic {
+                let module = parsed_module(db, dynamic.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(dynamic.focus_range(db, &module))).message(
+                        format_args!("found first where this holds a fixture `{name}`"),
+                    ),
+                );
+            }
+            if let Some(value) = parametrized {
+                diagnostic.annotate(
+                    Annotation::secondary(
+                        Span::from(value.definition.program_file(db).file(db))
+                            .with_range(value.range),
+                    )
+                    .message("value passed here"),
+                );
+            }
+            if let Some(binding) = binding {
+                let module = parsed_module(db, binding.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                        .message("pytest collects the test through this name"),
+                );
+            }
+        }
+    }
+}
+
 /// what the fixtures `fixtures`, found for an item of `node`, provide, `None` where one of them
 /// provides a type that cannot be derived (see [`fixture_value_type`])
 fn provided_type<'db>(
@@ -994,6 +1158,8 @@ enum SiteKind {
     Parameter,
     /// a read of `request.param` in a fixture
     RequestParam,
+    /// a call of `request.getfixturevalue` naming the site's name
+    FixtureValue,
 }
 
 /// a source of what pytest passes that the checker cannot read, as a report names it

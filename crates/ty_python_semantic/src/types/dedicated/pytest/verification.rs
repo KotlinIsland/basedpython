@@ -120,6 +120,10 @@ struct ItemTree<'db> {
     /// what pytest passes each fixture it sets up for the item as its `request.param`, by the
     /// fixture's definition, with the name it sets it up under (see [`Replay::param`])
     params: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
+    /// what `request.getfixturevalue` gives each name the test, or a fixture pytest sets up for
+    /// the item, passes it as a string, by the function's definition. a name it asks for by a
+    /// parameter too is given what the parameter is
+    fixture_values: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
     /// the fixtures pytest sets up for the item that are abstract methods with a trivial body,
     /// with the name it sets each up under (see [`abstract_fixtures`])
     abstract_fixtures: Box<[(Definition<'db>, Name)]>,
@@ -244,6 +248,72 @@ pub(super) fn request_param_values<'db>(
         for (fixture, name, value) in &tree.params {
             if *fixture == definition {
                 values.push((node.clone(), test, name.clone(), value.clone()));
+            }
+        }
+    }
+    values
+}
+
+/// what `request.getfixturevalue(name)` gives in `function`, a test or a fixture, at each item it
+/// may run it for, with the item's node and test (`FixtureRequest._get_active_fixturedef`):
+/// what the name is given at the moment the call is made, as a parameter of that name would be.
+/// the test's calls are made once every fixture pytest sets up before it runs is set up, and a
+/// fixture's as it is set up, while it is the innermost fixture being set up, so a call of its
+/// own name gives the fixture it overrides
+///
+/// ```py
+/// # conftest.py
+/// @pytest.fixture
+/// def db() -> str: ...
+///
+/// # test_a.py
+/// @pytest.fixture
+/// def db() -> int: ...
+///
+/// def test_db(request):
+///     request.getfixturevalue("db")  # typed `int`, as `test_a.py` gives `db`
+///
+/// # sub/test_b.py
+/// from test_a import test_db         # collected here too, where `db` gives a `str`
+/// ```
+pub(super) fn fixture_value_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: &Name,
+) -> Vec<(CollectionNode<'db>, Definition<'db>, SiteValue<'db>)> {
+    let definition = function.definition(db);
+    let items: Vec<(CollectionNode<'db>, Definition<'db>, bool)> =
+        match collected_role(db, function) {
+            Some(FunctionFrameworkRole::PytestTest) => collecting_nodes(db, definition)
+                .iter()
+                .map(|(node, _)| (node.clone(), definition, true))
+                .collect(),
+            Some(FunctionFrameworkRole::PytestFixture) => fixture_items(db, definition),
+            Some(FunctionFrameworkRole::Composable) | None => Vec::new(),
+        };
+    let mut values = Vec::new();
+    for (node, test, bounded) in items {
+        let tree = item_tree(db, Item::new(db, node.clone(), test));
+        if let Some(unread) = tree.given_up {
+            if bounded {
+                values.push((node.clone(), test, SiteValue::Undetermined(unread)));
+            }
+            continue;
+        }
+        let mut found = false;
+        let mut from_fixtures = true;
+        for (asking, asked, value) in &tree.fixture_values {
+            if *asking == definition && asked == name {
+                found = true;
+                from_fixtures &= matches!(value, SiteValue::Fixtures { .. });
+                values.push((node.clone(), test, value.clone()));
+            }
+        }
+        // a fixture of an open item may be set up while fixtures the replay did not follow are
+        // (see `site_values`)
+        if found && from_fixtures && tree.open && test != definition {
+            for value in levels_reaching(db, &node, definition, name) {
+                values.push((node.clone(), test, value));
             }
         }
     }
@@ -533,6 +603,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         closure_names: FxHashSet::default(),
         params: FxHashMap::default(),
         passed_params: Vec::new(),
+        fixture_values: Vec::new(),
         abstract_fixtures: Vec::new(),
         open,
     };
@@ -543,6 +614,26 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     for name in order {
         let value = replay.request(&name);
         requested.insert(name, value);
+    }
+    // the names the test passes `getfixturevalue`, as it runs, once every fixture above is set
+    // up, and any name where its `request` escapes what is read
+    if arguments.iter().any(|argument| argument == "request") {
+        match asked_names(db, test) {
+            Some(names) => {
+                for extra in names.iter().filter(|extra| !arguments.contains(extra)) {
+                    let value = match calls_test {
+                        Some(calls_test) => Some(SiteValue::Undetermined(calls_test)),
+                        None => replay
+                            .request(extra)
+                            .filter(|value| replay.may_be_given(extra, value)),
+                    };
+                    if let Some(value) = value {
+                        replay.fixture_values.push((test, extra.clone(), value));
+                    }
+                }
+            }
+            None => replay.open = true,
+        }
     }
     // the test is passed what pytest requested for it, before any fixture was being set up
     for argument in arguments {
@@ -562,6 +653,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         test: test_values.into_boxed_slice(),
         fixtures: replay.fixtures.into_boxed_slice(),
         params: replay.passed_params.into_boxed_slice(),
+        fixture_values: replay.fixture_values.into_boxed_slice(),
         abstract_fixtures: replay.abstract_fixtures.into_boxed_slice(),
         open: replay.open,
         given_up: None,
@@ -630,6 +722,8 @@ struct Replay<'a, 'db> {
     params: FxHashMap<Name, Option<SiteValue<'db>>>,
     /// what each fixture set up is passed as its `request.param`, with the name it is set up under
     passed_params: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
+    /// what `getfixturevalue` gives each name a function passes it, by the function
+    fixture_values: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
     abstract_fixtures: Vec<(Definition<'db>, Name)>,
     open: bool,
 }
@@ -779,6 +873,23 @@ impl<'db> Replay<'_, 'db> {
         Some(value)
     }
 
+    /// whether `getfixturevalue(name)` may give `value`, what the request of `name` takes: pytest
+    /// refuses to set up a fixture that declares `params` for a name it computes no parameter
+    /// for, a name only `getfixturevalue` asks for, and the call then raises rather than give
+    /// anything
+    fn may_be_given(&mut self, name: &Name, value: &SiteValue<'db>) -> bool {
+        let SiteValue::Fixtures { fixtures, .. } = value else {
+            return true;
+        };
+        self.param(name).is_some()
+            || fixtures.iter().all(|(fixture, _)| {
+                matches!(
+                    declared_params(self.db, *fixture),
+                    Some(DeclaredParams::None)
+                )
+            })
+    }
+
     /// what pytest passes each fixture it sets up under `name` as its `request.param`, the
     /// parameter the item's case holds for the name (`FixtureRequest._compute_fixture_value`),
     /// `None` where it holds none, and the fixture's read of it fails the test
@@ -890,7 +1001,13 @@ impl<'db> Replay<'_, 'db> {
             match asked_names(self.db, fixture) {
                 Some(names) => {
                     for extra in names.iter().filter(|extra| !asked.contains(extra)) {
-                        self.request(extra);
+                        if let Some(value) = self.request(extra)
+                            && function.is_some()
+                            && matches!(fixture.kind(self.db), DefinitionKind::Function(_))
+                            && self.may_be_given(extra, &value)
+                        {
+                            self.fixture_values.push((fixture, extra.clone(), value));
+                        }
                     }
                 }
                 None => self.open = true,

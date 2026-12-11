@@ -4512,7 +4512,8 @@ def test_x(workdir) -> None:
 
 `request.getfixturevalue` looks a fixture up for the test by a name the checker does not read, so a
 fixture `test_b.py` imports may be set up for a test of `test_b.py`, with `test_b.py`'s fixtures.
-Its body is typed with what its own module gives it:
+Its body is typed with what its own module gives it, and a test that names it in a string is checked
+as one that asks for it by a parameter:
 
 ```toml
 [environment]
@@ -4563,6 +4564,7 @@ def base() -> int:
     return 1
 
 @pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `impl` is set up for `test_dynamic` collected under `test_b.py`, where `base` provides `str`, but its body was typed with `int`"
 def impl(base):
     reveal_type(base)  # revealed: int
     return base
@@ -14468,6 +14470,163 @@ def code(code):
     return code
 
 def test_unread(code) -> None: ...
+```
+
+## `getfixturevalue` is checked at each test that runs it
+
+Where a test or a fixture is written, `request.getfixturevalue("name")` takes the type of what that
+place gives the name, but pytest gives it what each test it runs for gives the name there. A test
+collected under another module, or a fixture set up for a test that overrides the fixture it asks
+for, is reported where the call is made, naming where pytest collects the test:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`imported/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> str:
+    return "db"
+
+@pytest.fixture
+def client(request):
+    # error: [inconsistent-fixture-type] "Fixture `client` is set up for `test_client` collected under `imported/sub/test_sub.py`, where `getfixturevalue("db")` gives `int`, but its body was typed with `str`"
+    value = request.getfixturevalue("db")
+    reveal_type(value)  # revealed: str
+    return value
+```
+
+`imported/test_home.py`:
+
+```py
+def test_db(request) -> None:
+    # error: [inconsistent-fixture-type] "`test_db` is collected under `imported/sub/test_sub.py`, where `getfixturevalue("db")` gives `int`, but its body was typed with `str`"
+    reveal_type(request.getfixturevalue("db"))  # revealed: str
+
+def test_client(client) -> None: ...
+```
+
+`imported/sub/test_sub.py`:
+
+```py
+import pytest
+
+from imported.test_home import test_client, test_db
+
+@pytest.fixture
+def db() -> int:
+    return 1
+```
+
+A `pytest_pyfunc_call` hook that calls the test in pytest's place may pass it any `request`, so what
+the test's calls give is reported as unverifiable there:
+
+`calls/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> str:
+    return "db"
+
+def pytest_pyfunc_call(pyfuncitem):
+    pyfuncitem.obj()
+    return True
+```
+
+`calls/test_calls.py`:
+
+```py
+# error: [unverifiable-fixture-type] "may pass `request` any value, so `request` cannot be verified against `FixtureRequest`"
+def test_db(request) -> None:
+    # error: [unverifiable-fixture-type] "`test_db` is collected under `calls/test_calls.py`, where a `pytest_pyfunc_call` hook of `calls/conftest.py` calls the test in pytest's place, and may pass `request` any value, so `getfixturevalue("db")` cannot be verified against `str`, the type its body was typed with"
+    request.getfixturevalue("db")
 ```
 
 ## `request.param` of a fixture pytest passes no parameter

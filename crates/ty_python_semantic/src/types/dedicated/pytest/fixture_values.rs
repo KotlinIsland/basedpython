@@ -50,6 +50,8 @@ use crate::types::{FunctionType, ProgramEnvironment, Type};
 
 /// what pytest gives a call of `FixtureRequest.getfixturevalue` that names a fixture with a string
 pub(in crate::types) struct FixtureValueRequest<'db> {
+    /// the test or the fixture whose `request` it is called on
+    pub(in crate::types) requester: FunctionType<'db>,
     /// the string naming the fixture: the range of its content, or of the whole string where it is
     /// written in several parts
     pub(in crate::types) range: TextRange,
@@ -86,6 +88,18 @@ pub(super) fn fixture_value_request<'db>(
     getfixturevalue_request(db, env, scope, call, callee, Reading::TypeAndFailure)
 }
 
+/// what [`getfixturevalue_type`] gives `call`, with the test or the fixture whose `request` it is
+/// called on: what its body is typed with, read at its home
+pub(super) fn home_fixture_value_request<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    call: &ast::ExprCall,
+    callee: Type<'db>,
+) -> Option<FixtureValueRequest<'db>> {
+    getfixturevalue_request(db, env, scope, call, callee, Reading::Type)
+}
+
 fn getfixturevalue_request<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -117,6 +131,7 @@ fn getfixturevalue_request<'db>(
         .failure
         .filter(|_| fails_where_evaluated(db, function, scope, call.range()));
     Some(FixtureValueRequest {
+        requester: function,
         range,
         name,
         ty: value.ty,
