@@ -31,7 +31,7 @@ use ty_python_semantic::types::ide_support::{
 use super::bindings::{Binding, ModuleBindings, Read, Reads, bindings_of, module_bindings};
 use super::middleware;
 use super::names::AS_VIEW;
-use super::project::{self, RouteView, UrlName, defined, defined_as};
+use super::project::{self, RouteView, ServedRoute, UrlName, defined, defined_as};
 use super::settings::{
     INSTALLED_APPS_SETTING, Overrides, ROOT_URLCONF_SETTING, Settings, overrides, settings_files,
 };
@@ -1032,7 +1032,7 @@ enum Held<'db> {
 /// `.append()`, `.extend()` and an import of the list from another module
 ///
 /// the route names django can reverse ([`url_roots`]), the endpoints a project serves
-/// ([`urlconf_patterns`]) and the routes the editor and the route checks read ([`route_names`])
+/// ([`urlconf_patterns`]) and the routes the editor and the route checks read ([`walk_routes`])
 /// are all read through this
 struct PatternReader<'db> {
     db: &'db dyn Db,
@@ -1136,29 +1136,40 @@ impl<'db> PatternReader<'db> {
     }
 }
 
-/// the named routes of the url tree the root url configuration `root` starts, each under the
-/// namespace and behind the patterns it is reversed through, and whether every route was read
+/// the routes of the url tree the root url configuration `root` starts
+pub(super) struct RouteWalk {
+    /// each named route under the namespace and behind the patterns it is reversed through
+    pub(super) names: Vec<UrlName>,
+    /// each route with a view, named or not, behind the patterns it is served through
+    pub(super) served: Vec<ServedRoute>,
+    /// whether every route was read
+    pub(super) complete: bool,
+}
+
+/// walk the url tree the root url configuration `root` starts
 ///
 /// what a rest framework router registers is read off the registrations
 /// ([`project::router_routes`]), as only running the router lists its `urls`
-pub(super) fn route_names(db: &dyn Db, root: File) -> (Vec<UrlName>, bool) {
+pub(super) fn walk_routes(db: &dyn Db, root: File) -> RouteWalk {
     let mut walk = Walk {
         db,
         including: Vec::new(),
-        found: Vec::new(),
-        complete: true,
+        found: RouteWalk {
+            names: Vec::new(),
+            served: Vec::new(),
+            complete: true,
+        },
     };
     walk.module(root, "", Some(""));
 
-    (walk.found, walk.complete)
+    walk.found
 }
 
 struct Walk<'db> {
     db: &'db dyn Db,
     /// the modules being included, innermost last
     including: Vec<File>,
-    found: Vec<UrlName>,
-    complete: bool,
+    found: RouteWalk,
 }
 
 impl<'db> Walk<'db> {
@@ -1169,7 +1180,7 @@ impl<'db> Walk<'db> {
             return;
         }
         if self.including.len() >= MAX_INCLUDE_DEPTH {
-            self.complete = false;
+            self.found.complete = false;
             return;
         }
         self.including.push(file);
@@ -1185,28 +1196,38 @@ impl<'db> Walk<'db> {
         for held in held {
             match held {
                 Held::Route(file, route) => {
-                    let Some((name, range)) = &route.name else {
-                        continue;
-                    };
-                    self.found.push(UrlName {
-                        name: project::extend(namespace, Some(name)),
-                        file,
-                        range: *range,
-                        route: project::join_routes(prefix, route.pattern.as_deref())
-                            .map(|route| route.as_str().into()),
-                        exact: true,
-                        view: route.view.clone(),
-                        extra_arguments: !matches!(
-                            &route.takes.defaults,
-                            Defaults::Known(keys) if keys.is_empty()
-                        ),
-                    });
+                    let pattern: Option<Box<str>> =
+                        project::join_routes(prefix, route.pattern.as_deref())
+                            .map(|route| route.as_str().into());
+                    let extra_arguments = !matches!(
+                        &route.takes.defaults,
+                        Defaults::Known(keys) if keys.is_empty()
+                    );
+                    if let Some(view) = &route.view {
+                        self.found.served.push(ServedRoute {
+                            file,
+                            route: pattern.clone(),
+                            view: view.clone(),
+                            extra_arguments,
+                        });
+                    }
+                    if let Some((name, range)) = &route.name {
+                        self.found.names.push(UrlName {
+                            name: project::extend(namespace, Some(name)),
+                            file,
+                            range: *range,
+                            route: pattern,
+                            exact: true,
+                            view: route.view.clone(),
+                            extra_arguments,
+                        });
+                    }
                 }
                 Held::Include(file, include) => self.include(file, include, namespace, prefix),
                 Held::Members(file, name) => self.router(file, name, namespace, prefix),
                 // the admin's routes are only named as it runs
                 Held::Admin(..) => {}
-                Held::Unknown => self.complete = false,
+                Held::Unknown => self.found.complete = false,
             }
         }
     }
@@ -1235,7 +1256,7 @@ impl<'db> Walk<'db> {
                 }
                 Some((included, _)) => (Ok(included), app_name_given(applied)),
                 None => {
-                    self.complete = false;
+                    self.found.complete = false;
                     return;
                 }
             },
@@ -1246,7 +1267,7 @@ impl<'db> Walk<'db> {
             // django refuses a namespace without an app name as it loads the
             // configuration, and whether there is an app name may not be known
             (AppName::Unset | AppName::Unknown, _) => {
-                self.complete = false;
+                self.found.complete = false;
                 return;
             }
             (AppName::Named(apps), given) => apps
@@ -1256,7 +1277,7 @@ impl<'db> Walk<'db> {
                         Namespace::Named(given) => given.clone(),
                         Namespace::Unset => app,
                         Namespace::Unknown => {
-                            self.complete = false;
+                            self.found.complete = false;
                             app
                         }
                     };
@@ -1283,8 +1304,8 @@ impl<'db> Walk<'db> {
     /// what the router bound to `name` in `file` registers
     fn router(&mut self, file: File, name: &str, namespace: &str, prefix: Option<&str>) {
         let (routes, complete) = project::router_routes(self.db, file, name);
-        self.complete &= complete;
-        self.found.extend(
+        self.found.complete &= complete;
+        self.found.names.extend(
             routes
                 .into_iter()
                 .map(|route| project::mounted(route, namespace, prefix)),

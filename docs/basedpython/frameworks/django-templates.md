@@ -119,7 +119,7 @@ def detail(request, pk: str): ...   # invalid-route-parameter-type: the converte
 
 the first two are a `TypeError` when the url is requested; the last is a value that arrives with a type its annotation denies.
 
-what a route gives its view includes what every pattern it is mounted behind names, so an `include('blog.urls')` written under `books/<int:pk>/` puts `pk` in front of every view below it. the check therefore runs only where the url tree could be walked in full.
+every route the url tree serves is checked, whether or not it has a `name=`. what a route gives its view includes what every pattern it is mounted behind names, so an `include('blog.urls')` written under `books/<int:pk>/` puts `pk` in front of every view below it. the check therefore runs only where the url tree could be walked in full.
 
 nothing is reported for a view that could accept more than it appears to: one taking `*args` or `**kwargs`, one reached through a decorator the type checker cannot see through, one nothing can resolve to a definition, or a route passing extra arguments of its own through `path()`'s third argument. an argument matched by a `re_path()` group goes through no converter, so its name is checked and its type never is.
 
@@ -245,8 +245,6 @@ a project whose settings cannot be read, or whose django cannot be resolved at a
 **a route is named by a `path()` or by a rest framework router.** `router.register('books', BookViewSet, basename='book')` names `book-list` and `book-detail`, and each `@action` on the viewset names one more. a `DefaultRouter` names `api-root` besides, where a `SimpleRouter` names none. a registration whose basename cannot be worked out — no `basename=` and no resolvable `queryset` — names nothing rather than guessing.
 
 **a name written in python has to be a literal.** the string in a `render()` or a `reverse()` is read as it is written, so a name built from an f-string, or held in a variable, is just a string.
-
-**only a route the configuration names is paired with its view.** the route index is built out of the names a `{% url %}` reverses, so a `path("books/<int:pk>/", views.detail)` written without a `name=` is not checked against `views.detail`.
 
 **neither `--fix` nor `--add-ignore` touches a template.** both rewrite a file through its python tokens, and a template has none. a template diagnostic is reported unchanged by either, and a `{# ty: ignore #}` has to be written by hand — or taken from the quick fix the editor offers.
 

@@ -33,7 +33,7 @@ use ty_python_semantic::types::ide_support::{
 };
 use ty_python_semantic::{HasType, SemanticModel};
 
-use super::project::{self, Parameter, RouteView, TargetKind, UrlName};
+use super::project::{self, Parameter, RouteView, ServedRoute, TargetKind};
 use ty_python_semantic::ProgramEnvironment;
 
 /// the methods a django class-based view serves a request through
@@ -62,7 +62,7 @@ pub(crate) fn diagnostics(
 
     let mut found = Vec::new();
 
-    for route in project::url_names(db, db.project())
+    for route in project::served_routes(db, db.project())
         .iter()
         .filter(|route| route.file == file)
     {
@@ -84,14 +84,14 @@ fn check_route(
     db: &dyn Db,
     env: &ProgramEnvironment<'_>,
     file: File,
-    route: &UrlName,
+    route: &ServedRoute,
     found: &mut Vec<Diagnostic>,
 ) {
-    // a view nothing could resolve to a definition, and a pattern this could not
-    // read in full, are both routes there is nothing to say about
-    let (Some(view), Some(parameters)) = (route.view.as_ref(), route.parameters()) else {
+    // a pattern this could not read in full is a route there is nothing to say about
+    let Some(parameters) = route.parameters() else {
         return;
     };
+    let view = &route.view;
 
     for handler in handlers(db, env, view) {
         for complaint in handler.complaints(db, env, &parameters, route.extra_arguments) {
@@ -848,6 +848,63 @@ mod tests {
             test.python_diagnostics("blog/urls.py"),
             ["invalid-route-handler Error: `listing` needs an argument named `pk` [views.listing]"],
             "the route naming nothing is served fine; the one naming `pk` is not"
+        );
+    }
+
+    #[test]
+    fn a_route_without_a_name_is_checked_against_its_view_too() {
+        // django serves a route whether or not `reverse()` can name it, and calls
+        // its view with what the pattern captured
+        assert_eq!(
+            check_urls(
+                "
+                from django.urls import path
+
+                from blog import views
+
+                urlpatterns = [
+                    path('<int:pk>/', views.detail),
+                    path('<int:pk>/edit/', views.edit),
+                ]
+                ",
+                "
+                def detail(request): ...
+
+                def edit(request, pk: int): ...
+                ",
+            ),
+            ["invalid-route-handler Error: `detail` takes no argument named `pk` [views.detail]"]
+        );
+    }
+
+    #[test]
+    fn a_route_without_a_name_is_answered_for_what_it_is_mounted_behind() {
+        let mut test = project(
+            "
+            from django.urls import path
+
+            from blog import views
+
+            urlpatterns = [path('', views.listing)]
+            ",
+            "
+            def listing(request): ...
+            ",
+        );
+        test.rewrite(
+            "project/urls.py",
+            "
+            from django.urls import include, path
+
+            urlpatterns = [path('<int:year>/', include('blog.urls'))]
+            ",
+        );
+
+        assert_eq!(
+            test.python_diagnostics("blog/urls.py"),
+            [
+                "invalid-route-handler Error: `listing` takes no argument named `year` [views.listing]"
+            ]
         );
     }
 

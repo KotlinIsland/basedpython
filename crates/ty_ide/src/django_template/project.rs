@@ -347,6 +347,26 @@ pub(crate) struct UrlName {
     pub(crate) extra_arguments: bool,
 }
 
+/// a route the url tree serves, named or not, with the view it hands the request to
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub(crate) struct ServedRoute {
+    /// the module of the `path()` or `re_path()` call
+    pub(crate) file: File,
+    /// the route pattern, every prefix it is mounted under included, `None` where some part of it
+    /// could not be read
+    pub(crate) route: Option<Box<str>>,
+    pub(crate) view: RouteView,
+    /// whether the route hands the view arguments its pattern does not name
+    pub(crate) extra_arguments: bool,
+}
+
+impl ServedRoute {
+    /// the arguments the route hands its view, or `None` where they cannot be read
+    pub(crate) fn parameters(&self) -> Option<Vec<Parameter>> {
+        parameters_of(self.route.as_deref()?, DJANGO_SYNTAX)
+    }
+}
+
 /// the view a route hands the request to
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(crate) struct RouteView {
@@ -1040,10 +1060,18 @@ fn is_stub(db: &dyn Db, file: File) -> bool {
 /// costs a suggestion where having fewer would cost a wrong diagnostic.
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn url_names(db: &dyn Db, project: Project) -> Box<[UrlName]> {
-    walk_urls(db, project).map_or_else(
+    walk_urls(db, project).as_ref().map_or_else(
         || project_scan(db, project, flat_url_names),
-        |(found, _)| found.into_boxed_slice(),
+        |tree| tree.names.clone(),
     )
+}
+
+/// every route the url tree walked from `ROOT_URLCONF` serves with a view, whether or not it
+/// has a name
+pub(crate) fn served_routes(db: &dyn Db, project: Project) -> &[ServedRoute] {
+    walk_urls(db, project)
+        .as_ref()
+        .map_or(&[], |tree| &tree.served)
 }
 
 /// whether the route names are the ones django would reverse, and all of them
@@ -1055,19 +1083,40 @@ pub(crate) fn url_names(db: &dyn Db, project: Project) -> Box<[UrlName]> {
 /// plausible.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn routes_are_authoritative(db: &dyn Db, project: Project) -> bool {
-    walk_urls(db, project).is_some_and(|(_, complete)| complete)
+    walk_urls(db, project)
+        .as_ref()
+        .is_some_and(|tree| tree.complete)
 }
 
-/// the url tree walked from `ROOT_URLCONF`, for a project that names one: the
-/// names it holds, and whether every route was read
-fn walk_urls(db: &dyn Db, project: Project) -> Option<(Vec<UrlName>, bool)> {
+/// the routes of the url tree walked from `ROOT_URLCONF`, and whether every one was read
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+struct UrlTree {
+    names: Box<[UrlName]>,
+    served: Box<[ServedRoute]>,
+    complete: bool,
+}
+
+/// the url tree walked from `ROOT_URLCONF`, for a project that names one
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn walk_urls(db: &dyn Db, project: Project) -> Option<UrlTree> {
     let root = (*root_urlconf(db, project))?;
-    let (mut found, complete) = super::url_tree::route_names(db, root);
+    let mut walk = super::url_tree::walk_routes(db, root);
 
     let mut seen = FxHashSet::default();
-    found.retain(|url| seen.insert((url.name.clone(), url.file, url.range)));
+    walk.names
+        .retain(|url| seen.insert((url.name.clone(), url.file, url.range)));
+    let mut served = Vec::new();
+    for route in walk.served {
+        if !served.contains(&route) {
+            served.push(route);
+        }
+    }
 
-    Some((found, complete))
+    Some(UrlTree {
+        names: walk.names.into_boxed_slice(),
+        served: served.into_boxed_slice(),
+        complete: walk.complete,
+    })
 }
 
 /// the module the project's url tree starts at
