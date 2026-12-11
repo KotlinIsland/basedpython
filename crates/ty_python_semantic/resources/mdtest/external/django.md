@@ -1513,6 +1513,57 @@ class Leaf(Page):  # ok
     pass
 ```
 
+## A lazy reference to an abstract model
+
+A relation naming an abstract model by a string is refused too: the app registry never resolves the
+reference, so django's system checks refuse it (`fields.E300`), as a lazy reference to a model the
+app doesn't provide (`fields.E307`). A name without an app label names a model of the field's own
+app, the app of the model inheriting the field for a copy of an abstract model's:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Draft(models.Model):
+    class Meta:
+        abstract = True
+
+class Entry(models.Model):
+    pass
+
+class Log(models.Model):
+    entry = models.ForeignKey("mdtest_snippet.Entry", on_delete=models.CASCADE, related_name="+")  # ok
+    # error: [invalid-model-definition] "Field defines a relation with model `Draft`, which is abstract"
+    draft = models.ForeignKey("mdtest_snippet.Draft", on_delete=models.CASCADE, related_name="+")
+    # error: [invalid-model-definition] "Field defines a relation with model `Draft`, which is abstract"
+    named = models.OneToOneField("Draft", on_delete=models.CASCADE, related_name="+")
+    # error: [invalid-model-definition] "Field defines a relation with model `Draft`, which is abstract"
+    drafts = models.ManyToManyField("mdtest_snippet.draft", related_name="+")
+
+class Revisioned(models.Model):
+    draft = models.ForeignKey("Draft", on_delete=models.CASCADE, related_name="+")  # ok
+
+    class Meta:
+        abstract = True
+
+# error: [invalid-model-definition] "Field `draft`, inherited from `Revisioned`, defines a relation with model `Draft`, which is abstract"
+class Page(Revisioned):
+    pass
+```
+
 ## Names a relation adds that clash
 
 django's system checks refuse a relation whose reverse accessor or reverse query name clashes with

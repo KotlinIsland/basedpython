@@ -948,7 +948,8 @@ fn refused_on_delete_of<'a, 'db>(
 
 /// the `to` argument of `call`, a call of `callee` in the body of `model`, where it is an abstract
 /// model, with that model: django's `RelatedField._check_relation_model_exists` refuses a relation
-/// to a model the app registry doesn't hold, and it holds no abstract model (`fields.E300`)
+/// to a model the app registry doesn't hold, and it holds no abstract model (`fields.E300`). a
+/// lazy reference naming one is read as [`lazy_abstract_model`] reads it
 ///
 /// as for [`refused_on_delete`], only a model django registers is checked, and only a relation
 /// field class of django's own
@@ -963,14 +964,15 @@ pub(in crate::types) fn abstract_relation_model<'a, 'db>(
     if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
         return None;
     }
-    abstract_relation_model_of(db, env, callee, call, expression_type)
+    abstract_relation_model_of(db, env, model, callee, call, expression_type)
 }
 
-/// [`abstract_relation_model`] of a field of a model django registers, `env` the environment the
-/// call is read under
+/// [`abstract_relation_model`] of a field `model`, a model django registers, has, `env` the
+/// environment the call is read under
 fn abstract_relation_model_of<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
     callee: Type<'db>,
     call: &'a ast::ExprCall,
     expression_type: impl Fn(&ast::Expr) -> Type<'db>,
@@ -986,6 +988,12 @@ fn abstract_relation_model_of<'a, 'db>(
     let BoundArgument::Given(to) = arguments.get("to") else {
         return None;
     };
+    if let ast::Expr::StringLiteral(reference) = to {
+        return Some((
+            lazy_abstract_model(db, model, reference.value.to_str())?,
+            to,
+        ));
+    }
     let target = expression_type(to).as_class_literal()?.as_static()?;
     if !is_model(db, target)
         || target.is_known(db, KnownClass::DjangoModel)
@@ -994,6 +1002,64 @@ fn abstract_relation_model_of<'a, 'db>(
         return None;
     }
     Some((target, to))
+}
+
+/// the abstract model `reference`, the lazy reference a relation field of `model` gives, names,
+/// where the app registry holds no model it names: django's `resolve_relation` reads `"Model"` as
+/// a model of `model`'s app, and a reference the registry never resolves stays a string, which
+/// `_check_relation_model_exists` refuses (`fields.E300`), as `_check_lazy_references` does
+/// (`fields.E307`)
+///
+/// read against the models of the modules django imports as it is set up, where every installed
+/// app is known: `None` where one of them that isn't certainly abstract may be the model named
+fn lazy_abstract_model<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    reference: &str,
+) -> Option<StaticClassLiteral<'db>> {
+    if reference == RECURSIVE_RELATIONSHIP {
+        return None;
+    }
+    let settings = db.django_settings_file()?;
+    let labels = installed_app_labels(db, settings);
+    let twin = creation_class(db, model)?;
+    let (label, name) = match reference.split_once('.') {
+        Some((label, name)) => (label.to_owned(), name),
+        None => (registered_label(db, labels, twin)?, reference),
+    };
+    if name.contains('.') {
+        return None;
+    }
+    let registry = project_registry(db, settings);
+    if !registry.complete {
+        return None;
+    }
+    let program = twin.program_file(db).program(db);
+    let name = name.to_lowercase();
+    let mut found = None;
+    for (file, _) in &registry.modules {
+        if is_stub_file(db, *file) || !may_make_models(db, *file) {
+            continue;
+        }
+        for candidate in module_models(db, ProgramFile::new(db, *file, program)) {
+            let candidate = candidate.model;
+            if candidate.name(db).to_lowercase() != name {
+                continue;
+            }
+            match registered_label(db, labels, candidate) {
+                Some(own) if own == label => {}
+                Some(_) => continue,
+                None => return None,
+            }
+            if model_abstractness(db, candidate) != Some(true) {
+                return None;
+            }
+            found.get_or_insert(candidate);
+        }
+    }
+    let found = found?;
+    // the class as the reading of the field sees it
+    Some(class_in_program(db, found, model.program_file(db).program(db)).unwrap_or(found))
 }
 
 /// a field default django's `CheckFieldDefaultMixin._check_default` warns of as `fields.E010`: a
@@ -1317,7 +1383,7 @@ pub(in crate::types) fn refused_inherited_fields<'db>(
             });
         };
         if let Some((target, _)) =
-            abstract_relation_model_of(db, field_env, callee, call, expression_type)
+            abstract_relation_model_of(db, field_env, model, callee, call, expression_type)
         {
             refuse(InheritedRefusal::AbstractRelation(target));
         }

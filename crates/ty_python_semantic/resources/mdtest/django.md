@@ -7847,6 +7847,7 @@ class Refused(models.Model):
     missing = models.ForeignKey("Missing")
     uninstalled = models.ForeignKey("nowhere.Shelf")
     dotted = models.ForeignKey("club.models.Shelf")
+    # error: [invalid-model-definition] "Field defines a relation with model `Base`, which is abstract"
     abstract = models.ForeignKey("club.Base")
 
 class Swappable(models.Model):
