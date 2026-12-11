@@ -1082,6 +1082,70 @@ class Shelf(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_its_display_method_in_a_serializer() {
+        // a drf model serializer reads `get_color_display` in its `Meta.fields` as the method
+        // django adds for the field, and a method of the serializer's own model of that name
+        // isn't one
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from rest_framework import serializers
+
+from shelves.models import Painted, Shelf
+
+class ShelfSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Shelf
+        fields = ["id", "color", "get_color_display", "get_next_by_placed"]
+
+class PaintedSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Painted
+        fields = ["get_color_display"]
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    co<CURSOR>lor = models.CharField(max_length=1, choices=[("r", "red")])
+    placed = models.DateField()
+
+class Painted(models.Model):
+    def get_color_display(self) -> str: ...
+"#,
+        )
+        .site_packages("rest_framework/__init__.pyi", "")
+        .site_packages(
+            "rest_framework/serializers.pyi",
+            "class ModelSerializer: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("hue"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:5:5
+          |
+        5 |     color = models.CharField(max_length=1, choices=[("r", "red")])
+          |     ^^^^^
+          |
+         ::: src/blog/queries.by:9:26
+          |
+        9 |         fields = ["id", "color", "get_color_display", "get_next_by_placed"]
+          |                          -----        -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_rewrites_an_f_named_like_the_keyword_it_is_given_to() {
         // `update()`'s keywords are fields it sets, not names an `F()` reads
         let test = crate::goto_definition::test::django_lookup_test(

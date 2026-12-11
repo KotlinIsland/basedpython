@@ -70,9 +70,16 @@ fn hover_inner<'db>(
     {
         let mut contents = Vec::new();
         for target in &field.targets {
+            // a method django spells around the field's name is shown by its own name
+            let name = match &target.spelling {
+                Some((prefix, suffix)) if !prefix.is_empty() => {
+                    Name::new(format!("{prefix}{}{suffix}", target.name))
+                }
+                _ => target.name.clone(),
+            };
             contents.push(HoverContent::DjangoField {
                 owner: target.owner.clone(),
-                name: target.name.clone(),
+                name,
                 ty: target.ty,
                 reverse: target.reverse,
             });

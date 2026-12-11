@@ -11,8 +11,8 @@
 //! * Parameters can also have cross-file references through keyword argument labels.
 
 use crate::goto::{
-    ATTNAME_SUFFIX, ClassCallName, Definitions, GotoTarget, attname_relation_range,
-    django_lookup_definitions, django_spelled_member_definition, find_goto_target,
+    ClassCallName, Definitions, GotoTarget, django_lookup_definitions,
+    django_spelled_member_definition, find_goto_target, spelled_field_range,
 };
 use crate::{Db, ReferenceKind, ReferenceTarget};
 use memchr::memmem::Finder;
@@ -251,12 +251,20 @@ pub(crate) fn django_field_string_declaration<'db>(
         if field.targets.iter().any(|target| target.reverse) {
             return None;
         }
-        let range =
-            if !field.targets.is_empty() && field.targets.iter().all(|target| target.attname) {
-                attname_relation_range(field.range)?
-            } else {
-                field.range
-            };
+        let spelling = field
+            .targets
+            .first()
+            .and_then(|target| target.spelling.clone());
+        let range = match spelling {
+            Some((prefix, suffix))
+                if field.targets.iter().all(|target| {
+                    target.spelling.as_ref() == Some(&(prefix.clone(), suffix.clone()))
+                }) =>
+            {
+                spelled_field_range(field.range, &prefix, &suffix)?
+            }
+            _ => field.range,
+        };
         let definitions: Vec<_> = field
             .targets
             .into_iter()
@@ -1351,10 +1359,7 @@ impl<'a> LocalReferencesFinder<'a> {
         if target.is_empty() || !value.contains(target) {
             return;
         }
-        let (Ok(target_len), Ok(suffix_len)) = (
-            TextSize::try_from(target.len()),
-            TextSize::try_from(ATTNAME_SUFFIX.len()),
-        ) else {
+        let Ok(target_len) = TextSize::try_from(target.len()) else {
             return;
         };
         for (index, _) in value.match_indices(target) {
@@ -1365,7 +1370,6 @@ impl<'a> LocalReferencesFinder<'a> {
             let Some(field) = django_field_string_at(self.model, occurrence.start()) else {
                 continue;
             };
-            let attname = TextRange::at(occurrence.start(), target_len + suffix_len);
             // a segment spanning a relation from the model it points at is spelled by the
             // relation's related name, never by the field's own
             let names_target = field
@@ -1373,12 +1377,12 @@ impl<'a> LocalReferencesFinder<'a> {
                 .iter()
                 .filter(|field_target| {
                     !field_target.reverse
-                        && field.range
-                            == if field_target.attname {
-                                attname
-                            } else {
-                                occurrence
+                        && match &field_target.spelling {
+                            Some((prefix, suffix)) => {
+                                spelled_field_range(field.range, prefix, suffix) == Some(occurrence)
                             }
+                            None => field.range == occurrence,
+                        }
                 })
                 .flat_map(|field_target| &field_target.definitions)
                 .filter_map(ResolvedDefinition::definition)

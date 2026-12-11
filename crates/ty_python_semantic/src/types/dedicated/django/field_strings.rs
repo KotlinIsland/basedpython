@@ -23,10 +23,11 @@ use smallvec::SmallVec;
 use super::{
     AdminMiss, AdminOption, FieldResolution, LocalField, LocalFieldsOption, LookupField,
     SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers, admin_registered_models,
-    drf_view_model, field_ref, has_base_named, instance_static_class, is_checked_model_admin,
-    is_meta_fields_entry_valid, is_model, is_registered_model, member_definer_module,
-    meta_fields_declarer, meta_model, metaclass_has_base_named, model_class, own_binding,
-    property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
+    drf_view_model, field_ref, field_spelled_member_declaration, has_base_named,
+    instance_static_class, is_checked_model_admin, is_meta_fields_entry_valid, is_model,
+    is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
+    metaclass_has_base_named, model_class, own_binding, property_constructor_parameters,
+    queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
 use super::{
     KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
@@ -357,6 +358,8 @@ impl<'db> FieldString<'db> {
                 {
                     // the attname, which the serializer reads as the attribute django adds
                     SegmentNames::Attname(relation)
+                } else if let Some(spelled) = spelled_member(db, env, model, value) {
+                    spelled
                 } else if has_attribute(db, env, model, value) {
                     SegmentNames::Attribute(Name::new(value))
                 } else if class_binds(db, declaring, value) {
@@ -446,7 +449,8 @@ impl<'db> FieldString<'db> {
                     && segment.names == SegmentNames::Unknown
                     && has_attribute(db, env, model, path)
                 {
-                    segment.names = SegmentNames::Attribute(Name::new(path));
+                    segment.names = spelled_member(db, env, model, path)
+                        .unwrap_or_else(|| SegmentNames::Attribute(Name::new(path)));
                 }
                 read.failure = option
                     .miss(db, env, admin, model, value)
@@ -810,6 +814,22 @@ fn lookup_names<'db>(
     name: &str,
 ) -> SegmentNames<'db> {
     LookupField::resolve_segment_named(db, env, model, name).1
+}
+
+/// what `name` names where it is a member django adds to `model` spelled from a field's name,
+/// `get_color_display`: the member django adds, never a method of the model's own of that name
+fn spelled_member<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<SegmentNames<'db>> {
+    let (_, field) = field_spelled_member_declaration(db, env, model, name)?;
+    Some(SegmentNames::Spelled {
+        field: Name::new(name.get(field.clone())?),
+        prefix: name.get(..field.start)?.into(),
+        suffix: name.get(field.end..)?.into(),
+    })
 }
 
 /// whether an instance of `model` has the attribute `name`

@@ -50,8 +50,10 @@ pub struct DjangoFieldTarget<'db> {
     pub null: Option<bool>,
     /// whether the segment spans the relation the field declares from the model it points at
     pub reverse: bool,
-    /// whether the segment names the relation by its attname, `author_id` for `author`
-    pub attname: bool,
+    /// the text django spells the member the segment names with before and after the field's
+    /// name, where the segment names a member django spells from it: `("", "_id")` for the
+    /// attname `author_id`, `("get_", "_display")` for `get_color_display`
+    pub spelling: Option<(Box<str>, Box<str>)>,
 }
 
 /// a field a segment of a field string may be completed to
@@ -140,16 +142,23 @@ fn target<'db>(
     model: StaticClassLiteral<'db>,
 ) -> Option<DjangoFieldTarget<'db>> {
     let db = semantic.db();
-    let field = |owner: StaticClassLiteral<'db>, name: &Name, reverse: bool, attname: bool| {
+    let field = |owner: StaticClassLiteral<'db>,
+                 name: &Name,
+                 reverse: bool,
+                 spelling: Option<(Box<str>, Box<str>)>| {
         let (definition, ty) = django::field_declaration(db, owner, name)?;
+        // a member spelled around the name is a method django adds, which isn't the field
+        let is_method = spelling
+            .as_ref()
+            .is_some_and(|(prefix, _)| !prefix.is_empty());
         Some(DjangoFieldTarget {
             owner: owner.name(db).clone(),
             name: name.clone(),
             definitions: vec![ResolvedDefinition::Definition(definition)],
-            ty: Some(ty),
-            null: Some(django::field_is_null(db, definition)),
+            ty: (!is_method).then_some(ty),
+            null: (!is_method).then(|| django::field_is_null(db, definition)),
             reverse,
-            attname,
+            spelling,
         })
     };
     let attribute = |owner: StaticClassLiteral<'db>, name: &Name| {
@@ -165,16 +174,23 @@ fn target<'db>(
             ty: None,
             null: None,
             reverse: false,
-            attname: false,
+            spelling: None,
         })
     };
     match names {
-        django::SegmentNames::Field(name) => field(model, name, false, false),
-        django::SegmentNames::Attname(name) => field(model, name, false, true),
+        django::SegmentNames::Field(name) => field(model, name, false, None),
+        django::SegmentNames::Attname(name) => {
+            field(model, name, false, Some(("".into(), "_id".into())))
+        }
+        django::SegmentNames::Spelled {
+            field: name,
+            prefix,
+            suffix,
+        } => field(model, name, false, Some((prefix.clone(), suffix.clone()))),
         django::SegmentNames::Reverse {
             source,
             field: Some(name),
-        } => field(*source, name, true, false),
+        } => field(*source, name, true, None),
         django::SegmentNames::Attribute(name) => attribute(model, name),
         django::SegmentNames::Declared { class, name } => attribute(*class, name),
         django::SegmentNames::Reverse { field: None, .. }

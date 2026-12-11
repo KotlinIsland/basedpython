@@ -9221,6 +9221,13 @@ pub(in crate::types) enum SegmentNames<'db> {
         source: StaticClassLiteral<'db>,
         field: Option<Name>,
     },
+    /// a member django adds to the model, spelled from the name of the field `field` with
+    /// `prefix` before it and `suffix` after it: `get_color_display` for `color`
+    Spelled {
+        field: Name,
+        prefix: Box<str>,
+        suffix: Box<str>,
+    },
     /// an attribute of the model that is no field: a method or a property
     Attribute(Name),
     /// a field the class reading the string declares itself, a form's or a serializer's

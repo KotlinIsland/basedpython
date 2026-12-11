@@ -1631,15 +1631,25 @@ pub(crate) fn django_spelled_member_definition<'db>(
 }
 
 /// what django appends to a to-one relation's name to spell its attname
-pub(crate) const ATTNAME_SUFFIX: &str = "_id";
+const ATTNAME_SUFFIX: &str = "_id";
 
 /// the range of the relation's name in `attname`, the range of an attname
-pub(crate) fn attname_relation_range(attname: TextRange) -> Option<TextRange> {
-    let suffix = TextSize::try_from(ATTNAME_SUFFIX.len()).ok()?;
-    Some(TextRange::new(
-        attname.start(),
-        attname.end().checked_sub(suffix)?,
-    ))
+fn attname_relation_range(attname: TextRange) -> Option<TextRange> {
+    spelled_field_range(attname, "", ATTNAME_SUFFIX)
+}
+
+/// the range of the field's name in `spelled`, the range of a member django spells from it with
+/// `prefix` before it and `suffix` after it
+pub(crate) fn spelled_field_range(
+    spelled: TextRange,
+    prefix: &str,
+    suffix: &str,
+) -> Option<TextRange> {
+    let start = spelled.start() + TextSize::try_from(prefix.len()).ok()?;
+    let end = spelled
+        .end()
+        .checked_sub(TextSize::try_from(suffix.len()).ok()?)?;
+    (start <= end).then(|| TextRange::new(start, end))
 }
 
 fn definitions_for_callable<'db>(
