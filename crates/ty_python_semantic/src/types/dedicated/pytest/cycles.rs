@@ -567,7 +567,6 @@ fn check_project_cycles(first: usize) -> anyhow::Result<(Vec<Cycle>, BTreeSet<St
 /// settles, whichever file is checked first. each check runs on its own thread, so that a cycle
 /// that never settles fails the test rather than hanging it
 #[test]
-#[ignore = "pytest typing still reads the whole project from bodies"]
 fn pytest_support_never_ties_the_project_into_one_cycle() {
     let mut failures = Vec::new();
     let mut ran_anywhere = BTreeSet::new();
