@@ -226,6 +226,69 @@ reveal_type(Inheriting._default_manager)  # revealed: Manager[Inheriting, QueryS
 reveal_type(Inheriting._base_manager)  # revealed: PostManager
 ```
 
+## A field of `_meta` by its name
+
+`_meta.get_field()` reads a name as a lookup reads a segment of its path: a field the model has, by
+its name or its attname, or a relation another model declares to it, by its query name, which it
+gives as the field's `rel_class`. `pk` is no field's name, and `get_field` raises
+`FieldDoesNotExist` for it as for any name of no field:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Profile(models.Model):
+    author = models.OneToOneField(Author, on_delete=models.CASCADE)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="edited")
+
+reveal_type(Book._meta.get_field("title"))  # revealed: CharField[str | int, str]
+reveal_type(Book._meta.get_field("author_id"))  # revealed: ForeignKey[Author, Author]
+reveal_type(Author._meta.get_field("book"))  # revealed: ManyToOneRel
+reveal_type(Author._meta.get_field("edited"))  # revealed: ManyToOneRel
+reveal_type(Author._meta.get_field("profile"))  # revealed: OneToOneRel
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `get_field`)"
+Book._meta.get_field("titel")
+# error: [invalid-field-lookup] "Model `Book` has no field `pk` (in `get_field`)"
+Book._meta.get_field("pk")
+# error: [invalid-field-lookup] "Model `Author` has no field `book_set` (in `get_field`)"
+Author._meta.get_field("book_set")
+```
+
+The `_meta` of an instance may be a subclass's, which may have more fields:
+
+`read.py`:
+
+```py
+from main import Book
+
+def read(book: Book) -> None:
+    reveal_type(book._meta.get_field("title"))  # revealed: CharField[str | int, str]
+    book._meta.get_field("chapter")  # ok
+```
+
 ## Queryset methods the stubs leave off `Manager`
 
 django's `Manager` is a class `BaseManager.from_queryset(QuerySet)` makes, so it has every

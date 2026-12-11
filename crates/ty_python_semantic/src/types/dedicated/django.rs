@@ -10596,6 +10596,95 @@ pub(in crate::types) enum RefreshFieldFailure {
     Path,
 }
 
+/// what django's `Options.get_field` gives for a name
+pub(in crate::types) enum GetField<'db> {
+    /// a field, an instance of this type
+    Field(Type<'db>),
+    /// it raises `FieldDoesNotExist`
+    Unknown,
+    /// what it gives isn't read here
+    Unread,
+}
+
+/// the model `receiver`, the receiver of a call of `get_field`, is the `_meta` of, where the method
+/// is django's `Options.get_field`
+pub(in crate::types) fn get_field_model<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    let ClassType::Generic(options) = nominal_class(db, env, receiver)? else {
+        return None;
+    };
+    if !first_declarer(db, ClassType::Generic(options), "get_field")
+        .is_some_and(|declarer| is_class_named(db, declarer, "django.db.models.options", "Options"))
+    {
+        return None;
+    }
+    let [model] = options.specialization(db).types(db) else {
+        return None;
+    };
+    instance_static_class(db, env, *model).filter(|model| is_model(db, *model))
+}
+
+/// what django's `Options.get_field` gives for `name` on the `_meta` of `model`
+///
+/// it reads a name as a lookup reads a segment of its path, but for `pk`, which the query
+/// replaces and `get_field` doesn't know: a forward field by its name or its attname, and else a
+/// relation another model declares to this one by its query name, which it gives as the
+/// `rel_class` of the field declaring it
+pub(in crate::types) fn get_field<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> GetField<'db> {
+    if name == "pk" {
+        return GetField::Unknown;
+    }
+    let field = |found| match found {
+        LookupField::Field(FieldRef {
+            declared_type: Some(declared),
+            ..
+        }) => GetField::Field(declared),
+        _ => GetField::Unread,
+    };
+    match LookupField::resolve(db, env, model, name) {
+        LookupField::Field(FieldRef {
+            attname_of: Some(relation),
+            ..
+        }) => field(LookupField::resolve(db, env, model, &relation)),
+        found @ LookupField::Field(_) => field(found),
+        LookupField::Reverse {
+            source,
+            field: Some(field),
+        } => source
+            .fields(db, None, CodeGeneratorKind::Django)
+            .get(&field)
+            .and_then(|field| {
+                field
+                    .declared_ty
+                    .member(db, env, "rel_class")
+                    .place
+                    .ignore_possibly_undefined()
+            })
+            .and_then(|rel_class| match rel_class {
+                Type::SubclassOf(subclass_of) => Some(Type::instance(
+                    db,
+                    env,
+                    subclass_of.subclass_of().into_class(db, env)?,
+                )),
+                Type::ClassLiteral(class) => {
+                    Some(Type::instance(db, env, class.default_specialization(db)))
+                }
+                _ => None,
+            })
+            .map_or(GetField::Unread, GetField::Field),
+        LookupField::Reverse { field: None, .. } | LookupField::Undetermined => GetField::Unread,
+        LookupField::Unknown => GetField::Unknown,
+    }
+}
+
 /// resolve a name `refresh_from_db(fields=...)` is given against `model`
 ///
 /// django drops a name of a relation the instance has prefetched, refuses a `__` path, and hands

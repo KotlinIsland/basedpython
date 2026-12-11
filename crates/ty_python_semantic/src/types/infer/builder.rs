@@ -13872,6 +13872,56 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// Refine a call of django's `Options.get_field` given a literal name to the field it gives,
+    /// and report a name it raises `FieldDoesNotExist` for.
+    fn check_django_get_field_call(
+        &self,
+        bound_method: crate::types::BoundMethodType<'db>,
+        overload: &mut Binding<'db>,
+        call_expression: &ast::ExprCall,
+    ) {
+        let env = self.program_environment();
+        let db = self.db();
+        if bound_method
+            .function(db)
+            .is_none_or(|function| function.name(db) != "get_field")
+        {
+            return;
+        }
+        let Some(model) = django::get_field_model(db, env, bound_method.self_instance(db)) else {
+            return;
+        };
+        let Some(name) = call_expression
+            .arguments
+            .find_argument_value("field_name", 0)
+            .filter(|_| call_expression.arguments.len() == 1)
+        else {
+            return;
+        };
+        let Some(literal) = self.expression_type(name).as_string_literal() else {
+            return;
+        };
+        let field_name = literal.value(db);
+        match django::get_field(db, env, model, field_name) {
+            django::GetField::Field(field) => overload.set_return_type(field),
+            // the `_meta` of an instance, or of a `type[M]`, may be a subclass's, of more fields
+            django::GetField::Unknown
+                if let ast::Expr::Attribute(get_field) = call_expression.func.as_ref()
+                    && let ast::Expr::Attribute(meta) = get_field.value.as_ref()
+                    && let Type::ClassLiteral(owner) = self.expression_type(&meta.value)
+                    && owner.as_static() == Some(model) =>
+            {
+                if let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, name) {
+                    builder.into_diagnostic(format_args!(
+                        "Model `{}` has no field `{field_name}` (in `get_field`)",
+                        model.name(db)
+                    ));
+                }
+            }
+            django::GetField::Unknown | django::GetField::Unread => {}
+        }
+    }
+
     /// Refine a call to one of the `re` module functions from the capture groups
     /// of its pattern argument, and report a pattern that `re.compile` would
     /// reject.
@@ -14757,6 +14807,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.check_django_queryset_call(bound_method, call_expression);
                         self.check_django_sliced_queryset_call(bound_method, call_expression);
                         self.check_django_model_method_call(bound_method, call_expression);
+                        self.check_django_get_field_call(bound_method, overload, call_expression);
                         self.check_regex_method_call(bound_method, overload, call_expression);
                     }
                     Type::Never => {
