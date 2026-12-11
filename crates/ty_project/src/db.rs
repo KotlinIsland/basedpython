@@ -1273,7 +1273,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use ruff_db::Db as _;
-    use ruff_db::files::{File, FileRootKind, system_path_to_file};
+    use ruff_db::files::{File, FilePath, FileRootKind, system_path_to_file};
     use ruff_db::system::{DbWithWritableSystem as _, MemoryFileSystem, SystemPathBuf, TestSystem};
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_trivia::textwrap::dedent;
@@ -1485,13 +1485,19 @@ mod tests {
         Ok(())
     }
 
-    fn sorted_paths(db: &ProjectDatabase, files: impl IntoIterator<Item = File>) -> Vec<String> {
-        let mut paths: Vec<String> = files
+    fn sorted_paths(db: &ProjectDatabase, files: impl IntoIterator<Item = File>) -> Vec<FilePath> {
+        let mut paths: Vec<FilePath> = files
             .into_iter()
-            .map(|file| file.path(db).to_string())
+            .map(|file| file.path(db).clone())
             .collect();
-        paths.sort();
+        paths.sort_by_cached_key(ToString::to_string);
         paths
+    }
+
+    // the memory file system writes a path with the host's separator, which a path compares
+    // equal through and a string does not
+    fn system_paths<const N: usize>(paths: [&str; N]) -> Vec<FilePath> {
+        paths.into_iter().map(FilePath::system).collect()
     }
 
     /// a project of two files and a directory its configuration excludes
@@ -1518,14 +1524,17 @@ mod tests {
         let (_, mut db) = project_with_an_excluded_directory()?;
         let project = db.project();
         let whole = sorted_paths(&db, project.files(&db).iter());
-        assert_eq!(whole, ["/project/app/views.py", "/project/manage.py"]);
+        assert_eq!(
+            whole,
+            system_paths(["/project/app/views.py", "/project/manage.py"])
+        );
         assert_eq!(sorted_paths(&db, project.source_files(&db).iter()), whole);
 
         project.set_included_paths(&mut db, vec![SystemPathBuf::from("/project/app/views.py")]);
 
         assert_eq!(
             sorted_paths(&db, project.files(&db).iter()),
-            ["/project/app/views.py"]
+            system_paths(["/project/app/views.py"])
         );
         assert_eq!(sorted_paths(&db, project.source_files(&db).iter()), whole);
 
@@ -1561,11 +1570,11 @@ mod tests {
 
         assert_eq!(
             sorted_paths(&db, project.source_files(&db).iter()),
-            ["/project/app/urls.py", "/project/app/views.py"]
+            system_paths(["/project/app/urls.py", "/project/app/views.py"])
         );
         assert_eq!(
             sorted_paths(&db, project.files(&db).iter()),
-            ["/project/app/views.py"]
+            system_paths(["/project/app/views.py"])
         );
 
         Ok(())
