@@ -366,6 +366,9 @@ pub(in crate::types) enum Unread<'db> {
     CallHook(Option<ProgramFile<'db>>),
     /// the signature of the test, which is not read
     Signature(Definition<'db>),
+    /// the parametrization of the fixture, which is not read: its `params`, or whether it asks
+    /// for the fixture it overrides, whose `params` pytest then passes it
+    Parametrization(Definition<'db>),
     /// the lookup does not settle what pytest gives: which fixture it gives depends on what was
     /// asked for before, as for a fixture asking for a name while an override of it is set up,
     /// or no one place decides the request, as for a fixture whose tests' nodes disagree
@@ -3431,12 +3434,27 @@ pub(in crate::types) fn request_param_type<'db>(
     receiver: &ast::ExprName,
     receiver_type: Type<'db>,
 ) -> Option<Type<'db>> {
+    request_param_site(db, env, file, receiver, receiver_type).map(|(_, ty)| ty)
+}
+
+/// the fixture whose `request.param`, read off `receiver`, of type `receiver_type`, in `file`, is
+/// typed by [`request_param_type`], with that type
+fn request_param_site<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    receiver: &ast::ExprName,
+    receiver_type: Type<'db>,
+) -> Option<(FunctionType<'db>, Type<'db>)> {
     let function = request_owner(db, env, file, receiver, receiver_type, RoleReading::Home)?;
     if function_framework_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
         return None;
     }
     let values = values::home_request_params(db, function.definition(db))?;
-    passed_type(db, env, values.iter().map(|value| value.ty))
+    Some((
+        function,
+        passed_type(db, env, values.iter().map(|value| value.ty))?,
+    ))
 }
 
 /// the function, a test or a fixture, whose `request` the `request.param` at `attribute`, read off

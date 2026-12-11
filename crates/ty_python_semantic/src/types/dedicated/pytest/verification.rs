@@ -44,6 +44,9 @@
 //! fixtures may be set up in another order, so a fixture's request may also take what any level
 //! of the name gives it that it may be asked for under (see [`levels_reaching`])
 //!
+//! each fixture set up for the item is passed the parameter the item's case holds for the name it
+//! is set up under as its `request.param`, which is a value site too (see [`Replay::param`])
+//!
 //! pytest's own `pytest_pyfunc_call` calls the test with the values it set up. an implementation
 //! of a `conftest.py` or a plugin that is not a wrapper calls it in pytest's place, with whatever
 //! arguments it gives it, so the test's own value sites are undetermined there, while the fixtures
@@ -69,7 +72,9 @@ use super::plugins::{
     ITEM_HOOK, PYFUNC_CALL_HOOK, PluginScope, SessionPlugins, implements_hook,
     implements_non_wrapper_hook, session_plugins,
 };
-use super::values::{DirectValues, PassedValue, item_direct_values};
+use super::values::{
+    DeclaredParams, DirectValues, PassedValue, declared_params, item_direct_values,
+};
 use super::{
     FixtureLookup, FixtureSource, ReplayedLookup, Requester, Unread, collected_role,
     has_unreadable_parametrize, inherited_class_patch, may_be_supplied_otherwise, replayed_lookup,
@@ -112,6 +117,9 @@ struct ItemTree<'db> {
     /// what each name a fixture pytest sets up for the item asks for is passed, by the fixture's
     /// definition
     fixtures: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
+    /// what pytest passes each fixture it sets up for the item as its `request.param`, by the
+    /// fixture's definition, with the name it sets it up under (see [`Replay::param`])
+    params: Box<[(Definition<'db>, Name, SiteValue<'db>)]>,
     /// the fixtures pytest sets up for the item that are abstract methods with a trivial body,
     /// with the name it sets each up under (see [`abstract_fixtures`])
     abstract_fixtures: Box<[(Definition<'db>, Name)]>,
@@ -190,6 +198,54 @@ pub(super) fn site_values<'db>(
             }
         }
         Some(FunctionFrameworkRole::Composable) | None => {}
+    }
+    values
+}
+
+/// what pytest passes the fixture `function` as its `request.param` at each item it may set it up
+/// for, with the item's node and test and the name it sets the fixture up under. an item that is
+/// not read, where the fixtures its node's tests use are bounded, passes what is not known
+///
+/// the fixture's body is typed with the `params` of its name's chain at its home (see
+/// [`super::values::home_request_params`]), while an item passes what its own `parametrize` marks
+/// pass the name indirectly, or the `params` of the chain from the item's node:
+///
+/// ```py
+/// # conftest.py
+/// @pytest.fixture(params=["eu", "us"])
+/// def region(request): ...  # `request.param` is typed `Literal["eu", "us"]`
+///
+/// # test_a.py
+/// @pytest.mark.parametrize("region", ["high"], indirect=True)
+/// def test_high(region): ...  # passes the conftest's `region` `"high"`
+/// ```
+pub(super) fn request_param_values<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Vec<(CollectionNode<'db>, Definition<'db>, Name, SiteValue<'db>)> {
+    let definition = function.definition(db);
+    let mut values = Vec::new();
+    if collected_role(db, function) != Some(FunctionFrameworkRole::PytestFixture) {
+        return values;
+    }
+    for (node, test, bounded) in fixture_items(db, definition) {
+        let tree = item_tree(db, Item::new(db, node.clone(), test));
+        if let Some(unread) = tree.given_up {
+            if bounded {
+                values.push((
+                    node.clone(),
+                    test,
+                    function.name(db).clone(),
+                    SiteValue::Undetermined(unread),
+                ));
+            }
+            continue;
+        }
+        for (fixture, name, value) in &tree.params {
+            if *fixture == definition {
+                values.push((node.clone(), test, name.clone(), value.clone()));
+            }
+        }
     }
     values
 }
@@ -455,6 +511,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     }
 
     let direct = item_direct_values(db, test, node);
+    let indirect: FxHashMap<Name, DirectValues<'db>> = direct.indirect.iter().cloned().collect();
     let unread_marks = if has_unreadable_parametrize(db, &env, test_function) {
         Some(Unread::FunctionMarks(test))
     } else {
@@ -465,6 +522,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         env: &env,
         node,
         direct: direct.names.iter().cloned().collect(),
+        indirect,
         unread_marks,
         generates_any,
         levels: FxHashMap::default(),
@@ -472,10 +530,14 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
         set_up: FxHashSet::default(),
         stack: Vec::new(),
         fixtures: Vec::new(),
+        closure_names: FxHashSet::default(),
+        params: FxHashMap::default(),
+        passed_params: Vec::new(),
         abstract_fixtures: Vec::new(),
         open,
     };
     let order = replay.closure(&initial);
+    replay.closure_names = order.iter().cloned().collect();
     let mut test_values = Vec::new();
     let mut requested: FxHashMap<Name, Option<SiteValue<'db>>> = FxHashMap::default();
     for name in order {
@@ -499,6 +561,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     ItemTree {
         test: test_values.into_boxed_slice(),
         fixtures: replay.fixtures.into_boxed_slice(),
+        params: replay.passed_params.into_boxed_slice(),
         abstract_fixtures: replay.abstract_fixtures.into_boxed_slice(),
         open: replay.open,
         given_up: None,
@@ -546,6 +609,8 @@ struct Replay<'a, 'db> {
     node: &'a CollectionNode<'db>,
     /// what the item's `parametrize` marks pass directly, by name
     direct: FxHashMap<Name, DirectValues<'db>>,
+    /// what the item's `parametrize` marks pass the fixture of a name indirectly, by name
+    indirect: FxHashMap<Name, DirectValues<'db>>,
     /// a source of the item's marks that is not read, which may pass any name
     unread_marks: Option<Unread<'db>>,
     /// a `pytest_generate_tests` hook of a plugin may parametrize any name
@@ -559,6 +624,12 @@ struct Replay<'a, 'db> {
     /// the names of the fixtures being set up, outermost first
     stack: Vec<Name>,
     fixtures: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
+    /// the names pytest computes for the item (see [`Replay::closure`])
+    closure_names: FxHashSet<Name>,
+    /// what pytest passes a fixture set up under each name as its `request.param`, computed so far
+    params: FxHashMap<Name, Option<SiteValue<'db>>>,
+    /// what each fixture set up is passed as its `request.param`, with the name it is set up under
+    passed_params: Vec<(Definition<'db>, Name, SiteValue<'db>)>,
     abstract_fixtures: Vec<(Definition<'db>, Name)>,
     open: bool,
 }
@@ -708,6 +779,77 @@ impl<'db> Replay<'_, 'db> {
         Some(value)
     }
 
+    /// what pytest passes each fixture it sets up under `name` as its `request.param`, the
+    /// parameter the item's case holds for the name (`FixtureRequest._compute_fixture_value`),
+    /// `None` where it holds none, and the fixture's read of it fails the test
+    ///
+    /// pytest's own `pytest_generate_tests` gives the case one for a name it computes for the item,
+    /// and none for a name only `getfixturevalue` asks for: a `parametrize` mark of the test that
+    /// names the name takes precedence, and one that passes it indirectly passes its values;
+    /// otherwise it walks the fixtures of the name from the nearest out, and takes the `params` of
+    /// the first that declares any, while each fixture before it asks for the one it overrides.
+    /// every fixture of the name set up for the item is passed the same parameter. a binding of a
+    /// dynamic value that may hold a fixture of the name passes a parameter of a dynamic type,
+    /// which any type admits, so the walk goes on past it to the fixtures behind it
+    fn param(&mut self, name: &Name) -> Option<SiteValue<'db>> {
+        if let Some(param) = self.params.get(name) {
+            return param.clone();
+        }
+        let param = self.compute_param(name);
+        self.params.insert(name.clone(), param.clone());
+        param
+    }
+
+    fn compute_param(&mut self, name: &Name) -> Option<SiteValue<'db>> {
+        // in an open item, a name may be computed for it that the replay did not meet
+        if !self.open && !self.closure_names.contains(name) {
+            return None;
+        }
+        if let Some(indirect) = self.indirect.get(name) {
+            return Some(match indirect {
+                DirectValues::Read(values) => SiteValue::Direct(values.clone()),
+                DirectValues::Unread => SiteValue::Undetermined(Unread::MarkValues),
+            });
+        }
+        let mut values: FxIndexSet<PassedValue<'db>> = FxIndexSet::default();
+        let mut index = 0;
+        loop {
+            let found = match self.level(name, index).lookup {
+                FixtureLookup::Found(found) => found,
+                FixtureLookup::Undetermined(unread) => {
+                    return Some(SiteValue::Undetermined(unread));
+                }
+                FixtureLookup::Missing | FixtureLookup::Request => break,
+            };
+            // of fixtures that are equally viable, the walk goes on past any that asks for the
+            // one it overrides
+            let mut goes_on = false;
+            for (fixture, _) in &found {
+                match declared_params(self.db, *fixture) {
+                    None => {
+                        return Some(SiteValue::Undetermined(Unread::Parametrization(*fixture)));
+                    }
+                    Some(DeclaredParams::Values(declared)) => {
+                        values.extend(declared.iter().copied());
+                    }
+                    Some(DeclaredParams::None) => {
+                        let Some((asked, _)) = fixture_requests(self.db, *fixture) else {
+                            return Some(SiteValue::Undetermined(Unread::Parametrization(
+                                *fixture,
+                            )));
+                        };
+                        goes_on |= asked.contains(name);
+                    }
+                }
+            }
+            if !goes_on {
+                break;
+            }
+            index += 1;
+        }
+        (!values.is_empty()).then(|| SiteValue::Direct(values.into_iter().collect()))
+    }
+
     /// sets the fixture `fixture` up under `name`, requesting each name it asks for, unless it is
     /// set up already
     fn set_up(&mut self, fixture: Definition<'db>, name: &Name) {
@@ -718,6 +860,13 @@ impl<'db> Replay<'_, 'db> {
             self.open = true;
             return;
         };
+        // a fixture a call of `pytest.fixture` declares is checked through its function
+        if function.is_some()
+            && matches!(fixture.kind(self.db), DefinitionKind::Function(_))
+            && let Some(param) = self.param(name)
+        {
+            self.passed_params.push((fixture, name.clone(), param));
+        }
         if let Some(function) = function
             && definition_abstractness(self.db, self.env, fixture) == Abstractness::Abstract
             && function.has_trivial_body(self.db)

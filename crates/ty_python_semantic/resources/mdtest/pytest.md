@@ -12923,7 +12923,8 @@ def test_bob(user, other) -> None:
 
 A mark that passes a fixture with `params` values indirectly hands it those instead, but where the
 fixture is written `request.param` takes the types of its `params`, and the fixture provides their
-promoted type:
+promoted type. A test whose mark passes a value of another type is reported where the fixture reads
+`request.param` (see below):
 
 `test_level.py`:
 
@@ -12932,6 +12933,7 @@ import pytest
 
 @pytest.fixture(params=[1])
 def level(request):
+    # error: [inconsistent-fixture-type] "Fixture `level` is set up for `test_level` collected under `test_level.py`, where `request.param` is passed `Literal["high"]`, but its body was typed with `Literal[1]`"
     reveal_type(request.param)  # revealed: Literal[1]
     return request.param
 
@@ -13297,7 +13299,7 @@ def config(request):
     reveal_type(request.param)  # revealed: dict[str, int]
     return len(request.param)
 
-@pytest.mark.parametrize("config", [["a"]], indirect=True)
+@pytest.mark.parametrize("config", [{"k": 2}], indirect=True)
 def test_config(config) -> None:
     reveal_type(config)  # revealed: int
 ```
@@ -14293,6 +14295,179 @@ import pytest
 
 @pytest.mark.parametrize("other", [1], indirect=True)
 def test_sub(other) -> None: ...
+```
+
+## `request.param` is checked at each test that sets the fixture up
+
+Where a fixture is written, `request.param` takes the types of the `params` along its chain there,
+but pytest passes it what each test it is set up for parametrizes its name with. Every fixture of
+the name pytest sets up for the test is passed the same parameter, so a test that passes one of
+another type is reported where the fixture first reads `request.param`, naming where pytest collects
+the test:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import FixtureRequest as FixtureRequest
+from _pytest.fixtures import fixture as fixture
+from _pytest.mark.structures import MarkGenerator as MarkGenerator
+from _pytest.mark.structures import param as param
+
+mark: MarkGenerator
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/mark/structures.pyi`:
+
+```pyi
+from typing import Any, Callable, NamedTuple, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+class ParameterSet(NamedTuple):
+    values: tuple[object, ...]
+    marks: tuple[Any, ...]
+    id: str | None
+
+class MarkDecorator:
+    @overload
+    def __call__(self, function: F) -> F: ...
+    @overload
+    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+class MarkGenerator:
+    def __getattr__(self, name: str) -> MarkDecorator: ...
+
+def param(*values: object, marks: Any = (), id: Any = None) -> ParameterSet: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureRequest:
+    param: Any
+    def getfixturevalue(self, argname: str) -> Any: ...
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(
+    function: Callable[..., Any], *, scope: str = ..., params: Any = None, name: str | None = None
+) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., params: Any = None, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+A `parametrize` mark of the test that passes the name indirectly passes its values:
+
+`marked/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=["eu", "us"])
+def region(request):
+    # error: [inconsistent-fixture-type] "Fixture `region` is set up for `test_high` collected under `marked/test_marked.py`, where `request.param` is passed `Literal["high"]`, but its body was typed with `Literal["eu", "us"]`"
+    reveal_type(request.param)  # revealed: Literal["eu", "us"]
+    return request.param
+```
+
+`marked/test_marked.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("region", ["eu"], indirect=True)
+def test_eu(region) -> None: ...
+@pytest.mark.parametrize("region", ["high"], indirect=True)
+def test_high(region) -> None: ...
+```
+
+Otherwise pytest takes the `params` of the nearest fixture of the name that declares any, stepping
+to the fixture each one overrides while it asks for it. An override nearer the test that declares
+`params` of its own and asks for the fixture it overrides passes those to both:
+
+`override/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1])
+def level(request):
+    # error: [inconsistent-fixture-type] "Fixture `level` is set up for `test_override` collected under `override/sub/test_override.py`, where `request.param` is passed `Literal["high", "low"]`, but its body was typed with `Literal[1]`"
+    return request.param
+```
+
+`override/sub/test_override.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=["high", "low"])
+def level(level, request):
+    return (level, request.param)
+
+def test_override(level) -> None: ...
+```
+
+Where what a test passes cannot be read, such as `params` that are not written out as a list or
+tuple, the read is reported as unverifiable, naming that source:
+
+`unread/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[b"a"])
+def code(request):
+    # error: [unverifiable-fixture-type] "Fixture `code` is set up for `test_unread` collected under `unread/sub/test_unread.py`, where the parametrization of fixture `code` of `unread/sub/test_unread.py` is not read, so `request.param` cannot be verified against `Literal[b"a"]`, the type its body was typed with"
+    return request.param
+```
+
+`unread/sub/test_unread.py`:
+
+```py
+import pytest
+
+CODES = [b"b"]
+
+@pytest.fixture(params=CODES)
+def code(code):
+    return code
+
+def test_unread(code) -> None: ...
 ```
 
 ## `request.param` of a fixture pytest passes no parameter

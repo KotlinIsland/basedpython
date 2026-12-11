@@ -15,6 +15,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{self as ast, AnyNodeRef, ExprRef};
 use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::FxHashSet;
 use ty_python_core::ProgramFile;
 use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
 use ty_python_core::{global_scope, place_table, semantic_index};
@@ -31,8 +32,8 @@ use super::{
     ParametrizedValue, ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type,
     home_lookup, home_parametrized_values, injected_parameter_type, is_fixture_request,
     is_own_name, missing_request_param, missing_under, node_id, parametrized_values,
-    report_unknown_fixture, requested_fixture_names, requests_may_be_recursive, resolution_of,
-    resolve_fixture, scope_mismatch, test_marks_may_be_unread,
+    report_unknown_fixture, request_param_site, requested_fixture_names, requests_may_be_recursive,
+    resolution_of, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
 use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
 use crate::types::context::InferContext;
@@ -73,6 +74,7 @@ pub(in crate::types) fn report_function_checks(
         file,
         parsed: &parsed,
         contexts: FxIndexMap::default(),
+        request_params_checked: FxHashSet::default(),
     };
     for function in nodes.functions {
         checks.check_function(function);
@@ -129,6 +131,9 @@ struct Checks<'db, 'a> {
     parsed: &'a ParsedModuleRef,
     /// the context of each scope a diagnostic is reported in
     contexts: FxIndexMap<FileScopeId, InferContext<'db, 'a>>,
+    /// the fixtures whose `request.param` was checked at the items that set them up, at the
+    /// first read of it
+    request_params_checked: FxHashSet<FunctionType<'db>>,
 }
 
 impl<'db, 'a> Checks<'db, 'a> {
@@ -411,6 +416,7 @@ impl<'db, 'a> Checks<'db, 'a> {
                             name,
                             range,
                             typed,
+                            kind: SiteKind::Parameter,
                         };
                         self.report_unverifiable(scope, &site, &node, test, *unread);
                     }
@@ -533,8 +539,12 @@ impl<'db, 'a> Checks<'db, 'a> {
                 site.function.name(db)
             )
         };
+        let shown = match site.kind {
+            SiteKind::Parameter => name.as_str(),
+            SiteKind::RequestParam => "request.param",
+        };
         let mut diagnostic = builder.into_diagnostic(format_args!(
-            "{item}, where {}, so `{name}` cannot be verified against `{}`, \
+            "{item}, where {}, so `{shown}` cannot be verified against `{}`, \
              the type its body was typed with",
             source.description,
             site.typed.display(db, env),
@@ -552,10 +562,16 @@ impl<'db, 'a> Checks<'db, 'a> {
                     .message("pytest collects the test through this name"),
             );
         }
-        diagnostic.info(
-            "annotate the parameter with a type every value pytest may pass it has, \
-             or with `Any` where that is not known",
-        );
+        match site.kind {
+            SiteKind::Parameter => diagnostic.info(
+                "annotate the parameter with a type every value pytest may pass it has, \
+                 or with `Any` where that is not known",
+            ),
+            SiteKind::RequestParam => diagnostic.info(
+                "`request.param` is typed with the `params` declared along the fixture's chain \
+                 where it is written",
+            ),
+        }
     }
 
     /// reports each item of the test `function`, whose name is at `range`, where pytest calls a
@@ -803,6 +819,7 @@ impl<'db, 'a> Checks<'db, 'a> {
         {
             receiver_type = present;
         }
+        self.check_request_param_items(scope, attribute, receiver, receiver_type);
         let Some(function) =
             missing_request_param(db, self.env, scope_id, attribute, receiver, receiver_type)
         else {
@@ -838,6 +855,108 @@ impl<'db, 'a> Checks<'db, 'a> {
     }
 }
 
+impl<'db> Checks<'db, '_> {
+    /// checks what pytest passes the fixture whose `request.param` `attribute` reads, off
+    /// `receiver` of type `receiver_type`, at each item it sets the fixture up for, against the
+    /// type the read was typed with: the `params` of the fixture's chain at its home (see
+    /// [`verification::request_param_values`]). where a source the checker cannot read may pass
+    /// it, it is reported as `unverifiable-fixture-type` instead, unless that type is gradual.
+    /// every read of a fixture's `request.param` is typed alike, so only the first is reported
+    fn check_request_param_items(
+        &mut self,
+        scope: FileScopeId,
+        attribute: &ast::ExprAttribute,
+        receiver: &ast::ExprName,
+        receiver_type: Type<'db>,
+    ) {
+        let (db, env) = (self.db, self.env);
+        let Some((function, typed)) =
+            request_param_site(db, env, self.file, receiver, receiver_type)
+        else {
+            return;
+        };
+        if !self.request_params_checked.insert(function) {
+            return;
+        }
+        let gradual = match typed {
+            Type::Union(union) => union.elements(db).iter().any(Type::is_dynamic),
+            _ => false,
+        };
+        let mut unverified: Vec<Unread<'db>> = Vec::new();
+        let mut reported: Vec<Type<'db>> = Vec::new();
+        for (node, test, name, value) in verification::request_param_values(db, function) {
+            let values = match value {
+                SiteValue::Direct(values) => values,
+                SiteValue::Undetermined(unread) => {
+                    if !gradual && !unverified.contains(&unread) {
+                        unverified.push(unread);
+                        let site = Site {
+                            function,
+                            name: &name,
+                            range: attribute.range(),
+                            typed,
+                            kind: SiteKind::RequestParam,
+                        };
+                        self.report_unverifiable(scope, &site, &node, test, unread);
+                    }
+                    continue;
+                }
+                SiteValue::Fixtures { .. } => continue,
+            };
+            let mut passed = Vec::new();
+            let mut first = None;
+            for value in &values {
+                if value.ty.is_dynamic() || value.ty.is_assignable_to(db, env, typed) {
+                    continue;
+                }
+                first.get_or_insert(*value);
+                passed.push(value.ty);
+            }
+            let Some(first) = first else {
+                continue;
+            };
+            let passed = UnionType::from_elements(db, env, passed);
+            if reported.contains(&passed) {
+                continue;
+            }
+            reported.push(passed);
+            let Some((node_id, binding)) = node_id(db, &node) else {
+                continue;
+            };
+            let Some(builder) = self
+                .context(scope)
+                .report_lint(&INCONSISTENT_FIXTURE_TYPE, attribute)
+            else {
+                continue;
+            };
+            let test_name = infer_definition_types(db, test)
+                .function_type(test)
+                .map(|test| test.name(db).clone());
+            let test_name = test_name.as_ref().map_or("the test", Name::as_str);
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "Fixture `{}` is set up for `{test_name}` collected under `{node_id}`, \
+                 where `request.param` is passed `{}`, but its body was typed with `{}`",
+                function.name(db),
+                passed.display(db, env),
+                typed.display(db, env),
+            ));
+            diagnostic.annotate(
+                Annotation::secondary(
+                    Span::from(first.definition.program_file(db).file(db)).with_range(first.range),
+                )
+                .message("value passed here"),
+            );
+            if let Some(binding) = binding {
+                let module = parsed_module(db, binding.python_file(db)).load(db);
+                diagnostic.annotate(
+                    Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                        .message("pytest collects the test through this name"),
+                );
+            }
+        }
+    }
+}
+
 /// what the fixtures `fixtures`, found for an item of `node`, provide, `None` where one of them
 /// provides a type that cannot be derived (see [`fixture_value_type`])
 fn provided_type<'db>(
@@ -859,12 +978,22 @@ fn provided_type<'db>(
     Some(UnionType::from_elements(db, env, provided))
 }
 
-/// a value site: the parameter `name` of `function`, at `range`, whose body was typed with `typed`
+/// a value site of `function`, at `range`, whose body was typed with `typed`: its parameter
+/// `name`, or its `request.param` as pytest sets it up under `name`
 struct Site<'db, 'a> {
     function: FunctionType<'db>,
     name: &'a Name,
     range: TextRange,
     typed: Type<'db>,
+    kind: SiteKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiteKind {
+    /// a parameter pytest fills
+    Parameter,
+    /// a read of `request.param` in a fixture
+    RequestParam,
 }
 
 /// a source of what pytest passes that the checker cannot read, as a report names it
@@ -1053,6 +1182,14 @@ fn describe_unread<'db>(
         Unread::Signature(function) => {
             ("the test's signature is not read".to_string(), at(function))
         }
+        Unread::Parametrization(fixture) => (
+            format!(
+                "the parametrization of fixture `{}` of `{}` is not read",
+                definition_name(db, fixture),
+                relative_path(db, fixture.program_file(db))
+            ),
+            at(fixture),
+        ),
         Unread::Unsettled => (
             format!("which fixture pytest gives `{name}` is not known"),
             None,

@@ -56,7 +56,9 @@
 //! registered under indirectly. the fixture's body is typed with the `params` of the chain at its
 //! home (see [`home_request_params`]). the check pass reads whether pytest passes the fixture a
 //! parameter at all where the tests of every module of the project that may pass one of those
-//! names, or that imports such a module, are read as above (see [`request_params`])
+//! names, or that imports such a module, are read as above (see [`request_params`]), and checks
+//! what each item that sets the fixture up passes it against that type (see
+//! [`super::verification::request_param_values`])
 //!
 //! the marks and values are read without inferring a test's signature or body, but reading the
 //! modules that may collect a test infers what they bind, a star import of the fixture's module
@@ -733,6 +735,9 @@ fn home_test_direct_values<'db>(
 /// it, and one that writes to an item's or a mark's own state is outside what is verified
 pub(super) struct ItemDirectValues<'db> {
     pub(super) names: Box<[(Name, DirectValues<'db>)]>,
+    /// each name a mark passes to the fixture of the name, as its `request.param`, with what it
+    /// passes it
+    pub(super) indirect: Box<[(Name, DirectValues<'db>)]>,
     pub(super) unread: Option<Unread<'db>>,
 }
 
@@ -745,6 +750,7 @@ pub(super) fn item_direct_values<'db>(
     if is_generator_test(db, test) {
         return ItemDirectValues {
             names: Box::default(),
+            indirect: Box::default(),
             unread: None,
         };
     }
@@ -752,8 +758,40 @@ pub(super) fn item_direct_values<'db>(
     let marks = node_marks(db, test, node, version, ChangeReading::Item);
     ItemDirectValues {
         names: direct_values_under(std::slice::from_ref(&marks)),
+        indirect: indirect_values_under(&marks),
         unread: marks.unread,
     }
+}
+
+/// each name the `parametrize` marks read under one node pass indirectly, to the fixture of the
+/// name as its `request.param`, with what they pass it: values a mark that may be changed passes,
+/// or that are not read, are [`DirectValues::Unread`]. a name passed by two marks fails the
+/// test's collection, and pytest runs none of its cases
+fn indirect_values_under<'db>(node: &NodeMarks<'db>) -> Box<[(Name, DirectValues<'db>)]> {
+    let mut names: FxIndexSet<&Name> = FxIndexSet::default();
+    for passed in node.marks.iter().flat_map(|mark| &mark.names) {
+        if passed.indirect == Some(true) {
+            names.insert(&passed.name);
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let mut passing = node
+                .marks
+                .iter()
+                .flat_map(|mark| &mark.names)
+                .filter(|passed| passed.name == *name);
+            let values = match (passing.next(), passing.next()) {
+                (Some(passed), None) if !node.changed => match &passed.values {
+                    Some(values) => DirectValues::Read(values.clone()),
+                    None => DirectValues::Unread,
+                },
+                _ => DirectValues::Unread,
+            };
+            (name.clone(), values)
+        })
+        .collect()
 }
 
 /// each name the `parametrize` marks read under `nodes` may pass the test directly, with what they
@@ -1190,7 +1228,8 @@ pub(super) fn params_declaration<'db>(
 }
 
 /// the `params` a fixture declares
-enum DeclaredParams<'db> {
+#[derive(Debug, Clone, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) enum DeclaredParams<'db> {
     None,
     /// the values they pass `request.param`
     Values(Vec<PassedValue<'db>>),
@@ -1243,6 +1282,16 @@ fn fixture_params<'db>(
         values.push(passed_value(&reader, definition, param, value, true)?);
     }
     Some(DeclaredParams::Values(values))
+}
+
+/// the `params` the fixture `fixture` declares, which pass its `request.param`, as an item that
+/// sets it up is verified: `None` where they are not read
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn declared_params<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Option<DeclaredParams<'db>> {
+    fixture_params(db, fixture)
 }
 
 /// whether a `pytest_generate_tests` hook other than pytest's own may parametrize a test collected
