@@ -96,6 +96,9 @@ pub(super) struct TestFailures<'db> {
     /// the names of the classes the test is collected under, outermost first, as its node id has
     /// them, empty for a test of the module itself
     pub(super) classes: Box<[Name]>,
+    /// the bindings of the node's classes, as [`CollectionNode::bindings`] has them: the collector
+    /// an error of the test fails
+    bindings: Box<[Definition<'db>]>,
     /// whether pytest certainly collects the test there
     pub(super) certain: bool,
     /// in the order pytest raises them, so that the first is the one it raises
@@ -141,6 +144,7 @@ pub(super) fn module_failures<'db>(
                 tests.push(TestFailures {
                     test,
                     classes: classes.clone(),
+                    bindings: node.bindings.clone(),
                     certain,
                     failures: failures.into_boxed_slice(),
                 });
@@ -153,22 +157,22 @@ pub(super) fn module_failures<'db>(
     }
 }
 
-/// whether pytest fails collecting the test the function `test` defines under `node`, and so runs
-/// none of its cases there: importing the module certainly raises, or collecting the test under
-/// the node raises (see [`test_failures`]), and no hook or plugin may collect the module in
-/// pytest's place
-pub(super) fn collection_fails<'db>(
-    db: &'db dyn Db,
-    test: Definition<'db>,
-    node: &CollectionNode<'db>,
-) -> bool {
+/// whether pytest fails the collector of an item under `node`, and so runs none of its cases:
+/// importing the module certainly raises, or collecting a test it certainly collects raises under
+/// the node's innermost class, a class around it, or the module itself, failing every test
+/// collected there (see the module docs), and no hook or plugin may collect the module in pytest's
+/// place
+pub(super) fn collection_fails<'db>(db: &'db dyn Db, node: &CollectionNode<'db>) -> bool {
     let module = node.module;
-    !collection_may_be_replaced(db, module)
-        && (module_failures(db, module)
-            .import
+    if collection_may_be_replaced(db, module) {
+        return false;
+    }
+    let failures = module_failures(db, module);
+    failures.import.iter().any(|(_, runs)| *runs)
+        || failures
+            .tests
             .iter()
-            .any(|(_, runs)| *runs)
-            || !test_failures(db, module, test, node).is_empty())
+            .any(|failed| failed.certain && node.bindings.ends_with(&failed.bindings))
 }
 
 /// the errors pytest raises collecting the test the function `test` defines from `module`, under

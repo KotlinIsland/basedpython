@@ -16208,6 +16208,60 @@ import pytest
 def test_typed(a: int, b: int) -> None: ...
 ```
 
+The refusal fails the collector of the test, so pytest collects none of the other tests of the
+module either, the tests of its classes among them:
+
+`test_refused_module.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+def passthrough(function):
+    return function
+
+@passthrough
+def test_before(number: int) -> None: ...  # ok
+
+# error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+@pytest.mark.parametrize("a, b", [(1, 2), (3,)])
+def test_typed(a: int, b: int) -> None: ...
+
+class TestGroup:
+    @passthrough
+    def test_in_class(self, number: int) -> None: ...  # ok
+```
+
+The collector of a test of a class is the class, so the tests of the module around it are still
+collected:
+
+`test_refused_class.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+def passthrough(function):
+    return function
+
+class TestGroup:
+    # error: [invalid-parametrize] "parametrize value set has 1 value, but 2 names were given"
+    @pytest.mark.parametrize("a, b", [(1, 2), (3,)])
+    def test_typed(self, a: int, b: int) -> None: ...
+    @passthrough
+    def test_in_class(self, number: int) -> None: ...  # ok
+
+@passthrough
+# error: [unverifiable-fixture-type] "where a decorator of `test_after` that is not read may apply a mark passing `number`"
+def test_after(number: int) -> None: ...
+```
+
 ### Names
 
 `request` names pytest's own fixture, and a name is passed once, by one mark or by all of them

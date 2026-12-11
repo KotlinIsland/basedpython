@@ -47,8 +47,9 @@
 //! each fixture set up for the item is passed the parameter the item's case holds for the name it
 //! is set up under as its `request.param`, which is a value site too (see [`Replay::param`])
 //!
-//! an item whose collection pytest fails, as it does for a `parametrize` mark it refuses, runs none
-//! of its cases, so nothing is passed there (see [`super::failures::collection_fails`])
+//! an item whose collection pytest fails runs none of its cases, so nothing is passed there: a
+//! `parametrize` mark pytest refuses fails the collector of its test, the module or the innermost
+//! class, and with it every other test collected there (see [`super::failures::collection_fails`])
 //!
 //! pytest's own `pytest_pyfunc_call` calls the test with the values it set up. an implementation
 //! of a `conftest.py` or a plugin that is not a wrapper calls it in pytest's place, with whatever
@@ -490,7 +491,7 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     let node = item.node(db);
     let test = item.test(db);
     // pytest fails the item's collection, and passes it nothing
-    if collection_fails(db, test, node) {
+    if collection_fails(db, node) {
         return ItemTree::default();
     }
     // a class that is not seen may give the test any fixture
