@@ -3194,6 +3194,82 @@ Book.objects.annotate(tiny=Q(short=True), short=Q(pages__lt=100))
 Book.objects.annotate(Count("id"), many=Q(id__count__gt=1))  # ok
 ```
 
+## Lookups inside the `Q`s an expression holds
+
+django resolves an expression against the query it is given to, and with it the `Q`s the expression
+holds: an aggregate's `filter`, the condition of a `When`, and the arguments of the functions and
+the arithmetic around them. a `When` reads its keywords as a `Q`'s:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models import Case, Count, F, Func, Q, Value, When
+from django.db.models.functions import Coalesce
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    pages = models.IntegerField()
+
+Book.objects.annotate(n=Count("id", filter=Q(pages__lt=100)))  # ok
+Book.objects.annotate(n=Coalesce(Count("id", filter=Q(pages__lt=100)), 0) + 1)  # ok
+Book.objects.aggregate(n=Count("id", filter=Q(pages__lt=100)))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pags` (in lookup `pags__lt`)"
+Book.objects.annotate(n=Count("id", filter=Q(pags__lt=100)))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pags` (in lookup `pags__lt`)"
+Book.objects.annotate(n=Coalesce(Count("id", filter=Q(pags__lt=100)), 0) + 1)
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pags` (in lookup `pags__lt`)"
+Book.objects.aggregate(n=Count("id", filter=Q(pags__lt=100)))
+
+# a `When`'s condition, whether a `Q` or its keywords, resolves wherever the `Case` holding it does
+Book.objects.annotate(short=Case(When(Q(pages__lt=100), then=Value(1)), default=Value(0)))  # ok
+Book.objects.update(title=Case(When(pages__lt=100, then=Value("short")), default=F("title")))  # ok
+Book.objects.order_by(Case(When(title="x", then=0), default=1))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pags` (in lookup `pags__lt`)"
+Book.objects.annotate(short=Case(When(Q(pags__lt=100), then=Value(1)), default=Value(0)))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pags` (in lookup `pags__lt`)"
+Book.objects.update(title=Case(When(pags__lt=100, then=Value("short")), default=F("title")))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.order_by(Case(When(titel="x", then=0), default=1))
+
+# `aggregate()` resolves its expressions against the names the chain added, and those of its
+# earlier keywords, as `annotate()` does
+Book.objects.annotate(n=Count("id")).aggregate(m=Count("id", filter=Q(n__gt=1)))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `n` (in lookup `n__gt`)"
+Book.objects.aggregate(m=Count("id", filter=Q(n__gt=1)))
+
+# an expression class that overrides `__init__` outside django may read its arguments in any way,
+# so the `Q`s given to one are left alone
+class Flag(Func):
+    template = "%(expressions)s"
+
+    def __init__(self, condition: Q) -> None:
+        super().__init__(Value(True))
+
+Book.objects.annotate(f=Flag(Q(pags=1)))  # ok
+```
+
 ## Field names an `F()` expression reads
 
 an `F()` given to a queryset method names a field of the query's model, or a name the query adds,

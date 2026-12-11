@@ -7665,6 +7665,8 @@ pub(in crate::types) enum QuerysetMethodKind {
     PrefetchRelated,
     /// `**kwargs` name the expressions `annotate()` and `alias()` add
     Annotate,
+    /// `**kwargs` name the aggregates `aggregate()` computes
+    Aggregate,
     /// `update_fields` and `unique_fields` name the fields `bulk_create()` resolves a conflict on
     BulkCreate,
     /// `field_name` names the field `in_bulk()` keys the rows by
@@ -7685,6 +7687,7 @@ fn queryset_method_kind(name: &str) -> Option<QuerysetMethodKind> {
         "select_related" => Some(QuerysetMethodKind::SelectRelated),
         "prefetch_related" => Some(QuerysetMethodKind::PrefetchRelated),
         "annotate" | "alias" => Some(QuerysetMethodKind::Annotate),
+        "aggregate" | "aaggregate" => Some(QuerysetMethodKind::Aggregate),
         "bulk_create" | "abulk_create" => Some(QuerysetMethodKind::BulkCreate),
         "in_bulk" | "ain_bulk" => Some(QuerysetMethodKind::InBulk),
         "dates" | "datetimes" => Some(QuerysetMethodKind::Dates),
@@ -8084,7 +8087,9 @@ pub(in crate::types) fn added_names<'db>(
 /// relation, and `only()`, a row that is written and `prefetch_related()` read the model alone
 pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str) -> AddedNamesRead {
     match kind {
-        QuerysetMethodKind::Lookup | QuerysetMethodKind::Annotate => AddedNamesRead::All,
+        QuerysetMethodKind::Lookup
+        | QuerysetMethodKind::Annotate
+        | QuerysetMethodKind::Aggregate => AddedNamesRead::All,
         QuerysetMethodKind::FieldNames => match method {
             "only" => AddedNamesRead::None,
             "defer" => AddedNamesRead::Relations,
@@ -8347,30 +8352,90 @@ pub(in crate::types) struct FieldKeyword<'a> {
     pub(in crate::types) read: KeywordRead,
 }
 
-/// the keywords of a call of django's queryset method `method`, of `kind`, that name fields of
+/// the keywords of a call of django's queryset method `method` that name fields of
 /// the model, each with how the method reads it: the call's own keywords, a keyword the method
-/// declares itself aside, those of the `Q`s a lookup method is given (see
-/// [`q_lookup_keywords`]), and those of the `Q`s `annotate()` and `alias()` add (see
-/// [`annotation_q_keywords`]). a lookup or a field the row is created with that `is_added` says
-/// the queryset's chain added is left out, as it resolves before the model's fields do
+/// declares itself aside, and the lookups of the `Q`s the expressions it resolves hold (see
+/// [`collect_q_lookup_keywords`]): those of a lookup method's positional arguments, of the value
+/// of a lookup or of a field `update()` sets, of the expressions `order_by()` and the like are
+/// given positionally, and of the expressions `annotate()`, `alias()`, `aggregate()` and
+/// `values()` add (see [`added_expression_q_keywords`])
+///
+/// `names` are the names the queryset's chain added and `models` the models the call reads its
+/// keywords against. a keyword that resolves to a name the chain added is left out, as that
+/// resolves before the model's fields do
 pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     method: &str,
-    kind: QuerysetMethodKind,
     arguments: &'a ast::Arguments,
     expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
-    is_added: &dyn Fn(&str) -> bool,
+    names: AddedNames<'db>,
+    models: &[StaticClassLiteral<'db>],
 ) -> Vec<FieldKeyword<'a>> {
+    let Some(kind) = queryset_method_kind(method) else {
+        return Vec::new();
+    };
+    let is_added =
+        |read: AddedNamesRead, path: &str| resolves_added_name(db, env, names, read, models, path);
+    // a `Q` resolves as a lookup does, an expression or a filtered relation the chain added
+    // before the model's fields
+    let is_added_to_q = |path: &str| is_added(AddedNamesRead::All, path);
+    let q_keywords = |keywords: Vec<&'a ast::Keyword>| {
+        keywords.into_iter().filter_map(|keyword| {
+            let name = keyword.arg.as_ref()?;
+            (!is_added_to_q(name.as_str())).then_some(FieldKeyword {
+                keyword,
+                name,
+                read: KeywordRead::Lookup,
+            })
+        })
+    };
     let read = match kind {
         QuerysetMethodKind::Lookup => KeywordRead::Lookup,
         QuerysetMethodKind::Create => KeywordRead::Create,
         QuerysetMethodKind::Update => KeywordRead::Update,
         QuerysetMethodKind::Annotate => {
-            return annotation_q_keywords(db, env, arguments, expression_type, is_added);
+            return added_expression_q_keywords(
+                db,
+                env,
+                arguments,
+                expression_type,
+                &is_added_to_q,
+                AddedFirst::Positional,
+            );
+        }
+        QuerysetMethodKind::Aggregate => {
+            return added_expression_q_keywords(
+                db,
+                env,
+                arguments,
+                expression_type,
+                &is_added_to_q,
+                AddedFirst::Keywords,
+            );
+        }
+        QuerysetMethodKind::FieldNames => {
+            let mut lookups = Vec::new();
+            for argument in &arguments.args {
+                collect_q_lookup_keywords(db, env, argument, expression_type, &mut lookups);
+            }
+            let mut found: Vec<FieldKeyword<'a>> = q_keywords(lookups).collect();
+            // `values()` hands its keywords to `annotate()`
+            if method == "values" {
+                found.extend(added_expression_q_keywords(
+                    db,
+                    env,
+                    arguments,
+                    expression_type,
+                    &is_added_to_q,
+                    AddedFirst::Keywords,
+                ));
+            }
+            return found;
         }
         _ => return Vec::new(),
     };
+    let own_read = added_names_read(kind, method);
     let named = |keyword: &'a ast::Keyword| Some((keyword, keyword.arg.as_ref()?));
     let mut found: Vec<FieldKeyword<'a>> = arguments
         .keywords
@@ -8378,7 +8443,8 @@ pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
         .filter_map(named)
         .filter(|(_, name)| {
             read == KeywordRead::Update
-                || !(is_method_own_keyword(method, name.as_str()) || is_added(name.as_str()))
+                || !(is_method_own_keyword(method, name.as_str())
+                    || is_added(own_read, name.as_str()))
         })
         .map(|(keyword, name)| FieldKeyword {
             keyword,
@@ -8386,40 +8452,59 @@ pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
             read,
         })
         .collect();
+    let mut lookups = Vec::new();
     if read == KeywordRead::Lookup {
-        found.extend(
-            q_lookup_keywords(db, env, method, arguments, expression_type)
-                .into_iter()
-                .filter_map(named)
-                .filter(|(_, name)| !is_added(name.as_str()))
-                .map(|(keyword, name)| FieldKeyword {
-                    keyword,
-                    name,
-                    read,
-                }),
-        );
+        lookups.extend(q_lookup_keywords(
+            db,
+            env,
+            method,
+            arguments,
+            expression_type,
+        ));
     }
+    // the value of a lookup, and of a field `update()` sets, is resolved as an expression. the
+    // values `create()` is given are the row's
+    if read != KeywordRead::Create {
+        for (keyword, name) in arguments.keywords.iter().filter_map(named) {
+            if !is_method_own_keyword(method, name.as_str()) {
+                collect_q_lookup_keywords(db, env, &keyword.value, expression_type, &mut lookups);
+            }
+        }
+    }
+    found.extend(q_keywords(lookups));
     found
 }
 
-/// the keywords of the `Q`s `annotate()` or `alias()` is given as the expressions it adds, which
-/// resolve against the query as a lookup does: `place` in `annotate(n=Q(place="a"))`. each `Q` is
-/// followed as [`q_lookup_keywords`] follows one
+/// which of the arguments of a queryset method that adds expressions it adds first
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddedFirst {
+    /// `QuerySet._annotate` adds the expressions given positionally before the keywords
+    Positional,
+    /// `QuerySet.aggregate` adds them after
+    Keywords,
+}
+
+/// the lookups of the `Q`s the expressions `annotate()`, `alias()`, `aggregate()` or `values()`
+/// adds hold, which resolve against the query as a lookup does: `place` in
+/// `annotate(n=Q(place="a"))` and in `aggregate(n=Count("id", filter=Q(place="a")))`. each
+/// expression is followed as [`collect_q_lookup_keywords`] follows one
 ///
-/// `QuerySet._annotate` adds the expressions one by one, those given positionally first, and a
-/// lookup resolves the names added before it ahead of the model's fields. so a `Q` sees the names
-/// of the keywords before its own, and a positional argument, whose default alias isn't read, or
-/// a dict unpacked into the keywords adds names that can't be told, which leaves the `Q`s after it
-/// alone
-fn annotation_q_keywords<'a, 'db>(
+/// the method adds the expressions one by one, and a lookup resolves the names added before it
+/// ahead of the model's fields. so a `Q` sees the names of the keywords before its own, and a dict
+/// unpacked into the keywords adds names that can't be told, which leaves the `Q`s after it alone.
+/// an expression given positionally is added under its default alias, which isn't read, so where
+/// that is added `first` leaves every `Q` alone. its own `Q`s are never resolved: an expression
+/// holding one has no default alias, which the method refuses with a `TypeError`
+fn added_expression_q_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     arguments: &'a ast::Arguments,
     expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
     is_added: &dyn Fn(&str) -> bool,
+    first: AddedFirst,
 ) -> Vec<FieldKeyword<'a>> {
     let mut found = Vec::new();
-    if !arguments.args.is_empty() {
+    if first == AddedFirst::Positional && !arguments.args.is_empty() {
         return found;
     }
     let mut own_names: Vec<&str> = Vec::new();
@@ -9333,12 +9418,12 @@ pub(crate) fn lookup_call_models<'db>(
     }
 }
 
-/// the keyword lookups of the `Q` objects a call of the queryset method `method` filters by
+/// the keyword lookups of the `Q` objects the positional arguments of a call of the queryset
+/// method `method` hold
 ///
 /// `filter()`, `exclude()` and `get()` read each positional argument as a `Q`, whose keywords
-/// resolve against the model as the call's own do: `filter(Q(title="x") | ~Q(pages__gt=1))`. the
-/// `Q` is followed through a call of django's `Q` itself, the `Q`s it is given positionally, and
-/// the `&`, `|`, `^` and `~` that combine `Q`s into a `Q`. a `Q` passed by name is not followed
+/// resolve against the model as the call's own do: `filter(Q(title="x") | ~Q(pages__gt=1))`. each
+/// argument is followed as [`collect_q_lookup_keywords`] follows an expression
 fn q_lookup_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9355,6 +9440,15 @@ fn q_lookup_keywords<'a, 'db>(
     found
 }
 
+/// the keyword lookups of the `Q`s the expression `expr` holds, which django resolves against
+/// the query the expression is given to as it resolves a lookup
+///
+/// a `Q` is followed through a call of django's `Q` itself, the `Q`s it is given positionally,
+/// and the `&`, `|`, `^` and `~` that combine `Q`s into a `Q`. it is followed too through the
+/// arguments of django's expressions that resolve them as expressions (see
+/// [`expression_arguments`]), `Count("shelf", filter=Q(shelf__place="a"))`, the arithmetic that
+/// combines expressions, and the keywords of a `When`, which it reads as a `Q`'s:
+/// `When(place="a", then=1)`. a `Q` passed by name, or held anywhere else, is not followed
 fn collect_q_lookup_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9368,18 +9462,43 @@ fn collect_q_lookup_keywords<'a, 'db>(
             else {
                 return;
             };
-            if !is_django_q(db, class) {
+            if is_django_q(db, class) {
+                for child in &call.arguments.args {
+                    collect_q_lookup_keywords(db, env, child, expression_type, found);
+                }
+                found.extend(call.arguments.keywords.iter().filter(|keyword| {
+                    keyword
+                        .arg
+                        .as_ref()
+                        .is_some_and(|arg| !is_prohibited_filter_keyword(arg))
+                }));
                 return;
             }
+            let Some(reads) = expression_arguments(db, class) else {
+                return;
+            };
             for child in &call.arguments.args {
                 collect_q_lookup_keywords(db, env, child, expression_type, found);
             }
-            found.extend(call.arguments.keywords.iter().filter(|keyword| {
-                keyword
-                    .arg
-                    .as_ref()
-                    .is_some_and(|arg| !matches!(arg.as_str(), "_connector" | "_negated"))
-            }));
+            // `When` refuses `_connector` and `_negated` with a `TypeError` before it reads any
+            // lookup
+            let lookups = reads.lookups
+                && !call
+                    .arguments
+                    .keywords
+                    .iter()
+                    .filter_map(|keyword| keyword.arg.as_ref())
+                    .any(is_prohibited_filter_keyword);
+            for keyword in &call.arguments.keywords {
+                let Some(name) = &keyword.arg else {
+                    continue;
+                };
+                if reads.expressions.contains(&name.as_str()) {
+                    collect_q_lookup_keywords(db, env, &keyword.value, expression_type, found);
+                } else if lookups {
+                    found.push(keyword);
+                }
+            }
         }
         ast::Expr::BinOp(ast::ExprBinOp {
             left,
@@ -9387,6 +9506,19 @@ fn collect_q_lookup_keywords<'a, 'db>(
             right,
             ..
         }) if is_q_instance(db, env, expression_type(expr)) => {
+            collect_q_lookup_keywords(db, env, left, expression_type, found);
+            collect_q_lookup_keywords(db, env, right, expression_type, found);
+        }
+        // `Combinable._combine` makes a `CombinedExpression` of both sides, which resolves each
+        ast::Expr::BinOp(ast::ExprBinOp { left, right, .. })
+            if is_instance_of_django_class(
+                db,
+                env,
+                expression_type(expr),
+                EXPRESSIONS_MODULE,
+                "CombinedExpression",
+            ) =>
+        {
             collect_q_lookup_keywords(db, env, left, expression_type, found);
             collect_q_lookup_keywords(db, env, right, expression_type, found);
         }
@@ -9399,6 +9531,84 @@ fn collect_q_lookup_keywords<'a, 'db>(
         }
         _ => {}
     }
+}
+
+/// the keywords `Q` and `When` refuse as lookups (`PROHIBITED_FILTER_KWARGS`), which `Q` takes
+/// as its own
+fn is_prohibited_filter_keyword(name: &ast::Identifier) -> bool {
+    matches!(name.as_str(), "_connector" | "_negated")
+}
+
+const EXPRESSIONS_MODULE: &str = "django.db.models.expressions";
+const AGGREGATES_MODULE: &str = "django.db.models.aggregates";
+
+/// which arguments of a call of one of django's expression classes it resolves as expressions
+/// against the query it is given to
+struct ExpressionArguments {
+    /// the keywords it resolves as expressions. every positional argument is one too
+    expressions: &'static [&'static str],
+    /// whether it reads its other keywords as the lookups of a `Q`, as `When` does
+    lookups: bool,
+}
+
+/// which arguments a call of `class` resolves as expressions, where it is, or inherits from, one
+/// of django's expression classes that resolve theirs: `Func` resolves each positional argument,
+/// an `Aggregate` its `filter`, `default` and `order_by` too, `When` its `condition` and `then`,
+/// and reads its other keywords as lookups, `Case` its `default`, `ExpressionWrapper` its
+/// `expression` and `Window` its `expression`, `partition_by` and `order_by`
+///
+/// a class of django's own that overrides `__init__`, `Coalesce` or `Cast`, still hands its
+/// positional arguments to `Func` as expressions. `None` where a class outside django overrides
+/// `__init__` before the class that reads them, as it may read them in any way, and for `Value`,
+/// `Subquery` and the other expressions that resolve none
+fn expression_arguments(db: &dyn Db, class: StaticClassLiteral<'_>) -> Option<ExpressionArguments> {
+    for ancestor in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
+        let named = |module: &str, name: &str| is_class_named(db, ancestor, module, name);
+        let reads = |expressions: &'static [&'static str], lookups: bool| {
+            Some(ExpressionArguments {
+                expressions,
+                lookups,
+            })
+        };
+        if named(EXPRESSIONS_MODULE, "When") {
+            return reads(&["condition", "then"], true);
+        }
+        if named(EXPRESSIONS_MODULE, "Case") {
+            return reads(&["default"], false);
+        }
+        if named(AGGREGATES_MODULE, "Aggregate") {
+            return reads(&["filter", "default", "order_by"], false);
+        }
+        if named(EXPRESSIONS_MODULE, "ExpressionWrapper") {
+            return reads(&["expression"], false);
+        }
+        if named(EXPRESSIONS_MODULE, "Window") {
+            return reads(&["expression", "partition_by", "order_by"], false);
+        }
+        if named(EXPRESSIONS_MODULE, "Func") {
+            return reads(&[], false);
+        }
+        let literal = ancestor.class_literal(db).as_static()?;
+        if body_has(db, literal.body_scope(db), "__init__")
+            && !is_django_module(db, literal.file(db))
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// whether `ty` is an instance of a class that is, or inherits from, django's class `name` of
+/// the module `module`
+fn is_instance_of_django_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Option<Type<'db>>,
+    module: &str,
+    name: &str,
+) -> bool {
+    ty.and_then(|ty| instance_static_class(db, env, ty))
+        .is_some_and(|class| has_base_named(db, class, module, name))
 }
 
 /// whether `ty` is an instance of django's `Q` itself

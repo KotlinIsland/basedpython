@@ -1414,6 +1414,105 @@ class Shelf(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_qs_an_expression_holds() {
+        // an aggregate's `filter` and a `When`, its keywords included, resolve against the model
+        // wherever the query resolves the expression holding them. a `Value` resolves nothing
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db.models.aggregates import Count
+from django.db.models.expressions import Case, Value, When
+from django.db.models.query_utils import Q
+
+from shelves.models import Shelf
+
+def q():
+    Shelf.objects.annotate(n=Count("id", filter=Q(place="a")))
+    Shelf.objects.aggregate(n=Count("id", filter=Q(place="a")))
+    Shelf.objects.annotate(n=Case(When(Q(place="a"), then=1), When(place="b", then=2), default=0))
+    Shelf.objects.annotate(n=Value(Q(place="c")))
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def annotate(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def aggregate(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...",
+        )
+        .site_packages(
+            "django/db/models/expressions.pyi",
+            "from typing import Any\n\
+             \n\
+             class F:\n\
+             \x20   def __init__(self, name: str) -> None: ...\n\
+             class Expression: ...\n\
+             class Func(Expression):\n\
+             \x20   def __init__(self, *expressions: Any, output_field: Any = None, **extra: Any) -> None: ...\n\
+             class Value(Expression):\n\
+             \x20   def __init__(self, value: Any, output_field: Any = None) -> None: ...\n\
+             class When(Expression):\n\
+             \x20   def __init__(self, condition: Any = None, then: Any = None, **lookups: Any) -> None: ...\n\
+             class Case(Expression):\n\
+             \x20   def __init__(self, *cases: Any, default: Any = None, output_field: Any = None) -> None: ...",
+        )
+        .site_packages(
+            "django/db/models/aggregates.pyi",
+            "from typing import Any\n\
+             from django.db.models.expressions import Func\n\
+             \n\
+             class Aggregate(Func):\n\
+             \x20   def __init__(self, *expressions: Any, filter: Any = None, **extra: Any) -> None: ...\n\
+             class Count(Aggregate): ...",
+        )
+        .site_packages(
+            "django/db/models/query_utils.pyi",
+            "from typing import Any\n\
+             \n\
+             class Q:\n\
+             \x20   def __init__(self, *args: Any, _connector: Any = None, _negated: bool = False, **kwargs: Any) -> None: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 5 locations)
+          --> src/shelves/models.py:5:5
+           |
+         5 |     place = models.CharField(max_length=10)
+           |     ^^^^^
+           |
+          ::: src/blog/queries.by:9:51
+           |
+         9 |     Shelf.objects.annotate(n=Count("id", filter=Q(place="a")))
+           |                                                   -----
+        10 |     Shelf.objects.aggregate(n=Count("id", filter=Q(place="a")))
+           |                                                    -----
+        11 |     Shelf.objects.annotate(n=Case(When(Q(place="a"), then=1), When(place="b", then=2), default=0))
+           |                                          -----                     -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_from_a_keyword_naming_it() {
         let test = crate::goto_definition::test::django_lookup_builder(
             r#"

@@ -1631,10 +1631,14 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
             | QuerysetMethodKind::FieldNames
             | QuerysetMethodKind::Update
             | QuerysetMethodKind::Annotate
+            | QuerysetMethodKind::Aggregate
     ) {
-        // `annotate()`, `alias()` and `values()` add their keywords one by one, the positional
-        // arguments first, so an `F()` sees the names of the keywords before its own
-        let adds_names = kind == QuerysetMethodKind::Annotate || method_name.as_str() == "values";
+        // `annotate()`, `alias()`, `aggregate()` and `values()` add their keywords one by one, so
+        // an `F()` sees the names of the keywords before its own
+        let adds_names = matches!(
+            kind,
+            QuerysetMethodKind::Annotate | QuerysetMethodKind::Aggregate
+        ) || method_name.as_str() == "values";
         let arguments = call
             .arguments
             .args
@@ -1726,7 +1730,7 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
     expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
     only: Option<TextRange>,
 ) -> Vec<FieldString<'db>> {
-    let Some((method_name, kind)) = django_queryset_method(db, env, bound_method) else {
+    let Some((method_name, _)) = django_queryset_method(db, env, bound_method) else {
         return Vec::new();
     };
     let self_instance = bound_method.self_instance(db);
@@ -1737,17 +1741,14 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
     if models.is_empty() {
         return Vec::new();
     }
-    let names = added_names(db, env, self_instance);
-    let read = added_names_read(kind, method_name.as_str());
-    let is_added = |path: &str| resolves_added_name(db, env, names, read, &models, path);
     queryset_call_keywords(
         db,
         env,
         method_name.as_str(),
-        kind,
         &call.arguments,
         expression_type,
-        &is_added,
+        added_names(db, env, self_instance),
+        &models,
     )
     .into_iter()
     .filter(|keyword| only.is_none_or(|only| only == keyword.name.range()))

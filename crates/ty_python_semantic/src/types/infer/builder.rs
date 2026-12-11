@@ -13595,10 +13595,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             db,
             env,
             method_name.as_str(),
-            kind,
             &call_expression.arguments,
             &expression_type,
-            &is_added,
+            names,
+            &models,
         ) {
             let key = field_keyword.name.as_str();
             let range = field_keyword.keyword.range();
@@ -13689,7 +13689,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             | django::QuerysetMethodKind::BulkUpdate
             | django::QuerysetMethodKind::BulkCreate
             | django::QuerysetMethodKind::InBulk
-            | django::QuerysetMethodKind::Dates => {}
+            | django::QuerysetMethodKind::Dates
+            | django::QuerysetMethodKind::Aggregate => {}
             django::QuerysetMethodKind::Annotate => {
                 // `QuerySet._annotate` refuses a name of the model's fields only while the
                 // rows are the model's: after `values()` it refuses the names selected
