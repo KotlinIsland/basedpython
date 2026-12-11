@@ -67,13 +67,12 @@ struct State {
 impl TypeExprVisitor for State {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         if let Expr::Subscript(s) = expr {
-            let mut markers = top_star_marker_ranges_in_slice(&s.slice);
+            let markers = top_star_marker_ranges_in_slice(&s.slice);
             if markers.is_empty() {
                 return Recurse::Descend;
             }
             self.needs_top = true;
             self.needs_any = true;
-            markers.sort_by_key(|marker| marker.start());
             // the subscript passes through as written but for its markers, so what lowers
             // inside it, a name, a nested `X[*]`, is lowered there too
             let mut fragments = vec![Fragment::Lit(format!("{}[", self.top))];
