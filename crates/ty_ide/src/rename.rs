@@ -1344,6 +1344,76 @@ class Shelf(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_the_qs_annotate_adds() {
+        // a `Q` `annotate()` or `alias()` adds resolves against the model, an earlier keyword's
+        // name aside
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db.models.query_utils import Q
+
+from shelves.models import Shelf
+
+def q():
+    Shelf.objects.annotate(n=Q(place="a") | ~Q(place__in=["b"]))
+    Shelf.objects.alias(place2=Q(place="a"), n=Q(place2=True))
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    pla<CURSOR>ce = models.CharField(max_length=10)
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def annotate(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def alias(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...",
+        )
+        .site_packages(
+            "django/db/models/query_utils.pyi",
+            "from typing import Any\n\
+             \n\
+             class Q:\n\
+             \x20   def __init__(self, *args: Any, _connector: Any = None, _negated: bool = False, **kwargs: Any) -> None: ...\n\
+             \x20   def __or__(self, other: Q) -> Q: ...\n\
+             \x20   def __invert__(self) -> Q: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("spot"), @r#"
+        info[rename]: Rename symbol (found 4 locations)
+         --> src/shelves/models.py:5:5
+          |
+        5 |     place = models.CharField(max_length=10)
+          |     ^^^^^
+          |
+         ::: src/blog/queries.by:7:32
+          |
+        7 |     Shelf.objects.annotate(n=Q(place="a") | ~Q(place__in=["b"]))
+          |                                -----           -----
+        8 |     Shelf.objects.alias(place2=Q(place="a"), n=Q(place2=True))
+          |                                  -----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_from_a_keyword_naming_it() {
         let test = crate::goto_definition::test::django_lookup_builder(
             r#"

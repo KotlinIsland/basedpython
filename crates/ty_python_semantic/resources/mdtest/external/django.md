@@ -3091,6 +3091,52 @@ Book.objects.exclude(Q(title="x") | Q(titel="y"))
 Book.objects.get(~Q(Q(titel="x"), pages=1))
 ```
 
+## Lookups inside a `Q` that `annotate()` adds
+
+a `Q` given to `annotate()` or `alias()` as the expression it adds resolves its keywords against the
+model too, and against the names added before it, those of the call's earlier keywords included:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+from django.db.models import Count, Q
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+    pages = models.IntegerField()
+
+Book.objects.annotate(short=Q(pages__lt=100) | ~Q(title="x"))  # ok
+Book.objects.alias(short=Q(pages__lt=100))  # ok
+Book.objects.annotate(short=Q(pages__lt=100), tiny=Q(short=True))  # ok
+Book.objects.annotate(n=Count("id")).annotate(many=Q(n__gt=1))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(short=Q(pages__lt=100) | ~Q(titel="x"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.alias(short=Q(titel="x"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `short`"
+Book.objects.annotate(tiny=Q(short=True), short=Q(pages__lt=100))
+
+# a positional argument adds an expression under its default alias, which isn't read, so a `Q`
+# after one may name it and is left alone
+Book.objects.annotate(Count("id"), many=Q(id__count__gt=1))  # ok
+```
+
 ## Field names an `F()` expression reads
 
 an `F()` given to a queryset method names a field of the query's model, or a name the query adds,

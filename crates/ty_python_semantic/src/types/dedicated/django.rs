@@ -8079,12 +8079,12 @@ pub(in crate::types) fn added_names<'db>(
 /// which of the names a chain added django's queryset method `method` resolves
 ///
 /// a lookup, an ordering and a `values()` column resolve an annotation and a filtered relation
-/// before the model's fields (`Query.solve_lookup_type`, `add_ordering`, `set_values`).
-/// `select_related()` and `defer()` follow a filtered relation, and `only()`, a row that is
-/// written and `prefetch_related()` read the model alone
+/// before the model's fields (`Query.solve_lookup_type`, `add_ordering`, `set_values`), and so do
+/// the lookups of a `Q` `annotate()` adds. `select_related()` and `defer()` follow a filtered
+/// relation, and `only()`, a row that is written and `prefetch_related()` read the model alone
 pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str) -> AddedNamesRead {
     match kind {
-        QuerysetMethodKind::Lookup => AddedNamesRead::All,
+        QuerysetMethodKind::Lookup | QuerysetMethodKind::Annotate => AddedNamesRead::All,
         QuerysetMethodKind::FieldNames => match method {
             "only" => AddedNamesRead::None,
             "defer" => AddedNamesRead::Relations,
@@ -8097,7 +8097,6 @@ pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str)
         | QuerysetMethodKind::Update
         | QuerysetMethodKind::BulkUpdate
         | QuerysetMethodKind::PrefetchRelated
-        | QuerysetMethodKind::Annotate
         | QuerysetMethodKind::BulkCreate
         | QuerysetMethodKind::InBulk => AddedNamesRead::None,
     }
@@ -8350,9 +8349,10 @@ pub(in crate::types) struct FieldKeyword<'a> {
 
 /// the keywords of a call of django's queryset method `method`, of `kind`, that name fields of
 /// the model, each with how the method reads it: the call's own keywords, a keyword the method
-/// declares itself aside, and those of the `Q`s a lookup method is given (see
-/// [`q_lookup_keywords`]). a lookup or a field the row is created with that `is_added` says the
-/// queryset's chain added is left out, as it resolves before the model's fields do
+/// declares itself aside, those of the `Q`s a lookup method is given (see
+/// [`q_lookup_keywords`]), and those of the `Q`s `annotate()` and `alias()` add (see
+/// [`annotation_q_keywords`]). a lookup or a field the row is created with that `is_added` says
+/// the queryset's chain added is left out, as it resolves before the model's fields do
 pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -8366,6 +8366,9 @@ pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
         QuerysetMethodKind::Lookup => KeywordRead::Lookup,
         QuerysetMethodKind::Create => KeywordRead::Create,
         QuerysetMethodKind::Update => KeywordRead::Update,
+        QuerysetMethodKind::Annotate => {
+            return annotation_q_keywords(db, env, arguments, expression_type, is_added);
+        }
         _ => return Vec::new(),
     };
     let named = |keyword: &'a ast::Keyword| Some((keyword, keyword.arg.as_ref()?));
@@ -8395,6 +8398,49 @@ pub(in crate::types) fn queryset_call_keywords<'a, 'db>(
                     read,
                 }),
         );
+    }
+    found
+}
+
+/// the keywords of the `Q`s `annotate()` or `alias()` is given as the expressions it adds, which
+/// resolve against the query as a lookup does: `place` in `annotate(n=Q(place="a"))`. each `Q` is
+/// followed as [`q_lookup_keywords`] follows one
+///
+/// `QuerySet._annotate` adds the expressions one by one, those given positionally first, and a
+/// lookup resolves the names added before it ahead of the model's fields. so a `Q` sees the names
+/// of the keywords before its own, and a positional argument, whose default alias isn't read, or
+/// a dict unpacked into the keywords adds names that can't be told, which leaves the `Q`s after it
+/// alone
+fn annotation_q_keywords<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    arguments: &'a ast::Arguments,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    is_added: &dyn Fn(&str) -> bool,
+) -> Vec<FieldKeyword<'a>> {
+    let mut found = Vec::new();
+    if !arguments.args.is_empty() {
+        return found;
+    }
+    let mut own_names: Vec<&str> = Vec::new();
+    for keyword in &arguments.keywords {
+        let Some(added) = &keyword.arg else {
+            break;
+        };
+        let mut lookups = Vec::new();
+        collect_q_lookup_keywords(db, env, &keyword.value, expression_type, &mut lookups);
+        found.extend(lookups.into_iter().filter_map(|keyword| {
+            let name = keyword.arg.as_ref()?;
+            let root = name
+                .split_once("__")
+                .map_or(name.as_str(), |(root, _)| root);
+            (!own_names.contains(&root) && !is_added(name.as_str())).then_some(FieldKeyword {
+                keyword,
+                name,
+                read: KeywordRead::Lookup,
+            })
+        }));
+        own_names.push(added.as_str());
     }
     found
 }
