@@ -100,10 +100,10 @@ use crate::types::diagnostic::{
     NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST,
     NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
-    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
-    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE,
-    UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME,
-    YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
+    SHARED_FIELD_DEFAULT, SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS,
+    UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL,
+    UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR,
+    USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
     display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
     refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
@@ -4775,6 +4775,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.check_unannotated_model_field(target, assignment.value(self.module()));
         self.check_django_field_name_list(target, assignment.value(self.module()));
         self.check_django_relation_field(assignment.value(self.module()));
+        self.check_django_field_default(assignment.value(self.module()));
         self.check_drf_serializer_field(target, assignment.value(self.module()));
     }
 
@@ -4934,6 +4935,44 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             "django's system checks refuse it as `{check}`"
         ));
         diagnostic.help(hint);
+    }
+
+    /// Report a field of a model's body whose default django's system checks warn is shared
+    /// between the model's instances (see [`django::shared_field_default`]).
+    fn check_django_field_default(&self, value: &ast::Expr) {
+        let ast::Expr::Call(call) = value else {
+            return;
+        };
+        let db = self.db();
+        let env = self.program_environment();
+        let Some(model) = self.class_of_body_scope(self.scope().file_scope_id(db)) else {
+            return;
+        };
+        let Some(callee) = self.try_expression_type(&call.func) else {
+            return;
+        };
+        let expression_type = |expression: &ast::Expr| {
+            self.try_expression_type(expression)
+                .unwrap_or(Type::unknown())
+        };
+        let Some((shared, default)) =
+            django::shared_field_default(db, env, model, callee, call, expression_type)
+        else {
+            return;
+        };
+        let range = default.map_or(call.range(), Ranged::range);
+        let Some(builder) = self.context.report_lint(&SHARED_FIELD_DEFAULT, range) else {
+            return;
+        };
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "`{}` default is shared between all field instances",
+            shared.class
+        ));
+        diagnostic.info("django's system checks warn of it as `fields.E010`");
+        diagnostic.help(format_args!(
+            "use a callable that makes the value instead, such as `{}`",
+            shared.callable
+        ));
     }
 
     /// Report a field a drf serializer's body declares that drf raises on as the serializer
@@ -5961,6 +6000,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_definition(assignment);
             if let Some(value) = &assignment.value {
                 self.check_django_relation_field(value);
+                self.check_django_field_default(value);
                 self.check_drf_serializer_field(&assignment.target, value);
             }
         } else {

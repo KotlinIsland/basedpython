@@ -32,8 +32,8 @@ use crate::{
             INVALID_GENERIC_CLASS, INVALID_GENERIC_ENUM, INVALID_METACLASS,
             INVALID_MODEL_DEFINITION, INVALID_NAMED_TUPLE, INVALID_PROTOCOL, INVALID_TYPE_FORM,
             INVALID_TYPED_DICT_HEADER, IncompatibleBases, SHADOWED_TYPE_VARIABLE,
-            SUBCLASS_OF_DATACLASS_WITH_ORDER, SUBCLASS_OF_FINAL_CLASS, SUBCLASS_OF_SEALED_CLASS,
-            UNKNOWN_ARGUMENT, report_bad_frozen_dataclass_inheritance,
+            SHARED_FIELD_DEFAULT, SUBCLASS_OF_DATACLASS_WITH_ORDER, SUBCLASS_OF_FINAL_CLASS,
+            SUBCLASS_OF_SEALED_CLASS, UNKNOWN_ARGUMENT, report_bad_frozen_dataclass_inheritance,
             report_conflicting_metaclass_from_bases, report_duplicate_bases,
             report_inconsistent_generic_bases, report_instance_layout_conflict,
             report_invalid_attribute_assignment, report_invalid_named_tuple_field_qualifier,
@@ -73,15 +73,15 @@ fn check_django_inherited_fields<'db>(
     class_node: &ast::StmtClassDef,
 ) {
     let db = context.db();
+    let range = class_node.name.range();
     for refused in django::refused_inherited_fields(db, context.program_environment(), class) {
-        let Some(builder) = context.report_lint(&INVALID_MODEL_DEFINITION, class_node.name.range())
-        else {
-            continue;
-        };
         let declarer = &refused.declarer;
         let field = &refused.name;
         match refused.refusal {
             django::InheritedRefusal::OnDelete(on_delete) => {
+                let Some(builder) = context.report_lint(&INVALID_MODEL_DEFINITION, range) else {
+                    continue;
+                };
                 let (refusal, check, hint) = on_delete.explained();
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "Field `{field}`, inherited from `{declarer}`, {refusal}"
@@ -92,7 +92,28 @@ fn check_django_inherited_fields<'db>(
                     class_node.name.id
                 ));
             }
+            django::InheritedRefusal::SharedDefault(shared) => {
+                let Some(builder) = context.report_lint(&SHARED_FIELD_DEFAULT, range) else {
+                    continue;
+                };
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "Field `{field}`, inherited from `{declarer}`, has a `{}` default shared \
+                     between all field instances",
+                    shared.class
+                ));
+                diagnostic.help(format_args!(
+                    "use a callable that makes the value instead, such as `{}`",
+                    shared.callable
+                ));
+                diagnostic.info(format_args!(
+                    "django's system checks warn of the copy of it `{}` has as `fields.E010`",
+                    class_node.name.id
+                ));
+            }
             django::InheritedRefusal::AbstractRelation(target) => {
+                let Some(builder) = context.report_lint(&INVALID_MODEL_DEFINITION, range) else {
+                    continue;
+                };
                 let mut diagnostic = builder.into_diagnostic(format_args!(
                     "Field `{field}`, inherited from `{declarer}`, defines a relation with model \
                      `{}`, which is abstract",

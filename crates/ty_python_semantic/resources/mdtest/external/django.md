@@ -1513,6 +1513,64 @@ class Leaf(Page):  # ok
     pass
 ```
 
+## A field default shared between instances
+
+django's system checks warn of a `JSONField`, `ArrayField` or `HStoreField` default that is neither
+`None` nor callable (`fields.E010`): every instance of the model is given that one value.
+
+```py
+from django.contrib.postgres.fields import ArrayField, HStoreField
+from django.db import models
+
+def empty_tags() -> list[str]:
+    return []
+
+class Book(models.Model):
+    tags = models.JSONField(default=list)  # ok
+    labels = models.JSONField(default=empty_tags)  # ok
+    notes = models.JSONField(default=None, null=True)  # ok
+    extra = models.JSONField()  # ok
+    meta = models.JSONField(default={})  # snapshot: shared-field-default
+    # error: [shared-field-default] "`JSONField` default is shared between all field instances"
+    count = models.JSONField(default=0)
+    # error: [shared-field-default] "`ArrayField` default is shared between all field instances"
+    words = ArrayField(models.CharField(max_length=10), default=[])
+    # error: [shared-field-default] "`HStoreField` default is shared between all field instances"
+    attributes = HStoreField(default={})
+    # other fields aren't checked
+    title = models.CharField(max_length=100, default="")  # ok
+```
+
+```snapshot
+warning[shared-field-default]: `JSONField` default is shared between all field instances
+  --> src/mdtest_snippet.py:12:37
+   |
+12 |     meta = models.JSONField(default={})  # snapshot: shared-field-default
+   |                                     ^^
+info: django's system checks warn of it as `fields.E010`
+help: use a callable that makes the value instead, such as `dict`
+```
+
+django checks the fields of the models it registers, which an abstract model is not, and the copy of
+a field a registered model has from an abstract one:
+
+```py
+from django.db import models
+
+class Tagged(models.Model):
+    tags = models.JSONField(default=[])  # ok
+
+    class Meta:
+        abstract = True
+
+# error: [shared-field-default] "Field `tags`, inherited from `Tagged`, has a `JSONField` default shared between all field instances"
+class Post(Tagged):
+    pass
+
+class Page(Tagged):
+    tags = models.JSONField(default=list)  # ok
+```
+
 ## Instantiating an abstract model
 
 django's `Model.__init__` raises `TypeError` for a model whose `Meta` is abstract:

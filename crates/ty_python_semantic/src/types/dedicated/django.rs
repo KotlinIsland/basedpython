@@ -992,13 +992,112 @@ fn abstract_relation_model_of<'a, 'db>(
     Some((target, to))
 }
 
+/// a field default django's `CheckFieldDefaultMixin._check_default` warns of as `fields.E010`: a
+/// value that is neither `None` nor callable, which every instance of the model shares
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) struct SharedDefault {
+    /// the name of the field class
+    pub(in crate::types) class: Name,
+    /// the callable django's hint names in its place
+    pub(in crate::types) callable: &'static str,
+}
+
+/// the `default` argument of `call`, a call of `callee` in the body of `model`, that django's
+/// system checks warn is shared between the model's instances (see [`SharedDefault`])
+///
+/// django mixes the check into `JSONField`, `ArrayField` and `HStoreField`, and runs it on the
+/// fields of the models it registers, so a model that may be abstract is left alone, and so is a
+/// field class that overrides the check
+pub(in crate::types) fn shared_field_default<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(SharedDefault, Option<&'a ast::Expr>)> {
+    if !is_model(db, model) || is_registered_model(db, env, model) != Some(true) {
+        return None;
+    }
+    shared_field_default_of(db, env, callee, call, expression_type)
+}
+
+/// [`shared_field_default`] of a field of a model django registers, `env` the environment the
+/// call is read under, with the argument giving the default where the call does
+fn shared_field_default_of<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    call: &'a ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<(SharedDefault, Option<&'a ast::Expr>)> {
+    let field = callee.to_class_type(db)?.class_literal(db).as_static()?;
+    if !has_base_named(
+        db,
+        field,
+        "django.db.models.fields.mixins",
+        "CheckFieldDefaultMixin",
+    ) || !member_definer_is_djangos(db, field, "check")
+        || member_definer_module(db, field, "_check_default")
+            .is_some_and(|module| !module.starts_with("django."))
+    {
+        return None;
+    }
+    // django's `_default_hint` of each class mixing the check in
+    let callable = if has_base_named(
+        db,
+        field,
+        "django.contrib.postgres.fields.array",
+        "ArrayField",
+    ) {
+        "list"
+    } else {
+        "dict"
+    };
+    let arguments = FieldConstructorArguments::bind_callee(db, env, callee, call);
+    let (default, given) = match arguments.get("default") {
+        BoundArgument::Given(default) => (expression_type(default), Some(default)),
+        BoundArgument::Set(default) => (default, None),
+        // stubs that take the rest of the arguments as `**kwargs` say nothing of where they go.
+        // each of django's own classes the check is mixed into hands its `**kwargs` on to
+        // `Field.__init__` as they are
+        BoundArgument::Unreadable
+            if is_django_module(db, field.file(db)) && !arguments.has_unpacking =>
+        {
+            let default = &call.arguments.find_keyword("default")?.value;
+            (expression_type(default), Some(default))
+        }
+        BoundArgument::Absent | BoundArgument::Unreadable => return None,
+    };
+    let is_shared = |value: Type<'db>| {
+        matches!(value, Type::NominalInstance(_) | Type::LiteralValue(_))
+            && !value.is_none(db)
+            && value.member(db, env, "__call__").place.is_undefined()
+    };
+    let shared = match default {
+        Type::Union(union) => union.elements(db).iter().all(|element| is_shared(*element)),
+        default => is_shared(default),
+    };
+    shared.then(|| {
+        (
+            SharedDefault {
+                class: field.name(db).clone(),
+                callable,
+            },
+            given,
+        )
+    })
+}
+
 /// what django's system checks refuse in the copy of a field a model has from an abstract model
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) enum InheritedRefusal<'db> {
     /// see [`refused_on_delete`]
     OnDelete(RefusedOnDelete),
     /// a relation to the abstract model, see [`abstract_relation_model`]
     AbstractRelation(StaticClassLiteral<'db>),
+    /// see [`shared_field_default`]
+    SharedDefault(SharedDefault),
 }
 
 /// a field the model `model` has as a copy of the field of an abstract model it inherits, that
@@ -1075,6 +1174,11 @@ pub(in crate::types) fn refused_inherited_fields<'db>(
             refused_on_delete_of(db, field_env, callee, call, expression_type)
         {
             refuse(InheritedRefusal::OnDelete(on_delete));
+        }
+        if let Some((shared, _)) =
+            shared_field_default_of(db, field_env, callee, call, expression_type)
+        {
+            refuse(InheritedRefusal::SharedDefault(shared));
         }
     }
     refused

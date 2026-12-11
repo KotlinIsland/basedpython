@@ -237,6 +237,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_SERIALIZER_FIELD);
     registry.register_lint(&INVALID_SIGNAL_RECEIVER);
+    registry.register_lint(&SHARED_FIELD_DEFAULT);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
@@ -2134,6 +2135,38 @@ declare_lint! {
         summary: "detects a django signal receiver that takes no `**kwargs`",
         status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks the default of a django `JSONField`, `ArrayField` or `HStoreField` for a value that
+    /// is neither `None` nor callable, which django's system checks warn of as `fields.E010`.
+    ///
+    /// ## Why is this bad?
+    /// django gives every instance of the model that one value as the field's default, so a
+    /// change one instance makes to a mutable default is seen by all of them.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from django.db import models
+    ///
+    /// class Book(models.Model):
+    ///     tags = models.JSONField(default=[])  # warning: shared between all field instances
+    /// ```
+    ///
+    /// Pass a callable that makes a fresh value instead:
+    ///
+    /// ```py
+    /// class Book(models.Model):
+    ///     tags = models.JSONField(default=list)
+    /// ```
+    pub(crate) static SHARED_FIELD_DEFAULT = {
+        summary: "detects a django field default shared between the model's instances",
+        status: LintStatus::stable("0.0.7"),
+        default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }
 }

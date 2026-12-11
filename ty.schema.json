@@ -3022,6 +3022,16 @@
             }
           ]
         },
+        "shared-field-default": {
+          "title": "detects a django field default shared between the model's instances",
+          "description": "## What it does\nChecks the default of a django `JSONField`, `ArrayField` or `HStoreField` for a value that\nis neither `None` nor callable, which django's system checks warn of as `fields.E010`.\n\n## Why is this bad?\ndjango gives every instance of the model that one value as the field's default, so a\nchange one instance makes to a mutable default is seen by all of them.\n\n## Example\n\n```py\nfrom django.db import models\n\nclass Book(models.Model):\n    tags = models.JSONField(default=[])  # warning: shared between all field instances\n```\n\nPass a callable that makes a fresh value instead:\n\n```py\nclass Book(models.Model):\n    tags = models.JSONField(default=list)\n```",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "silent-mutation": {
           "title": "detects an in-place mutation a basedpython-ui composition cannot observe",
           "description": "## What it does\n\nChecks for an in-place mutation written inside a `basedpython_ui` composable — in its body, in a\n`once` content block written in it, or in a handler block, lambda or nested `def` written in it: a\nmutating method call (`append`, `extend`, `insert`, `pop`, `remove`, `clear`, `sort`, `reverse`,\n`update`, `setdefault`, `popitem`, `add`, `discard`, …) on a builtin mutable container, an in-place\noperator (`+=`, `|=`, …) on one, a subscript store or delete on one, or an attribute store on an\ninstance of a class that is not frozen and not an observable.\n\nA container the same body creates itself — bound to a display, a comprehension or a constructor\ncall — is a fresh local, and mutating it is allowed.\n\n## Why is this bad?\n\nA composition re-runs when an observable it read is written. A `list` or a plain object is not\nobservable: mutating it in place changes what the ui *should* show without telling the runtime,\nso the change is not seen until something unrelated recomposes the scope. Mutate a `StateList` /\n`StateDict`, or rebuild an immutable value and assign it to a `State`, and the change notifies.\n\n## Examples\n\n```by\nfrom basedpython_ui import composable, state_list, Button\n\n@composable\ndef TodoList(items: list[str]):\n    Button(\"add\"):\n        items.append(\"x\")     # error: mutates `list[str]` in place\n\n@composable\ndef Observed():\n    let items = state_list([\"a\"])\n    Button(\"add\"):\n        items.append(\"x\")     # ok: a `StateList` write notifies its readers\n```",
