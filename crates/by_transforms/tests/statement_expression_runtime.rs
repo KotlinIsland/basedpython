@@ -14,7 +14,8 @@
 //!
 //! an anonymous `def` lowers to a `def` of its own, named after the statement expression's
 //! temporary, which the statement then reads. this test runs every form of one: as a declared
-//! name's value, a returned closure, a method, a branch's value and a subscript's value
+//! name's value, a returned closure, a method, a branch's value and a subscript's value, and a
+//! generic one, which python 3.12 is the first to run, on its own
 //!
 //! no third-party packages are needed, so the program is transpiled for whichever interpreter
 //! runs it; if none is found the test skips, and says so, rather than fails
@@ -25,7 +26,7 @@ use by_transforms::{Config, PythonVersion, transpile};
 
 mod common;
 mod interpreters;
-use common::python;
+use common::{python, run_source};
 use interpreters::Interpreter;
 
 /// operands written over several lines, one per early-exit form
@@ -241,6 +242,12 @@ class Square:
 assert isinstance(Square(), HasArea), "a class has no member beyond the name it binds"
 assert not hasattr(Square, "__by_stmt_expr_0__")
 
+print("ok")
+"#;
+
+/// an anonymous `def` with type parameters, which it forwards into a specialization through the
+/// native pep 695 parameter list
+const GENERIC_ANONYMOUS_FUNCTION: &str = r#"
 class Box[T]:
     def __init__(self, v: T):
         self.v = v
@@ -258,11 +265,7 @@ fn run(python: &Interpreter, program: &str) {
         ..Config::default()
     };
     let transpiled = transpile(program, &config).expect("transpile should succeed");
-    let output = Command::new(&python.command)
-        .arg("-c")
-        .arg(&transpiled)
-        .output()
-        .expect("failed to spawn python");
+    let output = run_source(&mut Command::new(&python.command), &transpiled);
 
     assert!(
         output.status.success(),
@@ -295,4 +298,12 @@ fn an_anonymous_def_runs_in_every_position() {
         return;
     };
     run(&python, ANONYMOUS_FUNCTIONS);
+}
+
+#[test]
+fn a_generic_anonymous_def_runs() {
+    let Some(python) = python(PythonVersion::PY312) else {
+        return;
+    };
+    run(&python, GENERIC_ANONYMOUS_FUNCTION);
 }
