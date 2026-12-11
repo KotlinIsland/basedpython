@@ -7028,12 +7028,7 @@ pub(in crate::types) fn synthesized_member_declaration<'db>(
         if let Some(field) = fields.get(name) {
             return field.first_declaration;
         }
-        return match synthesized_value(db, env, known, class, fields, name)? {
-            SynthesizedValue::Column(_) => field_named(name.strip_suffix("_id")?),
-            SynthesizedValue::KeyAlias(_)
-            | SynthesizedValue::ParentLink(_)
-            | SynthesizedValue::PossibleParentLink => None,
-        };
+        return attname_declaration(db, env, class, name);
     }
     if synthesized_model_method(db, env, known, class, fields, name).is_some() {
         return field_named(
@@ -7058,6 +7053,30 @@ pub(in crate::types) fn synthesized_member_declaration<'db>(
         return None;
     }
     field_declaration(db, source, &field).map(|(definition, _)| definition)
+}
+
+/// the declaration of the to-one relation of the model `class` whose attname is `name`, `author`
+/// for `author_id`, where nothing declares `name` itself. django's attname is always
+/// `<name>_id`, whatever the relation's `db_column` says
+pub(in crate::types) fn attname_declaration<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<Definition<'db>> {
+    if !is_model(db, class) || class.is_known(db, KnownClass::DjangoModel) {
+        return None;
+    }
+    let fields = class.fields(db, None, CodeGeneratorKind::Django);
+    if fields.contains_key(name) {
+        return None;
+    }
+    match synthesized_value(db, env, known(db, env, class)?, class, fields, name)? {
+        SynthesizedValue::Column(_) => fields.get(name.strip_suffix("_id")?)?.first_declaration,
+        SynthesizedValue::KeyAlias(_)
+        | SynthesizedValue::ParentLink(_)
+        | SynthesizedValue::PossibleParentLink => None,
+    }
 }
 
 /// the relations the model `source`, a class of the creation readings, declares, among those the
@@ -8666,14 +8685,14 @@ impl<'db> LookupField<'db> {
         Self::resolve_segment_named(db, env, model, name).0
     }
 
-    /// [`Self::resolve_segment`], with the name of the field it reads the segment as: the key's
-    /// for `pk`, the relation's for an attname
+    /// [`Self::resolve_segment`], with what the segment names: the key's field for `pk`, the
+    /// relation for its attname
     fn resolve_segment_named(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         model: StaticClassLiteral<'db>,
         name: &str,
-    ) -> (Self, Name) {
+    ) -> (Self, SegmentNames<'db>) {
         let name = if name == "pk" {
             match model_key(db, env, model) {
                 ModelKey::Field(name, _) => name.clone(),
@@ -8689,8 +8708,18 @@ impl<'db> LookupField<'db> {
             Self::Field(FieldRef {
                 attname_of: Some(relation),
                 ..
-            }) => (Self::resolve(db, env, model, &relation), relation),
-            found => (found, name),
+            }) => {
+                let found = Self::resolve(db, env, model, &relation);
+                let names = match found {
+                    Self::Field(_) => SegmentNames::Attname(relation),
+                    _ => SegmentNames::of_lookup_field(&found, relation),
+                };
+                (found, names)
+            }
+            found => {
+                let names = SegmentNames::of_lookup_field(&found, name);
+                (found, names)
+            }
         }
     }
 
@@ -8745,9 +8774,11 @@ pub(in crate::types) fn resolve_lookup<'db>(
 /// what one `__`-separated segment of a field path names, on the model it is read on
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) enum SegmentNames<'db> {
-    /// a field of the model, by the name the model declares it under: the key's for `pk`, the
-    /// relation's for an attname
+    /// a field of the model, by the name the model declares it under: the key's for `pk`
     Field(Name),
+    /// a to-one relation of the model, by the name the model declares it under, named by its
+    /// attname: `author` for `author_id`
+    Attname(Name),
     /// the relation `source` declares to the model, by the attribute declaring it
     Reverse {
         source: StaticClassLiteral<'db>,
@@ -8822,11 +8853,11 @@ pub(in crate::types) fn walk_lookup<'db>(
 
         // only the leading segment is unambiguously a field position; a later
         // unknown segment was already classified as a lookup below
-        let (found, name) = LookupField::resolve_segment_named(db, env, model, segment);
+        let (found, names) = LookupField::resolve_segment_named(db, env, model, segment);
         walked.push(WalkedSegment {
             index,
             model,
-            names: SegmentNames::of_lookup_field(&found, name),
+            names,
         });
         let field = match found {
             LookupField::Field(field) => field,

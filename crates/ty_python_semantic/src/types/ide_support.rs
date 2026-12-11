@@ -52,8 +52,8 @@ use crate::types::tuple::TupleType;
 use crate::types::{
     BoundTypeVarInstance, CallDunderError, ClassBase, ClassLiteral, ClassType, KnownClass,
     KnownFunction, KnownInstanceType, KnownUnion, PropertyAccessorRole, SpecialFormType,
-    SubclassOfType, Type, TypeContext, TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance,
-    UnionType, binding_type,
+    StaticClassLiteral, SubclassOfType, Type, TypeContext, TypeVarBoundOrConstraints, TypeVarKind,
+    TypeVarVariance, UnionType, binding_type,
 };
 use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
 use ruff_db::files::{File, FileRange};
@@ -479,16 +479,54 @@ pub fn definitions_for_django_synthesized_member<'db>(
 ) -> Option<Definition<'db>> {
     let db = model.db();
     let env = model.program_environment();
-    let receiver = attribute.value.inferred_type(model)?;
-    let class = match receiver {
-        Type::ClassLiteral(ClassLiteral::Static(class)) => class,
+    let class = django_receiver_class(model, &attribute.value)?;
+    django::synthesized_member_declaration(db, &env, class, attribute.attr.as_str())
+}
+
+/// basedpython: the declaration of the to-one relation whose attname `attribute` reads off a
+/// model, or an instance of one: `author` for `book.author_id`. of the members django adds for a
+/// field, the attname alone is spelled from the field's name as a rename can respell it,
+/// `<name>_id`
+pub fn definitions_for_django_attname<'db>(
+    model: &SemanticModel<'db>,
+    attribute: &ast::ExprAttribute,
+) -> Option<Definition<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    let class = django_receiver_class(model, &attribute.value)?;
+    django::attname_declaration(db, &env, class, attribute.attr.as_str())
+}
+
+/// basedpython: the declaration of the to-one relation whose attname `keyword` names in `call`, a
+/// call of a model class: `author` for `Book(author_id=1)`
+pub fn definitions_for_django_constructor_attname<'db>(
+    model: &SemanticModel<'db>,
+    call: &ast::ExprCall,
+    keyword: &ast::Keyword,
+) -> Option<Definition<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    let Type::ClassLiteral(ClassLiteral::Static(class)) = call.func.inferred_type(model)? else {
+        return None;
+    };
+    django::attname_declaration(db, &env, class, keyword.arg.as_ref()?.as_str())
+}
+
+/// the class `receiver` is, or is an instance of
+fn django_receiver_class<'db>(
+    model: &SemanticModel<'db>,
+    receiver: &ast::Expr,
+) -> Option<StaticClassLiteral<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    match receiver.inferred_type(model)? {
+        Type::ClassLiteral(ClassLiteral::Static(class)) => Some(class),
         receiver => receiver
             .erase_restriction(db)
             .nominal_class(db, &env)?
             .class_literal(db)
-            .as_static()?,
-    };
-    django::synthesized_member_declaration(db, &env, class, attribute.attr.as_str())
+            .as_static(),
+    }
 }
 
 /// basedpython: the declarations of an attribute that no *declared* member

@@ -50,6 +50,8 @@ pub struct DjangoFieldTarget<'db> {
     pub null: Option<bool>,
     /// whether the segment spans the relation the field declares from the model it points at
     pub reverse: bool,
+    /// whether the segment names the relation by its attname, `author_id` for `author`
+    pub attname: bool,
 }
 
 /// a field a segment of a field string may be completed to
@@ -138,7 +140,7 @@ fn target<'db>(
     model: StaticClassLiteral<'db>,
 ) -> Option<DjangoFieldTarget<'db>> {
     let db = semantic.db();
-    let field = |owner: StaticClassLiteral<'db>, name: &Name, reverse: bool| {
+    let field = |owner: StaticClassLiteral<'db>, name: &Name, reverse: bool, attname: bool| {
         let (definition, ty) = django::field_declaration(db, owner, name)?;
         Some(DjangoFieldTarget {
             owner: owner.name(db).clone(),
@@ -147,6 +149,7 @@ fn target<'db>(
             ty: Some(ty),
             null: Some(django::field_is_null(db, definition)),
             reverse,
+            attname,
         })
     };
     let attribute = |owner: StaticClassLiteral<'db>, name: &Name| {
@@ -162,14 +165,16 @@ fn target<'db>(
             ty: None,
             null: None,
             reverse: false,
+            attname: false,
         })
     };
     match names {
-        django::SegmentNames::Field(name) => field(model, name, false),
+        django::SegmentNames::Field(name) => field(model, name, false, false),
+        django::SegmentNames::Attname(name) => field(model, name, false, true),
         django::SegmentNames::Reverse {
             source,
             field: Some(name),
-        } => field(*source, name, true),
+        } => field(*source, name, true, false),
         django::SegmentNames::Attribute(name) => attribute(model, name),
         django::SegmentNames::Declared { class, name } => attribute(*class, name),
         django::SegmentNames::Reverse { field: None, .. }

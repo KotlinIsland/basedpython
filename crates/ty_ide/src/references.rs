@@ -11,7 +11,8 @@
 //! * Parameters can also have cross-file references through keyword argument labels.
 
 use crate::goto::{
-    ClassCallName, Definitions, GotoTarget, django_lookup_definitions, find_goto_target,
+    ATTNAME_SUFFIX, ClassCallName, Definitions, GotoTarget, attname_relation_range,
+    django_attname_definition, django_lookup_definitions, find_goto_target,
 };
 use crate::{Db, ReferenceKind, ReferenceTarget};
 use memchr::memmem::Finder;
@@ -234,7 +235,8 @@ pub(crate) fn references_to_each(
 /// basedpython: where the field the django field string at `offset` names is declared, as the
 /// file and offset of the declaration's name, with the segment of the string `offset` is in. a
 /// keyword's name naming fields, and the leading name of a basedpython lookup expression, are
-/// read as one too
+/// read as one too, and so is a relation's attname, `author_id`, of which the range is the
+/// relation's name, `author`
 ///
 /// a search started in the string is the one started at the declaration, which the string takes
 /// part in. a segment that spans a relation from the model it points at is spelled by the
@@ -249,20 +251,30 @@ pub(crate) fn django_field_string_declaration<'db>(
         if field.targets.iter().any(|target| target.reverse) {
             return None;
         }
+        let range =
+            if !field.targets.is_empty() && field.targets.iter().all(|target| target.attname) {
+                attname_relation_range(field.range)?
+            } else {
+                field.range
+            };
         let definitions: Vec<_> = field
             .targets
             .into_iter()
             .flat_map(|target| target.definitions)
             .collect();
-        (field.range, definitions)
+        (range, definitions)
     } else {
-        if !model.file().source_type(db).is_basedpython() {
-            return None;
-        }
         let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
         let goto_target = find_goto_target(model, &parsed, offset)?;
-        let definitions = django_lookup_definitions(model, &parsed, &goto_target)?;
-        (goto_target.range(), definitions.iter().cloned().collect())
+        if let Some((range, definition)) = django_attname_definition(model, &goto_target) {
+            (range, vec![ResolvedDefinition::Definition(definition)])
+        } else {
+            if !model.file().source_type(db).is_basedpython() {
+                return None;
+            }
+            let definitions = django_lookup_definitions(model, &parsed, &goto_target)?;
+            (goto_target.range(), definitions.iter().cloned().collect())
+        }
     };
     let mut definitions = definitions.iter().map(ResolvedDefinition::definition);
     let declaration = definitions.next()??;
@@ -739,19 +751,25 @@ impl<'a> FilePrefilter<'a> {
             return true;
         }
         // django splits a field string on `__`, so a segment may sit against it, as `title`
-        // does in `"book__title__icontains"`
+        // does in `"book__title__icontains"`, and a relation is named by its attname too, as
+        // `book` is in `shelf.book_id`
         let Some(finder) = &self.field_segment else {
             return false;
         };
         let bytes = source.as_bytes();
         let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        let ends_segment = |after: &[u8]| {
+            after.first().is_none_or(|byte| !is_identifier(*byte)) || after.starts_with(b"__")
+        };
         finder.find_iter(bytes).any(|start| {
             let end = start + finder.needle().len();
             let before = &bytes[..start];
             let after = &bytes[end..];
             (before.last().is_none_or(|byte| !is_identifier(*byte)) || before.ends_with(b"__"))
-                && (after.first().is_none_or(|byte| !is_identifier(*byte))
-                    || after.starts_with(b"__"))
+                && (ends_segment(after)
+                    || after
+                        .strip_prefix(ATTNAME_SUFFIX.as_bytes())
+                        .is_some_and(ends_segment))
         })
     }
 }
@@ -949,6 +967,11 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
             AnyNodeRef::ExprAttribute(attr_expr) => {
                 let kind = OccurrenceKind::from(attr_expr.ctx);
                 self.check_identifier(&attr_expr.attr, kind);
+                self.check_django_attname(
+                    &GotoTarget::Expression(ast::ExprRef::Attribute(attr_expr)),
+                    &attr_expr.attr,
+                    kind.to_reference_kind(),
+                );
             }
             AnyNodeRef::StmtFunctionDef(func) => {
                 self.check_declaration_identifier(&func.name);
@@ -963,6 +986,19 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                 if let Some(arg) = &keyword.arg {
                     self.check_reference_identifier(arg);
                     self.check_django_field_text(arg.as_str(), arg.start());
+                    // the keyword's parent is the call's arguments
+                    if let [.., AnyNodeRef::ExprCall(call_expression), _, _] =
+                        self.ancestors.as_slice()
+                    {
+                        self.check_django_attname(
+                            &GotoTarget::KeywordArgument {
+                                keyword,
+                                call_expression,
+                            },
+                            arg,
+                            ReferenceKind::Other,
+                        );
+                    }
                 }
             }
             AnyNodeRef::StmtGlobal(global_stmt) => {
@@ -1309,7 +1345,10 @@ impl<'a> LocalReferencesFinder<'a> {
         if target.is_empty() || !value.contains(target) {
             return;
         }
-        let Ok(target_len) = TextSize::try_from(target.len()) else {
+        let (Ok(target_len), Ok(suffix_len)) = (
+            TextSize::try_from(target.len()),
+            TextSize::try_from(ATTNAME_SUFFIX.len()),
+        ) else {
             return;
         };
         for (index, _) in value.match_indices(target) {
@@ -1320,15 +1359,21 @@ impl<'a> LocalReferencesFinder<'a> {
             let Some(field) = django_field_string_at(self.model, occurrence.start()) else {
                 continue;
             };
-            if field.range != occurrence {
-                continue;
-            }
+            let attname = TextRange::at(occurrence.start(), target_len + suffix_len);
             // a segment spanning a relation from the model it points at is spelled by the
             // relation's related name, never by the field's own
             let names_target = field
                 .targets
                 .iter()
-                .filter(|field_target| !field_target.reverse)
+                .filter(|field_target| {
+                    !field_target.reverse
+                        && field.range
+                            == if field_target.attname {
+                                attname
+                            } else {
+                                occurrence
+                            }
+                })
                 .flat_map(|field_target| &field_target.definitions)
                 .filter_map(ResolvedDefinition::definition)
                 .any(|definition| {
@@ -1344,6 +1389,33 @@ impl<'a> LocalReferencesFinder<'a> {
                     ReferenceKind::Other,
                 ));
             }
+        }
+    }
+
+    /// Checks `name`, the name of an attribute or a keyword `goto_target` is, that may be the
+    /// attname of the target relation, `book_id` in `shelf.book_id` or `Shelf(book_id=1)`, of
+    /// which the relation's name is a reference
+    fn check_django_attname(
+        &mut self,
+        goto_target: &GotoTarget<'_>,
+        name: &ast::Identifier,
+        kind: ReferenceKind,
+    ) {
+        let target = self.search.target_text.as_str();
+        if target.is_empty() || name.as_str().strip_suffix(ATTNAME_SUFFIX) != Some(target) {
+            return;
+        }
+        let Some((range, definition)) = django_attname_definition(self.model, goto_target) else {
+            return;
+        };
+        if self
+            .search
+            .target_definitions
+            .iter()
+            .any(|target| target.definition() == Some(definition))
+        {
+            self.references
+                .push(ReferenceTarget::new(self.model.file(), range, kind));
         }
     }
 

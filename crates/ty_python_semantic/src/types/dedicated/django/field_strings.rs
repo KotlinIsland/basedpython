@@ -403,7 +403,7 @@ impl<'db> FieldString<'db> {
                 };
                 let span = value.len() - name.len()..value.len();
                 let (names, failure) = match resolve_local_field(db, env, model, name) {
-                    LocalField::Found => (SegmentNames::Field(Name::new(name)), None),
+                    LocalField::Found => (lookup_names(db, env, model, name), None),
                     LocalField::ManyToMany => (
                         SegmentNames::Field(Name::new(name)),
                         Some(FieldFailure::ManyToMany {
@@ -748,7 +748,7 @@ fn date_field_failure<'db>(
     if last.index + 1 != path.split("__").count() {
         return None;
     }
-    let SegmentNames::Field(name) = &last.names else {
+    let (SegmentNames::Field(name) | SegmentNames::Attname(name)) = &last.names else {
         return None;
     };
     let field = field_ref(db, env, last.model, name)?;
@@ -779,7 +779,7 @@ fn loaded_field_failure<'db>(
         let [(_, field), (span, next)] = pair else {
             return None;
         };
-        let SegmentNames::Field(name) = &field.names else {
+        let (SegmentNames::Field(name) | SegmentNames::Attname(name)) = &field.names else {
             return None;
         };
         if next.names != SegmentNames::Lookup || field_ref(db, env, field.model, name)?.is_relation
@@ -801,8 +801,7 @@ fn lookup_names<'db>(
     model: StaticClassLiteral<'db>,
     name: &str,
 ) -> SegmentNames<'db> {
-    let (found, name) = LookupField::resolve_segment_named(db, env, model, name);
-    SegmentNames::of_lookup_field(&found, name)
+    LookupField::resolve_segment_named(db, env, model, name).1
 }
 
 /// whether an instance of `model` has the attribute `name`

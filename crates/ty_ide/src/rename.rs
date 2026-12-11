@@ -802,9 +802,9 @@ def q():
     }
 
     #[test]
-    fn rename_django_attname_is_refused() {
-        // goto answers `book.author_id` with the relation `author`, which is declared under another
-        // name: renaming the attname alone leaves an attribute django doesn't add
+    fn rename_django_relation_from_its_attname() {
+        // the attname is the relation's name and `_id`, so the relation's name in it is offered,
+        // and renaming it renames the relation
         let test = crate::goto_definition::test::django_lookup_test(
             r#"
 from blog.models import Book
@@ -814,7 +814,116 @@ def q(book: Book):
 "#,
         );
 
-        assert_snapshot!(test.prepare_rename(), @"Cannot rename: cannot find where `author_id` is declared");
+        assert_snapshot!(test.prepare_rename(), @"Can rename symbol `author` at range 66..72");
+        assert_snapshot!(test.rename("writer"), @"
+        info[rename]: Rename symbol (found 2 locations)
+          --> src/blog/models.py:10:5
+           |
+        10 |     author = models.ForeignKey(Author, on_delete=models.CASCADE)
+           |     ^^^^^^
+           |
+          ::: src/blog/queries.by:5:17
+           |
+         5 |     return book.author_id
+           |                 ------
+        ");
+    }
+
+    #[test]
+    fn rename_django_relation_rewrites_its_attname() {
+        // django spells a to-one relation's attname `<name>_id` whatever its `db_column`, and
+        // reads it wherever it reads the relation's name
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from django.db.models import F
+from django.db.models.query_utils import Q
+
+from blog.models import Book
+from shelves.models import Shelf
+
+def q(shelf: Shelf):
+    Shelf.objects.filter(book_id=1)
+    Shelf.objects.exclude(Q(book_id__in=[1]))
+    Shelf.objects.order_by("-book_id", F("book_id"))
+    Shelf.objects.update(book_id=1)
+    Shelf.objects.create(book_id=1)
+    Shelf(book_id=1)
+    Book.objects.filter(shelf__book_id=1)
+    shelf.book_id = shelf.book_id
+    # `author_id` is `Book`'s, and `dict` reads no field
+    Book.objects.filter(author_id=1)
+    dict(book_id=1)
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+    bo<CURSOR>ok = models.ForeignKey(Book, on_delete=models.CASCADE, db_column="volume")
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def filter(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def exclude(self, *args: Any, **kwargs: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def order_by(self, *field_names: Any) -> QuerySet[_M, _M]: ...\n\
+             \x20   def update(self, **kwargs: Any) -> int: ...\n\
+             \x20   def create(self, **kwargs: Any) -> _M: ...",
+        )
+        .site_packages(
+            "django/db/models/query_utils.pyi",
+            "from typing import Any\n\
+             \n\
+             class Q:\n\
+             \x20   def __init__(self, *args: Any, _connector: Any = None, _negated: bool = False, **kwargs: Any) -> None: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("volume"), @r#"
+        info[rename]: Rename symbol (found 11 locations)
+          --> src/shelves/models.py:8:5
+           |
+         8 |     book = models.ForeignKey(Book, on_delete=models.CASCADE, db_column="volume")
+           |     ^^^^
+           |
+          ::: src/blog/queries.by:9:26
+           |
+         9 |     Shelf.objects.filter(book_id=1)
+           |                          ----
+        10 |     Shelf.objects.exclude(Q(book_id__in=[1]))
+           |                             ----
+        11 |     Shelf.objects.order_by("-book_id", F("book_id"))
+           |                              ----         ----
+        12 |     Shelf.objects.update(book_id=1)
+           |                          ----
+        13 |     Shelf.objects.create(book_id=1)
+           |                          ----
+        14 |     Shelf(book_id=1)
+           |           ----
+        15 |     Book.objects.filter(shelf__book_id=1)
+           |                                ----
+        16 |     shelf.book_id = shelf.book_id
+           |           ----            ----
+        "#);
     }
 
     #[test]
