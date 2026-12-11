@@ -6903,9 +6903,27 @@ sys.exit(bool(failures))
 /// handler, and holds no control character but a tab: each half of a surrogate pair and each other
 /// control character below 0x20 is teamcity's `|0x` escape of it, an output that is not utf-8 is
 /// written in ascii, every other character escaped so, and a pytest-xdist worker sends the text a
-/// test made as it was, so each attribute reads back as that very text
+/// test made as it was, so each attribute reads back as that very text. python's output in a c
+/// locale is utf-8, its error handler `surrogateescape`
 #[test]
-fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were() {
+fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were_in_a_c_locale() {
+    teamcity_messages_read_back_as_they_were("LANG", "C");
+}
+
+/// see [`run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were_in_a_c_locale`]
+#[test]
+fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were_in_utf_8() {
+    teamcity_messages_read_back_as_they_were("PYTHONIOENCODING", "utf-8");
+}
+
+/// see [`run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were_in_a_c_locale`]
+#[test]
+fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were_in_latin_1() {
+    teamcity_messages_read_back_as_they_were("PYTHONIOENCODING", "latin-1");
+}
+
+/// a test of its own for each encoding, as each runs pytest through `by run` five times
+fn teamcity_messages_read_back_as_they_were(variable: &str, value: &str) {
     let dir = tempdir().expect("tempdir");
     let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
@@ -6926,59 +6944,52 @@ fn run_in_place_pytest_writes_teamcity_messages_that_read_back_as_they_were() {
     .unwrap();
     let reader = TEAMCITY_READER.replace("TEXT", ESCAPED_TEXT);
 
-    // python's output in a c locale is utf-8, its error handler `surrogateescape`
-    for (variable, value) in [
-        ("LANG", "C"),
-        ("PYTHONIOENCODING", "utf-8"),
-        ("PYTHONIOENCODING", "latin-1"),
-    ] {
-        let mut runs = reported_runs(&python, &["tests/test_text.py"]);
-        // what a test writes with `-s` is the run's, and is in no message
-        runs.push(vec!["-p", "no:cacheprovider", "-s", "tests/test_text.py"]);
-        for args in runs {
-            let output = in_place(dir.path(), cache.path())
-                .env_remove("LC_ALL")
-                .env_remove("LC_CTYPE")
-                .env_remove("LANG")
-                .env_remove("PYTHONIOENCODING")
-                .env_remove("PYTHONUTF8")
-                .env(EnvVars::BY_TEST_REPORTER, "teamcity")
-                .env(variable, value)
-                .args(["--python", &python, "pytest"])
-                .args(&args)
-                .output()
-                .expect("failed to spawn by");
-            let stdout = output_text(&output.stdout);
-            assert_eq!(
-                output.status.code(),
-                Some(1),
-                "{variable}={value} {args:?}: {stdout}"
-            );
-            let captured = if args.contains(&"-s") {
-                "uncaptured"
-            } else {
-                "captured"
-            };
-            let mut read = Command::new(&python)
-                .args(["-c", &reader, captured])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("python runs");
-            read.stdin
-                .take()
-                .expect("stdin")
-                .write_all(&output.stdout)
-                .unwrap();
-            let checked = read.wait_with_output().expect("python runs");
-            assert!(
-                checked.status.success(),
-                "{variable}={value} {args:?}: {}{}\n{stdout}",
-                output_text(&checked.stdout),
-                output_text(&checked.stderr)
-            );
-        }
+    let mut runs = reported_runs(&python, &["tests/test_text.py"]);
+    // what a test writes with `-s` is the run's, and is in no message
+    runs.push(vec!["-p", "no:cacheprovider", "-s", "tests/test_text.py"]);
+    for args in runs {
+        let output = in_place(dir.path(), cache.path())
+            .env_remove("LC_ALL")
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env_remove("PYTHONIOENCODING")
+            .env_remove("PYTHONUTF8")
+            .env(EnvVars::BY_TEST_REPORTER, "teamcity")
+            .env(variable, value)
+            .args(["--python", &python, "pytest"])
+            .args(&args)
+            .output()
+            .expect("failed to spawn by");
+        let stdout = output_text(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{variable}={value} {args:?}: {stdout}"
+        );
+        let captured = if args.contains(&"-s") {
+            "uncaptured"
+        } else {
+            "captured"
+        };
+        let mut read = Command::new(&python)
+            .args(["-c", &reader, captured])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python runs");
+        read.stdin
+            .take()
+            .expect("stdin")
+            .write_all(&output.stdout)
+            .unwrap();
+        let checked = read.wait_with_output().expect("python runs");
+        assert!(
+            checked.status.success(),
+            "{variable}={value} {args:?}: {}{}\n{stdout}",
+            output_text(&checked.stdout),
+            output_text(&checked.stderr)
+        );
     }
 }
 
@@ -11710,10 +11721,30 @@ def test_after():
 }
 
 /// the reporter calls each `__repr__` and `__eq__` of a test's values pytest calls reporting the
-/// test under each `--tb`, `--showlocals`, `-v` and `--full-trace`, and no other: pytest's own
-/// report is what it reads, its cut of a recursion among it
+/// test under each `--tb`, and no other: pytest's own report is what it reads, its cut of a
+/// recursion among it
 #[test]
 fn run_in_place_pytest_reports_a_test_calling_only_what_pytest_calls_in_teamcity_messages() {
+    reports_calling_only_what_pytest_calls(&[
+        &[],
+        &["--tb=short"],
+        &["--tb=native"],
+        &["--tb=no"],
+        &["--tb=line"],
+    ]);
+}
+
+/// see [`run_in_place_pytest_reports_a_test_calling_only_what_pytest_calls_in_teamcity_messages`],
+/// under `--showlocals`, `-v` and `--full-trace`
+#[test]
+fn run_in_place_pytest_reports_a_test_calling_only_what_pytest_calls_with_more_shown_in_teamcity_messages()
+ {
+    reports_calling_only_what_pytest_calls(&[&["--showlocals"], &["-v"], &["--full-trace"]]);
+}
+
+/// a test of its own for a few options at a time, as each option runs pytest through `by run`
+/// twice
+fn reports_calling_only_what_pytest_calls(options: &[&[&str]]) {
     let dir = tempdir().expect("tempdir");
     let cache = tempdir().expect("tempdir");
     let Some(python) = in_place_pytest_project(dir.path()) else {
@@ -11821,16 +11852,7 @@ def test_recursion():
         called
     };
 
-    for extra in [
-        &[][..],
-        &["--tb=short"],
-        &["--tb=native"],
-        &["--tb=no"],
-        &["--tb=line"],
-        &["--showlocals"],
-        &["-v"],
-        &["--full-trace"],
-    ] {
+    for extra in options {
         assert_eq!(calls(true, extra), calls(false, extra), "{extra:?}");
     }
 }
