@@ -232,6 +232,102 @@ class Mixed(serializers.Serializer[Book]):
     label = serializers.CharField() if use_text() else 3
 ```
 
+## Serializer method fields
+
+A `SerializerMethodField` calls a method of its serializer as the serializer serializes an instance,
+`get_<field>` unless `method_name=` names another, and drf raises `AttributeError` where the
+serializer has none.
+
+```py
+from django.db import models
+from rest_framework import serializers
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+class Shouted(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField()  # ok
+
+    def get_shout(self, obj: Book) -> str:
+        return obj.title.upper()
+
+class Silent(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField()  # snapshot: invalid-serializer-field
+```
+
+```snapshot
+error[invalid-serializer-field]: Serializer `Silent` has no method `get_shout` for field `shout`
+  --> src/mdtest_snippet.py:14:5
+   |
+14 |     shout = serializers.SerializerMethodField()  # snapshot: invalid-serializer-field
+   |     ^^^^^
+info: drf's `SerializerMethodField` calls `get_shout` as the serializer serializes, and raises `AttributeError`
+help: define `get_shout` on `Silent`
+```
+
+`method_name=` names the method, and the method may come from a base class:
+
+```py
+class Named(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField(method_name="loud")  # ok
+    # error: [invalid-serializer-field] "Serializer `Named` has no method `quiet` for field `whisper`"
+    whisper = serializers.SerializerMethodField("quiet")
+    # `None` is the default name
+    # error: [invalid-serializer-field] "Serializer `Named` has no method `get_mumble` for field `mumble`"
+    mumble = serializers.SerializerMethodField(method_name=None)
+
+    def loud(self, obj: Book) -> str:
+        return obj.title.upper()
+
+class Inherited(Shouted):
+    again = serializers.SerializerMethodField(method_name="get_shout")  # ok
+
+class Model(serializers.ModelSerializer[Book]):
+    # error: [invalid-serializer-field] "Serializer `Model` has no method `get_shout` for field `shout`"
+    shout = serializers.SerializerMethodField()
+
+    class Meta:  # error: [incompatible-attribute-override]
+        model = Book
+        fields = ["title", "shout"]
+```
+
+Nothing is reported where the method may be there, or where drf may never call it: a serializer that
+answers any attribute or sets attributes as it is made, a method name that isn't a literal, and a
+serializer or field that overrides what calls the method.
+
+```py
+def method_name() -> str:
+    return "get_shout"
+
+class Answering(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField()  # ok
+
+    def __getattr__(self, name: str) -> object:
+        return None
+
+class Setting(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField()  # ok
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.get_shout = lambda obj: ""
+
+class Computed(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField(method_name=method_name())  # ok
+
+class Represented(serializers.Serializer[Book]):
+    shout = serializers.SerializerMethodField()  # ok
+
+    def to_representation(self, instance: Book) -> dict[str, str]:
+        return {"shout": instance.title.upper()}
+
+class ConstantField(serializers.SerializerMethodField):
+    def to_representation(self, value: object) -> str:
+        return "constant"
+
+class Constant(serializers.Serializer[Book]):
+    shout = ConstantField()  # ok
+```
+
 ## View filter-backend field lists
 
 `ordering_fields`, `filterset_fields` and `search_fields` are resolved against the model the view's

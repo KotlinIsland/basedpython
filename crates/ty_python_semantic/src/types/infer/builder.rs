@@ -92,19 +92,20 @@ use crate::types::diagnostic::{
     INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS, INVALID_DECLARATION,
     INVALID_ENUM_MEMBER_ANNOTATION, INVALID_FIELD_LOOKUP, INVALID_LEGACY_TYPE_VARIABLE,
     INVALID_MODEL_DEFINITION, INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_REGEX,
-    INVALID_REIFIED_TYPE_PARAM, INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
-    INVALID_TYPE_VARIABLE_CONSTRAINTS, INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION,
-    MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
-    MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE,
-    NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST,
-    NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
-    POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
-    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
-    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE,
-    UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME,
-    YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
-    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
-    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
+    INVALID_REIFIED_TYPE_PARAM, INVALID_SERIALIZER_FIELD, INVALID_SUPER_ARGUMENT,
+    INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM, INVALID_TYPE_VARIABLE_CONSTRAINTS,
+    INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION, MISMATCHED_NEWTYPE_NAME,
+    MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME, MISSING_ATTRIBUTE,
+    MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION,
+    NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
+    POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR,
+    REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING, SLICED_QUERYSET_CHANGE,
+    TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS,
+    UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD,
+    UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
+    autofix_with_notimplementederror, display_required_elements,
+    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
+    report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -4774,6 +4775,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.check_unannotated_model_field(target, assignment.value(self.module()));
         self.check_django_field_name_list(target, assignment.value(self.module()));
         self.check_django_relation_field(assignment.value(self.module()));
+        self.check_drf_serializer_field(target, assignment.value(self.module()));
     }
 
     /// Pydantic requires every field to be annotated. An unannotated class-body
@@ -4932,6 +4934,51 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             "django's system checks refuse it as `{check}`"
         ));
         diagnostic.help(hint);
+    }
+
+    /// Report a field a drf serializer's body declares that drf raises on as the serializer
+    /// serializes: a `SerializerMethodField` whose method the serializer doesn't have (see
+    /// [`django::missing_serializer_method`]).
+    fn check_drf_serializer_field(&self, target: &ast::Expr, value: &ast::Expr) {
+        let (ast::Expr::Name(name), ast::Expr::Call(call)) = (target, value) else {
+            return;
+        };
+        let db = self.db();
+        let Some(serializer) = self.class_of_body_scope(self.scope().file_scope_id(db)) else {
+            return;
+        };
+        let Some(callee) = self.try_expression_type(&call.func) else {
+            return;
+        };
+        let expression_type = |expression: &ast::Expr| {
+            self.try_expression_type(expression)
+                .unwrap_or(Type::unknown())
+        };
+        let Some(missing) = django::missing_serializer_method(
+            db,
+            serializer,
+            name.id.as_str(),
+            callee,
+            call,
+            expression_type,
+        ) else {
+            return;
+        };
+        let range = missing.argument.unwrap_or(name.range());
+        let Some(builder) = self.context.report_lint(&INVALID_SERIALIZER_FIELD, range) else {
+            return;
+        };
+        let method = &missing.method;
+        let serializer = serializer.name(db);
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "Serializer `{serializer}` has no method `{method}` for field `{}`",
+            name.id
+        ));
+        diagnostic.info(format_args!(
+            "drf's `SerializerMethodField` calls `{method}` as the serializer serializes, and \
+             raises `AttributeError`"
+        ));
+        diagnostic.help(format_args!("define `{method}` on `{serializer}`"));
     }
 
     /// Report each of `strings` the code reading it refuses.
@@ -5914,6 +5961,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_definition(assignment);
             if let Some(value) = &assignment.value {
                 self.check_django_relation_field(value);
+                self.check_drf_serializer_field(&assignment.target, value);
             }
         } else {
             // Non-name assignment targets are inferred as ordinary expressions, not definitions.

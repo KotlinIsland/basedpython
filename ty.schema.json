@@ -1992,6 +1992,16 @@
             }
           ]
         },
+        "invalid-serializer-field": {
+          "title": "detects a drf serializer field drf raises on as it serializes",
+          "description": "## What it does\nChecks a field a drf serializer declares for what drf raises on as it serializes with it:\na `SerializerMethodField` whose method the serializer doesn't have.\n\n## Why is this bad?\ndrf reads the method a `SerializerMethodField` names, `get_<field>` unless `method_name=`\nnames another, off the serializer as it serializes an instance, and raises\n`AttributeError` where there is none.\n\n## Example\n\n```py\nfrom rest_framework import serializers\n\nclass BookSerializer(serializers.Serializer):\n    shout = serializers.SerializerMethodField()  # error: no method `get_shout`\n```\n\nDefine the method:\n\n```py\nclass BookSerializer(serializers.Serializer):\n    shout = serializers.SerializerMethodField()\n\n    def get_shout(self, obj) -> str:\n        return str(obj).upper()\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-static-resource": {
           "title": "detects a static resource import that cannot be read",
           "description": "## What it does\n\nChecks for basedpython static resource imports that cannot be read.\n\n## Why is this bad?\n\n`import \"data/config.yaml\" as config` says the file is part of the program. A path that names\nnothing, a path that names a place on one machine, a file in a format that is not `.json`, `.toml`,\n`.yaml` or `.yml`, and a document the format's own parser rejects all leave the import with no value\nto bind.\n\n## Examples\n\n`main.by`:\n\n```by\n# error: [invalid-static-resource]\nimport \"data/config.txt\" as config\n\n# error: [invalid-static-resource]\nimport \"/etc/hosts.json\" as hosts\n\n# error: [invalid-static-resource]\nimport \"data/missing.json\" as missing\n```",

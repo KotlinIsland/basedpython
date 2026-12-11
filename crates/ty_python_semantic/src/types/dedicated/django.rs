@@ -11219,7 +11219,7 @@ impl AdminOption {
             FieldResolution::Resolved { .. } => None,
         };
         let attribute = |name: &str| {
-            admin_instance_has_attribute(db, admin, name)
+            instance_may_have_attribute(db, admin, name, "django.")
                 || !matches!(
                     Type::instance(db, env, model.default_specialization(db))
                         .member(db, env, name)
@@ -11299,15 +11299,17 @@ pub(in crate::types) enum AdminMiss {
     Attribute,
 }
 
-/// whether `hasattr(admin_instance, name)` may hold for an instance of `admin`, read out of the
-/// place tables since `admin`'s body is the scope this runs from. a class of the project's that
-/// sets attributes as the admin is made, or answers any attribute, may give it any name
-fn admin_instance_has_attribute<'db>(
+/// whether `hasattr(instance, name)` may hold for an instance of `class`, read out of the place
+/// tables since `class`'s body is the scope this runs from. a class of the project's that sets
+/// attributes as the instance is made, or answers any attribute, may give it any name; one of the
+/// framework's, whose module is under `framework`, sets none a project spells
+fn instance_may_have_attribute<'db>(
     db: &'db dyn Db,
-    admin: StaticClassLiteral<'db>,
+    class: StaticClassLiteral<'db>,
     name: &str,
+    framework: &str,
 ) -> bool {
-    for base in admin.iter_mro(db, None) {
+    for base in class.iter_mro(db, None) {
         let class = match base {
             ClassBase::Class(class) => class.class_literal(db).as_static(),
             // `typing.Generic` and `Protocol` give an instance no attribute
@@ -11324,9 +11326,9 @@ fn admin_instance_has_attribute<'db>(
         if table.symbol_id(name).is_some() {
             return true;
         }
-        let is_djangos = file_to_module(db, class.program_file(db).resolver_file(db))
-            .is_some_and(|module| module.name(db).as_str().starts_with("django."));
-        if !is_djangos
+        let is_frameworks = file_to_module(db, class.program_file(db).resolver_file(db))
+            .is_some_and(|module| module.name(db).as_str().starts_with(framework));
+        if !is_frameworks
             && ["__init__", "__new__", "__getattr__", "__getattribute__"]
                 .iter()
                 .any(|hook| table.symbol_id(hook).is_some())
@@ -11552,6 +11554,91 @@ fn drf_serializer_model<'db>(
         .as_class_literal()
         .and_then(ClassLiteral::as_static)?;
     meta_model(db, meta)
+}
+
+/// the method a drf `SerializerMethodField` calls, which the serializer whose body binds the field
+/// to `field` has no attribute of the name of
+///
+/// drf's `SerializerMethodField.bind` names the method `get_<field>`, unless `method_name=` names
+/// another, and its `to_representation` reads that method off the serializer with `getattr`, which
+/// raises `AttributeError` as the serializer serializes an instance. the field reads it as drf's
+/// does where neither it nor the serializer overrides what drf reads it with: the serializer's
+/// `to_representation` over the fields its metaclass collects
+pub(in crate::types) fn missing_serializer_method<'db>(
+    db: &'db dyn Db,
+    serializer: StaticClassLiteral<'db>,
+    field: &str,
+    callee: Type<'db>,
+    call: &ast::ExprCall,
+    expression_type: impl Fn(&ast::Expr) -> Type<'db>,
+) -> Option<MissingSerializerMethod> {
+    let field_class = callee.as_class_literal()?.as_static()?;
+    let is_drfs = |class, name| {
+        member_definer_module(db, class, name).is_some_and(|module| {
+            module == "rest_framework" || module.starts_with("rest_framework.")
+        })
+    };
+    if !has_base_named(
+        db,
+        field_class,
+        "rest_framework.fields",
+        "SerializerMethodField",
+    ) || !["__init__", "bind", "to_representation"]
+        .into_iter()
+        .all(|name| is_drfs(field_class, name))
+        || !metaclass_has_base_named(
+            db,
+            serializer,
+            "rest_framework.serializers",
+            "SerializerMetaclass",
+        )
+        || ![
+            "to_representation",
+            "fields",
+            "_readable_fields",
+            "get_fields",
+        ]
+        .into_iter()
+        .all(|name| is_drfs(serializer, name))
+    {
+        return None;
+    }
+    let ast::Arguments { args, keywords, .. } = &call.arguments;
+    if args.iter().any(ast::Expr::is_starred_expr) || keywords.iter().any(|kw| kw.arg.is_none()) {
+        return None;
+    }
+    let given = keywords
+        .iter()
+        .find(|keyword| keyword.arg.as_ref().is_some_and(|arg| arg == "method_name"))
+        .map(|keyword| &keyword.value)
+        .or(args.first());
+    let (method, argument) = match given {
+        None => (format!("get_{field}"), None),
+        Some(given) => {
+            let ty = expression_type(given);
+            if let Some(name) = ty.as_string_literal() {
+                (name.value(db).to_string(), Some(given.range()))
+            } else if ty.is_none(db) {
+                (format!("get_{field}"), None)
+            } else {
+                return None;
+            }
+        }
+    };
+    if instance_may_have_attribute(db, serializer, &method, "rest_framework.") {
+        return None;
+    }
+    Some(MissingSerializerMethod {
+        method: Name::new(method),
+        argument,
+    })
+}
+
+/// a method a drf `SerializerMethodField` calls that its serializer doesn't have
+pub(in crate::types) struct MissingSerializerMethod {
+    pub(in crate::types) method: Name,
+    /// the `method_name=` argument that names it, where one does
+    pub(in crate::types) argument: Option<TextRange>,
 }
 
 /// whether `class`'s metaclass takes the class-body binding of `name`, to a

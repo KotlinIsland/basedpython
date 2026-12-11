@@ -235,6 +235,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
     registry.register_lint(&SLICED_QUERYSET_CHANGE);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
+    registry.register_lint(&INVALID_SERIALIZER_FIELD);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
@@ -2058,6 +2059,42 @@ declare_lint! {
     pub(crate) static INVALID_MODEL_DEFINITION = {
         summary: "detects a django model definition django refuses",
         status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks a field a drf serializer declares for what drf raises on as it serializes with it:
+    /// a `SerializerMethodField` whose method the serializer doesn't have.
+    ///
+    /// ## Why is this bad?
+    /// drf reads the method a `SerializerMethodField` names, `get_<field>` unless `method_name=`
+    /// names another, off the serializer as it serializes an instance, and raises
+    /// `AttributeError` where there is none.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from rest_framework import serializers
+    ///
+    /// class BookSerializer(serializers.Serializer):
+    ///     shout = serializers.SerializerMethodField()  # error: no method `get_shout`
+    /// ```
+    ///
+    /// Define the method:
+    ///
+    /// ```py
+    /// class BookSerializer(serializers.Serializer):
+    ///     shout = serializers.SerializerMethodField()
+    ///
+    ///     def get_shout(self, obj) -> str:
+    ///         return str(obj).upper()
+    /// ```
+    pub(crate) static INVALID_SERIALIZER_FIELD = {
+        summary: "detects a drf serializer field drf raises on as it serializes",
+        status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
