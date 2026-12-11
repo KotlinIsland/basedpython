@@ -378,7 +378,7 @@ pub(super) enum CollectionReading {
 
 impl CollectionReading {
     /// whether `definition` remains bound in its defining scope and may exist at runtime
-    pub(super) fn is_available(self, db: &dyn Db, definition: Definition<'_>) -> bool {
+    fn is_available(self, db: &dyn Db, definition: Definition<'_>) -> bool {
         match self {
             Self::Home => super::is_available_at_home(db, definition),
             Self::Check => super::is_available_definition(db, definition),

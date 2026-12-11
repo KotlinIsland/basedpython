@@ -112,7 +112,7 @@ pub(super) struct PassedValue<'db> {
     pub(super) definition: Definition<'db>,
     pub(super) range: TextRange,
     /// the expression's node, in the module of `definition`
-    pub(super) node: NodeIndex,
+    node: NodeIndex,
     /// its type as the value of an unannotated binding (see [`binding_value_type`]), or for an
     /// element of an iterable, the type iterating it gives (see [`iterated_values`])
     pub(super) ty: Type<'db>,

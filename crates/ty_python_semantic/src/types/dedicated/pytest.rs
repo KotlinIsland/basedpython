@@ -3669,7 +3669,7 @@ pub(in crate::types) enum RoleReading {
 }
 
 impl RoleReading {
-    pub(in crate::types) fn role<'db>(
+    fn role<'db>(
         self,
         db: &'db dyn Db,
         function: FunctionType<'db>,
@@ -3683,7 +3683,7 @@ impl RoleReading {
     /// what the request of `name` that `function` makes resolves to: at its home for inference
     /// ([`home_lookup`]), under every node that may collect it for the check pass and the editor
     /// ([`lookup_fixture`])
-    pub(in crate::types) fn lookup<'db>(
+    fn lookup<'db>(
         self,
         db: &'db dyn Db,
         function: FunctionType<'db>,

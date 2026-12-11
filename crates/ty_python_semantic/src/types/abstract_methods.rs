@@ -495,9 +495,9 @@ fn might_be_explicitly_abstract<'db>(db: &'db dyn Db, definition: Definition<'db
 
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct AbstractMethod<'db> {
-    pub(super) defining_class: ClassType<'db>,
-    pub(super) definition: Definition<'db>,
-    pub(super) kind: AbstractMethodKind,
+    defining_class: ClassType<'db>,
+    definition: Definition<'db>,
+    kind: AbstractMethodKind,
 }
 
 #[derive(Debug)]
