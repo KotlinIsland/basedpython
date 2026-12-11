@@ -20,7 +20,7 @@ use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use ty_module_resolver::{ImportingFile, ModuleName, file_to_module, resolve_real_module};
 use ty_project::{Db, Project};
 use ty_python_semantic::SemanticModel;
@@ -86,8 +86,8 @@ pub(super) enum Url {
     Route(Box<Route>),
     /// `path()` or `re_path()` given an `include()`
     Include(Box<Include>),
-    /// `path("admin/", admin.site.urls)`
-    Admin,
+    /// `path("admin/", admin.site.urls)`, by the range of the `path()` call
+    Admin(TextRange),
     /// patterns that name no route
     Nameless,
     Opaque,
@@ -98,11 +98,15 @@ pub(super) enum Url {
 pub(super) struct Route {
     name: Option<CompactString>,
     takes: Takes,
+    /// the `path()` or `re_path()` call
+    call: TextRange,
 }
 
 /// a pattern that is given `include(target, namespace=…)`
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct Include {
+    /// the `path()` or `re_path()` call
+    call: TextRange,
     target: Target,
     namespace: Namespace,
     /// what the pattern takes that the included ones are under
@@ -453,9 +457,9 @@ impl Reader<'_> {
 
             return match view {
                 Expr::Call(inner) if self.calls(&inner.func, URL_CONF, INCLUDE) => self
-                    .include(inner, takes(true), reads)
+                    .include(call.range(), inner, takes(true), reads)
                     .map_or(Url::Opaque, |include| Url::Include(Box::new(include))),
-                view if self.is_admin_urls(view) => Url::Admin,
+                view if self.is_admin_urls(view) => Url::Admin(call.range()),
                 // django takes a tuple or a list for what an `include()` returned,
                 // and anything else for a view. its own `as_view()` returns a function,
                 // which is read off where it is defined as it has no type without stubs
@@ -465,6 +469,7 @@ impl Reader<'_> {
                     Url::Route(Box::new(Route {
                         name,
                         takes: takes(false),
+                        call: call.range(),
                     }))
                 }
                 _ => Url::Opaque,
@@ -498,8 +503,14 @@ impl Reader<'_> {
         Url::Opaque
     }
 
-    /// `include(arg, namespace=None)`
-    fn include(&self, call: &ast::ExprCall, takes: Takes, reads: &mut Reads) -> Option<Include> {
+    /// `include(arg, namespace=None)`, given to the pattern `pattern`
+    fn include(
+        &self,
+        pattern: TextRange,
+        call: &ast::ExprCall,
+        takes: Takes,
+        reads: &mut Reads,
+    ) -> Option<Include> {
         if spreads(&call.arguments) {
             return None;
         }
@@ -514,6 +525,7 @@ impl Reader<'_> {
         };
 
         Some(Include {
+            call: pattern,
             target,
             namespace,
             takes,
@@ -699,7 +711,6 @@ pub(super) fn url_roots(db: &dyn Db, project: Project) -> Option<Box<[Scope]>> {
         db,
         project,
         named: &named,
-        reading: Vec::new(),
         including: Vec::new(),
         admin_is_named: None,
     };
@@ -811,15 +822,13 @@ struct Builder<'db> {
     project: Project,
     /// the settings modules the project is run under
     named: &'db [File],
-    /// the lists being read, so that `urlpatterns = urlpatterns + […]` reads `urlpatterns` once
-    reading: Vec<(File, CompactString)>,
     /// the modules being included, innermost last
     including: Vec<File>,
     /// read when the first admin site is met, as it takes every file of the project
     admin_is_named: Option<bool>,
 }
 
-impl Builder<'_> {
+impl<'db> Builder<'db> {
     /// the scope of each of `modules`, or `None` where one of them can't be found
     fn roots(
         &mut self,
@@ -849,99 +858,35 @@ impl Builder<'_> {
         }
         self.including.push(file);
         let mut scope = Scope::default();
-        self.patterns(
-            file,
-            &Url::Name(URLPATTERNS.to_compact_string()),
-            &mut scope,
-        );
+        for held in PatternReader::named(self.db, file, URLPATTERNS) {
+            self.pattern(held, &mut scope);
+        }
         self.including.pop();
 
         scope
     }
 
-    /// add what a list of patterns holds to `scope`
-    fn patterns(&mut self, file: File, value: &Url, scope: &mut Scope) {
-        match value {
-            Url::List(items) => {
-                for item in items {
-                    match item {
-                        Url::Spread(spread) => self.patterns(file, spread, scope),
-                        item => self.pattern(file, item, scope),
-                    }
-                }
-            }
-            Url::Concat(left, right) => {
-                self.patterns(file, left, scope);
-                self.patterns(file, right, scope);
-            }
-            Url::Name(name) => {
-                let key = (file, name.clone());
-                // a list read while it is being read adds nothing to itself
-                if self.reading.contains(&key) {
-                    return;
-                }
-                let bindings = bindings_of::<Url>(self.db, file, name, true, &self.reading)
-                    .filter(|bindings| !bindings.is_empty());
-                let Some(bindings) = bindings else {
-                    scope.merge(Scope::unknown());
-                    return;
-                };
-
-                self.reading.push(key);
-                for (file, binding) in bindings {
-                    match binding {
-                        Binding::Value(value) | Binding::Extended(value) => {
-                            self.patterns(file, value, scope);
-                        }
-                        Binding::Element(value) => self.pattern(file, value, scope),
-                        Binding::Imported(..) | Binding::Opaque => scope.merge(Scope::unknown()),
-                    }
-                }
-                self.reading.pop();
-            }
-            Url::Nameless => {}
-            _ => scope.merge(Scope::unknown()),
-        }
-    }
-
     /// add what one pattern holds to `scope`
-    fn pattern(&mut self, file: File, value: &Url, scope: &mut Scope) {
-        match value {
-            Url::Route(route) => scope.routes.extend(
+    fn pattern(&mut self, held: Held<'db>, scope: &mut Scope) {
+        match held {
+            Held::Route(_, route) => scope.routes.extend(
                 route
                     .name
                     .as_ref()
                     .map(|name| (name.clone(), route.takes.clone())),
             ),
-            Url::Include(include) => self.include(file, include, scope),
-            Url::Admin if self.admin_is_named() => scope.namespaces.push(Namespaced {
+            Held::Include(file, include) => self.include(file, include, scope),
+            Held::Admin(..) if self.admin_is_named() => scope.namespaces.push(Namespaced {
                 instance: ADMIN_NAMESPACE.to_compact_string(),
                 app: ADMIN_NAMESPACE.to_compact_string(),
                 prefix: Captures::Unknown,
                 scope: Scope::unknown(),
             }),
-            // `home = path(…)`, listed by its name
-            Url::Name(name) => {
-                let bindings = bindings_of::<Url>(self.db, file, name, false, &self.reading)
-                    .filter(|bindings| !bindings.is_empty());
-                let Some(bindings) = bindings else {
-                    scope.merge(Scope::unknown());
-                    return;
-                };
-                for (file, binding) in bindings {
-                    match binding {
-                        Binding::Value(value @ (Url::Route(_) | Url::Include(_) | Url::Admin)) => {
-                            self.pattern(file, value, scope);
-                        }
-                        _ => scope.merge(Scope::unknown()),
-                    }
-                }
-            }
-            _ => scope.merge(Scope::unknown()),
+            Held::Admin(..) | Held::Unknown => scope.merge(Scope::unknown()),
         }
     }
 
-    fn include(&mut self, file: File, include: &Include, scope: &mut Scope) {
+    fn include(&mut self, file: File, include: &'db Include, scope: &mut Scope) {
         let Some((included, app)) = self.target(file, &include.target) else {
             scope.merge(Scope::unknown());
             return;
@@ -975,34 +920,24 @@ impl Builder<'_> {
     }
 
     /// what an include's target holds, and the app name it carries
-    fn target(&mut self, file: File, target: &Target) -> Option<(Scope, AppName)> {
-        match target {
-            Target::Module(module) => {
-                let module = real_module(self.db, file, module)?;
-                Some((self.module(module), self.app_name(module)))
-            }
-            Target::File(module) => {
-                // the module an import resolves to may be a stub, which lists no patterns
-                let name = project::module_name(self.db, *module)?;
-                let module = real_module(self.db, file, &name)?;
-                Some((self.module(module), self.app_name(module)))
-            }
-            Target::Patterns(patterns) => {
+    fn target(&mut self, file: File, target: &'db Target) -> Option<(Scope, AppName)> {
+        let (included, applied) = included_by(self.db, file, target)?;
+        let (scope, own) = match included {
+            Included::Module(module) => (self.module(module), self.app_name(module)),
+            Included::Patterns(patterns) => {
                 let mut scope = Scope::default();
-                self.patterns(file, patterns, &mut scope);
-                Some((scope, AppName::Unset))
+                for held in PatternReader::value(self.db, file, patterns) {
+                    self.pattern(held, &mut scope);
+                }
+                (scope, AppName::Unset)
             }
-            Target::Applied(inner, app) => {
-                let (scope, own) = self.target(file, inner)?;
-                // a module's own `app_name` outranks the one it is included with
-                let app = match own {
-                    AppName::Unset => AppName::Named(vec![app.clone()]),
-                    own => own,
-                };
-                Some((scope, app))
-            }
-            Target::Opaque => None,
-        }
+        };
+        // a module's own `app_name` outranks the one it is included with
+        let app = match (own, applied) {
+            (AppName::Unset, Some(app)) => AppName::Named(vec![app.clone()]),
+            (own, _) => own,
+        };
+        Some((scope, app))
     }
 
     /// the `app_name` a url configuration module binds
@@ -1023,4 +958,210 @@ impl Builder<'_> {
             .collect::<Option<Vec<_>>>()
             .map_or(AppName::Unknown, AppName::Named)
     }
+}
+
+/// what an `include()` is given, once found
+enum Included<'db> {
+    /// a url configuration module, which runs rather than a stub for it
+    Module(File),
+    /// a list of patterns, read in the module of the `include()`
+    Patterns(&'db Url),
+}
+
+/// what `target` includes, and the app name a `(target, app_name)` pair gives it, the innermost
+/// where pairs nest. `None` where it can't be found
+fn included_by<'db>(
+    db: &dyn Db,
+    file: File,
+    target: &'db Target,
+) -> Option<(Included<'db>, Option<&'db CompactString>)> {
+    match target {
+        Target::Module(module) => Some((Included::Module(real_module(db, file, module)?), None)),
+        Target::File(module) => {
+            // the module an import resolves to may be a stub, which lists no patterns
+            let name = project::module_name(db, *module)?;
+            Some((Included::Module(real_module(db, file, &name)?), None))
+        }
+        Target::Patterns(patterns) => Some((Included::Patterns(patterns), None)),
+        Target::Applied(inner, app) => {
+            let (included, applied) = included_by(db, file, inner)?;
+            Some((included, applied.or(Some(app))))
+        }
+        Target::Opaque => None,
+    }
+}
+
+/// a pattern a list of patterns holds, with the module it is written in
+#[derive(Clone, Copy)]
+enum Held<'db> {
+    Route(File, &'db Route),
+    Include(File, &'db Include),
+    /// `admin.site.urls`, by the `path()` call it is given to
+    Admin(File, TextRange),
+    /// patterns that couldn't be read, which may be any
+    Unknown,
+}
+
+/// reads every pattern a list of patterns holds, through every statement that binds the list
+/// ([`super::bindings`]): a display, `*spread` into one, `left + right`, a name, `+=`,
+/// `.append()`, `.extend()` and an import of the list from another module
+///
+/// the route names django can reverse ([`url_roots`]) and the endpoints a project serves
+/// ([`urlconf_patterns`]) are both read through this
+struct PatternReader<'db> {
+    db: &'db dyn Db,
+    /// the lists being read, so that `urlpatterns = urlpatterns + […]` reads `urlpatterns` once
+    reading: Vec<(File, CompactString)>,
+    held: Vec<Held<'db>>,
+}
+
+impl<'db> PatternReader<'db> {
+    fn new(db: &'db dyn Db) -> Self {
+        Self {
+            db,
+            reading: Vec::new(),
+            held: Vec::new(),
+        }
+    }
+
+    /// what the list `name` of `file` holds
+    fn named(db: &'db dyn Db, file: File, name: &str) -> Vec<Held<'db>> {
+        let mut reader = Self::new(db);
+        reader.name(file, name);
+        reader.held
+    }
+
+    /// what the list of patterns `value`, written in `file`, holds
+    fn value(db: &'db dyn Db, file: File, value: &'db Url) -> Vec<Held<'db>> {
+        let mut reader = Self::new(db);
+        reader.patterns(file, value);
+        reader.held
+    }
+
+    fn patterns(&mut self, file: File, value: &'db Url) {
+        match value {
+            Url::List(items) => {
+                for item in items {
+                    match item {
+                        Url::Spread(spread) => self.patterns(file, spread),
+                        item => self.pattern(file, item),
+                    }
+                }
+            }
+            Url::Concat(left, right) => {
+                self.patterns(file, left);
+                self.patterns(file, right);
+            }
+            Url::Name(name) => self.name(file, name),
+            Url::Nameless => {}
+            _ => self.held.push(Held::Unknown),
+        }
+    }
+
+    fn name(&mut self, file: File, name: &str) {
+        let key = (file, name.to_compact_string());
+        // a list read while it is being read adds nothing to itself
+        if self.reading.contains(&key) {
+            return;
+        }
+        let bindings = bindings_of::<Url>(self.db, file, name, true, &self.reading)
+            .filter(|bindings| !bindings.is_empty());
+        let Some(bindings) = bindings else {
+            self.held.push(Held::Unknown);
+            return;
+        };
+
+        self.reading.push(key);
+        for (file, binding) in bindings {
+            match binding {
+                Binding::Value(value) | Binding::Extended(value) => self.patterns(file, value),
+                Binding::Element(value) => self.pattern(file, value),
+                Binding::Imported(..) | Binding::Opaque => self.held.push(Held::Unknown),
+            }
+        }
+        self.reading.pop();
+    }
+
+    fn pattern(&mut self, file: File, value: &'db Url) {
+        match value {
+            Url::Route(route) => self.held.push(Held::Route(file, route)),
+            Url::Include(include) => self.held.push(Held::Include(file, include)),
+            Url::Admin(call) => self.held.push(Held::Admin(file, *call)),
+            // `home = path(…)`, listed by its name
+            Url::Name(name) => {
+                let bindings = bindings_of::<Url>(self.db, file, name, false, &self.reading)
+                    .filter(|bindings| !bindings.is_empty());
+                let Some(bindings) = bindings else {
+                    self.held.push(Held::Unknown);
+                    return;
+                };
+                for (file, binding) in bindings {
+                    match binding {
+                        Binding::Value(
+                            value @ (Url::Route(_) | Url::Include(_) | Url::Admin(_)),
+                        ) => self.pattern(file, value),
+                        _ => self.held.push(Held::Unknown),
+                    }
+                }
+            }
+            _ => self.held.push(Held::Unknown),
+        }
+    }
+}
+
+/// a pattern of a url configuration, as the endpoints of a project are listed from it
+pub(crate) enum UrlPattern {
+    /// a `path()` or `re_path()` call given a view, `admin.site.urls` among them
+    Route { file: File, call: TextRange },
+    /// a `path()` or `re_path()` call given an `include()`, with what it includes where that can
+    /// be found
+    Include {
+        file: File,
+        call: TextRange,
+        included: Option<IncludedPatterns>,
+    },
+}
+
+/// what an `include()` brings
+pub(crate) enum IncludedPatterns {
+    /// the `urlpatterns` of a module
+    Module(File),
+    /// a list of patterns
+    Patterns(Vec<UrlPattern>),
+}
+
+/// every pattern the `urlpatterns` of the url configuration module `file` holds that can be read
+pub(crate) fn urlconf_patterns(db: &dyn Db, file: File) -> Vec<UrlPattern> {
+    url_patterns(db, PatternReader::named(db, file, URLPATTERNS))
+}
+
+/// whether `file` binds `urlpatterns`, as a url configuration module does
+pub(crate) fn binds_urlpatterns(db: &dyn Db, file: File) -> bool {
+    project::mentions(db, file, &[URLPATTERNS]) && !url_module(db, file).of(URLPATTERNS).is_empty()
+}
+
+fn url_patterns(db: &dyn Db, held: Vec<Held<'_>>) -> Vec<UrlPattern> {
+    held.into_iter()
+        .filter_map(|held| match held {
+            Held::Route(file, route) => Some(UrlPattern::Route {
+                file,
+                call: route.call,
+            }),
+            Held::Admin(file, call) => Some(UrlPattern::Route { file, call }),
+            Held::Include(file, include) => Some(UrlPattern::Include {
+                file,
+                call: include.call,
+                included: included_by(db, file, &include.target).map(
+                    |(included, _)| match included {
+                        Included::Module(module) => IncludedPatterns::Module(module),
+                        Included::Patterns(patterns) => IncludedPatterns::Patterns(url_patterns(
+                            db,
+                            PatternReader::value(db, file, patterns),
+                        )),
+                    },
+                ),
+            }),
+            Held::Unknown => None,
+        })
+        .collect()
 }

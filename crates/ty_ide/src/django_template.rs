@@ -59,6 +59,7 @@ pub use rename::{PreparedTemplateRename, TemplateRename, TemplateRenameOutcome};
 pub use signature_help::TemplateSignature;
 pub(crate) use symbols::DjangoSymbol;
 pub use symbols::TemplateSymbol;
+pub(crate) use url_tree::{IncludedPatterns, UrlPattern, binds_urlpatterns, urlconf_patterns};
 
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::{File, system_path_to_file};

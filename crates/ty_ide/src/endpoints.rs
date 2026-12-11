@@ -21,26 +21,33 @@
 //!
 //! django's routes are read the same way from the urlconf module `ROOT_URLCONF` names, or, in a
 //! project whose settings do not name one, from every module with `urlpatterns` that no other
-//! includes: an entry is a route when it is a call of `django.urls.path` or `re_path`, an
-//! `include()` is followed to the module, the list or the module object it names, and a view built
-//! by `as_view()` is handled by its class
+//! includes. the list `urlpatterns` holds is read as the checks of a route name read it, through
+//! every statement that binds it: a spread, `left + right`, `+=`, `.append()` and an import of the
+//! list from another module. an entry is a route when it is a call of `django.urls.path` or
+//! `re_path`, an `include()` is followed to the module, the list or the module object it names,
+//! and a view built by `as_view()`, django's own or a view class's override of it, is handled by
+//! its class
 //!
 //! a route whose path, or a prefix it is mounted under, is not a string ty knows exactly is left
 //! out rather than listed at a path it may not have
 
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
+use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::{self as ast};
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_module_resolver::{ImportingFile, ModuleName, resolve_real_module};
+use ty_module_resolver::file_to_module;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_semantic::types::ide_support::{module_value_file, string_literal_value};
-use ty_python_semantic::{HasDefinition, ImportAliasResolution, ResolvedDefinition, SemanticModel};
+use ty_python_semantic::types::ide_support::string_literal_value;
+use ty_python_semantic::{
+    HasDefinition, ImportAliasResolution, ResolvedDefinition, SemanticModel, class_definition_mro,
+};
 
 use crate::declaration::declaration;
+use crate::django_template::{IncludedPatterns, UrlPattern, binds_urlpatterns, urlconf_patterns};
 use crate::goto::{GotoTarget, navigation_target};
 use crate::{Db, NavigationTarget};
 
@@ -489,13 +496,14 @@ fn router_prefix<'db>(
 /// the functions an entry of `urlpatterns` is built with, by what they resolve to
 const DJANGO_PATH: &str = "django.urls.conf.path";
 const DJANGO_RE_PATH: &str = "django.urls.conf.re_path";
-const DJANGO_INCLUDE: &str = "django.urls.conf.include";
 
 /// the method a class-based view is turned into a view function with
 const DJANGO_AS_VIEW: &str = "django.views.generic.base.View.as_view";
 
-/// what a urlconf module holds its routes in
-const URLPATTERNS: &str = "urlpatterns";
+/// the class whose `as_view()` turns a class-based view into a view function
+const DJANGO_VIEW_MODULE: &str = "django.views.generic.base";
+const DJANGO_VIEW: &str = "View";
+const AS_VIEW: &str = "as_view";
 
 /// the routes django serves, from the urlconf module `ROOT_URLCONF` names or, without one, from
 /// every module of the project with `urlpatterns` that no other includes
@@ -507,7 +515,7 @@ fn django_endpoints(db: &dyn Db) -> Vec<Endpoint> {
             .source_files(db)
             .iter()
             .map(|file| db.program_file(file))
-            .filter(|file| binds_urlpatterns(db, *file))
+            .filter(|file| binds_urlpatterns(db, file.file(db)))
             .collect(),
     };
     let mut walks: Vec<(ProgramFile<'_>, DjangoWalk<'_>)> = roots
@@ -554,31 +562,6 @@ pub(crate) fn django_routes<'db>(db: &'db dyn Db, root: ProgramFile<'db>) -> Vec
     DjangoWalk::from_root(db, root).found
 }
 
-/// whether `file` assigns `urlpatterns` at its top level
-fn binds_urlpatterns(db: &dyn Db, file: ProgramFile<'_>) -> bool {
-    let parsed = parsed_module(db, file.python_file(db)).load(db);
-    parsed
-        .suite()
-        .iter()
-        .any(|statement| urlpatterns_value(statement).is_some())
-}
-
-/// the display a top-level statement assigns or adds to `urlpatterns`
-fn urlpatterns_value(statement: &ast::Stmt) -> Option<&ast::Expr> {
-    let (target, value) = match statement {
-        ast::Stmt::Assign(assign) => match assign.targets.as_slice() {
-            [target] => (target, assign.value.as_ref()),
-            _ => return None,
-        },
-        ast::Stmt::AnnAssign(assign) => (assign.target.as_ref(), assign.value.as_deref()?),
-        ast::Stmt::AugAssign(assign) if assign.op == ast::Operator::Add => {
-            (assign.target.as_ref(), assign.value.as_ref())
-        }
-        _ => return None,
-    };
-    (target.as_name_expr()?.id.as_str() == URLPATTERNS).then_some(value)
-}
-
 /// a part of a route's pattern, as `path()` or `re_path()` writes it
 #[derive(Clone)]
 struct RoutePart {
@@ -609,130 +592,110 @@ impl<'db> DjangoWalk<'db> {
         walk
     }
 
+    /// the routes of the url configuration module `file`, read as the route checks read it
+    /// ([`urlconf_patterns`])
     fn module(&mut self, file: ProgramFile<'db>, prefix: &[RoutePart]) {
         if self.walking.contains(&file) {
             return;
         }
         self.walking.push(file);
-        let db = self.db;
-        let parsed = parsed_module(db, file.python_file(db)).load(db);
-        let model = SemanticModel::new(db, file);
-        for statement in parsed.suite() {
-            if let Some(patterns) = urlpatterns_value(statement) {
-                self.patterns(&model, file, patterns, prefix);
-            }
+        for pattern in urlconf_patterns(self.db, file.file(self.db)) {
+            self.pattern(&pattern, prefix);
         }
         self.walking.pop();
     }
 
-    /// the entries of a list or tuple of patterns
-    fn patterns(
-        &mut self,
-        model: &SemanticModel<'db>,
-        file: ProgramFile<'db>,
-        patterns: &ast::Expr,
-        prefix: &[RoutePart],
-    ) {
-        let entries = match patterns {
-            ast::Expr::List(list) => &list.elts,
-            ast::Expr::Tuple(tuple) => &tuple.elts,
-            _ => return,
-        };
-        for entry in entries {
-            self.entry(model, file, entry, prefix);
-        }
-    }
-
-    fn entry(
-        &mut self,
-        model: &SemanticModel<'db>,
-        file: ProgramFile<'db>,
-        entry: &ast::Expr,
-        prefix: &[RoutePart],
-    ) {
-        let ast::Expr::Call(call) = entry else {
+    fn pattern(&mut self, pattern: &UrlPattern, prefix: &[RoutePart]) {
+        let db = self.db;
+        let (UrlPattern::Route { file, call } | UrlPattern::Include { file, call, .. }) = pattern;
+        let file = db.program_file(*file);
+        let parsed = parsed_module(db, file.python_file(db)).load(db);
+        let Ok(found) = covering_node(parsed.syntax().into(), *call)
+            .find_first(|node| node.is_expr_call() && node.range() == *call)
+        else {
             return;
         };
-        let regex = match callee(self.db, model, call).as_deref() {
+        let ast::AnyNodeRef::ExprCall(call) = found.node() else {
+            return;
+        };
+        let model = SemanticModel::new(db, file);
+        let regex = match callee(db, &model, call).as_deref() {
             Some(DJANGO_PATH) => false,
             Some(DJANGO_RE_PATH) => true,
             _ => return,
         };
-        let (Some(route), Some(view)) = (
-            call.arguments
-                .find_argument_value("route", 0)
-                .and_then(|route| string_literal_value(model, route)),
-            call.arguments.find_argument_value("view", 1),
-        ) else {
+        let Some(route) = call
+            .arguments
+            .find_argument_value("route", 0)
+            .and_then(|route| string_literal_value(&model, route))
+        else {
             return;
         };
         let mut parts = prefix.to_vec();
         parts.push(RoutePart { text: route, regex });
 
-        if let ast::Expr::Call(view_call) = view {
-            match callee(self.db, model, view_call).as_deref() {
-                Some(DJANGO_INCLUDE) => {
-                    if let Some(included) = view_call.arguments.find_argument_value("arg", 0) {
-                        self.include(model, file, included, &parts);
-                    }
-                    return;
+        match pattern {
+            UrlPattern::Route { .. } => {
+                if let Some(view) = call.arguments.find_argument_value("view", 1) {
+                    self.view(&model, file, call, view, &parts);
                 }
-                Some(DJANGO_AS_VIEW) => {
-                    if let ast::Expr::Attribute(as_view) = view_call.func.as_ref()
-                        && let Some(class) = single_definition(model, &as_view.value)
-                    {
-                        let as_view = FileRange::new(file.file(self.db), view_call.range());
-                        self.route(file, call, &parts, &class, Some(as_view));
-                    }
-                    return;
-                }
-                _ => return,
             }
-        }
-        if let Some(handler) = single_definition(model, view) {
-            self.route(file, call, &parts, &handler, None);
+            UrlPattern::Include { included, .. } => match included {
+                Some(IncludedPatterns::Module(module)) => {
+                    let module = db.program_file(*module);
+                    self.included.insert(module);
+                    self.module(module, &parts);
+                }
+                Some(IncludedPatterns::Patterns(patterns)) => {
+                    for pattern in patterns {
+                        self.pattern(pattern, &parts);
+                    }
+                }
+                None => {}
+            },
         }
     }
 
-    /// what `include()` mounts: a module named by a string or by the module itself, a list of
-    /// patterns, or a `(patterns, app_name)` pair
-    fn include(
+    /// the route `call` makes for `view`: a view function, or a class whose `as_view()` makes one
+    fn view(
         &mut self,
         model: &SemanticModel<'db>,
         file: ProgramFile<'db>,
-        included: &ast::Expr,
-        prefix: &[RoutePart],
+        call: &ast::ExprCall,
+        view: &ast::Expr,
+        parts: &[RoutePart],
     ) {
-        let db = self.db;
-        let included = match included {
-            ast::Expr::Tuple(pair) => match pair.elts.first() {
-                Some(patterns) => patterns,
-                None => return,
-            },
-            other => other,
-        };
-        if matches!(included, ast::Expr::List(_) | ast::Expr::Tuple(_)) {
-            self.patterns(model, file, included, prefix);
+        let ast::Expr::Call(view_call) = view else {
+            if let Some(handler) = single_definition(model, view) {
+                self.route(file, call, parts, &handler, None);
+            }
             return;
-        }
-        let module = if let Some(name) = string_literal_value(model, included) {
-            ModuleName::new(&name)
-                .and_then(|name| {
-                    resolve_real_module(
-                        db,
-                        ImportingFile::File(file.file(db), file.resolver_environment(db)),
-                        &name,
-                    )
-                })
-                .and_then(|module| module.file(db))
-                .map(|module| db.program_file(module))
-        } else {
-            module_value_file(model, included).map(|module| db.program_file(module))
         };
-        if let Some(module) = module {
-            self.included.insert(module);
-            self.module(module, prefix);
+        if let ast::Expr::Attribute(as_view) = view_call.func.as_ref()
+            && let Some(class) = single_definition(model, &as_view.value)
+            && (callee(self.db, model, view_call).as_deref() == Some(DJANGO_AS_VIEW)
+                || (as_view.attr.as_str() == AS_VIEW && self.is_view_class(&class)))
+        {
+            let as_view = FileRange::new(file.file(self.db), view_call.range());
+            self.route(file, call, parts, &class, Some(as_view));
         }
+    }
+
+    /// whether `class` is a class that inherits django's `View`, whose own `as_view()` overrides
+    /// django's
+    fn is_view_class(&self, class: &ResolvedDefinition<'db>) -> bool {
+        let db = self.db;
+        let ResolvedDefinition::Definition(definition) = class else {
+            return false;
+        };
+        matches!(definition.kind(db), DefinitionKind::Class(_))
+            && class_definition_mro(db, *definition)
+                .iter()
+                .any(|ancestor| {
+                    ancestor.name.as_str() == DJANGO_VIEW
+                        && file_to_module(db, ancestor.file)
+                            .is_some_and(|module| module.name(db) == DJANGO_VIEW_MODULE)
+                })
     }
 
     fn route(
@@ -1080,6 +1043,80 @@ urlpatterns = [
 <CURSOR>",
         )]);
         assert_snapshot!(test.endpoints(), @"django  /a/b/c/ -> mysite.urls.index declared at /mysite/urls.py:7 for mysite.urls");
+    }
+
+    /// a list of patterns is read through every statement that binds it, as the checks of a
+    /// route name read it: a spread, a concatenation, a list imported from another module, and
+    /// patterns that serve files and name no route
+    #[test]
+    fn a_django_route_is_read_through_every_statement_that_binds_the_list() {
+        let test = django_test(&[
+            (
+                "django/conf/urls/static.py",
+                "from typing import Any\n\ndef static(prefix: str, **kwargs: Any) -> list[Any]: ...\n",
+            ),
+            (
+                "blog/views.py",
+                "\
+from typing import Any, Callable
+
+from django.views.generic.base import View
+
+def index(request: object) -> None: ...
+def star(request: object) -> None: ...
+def left(request: object) -> None: ...
+def right(request: object) -> None: ...
+def imported(request: object) -> None: ...
+
+class Detail(View):
+    @classmethod
+    def as_view(cls) -> Callable[..., Any]:
+        return super().as_view()
+",
+            ),
+            (
+                "blog/routes.py",
+                "\
+from django.urls import path
+
+from blog import views
+
+patterns = [path('imported/', views.imported)]
+",
+            ),
+            (
+                "blog/imported.py",
+                "from blog.routes import patterns as urlpatterns\n",
+            ),
+            (
+                "blog/urls.py",
+                "\
+from django.conf.urls.static import static
+from django.urls import include, path
+
+from blog import views
+
+extra = [path('star/', views.star)]
+first = [path('left/', views.left)]
+second = [path('right/', views.right)]
+
+urlpatterns = [
+    *extra,
+    path('', views.index),
+    path('detail/<int:pk>/', views.Detail.as_view()),
+    path('imp/', include('blog.imported')),
+] + first + second + static('/media/')
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django  / -> blog.views.index declared at /blog/urls.py:12 for blog.urls
+        django  /detail/<int:pk>/ -> blog.views.Detail declared at /blog/urls.py:13 for blog.urls
+        django  /imp/imported/ -> blog.views.imported declared at /blog/routes.py:5 for blog.urls
+        django  /left/ -> blog.views.left declared at /blog/urls.py:7 for blog.urls
+        django  /right/ -> blog.views.right declared at /blog/urls.py:8 for blog.urls
+        django  /star/ -> blog.views.star declared at /blog/urls.py:6 for blog.urls
+        ");
     }
 
     #[test]
