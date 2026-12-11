@@ -76,6 +76,44 @@ def test_it(declared, renamed, plain) -> None:
     reveal_type(plain)  # revealed: plain@test_it
 ```
 
+## A parametrized test keeps the values written in its marks
+
+pytest-asyncio's `pytest_generate_tests` hook reads the `asyncio` mark of each test, but changes
+none of its `parametrize` marks, so the values they write reach the test as written: a synchronous
+test's, which the hook returns at once for, and a coroutine test's it runs. The hook is read only
+for the releases whose behavior is known, which the distribution's `METADATA` names; without it, a
+`pytest_generate_tests` hook of an unknown release may change any test's values.
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+addopts = "--disable-plugin-autoload -p pytest_asyncio.plugin"
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.5.0.dist-info/METADATA`:
+
+```text
+Metadata-Version: 2.4
+Name: pytest-asyncio
+Version: 1.5.0
+```
+
+`test_parametrized.py`:
+
+```py
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2])
+def test_synchronous(x) -> None:
+    reveal_type(x)  # revealed: Literal[1, 2]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("y", ["a"])
+async def test_coroutine(y) -> None:
+    reveal_type(y)  # revealed: Literal["a"]
+```
+
 ## anyio's plugin passes what pytest-asyncio awaits
 
 anyio sets up an asynchronous fixture itself when the test's fixtures include `anyio_backend`, and

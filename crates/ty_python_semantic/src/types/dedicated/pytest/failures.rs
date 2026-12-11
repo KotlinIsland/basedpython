@@ -1090,7 +1090,9 @@ pub(super) fn marks_may_be_changed<'db>(
 /// module, of the innermost class, or of a `conftest.py` or plugin other than pytest's own that may
 /// serve the module, that may change the marks of `metafunc.definition` (see
 /// [`HookEffects::may_reach_definition`]), or a plugin that is not read for more than the arguments
-/// its hook may supply (see [`SessionPlugins::plugins_unread`])
+/// its hook may supply (see [`SessionPlugins::plugins_unread`]). the hook of the pytest-asyncio
+/// releases [`super::plugins::AsyncioCases`] describes is not one (see
+/// [`SessionPlugins::is_read_asyncio_hook`])
 pub(super) fn hooks_may_change_marks<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
@@ -1110,7 +1112,16 @@ pub(super) fn hooks_may_change_marks<'db>(
     if changes(module) {
         return true;
     }
+    let sessions = session_plugins(db, module);
     for scope in module_hook_scopes(db, module) {
+        // pytest-asyncio's hook reads the test's marks but changes none it parametrizes by
+        if !sessions.is_empty()
+            && sessions
+                .iter()
+                .all(|session| session.is_read_asyncio_hook(scope))
+        {
+            continue;
+        }
         let may_change = match scope {
             PluginScope::Module(file) => changes(file),
             PluginScope::Class(_) => implements_hook(db, scope, GENERATE_TESTS_HOOK),

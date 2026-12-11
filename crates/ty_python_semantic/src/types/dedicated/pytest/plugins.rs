@@ -140,6 +140,8 @@ pub(super) struct SessionPlugins<'db> {
     case_hooks: bool,
     /// which tests pytest-asyncio's `pytest_generate_tests` may parametrize
     asyncio_cases: AsyncioCases,
+    /// pytest-asyncio's plugin, where `asyncio_cases` describes its `pytest_generate_tests`
+    asyncio_hook: Option<PluginScope<'db>>,
     /// whether a plugin other than pytest's own implements `pytest_asyncio_loop_factories`
     loop_factories: bool,
     /// who calls the session's tests: see [`SessionPlugins::calls_tests`]
@@ -411,6 +413,14 @@ impl<'db> SessionPlugins<'db> {
     /// which tests pytest-asyncio's `pytest_generate_tests` hook may parametrize
     pub(super) fn asyncio_cases(&self) -> AsyncioCases {
         self.asyncio_cases
+    }
+
+    /// whether `scope` is pytest-asyncio's plugin and [`AsyncioCases`] describes its
+    /// `pytest_generate_tests` hook. the hook reads the marks of `metafunc.definition`, and in its
+    /// auto mode gives a coroutine or asynchronous generator test an `asyncio` mark, but changes
+    /// none of the test's `parametrize` marks
+    pub(super) fn is_read_asyncio_hook(&self, scope: PluginScope<'db>) -> bool {
+        self.asyncio_hook == Some(scope)
     }
 
     /// whether a plugin other than pytest's own implements `pytest_asyncio_loop_factories`, through
@@ -1438,9 +1448,9 @@ impl<'db> Session<'db> {
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
         let item_hooks = self.item_hooks(asyncio_mode);
-        let (case_hooks, asyncio_cases) = match self.asyncio_cases(asyncio_mode) {
-            Some((asyncio_cases, asyncio)) => (self.case_hooks(asyncio), asyncio_cases),
-            None => (true, AsyncioCases::None),
+        let (case_hooks, asyncio_cases, asyncio_hook) = match self.asyncio_cases(asyncio_mode) {
+            Some((asyncio_cases, asyncio)) => (self.case_hooks(asyncio), asyncio_cases, asyncio),
+            None => (true, AsyncioCases::None, None),
         };
         let loop_factories = self.loop_factories();
         let test_caller = self.test_caller();
@@ -1491,6 +1501,7 @@ impl<'db> Session<'db> {
             usefixtures: Some(Box::default()),
             case_hooks,
             asyncio_cases,
+            asyncio_hook,
             loop_factories,
             test_caller,
             asyncio_stops: AsyncioStops::default(),
