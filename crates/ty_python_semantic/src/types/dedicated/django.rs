@@ -9207,9 +9207,17 @@ pub(in crate::types) enum FieldResolution<'db> {
 }
 
 /// what a lookup expects of the value it is given
+///
+/// django's `Query.build_lookup` refuses `None` as the value of every lookup but `exact` and
+/// `iexact`, which it builds as `isnull=True`, with `ValueError: Cannot use None as a query value`,
+/// where the lookup's preparation leaves it `None`
 pub(in crate::types) enum LookupOperand<'db> {
-    /// a value assignable to the type
+    /// a value assignable to the type. a lookup's isn't `None`, whatever the type
     Value(Type<'db>),
+    /// what `exact` and `iexact` take: `None`, or a value assignable to the type
+    ValueOrNone(Type<'db>),
+    /// any value but `None`
+    NotNone,
     /// what django's `in` and `range` lookups take: an expression, which django resolves, or
     /// else an iterable it reads the values of. anything else raises a `TypeError`
     Iterable,
@@ -9232,20 +9240,35 @@ pub(in crate::types) enum LookupFailure<'db> {
         model: Box<str>,
         value_ty: Type<'db>,
     },
+    /// the value, of type `value_ty`, may be `None`, which the lookup on `model` refuses
+    NoneValue {
+        model: Box<str>,
+        value_ty: Type<'db>,
+    },
 }
 
 /// the first of `models` a lookup fails for, and how: `resolve` resolves its key against a model,
-/// and `value_ty` is the type of the value it is given, where it is given one. a lookup on
-/// `field=None` is always valid (isnull semantics), so the value of a `nullable` one may be `None`;
-/// a `create()` assignment's may not
+/// and `value_ty` is the type of the value it is given, where it is given one. the value of a
+/// `lookup` may be `None` only where its operand takes it (see [`LookupOperand`]); a `create()` or
+/// `update()` assignment's may where the field's type takes it
 pub(in crate::types) fn lookup_failure<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     models: &[StaticClassLiteral<'db>],
     resolve: impl Fn(StaticClassLiteral<'db>) -> FieldResolution<'db>,
     value_ty: Option<Type<'db>>,
-    nullable: bool,
+    lookup: bool,
 ) -> Option<LookupFailure<'db>> {
+    let may_be_none = |value_ty: Type<'db>| match value_ty {
+        Type::Union(union) => union.elements(db).iter().any(|element| element.is_none(db)),
+        _ => value_ty.is_none(db),
+    };
+    let none_value = |model: StaticClassLiteral<'db>, value_ty: Type<'db>| {
+        (lookup && may_be_none(value_ty)).then(|| LookupFailure::NoneValue {
+            model: model.name(db).as_str().into(),
+            value_ty,
+        })
+    };
     models.iter().find_map(|model| match resolve(*model) {
         FieldResolution::Unknown { model, segment } => {
             Some(LookupFailure::Unknown { model, segment })
@@ -9273,14 +9296,26 @@ pub(in crate::types) fn lookup_failure<'db>(
             })
         }
         FieldResolution::Resolved {
+            operand: Some(LookupOperand::NotNone),
+        } => none_value(*model, value_ty?),
+        FieldResolution::Resolved {
             operand: Some(LookupOperand::Value(operand)),
         } => {
             let value_ty = value_ty?;
-            let operand = if nullable {
-                UnionType::from_two_elements(db, env, operand, Type::none(db, env))
-            } else {
-                operand
-            };
+            if let Some(failure) = none_value(*model, value_ty) {
+                return Some(failure);
+            }
+            (!value_ty.is_assignable_to(db, env, operand)).then(|| LookupFailure::Value {
+                model: model.name(db).as_str().into(),
+                value_ty,
+                operand,
+            })
+        }
+        FieldResolution::Resolved {
+            operand: Some(LookupOperand::ValueOrNone(operand)),
+        } => {
+            let value_ty = value_ty?;
+            let operand = UnionType::from_two_elements(db, env, operand, Type::none(db, env));
             (!value_ty.is_assignable_to(db, env, operand)).then(|| LookupFailure::Value {
                 model: model.name(db).as_str().into(),
                 value_ty,
@@ -9526,24 +9561,40 @@ impl<'db> LookupField<'db> {
     }
 }
 
-/// the operand type a single recognized lookup expects on a concrete field whose lookups take
-/// `set_type`; `None` for lookups without a checkable operand
+/// the operand a single recognized lookup expects on a concrete field whose lookups take
+/// `set_type`; `None` for lookups without a checkable operand. `prepares_none` is whether the
+/// field's own `get_prep_value`, which the lookups that prepare their value call, may make
+/// something else of `None`
 fn concrete_lookup_operand<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     set_type: Type<'db>,
     containment: ContainmentLookups,
+    prepares_none: bool,
     lookups: &[&str],
 ) -> Option<LookupOperand<'db>> {
     // chained transforms (`date__year`) can't be resolved statically here
     let [lookup] = lookups else {
         return None;
     };
+    let prepared = |value| {
+        if prepares_none {
+            LookupOperand::ValueOrNone(value)
+        } else {
+            LookupOperand::Value(value)
+        }
+    };
     let value = match (*lookup, containment) {
         ("in" | "range", _) => return Some(LookupOperand::Iterable),
-        ("exact" | "iexact" | "gt" | "gte" | "lt" | "lte", _)
-        | ("contains" | "contained_by", ContainmentLookups::Value) => set_type,
-        ("contains", ContainmentLookups::Unchecked) | ("contained_by", _) => return None,
+        ("exact" | "iexact", _) => return Some(LookupOperand::ValueOrNone(set_type)),
+        ("gt" | "gte" | "lt" | "lte", _)
+        | ("contains" | "contained_by", ContainmentLookups::Value) => {
+            return Some(prepared(set_type));
+        }
+        ("contains", ContainmentLookups::Unchecked) => {
+            return (!prepares_none).then_some(LookupOperand::NotNone);
+        }
+        ("contained_by", _) => return None,
         // django's `PatternLookup` makes a string of its value with `str()`
         ("contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith", _) => {
             KnownClass::Object.to_instance(db, env)
@@ -9762,6 +9813,8 @@ pub(in crate::types) fn walk_lookup<'db>(
                 let operand = match next {
                     "isnull" => Some(LookupOperand::Value(KnownClass::Bool.to_instance(db, env))),
                     "in" | "range" => Some(LookupOperand::Iterable),
+                    // a relation's lookups prepare their value with the field it points at
+                    "gt" | "gte" | "lt" | "lte" => Some(LookupOperand::NotNone),
                     _ => None,
                 };
                 return done(FieldResolution::Resolved { operand }, walked);
@@ -9784,7 +9837,7 @@ pub(in crate::types) fn walk_lookup<'db>(
         if is_last {
             return done(
                 FieldResolution::Resolved {
-                    operand: Some(LookupOperand::Value(value_type)),
+                    operand: Some(LookupOperand::ValueOrNone(value_type)),
                 },
                 walked,
             );
@@ -9795,8 +9848,18 @@ pub(in crate::types) fn walk_lookup<'db>(
             names: SegmentNames::Lookup,
         }));
         let containment = ContainmentLookups::of(db, env, &field);
-        let operand =
-            concrete_lookup_operand(db, env, value_type, containment, &segments[index + 1..]);
+        let prepares_none = field
+            .declared_type
+            .and_then(|ty| instance_static_class(db, env, ty))
+            .is_none_or(|class| !member_definer_is_djangos(db, class, "get_prep_value"));
+        let operand = concrete_lookup_operand(
+            db,
+            env,
+            value_type,
+            containment,
+            prepares_none,
+            &segments[index + 1..],
+        );
         return done(FieldResolution::Resolved { operand }, walked);
     }
 }

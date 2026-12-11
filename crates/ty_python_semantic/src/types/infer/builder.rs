@@ -13637,6 +13637,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         value_ty.display(db, env),
                     ));
                 }
+                django::LookupFailure::NoneValue { model, value_ty } => {
+                    let mut diagnostic = builder.into_diagnostic(format_args!(
+                        "Value for `{key}` has type `{}`, but `{model}` refuses `None` for it",
+                        value_ty.display(db, env),
+                    ));
+                    diagnostic.info(
+                        "django raises `ValueError` for `None` as the value of any lookup but \
+                         `exact` and `iexact`",
+                    );
+                }
             }
         };
 

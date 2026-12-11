@@ -3002,7 +3002,7 @@ Author.objects.filter(nam="x")
 # django makes a string of a pattern lookup's value
 Author.objects.filter(name__startswith=1)  # ok
 
-# error: [invalid-field-lookup] "Value for `age__gt` has type `list[int]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 4 union elements`"
+# error: [invalid-field-lookup] "Value for `age__gt` has type `list[int]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 3 union elements`"
 Author.objects.filter(age__gt=[1])
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nom`"
@@ -3059,6 +3059,77 @@ Author.objects.only("name__lower")
 
 # error: [invalid-field-lookup] "`age` of model `Author` is not a relation, which `defer` can't follow to `year`"
 Book.objects.defer("author__age__year")
+```
+
+## `None` as the value of a lookup
+
+django builds `exact` and `iexact` given `None` as `isnull=True`, and raises `ValueError` for `None`
+as the value of any other lookup, whether the field is nullable or not. A field whose own
+`get_prep_value` may make something else of `None` prepares the value of a lookup that prepares it,
+such as `gt`, but not of one that doesn't, such as `startswith`:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100, null=True)
+
+class Book(models.Model):
+    pages = models.IntegerField()
+    author = models.ForeignKey(Author, on_delete=models.CASCADE)
+
+class NullAsZero(models.IntegerField):
+    def get_prep_value(self, value: object) -> object:
+        return 0 if value is None else super().get_prep_value(value)
+
+class Score(models.Model):
+    points = NullAsZero()
+
+def pick(count: int | None):
+    Book.objects.filter(pages=None)  # ok
+    Book.objects.filter(pages__exact=None)  # ok
+    Author.objects.filter(name__iexact=None)  # ok
+    Book.objects.filter(author=None)  # ok
+    Book.objects.filter(author__exact=None)  # ok
+    Book.objects.filter(pages=count)  # ok
+    Score.objects.filter(points__gt=None)  # ok
+
+    Book.objects.filter(pages__gt=None)  # snapshot: invalid-field-lookup
+    # error: [invalid-field-lookup] "Value for `name__startswith` has type `None`, but `Author` refuses `None` for it"
+    Author.objects.filter(name__startswith=None)
+    # error: [invalid-field-lookup] "Value for `name__isnull` has type `None`, but `Author` refuses `None` for it"
+    Author.objects.exclude(name__isnull=None)
+    # error: [invalid-field-lookup] "Value for `pages__lte` has type `int | None`, but `Book` refuses `None` for it"
+    Book.objects.filter(pages__lte=count)
+    # error: [invalid-field-lookup] "Value for `author__gt` has type `None`, but `Book` refuses `None` for it"
+    Book.objects.filter(author__gt=None)
+    # error: [invalid-field-lookup] "Value for `author__name__regex` has type `None`, but `Book` refuses `None` for it"
+    Book.objects.filter(author__name__regex=None)
+    # error: [invalid-field-lookup] "Value for `points__startswith` has type `None`, but `Score` refuses `None` for it"
+    Score.objects.filter(points__startswith=None)
+```
+
+```snapshot
+error[invalid-field-lookup]: Value for `pages__gt` has type `None`, but `Book` refuses `None` for it
+  --> src/mdtest_snippet.py:26:25
+   |
+26 |     Book.objects.filter(pages__gt=None)  # snapshot: invalid-field-lookup
+   |                         ^^^^^^^^^^^^^^
+info: django raises `ValueError` for `None` as the value of any lookup but `exact` and `iexact`
 ```
 
 ## The value of an `in` or `range` lookup
@@ -8618,7 +8689,7 @@ from django.db import models
 class Author(models.Model):
     age = models.IntegerField()
 
-# error: [invalid-field-lookup] "Value for `age__gt` has type `list[Unknown]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 4 union elements`"
+# error: [invalid-field-lookup] "Value for `age__gt` has type `list[Unknown]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 3 union elements`"
 Author.objects.filter(age > [])
 ```
 
