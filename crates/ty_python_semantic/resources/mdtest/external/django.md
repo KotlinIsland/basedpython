@@ -4806,6 +4806,37 @@ info: django names an aggregate after the field it aggregates, and `Count("*")` 
 help: give it a name as a keyword argument, as `annotate(name=...)`
 ```
 
+`annotate()` and `alias()` raise `ValueError` for a keyword argument given the name a positional
+aggregate is given, while `aggregate()` puts the positional aggregate in the keyword's place. A
+positional aggregate `default_alias` can't name raises first:
+
+`default_alias_clash.py`:
+
+```py
+from django.db.models import Count, Max
+from main import Post
+
+Post.objects.annotate(Count("tags"), n=Count("tags"))  # ok
+Post.objects.aggregate(Max("pages"), pages__max=Count("tags"))  # ok
+# snapshot: unnamed-aggregate
+Post.objects.annotate(Count("tags"), tags__count=Count("tags"))
+# error: [unnamed-aggregate] "`alias()` raises `ValueError` for a keyword argument given the name django gives a positional aggregate"
+Post.objects.alias(Max("pages"), Count("tags"), tags__count=Max("pages"))
+# error: [unnamed-aggregate] "`annotate()` raises `TypeError` for an aggregate it can't name"
+Post.objects.annotate(Count("*"), Count("tags"), tags__count=Count("tags"))
+```
+
+```snapshot
+error[unnamed-aggregate]: `annotate()` raises `ValueError` for a keyword argument given the name django gives a positional aggregate
+ --> src/default_alias_clash.py:7:38
+  |
+7 | Post.objects.annotate(Count("tags"), tags__count=Count("tags"))
+  |                       -------------  ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |                       |
+  |                       django names this `tags__count`
+help: give the aggregate a name of its own as a keyword
+```
+
 A project's aggregate is named by the `name` it gives, and is left alone where it makes its name
 otherwise. An aggregate `default_alias` can't name, such as `Count("*")`, which django refuses, and
 the names of a `**` argument, which come from a mapping, leave a queryset with names that aren't

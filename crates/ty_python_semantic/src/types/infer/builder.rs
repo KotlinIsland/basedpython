@@ -13701,12 +13701,40 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
         let expression_type = |expression: &ast::Expr| self.try_expression_type(expression);
+        // `QuerySet._annotate` names the positional arguments in order, and raises `ValueError`
+        // at the first whose name a keyword argument gives, where none before it raised
+        let mut named_so_far = method != "aggregate";
         for argument in &call_expression.arguments.args {
-            let django::PositionalAlias::Refused(why) =
-                django::positional_aggregate_alias(db, env, argument, &expression_type)
-            else {
-                continue;
+            let why = match django::positional_aggregate_alias(db, env, argument, &expression_type)
+            {
+                django::PositionalAlias::Refused(why) => why,
+                django::PositionalAlias::Named(name) => {
+                    if named_so_far
+                        && let Some(keyword) = call_expression.arguments.find_keyword(&name)
+                    {
+                        named_so_far = false;
+                        if let Some(builder) = self.context.report_lint(&UNNAMED_AGGREGATE, keyword)
+                        {
+                            let mut diagnostic = builder.into_diagnostic(format_args!(
+                                "`{method}()` raises `ValueError` for a keyword argument given \
+                                 the name django gives a positional aggregate"
+                            ));
+                            diagnostic.annotate(
+                                self.context
+                                    .secondary(argument)
+                                    .message(format_args!("django names this `{name}`")),
+                            );
+                            diagnostic.help("give the aggregate a name of its own as a keyword");
+                        }
+                    }
+                    continue;
+                }
+                django::PositionalAlias::Unknown => {
+                    named_so_far = false;
+                    continue;
+                }
             };
+            named_so_far = false;
             let Some(builder) = self.context.report_lint(&UNNAMED_AGGREGATE, argument) else {
                 continue;
             };
