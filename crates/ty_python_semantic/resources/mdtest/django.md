@@ -2514,9 +2514,9 @@ def _(isbn: Isbn):
     Isbn.objects.filter(pk=F("code"))  # ok
     Isbn(pk="x")  # ok
     isbn.pk = F("code")  # ok
+    # a lookup on a `CharField` makes a string of any value
+    Isbn.objects.filter(pk=1)  # ok
 
-    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Isbn` expects `str | Combinable | None`"
-    Isbn.objects.filter(pk=1)
     Isbn(pk=1)  # error: [invalid-argument-type]
     Isbn(id=1)  # error: [unknown-argument]
 ```

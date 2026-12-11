@@ -2974,6 +2974,67 @@ Token.objects.filter(uid=1.5)
 Device.objects.filter(code=1)
 ```
 
+## The value of a lookup on a field that converts it
+
+django prepares the value of a lookup with the field's `get_prep_value`, which converts it as the
+field's `to_python` does, and that takes values the field's `__set__` doesn't: a `BooleanField`
+takes `1`, `0` and the strings `"t"`, `"True"`, `"1"`, `"f"`, `"False"` and `"0"`, a `CharField`, a
+`TextField` and a `FilePathField` make a string of any value, and an `IntegerField` and a
+`FloatField` make a number of anything `int()` or `float()` takes. so does a subclass, unless it
+overrides how the value is prepared:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+import datetime
+import decimal
+from typing import override
+
+from django.db import models
+
+class StrictBooleanField(models.BooleanField):
+    @override
+    def get_prep_value(self, value: bool) -> bool:
+        if not isinstance(value, bool):
+            raise TypeError(value)
+        return value
+
+class Flag(models.Model):
+    on = models.BooleanField(default=False)
+    strict = StrictBooleanField(default=False)
+    note = models.TextField()
+    email = models.EmailField()
+    count = models.IntegerField()
+    ratio = models.FloatField()
+
+Flag.objects.filter(on=1)  # ok
+Flag.objects.filter(on="f")  # ok
+Flag.objects.filter(note=1)  # ok
+Flag.objects.filter(email__gt=datetime.date(2020, 1, 1))  # ok
+Flag.objects.filter(count=decimal.Decimal("1.5"))  # ok
+Flag.objects.filter(ratio=decimal.Decimal("1.5"))  # ok
+Flag.objects.filter(count=b"12")  # ok
+
+# error: [invalid-field-lookup] "Value for `on` has type `Literal[2]`, but `Flag` expects `bool | Combinable | Literal[0, 1, "t", "True", "1", ... omitted 3 literals] | None`"
+Flag.objects.filter(on=2)
+# error: [invalid-field-lookup] "Value for `strict` has type `Literal[1]`, but `Flag` expects `bool | Combinable | None`"
+Flag.objects.filter(strict=1)
+# error: [invalid-field-lookup] "Value for `count` has type `date`, but `Flag` expects `SupportsInt | Buffer | str | ... omitted 4 union elements`"
+Flag.objects.filter(count=datetime.date(2020, 1, 1))
+```
+
 ## A negative index of a queryset
 
 django's `QuerySet.__getitem__` raises `ValueError` for a negative index, and for a slice with a
@@ -8210,8 +8271,8 @@ from django.db import models
 class Author(models.Model):
     age = models.IntegerField()
 
-# error: [invalid-field-lookup] "Value for `age__gt` has type `b"x"`, but `Author` expects `int | float | str | Combinable | None`"
-Author.objects.filter(age > b"x")
+# error: [invalid-field-lookup] "Value for `age__gt` has type `list[Unknown]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 4 union elements`"
+Author.objects.filter(age > [])
 ```
 
 ## A key in a lookup expression

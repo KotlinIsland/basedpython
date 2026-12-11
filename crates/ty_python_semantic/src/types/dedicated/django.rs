@@ -9116,45 +9116,111 @@ pub(in crate::types) fn walk_lookup<'db>(
     }
 }
 
-/// what a lookup takes on the concrete field `field`: what its `__set__` takes, and what django
-/// prepares the value with besides. a `UUIDField`'s `get_prep_value` and `get_db_prep_value` read
-/// the value with its `to_python`, which takes an `int` as `UUID(int=...)`. the stubs declare
-/// `to_python` as taking anything, so this is read off django's own class, and only where no
-/// class before it overrides how the value is prepared. an assignment isn't widened: the instance
-/// keeps the `int`, which a read then gives
+/// what a lookup takes on the concrete field `field`: what its `__set__` takes, and what the
+/// field's own preparation of a lookup's value takes besides (see [`LookupPreparation`]). the
+/// stubs declare `to_python` and `get_prep_value` as taking anything, so this is read off django's
+/// own class, and only where no class before it overrides how the value is prepared. an
+/// assignment isn't widened: the instance keeps the value it was given, which a read then gives
 fn lookup_value_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     field: &FieldRef<'db>,
 ) -> Type<'db> {
-    let reads_int = field
+    let preparation = field
         .declared_type
         .and_then(|ty| nominal_class(db, env, ty))
-        .is_some_and(|class| {
+        .and_then(|class| {
             class
                 .iter_mro(db)
                 .filter_map(ClassBase::into_class)
                 .find_map(|ancestor| {
-                    if is_class_named(db, ancestor, "django.db.models.fields", "UUIDField") {
-                        return Some(true);
+                    if let Some(preparation) = LookupPreparation::of(db, ancestor) {
+                        return Some(Some(preparation));
                     }
                     let body = ancestor.class_literal(db).as_static()?.body_scope(db);
                     ["to_python", "get_prep_value", "get_db_prep_value"]
                         .iter()
                         .any(|name| body_has(db, body, name))
-                        .then_some(false)
+                        .then_some(None)
                 })
-                .unwrap_or(false)
+                .flatten()
         });
-    if reads_int {
-        UnionType::from_two_elements(
+    match preparation {
+        None => field.set_type,
+        Some(LookupPreparation::Uuid) => UnionType::from_two_elements(
             db,
             env,
             field.set_type,
             KnownClass::Int.to_instance(db, env),
-        )
-    } else {
-        field.set_type
+        ),
+        Some(LookupPreparation::Boolean) => UnionType::from_elements(
+            db,
+            env,
+            [field.set_type, Type::int_literal(0), Type::int_literal(1)]
+                .into_iter()
+                .chain(
+                    ["t", "True", "1", "f", "False", "0"]
+                        .into_iter()
+                        .map(|value| Type::string_literal(db, value)),
+                ),
+        ),
+        Some(LookupPreparation::Str) => KnownClass::Object.to_instance(db, env),
+        Some(LookupPreparation::Number(number)) => {
+            // what `int(value)` or `float(value)` takes: the value of the first overload of the
+            // class's `__new__`, after `cls`
+            let takes = number
+                .to_class_literal(db, env)
+                .member(db, env, "__new__")
+                .place
+                .ignore_possibly_undefined()
+                .and_then(|new| match new {
+                    Type::FunctionLiteral(function) => function
+                        .signature(db)
+                        .overloads
+                        .first()
+                        .and_then(|signature| signature.parameters().get(1))
+                        .map(Parameter::annotated_type),
+                    _ => None,
+                })
+                .unwrap_or_else(Type::unknown);
+            UnionType::from_two_elements(db, env, field.set_type, takes)
+        }
+    }
+}
+
+/// how one of django's field classes prepares a lookup's value beyond what its `__set__` takes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupPreparation {
+    /// `UUIDField.to_python` takes an `int` as `UUID(int=...)`
+    Uuid,
+    /// `BooleanField.to_python` takes a value equal to `True` or `False`, `1` and `0` among them,
+    /// and the strings `"t"`, `"True"`, `"1"`, `"f"`, `"False"` and `"0"`
+    Boolean,
+    /// the `to_python` of `CharField` and `TextField`, and `FilePathField.get_prep_value`, make a
+    /// string of any value with `str()`
+    Str,
+    /// `IntegerField.get_prep_value` and `FloatField.get_prep_value` make a number of the value
+    /// with `int()` or `float()`, which take a `Decimal` and, for `int()`, a `UUID`
+    Number(KnownClass),
+}
+
+impl LookupPreparation {
+    fn of(db: &dyn Db, class: ClassType<'_>) -> Option<Self> {
+        const FIELDS_MODULE: &str = "django.db.models.fields";
+        let named = |name: &str| is_class_named(db, class, FIELDS_MODULE, name);
+        if named("UUIDField") {
+            Some(Self::Uuid)
+        } else if named("BooleanField") {
+            Some(Self::Boolean)
+        } else if named("CharField") || named("TextField") || named("FilePathField") {
+            Some(Self::Str)
+        } else if named("IntegerField") {
+            Some(Self::Number(KnownClass::Int))
+        } else if named("FloatField") {
+            Some(Self::Number(KnownClass::Float))
+        } else {
+            None
+        }
     }
 }
 
