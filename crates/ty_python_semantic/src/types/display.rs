@@ -5761,9 +5761,12 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
                     .fmt_detailed(f)?;
                 f.write_str("]")
             }
-            KnownInstanceType::Range(_) => f
-                .with_type(KnownClass::Range.to_class_literal(db, self.env))
-                .write_str("range"),
+            // basedpython: as the `range` of the values it yields, `range[LiteralRange[0, 3]]`
+            KnownInstanceType::Range(_) => self
+                .known_instance
+                .instance_fallback(db, self.env)
+                .display_with(db, self.env, self.settings.clone())
+                .fmt_detailed(f),
             KnownInstanceType::FunctoolsPartialCall(partial) => Type::Callable(partial.partial(db))
                 .display_with(db, self.env, DisplaySettings::default().singleline())
                 .fmt_detailed(f),

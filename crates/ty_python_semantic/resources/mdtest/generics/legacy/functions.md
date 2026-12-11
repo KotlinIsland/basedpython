@@ -367,7 +367,7 @@ def takes_homogeneous_tuple(x: tuple[T, ...]) -> T:
 def _(x: tuple[str, int], y: tuple[bool, ...], z: tuple[int, str, *tuple[range, ...], bytes]):
     reveal_type(takes_homogeneous_tuple(x))  # revealed: str | int
     reveal_type(takes_homogeneous_tuple(y))  # revealed: bool
-    reveal_type(takes_homogeneous_tuple(z))  # revealed: int | str | range | bytes
+    reveal_type(takes_homogeneous_tuple(z))  # revealed: int | str | range[int] | bytes
 
 reveal_type(takes_homogeneous_tuple((42,)))  # revealed: Literal[42]
 reveal_type(takes_homogeneous_tuple((42, 43)))  # revealed: Literal[42, 43]

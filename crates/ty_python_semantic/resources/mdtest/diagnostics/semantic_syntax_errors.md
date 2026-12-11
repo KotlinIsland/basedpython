@@ -38,7 +38,7 @@ async def test():
 ```
 
 ```snapshot
-error[not-iterable]: Object of type `range` is not async-iterable
+error[not-iterable]: Object of type `range[LiteralRange[0, 3]]` is not async-iterable
  --> src/mdtest_snippet.py:9:59
   |
 9 |     return [[x async for x in elements(n)] async for n in range(3)]

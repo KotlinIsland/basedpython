@@ -5555,9 +5555,9 @@ fn erased_type_check_diagnostic<'ctx, 'db>(
             match asks_even_bare {
                 Some(class) => {
                     diagnostic.info(format_args!(
-                        "`{class}` has no `__class_getitem__` on this python version, and a type \
-                         parameter with a default makes it ask for a specialization even written \
-                         bare"
+                        "`{class}` has no `__class_getitem__` on some python version the program \
+                         supports, and a type parameter with a default makes it ask for a \
+                         specialization even written bare"
                     ));
                     diagnostic.info(format_args!(
                         "test with `isinstance(value, {class})`, which asks only about the class"
@@ -5565,8 +5565,9 @@ fn erased_type_check_diagnostic<'ctx, 'db>(
                 }
                 None => {
                     diagnostic.info(format_args!(
-                        "the class has no `__class_getitem__` on this python version, so the \
-                         test's runtime check would raise `TypeError` evaluating `{target}`"
+                        "the class has no `__class_getitem__` on some python version the program \
+                         supports, so the test's runtime check would raise `TypeError` evaluating \
+                         `{target}`"
                     ));
                     diagnostic.info(format_args!(
                         "drop the type arguments and test against the bare class, which is all \

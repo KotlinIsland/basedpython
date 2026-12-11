@@ -1215,6 +1215,9 @@ ranges the argument's type allows, or nothing when its type is anything else. Th
 one choice of these values, so what the instance says about iteration, `in` and `len` holds for
 every choice.
 
+`range` is generic in the type of its elements, `range[Element]`, with `Element` an `int` type that
+defaults to `int`, and a call is the `range` of the values it yields.
+
 ### Iteration
 
 Iterating gives the smallest range holding every value some choice of the arguments yields:
@@ -1262,6 +1265,66 @@ def f(n: int, xs: list[str]):
         reveal_type(i)  # revealed: LiteralRange[0, None]
     for i in range(n, 10):
         reveal_type(i)  # revealed: LiteralRange[None, 10]
+```
+
+### A `range` of its values
+
+Anything that reads a range's elements sees the values the call yields: a generic call solves its
+type parameter to them, and the range is accepted where an iterable of them is expected:
+
+```py
+from collections.abc import Iterable
+from typing import TypeVar
+from ty_extensions import LiteralRange
+
+T = TypeVar("T")
+
+def first(xs: Iterable[T]) -> T:
+    raise NotImplementedError
+
+r = range(10)
+reveal_type(r)  # revealed: range[LiteralRange[0, 10]]
+reveal_type(first(r))  # revealed: LiteralRange[0, 10]
+reveal_type(r[3])  # revealed: LiteralRange[0, 10]
+reveal_type(r[2:])  # revealed: range[LiteralRange[0, 10]]
+reveal_type(reversed(r))  # revealed: Iterator[LiteralRange[0, 10]]
+reveal_type(max(r))  # revealed: LiteralRange[0, 10]
+
+digits: Iterable[LiteralRange[0, 10]] = range(10)  # ok
+small: Iterable[LiteralRange[0, 5]] = range(10)  # error: [invalid-assignment]
+```
+
+`range` written as a type is `range[int]`, every range, and a type argument narrows it to the ranges
+whose values it holds:
+
+```py
+from ty_extensions import LiteralRange
+
+def f(any_range: range, digits: range[LiteralRange[0, 10]]):
+    reveal_type(any_range)  # revealed: range[int]
+    for i in digits:
+        reveal_type(i)  # revealed: LiteralRange[0, 10]
+
+f(range(-5, 5), range(10))  # ok
+f(range(3), range(11))  # error: [invalid-argument-type]
+```
+
+Only a call of `range` itself is given its values. A range built through another expression that
+evaluates to the class, such as the type of an existing range, holds whatever its arguments give, so
+it is a `range[int]`:
+
+```py
+r = range(3)
+reveal_type(type(r)(10))  # revealed: range[int]
+reveal_type(r.__class__(10))  # revealed: range[int]
+```
+
+`range` has no `__class_getitem__`: it is a `Sequence` by registration rather than by inheritance,
+so reading the attribute raises `AttributeError`, and so does `range[int]` at runtime. No read of it
+gives a value:
+
+```py
+reveal_type(range.__class_getitem__)  # revealed: Never
 ```
 
 ### Steps
@@ -1427,7 +1490,7 @@ Two instances meeting in a union join into one whose argument sets are the joins
 ```py
 def f(c: bool):
     r = range(3) if c else range(10)
-    reveal_type(r)  # revealed: range
+    reveal_type(r)  # revealed: range[LiteralRange[0, 10]]
     for i in r:
         reveal_type(i)  # revealed: LiteralRange[0, 10]
     reveal_type(2 in r)  # revealed: Literal[True]
@@ -1438,11 +1501,11 @@ def f(c: bool):
 ### Promotion
 
 The values iterating yields are promotable, as int literals in a display are, and a range object
-promotes to `range`:
+promotes to `range[int]`, forgetting what the call knew as a literal forgets its value:
 
 ```py
 reveal_type([i for i in range(10)])  # revealed: list[int]
-reveal_type([range(3)])  # revealed: list[range]
+reveal_type([range(3)])  # revealed: list[range[int]]
 ```
 
 ### A growing argument in a loop

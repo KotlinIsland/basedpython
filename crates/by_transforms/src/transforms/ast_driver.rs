@@ -4149,6 +4149,13 @@ mod subsumed_lowerings {
                 &["_by_subscript(zip"],
             ),
             case(
+                "CheckedCastPass",
+                &[Lowering::ClassSubscript],
+                "def f(x: object):\n    return x cast! range[int]\n",
+                &["_checked_cast(x, range)"],
+                &["_by_subscript(range"],
+            ),
+            case(
                 "ParametricIsPass",
                 &[Lowering::TupleLiteralType],
                 "class A[T]: ...\ndef f(x: object):\n    return x is A[(1, \"a\")]\n",

@@ -109,6 +109,18 @@ impl ClassSubscripts<'_> {
 
     fn visit_subscript(&mut self, subscript: &ExprSubscript) {
         let specializes = self.types.subscript_specializes(&subscript.value);
+        // read as a type, a specialization every instance holds of a class the runtime refuses
+        // to subscript is the class, and is written as the class: `Box[range[int]](r)` is
+        // `Box[range](r)`, which is what a value whose argument was solved to `range[int]`
+        // records, and what a test against `Box[range[int]]` asks for
+        if self.in_type && specializes && self.types.subscript_is_its_class(subscript) {
+            self.edits.push((
+                subscript.range(),
+                vec![Fragment::argument(&subscript.value)],
+            ));
+            self.visit_reading(&subscript.value, false);
+            return;
+        }
         let calls_the_class = self.types.subscript_calls_the_class(&subscript.value);
         let helper = if subscript.slice.is_slice_expr() {
             None
@@ -283,6 +295,22 @@ mod tests {
         let out = out("a = (map)[int]\nb = ((map))[int]\n");
         assert!(out.contains("a = _by_subscript(map, int)\n"), "{out}");
         assert!(out.contains("b = _by_subscript(map, int)\n"), "{out}");
+    }
+
+    #[test]
+    fn a_type_every_instance_of_a_refusing_class_holds_is_written_as_the_class() {
+        // every range is a `range[int]`, so as a type argument it is `range`, which is also
+        // what a value whose argument was solved to `range[int]` records. as a value it is
+        // still the subscript
+        let out = out(indoc! {"
+            class Box[T]:
+                def __init__(self, t: T):
+                    self.t = t
+            b = Box[range[int]](range(3))
+            a = range[int]
+        "});
+        assert!(out.contains("b = Box[range](range(3))\n"), "{out}");
+        assert!(out.contains("a = _by_subscript(range, int)\n"), "{out}");
     }
 
     #[test]

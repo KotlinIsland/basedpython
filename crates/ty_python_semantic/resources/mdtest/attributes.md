@@ -5663,7 +5663,7 @@ reveal_type(C.a_bool)  # revealed: bool
 reveal_type(C.a_float)  # revealed: int | float
 reveal_type(C.a_complex)  # revealed: int | float | complex
 reveal_type(C.a_tuple)  # revealed: tuple[int]
-reveal_type(C.a_range)  # revealed: range
+reveal_type(C.a_range)  # revealed: range[int]
 # TODO: revealed: slice[Any, Literal[1], Any]
 reveal_type(C.a_slice)  # revealed: slice[Any, Any, Any]
 reveal_type(C.a_type)  # revealed: type

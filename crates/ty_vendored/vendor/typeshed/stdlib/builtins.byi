@@ -3181,7 +3181,7 @@ class enumerate[in out Element]:
     def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
         """'enumerate' objects are generic over the type of their values"""
 
-final class range(Sequence[int]):
+final class range[out Element: int = int](Sequence[Element]):
     """range(stop) -> range object
     range(start, stop[, step]) -> range object
 
@@ -3192,12 +3192,16 @@ final class range(Sequence[int]):
     When step is given, it specifies the increment (or decrement).
     """
 
+    # `range` is a `Sequence` by registration rather than by inheritance, so it
+    # has no `__class_getitem__`: reading it raises, and so does `range[int]`
+    __class_getitem__: ClassVar[Never]
+
     let start: int
     let stop: int
     let step: int
 
-    def __new__(cls, stop: SupportsIndex, /) -> Self
-    def __new__(cls, start: SupportsIndex, stop: SupportsIndex, step: SupportsIndex = 1, /) -> Self
+    def __new__(cls, stop: SupportsIndex, /) -> range[int]
+    def __new__(cls, start: SupportsIndex, stop: SupportsIndex, step: SupportsIndex = 1, /) -> range[int]
 
     override def count(self, value: int, /) -> int:
         """rangeobject.count(value) -> integer -- return number of occurrences of value"""
@@ -3215,14 +3219,14 @@ final class range(Sequence[int]):
     override def __contains__(self, key: object, /) -> bool:
         """Return bool(key in self)."""
 
-    override def __iter__(self) -> Iterator[int]:
+    override def __iter__(self) -> Iterator[Element]:
         """Implement iter(self)."""
 
-    override def __getitem__(self, key: SupportsIndex, /) -> int:
+    override def __getitem__(self, key: SupportsIndex, /) -> Element:
         """Return self[key]."""
-    def __getitem__(self, key: slice[SupportsIndex?], /) -> range
+    def __getitem__(self, key: slice[SupportsIndex?], /) -> range[Element]
 
-    override def __reversed__(self) -> Iterator[int]:
+    override def __reversed__(self) -> Iterator[Element]:
         """Return a reverse iterator."""
 
 @disjoint_base

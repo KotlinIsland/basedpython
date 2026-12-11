@@ -114,7 +114,7 @@ def empty_first(flag: bool) -> None:
         value = range(1)
 
     if value:
-        reveal_type(value)  # revealed: range
+        reveal_type(value)  # revealed: range[Literal[0]]
 
 def non_empty_first(flag: bool) -> None:
     value = range(1)
@@ -122,7 +122,7 @@ def non_empty_first(flag: bool) -> None:
         value = range(0)
 
     if value:
-        reveal_type(value)  # revealed: range
+        reveal_type(value)  # revealed: range[Literal[0]]
 ```
 
 ## With shadowed `range`
@@ -1705,7 +1705,7 @@ def _(value: list[Not[str]]):
 ```py
 for _ in (x := range(0)):
     pass
-reveal_type(x)  # revealed: range
+reveal_type(x)  # revealed: range[Never]
 ```
 
 ## Cyclic control flow

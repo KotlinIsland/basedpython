@@ -282,7 +282,7 @@ def _(x: int | str | bytes | memoryview | range):
     elif isinstance(x, bytes | memoryview):
         reveal_type(x)  # revealed: bytes | memoryview[int]
     else:
-        reveal_type(x)  # revealed: range
+        reveal_type(x)  # revealed: range[int]
 ```
 
 Although `isinstance()` usually only works if all elements in the `UnionType` are class objects, at
@@ -293,7 +293,7 @@ def _(x: int | str | bytes | range | None):
     if isinstance(x, int | str | None):
         reveal_type(x)  # revealed: int | str | None
     else:
-        reveal_type(x)  # revealed: bytes | range
+        reveal_type(x)  # revealed: bytes | range[int]
 ```
 
 ## `classinfo` is an invalid PEP-604 union of types
@@ -457,7 +457,7 @@ def _(x: int | str | bytes | memoryview | range):
     elif isinstance(x, Union[bytes, memoryview]):
         reveal_type(x)  # revealed: bytes | memoryview[int]
     else:
-        reveal_type(x)  # revealed: range
+        reveal_type(x)  # revealed: range[int]
 
 def _(x: int | str | None):
     if isinstance(x, Union[int, None]):

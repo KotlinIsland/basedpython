@@ -14,7 +14,7 @@ class Table:
     def __iter__(self) -> Row:
         return Row()
 
-# revealed: tuple[int, range]
+# revealed: tuple[int, range[int]]
 [reveal_type((cell, row)) for row in Table() for cell in row]
 
 # revealed: LiteralRange[0, 3]
@@ -318,7 +318,7 @@ class Table:
     def __iter__(self) -> Row:
         return Row()
 
-# revealed: tuple[int, range]
+# revealed: tuple[int, range[int]]
 [[reveal_type((cell, row)) for cell in row] for row in Table()]
 ```
 
@@ -411,7 +411,7 @@ iteration protocol
 
 ```py
 async def _():
-    # error: [not-iterable] "Object of type `range` is not async-iterable"
+    # error: [not-iterable] "Object of type `range[LiteralRange[0, 3]]` is not async-iterable"
     # revealed: Unknown
     [reveal_type(x) async for x in range(3)]
 ```

@@ -42,14 +42,14 @@ str(b"", errors="replace")
 
 ```py
 reveal_type(list(range(3)))  # revealed: list[int]
-reveal_type([range(0)])  # revealed: list[range]
+reveal_type([range(0)])  # revealed: list[range[int]]
 
 class Uop:
     replicated = range(0)
 
 def _(uop: Uop) -> None:
     uop.replicated = range(1, 3)
-    reveal_type(uop.replicated)  # revealed: range
+    reveal_type(uop.replicated)  # revealed: range[LiteralRange[1, 3]]
 ```
 
 ### Invalid calls

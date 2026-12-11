@@ -137,6 +137,18 @@ def f(a):
     reveal_type(b)  # revealed: list[int]
 ```
 
+## a target every instance holds assumes nothing
+
+`range`, written bare, is `range[int]`, and every range is one, so a cast to it is checked in full
+by the class. no argument is assumed, written or not
+
+```by
+def f(a: object):
+    b = a cast! range  # ok
+    c = a cast? range[int]  # ok
+    reveal_type(b)  # revealed: range[int]
+```
+
 ## user generic arguments are checked, not assumed
 
 `T` is invariant here, so an `A[str]` is not an `A[int]`. These assertions run for real: the

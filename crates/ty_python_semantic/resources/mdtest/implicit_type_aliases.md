@@ -1048,7 +1048,7 @@ X = tuple[T, *tuple[U, ...], V]
 Y = X[T, tuple[int, str, U], bytes]
 
 def g(obj: Y[bool, range]):
-    reveal_type(obj)  # revealed: tuple[bool, *tuple[tuple[int, str, range], ...], bytes]
+    reveal_type(obj)  # revealed: tuple[bool, *tuple[tuple[int, str, range[int]], ...], bytes]
 ```
 
 ### Error cases

@@ -544,7 +544,12 @@ impl<'db> KnownInstanceType<'db> {
     }
 
     pub(super) fn to_meta_type(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
-        self.class(db).to_class_literal(db, env)
+        match self {
+            // basedpython: `type[range[LiteralRange[0, 3]]]`, so a member a `range(3)` has is
+            // looked up on the class its elements specialize
+            Self::Range(_) => self.instance_fallback(db, env).to_meta_type(db, env),
+            _ => self.class(db).to_class_literal(db, env),
+        }
     }
 
     /// Return the instance type which this type is a subtype of.
@@ -557,10 +562,14 @@ impl<'db> KnownInstanceType<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Type<'db> {
-        if let Self::MethodWrapper(wrapper) = self {
-            wrapper.instance_fallback(db, env)
-        } else {
-            self.class(db).to_instance(db, env)
+        match self {
+            Self::MethodWrapper(wrapper) => wrapper.instance_fallback(db, env),
+            // basedpython: a `range(...)` call is a `range` of the values it yields, so
+            // `range(3)` is a `range[LiteralRange[0, 3]]`
+            Self::Range(range) => {
+                KnownClass::Range.to_specialized_instance(db, env, &[range.element_type(db)])
+            }
+            _ => self.class(db).to_instance(db, env),
         }
     }
 
@@ -709,8 +718,10 @@ impl<'db> KnownInstanceType<'db> {
                 ))
             }
             KnownInstanceType::Range(range) => match type_mapping {
+                // what the call knew about its arguments is forgotten, as a literal's value is:
+                // `range(3)` promotes to `range[int]`, not to `range[LiteralRange[0, 3]]`
                 TypeMapping::Promote(PromotionMode::On, PromotionKind::Regular { .. }) => {
-                    self.instance_fallback(db, env)
+                    KnownClass::Range.to_instance(db, env)
                 }
                 _ => {
                     let map = |argument: Option<Type<'db>>| {

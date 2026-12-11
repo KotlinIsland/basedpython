@@ -429,6 +429,82 @@ fn a_reified_type_parameter_solved_to_a_range_holds_the_range() {
     run_program(&python, SOLVED_RANGE_IN_A_CELL_PROGRAM, &config);
 }
 
+/// `range` is generic in the checker but cannot be subscripted at runtime, so a program that
+/// writes `range[...]`, as an annotation evaluated at runtime or as a value, and tests or casts
+/// against `range` runs all the same. `range[int]`, every range, is spelled `range` wherever the
+/// lowering writes it: as a cast's target, a protocol member's type, or a solved type argument
+const GENERIC_RANGE_PROGRAM: &str = r#"
+from collections.abc import Iterable
+from typing import Protocol
+from ty_extensions import LiteralRange
+
+def total(r: range[LiteralRange[0, 10]]) -> int:
+    return sum(r)
+
+def first[T](xs: Iterable[T]) -> T:
+    for x in xs:
+        return x
+    raise ValueError
+
+class Holder:
+    digits: range[LiteralRange[0, 10]]
+
+class HasRange(Protocol):
+    r: range
+
+class Has:
+    r: range = range(3)
+
+class Box[T]:
+    def __init__(self, t: T):
+        self.t = t
+
+def has_range(x: object) -> bool:
+    return x is HasRange
+
+def is_box_of_range(x: object) -> bool:
+    return x is Box[range]
+
+def to_range(x: object) -> range[int]:
+    return x cast! range[int]
+
+def maybe_range(x: object) -> range | None:
+    return x cast? range
+
+every_range = range[int]
+assert total(range(10)) == 45
+assert first(range(3, 5)) == 3
+assert range(3) is range
+assert range(3) is range[int]
+assert not ([1] is range)
+assert has_range(Has())
+assert not has_range(1)
+assert is_box_of_range(Box(range(3)))
+assert is_box_of_range(Box[range[int]](range(3)))
+assert not is_box_of_range(Box(3))
+assert to_range(range(2)) == range(2)
+assert maybe_range(range(2)) == range(2)
+assert maybe_range([1]) is None
+try:
+    to_range([1])
+    raise AssertionError("a list was cast to a range")
+except TypeError:
+    pass
+print("ok")
+"#;
+
+#[test]
+fn a_program_writing_a_specialized_range_runs() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    let config = Config {
+        min_version: python.version,
+        ..Config::default()
+    };
+    run_program(&python, GENERIC_RANGE_PROGRAM, &config);
+}
+
 /// transpile `program` with `config` and run its module-level `assert`s on `python`
 fn run_program(python: &Interpreter, program: &str, config: &Config) {
     let transpiled = transpile(program, config).expect("transpile should succeed");

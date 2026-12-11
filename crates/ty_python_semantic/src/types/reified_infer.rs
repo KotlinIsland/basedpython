@@ -1112,6 +1112,12 @@ fn spell_specialization_of<'db>(
     cells: TypeParamCells<'_, 'db>,
 ) -> Option<RuntimeSpelling> {
     let origin = alias.origin(db);
+    // a protocol member typed `range`, or a type argument solved to it, is `range[int]`, and is
+    // spelled `range`. a subscript of it written as a type is lowered to the class too
+    // (`ClassSubscriptPass`), so a value and a test agree however each was written
+    if is_its_unsubscriptable_class(db, env, alias) {
+        return Some(name);
+    }
     let arguments =
         spell_specialization_arguments(db, env, file, origin, alias.specialization(db), cells)
             .ok()?;
@@ -1443,14 +1449,20 @@ fn runtime_subscript<'db>(
         return RuntimeSubscript::Supported;
     }
     // a member only *some* branch declares is no attestation: the emitted
-    // subscript has to evaluate on every run
-    if matches!(
-        origin
-            .class_member(db, env, "__class_getitem__", MemberLookupPolicy::default())
-            .place,
-        crate::place::Place::Defined(defined) if defined.is_definitely_defined()
-    ) {
-        return RuntimeSubscript::Supported;
+    // subscript has to evaluate on every run. one declared `Never` is one no read
+    // of ever gives a value: `range` declares it so, being a `Sequence` only by
+    // registration and so inheriting no `__class_getitem__`, whose read raises
+    // `AttributeError`
+    if let crate::place::Place::Defined(defined) = origin
+        .class_member(db, env, "__class_getitem__", MemberLookupPolicy::default())
+        .place
+        && defined.is_definitely_defined()
+    {
+        return if defined.ty.is_never() {
+            RuntimeSubscript::Unsupported
+        } else {
+            RuntimeSubscript::Supported
+        };
     }
     if mro_mentions_class_getitem(db, origin) {
         return RuntimeSubscript::Unsupported;
@@ -2457,7 +2469,7 @@ pub(crate) fn classify_parametric_is<'db>(
         // which `class_target_plan` answers with `isinstance`
         let bare = target_origin.default_specialization(db);
         let asks_even_bare = !matches!(bare, ClassType::Generic(alias)
-            if alias.specialization(db).types(db).iter().all(Type::is_dynamic));
+            if asks_only_about_class(db, env, alias));
         return ParametricIsPlan::ErasedTarget(ErasedTargetReason::NotSubscriptable {
             asks_even_bare: asks_even_bare.then(|| target_origin.name(db).clone()),
         });
@@ -3151,6 +3163,69 @@ pub fn python_bytes_literal(value: &[u8]) -> String {
     out
 }
 
+/// whether `alias` is tested at runtime by its class alone, as a bare generic class is
+///
+/// a specialization with only dynamic arguments means every specialization, which is the class.
+/// so does one every instance of the class holds, such as `range[int]`: `range`'s one parameter
+/// is covariant and bounded by `int`, so every range is a `range[int]`. that one is taken as its
+/// class only where the runtime cannot subscript the class, and so the specialization has no
+/// spelling a probe or a record could carry: a class the runtime can subscript keeps the
+/// parametric engine every other specialization of it has, which answers alike whatever form
+/// the test is written in
+pub(crate) fn asks_only_about_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: GenericAlias<'db>,
+) -> bool {
+    alias
+        .specialization(db)
+        .types(db)
+        .iter()
+        .all(Type::is_dynamic)
+        || is_its_unsubscriptable_class(db, env, alias)
+}
+
+/// whether `alias` is a specialization every instance holds of a class the runtime cannot
+/// subscript, as `range[int]` is. it has no spelling of its own, and needs none: the class says
+/// all it does, so it is spelled, recorded and checked as the class
+pub(crate) fn is_its_unsubscriptable_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: GenericAlias<'db>,
+) -> bool {
+    runtime_subscript(db, env, alias.origin(db)) == RuntimeSubscript::Unsupported
+        && holds_every_instance(db, env, alias)
+}
+
+/// whether every instance of `alias`'s class is an instance of `alias`. a class with an
+/// invariant parameter has no specialization that holds the others
+fn holds_every_instance<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: GenericAlias<'db>,
+) -> bool {
+    let origin = alias.origin(db);
+    let Some(context) = origin.generic_context(db) else {
+        return false;
+    };
+    // the specialization every other one lies under: each covariant parameter at its bound,
+    // and each contravariant or bivariant one at `Never`
+    let mut widest = Vec::new();
+    for typevar in context.variables(db) {
+        widest.push(match typevar.variance(db) {
+            TypeVarVariance::Covariant => typevar.typevar(db).declared_ceiling(db, env),
+            TypeVarVariance::Contravariant | TypeVarVariance::Bivariant => Type::Never,
+            TypeVarVariance::Invariant => return false,
+        });
+    }
+    let widest = origin.apply_specialization(db, |context| context.specialize(db, widest));
+    Type::instance(db, env, widest).is_subtype_of(
+        db,
+        env,
+        Type::instance(db, env, ClassType::Generic(alias)),
+    )
+}
+
 /// The runtime test for an instance target — the common case, and the one the
 /// parametric engine already answered for a specialization.
 fn class_target_plan<'db>(
@@ -3175,14 +3250,9 @@ fn class_target_plan<'db>(
         // a bare generic class in a type expression means every specialization
         // of it, which is the class itself — and `isinstance` answers exactly
         // that. only *written* arguments give the parametric engine something
-        // to check
-        ClassType::Generic(alias)
-            if alias
-                .specialization(db)
-                .types(db)
-                .iter()
-                .all(Type::is_dynamic) =>
-        {
+        // to check, except to a class the runtime cannot subscript, where a
+        // specialization every instance holds (`range[int]`) is the class too
+        ClassType::Generic(alias) if asks_only_about_class(db, env, alias) => {
             match written_or_spelled(db, env, written, false, || {
                 spell_class_literal(db, env, file, alias.origin(db)).or_else(|| {
                     let (written_in, scope) = written?.scope(db, env, file)?;
@@ -3646,7 +3716,7 @@ pub(crate) fn parametric_soundness_spelling<'db>(
     // a target whose instances don't carry a usable `__orig_class__` — a
     // builtin collection (erased arguments) or a protocol — has nothing to
     // probe, so the base `isinstance` check is all that's sound
-    if erased_target_reason(db, origin).is_some() {
+    if erased_target_reason(db, origin).is_some() || is_its_unsubscriptable_class(db, env, alias) {
         return None;
     }
     let spelling = spell_class(db, env, file, ClassType::Generic(alias))?;

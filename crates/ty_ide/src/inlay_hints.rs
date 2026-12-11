@@ -2789,12 +2789,13 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
         }
 
         // a `.py` file runs as written, and only a class has a `__getitem__` to
-        // specialize it with there
+        // specialize it with there, and not every class: `range[int](3)` raises
         let writable = self.is_basedpython()
-            || call
+            || (call
                 .func
                 .inferred_type(&self.model)
-                .is_some_and(|callee| matches!(callee, Type::ClassLiteral(_)));
+                .is_some_and(|callee| matches!(callee, Type::ClassLiteral(_)))
+                && !self.model.class_subscript_is_refused(&call.func));
         let context = self.import_context();
         let type_params_in_scope = self.model.type_params_in_scope(call.into());
         self.push(InlayHint::call_type_arguments(
@@ -17327,6 +17328,31 @@ def each(fn: (int) -> None) -> None:
         LL | box = Box[[1.5]](1.5)
            |            ^^^
         ");
+    }
+
+    /// python raises at `range[int]`, so a `.py` file is offered no type arguments to write after
+    /// a class it cannot subscript, as it is offered none after a function
+    #[test]
+    fn call_type_arguments_write_nothing_where_python_cannot_subscript_the_class() {
+        let test = inlay_hint_test(
+            "
+            r = range(10)
+
+            class Box[T]:
+                def __init__(self, item: T) -> None: ...
+
+            box = Box(object())
+            ",
+        );
+        let settings = InlayHintSettings {
+            call_type_arguments: true,
+            ..InlayHintSettings::none()
+        };
+        let hints = test.collect_hints(&settings);
+        // one after `range`, then one after `Box`
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(hints[0].text_edits.is_empty(), "{hints:?}");
+        assert!(!hints[1].text_edits.is_empty(), "{hints:?}");
     }
 
     /// an inherited default is a literal, which reads the same anywhere, so it is written where

@@ -242,7 +242,7 @@ def f(x: type[int | str | bytes | range]):
     elif issubclass(x, bytes | memoryview):
         reveal_type(x)  # revealed: type[bytes]
     else:
-        reveal_type(x)  # revealed: <class 'range'>
+        reveal_type(x)  # revealed: <class 'range[int]'>
 ```
 
 Although `issubclass()` usually only works if all elements in the `UnionType` are class objects, at
@@ -374,7 +374,7 @@ def f(x: type[int | str | bytes | range]):
     elif issubclass(x, Union[bytes, memoryview]):
         reveal_type(x)  # revealed: type[bytes]
     else:
-        reveal_type(x)  # revealed: <class 'range'>
+        reveal_type(x)  # revealed: <class 'range[int]'>
 ```
 
 ## Narrowing with generic classes

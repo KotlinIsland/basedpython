@@ -509,6 +509,10 @@ pub(crate) trait TypeInfo {
     /// [`Self::class_subscript_is_unattested`], whose lowering asks the runtime as it runs
     fn class_subscript_is_refused(&self, value: &Expr) -> bool;
 
+    /// whether `subscript`, read as a type, is a specialization every instance holds of a class
+    /// the runtime refuses to subscript, as `range[int]` is, so that it is written as the class
+    fn subscript_is_its_class(&self, subscript: &ruff_python_ast::ExprSubscript) -> bool;
+
     /// the comma-joined type arguments to inject at a bare constructor call
     /// of a generic class (`A(1)` → `"int"`), or `None` when the callee is
     /// not a generic class literal or the solved specialization has no
@@ -1344,6 +1348,10 @@ impl TypeInfo for LoweringModel<'_> {
 
     fn class_subscript_is_refused(&self, value: &Expr) -> bool {
         SemanticModel::class_subscript_is_refused(self, value)
+    }
+
+    fn subscript_is_its_class(&self, subscript: &ruff_python_ast::ExprSubscript) -> bool {
+        SemanticModel::subscript_is_its_class(self, subscript)
     }
 
     fn constructor_specialization(

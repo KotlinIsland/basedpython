@@ -12841,6 +12841,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
         let db = self.db();
+        // a target every instance of its class holds is checked in full by the class, so no
+        // argument is assumed: `x cast! range` is `x cast! range[int]`, and every range is one
+        if let Some(alias) = crate::types::reified_infer::parametric_cast_target(db, env, target)
+            && crate::types::reified_infer::asks_only_about_class(db, env, alias)
+        {
+            return;
+        }
         // the cast shares the parametric `is` engine, so a target the engine can
         // decide in full assumes nothing: a reified type parameter compares its
         // runtime cell (`def f[T](x: list[T])` casting to `list[int]` lowers to

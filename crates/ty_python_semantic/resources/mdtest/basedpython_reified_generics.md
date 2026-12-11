@@ -634,7 +634,7 @@ error[erased-type-check]: `is memoryview` cannot be checked at runtime: the targ
   |
 4 | chk[memoryview](1)  # snapshot: erased-type-check
   |     ^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on this python version, and a type parameter with a default makes it ask for a specialization even written bare
+info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
 info: test with `isinstance(value, memoryview)`, which asks only about the class
 info: `chk` tests a value against its type parameter `T`
 
@@ -644,7 +644,7 @@ error[erased-type-check]: `is memoryview` cannot be checked at runtime: the targ
   |
 7 |     return x is memoryview  # snapshot: erased-type-check
   |            ^^^^^^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on this python version, and a type parameter with a default makes it ask for a specialization even written bare
+info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
 info: test with `isinstance(value, memoryview)`, which asks only about the class
 
 
@@ -653,8 +653,59 @@ error[erased-type-check]: `is memoryview[bytes]` cannot be checked at runtime: t
    |
 10 |     return x is memoryview[bytes]  # snapshot: erased-type-check
    |            ^^^^^^^^^^^^^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on this python version, and a type parameter with a default makes it ask for a specialization even written bare
+info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
 info: test with `isinstance(value, memoryview)`, which asks only about the class
+```
+
+## a class whose default holds every instance
+
+`range` can't be subscripted at runtime either, but its one type parameter is covariant, bounded by
+`int` and defaults to it, so every range is a `range[int]`. a test against it, bare or written, asks
+only about the class and is checked with `isinstance`
+
+```by
+def chk[T](x: object) -> bool:
+    return x is T
+
+def in_place(x: object) -> bool:
+    return x is range  # ok
+
+def written(x: object) -> bool:
+    return x is range[int]  # ok
+
+def through_a_parameter(x: object) -> bool:
+    return chk[range](x)  # ok
+```
+
+so a protocol member typed `range` is checked with the class too
+
+```by
+from typing import Protocol
+
+class HasRange(Protocol):
+    r: range
+
+def has_range(x: object) -> bool:
+    return x is HasRange  # ok
+```
+
+a range type argument leaves some ranges out, and asking which needs the subscript
+
+```by
+from ty_extensions import LiteralRange
+
+def narrower(x: object) -> bool:
+    return x is range[LiteralRange[0, 3]]  # snapshot: erased-type-check
+```
+
+```snapshot
+error[erased-type-check]: `is range[LiteralRange[0, 3]]` cannot be checked at runtime: the target class cannot be subscripted
+  --> src/mdtest_snippet.by:22:12
+   |
+22 |     return x is range[LiteralRange[0, 3]]  # snapshot: erased-type-check
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: the class has no `__class_getitem__` on some python version the program supports, so the test's runtime check would raise `TypeError` evaluating `range[LiteralRange[0, 3]]`
+info: drop the type arguments and test against the bare class, which is all the runtime records anyway
 ```
 
 ## a type argument forwarded to a test

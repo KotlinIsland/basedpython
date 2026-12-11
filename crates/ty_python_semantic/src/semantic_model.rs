@@ -40,7 +40,7 @@ use crate::types::reified_infer::{
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::CastCheck;
 use crate::types::{
-    BoundTypeVarInstance, ClassPatternPositionalResult, ClassPatternPositionalSource,
+    BoundTypeVarInstance, ClassPatternPositionalResult, ClassPatternPositionalSource, ClassType,
     CycleDetector, ProgramEnvironment, SpecialFormType, Type, TypeQualifiers, binding_type,
     class_pattern_positional_result, class_pattern_positional_sources, infer_complete_scope_types,
     infer_definition_types, inferred_declaration, is_discarded_dict_key_assignment,
@@ -219,6 +219,24 @@ impl<'db> SemanticModel<'db> {
                 min_version,
             )
         })
+    }
+
+    /// basedpython: whether `subscript`, read as a type, is a specialization every instance holds
+    /// of a class the runtime refuses to subscript, as `range[int]` is, which the lowering writes
+    /// as the class (see `types::reified_infer::is_its_unsubscriptable_class`)
+    pub fn subscript_is_its_class(&self, subscript: &ast::ExprSubscript) -> bool {
+        let env = &self.program_environment();
+        // a type argument records the type it spells, the instance type, where a subscript
+        // read as a value records the class it evaluates to
+        let alias = match subscript.inferred_type(self) {
+            Some(Type::GenericAlias(alias)) => alias,
+            Some(Type::NominalInstance(instance)) => match instance.class(self.db, env) {
+                ClassType::Generic(alias) => alias,
+                ClassType::NonGeneric(_) => return false,
+            },
+            _ => return false,
+        };
+        crate::types::reified_infer::is_its_unsubscriptable_class(self.db, env, alias)
     }
 
     /// basedpython: whether the runtime refuses to subscript `value`, to the best of what the

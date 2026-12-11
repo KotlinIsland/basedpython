@@ -242,6 +242,48 @@ before
 a `range(...)` call remembers what it knew about each argument, so the object it
 makes can answer questions about the values it yields
 
+### a `range` of its values
+
+`range` is generic in the type of its elements, and a call is the `range` of the
+values it yields:
+
+```py
+from collections.abc import Iterable
+from ty_extensions import LiteralRange
+
+def first[T](xs: Iterable[T]) -> T: ...
+
+reveal_type(range(10))         # range[LiteralRange[0, 10]]
+reveal_type(first(range(10)))  # LiteralRange[0, 10]
+reveal_type(range(10)[3])      # LiteralRange[0, 10]
+
+digits: Iterable[LiteralRange[0, 10]] = range(10)  # ok
+```
+
+`range` written as a type is `range[int]`, every range, and a type argument
+narrows it to the ranges whose values it holds:
+
+```py
+from ty_extensions import LiteralRange
+
+def f(digits: range[LiteralRange[0, 10]]): ...
+
+f(range(10))  # ok
+f(range(11))  # error: invalid-argument-type
+```
+
+only a call of `range` itself is given its values. a range built through
+anything else that evaluates to the class, such as `type(r)(10)`, is a
+`range[int]`
+
+`range` cannot be subscripted at runtime. in a `.by` file, `range[...]` is
+written so that it evaluates, and `x is range`, `x is range[int]` and
+`x cast! range` are checked with `isinstance`, since every range is a
+`range[int]`. `x is range[LiteralRange[0, 3]]` cannot be checked at runtime and
+is reported. in a `.py` file, a `range[...]` that python evaluates raises
+`TypeError`, and the checker does not report it, so write it in a quoted
+annotation or under `from __future__ import annotations`
+
 ### iterating
 
 iterating gives the range of values the object can yield:
@@ -357,8 +399,6 @@ iterates as `int`. so is a call with a starred or keyword argument
 two range objects that meet, as in `r = range(3) if c else range(10)`, join into
 one that allows the arguments of both. it iterates as `LiteralRange[0, 10]`, `2 in r` is
 `Literal[True]`, `5 in r` is `bool`, and `len(r)` is `LiteralRange[3, 11]`
-
-a range object is still displayed as `range`
 
 ## narrowing
 

@@ -7,6 +7,8 @@
 //!   `frozendict` and `frozenset` by `Hashable`
 //! - [`BorrowingBuiltins`] marks the parameters of the builtins that cannot
 //!   retain their argument as `local`
+//! - [`GenericRange`] makes `range` generic in the type of its elements, so a
+//!   `range(...)` call's elements can be the range type of its values
 //!
 //! each patch is scoped to a single named symbol and is idempotent
 
@@ -455,6 +457,126 @@ impl Patch for ObjectFormatSpec {
     }
 }
 
+// ---------------------------------------------------------------------------
+
+/// `range` as a sequence of `Element`, an `int` type: `range[int]` is every
+/// range, as before, and the checker gives a `range(...)` call the elements its
+/// arguments allow, so `range(3)` is a `range[LiteralRange[0, 3]]`, and passing
+/// it where an `Iterable[LiteralRange[0, 3]]` is expected is accepted
+///
+/// only what a range hands out takes `Element`: `count` and `index` accept any
+/// `int`, as they do at runtime
+///
+/// the class stays unsubscriptable at runtime, which `range[int]` evaluated
+/// there shows by raising. the spelled-out `Sequence[Element]` base would claim
+/// otherwise, since a real base brings its `__class_getitem__` with it, but
+/// `range` is a `Sequence` only by registration. so the stub declares
+/// `__class_getitem__` as `Never`: the class has none, and reading it raises
+/// `AttributeError`, so no read of it gives a value
+///
+/// a range built through a specialized class, `range[LiteralRange[0, 3]](10)`
+/// or `type(range(3))(10)`, has the elements its arguments give, which the
+/// class does not know, so `__new__` returns `range[int]` rather than `Self`.
+/// a call of `range` itself is given its elements by the checker
+pub struct GenericRange;
+
+/// the declaration written at the top of `range`'s body, under its docstring
+const RANGE_CLASS_GETITEM: &str = "\
+# `range` is a `Sequence` by registration rather than by inheritance, so it
+# has no `__class_getitem__`: reading it raises, and so does `range[int]`
+__class_getitem__: ClassVar[Never]
+";
+
+/// the members whose return annotation names an element, and what each
+/// annotation becomes. `__new__` makes a range of any `int`s
+const RANGE_ELEMENT_RETURNS: [(&str, &str, &str); 5] = [
+    ("__new__", "Self", "range[int]"),
+    ("__iter__", "Iterator[int]", "Iterator[Element]"),
+    ("__reversed__", "Iterator[int]", "Iterator[Element]"),
+    ("__getitem__", "int", "Element"),
+    ("__getitem__", "range", "range[Element]"),
+];
+
+impl Patch for GenericRange {
+    fn name(&self) -> &'static str {
+        "generic-range"
+    }
+    fn target_symbols(&self) -> &'static [&'static str] {
+        &["builtins.range"]
+    }
+    fn rewrite(&self, module_path: &Path, parsed: &Parsed<ModModule>, source: &str) -> Vec<Edit> {
+        if !in_builtins(module_path) {
+            return Vec::new();
+        }
+        let mut edits = Vec::new();
+        walk_classes(&parsed.syntax().body, &mut |class| {
+            // a class that already has type parameters was patched before
+            if class.name.as_str() != "range" || class.type_params.is_some() {
+                return;
+            }
+            let Some(Expr::Subscript(base)) = class
+                .arguments
+                .as_deref()
+                .and_then(|arguments| arguments.args.first())
+            else {
+                return;
+            };
+            if subscript_head(&base.value) != Some("Sequence")
+                || &source[base.slice.range()] != "int"
+            {
+                return;
+            }
+            let name_end = class.name.range().end().to_usize();
+            edits.push(Edit {
+                start: name_end,
+                end: name_end,
+                replacement: "[out Element: int = int]".to_string(),
+            });
+            edits.push(Edit {
+                start: base.slice.range().start().to_usize(),
+                end: base.slice.range().end().to_usize(),
+                replacement: "Element".to_string(),
+            });
+            let first_declaration = class.body.iter().find(
+                |member| !matches!(member, Stmt::Expr(expr) if expr.value.is_string_literal_expr()),
+            );
+            if let Some(first) = first_declaration {
+                let (line, indent) = line_start(source, first.range().start().to_usize());
+                let mut declaration = String::new();
+                for written in RANGE_CLASS_GETITEM.lines() {
+                    let _ = writeln!(declaration, "{indent}{written}");
+                }
+                declaration.push('\n');
+                edits.push(Edit {
+                    start: line,
+                    end: line,
+                    replacement: declaration,
+                });
+            }
+            for member in &class.body {
+                let Stmt::FunctionDef(function) = member else {
+                    continue;
+                };
+                let Some(returns) = function.returns.as_deref() else {
+                    continue;
+                };
+                let written = &source[returns.range()];
+                if let Some((_, _, element)) = RANGE_ELEMENT_RETURNS
+                    .iter()
+                    .find(|(name, from, _)| function.name.as_str() == *name && written == *from)
+                {
+                    edits.push(Edit {
+                        start: returns.range().start().to_usize(),
+                        end: returns.range().end().to_usize(),
+                        replacement: (*element).to_string(),
+                    });
+                }
+            }
+        });
+        edits
+    }
+}
+
 /// the offset the line containing `at` starts at, and the indentation it opens
 /// with
 fn line_start(source: &str, at: usize) -> (usize, &str) {
@@ -514,6 +636,39 @@ def sum[T](iterable: Iterable[T], /) -> T: ...
         let parsed = parse_unchecked_source(src, PySourceType::BasedPythonStub);
         let edits = BorrowingBuiltins.rewrite(Path::new("typing.byi"), &parsed, src);
         assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn range_becomes_generic_in_its_elements() {
+        let src = "\
+final class range(Sequence[int]):
+    \"\"\"docstring\"\"\"
+
+    def __new__(cls, stop: SupportsIndex, /) -> Self: ...
+    def count(self, value: int, /) -> int: ...
+    def __iter__(self) -> Iterator[int]: ...
+    def __getitem__(self, key: SupportsIndex, /) -> int: ...
+    def __getitem__(self, key: slice[SupportsIndex?], /) -> range: ...
+    def __reversed__(self) -> Iterator[int]: ...
+";
+        let expected = "\
+final class range[out Element: int = int](Sequence[Element]):
+    \"\"\"docstring\"\"\"
+
+    # `range` is a `Sequence` by registration rather than by inheritance, so it
+    # has no `__class_getitem__`: reading it raises, and so does `range[int]`
+    __class_getitem__: ClassVar[Never]
+
+    def __new__(cls, stop: SupportsIndex, /) -> range[int]: ...
+    def count(self, value: int, /) -> int: ...
+    def __iter__(self) -> Iterator[Element]: ...
+    def __getitem__(self, key: SupportsIndex, /) -> Element: ...
+    def __getitem__(self, key: slice[SupportsIndex?], /) -> range[Element]: ...
+    def __reversed__(self) -> Iterator[Element]: ...
+";
+        assert_eq!(run(&GenericRange, src), expected);
+        // idempotent
+        assert_eq!(run(&GenericRange, expected), expected);
     }
 
     #[test]

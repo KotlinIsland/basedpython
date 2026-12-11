@@ -280,6 +280,7 @@ impl TypeAwarePass for CheckedCastPass<'_> {
         &[
             super::ast_driver::Lowering::AnonNamedTuple,
             super::ast_driver::Lowering::Callable,
+            super::ast_driver::Lowering::ClassSubscript,
             super::ast_driver::Lowering::DynamicKeyword,
             super::ast_driver::Lowering::FloatConst,
             super::ast_driver::Lowering::JustFloat,
