@@ -2843,6 +2843,40 @@ class ShopConfig(AppConfig):
         );
     }
 
+    #[test]
+    fn a_url_tag_is_told_a_route_is_missing_where_reverse_is() {
+        let template = "
+            <CURSOR>{% url 'admin:index' %}{% url 'admin:auth_user_changelist' %}
+            {% url 'nope' %}{% url 'nope:index' %}
+            ";
+        let test = routed(URLS, "", &[("blog/templates/blog/page.html", template)]);
+        assert_eq!(
+            test.diagnostics(),
+            [
+                "unresolved-route Error: no route named `nope` [nope]",
+                "unresolved-route Error: no route named `nope:index` [nope:index]",
+            ]
+        );
+
+        // a site put in the place of django's may name itself `nope`
+        let test = routed(
+            URLS,
+            "",
+            &[
+                (
+                    "project/sites.py",
+                    "
+                    from django.contrib import admin
+
+                    admin.site = admin.AdminSite(name='nope')
+                    ",
+                ),
+                ("blog/templates/blog/page.html", template),
+            ],
+        );
+        assert_eq!(test.diagnostics(), Vec::<String>::new());
+    }
+
     // ---- the url configuration a middleware gives a request --------------------
 
     /// packages beside django: middleware that give a request a url

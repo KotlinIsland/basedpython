@@ -47,7 +47,7 @@ use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
 use super::project::{self, Parameter, RegistrationKind, UrlName};
 use super::resolve;
 use super::uses::URL_TAG;
-use super::{ancestors, builtins, templates};
+use super::{ancestors, builtins, templates, url_tree};
 use ty_python_semantic::ProgramEnvironment;
 
 /// the tag that names a static file
@@ -581,7 +581,15 @@ impl Checker<'_> {
                 .collect();
 
             if candidates.is_empty() {
-                unresolved.push((name.to_compact_string(), range));
+                // a name is missing only where `reverse()` would be told it is: the
+                // routes walked here leave out a namespace whose routes are built as
+                // django runs, the admin's among them
+                if url_tree::url_roots(self.db, self.db.project())
+                    .and_then(|roots| url_tree::routes_named(roots, name))
+                    .is_some_and(|routes| routes.is_empty())
+                {
+                    unresolved.push((name.to_compact_string(), range));
+                }
                 continue;
             }
 
