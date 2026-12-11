@@ -4161,6 +4161,115 @@ import pytest
 def test_p(x: int) -> None: ...  # ok
 ```
 
+## A hook that calls the test in pytest's place may pass it anything
+
+A `pytest_pyfunc_call` hook of a `conftest.py` or a plugin that is not a wrapper calls the test in
+place of pytest's own, with whatever arguments it gives it, so what each parameter of the test is
+passed cannot be verified. The fixtures are still set up as pytest sets them up. A wrapper runs
+around pytest's own call, which passes the test what pytest set up:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from pluggy import HookimplMarker
+from _pytest.fixtures import fixture as fixture
+
+hookimpl: HookimplMarker
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+from typing import Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+class HookimplMarker:
+    @overload
+    def __call__(self, function: F, *, wrapper: bool = False, hookwrapper: bool = False) -> F: ...
+    @overload
+    def __call__(self, function: None = None, *, wrapper: bool = False, hookwrapper: bool = False) -> Callable[[F], F]: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+
+@pytest.fixture
+def client(db: int) -> int:  # ok
+    return db
+```
+
+`calls/conftest.py`:
+
+```py
+def pytest_pyfunc_call(pyfuncitem):
+    pyfuncitem.obj(db="from the hook", client="from the hook")
+    return True
+```
+
+`calls/test_calls.py`:
+
+```py
+# error: [unverifiable-fixture-type] "`test_db` is collected under `calls/test_calls.py`, where a `pytest_pyfunc_call` hook of `calls/conftest.py` calls the test in pytest's place, and may pass `db` any value, so `db` cannot be verified against `int`, the type its body was typed with"
+# error: [unverifiable-fixture-type] "where a `pytest_pyfunc_call` hook of `calls/conftest.py` calls the test in pytest's place, and may pass `client` any value"
+def test_db(db: int, client: int) -> None: ...
+```
+
+`wraps/conftest.py`:
+
+```py
+import pytest
+
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem):
+    return (yield)
+```
+
+`wraps/test_wraps.py`:
+
+```py
+def test_db(db: int) -> None: ...  # ok
+```
+
 ## A binding of a dynamic value is passed beside the fixtures behind it
 
 A binding whose value has a dynamic type, as one `json.loads` or `pytest.importorskip` gives, may

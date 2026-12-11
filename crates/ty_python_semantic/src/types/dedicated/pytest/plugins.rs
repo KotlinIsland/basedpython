@@ -142,6 +142,8 @@ pub(super) struct SessionPlugins<'db> {
     asyncio_cases: AsyncioCases,
     /// whether a plugin other than pytest's own implements `pytest_asyncio_loop_factories`
     loop_factories: bool,
+    /// who calls the session's tests: see [`SessionPlugins::calls_tests`]
+    test_caller: TestCaller,
     asyncio_stops: AsyncioStops,
     /// the options of the configuration that decide the ids of a parametrized test's cases,
     /// `None` when the configuration cannot be read
@@ -203,6 +205,16 @@ pub(super) struct ItemHooks {
     pub(super) asyncio: AsyncioItems,
     /// a plugin other than pytest's own, anyio's and pytest-asyncio's implements the hook
     pub(super) other: bool,
+}
+
+/// who calls a session's tests through `pytest_pyfunc_call`
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, get_size2::GetSize)]
+enum TestCaller {
+    /// pytest's own implementation, or one that passes the test the arguments pytest set up
+    #[default]
+    Pytest,
+    /// a plugin's implementation that is not a wrapper, which may pass the test anything
+    Plugin,
 }
 
 /// which tests pytest-asyncio's `pytest_pycollect_makeitem` hook wrapper may replace the items of
@@ -405,6 +417,15 @@ impl<'db> SessionPlugins<'db> {
     /// which pytest-asyncio parametrizes a test. a `conftest.py` may too
     pub(super) fn has_loop_factories(&self) -> bool {
         self.loop_factories
+    }
+
+    /// whether a plugin other than pytest's own, anyio's and pytest-asyncio's implements
+    /// `pytest_pyfunc_call` other than as a wrapper (see [`implements_non_wrapper_hook`]): such an
+    /// implementation calls the test in pytest's place, with whatever arguments it gives it.
+    /// anyio's and pytest-asyncio's pass the test the arguments pytest set up. a `conftest.py` may
+    /// too
+    pub(super) fn calls_tests(&self) -> bool {
+        self.test_caller == TestCaller::Plugin
     }
 
     /// whether pytest-asyncio's `pytest_configure` may abort the session, which then collects
@@ -1396,6 +1417,24 @@ impl<'db> Session<'db> {
         })
     }
 
+    /// see [`SessionPlugins::calls_tests`]
+    fn test_caller(&self) -> TestCaller {
+        let anyio = self.known_module_file(KnownModule::AnyioPytestPlugin);
+        let asyncio = self.known_module_file(KnownModule::PytestAsyncioPlugin);
+        let plugin_calls = self.registrations.iter().any(|registration| {
+            registration.registered
+                && registration.provenance != Provenance::Core
+                && Some(registration.scope) != anyio.map(PluginScope::Module)
+                && Some(registration.scope) != asyncio.map(PluginScope::Module)
+                && implements_non_wrapper_hook(self.db, registration.scope, PYFUNC_CALL_HOOK)
+        });
+        if plugin_calls {
+            TestCaller::Plugin
+        } else {
+            TestCaller::Pytest
+        }
+    }
+
     fn finish(self, asyncio_mode: AsyncioMode) -> SessionPlugins<'db> {
         let awaited_fixtures = self.awaited_fixtures(asyncio_mode);
         let item_hooks = self.item_hooks(asyncio_mode);
@@ -1404,6 +1443,7 @@ impl<'db> Session<'db> {
             None => (true, AsyncioCases::None),
         };
         let loop_factories = self.loop_factories();
+        let test_caller = self.test_caller();
         // the groups go latest first, while the plugins within one keep the index's order
         let groups: Vec<PluginGroup<'db>> = self
             .registrations
@@ -1452,6 +1492,7 @@ impl<'db> Session<'db> {
             case_hooks,
             asyncio_cases,
             loop_factories,
+            test_caller,
             asyncio_stops: AsyncioStops::default(),
             ids: Some(IdOptions::default()),
             before_pytest_9: false,
@@ -1582,6 +1623,9 @@ fn installed_loop_factory_release<'db>(
 /// the hook through which a plugin may make a test's item, or mark its function first
 pub(super) const ITEM_HOOK: &str = "pytest_pycollect_makeitem";
 
+/// the hook that calls a test, which pytest's own implementation does with the arguments it set up
+pub(super) const PYFUNC_CALL_HOOK: &str = "pytest_pyfunc_call";
+
 /// whether the plugin `scope` may implement the hook `name`: it binds that name, other than through
 /// an import that fails, or a module binds a function a `hookimpl(specname=...)` decorator
 /// registers under it
@@ -1602,6 +1646,101 @@ pub(super) fn implements_hook<'db>(db: &'db dyn Db, scope: PluginScope<'db>, nam
                 .is_some_and(|(base, _)| binds_hook(db, base.body_scope(db), name)),
         }),
     }
+}
+
+/// whether the plugin `scope` may implement the hook `name` other than as a wrapper (see
+/// [`is_hook_wrapper`]): it binds that name to something other than a hook wrapper, or a module
+/// binds a function a `hookimpl(specname=...)` decorator registers under it that is not one
+///
+/// a wrapper runs around the other implementations, and only changes what they are handed by
+/// writing pytest's state, such as an item's `funcargs`. one that is not a wrapper, of a hook that
+/// takes the first result, runs in place of those after it, such as pytest's own
+pub(super) fn implements_non_wrapper_hook<'db>(
+    db: &'db dyn Db,
+    scope: PluginScope<'db>,
+    name: &str,
+) -> bool {
+    match scope {
+        PluginScope::Module(file) => {
+            binds_non_wrapper_hook(db, global_scope(db, file), name)
+                || specnamed_hooks(db, file)
+                    .implementing(name)
+                    .any(|definition| !is_hook_wrapper(db, definition))
+        }
+        // pytest finds the hook on the class as `getattr` does, through the first class of its
+        // hierarchy that binds the name
+        PluginScope::Class(class) => {
+            for base in class.iter_mro(db) {
+                let base = match base {
+                    ClassBase::Dynamic(_) => return true,
+                    base => base
+                        .into_class()
+                        .and_then(|base| base.static_class_literal_and_specialization(db)),
+                };
+                if let Some((base, _)) = base
+                    && binds_hook(db, base.body_scope(db), name)
+                {
+                    return binds_non_wrapper_hook(db, base.body_scope(db), name);
+                }
+            }
+            false
+        }
+    }
+}
+
+/// whether `scope` binds the hook `name` to something other than a hook wrapper: a binding that is
+/// not a function is not known to be one. an import that fails binds nothing (see
+/// [`is_unresolved_import`])
+fn binds_non_wrapper_hook<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
+    let table = place_table(db, scope);
+    let Some(symbol) = table
+        .symbol_id(name)
+        .filter(|symbol| table.symbol(*symbol).is_bound())
+    else {
+        return false;
+    };
+    let resolution = DefinitionResolution::from_bindings(
+        db,
+        use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
+    );
+    let definitions = resolution.definitions();
+    definitions.is_empty()
+        || definitions.iter().any(|definition| {
+            !is_unresolved_import(db, *definition) && !is_hook_wrapper(db, *definition)
+        })
+}
+
+/// whether `definition` is a function a `hookimpl(wrapper=True)` or `hookimpl(hookwrapper=True)`
+/// decorator marks as a hook wrapper, which pluggy runs around the other implementations of the
+/// hook. a value of the option that is not the literal `True` is not read
+fn is_hook_wrapper<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return false;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let env = ProgramEnvironment::from_file(definition.program_file(db));
+    function
+        .node(&module)
+        .decorator_list
+        .iter()
+        .any(|decorator| {
+            let ast::Expr::Call(call) = &decorator.expression else {
+                return false;
+            };
+            ["wrapper", "hookwrapper"].into_iter().any(|option| {
+                call.arguments.find_keyword(option).is_some_and(|keyword| {
+                    matches!(
+                        keyword.value,
+                        ast::Expr::BooleanLiteral(ast::ExprBooleanLiteral { value: true, .. })
+                    )
+                })
+            }) && is_hookimpl_marker(
+                db,
+                &env,
+                definition,
+                super::decorator_expression_type(db, definition, &call.func),
+            )
+        })
 }
 
 /// whether `scope` binds the hook `name`: an import that fails binds nothing (see

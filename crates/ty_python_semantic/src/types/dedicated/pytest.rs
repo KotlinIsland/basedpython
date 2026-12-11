@@ -361,6 +361,9 @@ pub(in crate::types) enum Unread<'db> {
     /// a `pytest_pycollect_makeitem` hook of a `conftest.py`, or of a plugin where `None`, which
     /// may make the item in pytest's place
     ItemHook(Option<ProgramFile<'db>>),
+    /// a `pytest_pyfunc_call` hook of a `conftest.py`, or of a plugin where `None`, that is not a
+    /// wrapper, which calls the test in pytest's place with whatever arguments it gives it
+    CallHook(Option<ProgramFile<'db>>),
     /// the signature of the test, which is not read
     Signature(Definition<'db>),
     /// the lookup does not settle what pytest gives: which fixture it gives depends on what was

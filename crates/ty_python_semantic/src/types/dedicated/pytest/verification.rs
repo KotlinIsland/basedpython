@@ -44,6 +44,11 @@
 //! fixtures may be set up in another order, so a fixture's request may also take what any level
 //! of the name gives it that it may be asked for under (see [`levels_reaching`])
 //!
+//! pytest's own `pytest_pyfunc_call` calls the test with the values it set up. an implementation
+//! of a `conftest.py` or a plugin that is not a wrapper calls it in pytest's place, with whatever
+//! arguments it gives it, so the test's own value sites are undetermined there, while the fixtures
+//! are still set up as pytest sets them up
+//!
 //! nothing here is reached from the inference of a body, which reads only the home
 
 use ruff_python_ast::name::Name;
@@ -60,7 +65,10 @@ use super::closure::{
 };
 use super::fixtures::{FixtureScope, autouse_fixtures, fixture_declaration};
 use super::nodes::{CollectionNode, DirectNames, collecting_nodes, fixture_items};
-use super::plugins::{ITEM_HOOK, PluginScope, SessionPlugins, implements_hook, session_plugins};
+use super::plugins::{
+    ITEM_HOOK, PYFUNC_CALL_HOOK, PluginScope, SessionPlugins, implements_hook,
+    implements_non_wrapper_hook, session_plugins,
+};
 use super::values::{DirectValues, PassedValue, item_direct_values};
 use super::{
     FixtureLookup, FixtureSource, ReplayedLookup, Requester, Unread, collected_role,
@@ -387,6 +395,20 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     if sessions.iter().any(|session| session.item_hooks().other) {
         return ItemTree::given_up(Unread::ItemHook(None));
     }
+    // a hook that calls the test in pytest's place may pass it anything, while the fixtures are
+    // set up as pytest sets them up
+    let calls_test = conftests
+        .iter()
+        .find(|conftest| {
+            implements_non_wrapper_hook(db, PluginScope::Module(**conftest), PYFUNC_CALL_HOOK)
+        })
+        .map(|conftest| Unread::CallHook(Some(*conftest)))
+        .or_else(|| {
+            sessions
+                .iter()
+                .any(SessionPlugins::calls_tests)
+                .then_some(Unread::CallHook(None))
+        });
 
     let mut open = false;
     let mut initial: Vec<Name> = Vec::new();
@@ -462,7 +484,10 @@ fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     }
     // the test is passed what pytest requested for it, before any fixture was being set up
     for argument in arguments {
-        if let Some((_, patching)) = patched.iter().find(|(patched, _)| *patched == argument) {
+        if let Some(calls_test) = calls_test {
+            test_values.push((argument.clone(), SiteValue::Undetermined(calls_test)));
+        } else if let Some((_, patching)) = patched.iter().find(|(patched, _)| *patched == argument)
+        {
             test_values.push((
                 argument.clone(),
                 SiteValue::Undetermined(Unread::ClassPatch(*patching)),

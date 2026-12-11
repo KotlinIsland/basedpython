@@ -1032,6 +1032,21 @@ fn describe_unread<'db>(
                 .to_string(),
             None,
         ),
+        Unread::CallHook(Some(conftest)) => (
+            format!(
+                "a `pytest_pyfunc_call` hook of `{}` calls the test in pytest's place, and may \
+                 pass `{name}` any value",
+                relative_path(db, conftest)
+            ),
+            None,
+        ),
+        Unread::CallHook(None) => (
+            format!(
+                "a `pytest_pyfunc_call` hook of a plugin calls the test in pytest's place, and \
+                 may pass `{name}` any value"
+            ),
+            None,
+        ),
         Unread::Signature(function) => {
             ("the test's signature is not read".to_string(), at(function))
         }
