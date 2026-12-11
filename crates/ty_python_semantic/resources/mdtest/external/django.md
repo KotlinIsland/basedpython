@@ -7437,6 +7437,21 @@ reveal_type(Author.objects.values_list("name", named=True))  # revealed: QuerySe
 reveal_type(Author.objects.values_list())  # revealed: QuerySet[Author, Any]
 ```
 
+`values_list()` raises a `TypeError` for `flat` given with `named`, and for `flat` given more than
+one field:
+
+```py
+Author.objects.values_list("name", flat=True, named=False)  # ok
+Author.objects.values_list("name", flat=True, named=True)  # error: [invalid-field-lookup]
+Author.objects.values_list("name", "age")  # ok
+Author.objects.values_list("name", "age", flat=True)  # error: [invalid-field-lookup]
+Author.objects.filter(age=1).values_list("name", "age", flat=True)  # error: [invalid-field-lookup]
+
+def fields(names: list[str], flat: bool):
+    Author.objects.values_list(*names, flat=True)  # ok
+    Author.objects.values_list("name", "age", flat=flat)  # ok
+```
+
 ## Settings the project's settings module names
 
 `django.conf.settings` answers every attribute through `__getattr__`, so the stubs can only say

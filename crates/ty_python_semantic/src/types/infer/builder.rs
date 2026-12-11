@@ -13519,6 +13519,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         );
         self.report_django_field_strings(&strings);
 
+        if method_name == "values_list" {
+            self.check_django_values_list_arguments(call_expression);
+        }
+
         // the keywords the call names fields by, its own and those of the `Q`s it is given
         for field_keyword in django::queryset_call_keywords(
             db,
@@ -13649,6 +13653,38 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
             }
+        }
+    }
+
+    /// `QuerySet.values_list` raises a `TypeError` for a truthy `flat` given with a truthy
+    /// `named`, and for a truthy `flat` given more than one field
+    fn check_django_values_list_arguments(&self, call: &ast::ExprCall) {
+        let env = self.program_environment();
+        let db = self.db();
+        let truthy = |name: &str| {
+            call.arguments.find_keyword(name).filter(|keyword| {
+                self.expression_type(&keyword.value)
+                    .bool(db, env)
+                    .is_always_true()
+            })
+        };
+        let Some(flat) = truthy("flat") else {
+            return;
+        };
+        let message = if truthy("named").is_some() {
+            "`flat` and `named` can't be used together in `values_list`"
+        } else if call.arguments.args.len() > 1
+            && !call.arguments.args.iter().any(ast::Expr::is_starred_expr)
+        {
+            "`flat` is not valid when `values_list` is given more than one field"
+        } else {
+            return;
+        };
+        if let Some(builder) = self
+            .context
+            .report_lint(&INVALID_FIELD_LOOKUP, flat.range())
+        {
+            builder.into_diagnostic(message);
         }
     }
 
