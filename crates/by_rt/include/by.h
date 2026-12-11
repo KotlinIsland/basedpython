@@ -6835,9 +6835,10 @@ static PyObject *By_TwinFor(PyObject *value, const By_Twins *twins) {
  * the sixteen methods and an empty registry — it lost everything the body gave it.
  *
  * where a container can be written it is settled in place, so every holder of it sees the
- * same move; where it cannot — a tuple — a settled copy is built, of the same class, and
- * remembered, so every holder that is settled takes the one copy. a caller that wants only
- * the moves throws the answer away, which is what `By_SettleTwins` is for.
+ * same move; where it cannot — a tuple, or a frozenset whose members' hashes changed — a
+ * settled copy is built, of the same class, and remembered, so every holder that is settled
+ * takes the one copy. a caller that wants only the moves throws the answer away, which is
+ * what `By_SettleTwins` is for.
  *
  * a container keeps settling its remaining members after one of them has been refused.
  * that matters for exactly that caller: a dict with one unreachable value still has every
@@ -6996,6 +6997,32 @@ static Py_ssize_t By_SetSlotOf(PySetObject *table, PyObject *member) {
     return -1;
 }
 
+/* whether an instance of `type`, a subclass of `base` — `tuple` or `frozenset` — holds nothing
+ * but what `base` holds and, where it keeps one, its instance dict, so that reading those reads
+ * everything it holds
+ *
+ * that is every subclass written in python that declares no `__slots__`: a tuple's may not
+ * declare a nonempty one, and neither keeps a weak reference list of its own — a tuple has
+ * none, and a frozenset's is its base's. one written in C may keep fields of its own past
+ * the items, as `os.stat_result` keeps the ones it does not index, and its sizes do not add
+ * up. below 3.12 the dict pointer is laid out past the base's own fields; from 3.12 it is
+ * kept ahead of the object, where the size does not count it */
+static int By_StateIsBaseAndDict(PyTypeObject *type, PyTypeObject *base) {
+    Py_ssize_t accounted = base->tp_basicsize;
+    if (!PyType_IsSubtype(type, base) || type->tp_itemsize != base->tp_itemsize
+        || type->tp_weaklistoffset != base->tp_weaklistoffset) {
+        return 0;
+    }
+#ifdef Py_TPFLAGS_MANAGED_DICT
+    if (type->tp_dictoffset != 0 && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
+        accounted += (Py_ssize_t)sizeof(PyObject *);
+    }
+#else
+    if (type->tp_dictoffset != 0) accounted += (Py_ssize_t)sizeof(PyObject *);
+#endif
+    return accounted == type->tp_basicsize;
+}
+
 /* settle every member of a set, and hand back the set that holds them settled — the set
  * itself where it could be written in place, or NULL where a member is refused
  *
@@ -7008,10 +7035,12 @@ static Py_ssize_t By_SetSlotOf(PySetObject *table, PyObject *member) {
  * refusal, since one of the two would be lost.
  *
  * a `frozenset` is written in place too where every replacement keeps its member's hash,
- * which is all its own hash is made of; where one does not, a settled copy stands in its
- * place, as a tuple's does. a subclass is written only where every write it has is `set`'s
- * own (see `By_WritesAsBase`), and a `frozenset` subclass, which has its own say in what it
- * is made from, is refused where a member moves */
+ * which is all its own hash is made of; where one does not, what is handed back is a plain
+ * `frozenset` of the settled members, a copy, which stands in its place as a tuple's does (see
+ * `By_SettledCopyValue`). a subclass of `set` is written only where every write it has is
+ * `set`'s own (see `By_WritesAsBase`). a subclass of `frozenset` is written, or copied, only
+ * where its state is its members and its dict (see `By_StateIsBaseAndDict`), and its copy is
+ * made an instance of its class by `By_SettledOfSubclass`, the one caller that hands it one */
 static PyObject *By_SettledSet(PyObject *set, const By_Twins *twins, int depth) {
     PySetObject *table = (PySetObject *)set;
     PyObject *members = PyList_New(0);
@@ -7064,7 +7093,8 @@ static PyObject *By_SettledSet(PyObject *set, const By_Twins *twins, int depth) 
         answer = By_NewRef(set);
         goto done;
     }
-    if (frozen ? !PyFrozenSet_CheckExact(set) : !By_WritesAsBase(set, &PySet_Type)) {
+    if (frozen ? !By_StateIsBaseAndDict(Py_TYPE(set), &PyFrozenSet_Type)
+               : !By_WritesAsBase(set, &PySet_Type)) {
         goto refused;
     }
     /* each member being replaced is still where this read it, and no replacement is equal
@@ -7718,45 +7748,32 @@ static PyObject *By_SettledTuple(PyObject *value, const By_Twins *twins, int dep
     return moved != NULL ? moved : By_NewRef(value);
 }
 
-/* whether an instance of `type`, a subclass of `tuple`, holds nothing but its items and, where
- * it keeps one, its instance dict — so that reading those reads everything it holds
- *
- * that is every subclass written in python: one may not declare a nonempty `__slots__`, and
- * keeps no weak reference list. one written in C may keep fields of its own past the items,
- * as `os.stat_result` keeps the ones it does not index, and its sizes do not add up. below
- * 3.12 the dict pointer is laid out past the tuple's own fields; from 3.12 it is kept ahead
- * of the object, where the size does not count it */
-static int By_StateIsItemsAndDict(PyTypeObject *type) {
-    Py_ssize_t accounted = PyTuple_Type.tp_basicsize;
-    if (!PyType_IsSubtype(type, &PyTuple_Type) || type->tp_itemsize != PyTuple_Type.tp_itemsize
-        || type->tp_weaklistoffset != 0) {
-        return 0;
-    }
-#ifdef Py_TPFLAGS_MANAGED_DICT
-    if (type->tp_dictoffset != 0 && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
-        accounted += (Py_ssize_t)sizeof(PyObject *);
-    }
-#else
-    if (type->tp_dictoffset != 0) accounted += (Py_ssize_t)sizeof(PyObject *);
-#endif
-    return accounted == type->tp_basicsize;
+/* how many items a tuple or a frozenset holds, read off the object rather than through a
+ * `__len__` its class wrote */
+static Py_ssize_t By_ItemCount(PyObject *value) {
+    return PyTuple_Check(value) ? PyTuple_GET_SIZE(value) : PySet_GET_SIZE(value);
 }
 
-/* a tuple of a subclass, settled: the instance itself where nothing it holds had to be
- * replaced, an instance built again of the same class where something did, and NULL where
- * neither can be done
+/* a tuple or a frozenset of a subclass, settled: the instance itself where nothing it holds
+ * had to be replaced, an instance built again of the same class where something did, and NULL
+ * where neither can be done. `base` is `tuple` or `frozenset`, whichever it is an instance of
  *
- * its state is its items and its instance dict (see `By_StateIsItemsAndDict`). the dict can
- * be written, so it is settled in place as any dict is, and only an item that moved makes
- * a new instance. that one is made the way the class's own `__new__` ends up making it,
- * `tuple.__new__(cls, items)`, and handed what the old one's dict holds: running the class's
- * own `__new__` instead would be calling a constructor whose effects have happened once
- * already, and its arguments need not be the items — `namedtuple` takes them one by one.
+ * its state is its items and its instance dict (see `By_StateIsBaseAndDict`). the dict can be
+ * written, so it is settled in place as any dict is, and only an item that moved makes a new
+ * instance. that one is made the way the class's own `__new__` ends up making it,
+ * `tuple.__new__(cls, items)` or `frozenset.__new__(cls, items)`, and handed what the old
+ * one's dict holds: running the class's own `__new__` instead would be calling a constructor
+ * whose effects have happened once already, and its arguments need not be the items —
+ * `namedtuple` takes them one by one.
  *
  * an instance of one of this module's twins is moved onto the class that replaced it the
  * same way, item or no item, as an instance with fields is by `By_MovedInstance`. a class
- * that stands on a twin is refused, as it is anywhere */
-static PyObject *By_SettledTupleOfSubclass(PyObject *value, const By_Twins *twins, int depth) {
+ * that stands on a twin is refused, as it is anywhere. a class whose state is more than its
+ * items and its dict — one written in C, or declaring `__slots__` — cannot be made again from
+ * them, so one holding something that moved is refused, and one holding nothing that moved is
+ * the instance itself, as it is when nothing moves in any other container */
+static PyObject *By_SettledOfSubclass(PyObject *value, PyTypeObject *base, const By_Twins *twins,
+                                      int depth) {
     PyTypeObject *type = Py_TYPE(value), *target = type;
     PyObject *replacement = By_TwinFor((PyObject *)type, twins);
     PyObject *dict = NULL, *items = NULL, *made = NULL;
@@ -7766,33 +7783,37 @@ static PyObject *By_SettledTupleOfSubclass(PyObject *value, const By_Twins *twin
     } else if (!By_SettlesInPlace((PyObject *)type, twins, depth)) {
         return NULL;
     }
-    if (!By_StateIsItemsAndDict(type) || !By_StateIsItemsAndDict(target)) return NULL;
     if (type->tp_dictoffset != 0) {
         dict = PyObject_GenericGetDict(value, NULL);
         if (dict == NULL || !PyDict_CheckExact(dict)) goto refused;
         /* an entry that cannot be settled keeps what the body gave it, as a name a moved
-         * instance carries does (see `By_MovedInstance`), rather than costing the tuple. it
-         * is settled before anything decides whether the tuple can move, because the
+         * instance carries does (see `By_MovedInstance`), rather than costing the instance. it
+         * is settled before anything decides whether the instance can move, because the
          * instance is what stays where it is if it cannot */
         (void)By_SettleDictValues(dict, twins, depth);
-        if (target->tp_dictoffset == 0 && PyDict_GET_SIZE(dict) > 0) goto refused;
     }
-    items = By_SettledTuple(value, twins, depth);
+    items = base == &PyTuple_Type ? By_SettledTuple(value, twins, depth)
+                                  : By_SettledSet(value, twins, depth);
     if (items == NULL) goto refused;
+    if (items == value && target == type) {
+        Py_XDECREF(dict);
+        return items;
+    }
+    if (!By_StateIsBaseAndDict(type, base) || !By_StateIsBaseAndDict(target, base)) goto refused;
+    if (dict != NULL && target->tp_dictoffset == 0 && PyDict_GET_SIZE(dict) > 0) goto refused;
     if (items == value) {
-        if (target == type) {
-            Py_XDECREF(dict);
-            return items;
-        }
-        /* the items as a plain tuple, read straight off the instance: handed the instance
-         * itself, `tuple.__new__` would iterate it through any `__iter__` its class wrote */
+        /* the items as a plain tuple or frozenset, read straight off the instance: handed the
+         * instance itself, `tuple.__new__` would iterate it through any `__iter__` its class
+         * wrote. a frozenset copies another's table without iterating it */
         Py_DECREF(items);
-        items = PyTuple_GetSlice(value, 0, PyTuple_GET_SIZE(value));
+        items = base == &PyTuple_Type ? PyTuple_GetSlice(value, 0, PyTuple_GET_SIZE(value))
+                                      : PyFrozenSet_New(value);
         if (items == NULL) goto refused;
     }
-    made = PyObject_CallMethod((PyObject *)&PyTuple_Type, "__new__", "OO", (PyObject *)target,
-                               items);
-    if (made == NULL || Py_TYPE(made) != target) goto refused;
+    made = PyObject_CallMethod((PyObject *)base, "__new__", "OO", (PyObject *)target, items);
+    if (made == NULL || Py_TYPE(made) != target || By_ItemCount(made) != By_ItemCount(items)) {
+        goto refused;
+    }
     if (dict != NULL && PyDict_GET_SIZE(dict) > 0) {
         PyObject *into = PyObject_GenericGetDict(made, NULL);
         int failed = into == NULL || !PyDict_Check(into) || PyDict_Update(into, dict) < 0;
@@ -7810,34 +7831,50 @@ refused:
     return NULL;
 }
 
-/* a tuple met as a value, settled — and the copy remembered, so that every holder of the one
- * tuple ends up holding the one copy
+/* a tuple or a frozenset, settled, without remembering the copy — see `By_SettledCopyValue` */
+static PyObject *By_SettledUnwritable(PyObject *value, const By_Twins *twins, int depth) {
+    if (PyTuple_CheckExact(value)) return By_SettledTuple(value, twins, depth);
+    if (PyFrozenSet_CheckExact(value)) return By_SettledSet(value, twins, depth);
+    return By_SettledOfSubclass(value, PyTuple_Check(value) ? &PyTuple_Type : &PyFrozenSet_Type,
+                                twins, depth);
+}
+
+/* a tuple or a frozenset met as a value, settled — and the copy remembered, so that every
+ * holder of the one value ends up holding the one copy
  *
- * a tuple cannot be written, so one holding something that moved is replaced by a copy (see
- * `By_SettledTuple` and `By_SettledTupleOfSubclass`), and a copy made afresh at each holder
- * would leave them disagreeing: `KINDS = (A, B)` at module level and `kinds = KINDS` in a
- * class body are one object to python. so the copy is recorded the way a moved instance is,
- * and `By_RemapTwinAliases` rebinds a module-level name the way it does for one.
+ * neither can be written, so one holding something that moved is replaced by a copy (see
+ * `By_SettledTuple`, `By_SettledSet` and `By_SettledOfSubclass`), and a copy made afresh at
+ * each holder would leave them disagreeing: `KINDS = (A, B)` at module level and
+ * `kinds = KINDS` in a class body are one object to python. so the copy is recorded the way a
+ * moved instance is, and `By_RemapTwinAliases` rebinds a module-level name the way it does for
+ * one. a frozenset written in place, where every member kept its hash, is the one object it
+ * was and needs no record.
+ *
+ * settling the items can reach this same value again, through the field of an instance that
+ * holds it, and the copy made there is recorded first. that one is what every holder found
+ * along the way already holds, so it is the answer here too, and this one is dropped.
  *
  * one made with `rebuilds` set may hold a type expression made again, which nothing outside
  * a class's annotations may hold, so it is not recorded — the copy every other holder gets is
- * tried first, and a tuple only that one can settle is settled apart from them */
-static PyObject *By_SettledTupleValue(PyObject *value, const By_Twins *twins, int depth) {
-    PyObject *stands;
+ * tried first, and a value only that one can settle is settled apart from them */
+static PyObject *By_SettledCopyValue(PyObject *value, const By_Twins *twins, int depth) {
+    PyObject *stands, *already;
     if (twins->rebuilds) {
         By_Twins plain = *twins;
         plain.rebuilds = 0;
-        stands = By_SettledTupleValue(value, &plain, depth);
+        stands = By_SettledCopyValue(value, &plain, depth);
         if (stands != NULL) return stands;
-        return PyTuple_CheckExact(value) ? By_SettledTuple(value, twins, depth)
-                                         : By_SettledTupleOfSubclass(value, twins, depth);
+        return By_SettledUnwritable(value, twins, depth);
     }
-    stands = PyTuple_CheckExact(value) ? By_SettledTuple(value, twins, depth)
-                                       : By_SettledTupleOfSubclass(value, twins, depth);
-    if (stands != NULL && stands != value && twins->moved != NULL
-        && By_RememberMove(value, stands, twins->moved) < 0) {
-        Py_CLEAR(stands);
+    stands = By_SettledUnwritable(value, twins, depth);
+    if (stands == NULL || stands == value || twins->moved == NULL) return stands;
+    already = By_MovedFor(value, twins->moved);
+    if (already != NULL) {
+        Py_DECREF(stands);
+        already = PyTuple_GET_ITEM(already, 1);
+        return already == Py_None ? NULL : By_NewRef(already);
     }
+    if (By_RememberMove(value, stands, twins->moved) < 0) Py_CLEAR(stands);
     return stands;
 }
 
@@ -8141,9 +8178,9 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         PyObject *moved = By_MovedInstance(value, twins, depth);
         if (moved != NULL) return moved;
     }
-    /* a tuple already copied, which is answered at any depth for the same reason — see
-     * `By_SettledTupleValue` */
-    if (twins->moved != NULL && PyTuple_Check(value)) {
+    /* a tuple or a frozenset already copied, which is answered at any depth for the same
+     * reason — see `By_SettledCopyValue` */
+    if (twins->moved != NULL && (PyTuple_Check(value) || PyFrozenSet_Check(value))) {
         PyObject *copied = By_MovedFor(value, twins->moved);
         if (copied != NULL) {
             copied = PyTuple_GET_ITEM(copied, 1);
@@ -8219,7 +8256,7 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         Py_XDECREF(parts[1]);
         return rebuilt;
     }
-    if (PyTuple_Check(value)) return By_SettledTupleValue(value, twins, depth - 1);
+    if (PyTuple_Check(value)) return By_SettledCopyValue(value, twins, depth - 1);
     /* a code object holds nothing python chose but its constants, which the compiler only
      * ever makes atoms, tuples and other code of — but `code.replace` takes any tuple, so
      * they are read rather than assumed. it cannot be written, and the code a forward
@@ -8244,6 +8281,7 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         return By_SettleDictValues(value, twins, depth - 1) ? By_NewRef(value)
                                                                          : NULL;
     }
+    if (PyFrozenSet_Check(value)) return By_SettledCopyValue(value, twins, depth - 1);
     if (PyAnySet_Check(value)) return By_SettledSet(value, twins, depth - 1);
     if (PyFunction_Check(value)) {
         return By_SettleFunction(value, twins, depth - 1) ? By_NewRef(value)
@@ -9463,11 +9501,11 @@ static inline int By_CopyClassConstant(PyObject *body, PyTypeObject *type, const
  *
  * an instance one of the twins built is moved the same way, onto the instance that took
  * its place — `logging` binds `root` at module level to the very object it also writes
- * into `Logger.root`, and the two must go on being one object. a tuple holding one is
- * rebound to its copy, which is remembered as such a move is (see `By_SettledTupleValue`),
- * so `KINDS = (A, B)` and a class body's `kinds = KINDS` go on being one object too. any
- * other value that merely *reaches* a twin is not moved and need not be: a list holding one
- * is the same object the body kept, and it is settled in place instead */
+ * into `Logger.root`, and the two must go on being one object. a tuple or a frozenset
+ * holding one is rebound to its copy, which is remembered as such a move is (see
+ * `By_SettledCopyValue`), so `KINDS = (A, B)` and a class body's `kinds = KINDS` go on being
+ * one object too. any other value that merely *reaches* a twin is not moved and need not be:
+ * a list holding one is the same object the body kept, and it is settled in place instead */
 
 /* what should stand under a name still bound to `value`, borrowed, or NULL for a name that
  * is to be left alone
@@ -9475,7 +9513,7 @@ static inline int By_CopyClassConstant(PyObject *body, PyTypeObject *type, const
  * only a value that *is* something replaced is rebound. a copy made afresh where the
  * original stood would break every other holder's `is` against it — so the shapes answered
  * here are the ones with a replacement of their own, remembered for every holder: a twin
- * class, an instance already moved onto one, and a tuple already copied */
+ * class, an instance already moved onto one, and a tuple or a frozenset already copied */
 static PyObject *By_StandsFor(PyObject *value, const By_Twins *twins) {
     PyObject *held;
     PyObject *stands = By_TwinFor(value, twins);

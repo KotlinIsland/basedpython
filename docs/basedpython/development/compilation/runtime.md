@@ -771,10 +771,39 @@ TABLE[Pair(1, 2)]  # both: "a"
 a member of a set moves too. one whose replacement hashes as it did takes its own entry,
 so the set iterates in the order it did. where one hashes differently — an instance hashed
 on its identity — the set is built again from its members and iterates in whatever order
-that gives, as python's did in the order the members' addresses gave it. a `frozenset` is
-written in place where every member keeps its hash, and is otherwise settled as a copy, so a
-module-level name holding one goes on holding the original. a subclass of `dict` or `set`
-moves the same way where every write it has is its base's own.
+that gives, as python's did in the order the members' addresses gave it. a subclass of
+`dict` or `set` moves the same way where every write it has is its base's own.
+
+a `frozenset` is written in place where every member keeps its hash, which is all its own hash
+is made of, so every holder sees the move. where one does not — an instance hashed on its
+identity, a class — it cannot be written, and is settled as a copy the way a tuple is, below:
+the copy is remembered, so a module-level name holding the frozenset is rebound to it and a
+class body that took the same one takes the same copy. membership is then asked of members
+hashed as they are now:
+
+```python
+class Ten:
+    pass
+
+
+ten = Ten()
+FS = frozenset({ten})
+
+
+class Konst:
+    f = FS
+
+
+Konst.f is FS  # both: True
+ten in FS  # both: True
+```
+
+a frozenset in a tuple, a tuple in a frozenset and a frozenset in a frozenset are each one copy,
+so they agree with each other and with the names holding them. a subclass written in python is
+settled as its own class, as a tuple subclass is below, with `frozenset.__new__(cls, members)`,
+and an instance of a frozenset subclass the module compiles is moved onto the compiled class.
+one declaring `__slots__` keeps state past its members and its dict, so one holding something
+that moved is left as the body made it.
 
 a tuple cannot be written at all, so one holding something that moved — an instance, a
 class, a function the module replaced — is settled as a copy. the copy is remembered the way
@@ -805,8 +834,8 @@ time or needing to know its arguments, so a `namedtuple`, whose `__new__` takes 
 by one, comes out a `namedtuple`. an instance of a tuple subclass the module compiles is moved
 onto the compiled class the same way, whether an item moved or not.
 
-what can still tell is anything holding the tuple that is not settled — an object of a class
-from outside the module, say. it goes on holding the original, items and all, so its `is`
+what can still tell is anything holding the tuple, or a frozenset that was copied, that is not
+settled — an object of a class from outside the module, say. it goes on holding the original, items and all, so its `is`
 against the module's name answers False where python's answers True, and so does an `id()`
 taken while the body ran:
 
@@ -818,8 +847,10 @@ NS.kinds is KINDS  # python: True; compiled: False
 
 a tuple subclass written in C may keep fields past its items — `time.struct_time` keeps the
 ones it does not index — so it cannot be made again from them, and one holding something
-that moved is left as the body made it. so is an instance of a compiled tuple subclass that
-holds a name of its own, since the compiled class keeps no instance dict to put it in:
+that moved is left as the body made it. one holding nothing that moved is the instance itself,
+so a tuple holding it beside a class of the module is still settled. an instance of a compiled
+tuple or frozenset subclass that holds a name of its own is left as the body made it too,
+since the compiled class keeps no instance dict to put it in:
 
 ```python
 STAMP = time.struct_time((Ten, 2, 3, 4, 5, 6, 7, 8, 9))
@@ -829,8 +860,8 @@ STAMP[0] is Ten  # python: True; compiled: False
 
 what is still left as the body left it is a key of a dict, or a member of a set, whose class
 writes one of its own — `OrderedDict` keeps its order in a list beside the table, and a
-write past that would leave the two disagreeing — and a member of a `frozenset` subclass.
-those still hold the interpreted class's instance:
+write past that would leave the two disagreeing. those still hold the interpreted class's
+instance:
 
 ```python
 ORDERED = OrderedDict({Pair(1, 2): "a"})

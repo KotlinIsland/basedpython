@@ -28884,6 +28884,257 @@ class Konst:
     );
 }
 
+/// a tuple subclass written in C that holds nothing the module replaced is the instance the
+/// body made, so a tuple holding it beside a class of the module still settles as a copy
+/// holding the compiled class, rather than being refused with it
+#[test]
+fn a_tuple_holding_a_c_tuple_subclass_that_holds_nothing_moved_settles() {
+    agree_python(
+        "tuplestructsequnmoved",
+        "\
+import time
+
+
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+STAMP = time.gmtime(0)
+HELD = (STAMP, Q)
+
+
+class Konst:
+    held = HELD
+    stamp = STAMP
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(m.HELD[1] is m.Q, m.Konst.__dict__['held'] is m.HELD, m.Konst.held[1] is m.Q)",
+            "(m.Konst.__dict__['stamp'] is m.STAMP, m.HELD[0] is m.STAMP, m.STAMP.tm_year)",
+        ],
+    );
+}
+
+/// a frozenset holding something the module replaced whose hash changes with it — an
+/// instance hashed on its identity, a class — cannot be written in place, so it is settled as
+/// a copy, and the copy is remembered as a tuple's is: the module-level name is rebound to it,
+/// a class body that took the same frozenset takes the same copy, and membership is answered
+/// for what the module's names now hold. a frozenset in a tuple, a tuple in a frozenset and a
+/// frozenset in a frozenset agree with each other and with the names that hold them
+#[test]
+fn a_frozenset_holding_what_the_module_replaced_is_one_copy_for_every_holder() {
+    agree_python(
+        "frozensetcopies",
+        "\
+class Ten:
+    def get(self) -> int:
+        return 10
+
+
+class Eleven:
+    def get(self) -> int:
+        return 11
+
+
+ten = Ten()
+INSTANCES = frozenset({ten})
+KINDS = frozenset({Ten, Eleven})
+IN_TUPLE = (KINDS, 1)
+PAIR = (Ten, 2)
+OF_TUPLES = frozenset({PAIR})
+OF_FROZENSETS = frozenset({frozenset({Ten})})
+KEYED = {KINDS: \"kinds\"}
+MUTABLE = {ten, Ten}
+
+
+class Konst:
+    instances = INSTANCES
+    kinds = KINDS
+    in_tuple = IN_TUPLE
+    pair = PAIR
+    of_tuples = OF_TUPLES
+    of_frozensets = OF_FROZENSETS
+    mutable = MUTABLE
+
+    def get(self) -> int:
+        return 1
+
+
+def has(x: object) -> bool:
+    return x in INSTANCES
+
+
+def is_kind(x: object) -> bool:
+    return type(x) in KINDS
+",
+        &[
+            "(m.Konst.__dict__['instances'] is m.INSTANCES, m.ten in m.INSTANCES, m.has(m.ten))",
+            "[isinstance(x, m.Ten) for x in m.INSTANCES]",
+            "(m.Konst.__dict__['kinds'] is m.KINDS, m.Ten in m.KINDS, m.Eleven in m.KINDS)",
+            "(m.is_kind(m.Ten()), m.is_kind(m.Eleven()), m.is_kind(1), isinstance(m.Ten(), tuple(m.KINDS)))",
+            "(m.IN_TUPLE[0] is m.KINDS, m.Konst.__dict__['in_tuple'] is m.IN_TUPLE)",
+            "(m.PAIR in m.OF_TUPLES, next(iter(m.OF_TUPLES)) is m.PAIR, (m.Ten, 2) in m.OF_TUPLES)",
+            "(m.Konst.__dict__['of_tuples'] is m.OF_TUPLES, m.Konst.__dict__['pair'] is m.PAIR)",
+            "(m.Konst.__dict__['of_frozensets'] is m.OF_FROZENSETS, frozenset({m.Ten}) in m.OF_FROZENSETS)",
+            "(next(iter(m.KEYED)) is m.KINDS, m.KEYED[frozenset({m.Ten, m.Eleven})])",
+            "(m.Konst.__dict__['mutable'] is m.MUTABLE, m.ten in m.MUTABLE, m.Ten in m.MUTABLE)",
+        ],
+    );
+}
+
+/// settling a frozenset or a tuple can reach it again, through the field of an instance it
+/// holds. the copy made there is the one that instance holds, so it is the copy every other
+/// holder takes too
+#[test]
+fn a_copy_reached_again_through_an_instance_it_holds_is_the_same_copy() {
+    agree_python(
+        "copycycles",
+        "\
+class Node:
+    def __init__(self) -> None:
+        self.ref: object = None
+
+    def get(self) -> int:
+        return 1
+
+
+a = Node()
+SET = frozenset({a})
+a.ref = SET
+b = Node()
+TUPLE = (b,)
+b.ref = TUPLE
+
+
+class Konst:
+    held_set = SET
+    held_tuple = TUPLE
+
+    def get(self) -> int:
+        return 2
+",
+        &[
+            "(m.a in m.SET, m.a.ref is m.SET, m.Konst.__dict__['held_set'] is m.SET)",
+            "(m.TUPLE[0] is m.b, m.b.ref is m.TUPLE, m.Konst.__dict__['held_tuple'] is m.TUPLE)",
+        ],
+    );
+}
+
+/// a frozenset of a subclass is settled as an instance of the same class, as a tuple of one
+/// is: its dict is settled in place, and a member that moved makes a new instance by
+/// `frozenset.__new__(cls, members)`, handed what the old one's dict held and read off the
+/// table rather than through the `__iter__` its class wrote. an instance of a frozenset
+/// subclass the module compiles is moved onto the compiled class, whether a member moved or
+/// not
+#[test]
+fn a_frozenset_subclass_holding_a_class_of_the_module_keeps_its_class() {
+    let Some(compiled) = agree_python_built(
+        "frozensetsubclasses",
+        "\
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+class Tags(frozenset):
+    def size(self) -> int:
+        return len(self)
+
+
+Tagged = type(\"Tagged\", (frozenset,), {\"__iter__\": lambda self: iter((\"not\", \"members\"))})
+
+plain = Tags({1, 2})
+held = Tags({Q})
+tagged = Tagged({Q, int})
+tagged.owner = Q
+quiet = Tagged({1})
+quiet.owner = Q
+
+
+class C:
+    plain = plain
+    held = held
+    tagged = tagged
+    quiet = quiet
+
+    def hi(self) -> int:
+        return 2
+
+
+def is_tags(x: object) -> bool:
+    return isinstance(x, Tags)
+",
+        &[
+            "(type(m.plain) is m.Tags, m.is_tags(m.plain), m.plain.size(), sorted(frozenset(m.plain)))",
+            "(type(m.held) is m.Tags, m.Q in m.held, m.C.__dict__['held'] is m.held)",
+            "(type(m.tagged).__name__, m.Q in m.tagged, frozenset.__contains__(m.tagged, int), list(m.tagged))",
+            "(m.tagged.owner is m.Q, sorted(vars(m.tagged)), m.C.__dict__['tagged'] is m.tagged)",
+            "(m.C.__dict__['quiet'] is m.quiet, m.quiet.owner is m.Q, type(m.quiet).__name__)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_frozensetsubclasses as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(type(vars(m.Tags)['size']).__name__)\n",
+        ),
+        "method_descriptor"
+    );
+}
+
+/// a frozenset subclass whose state is more than its members and its dict — one declaring
+/// `__slots__` — cannot be made again from them, so one holding a class of the module is left
+/// as the body made it, and a class body that took it keeps the very instance
+#[test]
+fn a_frozenset_subclass_with_slots_is_left_as_the_body_made_it() {
+    let Some(compiled) = agree_python_built(
+        "frozensetslots",
+        "\
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+Slotted = type(\"Slotted\", (frozenset,), {\"__slots__\": (\"note\",)})
+SLOT = Slotted({Q})
+SLOT.note = \"n\"
+
+
+class Konst:
+    slot = SLOT
+
+    def hi(self) -> int:
+        return 2
+",
+        &["(type(m.Konst.slot).__name__, m.Konst.__dict__['slot'] is m.SLOT, m.SLOT.note)"],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_frozensetslots as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(m.Q in m.SLOT, next(iter(m.SLOT)).__name__)\n",
+        ),
+        "False Q"
+    );
+}
+
 /// a module function read from its **own module-level name** and installed on a class
 ///
 /// the three tests above leave a captured function where it stands because moving it
