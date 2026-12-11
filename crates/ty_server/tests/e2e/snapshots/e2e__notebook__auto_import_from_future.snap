@@ -106,6 +106,40 @@ expression: completions
     ]
   },
   {
+    "label": "LiteralRange (import ty_extensions)",
+    "kind": 6,
+    "sortText": "[RANKING]",
+    "insertText": "LiteralRange",
+    "textEdit": {
+      "range": {
+        "start": {
+          "line": 1,
+          "character": 3
+        },
+        "end": {
+          "line": 1,
+          "character": 9
+        }
+      },
+      "newText": "LiteralRange"
+    },
+    "additionalTextEdits": [
+      {
+        "range": {
+          "start": {
+            "line": 1,
+            "character": 0
+          },
+          "end": {
+            "line": 1,
+            "character": 0
+          }
+        },
+        "newText": "from ty_extensions import LiteralRange\n"
+      }
+    ]
+  },
+  {
     "label": "LiteralString (import typing_extensions)",
     "kind": 6,
     "sortText": "[RANKING]",
