@@ -3022,6 +3022,16 @@
             }
           ]
         },
+        "sliced-queryset-change": {
+          "title": "detects a change to the query of a django queryset a slice was taken of",
+          "description": "## What it does\nChecks for a method that changes the query of a django queryset called once a slice with\na limit or an offset was taken of it.\n\n## Why is this bad?\ndjango raises `TypeError` for `filter()`, `exclude()` and `get()` given a lookup, and for\n`delete()`, `update()`, `order_by()`, `distinct()`, `extra()`, `earliest()`, `latest()`,\n`in_bulk()` and `last()`, on a sliced queryset.\n\n## Example\n\n```py\nBook.objects.all()[:5].filter(title=\"x\")  # error: cannot filter a query once a slice has been taken\n```\n\nFilter before taking the slice:\n\n```py\nBook.objects.filter(title=\"x\")[:5]\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "state-write-in-composition": {
           "title": "detects a basedpython-ui state write made while composing",
           "description": "## What it does\n\nChecks for a write to `basedpython_ui` state made while a composition is running: in a composable's\nbody or in a `once` content block written in it, an assignment to a `State`'s `.value` (plain or\naugmented), a call to `State.set` / `State.update`, or a mutating call, subscript store or delete\non a `StateList` / `StateDict`.\n\nWrites made from a handler block, a lambda, a nested `def` or an effect block are not in\ncomposition: those run later, in response to an event, and are the right place for them.\n\n## Why is this bad?\n\nComposition is a pure description of the ui for the current state. A write made while composing\ninvalidates the very scope being composed (or one already composed this frame), which would loop\nor show a frame that is half old and half new. The runtime raises `CompositionError` before\napplying such a write; this check reports it at the source.\n\n## Examples\n\n```by\nfrom basedpython_ui import composable, state, Button, Text\n\n@composable\ndef Counter():\n    let count = state(0)\n    count.value = 1           # error: written while `Counter` is composing\n    Text(f\"{count.value}\")\n    Button(\"+\"):\n        count.value += 1      # ok: a handler runs after composition\n```",

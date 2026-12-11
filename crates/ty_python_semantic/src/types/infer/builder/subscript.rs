@@ -522,6 +522,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let ty = loaded.unwrap_or_else(|recovery_ty| recovery_ty);
 
         self.check_django_negative_index(subscript, value_ty);
+        let ty = self.django_sliced_queryset(subscript, value_ty, ty);
 
         // `m[1]` goes through `Match.__getitem__`, whose stub can only say
         // `AnyStr | None`; the pattern says which of the two it is
@@ -531,6 +532,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let ty = self.basedpython_chain_result(subscript, ty, in_chain);
         loaded.map(|_| ty).map_err(|_| ty)
+    }
+
+    /// basedpython: a slice of a django queryset with a limit or an offset gives a sliced
+    /// queryset (see [`django::sliced_queryset`])
+    fn django_sliced_queryset(
+        &self,
+        subscript: &ast::ExprSubscript,
+        value_ty: Type<'db>,
+        ty: Type<'db>,
+    ) -> Type<'db> {
+        let ast::Expr::Slice(slice) = subscript.slice.as_ref() else {
+            return ty;
+        };
+        let bound =
+            |bound: Option<&ast::Expr>| bound.and_then(|bound| self.try_expression_type(bound));
+        let bounds = [
+            bound(slice.lower.as_deref()),
+            bound(slice.upper.as_deref()),
+            bound(slice.step.as_deref()),
+        ];
+        django::sliced_queryset(self.db(), self.program_environment(), value_ty, ty, bounds)
+            .unwrap_or(ty)
     }
 
     /// django's `QuerySet.__getitem__` raises `ValueError` for a negative index, or a slice with a

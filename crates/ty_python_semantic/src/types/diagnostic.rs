@@ -233,6 +233,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&MISSING_FRAMEWORK_STUBS);
     registry.register_lint(&INVALID_FIELD_LOOKUP);
     registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
+    registry.register_lint(&SLICED_QUERYSET_CHANGE);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
@@ -2001,6 +2002,35 @@ declare_lint! {
     pub(crate) static NEGATIVE_QUERYSET_INDEX = {
         summary: "detects a negative index or slice bound given to a django queryset",
         status: LintStatus::stable("0.0.1-alpha.40"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a method that changes the query of a django queryset called once a slice with
+    /// a limit or an offset was taken of it.
+    ///
+    /// ## Why is this bad?
+    /// django raises `TypeError` for `filter()`, `exclude()` and `get()` given a lookup, and for
+    /// `delete()`, `update()`, `order_by()`, `distinct()`, `extra()`, `earliest()`, `latest()`,
+    /// `in_bulk()` and `last()`, on a sliced queryset.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// Book.objects.all()[:5].filter(title="x")  # error: cannot filter a query once a slice has been taken
+    /// ```
+    ///
+    /// Filter before taking the slice:
+    ///
+    /// ```py
+    /// Book.objects.filter(title="x")[:5]
+    /// ```
+    pub(crate) static SLICED_QUERYSET_CHANGE = {
+        summary: "detects a change to the query of a django queryset a slice was taken of",
+        status: LintStatus::stable("0.0.6"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

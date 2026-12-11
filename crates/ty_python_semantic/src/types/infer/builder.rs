@@ -99,12 +99,12 @@ use crate::types::diagnostic::{
     NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST,
     NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION, POSSIBLY_MISSING_IMPLICIT_CALL,
     POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
-    TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS,
-    UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD,
-    UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
-    autofix_with_notimplementederror, display_required_elements,
-    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
-    report_attempted_instantiation_of_abstract_class,
+    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
+    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE,
+    UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME,
+    YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
+    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
+    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -13511,6 +13511,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         true
     }
 
+    /// basedpython: django raises `TypeError` for a change to the query of a sliced queryset
+    /// (see [`django::refused_on_sliced_queryset`])
+    fn check_django_sliced_queryset_call(
+        &self,
+        bound_method: crate::types::BoundMethodType<'db>,
+        call_expression: &ast::ExprCall,
+    ) {
+        let db = self.db();
+        if !django::refused_on_sliced_queryset(
+            db,
+            self.program_environment(),
+            bound_method,
+            &call_expression.arguments,
+        ) {
+            return;
+        }
+        let Some(function) = bound_method.function(db) else {
+            return;
+        };
+        if let Some(builder) = self
+            .context
+            .report_lint(&SLICED_QUERYSET_CHANGE, call_expression.func.as_ref())
+        {
+            builder.into_diagnostic(format_args!(
+                "django raises `TypeError` for `{}()` once a slice of the queryset has been taken",
+                function.name(db)
+            ));
+        }
+    }
+
     /// Validate a django `Manager`/`QuerySet` method call against the bound
     /// model's fields: lookup kwargs (`filter`, `get`, …), `create()` kwargs,
     /// and literal field-name arguments (`order_by`, `only`, …). No-op for any
@@ -14736,6 +14766,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                     Type::BoundMethod(bound_method) => {
                         self.check_django_queryset_call(bound_method, call_expression);
+                        self.check_django_sliced_queryset_call(bound_method, call_expression);
                         self.check_django_model_method_call(bound_method, call_expression);
                         self.check_regex_method_call(bound_method, overload, call_expression);
                     }

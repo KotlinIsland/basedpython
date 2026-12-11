@@ -297,6 +297,13 @@ class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co]):  # ruff
     there, as `annotate(Count("tags"))` and `annotate(**names)` do.
     """
 
+class DjangoSlicedQuery:
+    """A django queryset a slice with a limit or an offset was taken of.
+
+    Such a queryset is the intersection of its own type with this one. Django raises `TypeError`
+    for the methods that change its query, `filter()` with lookups and `delete()` among them.
+    """
+
 class GenericContext:
     """
     The set of typevars that are bound by a generic class, function, or type

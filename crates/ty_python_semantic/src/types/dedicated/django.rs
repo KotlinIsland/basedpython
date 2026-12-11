@@ -8156,6 +8156,7 @@ fn split_added_names<'db>(
         return (queryset, AddedNames::NONE);
     };
     let mut names = None;
+    let mut sliced = false;
     let mut own = Vec::new();
     for element in intersection.iter_positive(db) {
         match query_names(db, env, element) {
@@ -8163,13 +8164,167 @@ fn split_added_names<'db>(
                 names =
                     Some(names.map_or(added, |names: AddedNames<'db>| names.union(db, env, added)));
             }
+            None if is_sliced_marker(db, env, element) => sliced = true,
             None => own.push(element),
         }
     }
     match (names, own.as_slice()) {
         (Some(names), [own]) => (*own, names),
+        (None, [own]) if sliced => (*own, AddedNames::NONE),
         _ => (queryset, AddedNames::NONE),
     }
+}
+
+// ---------------------------------------------------------------------------
+// a sliced queryset
+//
+// a slice with a limit or an offset sets the queryset's `query.is_sliced`, which every queryset
+// cloned from it keeps, and django refuses to change such a query. a sliced queryset is the
+// intersection of its own type with `DjangoSlicedQuery`, a class of `ty_extensions._internal`.
+// django's `union()`, `intersection()` and `difference()` clear the limits, and `&`, `|` and `^`
+// may return the other queryset, so what each returns isn't sliced
+// ---------------------------------------------------------------------------
+
+const SLICED_QUERY_CLASS: &str = "DjangoSlicedQuery";
+
+/// whether `ty` is an instance of `DjangoSlicedQuery`
+fn is_sliced_marker<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+    nominal_class(db, env, ty)
+        .is_some_and(|class| is_class_named(db, class, QUERY_NAMES_MODULE, SLICED_QUERY_CLASS))
+}
+
+/// whether the queryset type `queryset` is that of a sliced queryset
+fn is_sliced_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    queryset: Type<'db>,
+) -> bool {
+    match queryset {
+        Type::Intersection(intersection) => intersection
+            .iter_positive(db)
+            .any(|element| is_sliced_marker(db, env, element)),
+        _ => false,
+    }
+}
+
+/// what the subscript `value_ty[lower:upper:step]` of a queryset gives, where it gives a sliced
+/// queryset: `result_ty` intersected with `DjangoSlicedQuery`. each bound is the type of what the
+/// slice writes there, `None` for nothing
+///
+/// django's `__getitem__` sets the limits of a clone of the queryset, which is then sliced
+/// unless it has no stop and its start is `0`, and gives a list for a step. a stop that is an
+/// `int` and a start that is an `int` other than `0` are what's read here
+pub(in crate::types) fn sliced_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    value_ty: Type<'db>,
+    result_ty: Type<'db>,
+    [lower, upper, step]: [Option<Type<'db>>; 3],
+) -> Option<Type<'db>> {
+    let int = KnownClass::Int.to_instance(db, env);
+    let limited = upper
+        .is_some_and(|upper| !upper.is_dynamic() && upper.is_assignable_to(db, env, int))
+        || lower
+            .and_then(Type::as_int_literal)
+            .is_some_and(|start| start != 0);
+    if !limited || step.is_some_and(|step| !step.is_none(db)) {
+        return None;
+    }
+    let (own, _) = split_added_names(db, env, value_ty);
+    if !matches!(own, Type::NominalInstance(_))
+        || !subscripts_as_django_queryset(db, env, own)
+        || !queryset_is_own(db, env, result_ty)
+    {
+        return None;
+    }
+    let marker = known_module_symbol(
+        db,
+        env,
+        KnownModule::TyExtensionsInternal,
+        SLICED_QUERY_CLASS,
+    )
+    .place
+    .ignore_possibly_undefined()?
+    .as_class_literal()?;
+    let marker = Type::instance(db, env, marker.default_specialization(db));
+    Some(IntersectionType::from_two_elements(
+        db, env, result_ty, marker,
+    ))
+}
+
+/// whether `ty` is the type of a queryset, besides what its chain records
+fn queryset_is_own<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+    nominal_class(db, env, split_added_names(db, env, ty).0).is_some_and(|class| {
+        class
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .any(|base| base.is_known(db, KnownClass::DjangoQuerySet))
+    })
+}
+
+/// what a call of django's queryset method `method` returns where it isn't sliced although its
+/// receiver is: `return_ty` without `DjangoSlicedQuery`, `None` where nothing changes
+pub(in crate::types) fn without_slicing<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    method: &str,
+    return_ty: Type<'db>,
+) -> Option<Type<'db>> {
+    if !matches!(
+        method,
+        "union" | "intersection" | "difference" | "__and__" | "__or__" | "__xor__"
+    ) || !is_sliced_queryset(db, env, return_ty)
+    {
+        return None;
+    }
+    let Type::Intersection(intersection) = return_ty else {
+        return None;
+    };
+    let mut builder = IntersectionBuilder::new(db, env);
+    for element in intersection.iter_positive(db) {
+        if !is_sliced_marker(db, env, element) {
+            builder.add_positive_in_place(element);
+        }
+    }
+    for element in intersection.iter_negative(db) {
+        builder.add_negative_in_place(element);
+    }
+    Some(builder.build())
+}
+
+/// whether django raises for a call of `bound_method` on a sliced queryset: `delete()`,
+/// `update()`, `order_by()`, `distinct()`, `extra()`, `earliest()`, `latest()`, `in_bulk()` and
+/// `last()`, which reorders, and `filter()`, `exclude()` and `get()` given a lookup. `reverse()`
+/// is left alone: a queryset that has fetched its rows gives a list for a slice, whose `reverse()`
+/// is fine, while each of the others raises on a list too
+pub(in crate::types) fn refused_on_sliced_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+    arguments: &ast::Arguments,
+) -> bool {
+    let Some(function) = bound_method.function(db) else {
+        return false;
+    };
+    let refused = match function.name(db).as_str() {
+        "delete" | "update" | "order_by" | "distinct" | "extra" | "earliest" | "latest"
+        | "in_bulk" | "last" => true,
+        // a `*` or `**` argument may be empty
+        "filter" | "exclude" | "get" => {
+            arguments
+                .args
+                .iter()
+                .any(|argument| !argument.is_starred_expr())
+                || arguments
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.arg.is_some())
+        }
+        _ => false,
+    };
+    refused
+        && is_sliced_queryset(db, env, bound_method.self_instance(db))
+        && runs_django_queryset_method(db, env, bound_method)
 }
 
 /// the names the chain of the queryset `receiver` added

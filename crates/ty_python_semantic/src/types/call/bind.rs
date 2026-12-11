@@ -2366,6 +2366,21 @@ impl<'db> Bindings<'db> {
                         }
                     }
 
+                    // django's `union()`, `intersection()`, `difference()`, `&`, `|` and `^`
+                    // return a queryset that isn't sliced
+                    Type::BoundMethod(bound_method)
+                        if let Some(function) = bound_method.function(db)
+                            && let Some(refined) = django::without_slicing(
+                                db,
+                                env,
+                                function.name(db).as_str(),
+                                overload.return_ty,
+                            )
+                            && django::runs_django_queryset_method(db, env, bound_method) =>
+                    {
+                        overload.set_return_type(refined);
+                    }
+
                     // drf's view / serializer methods: substitute the model or
                     // serializer the receiver's own class body names for the
                     // `Unknown` an unparameterized drf base left behind

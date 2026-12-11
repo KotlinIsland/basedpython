@@ -3121,6 +3121,55 @@ def read(books: models.QuerySet[Book], pages: PageQuerySet, index: int):
     Book.objects.filter(pages=1)[:-1]  # error: [negative-queryset-index]
 ```
 
+## A change to a sliced queryset
+
+a slice with a limit or an offset sets the limits of the queryset it gives, and every queryset
+cloned from it keeps them. django raises `TypeError` for a method that changes such a query:
+`filter()`, `exclude()` and `get()` given a lookup, and `delete()`, `update()`, `order_by()`,
+`distinct()`, `extra()`, `earliest()`, `latest()`, `in_bulk()` and `last()`. `union()`,
+`intersection()` and `difference()` clear the limits, and `&` and `|` may give the other queryset:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+def read(start: int):
+    page = Book.objects.all()[:5]
+    reveal_type(page)  # revealed: QuerySet[Book, Book] & DjangoSlicedQuery
+
+    page.filter()  # ok
+    page.count()  # ok
+    page.values("title")  # ok
+    Book.objects.all()[0:].filter(title="x")  # ok
+    Book.objects.all()[start:].filter(title="x")  # ok
+    (page | Book.objects.all()).filter(title="x")  # ok
+
+    # error: [sliced-queryset-change] "django raises `TypeError` for `filter()` once a slice of the queryset has been taken"
+    page.filter(title="x")
+    # error: [sliced-queryset-change] "django raises `TypeError` for `delete()` once a slice of the queryset has been taken"
+    page.delete()
+    # error: [sliced-queryset-change] "django raises `TypeError` for `order_by()` once a slice of the queryset has been taken"
+    page.all().order_by("title")
+    # error: [sliced-queryset-change] "django raises `TypeError` for `exclude()` once a slice of the queryset has been taken"
+    Book.objects.all()[1:].exclude(title="x")
+```
+
 ## `update()` keywords
 
 `update()` reads each keyword with `Options.get_field`, which knows no `pk`, and raises a
