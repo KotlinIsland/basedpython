@@ -2,6 +2,137 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.7
+
+```sh
+uv add --dev "basedpython>=0.0.7"
+```
+
+### language
+
+- [anonymous functions](https://kotlinisland.github.io/basedpython/features/anonymous-functions/):
+    a `def` without a name can be written where a value is expected, as
+    `let a = def (x: int) -> int:` followed by its body, and its value is the function. its header
+    says everything a named `def` can: parameters, a return type, `raises`, type parameters and
+    `async`
+
+### type checking
+
+- [integer range types](https://kotlinisland.github.io/basedpython/features/range-types/):
+    `LiteralRange[start, stop]` is the set of exact ints from `start` up to `stop`. iterating
+    `range(...)` produces one, arithmetic and comparisons fold through them, ordering comparisons,
+    `==` and `in range(...)` narrow by them, growing ranges widen soundly in loops, and a value
+    declared as one is checked by its class and its ends at runtime
+- `range` is generic in its elements, `range[out Element: int = int]`, so `range(10)` is a
+    `range[LiteralRange[0, 10]]` and a generic call, indexing, slicing and `reversed` keep them
+- a `.py` float literal is its own literal type and float arithmetic folds as cpython computes it,
+    under the new [`float-literal-types`](https://kotlinisland.github.io/basedpython/features/float-literals/#in-python-files)
+    option, on under the `strict` preset and off under `ty-compatible`
+- a literal operation that raises, as `1 / 0`, a modulo by zero or a negative shift count, is
+    `Never` under the new
+    [`precise-raising-literal-operations`](https://kotlinisland.github.io/basedpython/features/precise-raising-literal-operations/)
+    option, on by default and off under `ty-compatible`. a `.by` file always infers `Never`
+- under the `strict` preset `strict-generic-narrowing` is on, so `isinstance(x, Foo)` on an
+    `object` [narrows to `Foo[*]`](https://kotlinisland.github.io/basedpython/features/star-projection/#narrowing)
+    rather than `Foo[Unknown]`, and a `.py` file shows the projection as `Foo[*]` too
+- `X[*]` on a variable's annotation is `Top[X[Any]]`, as on a parameter's
+- a [generator expression over a known number of items](https://kotlinisland.github.io/basedpython/features/tuple-types/#generator-expressions)
+    yields that many, while nothing can have advanced it: `tuple(str(x) for x in (1, 2, 3))` is
+    `(str, str, str)`
+- a function unpacking a keyword-variadic pack, `def f(**kwargs: **Kwargs)`, is assignable to the
+    arrow `(**Kwargs) -> int` that unpacks it
+- a function stored in a dataclass field is read back unbound
+- a comparison operand the same comparison rebinds, as `x` in `x < (x := 100)`, is not narrowed
+- every operand of a boolean operation read as a type in a `.by` file, `1 or 2` or `A and B`, is
+    reachable and checked, and a declared alias, a `TypeForm` argument or a value returned as a
+    `TypeForm` spelled that way is lowered as a type
+- `a = b = if c:` with a suite that declares a name no longer panics the checker
+
+### django
+
+- [what django refuses in a model's definition](https://kotlinisland.github.io/basedpython/frameworks/django/#model-definition-checks)
+    is reported as `invalid-model-definition`: an `on_delete` of `SET_NULL` or `SET_DEFAULT` the
+    field can't take, a relation to an abstract model, and a name a model's `Meta` binds that isn't
+    one of its options. calling an abstract model is `abstract-class-instantiation`
+- a [generic view or model form written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#generic-views-and-model-forms),
+    a bare `DetailView`, `ListView`, `UpdateView`, `CreateView`, `DeleteView` or `ModelForm`, is
+    read at the model django reads off the class, rather than with `Unknown` members
+- every string naming a model's fields is read by one resolver, with hover, go to definition and
+    completion inside it, and find references and rename of a field include the strings, the
+    lookup keywords, a `Q`'s keywords and a to-one relation's `<name>_id`. rename and references
+    can start from inside such a string, and go to definition answers on the members django adds
+    to a model, as `book.author_id`, `author.book_set` and `get_color_display()`
+- more of what django raises is reported: the keywords of a `Q` given to `filter()`, `exclude()`,
+    `get()`, `annotate()` or `alias()`, an `in` or `range` lookup given a value django can't
+    iterate, a negative queryset index or slice as `negative-queryset-index`, a non-editable field
+    named by a model form, the keys of `get_or_create()`'s and `update_or_create()`'s `defaults`,
+    `bulk_create()`'s, `in_bulk()`'s and `dates()`'s field names, a name `only()` or `defer()` is
+    given past a field that is no relation, `values_list()` given `flat` with `named` or with more
+    than one field, and a `-` prefix outside an ordering
+- a model form's or filterset's `Meta.fields` may name only a field it declares beside the model's,
+    and a `Meta` deriving from another names the other's model
+- the options of an abstract model's `Meta` are checked for the models that inherit them
+- a model field's types are read as the installed django-stubs declare them, 6.1.3's type parameter
+    defaults and constructor overloads included, and django-stubs 6.1's managers and `objects` are
+    read as django gives them
+- discarding the result of a method django marks `alters_data`, as `Item.objects.create(...)`, is
+    not an `unused-return-value`
+- a lookup on a `UUIDField` takes an `int`, as django prepares it
+- a model binding another field to the name of an abstract parent's field is no longer
+    `incompatible-attribute-override`
+- `by/djangoStructure` gives a relation named by a string, and a many-to-many field, its type
+- the whole project is read whatever paths `by check` names, and a python file is checked for
+    django only where django is installed
+
+### pytest
+
+- [a test or a fixture is typed where it is written](https://kotlinisland.github.io/basedpython/frameworks/pytest/#a-test-is-typed-where-it-is-written):
+    its body sees the fixtures, marks and `params` of its module, the classes it is defined in, the
+    conftests above it and the plugins, and
+    [what pytest passes it wherever else it runs](https://kotlinisland.github.io/basedpython/frameworks/pytest/#checking-what-pytest-passes)
+    is checked as `inconsistent-fixture-type`, or `unverifiable-fixture-type` where the source is
+    not read. this covers each parameter, a fixture's `request.param` and
+    `request.getfixturevalue("name")`
+- an unannotated fixture provides what it returns, or what it yields for a generator fixture, a
+    fixture declared abstract provides its written return type, and an asynchronous fixture
+    provides what anyio awaits from it under pytest 9
+- a test set up with an abstract fixture with a trivial body is reported as
+    `abstract-method-call`
+- a test parametrized with values not written out, as an enum class, takes the iterable's element
+    type, and a test's values are read through pytest-asyncio 1.4 and 1.5
+- the plugin layer reads `--noconftest`, `--confcutdir`, conflicting entry points, project plugin
+    modules and `pytest_fixture_setup` wrappers as pytest does
+- pytest's checks are reported from the check pass, and pytest support never ties a project's
+    checking into one salsa cycle
+
+### editor
+
+- [`by/optionsSchema`](https://kotlinisland.github.io/basedpython/features/editor/#options)
+    answers the json schema of the options, and the `pyproject.toml` tables they are read from, for
+    an editor to edit them as a form
+- [`buff/formatSample`](https://kotlinisland.github.io/basedpython/features/linter/#formatting-in-an-editor)
+    formats a sample of code as `buff` would format the open document named, to preview the
+    project's style
+
+### compilation
+
+- an extension is compiled again whenever anything it was compiled from differs, its C, the
+    runtime header, the compiler or its command, which `<extension>.built-from` records beside it
+- `by compile` takes `--output-format` and `TY_OUTPUT_FORMAT`, printing one document of every
+    diagnostic for a format meant for a program
+- a compiled class keeps more of what its module put on it: a property as the very object the
+    module made, a value put on it after its `class` statement, annotations holding a class of the
+    module inside `list[...]` or `|`, `typing`'s special forms, and a tuple or frozenset as one
+    copy keeping its class
+- a nested generator's computed default is filled from its environment, and one with a required
+    parameter after a defaulted one is declined as a nested function is
+- a value a soundness check refuses lives as long as python keeps it
+
+### other changes
+
+- a panic, and a fix that introduces a syntax error or never settles, asks for an issue on
+    basedpython's issue tracker rather than ty's
+
 ## 0.0.6
 
 ```sh

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "basedpython"
-version = "0.0.6"
+version = "0.0.7"
 description = "a python type checker and a python-like language that transpiles to pure python"
 authors = [{ name = "KotlinIsland" }]
 readme = "README.md"
