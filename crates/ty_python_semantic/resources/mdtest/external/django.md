@@ -4300,6 +4300,78 @@ Book.objects.prefetch_related("tgs")
 Book().tags.prefetch_related("nope")  # ok
 ```
 
+## `prefetch_related` through a manager made from a queryset
+
+a manager `as_manager()` or `from_queryset()` makes hands out a queryset of the class it was made
+from, made by `BaseManager.get_queryset` with no lookups to prefetch yet, so its
+`prefetch_related()` is read as a default manager's is. a queryset class whose `__init__` is the
+project's may start with lookups already, and a queryset of its own may carry those an earlier call
+added, so neither is read:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from typing import Any
+
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class ItemQuerySet(models.QuerySet["Item"]):
+    pass
+
+class PrefetchingQuerySet(models.QuerySet["Item"]):
+    def __init__(self, model: Any = None, query: Any = None, using: Any = None, hints: Any = None) -> None:
+        super().__init__(model, query, using, hints)
+        self._prefetch_related_lookups = (models.Prefetch("shelf", to_attr="shelved"),)
+
+class Item(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+    objects = ItemQuerySet.as_manager()
+    made = models.Manager.from_queryset(ItemQuerySet)()
+    prefetching = PrefetchingQuerySet.as_manager()
+
+Item.objects.prefetch_related("shelf")  # ok
+Item.prefetching.prefetch_related("shelved")  # ok
+Item.prefetching.all().prefetch_related("shelved")  # ok
+
+# error: [invalid-field-lookup] "Model `Item` has no attribute `shelff` (in `prefetch_related`)"
+Item.objects.prefetch_related("shelff")
+# error: [invalid-field-lookup] "Model `Item` has no attribute `shelff` (in `prefetch_related`)"
+Item.made.prefetch_related("shelff")
+```
+
+`BaseManager.all()` returns what `get_queryset()` does, so the queryset a manager's `all()` returns
+is read as the manager's own is. one any other method returns may carry lookups an earlier call
+added:
+
+```py
+from django.db.models import Prefetch
+from main import Item
+
+# error: [invalid-field-lookup] "Model `Item` has no attribute `shelff` (in `prefetch_related`)"
+Item.objects.all().prefetch_related("shelff")
+# error: [invalid-field-lookup] "Model `Item` has no attribute `shelff` (in `prefetch_related`)"
+Item.made.all().prefetch_related("shelff")
+Item.objects.prefetch_related(Prefetch("shelf", to_attr="shelved")).prefetch_related("shelved")  # ok
+```
+
 ## A queryset method the project overrides
 
 The names given to a queryset method are checked only where the method called is django's own. A

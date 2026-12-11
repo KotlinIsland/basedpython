@@ -1604,7 +1604,29 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
             // a queryset may already carry lookups that store attributes on its rows
             // (`Prefetch(..., to_attr=...)`), which a later lookup of that name is skipped for.
             // one `BaseManager.get_queryset` makes carries none
-            let plain = manager_queryset_is_plain(db, env, self_instance);
+            // a manager `from_queryset()` makes calls the method of the queryset its
+            // `get_queryset()` makes, which the method is bound to: the manager is the receiver.
+            // so is the manager whose `all()` made the queryset
+            let receiver = call
+                .func
+                .as_attribute_expr()
+                .map(|attribute| &*attribute.value);
+            let plain = match receiver {
+                Some(ast::Expr::Call(all_call))
+                    if all_call.arguments.is_empty()
+                        && let Some(all) = all_call.func.as_attribute_expr()
+                        && all.attr.as_str() == "all"
+                        && let Some(manager) = expression_type(&all.value) =>
+                {
+                    manager_queryset_is_plain(db, env, manager, true)
+                }
+                _ => manager_queryset_is_plain(
+                    db,
+                    env,
+                    receiver.and_then(expression_type).unwrap_or(self_instance),
+                    false,
+                ),
+            };
             let call_class =
                 |call: &ast::ExprCall| expression_type(&call.func)?.as_class_literal()?.as_static();
             // what django records as done by the time it reaches each lookup. a lookup that

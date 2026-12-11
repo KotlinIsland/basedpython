@@ -48,7 +48,9 @@ use crate::types::attribute_write::{
     DescriptorSetterDomain, attribute_write_requirement, descriptor_setter_domain,
 };
 use crate::types::call::{Argument, ArgumentParameter, CallArguments};
-use crate::types::class::{CodeGeneratorKind, Field, FieldKind, Override, solved_specialization};
+use crate::types::class::{
+    CodeGeneratorKind, DynamicClassLiteral, Field, FieldKind, Override, solved_specialization,
+};
 use crate::types::creation::{
     self, CertainlyRunIndex, RunList, Statement, binding_type_in, class_statement,
     definition_reading,
@@ -4760,6 +4762,31 @@ fn from_queryset_namespace<'db>(
         }
     }
     Some(namespace.into_boxed_slice())
+}
+
+/// whether `class` is the class `from_queryset` or `as_manager` makes: its one base and its
+/// `_queryset_class` give it exactly the namespace [`from_queryset_namespace`] gives
+fn made_by_from_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: DynamicClassLiteral<'db>,
+) -> bool {
+    let [base] = class.explicit_bases(db) else {
+        return false;
+    };
+    let Some(base) = base.to_class_type(db) else {
+        return false;
+    };
+    let Some(queryset) = class
+        .members(db)
+        .iter()
+        .find_map(|(name, ty)| (name == "_queryset_class").then_some(*ty))
+        .and_then(|queryset| class_object(db, queryset))
+    else {
+        return false;
+    };
+    from_queryset_namespace(db, env, base, queryset)
+        .is_some_and(|namespace| *namespace == *class.members(db))
 }
 
 /// the methods django's `_get_queryset_methods` copies from `queryset` onto a manager class
@@ -11597,31 +11624,101 @@ pub(in crate::types) fn prefetch_lookup<'a, 'db>(
 }
 
 /// whether a manager instance makes its querysets with `BaseManager.get_queryset`, which starts
-/// each with no lookups to prefetch
+/// each with no lookups to prefetch: the queryset class `_queryset_class` names, made by an
+/// `__init__` of django's
 ///
 /// a manager class of django's beyond `django.db.models.manager` may make them otherwise even
 /// where its stub says nothing of it: a related manager hands back the queryset an earlier
-/// prefetch stored on the instance, lookups and all
+/// prefetch stored on the instance, lookups and all. a manager class `from_queryset` or
+/// `as_manager` makes binds `_queryset_class` and the queryset's methods, and inherits
+/// `get_queryset` and `all`
+///
+/// with `through_all`, whether the queryset the manager's `all()` returns is: `BaseManager.all`
+/// returns what `get_queryset()` does
 pub(in crate::types) fn manager_queryset_is_plain<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     self_instance: Type<'db>,
+    through_all: bool,
 ) -> bool {
     const MANAGER_MODULE: &str = "django.db.models.manager";
-    let Some(class) = instance_static_class(db, env, self_instance) else {
+    let Some(class) = nominal_class(db, env, self_instance) else {
         return false;
     };
-    has_base(db, class, KnownClass::DjangoManager)
-        && member_definer_module(db, class, "get_queryset").as_deref() == Some(MANAGER_MODULE)
-        && class
-            .iter_mro(db, None)
-            .filter_map(ClassBase::into_class)
-            .filter_map(|base| base.class_literal(db).as_static())
-            .filter_map(|base| file_to_module(db, base.program_file(db).resolver_file(db)))
-            .all(|module| {
-                let name = module.name(db).as_str();
-                name == MANAGER_MODULE || !name.starts_with("django.")
-            })
+    let mut is_manager = false;
+    let mut get_queryset = None;
+    let mut all = None;
+    let mut queryset_class = None;
+    for base in class.iter_mro(db) {
+        let base = match base {
+            ClassBase::Class(base) => base,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return false,
+        };
+        is_manager |= base.is_known(db, KnownClass::DjangoManager);
+        match base.class_literal(db) {
+            ClassLiteral::Static(literal) => {
+                let Some(module) = file_to_module(db, literal.program_file(db).resolver_file(db))
+                else {
+                    return false;
+                };
+                let module = module.name(db).as_str();
+                let is_managers = module == MANAGER_MODULE;
+                if !is_managers && module.starts_with("django.") {
+                    return false;
+                }
+                let table = place_table(db, literal.body_scope(db));
+                if get_queryset.is_none() && table.symbol_id("get_queryset").is_some() {
+                    get_queryset = Some(is_managers);
+                }
+                if all.is_none() && table.symbol_id("all").is_some() {
+                    all = Some(is_managers);
+                }
+                if queryset_class.is_none() && table.symbol_id("_queryset_class").is_some() {
+                    queryset_class = Some(if is_managers {
+                        None
+                    } else {
+                        match own_binding(db, env, literal, "_queryset_class") {
+                            Ok(Some(bound)) => Some(bound),
+                            _ => return false,
+                        }
+                    });
+                }
+            }
+            ClassLiteral::Dynamic(dynamic) => {
+                // the class `from_queryset` makes gives `BaseManager.get_queryset` and
+                // `BaseManager.all` in its namespace, standing for the methods it inherits
+                let made = made_by_from_queryset(db, env, dynamic);
+                if !made && dynamic.has_dynamic_namespace(db) {
+                    return false;
+                }
+                for (name, ty) in dynamic.members(db) {
+                    match name.as_str() {
+                        "get_queryset" if get_queryset.is_none() => {
+                            get_queryset = Some(made);
+                        }
+                        "all" if all.is_none() => all = Some(made),
+                        "_queryset_class" if queryset_class.is_none() => {
+                            queryset_class = Some(Some(*ty));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    let queryset_is_djangos = match queryset_class {
+        Some(Some(queryset)) => class_object(db, queryset)
+            .and_then(|queryset| queryset.class_literal(db).as_static())
+            .is_some_and(|queryset| member_definer_is_djangos(db, queryset, "__init__")),
+        // django's managers make a `QuerySet`, which their stubs don't say
+        Some(None) | None => true,
+    };
+    is_manager
+        && get_queryset == Some(true)
+        && (!through_all || all == Some(true))
+        && queryset_is_djangos
 }
 
 // ---------------------------------------------------------------------------
