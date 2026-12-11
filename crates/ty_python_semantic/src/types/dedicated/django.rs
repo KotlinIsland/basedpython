@@ -55,7 +55,9 @@ use crate::types::creation::{
 };
 use crate::types::function::FunctionType;
 use crate::types::generics::Specialization;
-use crate::types::ide_support::{definitions_for_name, module_global_definition};
+use crate::types::ide_support::{
+    ClassAttributeValue, class_attribute_value, definitions_for_name, module_global_definition,
+};
 use crate::types::infer::{
     infer_complete_scope_types, infer_creation_definition_types, nearest_enclosing_class,
     original_class_type,
@@ -3256,6 +3258,101 @@ fn auto_key_write_type<'db>(
             || KnownClass::Int.to_instance(db, env),
             |auto_field| field_write_type(db, env, class, auto_field),
         )
+}
+
+/// the setting naming the field class django makes a model's automatic key from
+const DEFAULT_AUTO_FIELD_SETTING: &str = "DEFAULT_AUTO_FIELD";
+
+/// the attribute of an app config naming the field class of its models' automatic keys
+const AUTO_FIELD_ATTRIBUTE: &str = "default_auto_field";
+
+/// the field class of the automatic key of `class`, or of the model it inherits its key from,
+/// which declares the `id` field `class` has. see [`app_auto_field_class`]
+fn auto_key_field_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
+    let mut owner = class;
+    let mut visited = FxHashSet::default();
+    loop {
+        match model_key(db, env, owner) {
+            ModelKey::Auto => break,
+            ModelKey::ParentLink(parent) if visited.insert(parent) => owner = parent,
+            _ => return None,
+        }
+    }
+    let settings = db.django_settings_file()?;
+    let label = registered_label(
+        db,
+        installed_app_labels(db, settings),
+        creation_class(db, owner)?,
+    )?;
+    app_auto_field_class(db, env.program(db), Name::new(label))
+}
+
+/// the field class django makes the automatic key of a model of the app labelled `label` from,
+/// as `Options._get_default_pk_class` imports it: the dotted path the `default_auto_field` of the
+/// app's config gives, which is the `DEFAULT_AUTO_FIELD` setting where django's `AppConfig` gives
+/// it. read by the ordinary reading, in `program`
+///
+/// `None` where that can't be told, and where django refuses the class, which must subclass
+/// `AutoField`
+#[allow(clippy::needless_pass_by_value)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn app_auto_field_class<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    label: Name,
+) -> Option<StaticClassLiteral<'db>> {
+    if program.creation(db).is_some() {
+        return None;
+    }
+    let settings = db.django_settings_file()?;
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let values = Settings::new(db, importing, settings);
+    let app = values
+        .apps()
+        .into_iter()
+        .find(|app| app.label == label.as_str())?;
+    let path = match app.config {
+        Some(config)
+            if !member_definer_is_djangos(
+                db,
+                original_class_type(db, config)?.as_static()?,
+                AUTO_FIELD_ATTRIBUTE,
+            ) =>
+        {
+            match class_attribute_value(db, config, AUTO_FIELD_ATTRIBUTE) {
+                ClassAttributeValue::String(path) => path,
+                _ => return None,
+            }
+        }
+        _ => values.string(DEFAULT_AUTO_FIELD_SETTING)?,
+    };
+    let (module, name) = path.rsplit_once('.')?;
+    let file = resolve_module(db, importing, &ModuleName::new(module)?)?.file(db)?;
+    let globals = ProgramFile::new(db, file, program.file_program(db));
+    let env = ProgramEnvironment::from_program(program);
+    let bound = imported_symbol(db, &env, ModuleGlobals::File(globals), name, None).place;
+    if !bound.is_definitely_bound() {
+        return None;
+    }
+    let Some(Type::ClassLiteral(ClassLiteral::Static(class))) = bound.ignore_possibly_undefined()
+    else {
+        return None;
+    };
+    // `AutoFieldMeta.__subclasscheck__` takes a subclass of `BigAutoField` or `SmallAutoField`
+    // as one of `AutoField`
+    ["AutoField", "BigAutoField", "SmallAutoField"]
+        .iter()
+        .any(|base| has_base_named(db, class, "django.db.models.fields", base))
+        .then_some(class)
 }
 
 /// what assigning `pk` on an instance of `class` takes: what the primary key field's `__set__`
@@ -9943,6 +10040,22 @@ fn field_ref<'db>(
             });
         }
         ParentLinkName::Attname(_) | ParentLinkName::None => {}
+    }
+
+    // the automatic key is a field of the class the app's `default_auto_field` names, whose
+    // lookups prepare their values as it does
+    if name == "id"
+        && let Some(auto_field) = auto_key_field_class(db, env, model)
+        && let Some(declared) = field_instance_for_model(db, env, auto_field, None, None, None)
+    {
+        return Some(FieldRef {
+            relation_model: None,
+            is_relation: false,
+            set_type: field_write_type(db, env, model, declared),
+            value_type: KnownClass::Int.to_instance(db, env),
+            declared_type: Some(declared),
+            attname_of: None,
+        });
     }
 
     // synthesized names: the auto `id`, the `<fk>_id` attnames and those of the

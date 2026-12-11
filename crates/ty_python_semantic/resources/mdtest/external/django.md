@@ -3373,6 +3373,86 @@ error[invalid-field-lookup]: Value for `pages__gt` has type `None`, but `Book` r
 info: django raises `ValueError` for `None` as the value of any lookup but `exact` and `iexact`
 ```
 
+## `None` as the value of a lookup on the automatic key
+
+django makes the automatic `id` of a model from the field class the `default_auto_field` of its
+app's config names, which is the `DEFAULT_AUTO_FIELD` setting unless the config gives its own, and a
+lookup on the key, by `id` or by `pk`, prepares its value as that class does. a model inheriting its
+key from a parent has the parent's `id`:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet", "boxes.apps.BoxesConfig"]
+DEFAULT_AUTO_FIELD = "django.db.models.AutoField"
+```
+
+`boxes/__init__.py`:
+
+```py
+```
+
+`boxes/apps.py`:
+
+```py
+from django.apps import AppConfig
+
+class BoxesConfig(AppConfig):
+    name = "boxes"
+    default_auto_field = "boxes.fields.NoneAsZeroAutoField"
+```
+
+`boxes/fields.py`:
+
+```py
+from django.db import models
+
+class NoneAsZeroAutoField(models.BigAutoField):
+    def get_prep_value(self, value: object) -> object:
+        return 0 if value is None else super().get_prep_value(value)
+```
+
+`boxes/models.py`:
+
+```py
+from django.db import models
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+```py
+from django.db import models
+from boxes.models import Box
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Annex(Shelf):
+    pass
+
+Shelf.objects.filter(id=None, pk__exact=None)  # ok
+Shelf.objects.filter(id__gt="1")  # ok
+Box.objects.filter(id__gt=None, pk__lt=None)  # ok
+
+# error: [invalid-field-lookup] "Value for `id__gt` has type `None`, but `Shelf` refuses `None` for it"
+Shelf.objects.filter(id__gt=None)
+# error: [invalid-field-lookup] "Value for `pk__gt` has type `None`, but `Shelf` refuses `None` for it"
+Shelf.objects.filter(pk__gt=None)
+# error: [invalid-field-lookup] "Value for `id__lte` has type `None`, but `Annex` refuses `None` for it"
+Annex.objects.filter(id__lte=None)
+# error: [invalid-field-lookup] "Value for `shelf_ptr__id__gt` has type `None`, but `Annex` refuses `None` for it"
+Annex.objects.filter(shelf_ptr__id__gt=None)
+```
+
 ## The value of an `in` or `range` lookup
 
 django's `in` and `range` lookups iterate their value, unless it is an expression django resolves,
