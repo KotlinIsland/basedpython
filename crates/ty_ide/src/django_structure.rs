@@ -2111,6 +2111,98 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_naming_its_model_by_a_string_has_the_type_of_that_model() {
+        // django resolves the string once every model is registered, as a read of the field does
+        let stubs = [
+            (
+                "django/db/models/fields/__init__.pyi",
+                "
+                from typing import Any, Generic, TypeVar
+
+                _ST = TypeVar('_ST')
+                _GT = TypeVar('_GT')
+
+                class Field(Generic[_ST, _GT]):
+                    _pyi_private_set_type: Any
+                    _pyi_private_get_type: Any
+                    def __init__(self, **kwargs: Any) -> None: ...
+                    def __get__(self, instance: Any, owner: Any = None) -> _GT: ...
+
+                class CharField(Field[_ST, _GT]):
+                    _pyi_private_set_type: str
+                    _pyi_private_get_type: str
+
+                class IntegerField(Field[_ST, _GT]):
+                    _pyi_private_set_type: int
+                    _pyi_private_get_type: int
+                ",
+            ),
+            (
+                "django/db/models/fields/related.pyi",
+                "
+                from typing import Any, TypeVar
+                from django.db.models.fields import Field
+
+                _ST = TypeVar('_ST')
+                _GT = TypeVar('_GT')
+
+                class RelatedField(Field[_ST, _GT]): ...
+
+                class ForeignObject(RelatedField[_ST, _GT]): ...
+
+                class ForeignKey(ForeignObject[_ST, _GT]):
+                    _pyi_private_set_type: Any
+                    _pyi_private_get_type: Any
+                    def __init__(self, to: Any, on_delete: Any, related_name: str | None = None, null: bool = False, **kwargs: Any) -> None: ...
+
+                class OneToOneField(ForeignKey[_ST, _GT]): ...
+
+                class ManyToManyField(RelatedField[_ST, _GT]): ...
+                ",
+            ),
+        ];
+        let installed: Vec<(&str, &str)> = DJANGO.iter().copied().chain(stubs).collect();
+        let mut test = TemplateTest::with_site_packages(
+            &[
+                MANAGE,
+                ("project/__init__.py", ""),
+                (
+                    "project/settings.py",
+                    "INSTALLED_APPS = ['django.contrib.auth', 'shop']\n",
+                ),
+                ("shop/__init__.py", ""),
+                (
+                    "shop/models.py",
+                    "
+                    from django.db import models
+
+                    class Shelf(models.Model): ...
+
+                    class Book(models.Model):
+                        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+                        by_name = models.ForeignKey('Shelf', on_delete=models.CASCADE, related_name='+')
+                        by_label = models.ForeignKey('shop.Shelf', null=True, on_delete=models.CASCADE, related_name='+')
+                        parent = models.ForeignKey('self', null=True, on_delete=models.CASCADE)
+                    ",
+                ),
+                ("shop/admin.py", ""),
+            ],
+            &installed,
+        );
+        // the checker reads a string naming a model against the settings' installed apps
+        test.db.read_django_settings();
+        assert_eq!(
+            lines(&test, "    field"),
+            [
+                "    field shelf @ shop/models.py:7 ForeignKey: Shelf foreignKey -> shop.Shelf @ shop/models.py:4 reverse book_set",
+                "    field by_name @ shop/models.py:8 ForeignKey: Shelf foreignKey -> shop.Shelf @ shop/models.py:4",
+                "    field by_label @ shop/models.py:9 ForeignKey: Shelf | None foreignKey -> shop.Shelf @ shop/models.py:4",
+                "    field parent @ shop/models.py:10 ForeignKey: Book | None foreignKey -> shop.Book @ shop/models.py:6 reverse book_set",
+            ]
+        );
+    }
+
+    #[test]
     fn a_field_whose_target_cannot_be_read_is_listed_without_a_relation() {
         let test = shop(
             "",

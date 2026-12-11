@@ -11116,8 +11116,6 @@ pub(crate) struct StructureField<'db> {
     pub(crate) declaration: Definition<'db>,
     /// the field's class
     pub(crate) field_class: StaticClassLiteral<'db>,
-    /// what reading the field off an instance gives, where the field class says
-    pub(crate) instance_type: Option<Type<'db>>,
     /// the abstract model whose body declares the field, when that is not the
     /// model's own
     pub(crate) inherited_from: Option<StaticClassLiteral<'db>>,
@@ -11166,6 +11164,22 @@ pub(crate) fn module_model_classes<'db>(
         .iter()
         .filter(|model| model.statement.is_some())
         .map(|model| model.model)
+}
+
+/// what reading the field `name` off an instance of `model` gives, as the field class says,
+/// read as `model`'s reading reads the field: the ordinary reading gives a relation that names
+/// its model by a string, `ForeignKey("Author", ...)`, the model it names, as django resolves it
+/// once every model is registered. `None` where the field class leaves it unknown
+pub(crate) fn field_instance_type<'db>(
+    db: &'db dyn Db,
+    model: StaticClassLiteral<'db>,
+    name: &Name,
+) -> Option<Type<'db>> {
+    let env = ProgramEnvironment::from_program(model.program_file(db).program(db));
+    let field = model
+        .fields(db, None, CodeGeneratorKind::Django)
+        .get(name)?;
+    field_get_type(db, &env, field.declared_ty).filter(|ty| !ty.is_dynamic())
 }
 
 /// `class` as the creation readings read it, where django's additions to a
@@ -11249,9 +11263,6 @@ pub(crate) fn model_structure<'db>(
                 name: name.clone(),
                 declaration,
                 field_class,
-                // a type the field class leaves unknown says nothing of the field
-                instance_type: field_get_type(db, env, field.declared_ty)
-                    .filter(|ty| !ty.is_dynamic()),
                 inherited_from,
                 relation,
             })

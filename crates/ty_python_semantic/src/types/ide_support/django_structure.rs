@@ -167,7 +167,7 @@ pub fn django_model_structure<'db>(
                 name: field.name.clone(),
                 declaration: field.declaration,
                 class_name: field.field_class.name(db).clone(),
-                instance_type: field.instance_type,
+                instance_type: django::field_instance_type(db, model, &field.name),
                 inherited_from: field.inherited_from.and_then(ordinary),
                 relation: field.relation.as_ref().map(|relation| DjangoRelation {
                     kind: match relation.kind {
