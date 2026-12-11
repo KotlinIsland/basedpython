@@ -927,6 +927,161 @@ class Shelf(models.Model):
     }
 
     #[test]
+    fn rename_django_field_rewrites_its_display_method() {
+        // django spells `get_<name>_display` from the name of a field with `choices`
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shelves.models import Shelf
+
+class Other:
+    def get_color_display(self) -> str: ...
+
+def q(shelf: Shelf, other: Other):
+    shelf.get_color_display()
+    Shelf.get_color_display
+    other.get_color_display()
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    co<CURSOR>lor = models.CharField(max_length=1, choices=[("r", "red")])
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.rename("hue"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:5:5
+          |
+        5 |     color = models.CharField(max_length=1, choices=[("r", "red")])
+          |     ^^^^^
+          |
+         ::: src/blog/queries.by:8:15
+          |
+        8 |     shelf.get_color_display()
+          |               -----
+        9 |     Shelf.get_color_display
+          |               -----
+        "#);
+    }
+
+    #[test]
+    fn rename_django_date_field_rewrites_its_navigation_methods() {
+        // django spells `get_next_by_<name>` and `get_previous_by_<name>` from the name of a
+        // date field that isn't `null=True`
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shelves.models import Shelf
+
+def q(shelf: Shelf):
+    shelf.get_next_by_placed()
+    shelf.get_previous_by_placed()
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+class Shelf(models.Model):
+    pla<CURSOR>ced = models.DateField()
+"#,
+        )
+        .build();
+
+        assert_snapshot!(test.rename("put"), @"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:5:5
+          |
+        5 |     placed = models.DateField()
+          |     ^^^^^^
+          |
+         ::: src/blog/queries.by:5:23
+          |
+        5 |     shelf.get_next_by_placed()
+          |                       ------
+        6 |     shelf.get_previous_by_placed()
+          |                           ------
+        ");
+    }
+
+    #[test]
+    fn rename_django_relation_rewrites_its_attname_in_a_serializer() {
+        // a drf model serializer reads `book_id` in its `Meta.fields` as the attribute django
+        // adds for the relation's attname
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from rest_framework import serializers
+
+from shelves.models import Shelf
+
+class ShelfSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Shelf
+        fields = ["id", "book_id", "book"]
+"#,
+        )
+        .with_django_settings()
+        .source(
+            "manage.py",
+            "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+        )
+        .source("settings.py", "INSTALLED_APPS = ['blog', 'shelves']\n")
+        .source("blog/__init__.py", "")
+        .source("shelves/__init__.py", "")
+        .source(
+            "shelves/models.py",
+            r#"
+from django.db import models
+
+from blog.models import Book
+
+class Shelf(models.Model):
+    bo<CURSOR>ok = models.ForeignKey(Book, on_delete=models.CASCADE)
+"#,
+        )
+        .site_packages("rest_framework/__init__.pyi", "")
+        .site_packages(
+            "rest_framework/serializers.pyi",
+            "class ModelSerializer: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.rename("volume"), @r#"
+        info[rename]: Rename symbol (found 3 locations)
+         --> src/shelves/models.py:7:5
+          |
+        7 |     book = models.ForeignKey(Book, on_delete=models.CASCADE)
+          |     ^^^^
+          |
+         ::: src/blog/queries.by:9:26
+          |
+        9 |         fields = ["id", "book_id", "book"]
+          |                          ----       ----
+        "#);
+    }
+
+    #[test]
     fn rename_django_field_rewrites_an_f_named_like_the_keyword_it_is_given_to() {
         // `update()`'s keywords are fields it sets, not names an `F()` reads
         let test = crate::goto_definition::test::django_lookup_test(

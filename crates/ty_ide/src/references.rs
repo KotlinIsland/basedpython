@@ -12,7 +12,7 @@
 
 use crate::goto::{
     ATTNAME_SUFFIX, ClassCallName, Definitions, GotoTarget, attname_relation_range,
-    django_attname_definition, django_lookup_definitions, find_goto_target,
+    django_lookup_definitions, django_spelled_member_definition, find_goto_target,
 };
 use crate::{Db, ReferenceKind, ReferenceTarget};
 use memchr::memmem::Finder;
@@ -34,10 +34,10 @@ use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_semantic::types::ide_support::django_field_string_at;
 use ty_python_semantic::{
-    Db as SemanticDb, FixtureExposure, FixtureNameSource, HasDefinition, ImportAliasResolution,
-    LiteralFixtureRequest, ResolvedDefinition, SemanticModel, fixture_bindings_for_parameter,
-    fixture_exposures_for_definition, indirect_fixture_requests, literal_fixture_requests,
-    pytest_global_plugin_files, pytest_registered_plugin_files,
+    DJANGO_FIELD_SPELLED_MEMBERS, Db as SemanticDb, FixtureExposure, FixtureNameSource,
+    HasDefinition, ImportAliasResolution, LiteralFixtureRequest, ResolvedDefinition, SemanticModel,
+    fixture_bindings_for_parameter, fixture_exposures_for_definition, indirect_fixture_requests,
+    literal_fixture_requests, pytest_global_plugin_files, pytest_registered_plugin_files,
 };
 
 /// Salsa snapshots coordinate clone and drop through shared state. For cached files that don't
@@ -266,7 +266,7 @@ pub(crate) fn django_field_string_declaration<'db>(
     } else {
         let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
         let goto_target = find_goto_target(model, &parsed, offset)?;
-        if let Some((range, definition)) = django_attname_definition(model, &goto_target) {
+        if let Some((range, definition)) = django_spelled_member_definition(model, &goto_target) {
             (range, vec![ResolvedDefinition::Definition(definition)])
         } else {
             if !model.file().source_type(db).is_basedpython() {
@@ -751,13 +751,16 @@ impl<'a> FilePrefilter<'a> {
             return true;
         }
         // django splits a field string on `__`, so a segment may sit against it, as `title`
-        // does in `"book__title__icontains"`, and a relation is named by its attname too, as
-        // `book` is in `shelf.book_id`
+        // does in `"book__title__icontains"`, and a field is named by the members django spells
+        // from its name too, as `book` is in `shelf.book_id`
         let Some(finder) = &self.field_segment else {
             return false;
         };
         let bytes = source.as_bytes();
         let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        let starts_segment = |before: &[u8]| {
+            before.last().is_none_or(|byte| !is_identifier(*byte)) || before.ends_with(b"__")
+        };
         let ends_segment = |after: &[u8]| {
             after.first().is_none_or(|byte| !is_identifier(*byte)) || after.starts_with(b"__")
         };
@@ -765,11 +768,14 @@ impl<'a> FilePrefilter<'a> {
             let end = start + finder.needle().len();
             let before = &bytes[..start];
             let after = &bytes[end..];
-            (before.last().is_none_or(|byte| !is_identifier(*byte)) || before.ends_with(b"__"))
-                && (ends_segment(after)
-                    || after
-                        .strip_prefix(ATTNAME_SUFFIX.as_bytes())
-                        .is_some_and(ends_segment))
+            DJANGO_FIELD_SPELLED_MEMBERS.iter().any(|(prefix, suffix)| {
+                before
+                    .strip_suffix(prefix.as_bytes())
+                    .is_some_and(starts_segment)
+                    && after
+                        .strip_prefix(suffix.as_bytes())
+                        .is_some_and(ends_segment)
+            }) || (starts_segment(before) && ends_segment(after))
         })
     }
 }
@@ -967,7 +973,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
             AnyNodeRef::ExprAttribute(attr_expr) => {
                 let kind = OccurrenceKind::from(attr_expr.ctx);
                 self.check_identifier(&attr_expr.attr, kind);
-                self.check_django_attname(
+                self.check_django_spelled_member(
                     &GotoTarget::Expression(ast::ExprRef::Attribute(attr_expr)),
                     &attr_expr.attr,
                     kind.to_reference_kind(),
@@ -990,7 +996,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                     if let [.., AnyNodeRef::ExprCall(call_expression), _, _] =
                         self.ancestors.as_slice()
                     {
-                        self.check_django_attname(
+                        self.check_django_spelled_member(
                             &GotoTarget::KeywordArgument {
                                 keyword,
                                 call_expression,
@@ -1392,20 +1398,29 @@ impl<'a> LocalReferencesFinder<'a> {
         }
     }
 
-    /// Checks `name`, the name of an attribute or a keyword `goto_target` is, that may be the
-    /// attname of the target relation, `book_id` in `shelf.book_id` or `Shelf(book_id=1)`, of
-    /// which the relation's name is a reference
-    fn check_django_attname(
+    /// Checks `name`, the name of an attribute or a keyword `goto_target` is, that may be a member
+    /// django spells from the target field's name, of which the field's name is a reference: the
+    /// attname `book_id` in `shelf.book_id` or `Shelf(book_id=1)`, and `get_color_display` in
+    /// `shelf.get_color_display()`
+    fn check_django_spelled_member(
         &mut self,
         goto_target: &GotoTarget<'_>,
         name: &ast::Identifier,
         kind: ReferenceKind,
     ) {
         let target = self.search.target_text.as_str();
-        if target.is_empty() || name.as_str().strip_suffix(ATTNAME_SUFFIX) != Some(target) {
+        if target.is_empty()
+            || !DJANGO_FIELD_SPELLED_MEMBERS.iter().any(|(prefix, suffix)| {
+                name.as_str()
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    == Some(target)
+            })
+        {
             return;
         }
-        let Some((range, definition)) = django_attname_definition(self.model, goto_target) else {
+        let Some((range, definition)) = django_spelled_member_definition(self.model, goto_target)
+        else {
             return;
         };
         if self

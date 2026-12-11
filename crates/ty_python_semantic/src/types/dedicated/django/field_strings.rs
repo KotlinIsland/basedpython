@@ -345,10 +345,18 @@ impl<'db> FieldString<'db> {
                 lookup_path(db, env, model, path, value.len() - path.len())
             }
             FieldReading::MetaFields { declaring } => {
-                let names = if field_ref(db, env, model, value)
-                    .is_some_and(|field| field.attname_of.is_none())
+                let field = field_ref(db, env, model, value);
+                let names = if let Some(field) = &field
+                    && field.attname_of.is_none()
                 {
                     SegmentNames::Field(Name::new(value))
+                } else if let Some(relation) = field.and_then(|field| field.attname_of)
+                    && model
+                        .fields(db, None, CodeGeneratorKind::Django)
+                        .contains_key(&relation)
+                {
+                    // the attname, which the serializer reads as the attribute django adds
+                    SegmentNames::Attname(relation)
                 } else if has_attribute(db, env, model, value) {
                     SegmentNames::Attribute(Name::new(value))
                 } else if class_binds(db, declaring, value) {

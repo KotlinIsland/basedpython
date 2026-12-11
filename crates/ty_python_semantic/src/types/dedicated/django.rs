@@ -10,6 +10,7 @@
 //! `docs/basedpython/frameworks/django.md`
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -7078,6 +7079,44 @@ pub(in crate::types) fn attname_declaration<'db>(
         | SynthesizedValue::PossibleParentLink => None,
     }
 }
+
+/// the declaration of the field the member `name` django adds to the model `class` is spelled
+/// from, where nothing declares the member itself, with the range of the field's name in `name`:
+/// `author` in `author_id`, `color` in `get_color_display` and `published` in
+/// `get_next_by_published`. django spells an attname, `get_<name>_display()`,
+/// `get_next_by_<name>()` and `get_previous_by_<name>()` from the field's name, so a rename of the
+/// field respells them
+pub(in crate::types) fn field_spelled_member_declaration<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<(Definition<'db>, Range<usize>)> {
+    if let Some(declaration) = attname_declaration(db, env, class, name) {
+        return Some((declaration, 0..name.strip_suffix("_id")?.len()));
+    }
+    // the members of a field's own, the attname read above aside
+    FIELD_SPELLED_MEMBERS.iter().find_map(|(prefix, suffix)| {
+        let field = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        if prefix.is_empty() || field.is_empty() {
+            return None;
+        }
+        let declaration = synthesized_member_declaration(db, env, class, name)?;
+        let fields = class.fields(db, None, CodeGeneratorKind::Django);
+        (fields.get(field)?.first_declaration? == declaration)
+            .then_some((declaration, prefix.len()..prefix.len() + field.len()))
+    })
+}
+
+/// the prefixes and suffixes django spells a member it adds for a field with around the field's
+/// name: the attname `<name>_id`, `get_<name>_display()`, `get_next_by_<name>()` and
+/// `get_previous_by_<name>()`
+pub const FIELD_SPELLED_MEMBERS: [(&str, &str); 4] = [
+    ("", "_id"),
+    ("get_", "_display"),
+    ("get_next_by_", ""),
+    ("get_previous_by_", ""),
+];
 
 /// the relations the model `source`, a class of the creation readings, declares, among those the
 /// reading of `known`'s model knows

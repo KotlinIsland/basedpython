@@ -63,7 +63,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr};
 use ruff_python_ast::{self as ast, AnyNodeRef, name::Name};
 use ruff_python_stdlib::identifiers::is_mangled_private;
 use ruff_python_trivia::NameMatcher;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
     ImportingFile, Module, ModuleName, ResolverFile, resolve_module_confident,
@@ -88,6 +88,7 @@ mod unreachable_code;
 mod unused_binding_support;
 
 pub use crate::stub_mapping::map_stub_definition;
+pub use crate::types::dedicated::django::FIELD_SPELLED_MEMBERS as DJANGO_FIELD_SPELLED_MEMBERS;
 use crate::types::definition_resolution::{
     self, find_symbol_in_scope, resolve_definition, user_visible_definitions,
 };
@@ -483,18 +484,22 @@ pub fn definitions_for_django_synthesized_member<'db>(
     django::synthesized_member_declaration(db, &env, class, attribute.attr.as_str())
 }
 
-/// basedpython: the declaration of the to-one relation whose attname `attribute` reads off a
-/// model, or an instance of one: `author` for `book.author_id`. of the members django adds for a
-/// field, the attname alone is spelled from the field's name as a rename can respell it,
-/// `<name>_id`
-pub fn definitions_for_django_attname<'db>(
+/// basedpython: the declaration of the field whose name django spells the member `attribute`
+/// reads off a model, or an instance of one, from, with the range of the field's name in the
+/// member's: `author` for `book.author_id`, `color` for `shelf.get_color_display`. a rename of the
+/// field respells it there
+pub fn definitions_for_django_field_spelled_member<'db>(
     model: &SemanticModel<'db>,
     attribute: &ast::ExprAttribute,
-) -> Option<Definition<'db>> {
+) -> Option<(Definition<'db>, TextRange)> {
     let db = model.db();
     let env = model.program_environment();
     let class = django_receiver_class(model, &attribute.value)?;
-    django::attname_declaration(db, &env, class, attribute.attr.as_str())
+    let (declaration, spelled) =
+        django::field_spelled_member_declaration(db, &env, class, attribute.attr.as_str())?;
+    let start = attribute.attr.start() + TextSize::try_from(spelled.start).ok()?;
+    let end = attribute.attr.start() + TextSize::try_from(spelled.end).ok()?;
+    Some((declaration, TextRange::new(start, end)))
 }
 
 /// basedpython: the declaration of the to-one relation whose attname `keyword` names in `call`, a

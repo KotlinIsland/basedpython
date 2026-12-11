@@ -1566,7 +1566,8 @@ pub(crate) fn django_lookup_definitions<'db>(
 /// basedpython: the declaration of the field django adds a model member that nothing declares
 /// for, `author` for `book.author_id` and for `Book(author_id=1)`, as where the member comes from.
 /// a declaration of another name, so only goto answers with it: references and rename take it
-/// for an attname alone (see [`django_attname_definition`])
+/// for a member django spells from the field's name alone (see
+/// [`django_spelled_member_definition`])
 pub(crate) fn django_synthesized_member_definitions<'db>(
     model: &SemanticModel<'db>,
     goto_target: &GotoTarget<'_>,
@@ -1592,23 +1593,24 @@ pub(crate) fn django_synthesized_member_definitions<'db>(
     )]))
 }
 
-/// basedpython: the declaration of the to-one relation whose attname `goto_target` names, with
-/// the range of the relation's name in it: `author` in `book.author_id` and in
-/// `Book(author_id=1)`. django spells the attname `<name>_id` from the relation's name, so a
-/// rename of the relation respells it there
-pub(crate) fn django_attname_definition<'db>(
+/// basedpython: the declaration of the field whose name django spells the member `goto_target`
+/// names from, with the range of the field's name in it: `author` in `book.author_id` and in
+/// `Book(author_id=1)`, `color` in `shelf.get_color_display()`. a rename of the field respells it
+/// there
+pub(crate) fn django_spelled_member_definition<'db>(
     model: &SemanticModel<'db>,
     goto_target: &GotoTarget<'_>,
 ) -> Option<(TextRange, Definition<'db>)> {
-    let (name, definition) = match goto_target {
+    match goto_target {
         GotoTarget::Expression(ExprRef::Attribute(attribute))
         | GotoTarget::Call {
             callable: ExprRef::Attribute(attribute),
             ..
-        } if attribute.attr.as_str().ends_with(ATTNAME_SUFFIX) => (
-            &attribute.attr,
-            ty_python_semantic::definitions_for_django_attname(model, attribute)?,
-        ),
+        } => {
+            let (definition, range) =
+                ty_python_semantic::definitions_for_django_field_spelled_member(model, attribute)?;
+            Some((range, definition))
+        }
         GotoTarget::KeywordArgument {
             keyword,
             call_expression,
@@ -1617,18 +1619,15 @@ pub(crate) fn django_attname_definition<'db>(
             if !name.as_str().ends_with(ATTNAME_SUFFIX) {
                 return None;
             }
-            (
-                name,
-                ty_python_semantic::definitions_for_django_constructor_attname(
-                    model,
-                    call_expression,
-                    keyword,
-                )?,
-            )
+            let definition = ty_python_semantic::definitions_for_django_constructor_attname(
+                model,
+                call_expression,
+                keyword,
+            )?;
+            Some((attname_relation_range(name.range())?, definition))
         }
-        _ => return None,
-    };
-    Some((attname_relation_range(name.range())?, definition))
+        _ => None,
+    }
 }
 
 /// what django appends to a to-one relation's name to spell its attname
