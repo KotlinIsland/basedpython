@@ -3243,6 +3243,61 @@ Author.objects.only("name__lower")
 Book.objects.defer("author__age__year")
 ```
 
+## The lookups of a relation
+
+django registers seven lookups on a relation, `exact`, `in`, `isnull`, `gt`, `gte`, `lt` and `lte`,
+and raises `FieldError` for any other, `iexact` and `range` among them, whether the relation is a
+foreign key, a one-to-one or a many-to-many field, or the reverse of one. a name after the relation
+is read on the model it points at first:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Gadget(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+class Tag(models.Model):
+    gadgets = models.ManyToManyField(Gadget)
+
+class Spec(models.Model):
+    gadget = models.OneToOneField(Gadget, on_delete=models.CASCADE)
+
+Gadget.objects.filter(shelf__exact=1, shelf__in=[1], shelf__isnull=False, shelf__gt=1)  # ok
+Gadget.objects.filter(shelf__name__iexact="a", shelf__id__range=(1, 2))  # ok
+Shelf.objects.filter(gadget__lte=1)  # ok
+Tag.objects.filter(gadgets__gte=1)  # ok
+
+# error: [invalid-field-lookup] "Model `Shelf` has no field `iexact` (in lookup `shelf__iexact`)"
+Gadget.objects.filter(shelf__iexact=1)
+# error: [invalid-field-lookup] "Model `Shelf` has no field `range` (in lookup `shelf_id__range`)"
+Gadget.objects.filter(shelf_id__range=(1, 2))
+# error: [invalid-field-lookup] "Model `Gadget` has no field `range` (in lookup `gadget__range`)"
+Shelf.objects.filter(gadget__range=(1, 2))
+# error: [invalid-field-lookup] "Model `Tag` has no field `range` (in lookup `tag__range`)"
+Gadget.objects.filter(tag__range=(1, 2))
+# error: [invalid-field-lookup] "Model `Gadget` has no field `range` (in lookup `gadget__range`)"
+Spec.objects.filter(gadget__range=(1, 2))
+# error: [invalid-field-lookup] "Model `Spec` has no field `iexact` (in lookup `spec__iexact`)"
+Gadget.objects.filter(spec__iexact=1)
+```
+
 ## `None` as the value of a lookup
 
 django builds `exact` and `iexact` given `None` as `isnull=True`, and raises `ValueError` for `None`

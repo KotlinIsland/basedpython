@@ -9901,11 +9901,15 @@ impl ContainmentLookups {
     }
 }
 
-/// django's built-in lookups that apply directly to a relation field
+/// the lookups django registers on a relation: `ForeignObject.get_class_lookups` reads only the
+/// classes of the mro up to `ForeignObject`, which registers `RelatedExact`, `RelatedIn`,
+/// `RelatedIsNull` and the four comparisons, so `Field`'s own (`iexact`, `range`, `contains`, …)
+/// raise `FieldError` on one. a reverse relation's `ForeignObjectRel` and a many-to-many relation,
+/// whose lookup ends on the `ForeignKey` of its through model, ask a `ForeignObject` too
 fn is_relation_lookup(name: &str) -> bool {
     matches!(
         name,
-        "exact" | "iexact" | "in" | "isnull" | "gt" | "gte" | "lt" | "lte" | "range"
+        "exact" | "in" | "isnull" | "gt" | "gte" | "lt" | "lte"
     )
 }
 
@@ -10063,7 +10067,7 @@ pub(in crate::types) fn walk_lookup<'db>(
                 next_segment(SegmentNames::Lookup);
                 let operand = match next {
                     "isnull" => Some(LookupOperand::Value(KnownClass::Bool.to_instance(db, env))),
-                    "in" | "range" => Some(LookupOperand::Iterable),
+                    "in" => Some(LookupOperand::Iterable),
                     // a relation's lookups prepare their value with the field it points at
                     "gt" | "gte" | "lt" | "lte" => Some(LookupOperand::NotNone),
                     _ => None,
