@@ -11976,6 +11976,8 @@ pub(in crate::types) enum AdminOption {
     FilterVertical,
     RadioFields,
     PrepopulatedFields,
+    ListDisplayLinks,
+    Fields,
 }
 
 impl AdminOption {
@@ -11995,6 +11997,8 @@ impl AdminOption {
             "filter_vertical" => Self::FilterVertical,
             "radio_fields" => Self::RadioFields,
             "prepopulated_fields" => Self::PrepopulatedFields,
+            "list_display_links" => Self::ListDisplayLinks,
+            "fields" => Self::Fields,
             _ => return None,
         })
     }
@@ -12032,6 +12036,16 @@ impl AdminOption {
                     .collect(),
                 _ => Vec::new(),
             },
+            // `ModelAdmin.get_form` flattens `fields`, whose entry may be a tuple of names shown
+            // on one line
+            Self::Fields => list_or_tuple_elements(value)
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|element| match element {
+                    ast::Expr::Tuple(tuple) => literal_strings(&tuple.elts).collect(),
+                    element => literal_strings(std::slice::from_ref(element)).collect::<Vec<_>>(),
+                })
+                .collect(),
             _ => list_or_tuple_elements(value)
                 .map(|elements| literal_strings(elements).collect())
                 .unwrap_or_default(),
@@ -12124,6 +12138,28 @@ impl AdminOption {
                 let name = name.strip_prefix('-').unwrap_or(name);
                 if name == "pk" { None } else { get_field(name) }
             }
+            // `admin.E111`: an entry of `list_display`, which a `get_list_display` of the project's
+            // may give otherwise
+            Self::ListDisplayLinks => {
+                if !member_definer_is_djangos(db, admin, "get_list_display") {
+                    return None;
+                }
+                let displayed = match class_strings(db, admin, Name::new_static("list_display")) {
+                    ClassStrings::Strings(entries) => entries.iter().any(|entry| **entry == *name),
+                    // `ModelAdmin.list_display` is `("__str__",)`
+                    ClassStrings::Djangos(declarer)
+                        if &**declarer == "django.contrib.admin.options.ModelAdmin" =>
+                    {
+                        name == "__str__"
+                    }
+                    _ => true,
+                };
+                (!displayed).then_some(AdminMiss::NotDisplayed)
+            }
+            // no check reads these but for a many-to-many field with a through model of its own
+            // (`admin.E013`): the change form's `get_form` hands them to `modelform_factory`, which
+            // raises a `FieldError` for a name naming no field of the form
+            Self::Fields => None,
             // `admin.E121`, `E002`, `E037`, `E019`, `E022`, `E027` and `E030`
             Self::ListEditable
             | Self::RawIdFields
@@ -12145,6 +12181,8 @@ pub(in crate::types) enum AdminMiss {
     NotFollowable { model: Box<str>, segment: Box<str> },
     /// the entry names no field, and no attribute of the model's or the admin's
     Attribute,
+    /// the entry is not among those of the admin's `list_display`
+    NotDisplayed,
 }
 
 /// whether `hasattr(instance, name)` may hold for an instance of `class`, read out of the place
@@ -12185,6 +12223,98 @@ fn instance_may_have_attribute<'db>(
         }
     }
     false
+}
+
+/// what `getattr(class, name)` holds where it is a list or tuple display of strings, as a test
+/// of whether a string is among them reads it: the strings, read along the mro from the first
+/// class whose body binds the name. a function, a lambda or a class among them equals no string
+/// and is left out
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(in crate::types) enum ClassStrings {
+    Strings(Box<[Box<str>]>),
+    /// the attribute is `None`
+    None,
+    /// a class of django's binds it first, whose value its stub doesn't say: the class, by its
+    /// qualified name
+    Djangos(Box<str>),
+    /// no class binds it
+    Unbound,
+    /// what it holds can't be read whole
+    Unreadable,
+}
+
+/// [`ClassStrings`] of `name` on `class`
+#[allow(clippy::needless_pass_by_value)]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(in crate::types) fn class_strings<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    name: Name,
+) -> ClassStrings {
+    for base in class.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return ClassStrings::Unreadable,
+        };
+        let Some(literal) = base.class_literal(db).as_static() else {
+            return ClassStrings::Unreadable;
+        };
+        if literal.is_known(db, KnownClass::Object) {
+            break;
+        }
+        let body_scope = literal.body_scope(db);
+        let Some(symbol) = place_table(db, body_scope).symbol_id(&name) else {
+            continue;
+        };
+        if let Some(module) = file_to_module(db, literal.program_file(db).resolver_file(db))
+            && module.name(db).as_str().starts_with("django.")
+        {
+            return ClassStrings::Djangos(
+                format!("{}.{}", module.name(db), literal.name(db)).into_boxed_str(),
+            );
+        }
+        let mut bindings = use_def_map(db, body_scope).end_of_scope_symbol_bindings(symbol);
+        let (Some(binding), None) = (bindings.next(), bindings.next()) else {
+            return ClassStrings::Unreadable;
+        };
+        let DefinitionState::Defined(definition) = binding.binding else {
+            return ClassStrings::Unreadable;
+        };
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        let value = match definition.kind(db) {
+            DefinitionKind::Assignment(assignment)
+                if assignment.unpack().is_none()
+                    && matches!(assignment.target(&module), ast::Expr::Name(_)) =>
+            {
+                assignment.value(&module)
+            }
+            DefinitionKind::AnnotatedAssignment(assignment) => match assignment.value(&module) {
+                Some(value) => value,
+                None => return ClassStrings::Unreadable,
+            },
+            _ => return ClassStrings::Unreadable,
+        };
+        let elements = match value {
+            ast::Expr::NoneLiteral(_) => return ClassStrings::None,
+            ast::Expr::List(list) => &list.elts,
+            ast::Expr::Tuple(tuple) => &tuple.elts,
+            _ => return ClassStrings::Unreadable,
+        };
+        let mut strings = Vec::new();
+        for element in elements {
+            match element {
+                ast::Expr::StringLiteral(literal) => strings.push(literal.value.to_str().into()),
+                ast::Expr::Lambda(_) => {}
+                _ => match definition_expression_type(db, definition, element) {
+                    Type::FunctionLiteral(_) | Type::BoundMethod(_) | Type::ClassLiteral(_) => {}
+                    _ => return ClassStrings::Unreadable,
+                },
+            }
+        }
+        return ClassStrings::Strings(strings.into_boxed_slice());
+    }
+    ClassStrings::Unbound
 }
 
 /// `class` is a `ModelAdmin` whose registration runs django's own admin checks on it

@@ -21,11 +21,12 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::{
-    AdminMiss, AdminOption, FieldResolution, LocalField, LocalFieldsOption, LookupField,
-    SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers, admin_registered_models,
-    drf_view_model, field_ref, field_spelled_member_declaration, has_base_named,
-    instance_static_class, is_checked_model_admin, is_meta_fields_entry_valid, is_model,
-    is_registered_model, member_definer_module, meta_fields_declarer, meta_model,
+    AdminMiss, AdminOption, ClassStrings, FieldResolution, LocalField, LocalFieldsOption,
+    LookupField, SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers,
+    admin_registered_models, class_strings, drf_view_model, field_ref,
+    field_spelled_member_declaration, has_base_named, instance_static_class,
+    is_checked_model_admin, is_meta_fields_entry_valid, is_model, is_registered_model,
+    member_definer_is_djangos, member_definer_module, meta_fields_declarer, meta_model,
     metaclass_has_base_named, model_class, own_binding, property_constructor_parameters,
     queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
@@ -168,6 +169,8 @@ impl AdminOption {
             Self::FilterHorizontal | Self::FilterVertical => "a filtered select on the change form",
             Self::RadioFields => "radio buttons on the change form",
             Self::PrepopulatedFields => "prepopulated on the change form",
+            Self::ListDisplayLinks => "a link to the change form on the change list",
+            Self::Fields => "a field of the change form",
         }
     }
 }
@@ -441,10 +444,14 @@ impl<'db> FieldString<'db> {
                 } else {
                     lookup_path(db, env, model, path, value.len() - path.len())
                 };
-                // `list_display` and `readonly_fields` take an attribute of the model's as well
+                // `list_display` and `readonly_fields` take an attribute of the model's as well, and
+                // `list_display_links` and `fields` an entry of one of them
                 if matches!(
                     option,
-                    AdminOption::ListDisplay | AdminOption::ReadonlyFields
+                    AdminOption::ListDisplay
+                        | AdminOption::ReadonlyFields
+                        | AdminOption::ListDisplayLinks
+                        | AdminOption::Fields
                 ) && let [(_, segment)] = read.segments.as_mut_slice()
                     && segment.names == SegmentNames::Unknown
                     && has_attribute(db, env, model, path)
@@ -452,9 +459,13 @@ impl<'db> FieldString<'db> {
                     segment.names = spelled_member(db, env, model, path)
                         .unwrap_or_else(|| SegmentNames::Attribute(Name::new(path)));
                 }
-                read.failure = option
-                    .miss(db, env, admin, model, value)
-                    .map(FieldFailure::Admin);
+                read.failure = if option == AdminOption::Fields {
+                    admin_form_field_failure(db, env, admin, model, value)
+                } else {
+                    option
+                        .miss(db, env, admin, model, value)
+                        .map(FieldFailure::Admin)
+                };
                 read
             }
             FieldReading::SelectRelated => {
@@ -632,6 +643,16 @@ impl<'db> FieldString<'db> {
                 "`{segment}` of model `{model}` is not a foreign key or a one-to-one field \
                  (in `{owner}`)"
             ),
+            FieldFailure::Admin(AdminMiss::NotDisplayed) => {
+                let admin = match self.reading {
+                    FieldReading::Admin { admin, .. } => admin.name(db).to_string(),
+                    _ => String::new(),
+                };
+                format!(
+                    "`{}` is not an entry of `list_display` of admin `{admin}` (in `{owner}`)",
+                    self.value
+                )
+            }
             FieldFailure::Admin(AdminMiss::Attribute) => {
                 let admin = match self.reading {
                     FieldReading::Admin { admin, .. } => admin.name(db).to_string(),
@@ -867,6 +888,80 @@ fn form_field<'db>(
         Some(_) => (lookup_names(db, env, model, name), true),
         None => (lookup_names(db, env, model, name), true),
     }
+}
+
+/// why the form `ModelAdmin.get_form` makes for `model` refuses `name`, an entry of the `fields`
+/// of `admin`: it hands `fields` to `modelform_factory` less the names `readonly_fields` and
+/// `exclude` give, and the form raises a `FieldError` for a name that is neither a field of the
+/// model nor one the admin's `form` declares, and for a field that isn't editable. read only where
+/// the admin's methods making the form are django's and `fieldsets` is unset, as `fields` is then
+/// what `get_fieldsets` gives
+fn admin_form_field_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    admin: StaticClassLiteral<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<FieldFailure> {
+    const ADMIN_OPTIONS: &str = "django.contrib.admin.options.";
+    let methods = [
+        "get_form",
+        "get_fieldsets",
+        "get_fields",
+        "get_readonly_fields",
+        "get_exclude",
+    ];
+    if methods
+        .iter()
+        .any(|method| !member_definer_is_djangos(db, admin, method))
+        || !configured_none(db, env, admin, "fieldsets", "django.")
+    {
+        return None;
+    }
+    // `BaseModelAdmin` gives no `readonly_fields` and no `exclude`
+    let leaves_out = |option| match class_strings(db, admin, Name::new_static(option)) {
+        ClassStrings::Strings(entries) => entries.iter().any(|entry| **entry == *name),
+        ClassStrings::None | ClassStrings::Unbound => false,
+        ClassStrings::Djangos(declarer) => !declarer.starts_with(ADMIN_OPTIONS),
+        ClassStrings::Unreadable => true,
+    };
+    if leaves_out("readonly_fields") || leaves_out("exclude") {
+        return None;
+    }
+    // `BaseModelAdmin.form` is `forms.ModelForm`, which declares no field and leaves none out
+    let form = match configured(db, env, admin, "form", "django.") {
+        Ok(None) => None,
+        Ok(Some(form)) => Some(form.as_class_literal()?.as_static()?),
+        Err(Unreadable) => return None,
+    };
+    // `get_form` leaves out the names the form's `Meta.exclude` gives too
+    if let Some(form) = form {
+        match configured(db, env, form, "Meta", "django.") {
+            Ok(None) => {}
+            Ok(Some(meta)) => {
+                if class_binds(db, meta.as_class_literal()?.as_static()?, "exclude") {
+                    return None;
+                }
+            }
+            Err(Unreadable) => return None,
+        }
+    }
+    if field_is_editable(db, model, name) == Some(false) {
+        return Some(FieldFailure::NotEditable {
+            model: model.name(db).as_str().into(),
+            name: name.into(),
+        });
+    }
+    let (_, refused) = form_field(db, env, model, name);
+    if !refused {
+        return None;
+    }
+    if let Some(form) = form
+        && form_declares(db, env, form, name) != Some(false)
+    {
+        return None;
+    }
+    Some(FieldFailure::unknown(db, model, name))
 }
 
 /// `path` read as django-filter's `get_field_parts` reads it against `model`: each segment a name

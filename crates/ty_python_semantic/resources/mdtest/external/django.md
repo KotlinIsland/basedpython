@@ -4869,6 +4869,108 @@ class TypoAdmin(admin.ModelAdmin[Book]):
 admin.site.register(Book, TypoAdmin)
 ```
 
+## `list_display_links` and `fields` of a `ModelAdmin`
+
+django's admin checks refuse an entry of `list_display_links` that isn't an entry of `list_display`
+(`admin.E111`), whose default is `("__str__",)`, unless the admin gives its own
+`get_list_display()`. no check reads the names in `fields`: the change form's `get_form()` hands
+them to `modelform_factory`, less those `readonly_fields` and `exclude` give, and raises a
+`FieldError` for a name that is neither a field of the model nor one the admin's form declares.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+
+class Crate(models.Model):
+    name = models.CharField(max_length=10)
+    code = models.CharField(max_length=10, editable=False)
+
+class Bin(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+`main/admin.py`:
+
+```py
+from django import forms
+from django.contrib import admin
+from django.http import HttpRequest
+
+from main.models import Bin, Box, Crate, Shelf
+
+class ShelfForm(forms.ModelForm[Shelf]):
+    extra = forms.CharField()
+
+@admin.register(Shelf)
+class ShelfAdmin(admin.ModelAdmin[Shelf]):
+    form = ShelfForm
+    list_display = ["name", "label"]
+    list_display_links = ["name", "label"]  # ok
+    fields = ["name", ("label", "extra")]  # ok
+    readonly_fields = ["label"]
+
+    @admin.display(description="label")
+    def label(self, obj: Shelf) -> str:
+        return obj.name
+
+@admin.register(Box)
+class BoxAdmin(admin.ModelAdmin[Box]):
+    # error: [invalid-field-lookup] "`name` is not an entry of `list_display` of admin `BoxAdmin` (in `list_display_links`)"
+    list_display_links = ["__str__", "name"]
+    # error: [invalid-field-lookup] "Model `Box` has no field `nme` (in `fields`)"
+    fields = ["name", "nme"]
+
+@admin.register(Crate)
+class TypoAdmin(admin.ModelAdmin[Crate]):
+    list_display = ("name",)
+    # error: [invalid-field-lookup] "`nme` is not an entry of `list_display` of admin `TypoAdmin` (in `list_display_links`)"
+    list_display_links = ("nme",)
+    # error: [invalid-field-lookup] "Model `Crate` has no field `extra` (in `fields`)"
+    # error: [invalid-field-lookup] "`code` of model `Crate` is not an editable field, which a model form can't name (in `fields`)"
+    fields = ["name", "extra", "code"]
+
+@admin.register(Bin)
+class ShownAdmin(admin.ModelAdmin[Bin]):
+    list_display = ["name"]
+    list_display_links = ["id"]  # ok
+    fields = ["name", "nme"]  # ok
+    exclude = ["nme"]
+
+    def get_list_display(self, request: HttpRequest) -> tuple[str, ...]:
+        return ("name", "id")
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own
