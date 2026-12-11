@@ -2127,7 +2127,7 @@ from main import Author
 
 class Book(models.Model):
     author = models.ForeignKey(Author)
-    editor = models.ForeignKey(Author, null=True)
+    editor = models.ForeignKey(Author, null=True, related_name="edited_books")
     series = models.ForeignKey("library.Series")
 
 book = Book()
@@ -2735,7 +2735,7 @@ class Tag(models.Model):
 class Post(models.Model):
     title = models.CharField()
     author = models.ForeignKey(Tag)
-    tags = models.ManyToManyField(Tag)
+    tags = models.ManyToManyField(Tag, related_name="tagged_posts")
 
     class Meta:
         indexes = [
@@ -7604,7 +7604,7 @@ class Thing(models.Model):
     labelled = models.ForeignKey("club.Shelf", related_name="+")
     parent = models.ForeignKey("self", null=True)
     owner = models.ForeignKey("people.person")
-    keepers = models.ManyToManyField("people.Person")
+    keepers = models.ManyToManyField("people.Person", related_name="kept_things")
 
 class Membership(models.Model):
     club = models.ForeignKey("Club")

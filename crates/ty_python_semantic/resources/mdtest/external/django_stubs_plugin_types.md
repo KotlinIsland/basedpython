@@ -279,8 +279,8 @@ class Author(models.Model):
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True)
-    contributors = models.ManyToManyField(Author)
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True, related_name="edited_books")
+    contributors = models.ManyToManyField(Author, related_name="contributed_books")
 
 book = Book.objects.get(pk=1)
 reveal_type(book.author)  # revealed: Author

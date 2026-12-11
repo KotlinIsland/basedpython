@@ -1089,6 +1089,153 @@ fn shared_field_default_of<'a, 'db>(
     })
 }
 
+/// a clash django's `RelatedField._check_clashes` refuses between a name a relation adds to the
+/// model it points at, `target`, and a name the model has already
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::types) enum ReverseClash {
+    /// the reverse accessor `accessor` is the name of a field of `target`, `fields.E302`
+    AccessorField { target: Name, accessor: Name },
+    /// the reverse query name is the name of the field `field` of `target`, `fields.E303`
+    QueryNameField { target: Name, field: Name },
+    /// the reverse accessor `accessor` is that of the relation the field `other_field` of
+    /// `other_model` declares to `target`, `fields.E304`
+    Accessor {
+        target: Name,
+        accessor: Name,
+        other_model: Name,
+        other_field: Name,
+    },
+    /// the reverse query name is the reverse accessor of the relation the field `other_field` of
+    /// `other_model` declares to the same model, `fields.E305`
+    QueryName {
+        other_model: Name,
+        other_field: Name,
+    },
+}
+
+/// the clashes django's system checks refuse between the names the relation the field `field` of
+/// `model`'s body declares adds to the model it points at and the names that model has: its
+/// fields, and the reverse accessors of the other relations to it
+///
+/// django runs the check on the fields of the models it registers, for a relation whose `to` it
+/// has resolved to a model. only a relation django certainly registers is compared, and only one
+/// to exactly that model, by the names it certainly has, so a relation to a parent of it, and a
+/// name that can't be read, are never a clash
+pub(in crate::types) fn reverse_name_clashes<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    field: &str,
+) -> Vec<ReverseClash> {
+    let mut clashes = Vec::new();
+    if !is_ordinary_reading(db, env)
+        || !is_model(db, model)
+        || is_registered_model(db, env, model) != Some(true)
+    {
+        return clashes;
+    }
+    let Some(twin) = creation_class(db, model) else {
+        return clashes;
+    };
+    // the project's relations have a string `to` resolved, which the module's own may not
+    let (_, project) = project_relations_for(db, twin);
+    let Some(relation) = project
+        .into_iter()
+        .chain(model_relations(db, twin))
+        .find(|relation| relation.source == twin && relation.field.as_deref() == Some(field))
+    else {
+        return clashes;
+    };
+    let Some(target) = relation.target.filter(|_| relation.certain) else {
+        return clashes;
+    };
+    if !has_reverse_accessors(db, target) {
+        return clashes;
+    }
+    let accessor = relation
+        .accessor_name
+        .as_ref()
+        .and_then(NamePattern::as_literal);
+    let query_name = relation
+        .query_name
+        .as_ref()
+        .and_then(NamePattern::as_literal);
+    let target_name = target.name(db);
+
+    // `rel_opts.fields + rel_opts.many_to_many`: the forward fields of the model, inherited ones
+    // among them
+    let fields = target.fields(db, None, CodeGeneratorKind::Django);
+    let is_field = |name: &str| {
+        fields
+            .get(name)
+            .is_some_and(|field| matches!(field.kind, FieldKind::Django { .. }))
+    };
+    if let Some(accessor) = accessor
+        && is_field(accessor)
+    {
+        clashes.push(ReverseClash::AccessorField {
+            target: target_name.clone(),
+            accessor: Name::new(accessor),
+        });
+    }
+    if let Some(query_name) = query_name
+        && is_field(query_name)
+    {
+        clashes.push(ReverseClash::QueryNameField {
+            target: target_name.clone(),
+            field: Name::new(query_name),
+        });
+    }
+
+    // `rel_opts.related_objects`: the other relations to the model, but for one a related name
+    // hides, whose accessor has no name
+    // and those of the module of `model`, which django imports where it registers `model`
+    let (own, mut others) = project_relations_for(db, target);
+    if !own {
+        others.extend(module_relations(db, target.program_file(db)).iter());
+    }
+    if !project_holds_module(db, twin) && (own || twin.program_file(db) != target.program_file(db))
+    {
+        others.extend(module_relations(db, twin.program_file(db)).iter());
+    }
+    let mut seen = FxHashSet::default();
+    for other in others {
+        let Some(other_field) = &other.field else {
+            continue;
+        };
+        if !other.certain
+            || other.target != Some(target)
+            || (other.source == twin && other_field.as_str() == field)
+            || !seen.insert((other.source, other_field.clone()))
+        {
+            continue;
+        }
+        let Some(other_accessor) = other
+            .accessor_name
+            .as_ref()
+            .and_then(NamePattern::as_literal)
+        else {
+            continue;
+        };
+        let other_model = other.source.name(db);
+        if accessor == Some(other_accessor) {
+            clashes.push(ReverseClash::Accessor {
+                target: target_name.clone(),
+                accessor: Name::new(other_accessor),
+                other_model: other_model.clone(),
+                other_field: other_field.clone(),
+            });
+        }
+        if query_name == Some(other_accessor) {
+            clashes.push(ReverseClash::QueryName {
+                other_model: other_model.clone(),
+                other_field: other_field.clone(),
+            });
+        }
+    }
+    clashes
+}
+
 /// what django's system checks refuse in the copy of a field a model has from an abstract model
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) enum InheritedRefusal<'db> {

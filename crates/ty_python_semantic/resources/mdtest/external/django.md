@@ -1291,8 +1291,8 @@ class Author(models.Model):
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True)
-    contributors = models.ManyToManyField(Author)
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True, related_name="edited_books")
+    contributors = models.ManyToManyField(Author, related_name="contributed_books")
 
 book = Book.objects.get(pk=1)
 reveal_type(book.author)  # revealed: Author
@@ -1513,6 +1513,130 @@ class Leaf(Page):  # ok
     pass
 ```
 
+## Names a relation adds that clash
+
+django's system checks refuse a relation whose reverse accessor or reverse query name clashes with
+the name of a field of the model it points at (`fields.E302`, `fields.E303`), or with the reverse
+accessor of another relation to it (`fields.E304`, `fields.E305`), on each field of the clash:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Gadget(models.Model):
+    # error: [invalid-model-definition] "Reverse query name for `Gadget.a` clashes with reverse query name for `Gadget.b`"
+    a = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="gadgets")  # snapshot: invalid-model-definition
+    # error: [invalid-model-definition] "Reverse accessor `Shelf.gadgets` for `Gadget.b` clashes with reverse accessor for `Gadget.a`"
+    # error: [invalid-model-definition] "Reverse query name for `Gadget.b` clashes with reverse query name for `Gadget.a`"
+    b = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="gadgets")
+
+class Target(models.Model):
+    owner_set = models.IntegerField()
+    holder = models.IntegerField()
+
+class Owner(models.Model):
+    # error: [invalid-model-definition] "Reverse accessor `Target.owner_set` for `Owner.target` clashes with field name `Target.owner_set`"
+    target = models.ForeignKey(Target, on_delete=models.CASCADE)
+
+class Holder(models.Model):
+    # a related name that hides the relation adds no accessor
+    target = models.ForeignKey(Target, on_delete=models.CASCADE, related_name="+")  # ok
+    # error: [invalid-model-definition] "Reverse accessor `Target.holder` for `Holder.other` clashes with field name `Target.holder`"
+    # error: [invalid-model-definition] "Reverse query name for `Holder.other` clashes with field name `Target.holder`"
+    other = models.ForeignKey(Target, on_delete=models.CASCADE, related_name="holder")
+
+class Pair(models.Model):
+    # error: [invalid-model-definition] "Reverse accessor `Shelf.pair_set` for `Pair.x` clashes with reverse accessor for `Pair.y`"
+    x = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+    # error: [invalid-model-definition] "Reverse accessor `Shelf.pair_set` for `Pair.y` clashes with reverse accessor for `Pair.x`"
+    y = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+    p = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="+")  # ok
+    q = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="+")  # ok
+    # `x` and `y` have the default reverse query name `pair`, which no accessor has
+    z = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="pairs")  # ok
+
+class Node(models.Model):
+    # error: [invalid-model-definition] "Reverse accessor `Node.parent` for `Node.parent` clashes with field name `Node.parent`"
+    # error: [invalid-model-definition] "Reverse query name for `Node.parent` clashes with field name `Node.parent`"
+    parent = models.ForeignKey("self", on_delete=models.CASCADE, related_name="parent")
+```
+
+```snapshot
+error[invalid-model-definition]: Reverse accessor `Shelf.gadgets` for `Gadget.a` clashes with reverse accessor for `Gadget.b`
+ --> src/mdtest_snippet.py:8:73
+  |
+8 |     a = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="gadgets")  # snapshot: invalid-model-definition
+  |                                                                         ^^^^^^^^^
+info: django's system checks refuse it as `fields.E304`
+help: add or change a `related_name` argument to the definition for `Gadget.a` or `Gadget.b`
+```
+
+## Names a relation adds that clash, in a module other than `models`
+
+django registers a model wherever the module creating it is, and checks its relations against every
+other relation to the model they point at:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["shop"]
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+`shop/extra.py`:
+
+```py
+from django.db import models
+
+from shop.models import Shelf
+
+class Gadget(models.Model):
+    # error: [invalid-model-definition] "Reverse accessor `Shelf.gadgets` for `Gadget.a` clashes with reverse accessor for `Gadget.b`"
+    # error: [invalid-model-definition] "Reverse query name for `Gadget.a` clashes with reverse query name for `Gadget.b`"
+    a = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="gadgets")
+    # error: [invalid-model-definition] "Reverse accessor `Shelf.gadgets` for `Gadget.b` clashes with reverse accessor for `Gadget.a`"
+    # error: [invalid-model-definition] "Reverse query name for `Gadget.b` clashes with reverse query name for `Gadget.a`"
+    b = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="gadgets")
+    c = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="spare_gadgets")  # ok
+```
+
 ## A field default shared between instances
 
 django's system checks warn of a `JSONField`, `ArrayField` or `HStoreField` default that is neither
@@ -1664,7 +1788,7 @@ class Author(models.Model):
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True)
+    editor = models.ForeignKey(Author, on_delete=models.CASCADE, null=True, related_name="edited_books")
 
 author = Author.objects.get(pk=1)
 reveal_type(author.pk)  # revealed: int
@@ -2349,7 +2473,7 @@ class Author(models.Model):
 class Book(models.Model):
     title = models.TextField()
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
-    contributors = models.ManyToManyField(Author)
+    contributors = models.ManyToManyField(Author, related_name="contributed_books")
 
 # revealed: (self: Author, /, *, name: str | int | Combinable = ..., birthday: str | date | None | Combinable = ..., id: int | str | None | Combinable = ..., pk: int | str | None | Combinable = ...) -> None
 reveal_type(Author.__init__)

@@ -4776,6 +4776,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.check_django_field_name_list(target, assignment.value(self.module()));
         self.check_django_relation_field(assignment.value(self.module()));
         self.check_django_field_default(assignment.value(self.module()));
+        self.check_django_reverse_names(target, assignment.value(self.module()));
         self.check_drf_serializer_field(target, assignment.value(self.module()));
     }
 
@@ -4935,6 +4936,97 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             "django's system checks refuse it as `{check}`"
         ));
         diagnostic.help(hint);
+    }
+
+    /// Report each clash django's system checks refuse between a name the relation a field of a
+    /// model's body declares adds to the model it points at and a name that model has (see
+    /// [`django::reverse_name_clashes`]).
+    fn check_django_reverse_names(&self, target: &ast::Expr, value: &ast::Expr) {
+        let (ast::Expr::Name(name), ast::Expr::Call(call)) = (target, value) else {
+            return;
+        };
+        let db = self.db();
+        let Some(model) = self.class_of_body_scope(self.scope().file_scope_id(db)) else {
+            return;
+        };
+        let clashes =
+            django::reverse_name_clashes(db, self.program_environment(), model, name.id.as_str());
+        if clashes.is_empty() {
+            return;
+        }
+        let range = call
+            .arguments
+            .find_keyword("related_name")
+            .map_or(name.range(), |keyword| keyword.value.range());
+        let model = model.name(db);
+        let field = format!("{model}.{}", name.id);
+        for clash in clashes {
+            let Some(builder) = self.context.report_lint(&INVALID_MODEL_DEFINITION, range) else {
+                return;
+            };
+            let (message, check, hint) = match &clash {
+                django::ReverseClash::AccessorField { target, accessor } => (
+                    format!(
+                        "Reverse accessor `{target}.{accessor}` for `{field}` clashes with field \
+                         name `{target}.{accessor}`"
+                    ),
+                    "fields.E302",
+                    format!(
+                        "rename field `{target}.{accessor}`, or add or change a `related_name` \
+                         argument to the definition for `{field}`"
+                    ),
+                ),
+                django::ReverseClash::QueryNameField {
+                    target,
+                    field: clashing,
+                } => (
+                    format!(
+                        "Reverse query name for `{field}` clashes with field name \
+                         `{target}.{clashing}`"
+                    ),
+                    "fields.E303",
+                    format!(
+                        "rename field `{target}.{clashing}`, or add or change a `related_name` \
+                         argument to the definition for `{field}`"
+                    ),
+                ),
+                django::ReverseClash::Accessor {
+                    target,
+                    accessor,
+                    other_model,
+                    other_field,
+                } => (
+                    format!(
+                        "Reverse accessor `{target}.{accessor}` for `{field}` clashes with \
+                         reverse accessor for `{other_model}.{other_field}`"
+                    ),
+                    "fields.E304",
+                    format!(
+                        "add or change a `related_name` argument to the definition for \
+                         `{field}` or `{other_model}.{other_field}`"
+                    ),
+                ),
+                django::ReverseClash::QueryName {
+                    other_model,
+                    other_field,
+                } => (
+                    format!(
+                        "Reverse query name for `{field}` clashes with reverse query name for \
+                         `{other_model}.{other_field}`"
+                    ),
+                    "fields.E305",
+                    format!(
+                        "add or change a `related_name` argument to the definition for \
+                         `{field}` or `{other_model}.{other_field}`"
+                    ),
+                ),
+            };
+            let mut diagnostic = builder.into_diagnostic(message);
+            diagnostic.info(format_args!(
+                "django's system checks refuse it as `{check}`"
+            ));
+            diagnostic.help(hint);
+        }
     }
 
     /// Report a field of a model's body whose default django's system checks warn is shared
@@ -6001,6 +6093,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if let Some(value) = &assignment.value {
                 self.check_django_relation_field(value);
                 self.check_django_field_default(value);
+                self.check_django_reverse_names(&assignment.target, value);
                 self.check_drf_serializer_field(&assignment.target, value);
             }
         } else {
