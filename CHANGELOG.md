@@ -69,6 +69,16 @@ uv add --dev "basedpython>=0.0.7"
     `bulk_create()`'s, `in_bulk()`'s and `dates()`'s field names, a name `only()` or `defer()` is
     given past a field that is no relation, `values_list()` given `flat` with `named` or with more
     than one field, and a `-` prefix outside an ordering
+- a change to the query of a sliced queryset, as `Book.objects.all()[:5].filter(...)`, `.delete()`
+    or `.order_by(...)`, is reported as `sliced-queryset-change`
+- the `Q`s an expression holds, as `Count("shelf", filter=Q(...))` or `When(Q(...), then=1)`, are
+    checked as lookups and renamed with the fields they name
+- a lookup takes what the field's own preparation of its value takes, as `filter(active="t")` or
+    `filter(count=Decimal("1.5"))`
+- a manager has the `QuerySet` methods django copies onto it that its stub leaves out, as
+    `fetch_mode()`
+- renaming a field rewrites `get_<name>_display()`, `get_next_by_<name>()` and
+    `get_previous_by_<name>()`, and a relation's attname in a drf serializer's `Meta.fields`
 - a model form's or filterset's `Meta.fields` may name only a field it declares beside the model's,
     and a `Meta` deriving from another names the other's model
 - the options of an abstract model's `Meta` are checked for the models that inherit them
