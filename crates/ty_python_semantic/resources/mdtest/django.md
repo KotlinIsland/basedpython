@@ -2296,8 +2296,11 @@ reveal_type(Book.objects.values_list("author", flat=True))  # revealed: QuerySet
 # error: [invalid-field-lookup] "Model `Author` has no field `nam`"
 Author.objects.filter(nam="x")
 
-# error: [invalid-field-lookup] "Value for `name__startswith` has type `Literal[1]`, but `Author` expects `str | None`"
-Author.objects.filter(name__startswith=1)
+# django's pattern lookups make a string of their value with `str()`
+Author.objects.filter(name__startswith=1)  # ok
+
+# error: [invalid-field-lookup] "Value for `age__gt` has type `list[int]`"
+Author.objects.filter(age__gt=[1])
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nope`"
 Author.objects.create(nope="x")

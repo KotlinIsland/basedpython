@@ -9135,11 +9135,13 @@ fn concrete_lookup_operand<'db>(
         ("exact" | "iexact" | "gt" | "gte" | "lt" | "lte", _)
         | ("contains" | "contained_by", ContainmentLookups::Value) => set_type,
         ("contains", ContainmentLookups::Unchecked) | ("contained_by", _) => return None,
-        (
-            "contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith"
-            | "regex" | "iregex" | "search" | "trigram_similar",
-            _,
-        ) => KnownClass::Str.to_instance(db, env),
+        // django's `PatternLookup` makes a string of its value with `str()`
+        ("contains" | "icontains" | "startswith" | "istartswith" | "endswith" | "iendswith", _) => {
+            KnownClass::Object.to_instance(db, env)
+        }
+        ("regex" | "iregex" | "search" | "trigram_similar", _) => {
+            KnownClass::Str.to_instance(db, env)
+        }
         ("isnull", _) => KnownClass::Bool.to_instance(db, env),
         // date/time transforms chain further — skip rather than risk a false positive
         _ => return None,

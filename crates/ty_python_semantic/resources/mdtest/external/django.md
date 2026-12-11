@@ -2858,8 +2858,11 @@ Author.objects.values("name")
 # error: [invalid-field-lookup] "Model `Author` has no field `nam`"
 Author.objects.filter(nam="x")
 
-# error: [invalid-field-lookup] "Value for `name__startswith` has type `Literal[1]`, but `Author` expects `str | None`"
-Author.objects.filter(name__startswith=1)
+# django makes a string of a pattern lookup's value
+Author.objects.filter(name__startswith=1)  # ok
+
+# error: [invalid-field-lookup] "Value for `age__gt` has type `list[int]`, but `Author` expects `SupportsInt | Buffer | str | ... omitted 4 union elements`"
+Author.objects.filter(age__gt=[1])
 
 # error: [invalid-field-lookup] "Model `Author` has no field `nom`"
 Author.objects.create(nom="typo")
@@ -3083,8 +3086,8 @@ Flag.objects.filter(count=datetime.date(2020, 1, 1))
 ## The value of a `contains` lookup on a `JSONField`
 
 `JSONField` registers lookups of its own for `contains` and `contained_by`, which take a json value
-and prepare it as the field prepares its own, where a text field's `contains` takes a string to
-match:
+and prepare it as the field prepares its own, where the `contains` of other fields matches a string
+django makes of any value with `str()`:
 
 `manage.py`:
 
@@ -3111,6 +3114,7 @@ Doc.objects.filter(data__contains={"a": 1})  # ok
 Doc.objects.filter(data__contains=[1, 2])  # ok
 Doc.objects.filter(data__contained_by={"a": 1})  # ok
 Doc.objects.filter(title__contains="a")  # ok
+Doc.objects.filter(title__contains=1)  # ok
 ```
 
 ## A negative index of a queryset
