@@ -1852,9 +1852,10 @@ def _(token: Token):
     Token.objects.filter(pk=token.uid)  # ok
     Shelf.objects.filter(pk=F("code"))  # ok
     Shelf(pk="a")  # ok
+    Token.objects.filter(pk=1)  # ok
 
-    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[1]`, but `Token` expects `str | UUID | Combinable | None`"
-    Token.objects.filter(pk=1)
+    # error: [invalid-field-lookup] "Value for `pk` has type `Literal[b"1"]`, but `Token` expects `str | UUID | Combinable | int | None`"
+    Token.objects.filter(pk=b"1")
     Shelf(pk=b"a")  # error: [invalid-argument-type]
 ```
 
@@ -2915,6 +2916,62 @@ def pick(count: int | None, counts: list[int]):
     Book.objects.exclude(pages__in=count)
     # error: [invalid-field-lookup] "Value for `author__in` has type `Literal[5]`, but `Book` expects an iterable or an expression"
     Book.objects.filter(author__in=5)
+```
+
+## The value of a lookup on a `UUIDField`
+
+django prepares a lookup's value with the field's `to_python`, and a `UUIDField`'s reads an `int` as
+`UUID(int=...)`, which its `__set__` doesn't take. so does a subclass, through `pk` as well, unless
+it overrides how the value is prepared:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+import uuid
+from typing import override
+
+from django.db import models
+
+class Token(models.Model):
+    uid = models.UUIDField(primary_key=True, default=uuid.uuid4)
+
+class Grant(models.Model):
+    token = models.ForeignKey(Token, on_delete=models.CASCADE)
+
+class PlainUUIDField(models.UUIDField):
+    pass
+
+class TextUUIDField(models.UUIDField):
+    @override
+    def to_python(self, value: str | uuid.UUID) -> uuid.UUID:
+        return uuid.UUID(str(value))
+
+class Device(models.Model):
+    serial = PlainUUIDField()
+    code = TextUUIDField()
+
+Token.objects.filter(pk=1)  # ok
+Token.objects.filter(uid__gt=1)  # ok
+Grant.objects.filter(token__pk=1)  # ok
+Token.objects.filter(uid=uuid.uuid4())  # ok
+Device.objects.filter(serial=1)  # ok
+
+# error: [invalid-field-lookup] "Value for `uid` has type `float`, but `Token` expects `str | UUID | Combinable | int | None`"
+Token.objects.filter(uid=1.5)
+# error: [invalid-field-lookup] "Value for `code` has type `Literal[1]`, but `Device` expects `str | UUID | Combinable | None`"
+Device.objects.filter(code=1)
 ```
 
 ## A negative index of a queryset

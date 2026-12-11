@@ -8973,10 +8973,11 @@ pub(in crate::types) fn walk_lookup<'db>(
             );
         }
 
+        let value_type = lookup_value_type(db, env, &field);
         if is_last {
             return done(
                 FieldResolution::Resolved {
-                    operand: Some(LookupOperand::Value(field.set_type)),
+                    operand: Some(LookupOperand::Value(value_type)),
                 },
                 walked,
             );
@@ -8986,8 +8987,50 @@ pub(in crate::types) fn walk_lookup<'db>(
             model,
             names: SegmentNames::Lookup,
         }));
-        let operand = concrete_lookup_operand(db, env, field.set_type, &segments[index + 1..]);
+        let operand = concrete_lookup_operand(db, env, value_type, &segments[index + 1..]);
         return done(FieldResolution::Resolved { operand }, walked);
+    }
+}
+
+/// what a lookup takes on the concrete field `field`: what its `__set__` takes, and what django
+/// prepares the value with besides. a `UUIDField`'s `get_prep_value` and `get_db_prep_value` read
+/// the value with its `to_python`, which takes an `int` as `UUID(int=...)`. the stubs declare
+/// `to_python` as taking anything, so this is read off django's own class, and only where no
+/// class before it overrides how the value is prepared. an assignment isn't widened: the instance
+/// keeps the `int`, which a read then gives
+fn lookup_value_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &FieldRef<'db>,
+) -> Type<'db> {
+    let reads_int = field
+        .declared_type
+        .and_then(|ty| nominal_class(db, env, ty))
+        .is_some_and(|class| {
+            class
+                .iter_mro(db)
+                .filter_map(ClassBase::into_class)
+                .find_map(|ancestor| {
+                    if is_class_named(db, ancestor, "django.db.models.fields", "UUIDField") {
+                        return Some(true);
+                    }
+                    let body = ancestor.class_literal(db).as_static()?.body_scope(db);
+                    ["to_python", "get_prep_value", "get_db_prep_value"]
+                        .iter()
+                        .any(|name| body_has(db, body, name))
+                        .then_some(false)
+                })
+                .unwrap_or(false)
+        });
+    if reads_int {
+        UnionType::from_two_elements(
+            db,
+            env,
+            field.set_type,
+            KnownClass::Int.to_instance(db, env),
+        )
+    } else {
+        field.set_type
     }
 }
 
