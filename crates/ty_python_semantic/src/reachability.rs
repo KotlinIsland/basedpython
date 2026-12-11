@@ -194,7 +194,7 @@
 //! [bdd]: https://en.wikipedia.org/wiki/Binary_decision_diagram
 
 use crate::ProgramEnvironment;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 use crate::types::context_sensitive::case_name_pattern_type;
@@ -222,6 +222,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_index::{Idx, IndexSlice};
 use ruff_python_ast as ast;
 use ruff_python_ast::NodeIndex;
+use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::name::Name;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -728,44 +729,6 @@ fn predicate_scope<'db>(db: &'db dyn Db, predicate: &Predicate<'db>) -> ScopeId<
     }
 }
 
-/// basedpython: the first node a walk from `id` decides with a query, the one with the latest
-/// predicate among those right below the atoms a reader supplies, which a diagram orders above
-/// every other atom
-fn first_queried_node(
-    constraints: &ReachabilityConstraints,
-    predicates: &IndexSlice<ScopedPredicateId, Predicate<'_>>,
-    id: ScopedReachabilityConstraintId,
-) -> Option<InteriorNode> {
-    if terminal_reachability(id).is_some() {
-        return None;
-    }
-    let root = constraints.get_interior_node(id);
-    if !matches!(
-        predicates[root.atom()].node,
-        PredicateNode::ReadAsType { .. }
-    ) {
-        return Some(root);
-    }
-    let mut pending = vec![id];
-    let mut seen = FxHashSet::default();
-    let mut first: Option<InteriorNode> = None;
-    while let Some(id) = pending.pop() {
-        if terminal_reachability(id).is_some() || !seen.insert(id) {
-            continue;
-        }
-        let node = constraints.get_interior_node(id);
-        if matches!(
-            predicates[node.atom()].node,
-            PredicateNode::ReadAsType { .. }
-        ) {
-            pending.extend([node.if_true(), node.if_ambiguous(), node.if_false()]);
-        } else if first.is_none_or(|first| first.atom() < node.atom()) {
-            first = Some(node);
-        }
-    }
-    first
-}
-
 /// Infers complete blocks of call predicates at or before the given predicate, in source order.
 ///
 /// Predicate IDs are assigned in source order, but the decision diagrams intentionally order
@@ -945,53 +908,66 @@ fn evaluate_reachability_constraint_reading<'db>(
         }
         _ => (predicate_scope(db, &predicates[root.atom()]), None),
     };
-    if let Some(first_queried) = first_queried_node(constraints, predicates, id) {
-        analyze_non_terminal_calls_up_to_predicate(db, scope, predicates, first_queried);
-    }
+    // in a `.by` file the root can be a reading atom, ordered below atoms with greater ids, but
+    // the calls of statements never sit inside an operand, so none is ordered below it
+    analyze_non_terminal_calls_up_to_predicate(db, scope, predicates, root);
 
+    let predicates = PredicateEvaluator {
+        entries: predicates,
+        cache: predicate_cache,
+        reads_as_type,
+    };
     evaluate_reachability_path(
         db,
         scope,
         constraints,
-        PredicateEvaluator {
-            entries: predicates,
-            cache: predicate_cache,
-            reads_as_type,
-        },
+        predicates,
         id,
         INITIAL_CHECKPOINT_MASK,
+        None,
     )
-    .resolve(db, scope)
+    .resolve(db, scope, constraints, predicates, None)
 }
 
-/// basedpython: the reachability of `id` decided only by its terminals and the readings of the
-/// boolean operations gating it, each read as a value as an evaluation answering no reading
-/// does ([`analyze_predicate`]), and `Ambiguous` where an atom only types decide is reached
+/// basedpython: the reachability of `id` with each boolean operation gating it read as a value,
+/// as an evaluation answering no reading does ([`analyze_predicate`]), and every other atom left
+/// undecided, so `Ambiguous` unless the readings alone decide it
 ///
 /// a `.by` operand is gated on its short-circuit or on its operation being read as a type, so
 /// the walrus in `0 and (y := "s")` is reached under a reading atom alone, where in python the
-/// literal `0` already makes the gate `ALWAYS_FALSE`. the reading atoms are ordered above every
-/// other, so this follows one path
+/// literal `0` already makes the gate `ALWAYS_FALSE`
 pub(crate) fn reachability_by_readings(
     constraints: &ReachabilityConstraints,
     predicates: &IndexSlice<ScopedPredicateId, Predicate<'_>>,
-    mut id: ScopedReachabilityConstraintId,
+    id: ScopedReachabilityConstraintId,
 ) -> Truthiness {
-    loop {
+    let mut pending = vec![id];
+    let mut seen = FxHashSet::default();
+    let mut reached = None;
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
         if let Some(reachability) = terminal_reachability(id) {
-            return reachability;
+            if reached.is_some_and(|reached| reached != reachability) {
+                return Truthiness::Ambiguous;
+            }
+            reached = Some(reachability);
+            continue;
         }
         let node = constraints.get_interior_node(id);
         let predicate = &predicates[node.atom()];
-        if !matches!(predicate.node, PredicateNode::ReadAsType { .. }) {
-            return Truthiness::Ambiguous;
-        }
-        id = if predicate.is_positive {
-            node.if_false()
+        if matches!(predicate.node, PredicateNode::ReadAsType { .. }) {
+            pending.push(if predicate.is_positive {
+                node.if_false()
+            } else {
+                node.if_true()
+            });
         } else {
-            node.if_true()
-        };
+            pending.extend([node.if_true(), node.if_ambiguous(), node.if_false()]);
+        }
     }
+    reached.unwrap_or(Truthiness::Ambiguous)
 }
 
 /// Evaluates the normal continuation captured by a deferred `finally` predicate.
@@ -1062,15 +1038,77 @@ enum ReachabilitySegment {
 }
 
 impl ReachabilitySegment {
-    fn resolve<'db>(mut self, db: &'db dyn Db, scope: ScopeId<'db>) -> Truthiness {
+    /// finishes the evaluation, taking each suffix from its checkpoint where `predicates` reads
+    /// every boolean operation the checkpoint's walk answered as a value, and walking it here
+    /// otherwise. `readings` collects the reading atoms answered in the checkpoints taken
+    fn resolve<'db>(
+        mut self,
+        db: &'db dyn Db,
+        scope: ScopeId<'db>,
+        constraints: &ReachabilityConstraints,
+        predicates: PredicateEvaluator<'_, 'db>,
+        mut readings: Option<&mut Vec<ScopedPredicateId>>,
+    ) -> Truthiness {
         loop {
             match self {
                 Self::Complete(result) => return result,
                 Self::Continue { id, mask } => {
-                    self = evaluate_reachability_checkpoint(db, scope, id, mask);
+                    let checkpoint = evaluate_reachability_checkpoint(db, scope, id, mask);
+                    let key = CheckpointKey::Reachability { scope, id, mask };
+                    self = if predicates.reads_each_as_value(db, key, &checkpoint.readings) {
+                        if let Some(readings) = readings.as_deref_mut() {
+                            readings.extend_from_slice(&checkpoint.readings);
+                        }
+                        checkpoint.segment
+                    } else {
+                        evaluate_reachability_path(
+                            db,
+                            scope,
+                            constraints,
+                            predicates,
+                            id,
+                            mask,
+                            readings.as_deref_mut(),
+                        )
+                    };
                 }
             }
         }
+    }
+}
+
+/// basedpython: a checkpointed segment, and the reading atoms its walk answered, each reading its
+/// operation as a value
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+struct CheckpointSegment {
+    segment: ReachabilitySegment,
+    readings: Box<[ScopedPredicateId]>,
+}
+
+/// basedpython: a checkpoint, by the arguments of its query
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CheckpointKey<'db> {
+    /// the segment starting from `id` with `mask` in `scope`'s reachability diagram
+    Reachability {
+        scope: ScopeId<'db>,
+        id: ScopedReachabilityConstraintId,
+        mask: u32,
+    },
+    /// the suffix from `constraint` in `scope`'s narrowing diagram, narrowing `place` from
+    /// `base_ty`
+    Narrowing {
+        scope: ScopeId<'db>,
+        place: ScopedPlaceId,
+        constraint: ScopedNarrowingConstraint,
+        base_ty: Type<'db>,
+    },
+}
+
+/// basedpython: the boolean operation `predicate` reads, if it is a reading atom
+fn reading_operation(predicate: &Predicate<'_>) -> Option<(NodeIndex, TextRange)> {
+    match predicate.node {
+        PredicateNode::ReadAsType { bool_op, range, .. } => Some((bool_op, range)),
+        _ => None,
     }
 }
 
@@ -1079,6 +1117,28 @@ impl ReachabilitySegment {
 pub(crate) trait ReadsAsType<'db> {
     /// whether the operation `bool_op`, spanning `range`, is read as a type expression
     fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool;
+
+    /// whether the operation of every reading atom in `readings`, the ones the walk of
+    /// `checkpoint` answered, is read as a value
+    fn reads_each_as_value(
+        &self,
+        db: &'db dyn Db,
+        _checkpoint: CheckpointKey<'db>,
+        predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+        readings: &[ScopedPredicateId],
+    ) -> bool {
+        readings.iter().all(|&id| {
+            reading_operation(&predicates[id])
+                .is_none_or(|(bool_op, range)| !self.reads_as_type(db, bool_op, range))
+        })
+    }
+
+    /// whether every operation is read as a value, so a formula can be narrowed as its
+    /// [`NarrowingConstraints::value_reading`]. a reader that records its answers counts a yes
+    /// as an answer for every operation it has yet to record
+    fn reads_every_operation_as_value(&self, _db: &'db dyn Db) -> bool {
+        false
+    }
 }
 
 impl<'db, F: Fn(NodeIndex) -> bool> ReadsAsType<'db> for F {
@@ -1098,11 +1158,34 @@ impl<'db, F: Fn(NodeIndex) -> bool> ReadsAsType<'db> for F {
 pub(crate) struct EnclosingReading<'db> {
     file: ProgramFile<'db>,
     root: TextRange,
+    /// how each enclosing operation is taken, as a walk asks about one at every node it reads
+    answers: RefCell<FxHashMap<NodeIndex, bool>>,
+    /// whether any enclosing operation is read as a type
+    reads_any_as_type: OnceCell<bool>,
 }
 
 impl<'db> EnclosingReading<'db> {
     pub(crate) fn new(file: ProgramFile<'db>, root: TextRange) -> Self {
-        Self { file, root }
+        Self {
+            file,
+            root,
+            answers: RefCell::default(),
+            reads_any_as_type: OnceCell::new(),
+        }
+    }
+
+    fn reads_any_as_type(&self, db: &'db dyn Db) -> bool {
+        *self.reads_any_as_type.get_or_init(|| {
+            let module = parsed_module(db, self.file.python_file(db)).load(db);
+            covering_node(module.syntax().into(), self.root)
+                .ancestors()
+                .any(|node| {
+                    node.as_expr_bool_op().is_some_and(|operation| {
+                        self.reads_as_type(db, operation.node_index.load(), operation.range())
+                            == Some(true)
+                    })
+                })
+        })
     }
 
     /// whether `bool_op`, spanning `range`, is taken as a type expression, `None` when it does
@@ -1116,9 +1199,12 @@ impl<'db> EnclosingReading<'db> {
         if range == self.root || !range.contains_range(self.root) {
             return None;
         }
-        Some(operand_holding_runs_only_as_type(
-            db, self.file, bool_op, self.root,
-        ))
+        if let Some(&answer) = self.answers.borrow().get(&bool_op) {
+            return Some(answer);
+        }
+        let answer = operand_holding_runs_only_as_type(db, self.file, bool_op, self.root);
+        self.answers.borrow_mut().insert(bool_op, answer);
+        Some(answer)
     }
 }
 
@@ -1165,6 +1251,7 @@ fn operand_runs_only_as_type<'db>(
         file,
         bool_op,
         operand,
+        answers: RefCell::default(),
     };
     !is_range_reachable_reading(db, index, scope, operand, &reading)
 }
@@ -1175,14 +1262,21 @@ struct OperandAsValue<'db> {
     file: ProgramFile<'db>,
     bool_op: NodeIndex,
     operand: TextRange,
+    /// how each operation around `operand` is taken, see [`EnclosingReading`]
+    answers: RefCell<FxHashMap<NodeIndex, bool>>,
 }
 
 impl<'db> ReadsAsType<'db> for OperandAsValue<'db> {
     fn reads_as_type(&self, db: &'db dyn Db, bool_op: NodeIndex, range: TextRange) -> bool {
-        bool_op != self.bool_op
-            && range != self.operand
-            && range.contains_range(self.operand)
-            && operand_holding_runs_only_as_type(db, self.file, bool_op, self.operand)
+        if bool_op == self.bool_op || range == self.operand || !range.contains_range(self.operand) {
+            return false;
+        }
+        if let Some(&answer) = self.answers.borrow().get(&bool_op) {
+            return answer;
+        }
+        let answer = operand_holding_runs_only_as_type(db, self.file, bool_op, self.operand);
+        self.answers.borrow_mut().insert(bool_op, answer);
+        answer
     }
 }
 
@@ -1206,10 +1300,29 @@ impl<'a, 'db> PredicateEvaluator<'a, 'db> {
         }
     }
 
-    /// basedpython: whether `id` is an atom a reader supplies the truth of, which a diagram
-    /// orders above every atom a query decides, so no cached suffix holds one
+    /// basedpython: whether `id` is an atom a reader supplies the truth of
     fn is_read_by_reader(&self, id: ScopedPredicateId) -> bool {
         matches!(self.entries[id].node, PredicateNode::ReadAsType { .. })
+    }
+
+    /// basedpython: whether this reads as a value the operation of every reading atom in
+    /// `readings`, the ones the walk of `checkpoint` answered, as an evaluation without a reader
+    /// does
+    fn reads_each_as_value(
+        &self,
+        db: &'db dyn Db,
+        checkpoint: CheckpointKey<'db>,
+        readings: &[ScopedPredicateId],
+    ) -> bool {
+        self.reads_as_type.is_none_or(|reads_as_type| {
+            reads_as_type.reads_each_as_value(db, checkpoint, self.entries, readings)
+        })
+    }
+
+    /// basedpython: see [`ReadsAsType::reads_every_operation_as_value`]
+    fn reads_every_operation_as_value(&self, db: &'db dyn Db) -> bool {
+        self.reads_as_type
+            .is_none_or(|reads_as_type| reads_as_type.reads_every_operation_as_value(db))
     }
 
     fn evaluate(
@@ -1247,6 +1360,7 @@ fn evaluate_reachability_path<'db>(
     predicates: PredicateEvaluator<'_, 'db>,
     mut id: ScopedReachabilityConstraintId,
     mask: u32,
+    mut readings: Option<&mut Vec<ScopedPredicateId>>,
 ) -> ReachabilitySegment {
     let env = ProgramEnvironment::from_scope(scope);
     let mut boundary = CheckpointBoundary::default();
@@ -1262,6 +1376,8 @@ fn evaluate_reachability_path<'db>(
             reachability
         } else {
             let node = constraints.get_interior_node(id);
+            // a reading atom is ordered by where its operation ends, not by its id, so only the
+            // other atoms, whose ids decrease along every path, place a boundary
             if !predicates.is_read_by_reader(node.atom()) && boundary.crossed(node.atom(), mask) {
                 // Widen the alignment eightfold at each checkpoint to keep the number of
                 // lookups logarithmic. After ten shifts the mask is zero and the walk finishes
@@ -1273,8 +1389,13 @@ fn evaluate_reachability_path<'db>(
                 if pending.is_empty() && result.is_always_true() {
                     return next;
                 }
-                next.resolve(db, scope)
+                next.resolve(db, scope, constraints, predicates, readings.as_deref_mut())
             } else {
+                if let Some(readings) = readings.as_deref_mut()
+                    && predicates.is_read_by_reader(node.atom())
+                {
+                    readings.push(node.atom());
+                }
                 id = match predicates.evaluate(db, &env, node.atom()) {
                     Truthiness::AlwaysTrue => node.if_true(),
                     Truthiness::Ambiguous => node.if_ambiguous(),
@@ -1307,8 +1428,11 @@ fn evaluate_reachability_path<'db>(
 /// Returning a continuation keeps consecutive segments of a linear path independent during
 /// both cold evaluation and Salsa validation after an edit.
 #[salsa::tracked(
-    returns(copy),
-    cycle_initial = |_, _, _, _, _, _| ReachabilitySegment::Complete(Truthiness::Ambiguous),
+    returns(ref),
+    cycle_initial = |_, _, _, _, _, _| CheckpointSegment {
+        segment: ReachabilitySegment::Complete(Truthiness::Ambiguous),
+        readings: Box::default(),
+    },
     heap_size = get_size2::GetSize::get_heap_size
 )]
 fn evaluate_reachability_checkpoint<'db>(
@@ -1316,17 +1440,25 @@ fn evaluate_reachability_checkpoint<'db>(
     scope: ScopeId<'db>,
     id: ScopedReachabilityConstraintId,
     mask: u32,
-) -> ReachabilitySegment {
+) -> CheckpointSegment {
     let use_def = use_def_map(db, scope);
     let predicates = use_def.predicates();
-    evaluate_reachability_path(
+    let mut readings = Vec::new();
+    let segment = evaluate_reachability_path(
         db,
         scope,
         use_def.reachability_constraints(),
         PredicateEvaluator::uncached(predicates),
         id,
         mask,
-    )
+        Some(&mut readings),
+    );
+    readings.sort_unstable();
+    readings.dedup();
+    CheckpointSegment {
+        segment,
+        readings: readings.into_boxed_slice(),
+    }
 }
 
 pub(crate) trait ReachabilityConstraintsExtension<'db> {
@@ -1485,13 +1617,22 @@ impl<'db> ProjectedNarrowingCheckpoint<'db> {
 /// contribute their cached types and terminal shape. Nonterminal suffixes are expanded locally only
 /// when simplifying a join requires their predicates.
 #[salsa::tracked(
-    returns(copy),
-    cycle_initial = |_, id, _, _, _, _, _| ProjectedNarrowingCheckpoint::Narrowed(Type::divergent(id)),
-    cycle_fn = |db: &'db dyn Db, cycle, previous: &ProjectedNarrowingCheckpoint<'db>, result: ProjectedNarrowingCheckpoint<'db>, scope: ScopeId<'db>, _, _, base_ty| {
-        match result {
-            ProjectedNarrowingCheckpoint::Narrowed(ty) => ProjectedNarrowingCheckpoint::Narrowed(
-                ty.cycle_normalized(db, &ProgramEnvironment::from_scope(scope), previous.ty(base_ty), cycle)
-            ),
+    returns(ref),
+    cycle_initial = |_, id, _, _, _, _, _| NarrowingCheckpoint {
+        projection: ProjectedNarrowingCheckpoint::Narrowed(Type::divergent(id)),
+        readings: Box::default(),
+    },
+    cycle_fn = |db: &'db dyn Db, cycle, previous: &NarrowingCheckpoint<'db>, result: NarrowingCheckpoint<'db>, scope: ScopeId<'db>, _, _, base_ty| {
+        match result.projection {
+            ProjectedNarrowingCheckpoint::Narrowed(ty) => NarrowingCheckpoint {
+                projection: ProjectedNarrowingCheckpoint::Narrowed(ty.cycle_normalized(
+                    db,
+                    &ProgramEnvironment::from_scope(scope),
+                    previous.projection.ty(base_ty),
+                    cycle,
+                )),
+                readings: result.readings,
+            },
             _ => result,
         }
     },
@@ -1503,7 +1644,7 @@ fn evaluate_projected_narrowing_checkpoint<'db>(
     place: ScopedPlaceId,
     constraint: ScopedNarrowingConstraint,
     base_ty: Type<'db>,
-) -> ProjectedNarrowingCheckpoint<'db> {
+) -> NarrowingCheckpoint<'db> {
     let env = ProgramEnvironment::from_scope(scope);
     let use_def = use_def_map(db, scope);
     let evaluator = use_def.narrowing_evaluator(constraint);
@@ -1517,11 +1658,26 @@ fn evaluate_projected_narrowing_checkpoint<'db>(
         base_ty,
     );
     let root = projector.project(constraint, false);
-    match root {
+    let projection = match root {
         ProjectedNarrowingNodeId::ALWAYS_FALSE => ProjectedNarrowingCheckpoint::Unreachable,
         ProjectedNarrowingNodeId::ALWAYS_TRUE => ProjectedNarrowingCheckpoint::Unconstrained,
         _ => ProjectedNarrowingCheckpoint::Narrowed(projector.narrow_projected(root, base_ty)),
+    };
+    let mut readings = projector.readings;
+    readings.sort_unstable();
+    readings.dedup();
+    NarrowingCheckpoint {
+        projection,
+        readings: readings.into_boxed_slice(),
     }
+}
+
+/// basedpython: a narrowed suffix, and the reading atoms its projection answered, each reading
+/// its operation as a value
+#[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct NarrowingCheckpoint<'db> {
+    projection: ProjectedNarrowingCheckpoint<'db>,
+    readings: Box<[ScopedPredicateId]>,
 }
 
 type ProjectionCache = FxHashMap<ScopedNarrowingConstraint, ProjectedNarrowingNodeId>;
@@ -1540,6 +1696,8 @@ pub(crate) struct NarrowingProjector<'a, 'db> {
     other_projections: FxHashMap<Type<'db>, ProjectionCache>,
     graph: ProjectedNarrowingGraph<'db>,
     narrowed_cache: FxHashMap<(ProjectedNarrowingNodeId, Type<'db>), Type<'db>>,
+    /// basedpython: the reading atoms the projection answered, see [`NarrowingCheckpoint`]
+    readings: Vec<ScopedPredicateId>,
 }
 
 impl<'a, 'db> NarrowingProjector<'a, 'db> {
@@ -1565,6 +1723,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             other_projections: FxHashMap::default(),
             graph: ProjectedNarrowingGraph::default(),
             narrowed_cache: FxHashMap::default(),
+            readings: Vec::new(),
         }
     }
 
@@ -1596,6 +1755,18 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
         // Avoid evaluating unrelated expressions, which can introduce inference cycles.
         if self.narrowing_predicates.is_empty() {
             return base_ty;
+        }
+
+        let constraint = match self.constraints.value_reading(constraint) {
+            Some(value_reading) if self.predicates.reads_every_operation_as_value(self.db) => {
+                value_reading
+            }
+            _ => constraint,
+        };
+        match constraint {
+            ScopedNarrowingConstraint::ALWAYS_TRUE => return base_ty,
+            ScopedNarrowingConstraint::ALWAYS_FALSE => return Type::Never,
+            _ => {}
         }
 
         // Keep the current type out of the key for every visited node. Only places with
@@ -1876,33 +2047,49 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                                     | PredicateNode::FinallyNormalPathImpossible { .. }
                             ))
                     {
+                        let scope = predicate_scope(db, &predicate);
                         let checkpoint = evaluate_projected_narrowing_checkpoint(
                             db,
-                            predicate_scope(db, &predicate),
+                            scope,
                             self.place,
                             id,
                             self.base_ty,
                         );
-                        let projected = match checkpoint {
-                            ProjectedNarrowingCheckpoint::Unreachable => {
-                                ProjectedNarrowingNodeId::ALWAYS_FALSE
-                            }
-                            ProjectedNarrowingCheckpoint::Unconstrained => {
-                                ProjectedNarrowingNodeId::ALWAYS_TRUE
-                            }
-                            ProjectedNarrowingCheckpoint::Narrowed(ty) => {
-                                let projected = ProjectedNarrowingNodeId(self.graph.nodes.len());
-                                self.graph.nodes.push(ProjectedNarrowingEntry::Checkpoint {
-                                    constraint: id,
-                                    ty,
-                                });
-                                self.graph.referenced.push(false);
-                                self.graph.joins.push(false);
-                                projected
-                            }
+                        let key = CheckpointKey::Narrowing {
+                            scope,
+                            place: self.place,
+                            constraint: id,
+                            base_ty: self.base_ty,
                         };
-                        self.project_cache.insert(id, projected);
-                        continue;
+                        // the checkpoint read each operation as a value, so where this reads
+                        // one of them as a type the suffix is projected here
+                        if self
+                            .predicates
+                            .reads_each_as_value(db, key, &checkpoint.readings)
+                        {
+                            self.readings.extend_from_slice(&checkpoint.readings);
+                            let projected = match checkpoint.projection {
+                                ProjectedNarrowingCheckpoint::Unreachable => {
+                                    ProjectedNarrowingNodeId::ALWAYS_FALSE
+                                }
+                                ProjectedNarrowingCheckpoint::Unconstrained => {
+                                    ProjectedNarrowingNodeId::ALWAYS_TRUE
+                                }
+                                ProjectedNarrowingCheckpoint::Narrowed(ty) => {
+                                    let projected =
+                                        ProjectedNarrowingNodeId(self.graph.nodes.len());
+                                    self.graph.nodes.push(ProjectedNarrowingEntry::Checkpoint {
+                                        constraint: id,
+                                        ty,
+                                    });
+                                    self.graph.referenced.push(false);
+                                    self.graph.joins.push(false);
+                                    projected
+                                }
+                            };
+                            self.project_cache.insert(id, projected);
+                            continue;
+                        }
                     }
                     actions.push(Action::VisitBranches(id, node));
                     actions.push(Action::Visit(node.if_uncertain));
@@ -1929,6 +2116,9 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                         actions.push(Action::Visit(node.if_false));
                         actions.push(Action::Visit(node.if_true));
                         continue;
+                    }
+                    if self.predicates.is_read_by_reader(node.atom) {
+                        self.readings.push(node.atom);
                     }
                     let branch = match self.predicates.evaluate(self.db, self.env, node.atom) {
                         Truthiness::AlwaysTrue => node.if_true,
@@ -3182,6 +3372,12 @@ pub(crate) struct ReachabilityEvaluationCache<'db> {
     /// basedpython: how the region takes the boolean operations enclosing the node it starts
     /// from, `None` for a region no operation encloses
     enclosing: Option<Rc<EnclosingReading<'db>>>,
+    /// basedpython: the checkpoints whose readings answered as values have been added to
+    /// `value_read_bool_ops`
+    consulted_checkpoints: RefCell<FxHashSet<CheckpointKey<'db>>>,
+    /// basedpython: whether a narrowing took every operation as a value, which reads as a value
+    /// any operation the region has yet to record
+    narrowed_every_operation_as_value: Cell<bool>,
 }
 
 impl<'db> ReadsAsType<'db> for ReachabilityEvaluationCache<'db> {
@@ -3196,6 +3392,56 @@ impl<'db> ReadsAsType<'db> for ReachabilityEvaluationCache<'db> {
             self.value_read_bool_ops.borrow_mut().insert(bool_op);
         }
         read_as_type
+    }
+
+    fn reads_every_operation_as_value(&self, db: &'db dyn Db) -> bool {
+        let every = self.type_read_bool_ops.borrow().is_empty()
+            && self
+                .enclosing
+                .as_deref()
+                .is_none_or(|enclosing| !enclosing.reads_any_as_type(db));
+        if every {
+            self.narrowed_every_operation_as_value.set(true);
+        }
+        every
+    }
+
+    // a suffix can hold the reading atom of every operation before it in the scope, and a region
+    // takes the same checkpoints many times, so the operations a checkpoint answers as values are
+    // recorded the first time the region takes it
+    fn reads_each_as_value(
+        &self,
+        db: &'db dyn Db,
+        checkpoint: CheckpointKey<'db>,
+        predicates: &IndexSlice<ScopedPredicateId, Predicate<'db>>,
+        readings: &[ScopedPredicateId],
+    ) -> bool {
+        let fresh = !self.consulted_checkpoints.borrow().contains(&checkpoint);
+        let mut value_read = Vec::new();
+        for &id in readings {
+            let Some((bool_op, range)) = reading_operation(&predicates[id]) else {
+                continue;
+            };
+            if let Some(enclosing) = &self.enclosing
+                && let Some(read_as_type) = enclosing.reads_as_type(db, bool_op, range)
+            {
+                if read_as_type {
+                    return false;
+                }
+                continue;
+            }
+            if self.type_read_bool_ops.borrow().contains(&bool_op) {
+                return false;
+            }
+            if fresh {
+                value_read.push(bool_op);
+            }
+        }
+        if fresh {
+            self.consulted_checkpoints.borrow_mut().insert(checkpoint);
+            self.value_read_bool_ops.borrow_mut().extend(value_read);
+        }
+        true
     }
 }
 
@@ -3217,6 +3463,8 @@ impl<'db> ReachabilityEvaluationCache<'db> {
             entries: RefCell::new(FxHashMap::default()),
             type_read_bool_ops: RefCell::default(),
             value_read_bool_ops: RefCell::default(),
+            consulted_checkpoints: RefCell::default(),
+            narrowed_every_operation_as_value: Cell::new(false),
         }
     }
 
@@ -3224,8 +3472,10 @@ impl<'db> ReachabilityEvaluationCache<'db> {
     /// whether an evaluation already answered it as a value, so that anything the region
     /// inferred from that answer is stale
     pub(crate) fn record_type_read_bool_op(&self, bool_op: NodeIndex) -> bool {
-        self.type_read_bool_ops.borrow_mut().insert(bool_op);
-        let stale = self.value_read_bool_ops.borrow_mut().remove(&bool_op);
+        let first = self.type_read_bool_ops.borrow_mut().insert(bool_op);
+        // `|`, so the flag is cleared where the operation was also answered as a value
+        let stale = self.value_read_bool_ops.borrow_mut().remove(&bool_op)
+            | (first && self.narrowed_every_operation_as_value.replace(false));
         if stale {
             self.entries.borrow_mut().clear();
         }

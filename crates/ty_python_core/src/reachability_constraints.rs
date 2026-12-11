@@ -5,11 +5,11 @@
 use std::cmp::Ordering;
 
 use ruff_index::Idx;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::interned_nodes::{BinaryConstraintCache, ConstraintId, InternedNodes};
 use crate::narrowing_constraints::{NarrowingConstraintsBuilder, ScopedNarrowingConstraint};
-use crate::predicate::ScopedPredicateId;
+use crate::predicate::{ReaderAtoms, ScopedPredicateId};
 use crate::rank::RankBitBox;
 
 /// A ternary formula that defines under what conditions a binding is visible. (A ternary formula
@@ -188,16 +188,19 @@ pub struct ReachabilityConstraintsBuilder {
     not_cache: FxHashMap<ScopedReachabilityConstraintId, ScopedReachabilityConstraintId>,
     and_cache: BinaryConstraintCache<ScopedReachabilityConstraintId>,
     or_cache: BinaryConstraintCache<ScopedReachabilityConstraintId>,
-    /// basedpython: the atoms a reader supplies the truth of, rather than a query deciding it
-    /// ([`crate::predicate::PredicateNode::ReadAsType`]). they are ordered above every other
-    /// atom, so a cached suffix of a diagram never holds one
-    reader_atoms: FxHashSet<ScopedPredicateId>,
+    /// basedpython: where the reading atoms are ordered
+    reader_atoms: ReaderAtoms,
 }
 
 impl ReachabilityConstraintsBuilder {
-    /// basedpython: orders `atom` above every atom a query decides, see `reader_atoms`
-    pub(crate) fn mark_reader_atom(&mut self, atom: ScopedPredicateId) {
-        self.reader_atoms.insert(atom);
+    /// basedpython: see [`ReaderAtoms::open`]
+    pub(crate) fn open_reader_atom(&mut self, atom: ScopedPredicateId) {
+        self.reader_atoms.open(atom);
+    }
+
+    /// basedpython: see [`ReaderAtoms::close`]
+    pub(crate) fn close_reader_atom(&mut self, atom: ScopedPredicateId, next: ScopedPredicateId) {
+        self.reader_atoms.close(atom, next);
     }
 
     /// Returns whether new constraint combinations may lose precision at the arena limit.
@@ -239,6 +242,10 @@ impl ReachabilityConstraintsBuilder {
     /// narrowing gate is `ALWAYS_TRUE`, preserving any existing narrowing.
     /// Interior ambiguous branches are omitted because narrowing follows the
     /// runtime-true or runtime-false path of each predicate.
+    ///
+    /// basedpython: nodes are copied in place rather than combined, which keeps the narrowing
+    /// diagram ordered only because both builders open and close the same reading atoms at the
+    /// same predicates ([`ReaderAtoms`])
     pub(crate) fn narrowing_gate(
         &self,
         root: ScopedReachabilityConstraintId,
@@ -321,6 +328,9 @@ impl ReachabilityConstraintsBuilder {
     /// since there are often repeated combinations of `Predicate`s from earlier in the
     /// file.
     ///
+    /// basedpython: a reading atom is the exception, ordered by where its operation ends
+    /// rather than by its id ([`ReaderAtoms::rank`])
+    ///
     /// [1]: https://github.com/astral-sh/ruff/pull/20098
     fn cmp_atoms(
         &self,
@@ -334,13 +344,12 @@ impl ReachabilityConstraintsBuilder {
         } else if b.is_terminal() {
             Ordering::Less
         } else {
-            let (a, b) = (self.interiors[a].atom, self.interiors[b].atom);
             // See https://github.com/astral-sh/ruff/pull/20098 for an explanation of why this
             // ordering is reversed.
             self.reader_atoms
-                .contains(&b)
-                .cmp(&self.reader_atoms.contains(&a))
-                .then_with(|| a.cmp(&b).reverse())
+                .rank(self.interiors[a].atom)
+                .cmp(&self.reader_atoms.rank(self.interiors[b].atom))
+                .reverse()
         }
     }
 

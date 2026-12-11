@@ -3287,14 +3287,24 @@ impl<'db> UseDefMapBuilder<'db> {
             PredicateOrLiteral::Predicate(predicate) => {
                 let id = self.predicates.add_predicate(predicate);
                 if matches!(predicate.node, PredicateNode::ReadAsType { .. }) {
-                    self.reachability_constraints.mark_reader_atom(id);
-                    self.narrowing_constraints.mark_reader_atom(id);
+                    self.reachability_constraints.open_reader_atom(id);
+                    self.narrowing_constraints.open_reader_atom(id);
                 }
                 id
             }
             PredicateOrLiteral::Literal(true) => ScopedPredicateId::ALWAYS_TRUE,
             PredicateOrLiteral::Literal(false) => ScopedPredicateId::ALWAYS_FALSE,
         }
+    }
+
+    /// basedpython: orders every predicate added from here on above the reading atom
+    /// `read_as_type`, see [`crate::predicate::ReaderAtoms`]
+    pub(super) fn close_read_as_type(&mut self, read_as_type: ScopedPredicateId) {
+        let next = self.predicates.next_id();
+        self.reachability_constraints
+            .close_reader_atom(read_as_type, next);
+        self.narrowing_constraints
+            .close_reader_atom(read_as_type, next);
     }
 
     /// Adds a predicate that holds when no normal path reaches the `finally` suite.

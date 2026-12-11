@@ -7,12 +7,15 @@
 //! - [_Reachability constraints_][crate::reachability_constraints] determine the
 //!   static reachability of a binding, and the reachability of a statement or expression.
 
+use std::cmp::Reverse;
+
 use crate::Program;
 use ruff_db::PythonFile;
 use ruff_db::files::File;
 use ruff_index::{FrozenIndexVec, Idx, IndexVec};
 use ruff_python_ast::{self as ast, NodeIndex, Singleton, name::Name};
 use ruff_text_size::TextRange;
+use rustc_hash::FxHashMap;
 
 use crate::ProgramFile;
 use crate::ast_ids::ExpressionNodeKey;
@@ -22,6 +25,64 @@ use crate::expression::Expression;
 use crate::reachability_constraints::ScopedReachabilityConstraintId;
 use crate::scope::{FileScopeId, ScopeId};
 use crate::symbol::ScopedSymbolId;
+
+/// basedpython: the atoms a reader supplies the truth of, rather than a query deciding it
+/// ([`PredicateNode::ReadAsType`]), and where a decision diagram orders each of them
+///
+/// a reading atom is ordered right above the predicates its operation adds up to and including
+/// the short-circuit of its last operand before the final one, and below every predicate added
+/// after. so the gates of one operation share their reading atom at the top, as in
+/// `(a := x) and (b := x)`, and an operation in the final operand, as in `p or (q and (y := 0))`,
+/// is ordered above it with its own reading atom next to its own short-circuits. ordering every
+/// reading atom above every other atom splits a diagram into a copy for each combination of
+/// readings
+#[derive(Debug, Default)]
+pub(crate) struct ReaderAtoms {
+    /// each reading atom, with the first predicate added after it is closed, `None` while open
+    closes: FxHashMap<ScopedPredicateId, Option<ScopedPredicateId>>,
+}
+
+impl ReaderAtoms {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.closes.is_empty()
+    }
+
+    pub(crate) fn contains(&self, atom: ScopedPredicateId) -> bool {
+        self.closes.contains_key(&atom)
+    }
+
+    pub(crate) fn open(&mut self, atom: ScopedPredicateId) {
+        self.closes.insert(atom, None);
+    }
+
+    /// records that every predicate added from here on is ordered above `atom`
+    pub(crate) fn close(&mut self, atom: ScopedPredicateId, next: ScopedPredicateId) {
+        if let Some(close) = self.closes.get_mut(&atom) {
+            *close = Some(next);
+        }
+    }
+
+    /// where `atom` is ordered, the higher rank nearer the root
+    ///
+    /// the order of two atoms never changes as atoms are added: while a reading atom is open
+    /// every predicate added after it is ordered below it, and once it is closed every
+    /// predicate added is ordered above it. two reading atoms closed at the same predicate are
+    /// ordered as they were opened, the enclosing operation's above
+    ///
+    /// the rank is the predicate an atom is ordered at (`usize::MAX` for an open reading atom),
+    /// then whether it is an ordinary atom, ordered above a reading atom closed at its id, then
+    /// the reversed id
+    pub(crate) fn rank(&self, atom: ScopedPredicateId) -> (usize, bool, Reverse<usize>) {
+        match self.closes.get(&atom) {
+            Some(close) => (
+                close.map_or(usize::MAX, Idx::index),
+                false,
+                Reverse(atom.index()),
+            ),
+            None => (atom.index(), true, Reverse(atom.index())),
+        }
+    }
+}
 
 // A scoped identifier for each `Predicate` in a scope.
 #[derive(Clone, Debug, Copy, PartialOrd, Ord, PartialEq, Eq, Hash, get_size2::GetSize)]
@@ -70,6 +131,11 @@ impl<'db> PredicatesBuilder<'db> {
     /// model predicates that might evaluate to different values at different points of execution.)
     pub(crate) fn add_predicate(&mut self, predicate: Predicate<'db>) -> ScopedPredicateId {
         self.predicates.push(predicate)
+    }
+
+    /// the id the next predicate added gets
+    pub(crate) fn next_id(&self) -> ScopedPredicateId {
+        self.predicates.next_index()
     }
 
     pub(crate) fn build(self) -> Predicates<'db> {
@@ -527,5 +593,75 @@ impl<'db> From<StarImportPlaceholderPredicate<'db>> for PredicateOrLiteral<'db> 
             node: PredicateNode::StarImportPlaceholder(predicate),
             is_positive: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruff_index::Idx;
+
+    use super::{ReaderAtoms, ScopedPredicateId};
+
+    fn id(index: usize) -> ScopedPredicateId {
+        ScopedPredicateId::new(index)
+    }
+
+    /// `p or (q and r)`: the outer operation's reading atom `0` is closed before its last operand,
+    /// which opens the inner operation's reading atom `2`
+    #[test]
+    fn an_operation_in_the_last_operand_is_ordered_above_the_enclosing_reading() {
+        let mut atoms = ReaderAtoms::default();
+        atoms.open(id(0));
+        // the short-circuit of `p`
+        atoms.close(id(0), id(2));
+        atoms.open(id(2));
+        atoms.close(id(2), id(4));
+        let rank = |index| atoms.rank(id(index));
+        // `p`'s short-circuit sits below the reading of its own operation
+        assert!(rank(1) < rank(0));
+        // the inner operation, and everything after it, sits above
+        assert!(rank(0) < rank(2));
+        assert!(rank(3) < rank(2));
+        assert!(rank(2) < rank(4));
+    }
+
+    /// `(p and q) or r`: the inner operation in the first operand is closed while the enclosing
+    /// one is still open
+    #[test]
+    fn an_operation_in_an_earlier_operand_is_ordered_below_the_enclosing_reading() {
+        let mut atoms = ReaderAtoms::default();
+        atoms.open(id(0));
+        atoms.open(id(1));
+        atoms.close(id(1), id(3));
+        let ranks = |atoms: &ReaderAtoms| {
+            (0..4)
+                .map(|index| atoms.rank(id(index)))
+                .collect::<Vec<_>>()
+        };
+        let before = ranks(&atoms);
+        // the short-circuit of `p and q`
+        atoms.close(id(0), id(4));
+        let after = ranks(&atoms);
+        let order = |ranks: &[_]| {
+            let mut indices = (0..ranks.len()).collect::<Vec<_>>();
+            indices.sort_by_key(|&index| &ranks[index]);
+            indices
+        };
+        // closing a reading atom moves no atom past another
+        assert_eq!(order(&before), order(&after));
+        assert!(after[1] < after[0]);
+        assert!(after[0] < atoms.rank(id(4)));
+    }
+
+    /// two reading atoms closed at the same predicate are ordered as they were opened
+    #[test]
+    fn readings_closed_together_keep_the_enclosing_one_above() {
+        let mut atoms = ReaderAtoms::default();
+        atoms.open(id(0));
+        atoms.open(id(1));
+        atoms.close(id(1), id(2));
+        atoms.close(id(0), id(2));
+        assert!(atoms.rank(id(1)) < atoms.rank(id(0)));
+        assert!(atoms.rank(id(0)) < atoms.rank(id(2)));
     }
 }

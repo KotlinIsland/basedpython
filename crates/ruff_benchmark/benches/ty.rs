@@ -1746,6 +1746,38 @@ fn benchmark_nested_boolean_operations(criterion: &mut Criterion) {
     });
 }
 
+/// basedpython: a narrowing formula in a `.by` file holds the reading atom of each boolean
+/// operation, and narrowing once took every one of them out afresh, so a loop of many operations
+/// spent far longer narrowing than the same loop in a `.py` file. this is a regression benchmark
+/// for that
+fn benchmark_boolean_operations_in_a_loop(criterion: &mut Criterion) {
+    const OPERATIONS: usize = 200;
+    setup_rayon();
+
+    let mut code = String::from(
+        "def f(p: bool, q: bool, r: bool, x: bool, y: bool):\n    z = 0\n    while p:\n",
+    );
+    for index in 0..OPERATIONS {
+        writeln!(code, "        y or (x and (q := x))").unwrap();
+        writeln!(code, "        if q or (z := {index}):").unwrap();
+        writeln!(code, "            p = (r := q) and p").unwrap();
+    }
+    code.push_str("    print(z)\n");
+    let files = [("/src/main.by".to_string(), code)];
+
+    criterion.bench_function("ty_micro[boolean_operations_in_a_loop]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_project(&files),
+            |case| {
+                let Case { db } = case;
+                let result = db.check();
+                assert_eq!(result.len(), 0);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn benchmark_recursive_callable_materialization(criterion: &mut Criterion) {
     for (leaf_depth, cycle_depth) in [(8, 8), (12, 10)] {
         // Implicit aliases in the leaf case expose shared callables directly, without an
@@ -3729,6 +3761,7 @@ criterion_group!(
     benchmark_recursive_callable_materialization,
     benchmark_pytest_fixture_chain,
     benchmark_nested_boolean_operations,
+    benchmark_boolean_operations_in_a_loop,
     benchmark_recursive_protocol_growing_specialization,
     benchmark_recursive_protocol_specialized_receiver,
     benchmark_async_context_manager_recursive_protocol,

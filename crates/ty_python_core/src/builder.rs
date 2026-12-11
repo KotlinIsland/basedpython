@@ -5626,15 +5626,17 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         // that still need the earlier gates, so it is then the conjunction of every gate before
         let mut gate: Option<ScopedReachabilityConstraintId> = None;
         let mut last_condition_flow_snapshots = None;
-        let read_as_type = self.source_type.is_basedpython().then(|| {
-            let predicate = self.add_predicate(PredicateOrLiteral::Predicate(Predicate {
+        let read_as_type_predicate = self.source_type.is_basedpython().then(|| {
+            self.add_predicate(PredicateOrLiteral::Predicate(Predicate {
                 node: PredicateNode::ReadAsType {
                     scope: self.current_scope_id(),
                     bool_op: node.node_index().load(),
                     range: node.range(),
                 },
                 is_positive: true,
-            }));
+            }))
+        });
+        let read_as_type = read_as_type_predicate.map(|predicate| {
             self.current_reachability_constraints_mut()
                 .add_atom(predicate)
         });
@@ -5663,6 +5665,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     ast::BoolOp::And => self.add_predicate(predicate),
                     ast::BoolOp::Or => self.add_negated_predicate(predicate),
                 };
+                // an operation in the last operand is ordered above this one's reading
+                if index == values.len() - 2
+                    && let Some(predicate) = read_as_type_predicate
+                {
+                    self.current_use_def_map_mut().close_read_as_type(predicate);
+                }
                 let mut reachability_constraint = self
                     .current_reachability_constraints_mut()
                     .add_atom(predicate_id);

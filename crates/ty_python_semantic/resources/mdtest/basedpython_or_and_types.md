@@ -236,6 +236,58 @@ def g(n: int) -> None:
         reveal_type(y)  # revealed: 3
 ```
 
+a loop infers a variable from what every operation in its body binds, so each operation adds to the
+reachability the loop evaluates. several operations in one loop still infer as they do in python:
+
+```by
+def f(x: bool, y: bool, p: bool, q: bool) -> None:
+    while p:
+        if y or (q := p) and (q := False):
+            q = True
+        y or (x and (q := x))
+        while q and (p := True):
+            break
+        reveal_type(q)  # revealed: bool
+```
+
+and so do operations nested in each other's last operand:
+
+```by
+def f(p: bool, q: bool) -> None:
+    y = 0
+    z = 0
+    while p:
+        p or (p or (p or (p or (y := 0) and (z := q)) and (z := q)) and (z := q)) and (z := q)
+        reveal_type(z)  # revealed: 0
+        if z:
+            y = None
+        reveal_type(y)  # revealed: 0
+```
+
+a narrowing holds through a `try` body of such operations, in the body and in its handler:
+
+```by
+def f(x: int | None, p: bool, q: bool) -> None:
+    if x is None:
+        return
+    try:
+        q or (w := 0) and p
+        q or (w := 1) and p
+        q or (w := 2) and p
+        q or (w := 3) and p
+        q or (w := 4) and p
+        q or (w := 5) and p
+        q or (w := 6) and p
+        q or (w := 7) and p
+        q or (w := 8) and p
+        q or (w := 9) and p
+        q or (w := 10) and p
+        q or (w := 11) and p
+        reveal_type(x)  # revealed: int
+    except Exception:
+        reveal_type(x)  # revealed: int
+```
+
 and a condition inside an operand is checked as anywhere else:
 
 ```by
