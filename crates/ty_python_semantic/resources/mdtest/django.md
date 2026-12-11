@@ -5080,8 +5080,54 @@ from django.db.models.query_utils import FilteredRelation as FilteredRelation, Q
 `/.venv/<path-to-site-packages>/django-stubs/db/models/aggregates.pyi`:
 
 ```pyi
-class Count:
+class Aggregate:
+    name: str | None
+    @property
+    def default_alias(self) -> str: ...
+    def get_source_expressions(self) -> list[object]: ...
+
+class Count(Aggregate):
     def __init__(self, expression: str) -> None: ...
+```
+
+The stubs don't say an aggregate's `name`, which django's own module does:
+
+`/.venv/<path-to-site-packages>/django/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/django/db/models/aggregates.py`:
+
+```py
+class Aggregate:
+    name = None
+
+    def __init__(self, *expressions):
+        self.source_expressions = list(expressions)
+
+    def get_source_expressions(self):
+        return self.source_expressions
+
+    @property
+    def default_alias(self):
+        return "%s__%s" % (self.source_expressions[0], self.name.lower())
+
+class Count(Aggregate):
+    name = "Count"
+
+    def __init__(self, expression, filter=None):
+        super().__init__(expression)
 ```
 
 `/.venv/<path-to-site-packages>/django-stubs/db/models/query_utils.pyi`:
@@ -5291,10 +5337,10 @@ by_a.select_related("fb")
 Post.objects.annotate(n=Count("id")).select_related("n")
 ```
 
-The name of a positional expression comes from the expression, and the names of a `**` argument from
-a mapping. A queryset given either has names that aren't known, so a name the model doesn't have
-isn't reported where the method reads added names, and a path through one of the model's fields
-still is:
+A positional expression is named by its `default_alias`, so `Count("id")` adds `id__count`. The
+names of a `**` argument come from a mapping, so a queryset given one has names that aren't known,
+and a name the model doesn't have isn't reported where the method reads added names. A method
+reading the model alone still reports one:
 
 `unknown_names.py`:
 
@@ -5303,7 +5349,7 @@ from django.db.models import Count
 from main import Post
 
 named_by_expression = Post.objects.annotate(Count("id"))
-reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["id__count"], Never]
 named_by_expression.order_by("id__count")  # ok
 
 def f(names: dict[str, Count]):

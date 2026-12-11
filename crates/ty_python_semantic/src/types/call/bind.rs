@@ -2354,12 +2354,22 @@ impl<'db> Bindings<'db> {
                                 overload.set_return_type(refined);
                             }
                         }
+                        // the name a positional expression has is read where the call's expressions
+                        // are, after binding (`TypeInferenceBuilder::django_added_names`)
+                        let arguments =
+                            call_arguments
+                                .iter()
+                                .map(|argument| django::AddedNamesArgument {
+                                    kind: argument.kind(),
+                                    ty: argument.source_types().get_default(),
+                                    name: None,
+                                });
                         if let Some(refined) = django::with_added_names(
                             db,
                             env,
                             method,
                             receiver,
-                            call_arguments,
+                            arguments,
                             overload.return_ty,
                         ) {
                             overload.set_return_type(refined);

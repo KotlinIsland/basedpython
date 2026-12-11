@@ -14487,6 +14487,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let return_type = self
             .django_queryset_manager(call_expression, callable_type, return_type)
             .unwrap_or(return_type);
+        let return_type = self
+            .django_added_names(call_expression, callable_type, return_type)
+            .unwrap_or(return_type);
         // basedpython: pytest's `request.getfixturevalue("name")` returns what the fixture pytest
         // finds for the name provides, which `FixtureRequest` declares as `Any`
         let return_type = pytest::getfixturevalue_type(

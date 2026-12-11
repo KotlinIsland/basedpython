@@ -2862,6 +2862,14 @@ fn runtime_class_for<'db>(
     if !leaves_value_unsaid(db, class.body_scope(db), name) {
         return None;
     }
+    runtime_class(db, class)
+}
+
+/// the class the stub's `class` describes in the runtime module, where that has it
+fn runtime_class<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<StaticClassLiteral<'db>> {
     let runtime_body = runtime_class_body(db, class.definition(db))?;
     let index = semantic_index(db, runtime_body.program_file(db));
     let node = index
@@ -9088,6 +9096,11 @@ pub(in crate::types) fn names_listed_field<'db>(
 /// whether a queryset method resolves the first name of `path` to one the chain added, rather
 /// than against the model: one of the `names` it `read`s, or, where those aren't all known, a
 /// name none of `models` has
+///
+/// the name of an annotation may hold `__`: `annotate(tags__n=...)` names one so, and django
+/// names `annotate(Count("tags"))` `tags__count`, after the path the expression reads. a lookup
+/// resolves the longest of its leading names an annotation has (`Query.refs_expression`), and an
+/// ordering the whole of it, so a path one of whose leading names may be an annotation is too
 pub(in crate::types) fn resolves_added_name<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9097,6 +9110,16 @@ pub(in crate::types) fn resolves_added_name<'db>(
     path: &str,
 ) -> bool {
     let root = path.split_once("__").map_or(path, |(root, _)| root);
+    let mut longer_prefixes = path
+        .match_indices("__")
+        .map(|(end, _)| &path[..end])
+        .chain(std::iter::once(path))
+        .skip(1);
+    if read == AddedNamesRead::All
+        && longer_prefixes.any(|prefix| name_set_has(db, names.annotations, prefix) != Some(false))
+    {
+        return true;
+    }
     names.has(db, read, root).unwrap_or_else(|| {
         models.iter().all(|model| {
             matches!(
@@ -9140,20 +9163,239 @@ fn is_filtered_relation<'db>(
     }
 }
 
+/// how the `__init__` a call of an aggregate class reaches hands its arguments on to
+/// `Aggregate.__init__`, whose positional arguments are the aggregate's source expressions
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
+enum AggregateSources {
+    /// `Aggregate.__init__` itself: the call's positional arguments
+    Positional,
+    /// the `__init__` of `BitAggregate`, `StdDev` and `Variance`, which hands on its one
+    /// `expression` alone
+    Expression,
+    /// `Count.__init__`, which hands on its one `expression` alone, as `Star()` where it is `"*"`
+    Count,
+}
+
+/// what django's `Aggregate.default_alias` reads off an aggregate class: its `name`, in lower
+/// case, and how its constructor hands on the source expressions
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+struct AggregateAlias {
+    suffix: Box<str>,
+    sources: AggregateSources,
+}
+
+/// [`AggregateAlias`] of `class`, a class inheriting django's `Aggregate`: `None` where a class of
+/// the project's makes the aggregate or its alias otherwise (its own `__init__`, `__new__`,
+/// `default_alias` or `get_source_expressions`), where its `name` isn't a string literal, and
+/// where the constructor django's class reaches isn't one of those [`AggregateSources`] reads
+///
+/// the stubs don't say django's `name`s, nor how its constructors hand on their arguments, so
+/// those are read off the class the stub describes in django's own module
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Option<AggregateAlias> {
+    // the string a class body binds `name` to, where it binds it once to a string literal
+    let literal_name = |class: StaticClassLiteral<'db>| -> Option<Box<str>> {
+        let body = class.body_scope(db);
+        let symbol = place_table(db, body).symbol_id("name")?;
+        let mut bindings = use_def_map(db, body).end_of_scope_symbol_bindings(symbol);
+        let (Some(binding), None) = (bindings.next(), bindings.next()) else {
+            return None;
+        };
+        let DefinitionState::Defined(definition) = binding.binding else {
+            return None;
+        };
+        let module = parsed_module(db, definition.python_file(db)).load(db);
+        let value = match definition.kind(db) {
+            DefinitionKind::Assignment(assignment)
+                if assignment.unpack().is_none()
+                    && matches!(assignment.target(&module), ast::Expr::Name(_)) =>
+            {
+                assignment.value(&module)
+            }
+            DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module)?,
+            _ => return None,
+        };
+        Some(value.as_string_literal_expr()?.value.to_str().into())
+    };
+    // the first class of the mro of `class` whose body binds `name`
+    let binder = |class: StaticClassLiteral<'db>, name: &str| {
+        class
+            .iter_mro(db, None)
+            .filter_map(ClassBase::into_class)
+            .filter_map(|base| base.class_literal(db).as_static())
+            .find(|base| body_has(db, base.body_scope(db), name))
+    };
+    let is_aggregates = |class: StaticClassLiteral<'db>, name: &str| {
+        class.name(db) == name
+            && file_to_module(db, class.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.name(db) == AGGREGATES_MODULE)
+    };
+
+    let mut name = None;
+    let mut djangos = None;
+    for base in class.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return None,
+        };
+        let literal = base.class_literal(db).as_static()?;
+        let module = file_to_module(db, literal.program_file(db).resolver_file(db))?;
+        if module.name(db).as_str().starts_with("django.") {
+            djangos = Some(literal);
+            break;
+        }
+        let body = literal.body_scope(db);
+        if [
+            "__init__",
+            "__new__",
+            "default_alias",
+            "get_source_expressions",
+        ]
+        .iter()
+        .any(|member| body_has(db, body, member))
+        {
+            return None;
+        }
+        if name.is_none() && body_has(db, body, "name") {
+            name = Some(literal_name(literal)?);
+        }
+    }
+    let djangos = djangos?;
+    let runtime = if djangos.program_file(db).file(db).is_stub(db) {
+        runtime_class(db, djangos)?
+    } else {
+        djangos
+    };
+    if !binder(runtime, "default_alias").is_some_and(|class| is_aggregates(class, "Aggregate"))
+        || !binder(runtime, "get_source_expressions")
+            .is_some_and(|class| is_aggregates(class, "Aggregate"))
+    {
+        return None;
+    }
+    let init = binder(runtime, "__init__")?;
+    let sources = if is_aggregates(init, "Aggregate") {
+        AggregateSources::Positional
+    } else if is_aggregates(init, "Count") {
+        AggregateSources::Count
+    } else if ["BitAggregate", "StdDev", "Variance"]
+        .iter()
+        .any(|class| is_aggregates(init, class))
+    {
+        AggregateSources::Expression
+    } else {
+        return None;
+    };
+    let name = match name {
+        Some(name) => name,
+        None => literal_name(binder(runtime, "name")?)?,
+    };
+    // `str.lower()`, which `to_ascii_lowercase` is for an ascii name
+    if !name.is_ascii() {
+        return None;
+    }
+    Some(AggregateAlias {
+        suffix: name.to_ascii_lowercase().into_boxed_str(),
+        sources,
+    })
+}
+
+/// the name `annotate()` and `alias()` give `argument`, one of their positional arguments: its
+/// `default_alias`, where that is known. `expression_type` gives the type of an expression of it
+///
+/// django's `Aggregate.default_alias` is `"{source}__{name.lower()}"` for an aggregate with one
+/// source expression that has a `name`: a string, which `Func` makes an `F()` of, or an `F()`.
+/// `filter` and `order_by` are source expressions too where they aren't `None`, and a call
+/// `default_alias` raises for is refused by `annotate()` itself, so it adds no name
+pub(in crate::types) fn positional_annotation_name<'db>(
+    db: &'db dyn Db,
+    argument: &ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Option<Name> {
+    let static_class = |ty: Type<'db>| match ty {
+        Type::ClassLiteral(class) => class.as_static(),
+        Type::GenericAlias(alias) => alias.origin(db).as_static(),
+        _ => None,
+    };
+    let call = argument.as_call_expr()?;
+    let class = static_class(expression_type(&call.func)?)?;
+    if !has_base_named(db, class, AGGREGATES_MODULE, "Aggregate") {
+        return None;
+    }
+    let alias = aggregate_alias(db, class).as_ref()?;
+    let arguments = &call.arguments;
+    if arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || arguments.keywords.iter().any(|keyword| {
+            keyword.arg.as_ref().is_none_or(|name| {
+                matches!(name.as_str(), "filter" | "order_by")
+                    && !keyword.value.is_none_literal_expr()
+            })
+        })
+    {
+        return None;
+    }
+    let source = match alias.sources {
+        AggregateSources::Positional => match &*arguments.args {
+            [source] => source,
+            _ => return None,
+        },
+        AggregateSources::Expression | AggregateSources::Count => {
+            match (&*arguments.args, arguments.find_keyword("expression")) {
+                ([source], None) => source,
+                ([], Some(keyword)) => &keyword.value,
+                _ => return None,
+            }
+        }
+    };
+    let source_name = match source {
+        // `Count("*")` counts `Star()`, which has no name
+        ast::Expr::StringLiteral(literal)
+            if !(alias.sources == AggregateSources::Count && literal.value.to_str() == "*") =>
+        {
+            literal.value.to_str()
+        }
+        ast::Expr::Call(f_call)
+            if f_call.arguments.keywords.is_empty()
+                && let [ast::Expr::StringLiteral(literal)] = &*f_call.arguments.args
+                && expression_type(&f_call.func)
+                    .and_then(static_class)
+                    .is_some_and(|class| {
+                        class.name(db) == "F"
+                            && file_to_module(db, class.program_file(db).resolver_file(db))
+                                .is_some_and(|module| module.name(db) == EXPRESSIONS_MODULE)
+                    }) =>
+        {
+            literal.value.to_str()
+        }
+        _ => return None,
+    };
+    Some(Name::new(format!("{source_name}__{}", alias.suffix)))
+}
+
+/// an argument of a call of a queryset method that adds names, as [`with_added_names`] reads it:
+/// its kind, its type, and, for a positional argument, the name django gives it where that is
+/// known (see [`positional_annotation_name`])
+pub(in crate::types) struct AddedNamesArgument<'a, 'db> {
+    pub(in crate::types) kind: Argument<'a>,
+    pub(in crate::types) ty: Option<Type<'db>>,
+    pub(in crate::types) name: Option<Name>,
+}
+
 /// the type a call of django's queryset method `method` returns, with the names the receiver's
 /// chain added and the ones the call adds: `None` where that is the type it returns already,
 /// or isn't a queryset
 ///
 /// `annotate()`, `alias()` and `values()` add each keyword's name, as a filtered relation where
-/// its value is a `FilteredRelation`. the name of a positional expression comes from the
-/// expression, and the names of a `**` argument from a mapping, so either leaves the names
-/// unknown. `dates()` and `datetimes()` annotate with names of django's own
-pub(in crate::types) fn with_added_names<'db>(
+/// its value is a `FilteredRelation`. `annotate()` and `alias()` add the name a positional
+/// expression has where its argument gives it, and otherwise one that isn't known, as do the
+/// names of a `**` argument, which come from a mapping. `dates()` and `datetimes()` annotate with
+/// names of django's own
+pub(in crate::types) fn with_added_names<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     method: &str,
     receiver: Type<'db>,
-    arguments: &CallArguments<'_, 'db>,
+    arguments: impl IntoIterator<Item = AddedNamesArgument<'a, 'db>>,
     return_ty: Type<'db>,
 ) -> Option<Type<'db>> {
     let any_name = KnownClass::Str.to_instance(db, env);
@@ -9168,9 +9410,9 @@ pub(in crate::types) fn with_added_names<'db>(
     match method {
         "dates" | "datetimes" => names.annotations = any_name,
         _ => {
-            for argument in arguments.iter() {
-                let ty = argument.source_types().get_default();
-                match argument.kind() {
+            for argument in arguments {
+                let ty = argument.ty;
+                match argument.kind {
                     Argument::Synthetic => {}
                     // `flat` and `named`, its only keywords
                     Argument::Keyword(_) | Argument::Keywords if method == "values_list" => {}
@@ -9199,6 +9441,12 @@ pub(in crate::types) fn with_added_names<'db>(
                         if !names_field(element) {
                             names.annotations = any_name;
                         }
+                    }
+                    Argument::Positional
+                        if matches!(method, "annotate" | "alias")
+                            && let Some(name) = &argument.name =>
+                    {
+                        add(&mut names.annotations, Type::string_literal(db, name));
                     }
                     Argument::Positional | Argument::Variadic => names.annotations = any_name,
                 }
@@ -10035,12 +10283,24 @@ pub(in crate::types) fn walk_lookup<'db>(
             }
         };
 
-        if field.is_relation {
+        // a many-to-many field, which the model reads as a manager, is a relation to its `_To`
+        let relation_model = if field.is_relation {
+            Some(field.relation_model)
+        } else {
+            field
+                .declared_type
+                .filter(|ty| is_many_to_many_instance(db, env, *ty))
+                .map(|ty| {
+                    m2m_target_and_through(db, env, ty)
+                        .and_then(|(target, _)| as_model(db, env, target))
+                })
+        };
+        if let Some(relation_model) = relation_model {
             if is_last {
                 // `filter(author=…)` accepts an instance or a pk — skip typing
                 return done(FieldResolution::Resolved { operand: None }, walked);
             }
-            let Some(target) = field.relation_model else {
+            let Some(target) = relation_model else {
                 // lazy / unresolved relation target — can't validate further
                 return done(FieldResolution::Resolved { operand: None }, walked);
             };

@@ -3282,7 +3282,7 @@ class Spec(models.Model):
 Gadget.objects.filter(shelf__exact=1, shelf__in=[1], shelf__isnull=False, shelf__gt=1)  # ok
 Gadget.objects.filter(shelf__name__iexact="a", shelf__id__range=(1, 2))  # ok
 Shelf.objects.filter(gadget__lte=1)  # ok
-Tag.objects.filter(gadgets__gte=1)  # ok
+Tag.objects.filter(gadgets__gte=1, gadgets__shelf__name="a")  # ok
 
 # error: [invalid-field-lookup] "Model `Shelf` has no field `iexact` (in lookup `shelf__iexact`)"
 Gadget.objects.filter(shelf__iexact=1)
@@ -3290,6 +3290,10 @@ Gadget.objects.filter(shelf__iexact=1)
 Gadget.objects.filter(shelf_id__range=(1, 2))
 # error: [invalid-field-lookup] "Model `Gadget` has no field `range` (in lookup `gadget__range`)"
 Shelf.objects.filter(gadget__range=(1, 2))
+# error: [invalid-field-lookup] "Model `Gadget` has no field `iexact` (in lookup `gadgets__iexact`)"
+Tag.objects.filter(gadgets__iexact=1)
+# error: [invalid-field-lookup] "Model `Shelf` has no field `bogus` (in lookup `gadgets__shelf__bogus`)"
+Tag.objects.filter(gadgets__shelf__bogus=1)
 # error: [invalid-field-lookup] "Model `Tag` has no field `range` (in lookup `tag__range`)"
 Gadget.objects.filter(tag__range=(1, 2))
 # error: [invalid-field-lookup] "Model `Gadget` has no field `range` (in lookup `gadget__range`)"
@@ -4368,6 +4372,7 @@ class Author(models.Model):
 
 class Post(models.Model):
     title = models.CharField(max_length=100)
+    pages = models.IntegerField(default=0)
     author = models.ForeignKey(Author, on_delete=models.CASCADE)
     tags = models.ManyToManyField(Tag)
 
@@ -4421,6 +4426,11 @@ twice = counted.filter(title="x").annotate(m=F("title"))
 reveal_type(twice)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never]
 twice.filter(n=1, m="x")  # ok
 
+# a name may hold `__`, which a lookup resolves before the relation it starts with
+Post.objects.annotate(tags__n=Count("tags")).filter(tags__n__gt=1).order_by("tags__n")  # ok
+# error: [invalid-field-lookup] "Model `Tag` has no field `m`"
+Post.objects.annotate(tags__n=Count("tags")).order_by("tags__m")
+
 for post in counted:
     reveal_type(post.title)  # revealed: str
 
@@ -4472,31 +4482,66 @@ by_a.select_related("fb")
 Post.objects.annotate(n=Count("tags")).select_related("n")
 ```
 
-The name of a positional expression comes from the expression, and the names of a `**` argument from
-a mapping. A queryset given either has names that aren't known, so a name the model doesn't have
-isn't reported where the method reads added names, and a path through one of the model's fields
-still is:
+A positional expression is named by its `default_alias`: an aggregate of one field, given by name or
+as an `F()`, is named after the field and the aggregate's `name`, so `Count("tags")` adds
+`tags__count` and `Sum(F("pages"))` adds `pages__sum`:
+
+`default_alias.py`:
+
+```py
+from django.db.models import Count, F, Sum
+from main import Post
+
+named_by_expression = Post.objects.annotate(Count("tags"))
+reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["tags__count"], Never]
+named_by_expression.order_by("tags__count")  # ok
+Post.objects.annotate(Sum(F("pages"))).order_by("pages__sum")  # ok
+Post.objects.alias(Count("author")).filter(author__count=1)  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+named_by_expression.order_by("author__nme")
+# error: [invalid-field-lookup] "Model `Tag` has no field `total`"
+named_by_expression.order_by("tags__total")
+```
+
+A project's aggregate is named by the `name` it gives, and is left alone where it makes its name
+otherwise. An aggregate `default_alias` can't name, such as `Count("*")`, which django refuses, and
+the names of a `**` argument, which come from a mapping, leave a queryset with names that aren't
+known, so a name or a path it is given isn't reported where the method reads added names. A method
+reading the model alone still reports either:
 
 `unknown_names.py`:
 
 ```py
+from typing import Any
+
 from django.db.models import Count
 from main import Post
+from typing_extensions import override
 
-named_by_expression = Post.objects.annotate(Count("tags"))
-reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
-named_by_expression.order_by("tags__count")  # ok
+class Loud(Count):
+    name = "Loud"
 
-def f(names: dict[str, Count]):
+class Renamed(Count):
+    @property
+    @override
+    def default_alias(self) -> str:
+        return "renamed"
+
+Post.objects.annotate(Loud("tags")).order_by("tags__loud")  # ok
+Post.objects.annotate(Renamed("tags")).order_by("renamed")  # ok
+
+# error: [invalid-field-lookup] "Model `Tag` has no field `count`"
+Post.objects.annotate(Loud("tags")).order_by("tags__count")
+
+def f(names: dict[str, Any]):
     named_by_mapping = Post.objects.annotate(**names)
     reveal_type(named_by_mapping)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str]
     named_by_mapping.filter(n=1)  # ok
     named_by_mapping.select_related("n")  # ok
 
-# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
-named_by_expression.order_by("author__nme")
-# error: [invalid-field-lookup] "Model `Post` has no field `total`"
-named_by_expression.only("total")
+    # error: [invalid-field-lookup] "Model `Post` has no field `total`"
+    named_by_mapping.only("total")
 ```
 
 The names follow a queryset through the methods of its own class, out of a method that adds them
