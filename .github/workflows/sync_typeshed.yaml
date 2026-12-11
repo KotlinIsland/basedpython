@@ -218,6 +218,15 @@ jobs:
       contents: read
       id-token: write # for STS
     steps:
+      # runner images from 20261207 ship `/etc/ssl/cert.pem` compressed and already patched, and
+      # demudhra's `install -C` of a bundle it leaves unchanged empties a compressed one
+      - name: "Write the macOS CA bundle uncompressed"
+        if: runner.os == 'macOS'
+        run: |
+          tmp="$(mktemp)"
+          cp /etc/ssl/cert.pem "$tmp"
+          sudo install -m 0644 -o root -g wheel "$tmp" /etc/ssl/cert.pem
+          rm -f "$tmp"
       - uses: astral-sh/github-actions/demudhra@67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         name: Checkout Ruff
