@@ -8,8 +8,8 @@ use std::process::Command;
 use anyhow::Context;
 use by_transforms::config::{Config, PythonVersion};
 use ruff_db::diagnostic::{
-    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, Severity, Span,
-    SubDiagnostic, SubDiagnosticSeverity, UnifiedFile,
+    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, ProgramIdentity,
+    Severity, Span, SubDiagnostic, SubDiagnosticSeverity, UnifiedFile,
 };
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
@@ -12887,7 +12887,7 @@ fn render_diagnostics_as(
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
 
-    let display_config = DisplayDiagnosticConfig::new("ty")
+    let display_config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
         .color(colored::control::SHOULD_COLORIZE.should_colorize())
         .context(0);
     let mut stderr = std::io::stderr().lock();

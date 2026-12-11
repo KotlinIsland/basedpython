@@ -38,7 +38,8 @@ use by_stage::session::{Refusal, Session, input_status};
 use by_transforms::config::Config;
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
 use ruff_db::diagnostic::{
-    Diagnostic, DisplayDiagnosticConfig, FileResolver, Input, Severity, Span, UnifiedFile,
+    Diagnostic, DisplayDiagnosticConfig, FileResolver, Input, ProgramIdentity, Severity, Span,
+    UnifiedFile,
 };
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::panic::PanicActivity;
@@ -693,7 +694,7 @@ impl Repl {
     /// print `diagnostics` on standard error, as `by check` prints them
     #[expect(clippy::print_stderr)]
     fn render(&self, diagnostics: &[Diagnostic]) {
-        let config = DisplayDiagnosticConfig::new("ty")
+        let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
             .color(colored::control::SHOULD_COLORIZE.should_colorize())
             .context(0);
         let resolver = Inputs(&self.db);

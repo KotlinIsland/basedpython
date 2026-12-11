@@ -7,7 +7,7 @@ use camino::Utf8Path;
 use mdtest::{
     Failures, FileFailures, MarkdownEdit, TestFile, TestOutcome, attempt_test, matcher, parser,
 };
-use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
+use ruff_db::diagnostic::{Annotation, Diagnostic, ProgramIdentity, Span};
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{DbWithWritableSystem as _, SystemPathBuf};
@@ -171,7 +171,7 @@ fn run_test(
             .and_then(|inline_diagnostics| {
                 mdtest::validate_inline_snapshot(
                     db,
-                    "ruff",
+                    ProgramIdentity::RUFF,
                     test_file,
                     &inline_diagnostics,
                     &mut markdown_edits,
@@ -195,7 +195,7 @@ fn run_test(
     mdtest::snapshot_diagnostics(
         test,
         db,
-        "ruff",
+        ProgramIdentity::RUFF,
         relative_fixture_path,
         snapshot_path,
         &all_diagnostics,

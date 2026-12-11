@@ -4304,8 +4304,8 @@ mod tests {
     use ruff_db::{
         Db as _,
         diagnostic::{
-            Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, Severity,
-            Span, SubDiagnostic, SubDiagnosticSeverity,
+            Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName,
+            ProgramIdentity, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
         },
         files::{File, FileRange, system_path_to_file},
         source::source_text,
@@ -5203,7 +5203,9 @@ Source with applied edits:
 
             let mut buf = String::new();
 
-            let config = DisplayDiagnosticConfig::new("ty").color(false).context(0);
+            let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+                .color(false)
+                .context(0);
 
             let diag = diagnostic.into_diagnostic();
             let config =

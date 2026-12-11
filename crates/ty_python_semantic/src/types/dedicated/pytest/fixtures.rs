@@ -4273,8 +4273,8 @@ mod tests {
     use insta::assert_snapshot;
     use ruff_db::diagnostic::render::{FullRenderer, Renderer};
     use ruff_db::diagnostic::{
-        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, SubDiagnostic,
-        SubDiagnosticSeverity,
+        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, ProgramIdentity, Severity,
+        SubDiagnostic, SubDiagnosticSeverity,
     };
     use ruff_db::files::system_path_to_file;
     use ruff_db::parsed::parsed_module;
@@ -8028,10 +8028,13 @@ resource = None
             }
             diagnostic.sub(resolved);
 
-            FullRenderer::new(db, &DisplayDiagnosticConfig::new("ty").context(0))
-                .display(&[diagnostic])
-                .to_string()
-                .replace('\\', "/")
+            FullRenderer::new(
+                db,
+                &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON).context(0),
+            )
+            .display(&[diagnostic])
+            .to_string()
+            .replace('\\', "/")
         }
 
         fn parameter_definition<'db>(&'db self, parameter_name: &str) -> Definition<'db> {

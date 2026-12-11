@@ -10,7 +10,9 @@ use itertools::Itertools;
 use rustc_hash::FxHashMap;
 
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
-use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, DummyFileResolver, Span};
+use ruff_db::diagnostic::{
+    Diagnostic, DisplayDiagnosticConfig, DummyFileResolver, ProgramIdentity, Span,
+};
 use ruff_notebook::Notebook;
 #[cfg(test)]
 use ruff_notebook::NotebookError;
@@ -488,7 +490,7 @@ pub(crate) fn print_jupyter_messages(
     path: &Path,
     notebook: &Notebook,
 ) -> String {
-    let config = DisplayDiagnosticConfig::new("ruff")
+    let config = DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
         .hide_severity(true)
         .with_show_fix_status(true)
         .with_fix_applicability(Applicability::DisplayOnly);
@@ -505,7 +507,7 @@ pub(crate) fn print_jupyter_messages(
 }
 
 pub(crate) fn print_messages(diagnostics: &[Diagnostic]) -> String {
-    let config = DisplayDiagnosticConfig::new("ruff")
+    let config = DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
         .hide_severity(true)
         .with_show_fix_status(true)
         .with_fix_applicability(Applicability::DisplayOnly);

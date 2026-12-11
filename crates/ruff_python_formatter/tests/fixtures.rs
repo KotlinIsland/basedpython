@@ -4,8 +4,8 @@ use datatest_stable::Utf8Path;
 use insta::assert_snapshot;
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
 use ruff_db::diagnostic::{
-    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, DummyFileResolver, Severity,
-    Span, SubDiagnostic, SubDiagnosticSeverity,
+    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, DummyFileResolver,
+    ProgramIdentity, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
 use ruff_formatter::FormatOptions;
 use ruff_python_ast::Mod;
@@ -185,8 +185,11 @@ fn black_compatibility(input_path: &Utf8Path, content: String) -> datatest_stabl
             writeln!(
                 snapshot,
                 "{}",
-                FullRenderer::new(&DummyFileResolver, &DisplayDiagnosticConfig::new("ruff"))
-                    .display(&unsupported_syntax_errors)
+                FullRenderer::new(
+                    &DummyFileResolver,
+                    &DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
+                )
+                .display(&unsupported_syntax_errors)
             )
             .unwrap();
         }
@@ -263,8 +266,11 @@ fn format(input_path: &Utf8Path, content: String) -> datatest_stable::Result<()>
                 writeln!(
                     snapshot,
                     "### Unsupported Syntax Errors\n{}",
-                    FullRenderer::new(&DummyFileResolver, &DisplayDiagnosticConfig::new("ruff"))
-                        .display(&unsupported_syntax_errors)
+                    FullRenderer::new(
+                        &DummyFileResolver,
+                        &DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
+                    )
+                    .display(&unsupported_syntax_errors)
                 )
                 .unwrap();
             }
@@ -306,8 +312,11 @@ fn format(input_path: &Utf8Path, content: String) -> datatest_stable::Result<()>
             writeln!(
                 snapshot,
                 "## Unsupported Syntax Errors\n{}",
-                FullRenderer::new(&DummyFileResolver, &DisplayDiagnosticConfig::new("ruff"))
-                    .display(&unsupported_syntax_errors)
+                FullRenderer::new(
+                    &DummyFileResolver,
+                    &DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
+                )
+                .display(&unsupported_syntax_errors)
             )
             .unwrap();
         }
@@ -414,7 +423,10 @@ fn ensure_stability_when_formatting_twice(
             panic!(
                 "Expected formatted code of {input_path} to be valid syntax: {err}:\
                     \n---\n{formatted_code}---\n{}",
-                diag.display(&DummyFileResolver, &DisplayDiagnosticConfig::new("ruff")),
+                diag.display(
+                    &DummyFileResolver,
+                    &DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
+                ),
             );
         }
     };

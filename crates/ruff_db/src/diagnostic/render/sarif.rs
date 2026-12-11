@@ -79,11 +79,8 @@ impl Renderer for SarifRenderer<'_> {
             runs: [SarifRun {
                 tool: SarifTool {
                     driver: SarifDriver {
-                        name: self.config.program,
-                        information_uri: format!(
-                            "https://github.com/astral-sh/{}",
-                            self.config.program,
-                        ),
+                        name: self.config.program.name,
+                        information_uri: self.config.program.information_uri,
                         rules,
                         version: self.version,
                     },
@@ -117,7 +114,7 @@ struct SarifTool<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifDriver<'a> {
-    information_uri: String,
+    information_uri: &'static str,
     name: &'static str,
     rules: Vec<SarifRule<'a>>,
     version: &'a str,

@@ -37,7 +37,7 @@ impl Renderer for GithubRenderer<'_> {
             write!(
                 f,
                 "::{severity} title={program} ({code})",
-                program = escape_property(self.config.program),
+                program = escape_property(self.config.program.name),
                 code = escape_property(code),
             )?;
 

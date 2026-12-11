@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 use ruff_db::diagnostic::{
-    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, Span,
+    Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, ProgramIdentity, Severity, Span,
 };
 use ruff_db::system::SystemPathBuf;
 use ruff_linter::fs;
@@ -294,7 +294,7 @@ impl ScriptSettingsError {
             .diagnostic
             .display(
                 &RenderContext::new(&FxHashMap::default()),
-                &DisplayDiagnosticConfig::new("ruff").hide_severity(true),
+                &DisplayDiagnosticConfig::new(ProgramIdentity::RUFF).hide_severity(true),
             )
             .to_string();
         anyhow::Error::msg(rendered.trim_end().to_owned())

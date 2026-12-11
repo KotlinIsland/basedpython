@@ -1588,11 +1588,33 @@ pub struct RuleMetadata {
     pub enabled_by_default: bool,
 }
 
+/// basedpython: the program reporting the diagnostics, as structured output formats (junit, github,
+/// sarif) name it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramIdentity {
+    /// what the program is called, as in github's `title=ruff (F401)`
+    name: &'static str,
+    /// where to read about the program, which sarif output gives
+    information_uri: &'static str,
+}
+
+impl ProgramIdentity {
+    pub const RUFF: Self = Self {
+        name: "ruff",
+        information_uri: "https://github.com/astral-sh/ruff",
+    };
+
+    pub const BASEDPYTHON: Self = Self {
+        name: "basedpython",
+        information_uri: "https://github.com/KotlinIsland/basedpython",
+    };
+}
+
 /// Configuration for rendering diagnostics.
 #[derive(Clone, Debug)]
 pub struct DisplayDiagnosticConfig {
     /// The program name used in structured output formats (e.g., JUnit, GitHub).
-    program: &'static str,
+    program: ProgramIdentity,
     /// Whether to enable colors or not.
     ///
     /// Disabled by default.
@@ -1637,7 +1659,7 @@ pub struct DisplayDiagnosticConfig {
 }
 
 impl DisplayDiagnosticConfig {
-    pub fn new(program: &'static str) -> DisplayDiagnosticConfig {
+    pub fn new(program: ProgramIdentity) -> DisplayDiagnosticConfig {
         DisplayDiagnosticConfig {
             program,
             color: false,

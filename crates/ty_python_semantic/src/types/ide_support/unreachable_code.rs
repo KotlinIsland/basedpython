@@ -178,7 +178,7 @@ mod tests {
     use insta::assert_snapshot;
     use ruff_db::diagnostic::render::{FullRenderer, Renderer};
     use ruff_db::diagnostic::{
-        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity,
+        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, ProgramIdentity, Severity,
     };
     use ruff_db::files::{FileRange, system_path_to_file};
     use ruff_python_ast::PythonVersion;
@@ -260,10 +260,13 @@ mod tests {
         })
         .collect::<Vec<_>>();
 
-        FullRenderer::new(db, &DisplayDiagnosticConfig::new("ty").context(0))
-            .display(&diagnostics)
-            .to_string()
-            .replace('\\', "/")
+        FullRenderer::new(
+            db,
+            &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON).context(0),
+        )
+        .display(&diagnostics)
+        .to_string()
+        .replace('\\', "/")
     }
 
     #[test]

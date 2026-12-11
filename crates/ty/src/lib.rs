@@ -34,7 +34,7 @@ use rayon::ThreadPoolBuilder;
 use ruff_command_line::TerminalColor;
 use ruff_db::cancellation::{CancellationToken, CancellationTokenSource};
 use ruff_db::diagnostic::{
-    Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, UnifiedFile,
+    Diagnostic, DiagnosticId, DisplayDiagnosticConfig, ProgramIdentity, Severity, UnifiedFile,
 };
 use ruff_db::files::File;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
@@ -1142,7 +1142,7 @@ impl MainLoop {
             // so is expensive.
             if stdout.is_enabled() {
                 let mut stdout = BufWriter::new(stdout);
-                let display_config = DisplayDiagnosticConfig::new("ty")
+                let display_config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
                     .color(colored::control::SHOULD_COLORIZE.should_colorize())
                     .with_cancellation_token(Some(self.cancellation_token.clone()))
                     .context(0);

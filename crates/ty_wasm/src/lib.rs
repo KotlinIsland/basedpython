@@ -2,7 +2,7 @@ use std::any::Any;
 
 use js_sys::{Error, JsString};
 use ruff_db::Db as _;
-use ruff_db::diagnostic::{self, DisplayDiagnosticConfig};
+use ruff_db::diagnostic::{self, DisplayDiagnosticConfig, ProgramIdentity};
 use ruff_db::files::{File, FilePath, FileRange, system_path_to_file, vendored_path_to_file};
 use ruff_db::source::{SourceText, line_index, source_text};
 use ruff_db::system::walk_directory::WalkDirectoryBuilder;
@@ -1013,7 +1013,7 @@ impl Diagnostic {
 
     #[wasm_bindgen]
     pub fn display(&self, workspace: &Workspace) -> JsString {
-        let config = DisplayDiagnosticConfig::new("ty").color(false);
+        let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON).color(false);
         self.inner
             .display(&workspace.db, &config)
             .to_string()

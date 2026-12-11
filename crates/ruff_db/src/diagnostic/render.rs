@@ -1084,8 +1084,8 @@ mod tests {
     #[cfg(feature = "serde")]
     use crate::diagnostic::RuleMetadata;
     use crate::diagnostic::{
-        Annotation, DiagnosticId, IntoDiagnosticMessage, SecondaryCode, Severity, Span,
-        SubDiagnosticSeverity,
+        Annotation, DiagnosticId, IntoDiagnosticMessage, ProgramIdentity, SecondaryCode, Severity,
+        Span, SubDiagnosticSeverity,
     };
     use crate::files::system_path_to_file;
     use crate::system::{DbWithWritableSystem, SystemPath};
@@ -2552,6 +2552,13 @@ watermelon
         Junit,
     }
 
+    /// basedpython: the renderers' tests name the program as upstream's do, so their snapshots
+    /// stay upstream's
+    const TEST_PROGRAM: ProgramIdentity = ProgramIdentity {
+        name: "ty",
+        information_uri: "https://github.com/astral-sh/ty",
+    };
+
     /// A small harness for setting up an environment specifically for testing
     /// diagnostic rendering.
     pub(super) struct TestEnvironment {
@@ -2567,7 +2574,7 @@ watermelon
         pub(super) fn new() -> TestEnvironment {
             let mut env = TestEnvironment {
                 db: TestDb::new(),
-                config: DisplayDiagnosticConfig::new("ty"),
+                config: DisplayDiagnosticConfig::new(TEST_PROGRAM),
                 format: DiagnosticFormat::default(),
             };
             // Default to a merge window of 0 for testing purposes,

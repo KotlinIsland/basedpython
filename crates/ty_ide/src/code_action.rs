@@ -190,8 +190,8 @@ mod tests {
     use insta::assert_snapshot;
     use ruff_db::{
         diagnostic::{
-            Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, Span,
-            SubDiagnostic,
+            Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName,
+            ProgramIdentity, Span, SubDiagnostic,
         },
         files::{File, system_path_to_file},
         system::{DbWithWritableSystem, SystemPathBuf},
@@ -1519,7 +1519,9 @@ mod tests {
 
             let mut buf = String::new();
 
-            let config = DisplayDiagnosticConfig::new("ty").color(false).context(0);
+            let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+                .color(false)
+                .context(0);
 
             // every fixture this harness writes is python; the template actions
             // have their own tests

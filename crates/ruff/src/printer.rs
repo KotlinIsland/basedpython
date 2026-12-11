@@ -10,7 +10,8 @@ use ruff_linter::linter::FixTable;
 use serde::Serialize;
 
 use ruff_db::diagnostic::{
-    Diagnostic, DiagnosticStylesheet, DisplayDiagnosticConfig, SecondaryCode, fmt_with_hyperlink,
+    Diagnostic, DiagnosticStylesheet, DisplayDiagnosticConfig, ProgramIdentity, SecondaryCode,
+    fmt_with_hyperlink,
 };
 use ruff_linter::fs::relativize_path;
 use ruff_linter::logging::LogLevel;
@@ -242,7 +243,7 @@ impl Printer {
         let context = RenderContext::new(&diagnostics.notebook_indexes);
         let fixables = FixableStatistics::try_from(diagnostics, self.unsafe_fixes);
 
-        let config = DisplayDiagnosticConfig::new("ruff")
+        let config = DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
             .preview(preview.is_enabled())
             .prefer_rule_codes(prefer_rule_codes)
             .hide_severity(true)
@@ -425,7 +426,7 @@ impl Printer {
             }
 
             let context = RenderContext::new(&diagnostics.notebook_indexes);
-            let config = DisplayDiagnosticConfig::new("ruff")
+            let config = DisplayDiagnosticConfig::new(ProgramIdentity::RUFF)
                 .preview(preview.is_enabled())
                 .prefer_rule_codes(prefer_rule_codes)
                 .hide_severity(true)

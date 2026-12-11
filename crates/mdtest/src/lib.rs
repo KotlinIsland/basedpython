@@ -6,7 +6,7 @@ use colored::Colorize;
 use similar::{ChangeTag, TextDiff};
 
 use ruff_db::Db;
-use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig};
+use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, ProgramIdentity};
 use ruff_db::files::File;
 use ruff_db::panic::{PanicError, catch_unwind};
 use ruff_db::source::line_index;
@@ -298,8 +298,8 @@ impl TestFile<'_> {
     }
 }
 
-fn diagnostic_display_config(tool_name: &'static str) -> DisplayDiagnosticConfig {
-    DisplayDiagnosticConfig::new(tool_name)
+fn diagnostic_display_config(program: ProgramIdentity) -> DisplayDiagnosticConfig {
+    DisplayDiagnosticConfig::new(program)
         .color(false)
         .with_fix_applicability(Applicability::DisplayOnly)
         // Surrounding context in source annotations can be confusing in mdtests,
@@ -310,16 +310,16 @@ fn diagnostic_display_config(tool_name: &'static str) -> DisplayDiagnosticConfig
         .context(0)
 }
 
-pub fn render_diagnostic(db: &dyn Db, tool_name: &'static str, diagnostic: &Diagnostic) -> String {
+pub fn render_diagnostic(db: &dyn Db, program: ProgramIdentity, diagnostic: &Diagnostic) -> String {
     diagnostic
-        .display(&db, &diagnostic_display_config(tool_name))
+        .display(&db, &diagnostic_display_config(program))
         .to_string()
 }
 
-fn render_diagnostics(db: &dyn Db, tool_name: &'static str, diagnostics: &[Diagnostic]) -> String {
+fn render_diagnostics(db: &dyn Db, program: ProgramIdentity, diagnostics: &[Diagnostic]) -> String {
     let mut rendered = String::new();
     for diag in diagnostics {
-        writeln!(rendered, "{}", render_diagnostic(db, tool_name, diag)).unwrap();
+        writeln!(rendered, "{}", render_diagnostic(db, program, diag)).unwrap();
     }
 
     rendered.trim_end_matches('\n').to_string()
@@ -340,7 +340,7 @@ fn apply_snapshot_filters(rendered: &str) -> std::borrow::Cow<'_, str> {
 
 pub fn validate_inline_snapshot(
     db: &dyn Db,
-    tool_name: &'static str,
+    program: ProgramIdentity,
     test_file: &TestFile<'_>,
     inline_diagnostics: &[Diagnostic],
     markdown_edits: &mut Vec<MarkdownEdit>,
@@ -403,7 +403,7 @@ pub fn validate_inline_snapshot(
             continue;
         };
 
-        let rendered = render_diagnostics(db, tool_name, block_diagnostics);
+        let rendered = render_diagnostics(db, program, block_diagnostics);
         let actual = snapshot_filter(&apply_snapshot_filters(&rendered));
 
         let Some(snapshot_code_block) = code_block.inline_snapshot_block() else {
@@ -507,7 +507,7 @@ fn try_apply_markdown_edits(
 
 fn create_diagnostic_snapshot<'d, C>(
     db: &dyn Db,
-    tool_name: &'static str,
+    program: ProgramIdentity,
     relative_fixture_path: &Utf8Path,
     test: &parser::MarkdownTest<'_, '_, C>,
     diagnostics: impl IntoIterator<Item = &'d Diagnostic>,
@@ -556,7 +556,7 @@ fn create_diagnostic_snapshot<'d, C>(
             writeln!(snapshot).unwrap();
         }
         writeln!(snapshot, "```").unwrap();
-        write!(snapshot, "{}", render_diagnostic(db, tool_name, diagnostic)).unwrap();
+        write!(snapshot, "{}", render_diagnostic(db, program, diagnostic)).unwrap();
         writeln!(snapshot, "```").unwrap();
     }
     snapshot
@@ -684,7 +684,7 @@ pub fn check_panic<C>(test: &MarkdownTest<'_, '_, C>, panic_info: Option<PanicEr
 pub fn snapshot_diagnostics<C>(
     test: &MarkdownTest<'_, '_, C>,
     db: &dyn Db,
-    tool_name: &'static str,
+    program: ProgramIdentity,
     relative_fixture_path: &Utf8Path,
     snapshot_path: &Utf8Path,
     diagnostics: &[Diagnostic],
@@ -699,7 +699,7 @@ pub fn snapshot_diagnostics<C>(
 
         let snapshot = crate::create_diagnostic_snapshot(
             db,
-            tool_name,
+            program,
             relative_fixture_path,
             test,
             diagnostics

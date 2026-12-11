@@ -22062,7 +22062,7 @@ fn build_prints_its_diagnostics_in_the_format_asked_for() {
         .collect();
     assert_eq!(diagnostics.len(), 1, "one line per diagnostic:\n{stderr}");
     assert!(
-        diagnostics[0].starts_with("::error title=ty (invalid-assignment),file=")
+        diagnostics[0].starts_with("::error title=basedpython (invalid-assignment),file=")
             && diagnostics[0].contains("main.by,line=1,col=10,"),
         "{stderr}"
     );
@@ -22143,15 +22143,21 @@ fn assert_compile_diagnostics_are_github_lines(stderr: &str) {
     diagnostics.sort_unstable();
     let expected = [
         (
-            "::error title=ty (invalid-assignment),file=",
+            "::error title=basedpython (invalid-assignment),file=",
             "helper.py,line=1,",
         ),
         (
-            "::error title=ty (invalid-assignment),file=",
+            "::error title=basedpython (invalid-assignment),file=",
             "main.by,line=1,",
         ),
-        ("::notice title=ty (declined),file=", "helper.py,line=4,"),
-        ("::notice title=ty (declined),file=", "main.by,line=4,"),
+        (
+            "::notice title=basedpython (declined),file=",
+            "helper.py,line=4,",
+        ),
+        (
+            "::notice title=basedpython (declined),file=",
+            "main.by,line=4,",
+        ),
     ];
     assert_eq!(diagnostics.len(), expected.len(), "{stderr}");
     for (line, (start, place)) in diagnostics.iter().zip(expected) {
@@ -22311,7 +22317,7 @@ fn compile_shows_its_diagnostics_before_giving_up() {
     );
     let diagnostics = stderr
         .lines()
-        .filter(|line| line.starts_with("::error title=ty (invalid-assignment)"))
+        .filter(|line| line.starts_with("::error title=basedpython (invalid-assignment)"))
         .count();
     assert_eq!(diagnostics, 2, "{stderr}");
 }

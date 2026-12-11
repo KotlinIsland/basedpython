@@ -36,7 +36,7 @@ impl<'a> JunitRenderer<'a> {
     ) -> std::io::Result<()> {
         let mut writer = Writer::new_with_indent(output, b' ', 4);
         writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-        let program = self.config.program;
+        let program = self.config.program.name;
         let package = format!("org.{program}");
         writer
             .create_element("testsuites")
@@ -97,7 +97,7 @@ impl<'a> JunitRenderer<'a> {
                     } else {
                         diagnostic.secondary_code_or_id()
                     };
-                    let name = format!("org.{}.{code}", self.config.program);
+                    let name = format!("org.{}.{code}", self.config.program.name);
                     write_failure_case(
                         writer,
                         FailureCase {

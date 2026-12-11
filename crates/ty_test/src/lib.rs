@@ -9,7 +9,7 @@ use mdtest::{
 };
 use ruff_db::Db;
 use ruff_db::cancellation::CancellationTokenSource;
-use ruff_db::diagnostic::DiagnosticId;
+use ruff_db::diagnostic::{DiagnosticId, ProgramIdentity};
 use ruff_db::files::{FileRootKind, system_path_to_file};
 use ruff_db::system::{DbWithWritableSystem as _, SystemPath, SystemPathBuf};
 use ruff_db::testing::{setup_logging, setup_logging_with_filter};
@@ -386,7 +386,7 @@ fn run_test(
             .and_then(|inline_diagnostics| {
                 mdtest::validate_inline_snapshot(
                     db,
-                    "ty",
+                    ProgramIdentity::BASEDPYTHON,
                     test_file,
                     &inline_diagnostics,
                     &mut markdown_edits,
@@ -448,7 +448,7 @@ fn run_test(
     mdtest::snapshot_diagnostics(
         test,
         db,
-        "ty",
+        ProgramIdentity::BASEDPYTHON,
         relative_fixture_path,
         snapshot_path,
         &all_diagnostics,
@@ -503,7 +503,7 @@ fn run_test(
                 OneIndexed::from_zero_indexed(0),
                 vec![Failure::new(format_args!(
                     "Fixing the diagnostics caused a fatal error:\n{}",
-                    mdtest::render_diagnostic(db, "ty", &diagnostic)
+                    mdtest::render_diagnostic(db, ProgramIdentity::BASEDPYTHON, &diagnostic)
                 ))],
             );
             let failure = FileFailures {

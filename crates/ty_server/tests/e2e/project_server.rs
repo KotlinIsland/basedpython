@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ruff_db::diagnostic::DisplayDiagnosticConfig;
+use ruff_db::diagnostic::{DisplayDiagnosticConfig, ProgramIdentity};
 use ruff_db::system::{OsSystem, SystemPath, TestSystem};
 use ruff_ranged_value::{ValueSource, ValueSourceGuard};
 use tempfile::TempDir;
@@ -210,7 +210,9 @@ fn answers_what_a_cold_check_would_have() -> Result<()> {
     };
 
     let diagnostics = db.check();
-    let config = DisplayDiagnosticConfig::new("ty").color(false).context(0);
+    let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+        .color(false)
+        .context(0);
     let expected = db
         .project()
         .settings(&db)

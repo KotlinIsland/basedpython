@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ty_ide::{Hint, django_template_diagnostics, fix_edits, hints};
 
 use ruff_db::diagnostic::{
-    Annotation, DisplayDiagnosticConfig, HyperlinkMode, Severity, SubDiagnostic,
+    Annotation, DisplayDiagnosticConfig, HyperlinkMode, ProgramIdentity, Severity, SubDiagnostic,
 };
 use ruff_db::files::{File, FileRange};
 use ruff_db::panic::PanicActivity;
@@ -859,7 +859,7 @@ impl DiagnosticData {
                 rendered: diagnostic
                     .display(
                         &(db as &dyn ruff_db::Db),
-                        &DisplayDiagnosticConfig::new("ty")
+                        &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
                             .color(true)
                             // The styled renderer can enable OSC-8 hyperlinks based on the process
                             // environment, even though this output is sent over LSP rather than to a

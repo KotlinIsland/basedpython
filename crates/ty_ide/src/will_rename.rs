@@ -1394,7 +1394,8 @@ mod tests {
     use insta::assert_snapshot;
     use ruff_db::Db as _;
     use ruff_db::diagnostic::{
-        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, Severity,
+        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, ProgramIdentity,
+        Severity,
     };
     use ruff_db::system::{DbWithTestSystem, DbWithWritableSystem, SystemVirtualPath};
     use ruff_python_ast::PythonVersion;
@@ -2430,7 +2431,10 @@ mod tests {
             diagnostic.annotate(Annotation::secondary(edit.range.into()).message(edit.value));
         }
         diagnostic
-            .display(db, &DisplayDiagnosticConfig::new("ty").context(context))
+            .display(
+                db,
+                &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON).context(context),
+            )
             .to_string()
             .replace('\\', "/")
     }

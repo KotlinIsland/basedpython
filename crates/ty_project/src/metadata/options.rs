@@ -21,7 +21,7 @@ use ruff_db::diagnostic::render::{
 };
 use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, FileResolver, ISSUE_TRACKER_URL,
-    Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
+    ProgramIdentity, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredFileSystem;
@@ -4286,7 +4286,8 @@ pub struct ToSettingsError {
 impl ToSettingsError {
     pub(crate) fn pretty<'a>(&'a self, db: &'a dyn Db) -> impl fmt::Display + use<'a> {
         fmt::from_fn(move |f| {
-            let display_config = DisplayDiagnosticConfig::new("ty").color(self.color);
+            let display_config =
+                DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON).color(self.color);
 
             write!(
                 f,

@@ -562,7 +562,9 @@ mod tests {
     use ty_python_semantic::ProgramEnvironment;
 
     use ruff_db::Db;
-    use ruff_db::diagnostic::{Annotation, Diagnostic, DisplayDiagnosticConfig, UnifiedFile};
+    use ruff_db::diagnostic::{
+        Annotation, Diagnostic, DisplayDiagnosticConfig, ProgramIdentity, UnifiedFile,
+    };
     use ruff_db::files::{File, FileRootKind, system_path_to_file};
     use ruff_db::parsed::{ParsedModuleRef, parsed_module};
     use ruff_db::source::{SourceText, source_text};
@@ -620,7 +622,9 @@ mod tests {
 
             let mut buf = String::new();
 
-            let config = DisplayDiagnosticConfig::new("ty").color(false).context(0);
+            let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+                .color(false)
+                .context(0);
             for diagnostic in diagnostics {
                 let diag = diagnostic.into_diagnostic();
                 let config = config

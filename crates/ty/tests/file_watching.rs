@@ -9,7 +9,7 @@ use insta::assert_snapshot;
 #[cfg(feature = "test-uv")]
 use insta::internals::SettingsBindDropGuard;
 use ruff_db::Db as _;
-use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, Severity};
+use ruff_db::diagnostic::{Diagnostic, DisplayDiagnosticConfig, ProgramIdentity, Severity};
 use ruff_db::files::{File, FileError, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{
@@ -325,7 +325,11 @@ impl TestCase {
 
     fn render_diagnostics(&self, diagnostics: &[Diagnostic]) -> String {
         OutputFormat::Concise
-            .display(self.db(), &DisplayDiagnosticConfig::new("ty"), diagnostics)
+            .display(
+                self.db(),
+                &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON),
+                diagnostics,
+            )
             .to_string()
     }
 }

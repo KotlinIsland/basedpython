@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use ruff_db::Db as _;
 use ruff_db::diagnostic::{
-    DiagnosticId, DisplayDiagnosticConfig, FileResolver, Input, Severity, UnifiedFile,
+    DiagnosticId, DisplayDiagnosticConfig, FileResolver, Input, ProgramIdentity, Severity,
+    UnifiedFile,
 };
 use ruff_db::files::File;
 use ruff_db::system::SystemPath;
@@ -97,7 +98,7 @@ fn answer(db: &ProjectDatabase, request: &CheckRequest) -> Response {
     };
 
     let terminal = db.project().settings(db).terminal();
-    let config = DisplayDiagnosticConfig::new("ty")
+    let config = DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
         .color(request.color)
         .context(0);
     let resolver = RelativeTo {

@@ -241,8 +241,8 @@ mod test {
     use rustc_hash::FxHashMap;
     use tempfile::TempDir;
 
-    use ruff_db::diagnostic::DisplayDiagnosticConfig;
     use ruff_db::diagnostic::render::{ConciseRenderer, Renderer};
+    use ruff_db::diagnostic::{DisplayDiagnosticConfig, ProgramIdentity};
     use ruff_linter::UnresolvedRuleSelector;
     use ruff_linter::message::RenderContext;
     use ruff_linter::registry::Rule;
@@ -305,7 +305,7 @@ mod test {
         )
         .unwrap();
 
-        let config = DisplayDiagnosticConfig::new("ruff").hide_severity(true);
+        let config = DisplayDiagnosticConfig::new(ProgramIdentity::RUFF).hide_severity(true);
         let messages = ConciseRenderer::new(&RenderContext::new(&FxHashMap::default()), &config)
             .display(&diagnostics.inner)
             .to_string();

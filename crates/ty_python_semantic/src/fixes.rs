@@ -2,8 +2,8 @@ use crate::{SuppressFix, is_unused_ignore_comment_lint, suppress_all};
 use rayon::prelude::*;
 use ruff_db::PythonFile;
 use ruff_db::cancellation::{Canceled, CancellationToken};
-use ruff_db::diagnostic::DisplayDiagnosticConfig;
 use ruff_db::diagnostic::render::{FullRenderer, Renderer};
+use ruff_db::diagnostic::{DisplayDiagnosticConfig, ProgramIdentity};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::SourceText;
 use ruff_db::system::{SystemPath, SystemPathBuf, WritableSystem};
@@ -291,8 +291,11 @@ fn create_fix_introduced_syntax_error_diagnostic(
 
     diag.info(format_args!(
         "Introduced syntax errors:\n\n{}",
-        FullRenderer::new(&file_db, &DisplayDiagnosticConfig::new("ty"))
-            .display(&parse_diagnostics)
+        FullRenderer::new(
+            &file_db,
+            &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+        )
+        .display(&parse_diagnostics)
     ));
 
     diag
@@ -811,7 +814,8 @@ mod tests {
     use ruff_db::cancellation::CancellationTokenSource;
     use ruff_db::diagnostic::render::{FullRenderer, Renderer};
     use ruff_db::diagnostic::{
-        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, Severity, Span,
+        Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, ProgramIdentity, Severity,
+        Span,
     };
     use ruff_db::files::{File, system_path_to_file};
     use ruff_db::parsed::parsed_module;
@@ -2059,8 +2063,11 @@ class B(A):
             writeln!(
                 output,
                 "## Diagnostics after applying fixes\n\n{diagnostics}\n",
-                diagnostics =
-                    FullRenderer::new(&db, &DisplayDiagnosticConfig::new("ty")).display(&remaining)
+                diagnostics = FullRenderer::new(
+                    &db,
+                    &DisplayDiagnosticConfig::new(ProgramIdentity::BASEDPYTHON)
+                )
+                .display(&remaining)
             )
             .unwrap();
         }
