@@ -178,8 +178,11 @@ pub(in crate::types) enum FieldReading<'db> {
     Lookup,
     /// an ordering: a leading `-` orders descending and `?` alone at random, the rest is a lookup
     Ordering,
-    /// a field name of `values()`, `only()` and the like, which take no ordering prefix: a lookup
+    /// a field name of `values()` and the like, which take no ordering prefix: a lookup
     FieldName,
+    /// a field `only()` or `defer()` loads or defers: fields through relations, a lookup or a
+    /// transform after a field that is no relation refused
+    LoadedField,
     /// drf's `SearchFilter`: a leading `^`, `=`, `@` or `$` picks the lookup, the rest is one
     Search,
     /// a serializer's `Meta.fields` or `Meta.exclude`: an attribute of the model, or a field
@@ -273,6 +276,13 @@ pub(in crate::types) enum FieldFailure {
     NotConcrete { model: Box<str>, segment: Box<str> },
     /// `name` of `model` is a field that isn't editable, which a model form can't name
     NotEditable { model: Box<str>, name: Box<str> },
+    /// `name` of `model` is a field that is no relation, which the code reading it can't follow to
+    /// `next`
+    NotRelation {
+        model: Box<str>,
+        name: Box<str>,
+        next: Box<str>,
+    },
     /// `name` of `model` is no field of the `kind` the code reading it truncates
     NotDate {
         model: Box<str>,
@@ -320,6 +330,13 @@ impl<'db> FieldString<'db> {
                 lookup_path(db, env, model, path, value.len() - path.len())
             }
             FieldReading::FieldName => lookup_path(db, env, model, value, 0),
+            FieldReading::LoadedField => {
+                let mut read = lookup_path(db, env, model, value, 0);
+                if read.failure.is_none() {
+                    read.failure = loaded_field_failure(db, env, &read, value);
+                }
+                read
+            }
             FieldReading::Search => {
                 let path = value.strip_prefix(['^', '=', '@', '$']).unwrap_or(value);
                 if path.is_empty() {
@@ -576,6 +593,10 @@ impl<'db> FieldString<'db> {
                      {refusal}"
                 )
             }
+            FieldFailure::NotRelation { model, name, next } => format!(
+                "`{name}` of model `{model}` is not a relation, which `{owner}` can't follow to \
+                 `{next}`"
+            ),
             FieldFailure::NotDate { model, name, kind } => {
                 format!(
                     "`{name}` of model `{model}` is not a {kind} field, which `{owner}` truncates"
@@ -742,6 +763,34 @@ fn date_field_failure<'db>(
         model: last.model.name(db).as_str().into(),
         name: path.rsplit("__").next().unwrap_or(path).into(),
         kind,
+    })
+}
+
+/// why `only()` or `defer()` refuses the path `read` reached, `read` against a model: the select
+/// mask they build raises a `FieldError` for a name after a field that is no relation, a
+/// registered transform as `published__year` included
+fn loaded_field_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    read: &FieldPath<'db>,
+    path: &str,
+) -> Option<FieldFailure> {
+    read.segments.windows(2).find_map(|pair| {
+        let [(_, field), (span, next)] = pair else {
+            return None;
+        };
+        let SegmentNames::Field(name) = &field.names else {
+            return None;
+        };
+        if next.names != SegmentNames::Lookup || field_ref(db, env, field.model, name)?.is_relation
+        {
+            return None;
+        }
+        Some(FieldFailure::NotRelation {
+            model: field.model.name(db).as_str().into(),
+            name: name.as_str().into(),
+            next: path.get(span.clone())?.into(),
+        })
     })
 }
 
@@ -1372,6 +1421,8 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 .collect();
             let reading = if orders {
                 FieldReading::Ordering
+            } else if matches!(method_name.as_str(), "only" | "defer") {
+                FieldReading::LoadedField
             } else {
                 FieldReading::FieldName
             };

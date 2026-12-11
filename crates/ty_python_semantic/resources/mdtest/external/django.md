@@ -2853,6 +2853,24 @@ Author.objects.only("-name")
 Author.objects.order_by("-?")
 ```
 
+`only()` and `defer()` follow relations and read fields. the mask they build raises a `FieldError`
+for a name after a field that is no relation, a transform django registers on the field included:
+
+`loading.py`:
+
+```py
+from mdtest_snippet import Author, Book
+
+Book.objects.only("title", "author__name")  # ok
+Book.objects.defer("author__age")  # ok
+
+# error: [invalid-field-lookup] "`name` of model `Author` is not a relation, which `only` can't follow to `lower`"
+Author.objects.only("name__lower")
+
+# error: [invalid-field-lookup] "`age` of model `Author` is not a relation, which `defer` can't follow to `year`"
+Book.objects.defer("author__age__year")
+```
+
 ## The value of an `in` or `range` lookup
 
 django's `in` and `range` lookups iterate their value, unless it is an expression django resolves,
