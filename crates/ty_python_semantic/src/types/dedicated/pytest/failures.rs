@@ -100,7 +100,7 @@ pub(super) struct TestFailures<'db> {
     /// an error of the test fails
     bindings: Box<[Definition<'db>]>,
     /// whether pytest certainly collects the test there
-    pub(super) certain: bool,
+    certain: bool,
     /// in the order pytest raises them, so that the first is the one it raises
     pub(super) failures: Box<[Failure<'db>]>,
 }
