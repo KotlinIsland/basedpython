@@ -566,6 +566,13 @@ impl<'db> MemberCollector<'_, 'db> {
             for memberdef in all_end_of_scope_members(db, parent_scope) {
                 self.insert_if_defined(memberdef.member.name, memberdef.member.is_type_check_only);
             }
+            // the methods django's `Manager` gets from `QuerySet` that its stub leaves out
+            for (name, _) in django::stub_manager_queryset_methods(db, parent)
+                .iter()
+                .flatten()
+            {
+                self.insert_if_defined(name.clone(), false);
+            }
         }
     }
 

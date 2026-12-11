@@ -3942,51 +3942,15 @@ fn from_queryset_namespace<'db>(
     manager: ClassType<'db>,
     queryset: ClassType<'db>,
 ) -> Option<Box<[(Name, Type<'db>)]>> {
-    let queryset_object = Type::from(queryset);
     let queryset_instance = Type::instance(db, env, queryset);
-    let manager_object = Type::from(manager);
-    let mut namespace = vec![(Name::new_static("_queryset_class"), queryset_object)];
-
-    // `_get_queryset_methods`: the functions `inspect.getmembers` finds on the queryset class
-    let mut seen = FxHashSet::default();
-    for class in queryset.iter_mro(db).filter_map(ClassBase::into_class) {
-        let literal = class.class_literal(db).as_static()?;
-        let body = literal.body_scope(db);
-        for symbol in place_table(db, body).symbols() {
-            let name = symbol.name();
-            if !(symbol.is_bound() || symbol.is_declared()) || !seen.insert(name.clone()) {
-                continue;
-            }
-            // only a name the manager class lacks is copied, and only a function: not a
-            // classmethod, a property or any other attribute
-            if !manager_object.member(db, env, name).place.is_undefined()
-                || !matches!(
-                    queryset_object
-                        .member(db, env, name)
-                        .place
-                        .ignore_possibly_undefined(),
-                    Some(Type::FunctionLiteral(_))
-                )
-            {
-                continue;
-            }
-            let copied = match (
-                queryset_only_marker(db, literal, name),
-                name.starts_with('_'),
-            ) {
-                (QuerysetOnly::Set(queryset_only), _) => !queryset_only,
-                (QuerysetOnly::Unset, private) => !private,
-                (QuerysetOnly::Unknown, true) => false,
-                (QuerysetOnly::Unknown, false) => return None,
-            };
-            if copied {
-                namespace.push((
-                    name.clone(),
-                    queryset_attribute(db, env, queryset_instance, name)?,
-                ));
-            }
-        }
-    }
+    let mut namespace = vec![(Name::new_static("_queryset_class"), Type::from(queryset))];
+    namespace.extend(queryset_methods(
+        db,
+        env,
+        manager,
+        queryset,
+        queryset_instance,
+    )?);
 
     let get_queryset = Type::function_like_callable(
         db,
@@ -4019,8 +3983,107 @@ fn from_queryset_namespace<'db>(
                 namespace.push((name.clone(), method));
             }
         }
+        if made_by_from_queryset && let Some(methods) = stub_manager_queryset_methods(db, literal) {
+            for (name, _) in methods {
+                if seen.insert(name.clone()) {
+                    namespace.push((
+                        name.clone(),
+                        queryset_attribute(db, env, queryset_instance, name)?,
+                    ));
+                }
+            }
+        }
     }
     Some(namespace.into_boxed_slice())
+}
+
+/// the methods django's `_get_queryset_methods` copies from `queryset` onto a manager class
+/// deriving from `manager`: the functions `inspect.getmembers` finds on the queryset class that
+/// the manager class lacks. each calls the method of `receiver`, what the manager's
+/// `get_queryset()` returns
+fn queryset_methods<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: ClassType<'db>,
+    queryset: ClassType<'db>,
+    receiver: Type<'db>,
+) -> Option<Vec<(Name, Type<'db>)>> {
+    let queryset_object = Type::from(queryset);
+    let manager_object = Type::from(manager);
+    let mut methods = Vec::new();
+    let mut seen = FxHashSet::default();
+    for class in queryset.iter_mro(db).filter_map(ClassBase::into_class) {
+        let literal = class.class_literal(db).as_static()?;
+        let body = literal.body_scope(db);
+        for symbol in place_table(db, body).symbols() {
+            let name = symbol.name();
+            if !(symbol.is_bound() || symbol.is_declared()) || !seen.insert(name.clone()) {
+                continue;
+            }
+            // only a name the manager class lacks is copied, and only a function: not a
+            // classmethod, a property or any other attribute
+            if !manager_object.member(db, env, name).place.is_undefined()
+                || !matches!(
+                    queryset_object
+                        .member(db, env, name)
+                        .place
+                        .ignore_possibly_undefined(),
+                    Some(Type::FunctionLiteral(_))
+                )
+            {
+                continue;
+            }
+            let copied = match (
+                queryset_only_marker(db, literal, name),
+                name.starts_with('_'),
+            ) {
+                (QuerysetOnly::Set(queryset_only), _) => !queryset_only,
+                (QuerysetOnly::Unset, private) => !private,
+                (QuerysetOnly::Unknown, true) => false,
+                (QuerysetOnly::Unknown, false) => return None,
+            };
+            if copied {
+                methods.push((name.clone(), queryset_attribute(db, env, receiver, name)?));
+            }
+        }
+    }
+
+    Some(methods)
+}
+
+/// the methods django's `Manager` gets from `BaseManager.from_queryset(QuerySet)` that the stubs
+/// leave out of its body, `QuerySet.fetch_mode()` among them, as a project's `from_queryset()`
+/// class gets them (see [`queryset_methods`]). each calls the method of what `get_queryset()`
+/// returns
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub(in crate::types) fn stub_manager_queryset_methods<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<Box<[(Name, Type<'db>)]>> {
+    let body = class.body_scope(db);
+    if class.known(db) != Some(KnownClass::DjangoManager) || !body.file(db).is_stub(db) {
+        return None;
+    }
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    let manager = class.identity_specialization(db);
+    let base_manager = manager
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|ancestor| {
+            is_class_named(db, *ancestor, "django.db.models.manager", "BaseManager")
+        })?;
+    let queryset = KnownClass::DjangoQuerySet
+        .to_class_literal(db, env)
+        .as_class_literal()?;
+    let queryset = queryset_of_manager_model(db, manager, queryset);
+    // read off `BaseManager`, as a lookup on `Manager` would come back here
+    let receiver = manager_queryset(db, env, Type::instance(db, env, base_manager))?;
+    Some(
+        queryset_methods(db, env, base_manager, queryset, receiver)?
+            .into_iter()
+            .filter(|(name, _)| !body_has(db, body, name))
+            .collect(),
+    )
 }
 
 /// the attribute `name` of a queryset instance, as a method of the manager made from it gives it:

@@ -166,6 +166,51 @@ Item.objects.delete()
 Item.objects.cheap().filter(nme=1)
 ```
 
+## Queryset methods the stubs leave off `Manager`
+
+django's `Manager` is a class `BaseManager.from_queryset(QuerySet)` makes, so it has every
+`QuerySet` method `from_queryset()` copies, those the stubs declare only on `QuerySet` among them.
+each returns what the manager's `get_queryset()` returns:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class BookQuerySet(models.QuerySet["Book"]):
+    pass
+
+class BookManager(models.Manager["Book"]):
+    pass
+
+class Book(models.Model):
+    objects = models.Manager()
+    custom = BookManager()
+    made = models.Manager.from_queryset(BookQuerySet)()
+
+reveal_type(Book.objects.fetch_mode(models.FETCH_PEERS))  # revealed: QuerySet[Book, Book]
+reveal_type(Book.custom.fetch_mode(models.FETCH_PEERS))  # revealed: QuerySet[Book, Book]
+reveal_type(Book.made.fetch_mode(models.FETCH_PEERS))  # revealed: BookQuerySet
+
+# a property isn't copied, nor is a private method django doesn't mark
+# error: [missing-attribute] "Object of type `Manager[Book, QuerySet[Book, Book]]` has no attribute `ordered`"
+Book.objects.ordered
+# error: [missing-attribute] "Object of type `Manager[Book, QuerySet[Book, Book]]` has no attribute `_chain`"
+Book.objects._chain
+```
+
 ## The model of a manager
 
 Reading a manager through a model gives a copy of it whose `model` is that model, so a manager whose

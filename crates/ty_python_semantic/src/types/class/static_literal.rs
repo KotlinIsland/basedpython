@@ -2135,6 +2135,13 @@ impl<'db> StaticClassLiteral<'db> {
             if let Some(hash) = self.implicit_hash(db, env, name) {
                 return Member { inner: hash };
             }
+            if let Some(method) = django::stub_manager_queryset_methods(db, self)
+                .iter()
+                .flatten()
+                .find_map(|(method_name, method)| (method_name == name).then_some(*method))
+            {
+                return Member::definitely_declared(method);
+            }
             // The symbol was not found in the class scope. It might still be implicitly defined in `@classmethod`s.
             return sources.implicit_attribute(db, name, MethodDecorator::ClassMethod);
         }
