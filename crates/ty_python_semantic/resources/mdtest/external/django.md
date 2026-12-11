@@ -5087,6 +5087,113 @@ class ShownAdmin(admin.ModelAdmin[Bin]):
         return ("name", "id")
 ```
 
+## A many-to-many field with a through model in a `ModelAdmin`'s `fields`
+
+django's admin checks refuse a many-to-many field given a through model of its own in `fields`, on
+its own or in a tuple of names shown on one line (`admin.E013`): django makes a through model only
+for a field given none. They check `fields` only where `fieldsets` is unset and no name is given
+twice, which they refuse otherwise, and leave out an entry of `readonly_fields`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    name = models.CharField(max_length=10)
+
+class Item(models.Model):
+    price = models.IntegerField()
+    tags = models.ManyToManyField(Tag, through="Tagging", related_name="+")
+    labels = models.ManyToManyField(Tag, through="main.Labelling", related_name="+")
+    plain = models.ManyToManyField(Tag, related_name="+")
+
+class Tagging(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Labelling(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Tagged(models.Model):
+    tags = models.ManyToManyField(Tag, through="Link", related_name="+")
+
+    class Meta:
+        abstract = True
+
+class Post(Tagged):
+    title = models.CharField(max_length=10)
+
+class Link(models.Model):
+    post = models.ForeignKey(Post, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Note(models.Model):
+    text = models.CharField(max_length=10)
+    tags = models.ManyToManyField(Tag, through="Noting", related_name="+")
+
+class Noting(models.Model):
+    note = models.ForeignKey(Note, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Item, Note, Post
+
+@admin.register(Item)
+class ItemAdmin(admin.ModelAdmin[Item]):
+    # snapshot: invalid-field-lookup
+    # error: [invalid-field-lookup] "`fields` can't name the many-to-many field `labels` of model `Item`, which has a through model of its own"
+    fields = ["price", "tags", ("plain", "labels")]
+
+@admin.register(Post)
+class PostAdmin(admin.ModelAdmin[Post]):
+    # error: [invalid-field-lookup] "`fields` can't name the many-to-many field `tags` of model `Post`, which has a through model of its own"
+    fields = ["title", "tags"]
+
+@admin.register(Note)
+class NoteAdmin(admin.ModelAdmin[Note]):
+    fields = ["text", "tags"]  # ok
+    readonly_fields = ["tags"]
+```
+
+```snapshot
+error[invalid-field-lookup]: `fields` can't name the many-to-many field `tags` of model `Item`, which has a through model of its own
+ --> src/main/admin.py:9:24
+  |
+9 |     fields = ["price", "tags", ("plain", "labels")]
+  |                        ^^^^^^
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own

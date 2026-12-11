@@ -26,9 +26,9 @@ use super::{
     admin_registered_models, class_strings, drf_view_model, field_ref,
     field_spelled_member_declaration, has_base_named, instance_static_class,
     is_checked_model_admin, is_meta_fields_entry_valid, is_model, is_registered_model,
-    member_definer_is_djangos, member_definer_module, meta_fields_declarer, meta_model,
-    metaclass_has_base_named, model_class, own_binding, property_constructor_parameters,
-    queryset_or_manager_model, resolve_local_field, walk_lookup,
+    many_to_many_with_own_through, member_definer_is_djangos, member_definer_module,
+    meta_fields_declarer, meta_model, metaclass_has_base_named, model_class, own_binding,
+    property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
 use super::{
     KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
@@ -203,6 +203,9 @@ pub(in crate::types) enum FieldReading<'db> {
     Admin {
         option: AdminOption,
         admin: StaticClassLiteral<'db>,
+        /// for `fields`, whether `ModelAdminChecks._check_fields` reads each entry, as it does
+        /// where the option holds field names alone, none twice (see [`fields_checked_entrywise`])
+        entrywise: bool,
     },
     /// neapolitan's `lookup_field`: a lookup `get_object` filters with, and an attribute
     /// `get_context_data` reads off the object it finds
@@ -432,7 +435,11 @@ impl<'db> FieldString<'db> {
                 };
                 FieldPath::single(model, names, span, failure)
             }
-            FieldReading::Admin { option, admin } => {
+            FieldReading::Admin {
+                option,
+                admin,
+                entrywise,
+            } => {
                 let path = match option {
                     AdminOption::SearchFields => value.strip_prefix(['^', '=', '@']),
                     AdminOption::Ordering => value.strip_prefix('-'),
@@ -460,7 +467,10 @@ impl<'db> FieldString<'db> {
                         .unwrap_or_else(|| SegmentNames::Attribute(Name::new(path)));
                 }
                 read.failure = if option == AdminOption::Fields {
-                    admin_form_field_failure(db, env, admin, model, value)
+                    entrywise
+                        .then(|| admin_fields_through_failure(db, env, admin, model, value))
+                        .flatten()
+                        .or_else(|| admin_form_field_failure(db, env, admin, model, value))
                 } else {
                     option
                         .miss(db, env, admin, model, value)
@@ -653,6 +663,10 @@ impl<'db> FieldString<'db> {
                     self.value
                 )
             }
+            FieldFailure::Admin(AdminMiss::OwnThrough { model, name }) => format!(
+                "`{owner}` can't name the many-to-many field `{name}` of model `{model}`, which \
+                 has a through model of its own"
+            ),
             FieldFailure::Admin(AdminMiss::Attribute) => {
                 let admin = match self.reading {
                     FieldReading::Admin { admin, .. } => admin.name(db).to_string(),
@@ -890,6 +904,62 @@ fn form_field<'db>(
     }
 }
 
+/// whether `ModelAdminChecks._check_fields` checks each entry of `value`, the admin's `fields`:
+/// it does where they are names or tuples of names, as `_check_field_spec` reads them, and no
+/// name is given twice, which it refuses on its own (`admin.E006`)
+fn fields_checked_entrywise(value: &ast::Expr) -> bool {
+    let Some(elements) = list_or_tuple_elements(value) else {
+        return false;
+    };
+    let mut names = FxHashSet::default();
+    for element in elements {
+        let group = match element {
+            ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
+            element => std::slice::from_ref(element),
+        };
+        for name in group {
+            let Some(name) = name.as_string_literal_expr() else {
+                return false;
+            };
+            if !names.insert(name.value.to_str()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// why `ModelAdminChecks._check_field_spec_item` refuses `name`, an entry of the `fields` of
+/// `admin` it reads (see [`fields_checked_entrywise`]): a many-to-many field of `model` with a
+/// through model of the project's own (`admin.E013`). it reads `fields` only where `fieldsets` is
+/// unset, and leaves out an entry of `readonly_fields`
+fn admin_fields_through_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    admin: StaticClassLiteral<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<FieldFailure> {
+    if !configured_none(db, env, admin, "fieldsets", "django.") {
+        return None;
+    }
+    match class_strings(db, admin, Name::new_static("readonly_fields")) {
+        ClassStrings::Strings(entries) if !entries.iter().any(|entry| **entry == *name) => {}
+        // `BaseModelAdmin.readonly_fields` is `()`
+        ClassStrings::Djangos(declarer) if declarer.starts_with(ADMIN_OPTIONS) => {}
+        _ => return None,
+    }
+    many_to_many_with_own_through(db, env, model, name).then(|| {
+        FieldFailure::Admin(AdminMiss::OwnThrough {
+            model: model.name(db).as_str().into(),
+            name: name.into(),
+        })
+    })
+}
+
+/// the module of django's `ModelAdmin`, whose classes give an admin's defaults
+const ADMIN_OPTIONS: &str = "django.contrib.admin.options.";
+
 /// why the form `ModelAdmin.get_form` makes for `model` refuses `name`, an entry of the `fields`
 /// of `admin`: it hands `fields` to `modelform_factory` less the names `readonly_fields` and
 /// `exclude` give, and the form raises a `FieldError` for a name that is neither a field of the
@@ -903,7 +973,6 @@ fn admin_form_field_failure<'db>(
     model: StaticClassLiteral<'db>,
     name: &str,
 ) -> Option<FieldFailure> {
-    const ADMIN_OPTIONS: &str = "django.contrib.admin.options.";
     let methods = [
         "get_form",
         "get_fieldsets",
@@ -1124,6 +1193,7 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
             FieldReading::Admin {
                 option,
                 admin: class,
+                entrywise: option == AdminOption::Fields && fields_checked_entrywise(value),
             },
             true,
         )

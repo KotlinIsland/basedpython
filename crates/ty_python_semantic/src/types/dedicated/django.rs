@@ -12271,9 +12271,10 @@ impl AdminOption {
                 };
                 (!displayed).then_some(AdminMiss::NotDisplayed)
             }
-            // no check reads these but for a many-to-many field with a through model of its own
-            // (`admin.E013`): the change form's `get_form` hands them to `modelform_factory`, which
-            // raises a `FieldError` for a name naming no field of the form
+            // read on their own, as django's admin checks refuse only a many-to-many field with a
+            // through model of its own (`admin.E013`), and the change form's `get_form` hands them
+            // to `modelform_factory`, which raises a `FieldError` for a name naming no field of
+            // the form
             Self::Fields => None,
             // `admin.E121`, `E002`, `E037`, `E019`, `E022`, `E027` and `E030`
             Self::ListEditable
@@ -12298,6 +12299,85 @@ pub(in crate::types) enum AdminMiss {
     Attribute,
     /// the entry is not among those of the admin's `list_display`
     NotDisplayed,
+    /// the entry is a many-to-many field of `model` with a through model of the project's own
+    OwnThrough { model: Box<str>, name: Box<str> },
+}
+
+/// whether `name` is a many-to-many field of `model` given a through model of the project's own,
+/// as `field.remote_field.through._meta.auto_created` is false for it: django makes a through
+/// model, `auto_created`, only for a field given none
+///
+/// read only where the field class contributes the field as django's own does, as one of the
+/// project's may make the through model itself, and where the through model is certainly a model
+/// whose `Meta` leaves `auto_created` unset
+pub(in crate::types) fn many_to_many_with_own_through<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> bool {
+    let fields = model.fields(db, None, CodeGeneratorKind::Django);
+    let Some(field) = fields.get(name) else {
+        return false;
+    };
+    let (Some(definition), Some(class)) = (
+        field.first_declaration,
+        instance_static_class(db, env, field.declared_ty),
+    ) else {
+        return false;
+    };
+    if !has_base(db, class, KnownClass::DjangoManyToManyField)
+        || !member_definer_is_djangos(db, class, "contribute_to_class")
+    {
+        return false;
+    }
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+        _ => None,
+    };
+    let Some(call) = value.and_then(ast::Expr::as_call_expr) else {
+        return false;
+    };
+    let reading = ArgumentReading::Ordinary;
+    let Some(through) = FieldConstructorArguments::bind(db, definition, call, reading)
+        .get("through")
+        .value_type(db, definition, reading)
+    else {
+        return false;
+    };
+    let through = match through.as_string_literal() {
+        // the field is contributed to the model declaring it, or for one an abstract model
+        // declares, to `model`, and a lazy reference is resolved against that model
+        Some(reference) => {
+            let declarer = model
+                .iter_mro(db, None)
+                .filter_map(ClassBase::into_class)
+                .filter_map(|base| base.class_literal(db).as_static())
+                .find(|base| base.body_scope(db) == definition.scope(db));
+            let contributed_to = match declarer {
+                Some(declarer) if declarer == model => model,
+                Some(declarer) => match creation_class(db, declarer)
+                    .and_then(|declarer| model_abstractness(db, declarer))
+                {
+                    Some(true) => model,
+                    Some(false) => declarer,
+                    None => return false,
+                },
+                None => return false,
+            };
+            lazy_reference_model(db, contributed_to, Name::new(reference.value(db)))
+        }
+        None => through.as_class_literal().and_then(ClassLiteral::as_static),
+    };
+    let Some(through) = through
+        .filter(|through| is_model(db, *through))
+        .and_then(|through| creation_class(db, through))
+    else {
+        return false;
+    };
+    meta_option(db, through, "auto_created") == MetaOption::Unset
 }
 
 /// whether `hasattr(instance, name)` may hold for an instance of `class`, read out of the place
