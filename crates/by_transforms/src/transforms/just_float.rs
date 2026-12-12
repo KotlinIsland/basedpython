@@ -131,9 +131,9 @@ impl TypeAwarePass for JustFloatPass<'_> {
 }
 
 /// the per-leaf lowerings of a type expression — `float` → `JustFloat`, a literal → `Literal[…]`,
-/// `dynamic` → `Any`, `float.inf` → `float` — as the edits they make of its source, and the import
-/// lines what they write reads (`from ty_extensions import JustFloat`, `from typing import
-/// Literal`, …)
+/// `dynamic` → `Any`, `float.inf` → `float`, the `*` of `X[*]` → `Any` — as the edits they make
+/// of its source, and the import lines what they write reads (`from ty_extensions import
+/// JustFloat`, `from typing import Literal`, …)
 ///
 /// a lowering that re-emits a type expression into text it writes itself — `callable`'s wide
 /// replacement, where the per-leaf passes' own edits are dropped by first-wins overlap — makes
@@ -189,6 +189,16 @@ pub(crate) fn leaf_rewrites(
     for fix in fc.edits {
         all_edits.extend(fix.into_edits());
     }
+
+    // the `*` of `X[*]` is the `Any` it reads as. the `Top[…]` around the subscript is a
+    // structural form, which the lowerer writes itself
+    let (markers, any_import) = crate::transforms::top_star::marker_rewrites(written, expr);
+    imports.extend(any_import);
+    all_edits.extend(
+        markers
+            .into_iter()
+            .map(|(range, any)| Edit::range_replacement(any, range)),
+    );
 
     // `Character` needs its `ty_extensions` import but no text change — the name
     // passes through as-is

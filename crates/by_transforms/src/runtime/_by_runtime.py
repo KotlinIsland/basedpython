@@ -3209,6 +3209,14 @@ class _ByIntersection:
         return GenericAlias(cls, k)
 
 
+# `Top[X]` is a generic alias, which keeps `X` as its argument and unpacks as an alias does:
+# `*args: *Top[tuple[int, Any]]`
+class _ByTop:
+    def __class_getitem__(cls, k):
+        from types import GenericAlias
+        return GenericAlias(cls, k)
+
+
 # `Character` is a concrete `str` subclass, so the grapheme accessors build real
 # instances and `isinstance(x, Character)` works. class *identity* is what that
 # tests, and a module that pastes the definition in rather than importing it

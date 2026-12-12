@@ -1862,6 +1862,7 @@ const SUBSUMED: &[super::ast_driver::Lowering] = &[
     super::ast_driver::Lowering::TypeIs,
     super::ast_driver::Lowering::Typeof,
     super::ast_driver::Lowering::TypeParameterName,
+    super::ast_driver::Lowering::TopStar,
 ];
 
 impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {

@@ -4,9 +4,13 @@
 //! The parser produces `ExprSubscript` slices with one or more
 //! `Starred(Name(id="", ctx=Invalid))` markers. Each marker becomes
 //! `Any` in the lowered slice, concrete elements pass through unchanged.
-//! Markers nested inside type-position binops (e.g. `list[int | *]` →
+//! Markers nested inside type-position operators (e.g. `list[int | *]` →
 //! `Top[list[int | Any]]`) are also rewritten — the walk stops at nested
 //! `Subscript` boundaries so the marker binds to its enclosing subscript.
+//!
+//! the subscript is wrapped and each marker is replaced by an edit of its own, so a lowering of
+//! an operator the marker is written in (`int & *`) writes the marker itself, as the shared
+//! type-expression lowerer does through [`marker_rewrites`]
 //!
 //! traversal is delegated to [`type_expr_walker`], so the marker is
 //! recognised in every type position consistently with other type-position
@@ -14,11 +18,14 @@
 //!
 //! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
-use ruff_python_ast::helpers::top_star_marker_ranges_in_slice;
+use std::collections::HashSet;
+
+use ruff_python_ast::helpers::{is_top_star_marker, top_star_marker_ranges_in_slice};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::ast_driver::{AstPass, Fragment, PassContext};
+use super::ast_driver::{AstPass, Fragment, Lowering, PassContext};
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions};
 
@@ -33,25 +40,30 @@ impl<'src> TopStar<'src> {
 }
 
 impl AstPass for TopStar<'_> {
+    fn lowering(&self) -> Option<Lowering> {
+        Some(Lowering::TopStar)
+    }
+
     fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
         let mut state = State {
             top: self.written.imported("ty_extensions", "Top"),
             any: self.written.imported("typing", "Any"),
             templates: Vec::new(),
-            needs_top: false,
-            needs_any: false,
+            markers: Vec::new(),
+            lowered: HashSet::new(),
         };
         let body: &[Stmt] = &module.body;
         walk_type_positions(body, None, &mut state);
-        ctx.template_edits.extend(state.templates);
-        if state.needs_top {
+        if !state.templates.is_empty() {
             ctx.required_imports
                 .push(self.written.import_from("ty_extensions", &["Top"]));
         }
-        if state.needs_any {
+        if !state.markers.is_empty() {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Any"]));
         }
+        ctx.template_edits.extend(state.templates);
+        ctx.text_edits.extend(state.markers);
     }
 }
 
@@ -60,34 +72,80 @@ struct State {
     top: String,
     any: String,
     templates: Vec<(TextRange, Vec<Fragment>)>,
-    needs_top: bool,
-    needs_any: bool,
+    markers: Vec<(TextRange, String)>,
+    /// what is lowered already: the parser can make several nodes of one annotation, the
+    /// accessors of a property among them, and what is written once is lowered once
+    lowered: HashSet<TextRange>,
 }
 
 impl TypeExprVisitor for State {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
-        if let Expr::Subscript(s) = expr {
-            let markers = top_star_marker_ranges_in_slice(&s.slice);
-            if markers.is_empty() {
-                return Recurse::Descend;
+        if let Expr::Subscript(subscript) = expr {
+            for marker in top_star_marker_ranges_in_slice(&subscript.slice) {
+                if self.lowered.insert(marker) {
+                    self.markers.push((marker, self.any.clone()));
+                }
             }
-            self.needs_top = true;
-            self.needs_any = true;
-            // the subscript passes through as written but for its markers, so what lowers
-            // inside it, a name, a nested `X[*]`, is lowered there too
-            let mut fragments = vec![Fragment::Lit(format!("{}[", self.top))];
-            let mut cursor = s.start();
-            for marker in markers {
-                fragments.push(Fragment::Src(TextRange::new(cursor, marker.start())));
-                fragments.push(Fragment::Lit(self.any.clone()));
-                cursor = marker.end();
-            }
-            fragments.push(Fragment::Src(TextRange::new(cursor, s.end())));
-            fragments.push(Fragment::Lit("]".to_string()));
-            self.templates.push((expr.range(), fragments));
+        }
+        if top_star_markers(expr).is_some() && self.lowered.insert(expr.range()) {
+            // the subscript passes through, so what lowers inside it, a name, an operator, a
+            // nested `X[*]`, is lowered there too
+            self.templates.push((
+                expr.range(),
+                vec![
+                    Fragment::Lit(format!("{}[", self.top)),
+                    Fragment::Src(expr.range()),
+                    Fragment::Lit("]".to_owned()),
+                ],
+            ));
         }
         Recurse::Descend
     }
+}
+
+/// the markers of `expr`, where it is a generic's subscript holding any: `X[*]`, which reads
+/// as `Top[X[Any]]`. a decorated type `@meta *` is a subscript the parser writes, which the
+/// checker reads as the decorated type, its marker the `Any` it stands for
+pub(crate) fn top_star_markers(expr: &Expr) -> Option<Vec<TextRange>> {
+    let Expr::Subscript(subscript) = expr else {
+        return None;
+    };
+    if subscript.is_type_decoration {
+        return None;
+    }
+    let markers = top_star_marker_ranges_in_slice(&subscript.slice);
+    (!markers.is_empty()).then_some(markers)
+}
+
+/// each marker written in `expr` as the `Any` it reads as, and the import that reads
+pub(crate) fn marker_rewrites(
+    written: WrittenNames,
+    expr: &Expr,
+) -> (Vec<(TextRange, String)>, Option<String>) {
+    struct Markers(Vec<TextRange>);
+    impl Visitor<'_> for Markers {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if is_top_star_marker(expr) {
+                self.0.push(expr.range());
+            } else {
+                walk_expr(self, expr);
+            }
+        }
+    }
+    let mut markers = Markers(Vec::new());
+    markers.visit_expr(expr);
+    if markers.0.is_empty() {
+        return (Vec::new(), None);
+    }
+    let any = written.imported("typing", "Any");
+    (
+        markers
+            .0
+            .into_iter()
+            .map(|marker| (marker, any.clone()))
+            .collect(),
+        Some(written.import_from("typing", &["Any"])),
+    )
 }
 
 #[cfg(test)]
@@ -329,5 +387,170 @@ mod tests {
             out.contains("def f(a: Top[tuple[*_Ts, Any]]): ..."),
             "{out}"
         );
+    }
+
+    /// below 3.11 the unpack beside the marker is `Unpack[…]`, and the marker unpacks nothing
+    #[test]
+    fn type_parameter_inside_below_311() {
+        let out = transpile(
+            "def f[*Ts](a: tuple[*Ts, *]): ...\n",
+            &Config {
+                min_version: PythonVersion::PY310,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("def f(a: Top[tuple[Unpack[_Ts], Any]]): ..."),
+            "{out}"
+        );
+    }
+
+    /// an unpacked top star unpacks the `Top[…]` the runtime builds
+    #[test]
+    fn unpacked_variadic() {
+        let out = transpile(
+            "def f(*args: *tuple[int, *]): ...\n",
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("def f(*args: *Top[tuple[int, Any]]): ..."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn star_in_intersection() {
+        check(
+            "a: dict[int & *, str]\n",
+            indoc! {"
+                from ty_extensions import Intersection, Top
+                from typing import Any
+                a: Top[dict[Intersection[int, Any], str]]
+            "},
+        );
+    }
+
+    /// the negation folds to the `Any` ty reads it as
+    #[test]
+    fn star_in_negation() {
+        check(
+            "a: dict[-*, str]\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any
+                a: Top[dict[Any, str]]
+            "},
+        );
+    }
+
+    #[test]
+    fn intersection_arm() {
+        check(
+            "a: dict[str, int] & list[*]\n",
+            indoc! {"
+                from ty_extensions import Intersection, Top
+                from typing import Any
+                a: Intersection[dict[str, int], Top[list[Any]]]
+            "},
+        );
+    }
+
+    #[test]
+    fn callable_parameter() {
+        check(
+            "def f(a: (list[*]) -> int): ...\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any, Callable
+                def f(a: Callable[[Top[list[Any]]], int]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn tuple_element() {
+        check(
+            "a: (list[*], int)\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any
+                a: tuple[Top[list[Any]], int]
+            "},
+        );
+    }
+
+    #[test]
+    fn polyfilled_bound() {
+        check(
+            "def f[T: (list[*], int)](): ...\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any, TypeVar
+                _T = TypeVar(\"_T\", bound=tuple[Top[list[Any]], int])
+                def f(): ...
+            "},
+        );
+    }
+
+    /// a class a type is hoisted to writes the field's type as a string, which python reads
+    /// lazily and has to parse
+    #[test]
+    fn decorated_marker() {
+        check(
+            "meta = 1\ndef f(a: list[@meta *]): ...\n",
+            indoc! {"
+                from typing import Annotated, Any
+                meta = 1
+                def f(a: list[Annotated[Any, meta]]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn init_field() {
+        check(
+            "class P:\n    init(self, let x: list[*])\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Any
+                class P:
+                    def __init__(self, x: Top[list[Any]]):
+                        self.x: Top[list[Any]] = x
+            "},
+        );
+    }
+
+    #[test]
+    fn property_accessors() {
+        let source = indoc! {"
+            class P:
+                var items: list[*] = []
+                    get() = field
+                    set(value):
+                        field = value
+        "};
+        let out = transpile(source, &Config::test_default()).unwrap();
+        assert!(!out.contains("Top[Top["), "{out}");
+        assert_eq!(out.matches("Top[list[Any]]").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn hoisted_class_fields() {
+        for source in [
+            "def f(a: {\"x\": list[*]}): ...\n",
+            "def f(a: protocol(x: list[*])): ...\n",
+            "def f(a: (x: list[*], y: int)): ...\n",
+            "a: (x: list[*], y: int) -> int\n",
+        ] {
+            let out = transpile(source, &Config::test_default()).unwrap();
+            assert!(out.contains("Top[list[Any]]"), "{source}\n{out}");
+            assert!(!out.contains("[*]"), "{source}\n{out}");
+            assert!(!out.contains("Top[Top["), "{source}\n{out}");
+        }
     }
 }

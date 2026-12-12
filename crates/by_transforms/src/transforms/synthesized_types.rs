@@ -63,6 +63,7 @@ pub(crate) const CLASS_BODY: &[Lowering] = &[
     Lowering::TypeParameterName,
     Lowering::VisibilityRename,
     Lowering::Unpack,
+    Lowering::TopStar,
 ];
 
 /// which kind of class a synthesized type lowers to

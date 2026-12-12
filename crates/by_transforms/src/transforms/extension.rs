@@ -396,6 +396,7 @@ impl TypeAwarePass for ExtensionBlockPass<'_> {
             super::ast_driver::Lowering::TypeParameterName,
             super::ast_driver::Lowering::VisibilityRename,
             super::ast_driver::Lowering::RepeatedUnderscore,
+            super::ast_driver::Lowering::TopStar,
         ]
     }
 

@@ -398,6 +398,7 @@ impl AstPass for SymbolicTypeOp {
             super::ast_driver::Lowering::Typeof,
             super::ast_driver::Lowering::TypeParameterName,
             super::ast_driver::Lowering::VisibilityRename,
+            super::ast_driver::Lowering::TopStar,
         ]
     }
 

@@ -131,6 +131,7 @@ helpers! {
     LAZY_FROM = "_lazy_from",
     TY_EXT_MARKER = "_TyExtMarker",
     INTERSECTION = "_ByIntersection",
+    TOP = "_ByTop",
     LITERAL_RANGE = "_ByLiteralRange",
     CHARACTER = "Character",
     MATCH_MISS = "_by_match_miss",

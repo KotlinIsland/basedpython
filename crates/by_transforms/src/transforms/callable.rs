@@ -74,6 +74,7 @@ pub(crate) const TYPE_EXPRESSION: &[Lowering] = &[
     Lowering::TypeParameterName,
     Lowering::VisibilityRename,
     Lowering::Unpack,
+    Lowering::TopStar,
 ];
 
 #[expect(
@@ -128,6 +129,7 @@ pub(crate) struct CallableSyntax<'src> {
     needs_annotated_import: bool,
     needs_type_is_import: bool,
     needs_unpack_import: bool,
+    needs_top_import: bool,
     needs_optional_runtime: bool,
     /// the other runtime helpers what was written calls
     helpers: Vec<crate::runtime::Helper>,
@@ -156,6 +158,9 @@ pub(crate) struct CallableSyntax<'src> {
     /// set while a leaf holding a use-site variance keyword or a type modifier is written out,
     /// so each one is written as the type it marks. see [`Self::lower_leaf`]
     writing_markers: bool,
+    /// the `X[*]` whose `Top[…]` is being written around it, so the subscript inside is
+    /// written as the subscript it is
+    writing_top_star: Option<TextRange>,
     /// whether the type is written where it writes what the runtime is told about variance,
     /// which [`RuntimeVariancePass`](super::runtime_variance::RuntimeVariancePass) would have
     /// written were this lowerer not writing it instead
@@ -208,6 +213,7 @@ impl<'src> CallableSyntax<'src> {
             needs_annotated_import: false,
             needs_type_is_import: false,
             needs_unpack_import: false,
+            needs_top_import: false,
             needs_optional_runtime: false,
             helpers: Vec::new(),
             protocol_shapes: HashMap::new(),
@@ -216,6 +222,7 @@ impl<'src> CallableSyntax<'src> {
             substitutions: Vec::new(),
             copied: Vec::new(),
             writing_markers: false,
+            writing_top_star: None,
             telling_variance: false,
             conflicts: RefCell::new(Vec::new()),
         }
@@ -318,6 +325,7 @@ impl<'src> CallableSyntax<'src> {
             (self.needs_type_is_import, "typing", "TypeIs"),
             (self.needs_union_import, "typing", "Union"),
             (self.needs_unpack_import, "typing", "Unpack"),
+            (self.needs_top_import, "ty_extensions", "Top"),
         ] {
             if needed {
                 lines.push(self.written.import_from(module, &[name]));
@@ -352,6 +360,7 @@ impl<'src> CallableSyntax<'src> {
         self.needs_type_is_import = false;
         self.needs_union_import = false;
         self.needs_unpack_import = false;
+        self.needs_top_import = false;
         self.needs_optional_runtime = false;
         (lines, helpers)
     }
@@ -953,6 +962,19 @@ impl<'src> CallableSyntax<'src> {
                 .and_then(|types| types.bare_type_argument_spelling(expr, self.min_version))
         {
             return Some(self.written.spelled(&spelling));
+        }
+        // `X[*]` is `Top[X[Any]]`, around whatever the subscript itself is written as
+        if self.writing_top_star != Some(expr.range())
+            && super::top_star::top_star_markers(expr).is_some()
+        {
+            self.needs_top_import = true;
+            let outer = self.writing_top_star.replace(expr.range());
+            let inner = self.rewrite(expr).unwrap_or_else(|| self.lower_leaf(expr));
+            self.writing_top_star = outer;
+            return Some(format!(
+                "{}[{inner}]",
+                self.written.imported("ty_extensions", "Top")
+            ));
         }
         match expr {
             // basedpython ParamSpec/Concatenate: `(**P) -> R` is `Callable[P, R]`
@@ -1679,6 +1701,7 @@ impl TypeAwarePass for CallableSyntaxPass<'_> {
             Lowering::KwSubscript,
             Lowering::TypeIs,
             Lowering::TupleLiteralType,
+            Lowering::TopStar,
         ]
     }
 

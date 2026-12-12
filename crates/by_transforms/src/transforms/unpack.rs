@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use ruff_python_ast::PythonVersion;
-use ruff_python_ast::helpers::top_star_slice_elements;
+use ruff_python_ast::helpers::{is_top_star_marker, top_star_slice_elements};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -357,19 +357,20 @@ impl<'ast> Visitor<'ast> for State<'_> {
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Subscript(s) = expr {
-            if top_star_slice_elements(&s.slice).is_some() {
-                walk_expr(self, expr);
-                return;
-            }
             match s.slice.as_ref() {
                 // the tuple a value is subscripted with is [`StarredIndex`]'s
                 Expr::Tuple(t)
                     if !self.type_subscripts.types.contains(&s.range())
                         && !t.has_parameter_shape() => {}
-                Expr::Starred(st) => self.rewrite_subscript_starred(st),
+                // the `*` of `X[*]` unpacks nothing
+                slice @ Expr::Starred(st) if !is_top_star_marker(slice) => {
+                    self.rewrite_subscript_starred(st);
+                }
                 Expr::Tuple(t) if !t.has_parameter_shape() => {
                     for elt in &t.elts {
-                        if let Expr::Starred(st) = elt {
+                        if let Expr::Starred(st) = elt
+                            && !is_top_star_marker(elt)
+                        {
                             self.rewrite_subscript_starred(st);
                         }
                     }

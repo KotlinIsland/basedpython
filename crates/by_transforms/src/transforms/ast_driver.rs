@@ -533,6 +533,8 @@ pub(crate) enum Lowering {
     StatementExpression,
     SymbolicTypeOp,
     TemplateType,
+    /// `X[*]`, written `Top[X[Any]]`
+    TopStar,
     TupleLiteralType,
     /// a narrowing predicate written as a type, written `TypeIs[T]`
     TypeIs,
@@ -3875,6 +3877,7 @@ mod subsumed_lowerings {
             Some("[*"),
         ),
         (Lowering::VisibilityRename, "Hidden", "_Hidden", None),
+        (Lowering::TopStar, "list[*]", "Top[list[Any]]", Some("[*]")),
         // a parameter of the generic class the type stands in, as it is written below 3.12
         (Lowering::TypeParameterName, "X", "_X", None),
     ];
@@ -3997,6 +4000,7 @@ mod subsumed_lowerings {
             Lowering::VisibilityRename,
             Lowering::TypeParameterName,
             Lowering::Unpack,
+            Lowering::TopStar,
         ];
         // the class is hoisted ahead of the module's own bindings, so a field reading one —
         // the `y` a `typeof` names — is written as a forward reference
@@ -4044,7 +4048,10 @@ mod subsumed_lowerings {
             .filter(|lowering| {
                 !matches!(
                     lowering,
-                    Lowering::TypeIs | Lowering::TypeParameterName | Lowering::Unpack
+                    Lowering::TypeIs
+                        | Lowering::TypeParameterName
+                        | Lowering::Unpack
+                        | Lowering::TopStar
                 )
             })
             .collect();
@@ -4211,6 +4218,30 @@ mod subsumed_lowerings {
                 "y = 1\nclass Box[T: (y is int), U = list[typeof y]]: ...\n",
                 &["bound=TypeIs[int]", "default=list[TypeOf[y]]"],
                 &["y is int", "typeof"],
+            ),
+            case(
+                "GenericPolyfillPass",
+                &[Lowering::TopStar],
+                "type Items = list[*]\nclass Box[T: dict[str, *] = dict[str, int]]: ...\n",
+                &[
+                    "TypeAliasType(\"Items\", Top[list[Any]])",
+                    "bound=Top[dict[str, Any]]",
+                ],
+                &["[*"],
+            ),
+            case(
+                "SymbolicTypeOp",
+                &[Lowering::TopStar],
+                "a: dict[-*, str]\n",
+                &["a: Top[dict[Any, str]]"],
+                &["-"],
+            ),
+            case(
+                "ExtensionBlockPass",
+                &[Lowering::TopStar],
+                "extension int:\n    def held(self, xs: list[*]) -> int:\n        return 1\n",
+                &["(self, xs):"],
+                &["[*"],
             ),
             case(
                 "GenericPolyfillPass",

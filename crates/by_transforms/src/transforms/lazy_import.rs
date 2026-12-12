@@ -90,6 +90,8 @@ pub(crate) struct LazyImport<'src> {
     pub(crate) needs_ty_ext_marker: bool,
     /// an `Intersection` assignment; the preamble must define what it is assigned
     pub(crate) needs_intersection: bool,
+    /// a `Top` assignment; the preamble must define what it is assigned
+    pub(crate) needs_top: bool,
     /// a `LiteralRange` assignment; the preamble must define what it is assigned
     pub(crate) needs_literal_range: bool,
     /// True when `Character` was imported from `ty_extensions`. unlike the
@@ -128,6 +130,7 @@ impl<'src> LazyImport<'src> {
             deferred: Vec::new(),
             needs_ty_ext_marker: false,
             needs_intersection: false,
+            needs_top: false,
             needs_literal_range: false,
             needs_character_class: false,
         }
@@ -390,6 +393,10 @@ impl<'src> LazyImport<'src> {
                     "Intersection" => {
                         self.needs_intersection = true;
                         lines.push(format!("{bind} = _ByIntersection"));
+                    }
+                    "Top" => {
+                        self.needs_top = true;
+                        lines.push(format!("{bind} = _ByTop"));
                     }
                     // `LiteralRange[0, 3]` evaluates to the range itself, which a type argument
                     // records and `get_type_hints` reads
@@ -793,6 +800,7 @@ pub(crate) fn polyfill_helpers(
     needs_from: bool,
     needs_ty_ext: bool,
     needs_intersection: bool,
+    needs_top: bool,
     needs_literal_range: bool,
     needs_character_class: bool,
 ) -> Vec<crate::runtime::Helper> {
@@ -811,6 +819,9 @@ pub(crate) fn polyfill_helpers(
     }
     if needs_intersection {
         helpers.push(crate::runtime::INTERSECTION);
+    }
+    if needs_top {
+        helpers.push(crate::runtime::TOP);
     }
     if needs_literal_range {
         helpers.push(crate::runtime::LITERAL_RANGE);
