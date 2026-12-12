@@ -2805,7 +2805,7 @@ fn run_defers_the_imports_the_lowering_asks_it_to() {
         fs::write(
             dir.path().join("pyproject.toml"),
             format!(
-                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.9\"\n\
                  [tool.basedpython.lowering]\n{lowering}"
             ),
         )
