@@ -461,7 +461,7 @@ a template django would refuse to compile is reported where the mistake is writt
 ```
 
 - an `{% endblock %}` naming another block, a block name used twice in one template, a `{% block %}` or an `{% extends %}` without its one argument, and an `{% extends %}` that is not the first tag, is written twice or is inside another tag
-- a filter given an argument its function has no parameter for, or not given one it needs, in a `{{ }}`, in a tag's arguments and in `{% filter %}`, which also refuses `escape` and `safe`. what a filter takes is read from the function registered under its name, django's or a library's
+- a filter given an argument its function has no parameter for, or not given one it needs, in a `{{ }}`, in a tag's arguments and in `{% filter %}`, which also refuses `escape` and `safe`. what a filter takes is read from the function registered under its name, django's or a library's: the last one registered, where a library registers the name more than once, each at the top of its module and outside any statement that may not run it
 - an `{% else %}`, `{% elif %}` or `{% empty %}` where the tag open there does not take one, an `{% elif %}` after the `{% else %}` included
 - an empty `{{ }}` or `{% %}`, text django cannot read after a variable, a name or an attribute that starts with an underscore, and a string that is never closed
 - a `{% for %}` that is not written `for x in y`, and a condition `{% if %}` or `{% elif %}` cannot read

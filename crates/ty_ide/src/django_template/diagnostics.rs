@@ -3197,6 +3197,30 @@ mod tests {
                     ",
                 ),
                 (
+                    "shop/templatetags/replaced.py",
+                    "
+                    from django import template
+
+                    register = template.Library()
+
+                    def shout(value): ...
+
+                    def pair(value, arg): ...
+
+                    register.filter('dup', pair)
+                    register.filter('dup', shout)
+
+                    register.filter('later', shout)
+
+                    def register_later():
+                        register.filter('later', pair)
+
+                    register.filter('maybe', shout)
+                    DEBUG = True
+                    DEBUG and register.filter('maybe', pair)
+                    ",
+                ),
+                (
                     "shop/templatetags/named.py",
                     "
                     from django import template
@@ -4122,6 +4146,20 @@ mod tests {
                  {% called %}{% hi 'a' %}{% later 'a' %}{% card 't' %}{% boxx %}x{% endboxx %}"
             )
             .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_filter_registered_twice_takes_what_the_last_registration_takes() {
+        assert_eq!(
+            compiled("{% load replaced %}{{ x|dup }}{{ x|dup:1 }}").diagnostics(),
+            ["invalid-template-filter-arguments Error: filter `dup` takes no argument [dup]"]
+        );
+        // a registration a function makes, or one that may not run, may be the last one made
+        assert_eq!(
+            compiled("{% load replaced %}{{ x|later }}{{ x|later:1 }}{{ x|maybe }}{{ x|maybe:1 }}")
+                .diagnostics(),
             Vec::<String>::new()
         );
     }

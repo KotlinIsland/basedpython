@@ -145,9 +145,10 @@ impl Takes {
 
 /// everything one library registers
 ///
-/// a name is `None` where what it is registered as can't be told: registered
-/// more than once, registered only under a condition, or a filter wrapped by a
-/// decorator that isn't django's own
+/// a name is `None` where what it is registered as can't be told: a tag registered
+/// more than once, a name registered only under a condition, or a filter wrapped by
+/// a decorator that isn't django's own. a filter registered more than once is what
+/// the last registration of it registers
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct Definitions {
     /// the dotted name of the library's module
@@ -197,6 +198,9 @@ pub(super) struct Registered {
     tag: Option<Tag>,
     /// what a filter takes, `None` where that can't be told
     takes: Option<Takes>,
+    /// whether the registration is made once and where it is written: at the top of the module,
+    /// outside every statement that may not run it and every body that runs later
+    certain: bool,
     /// in the library's module, the name of the function registered where the
     /// module defines it, or else the expression handing it over
     pub(super) range: TextRange,
@@ -342,11 +346,7 @@ pub(super) fn definitions(db: &dyn Db, file: File) -> Option<Definitions> {
             tags.into_iter()
                 .map(|registered| (registered.name.clone(), registered.tag.clone())),
         ),
-        filters: settled(
-            filters
-                .into_iter()
-                .map(|registered| (registered.name.clone(), registered.takes)),
-        ),
+        filters: last_registered(&filters),
     })
 }
 
@@ -380,6 +380,32 @@ pub(super) fn templatetag_words(db: &dyn Db, defaulttags: File) -> Option<Box<[C
         .iter()
         .map(|item| item.key.as_ref().and_then(string))
         .collect()
+}
+
+/// one entry per filter name: what the last registration of it takes, as `Library.filters` is a
+/// dict each registration sets the name in, known only where every registration of the name is
+/// certain, so that the last one written is the last one made
+fn last_registered(filters: &[&Registered]) -> Box<[(CompactString, Option<Takes>)]> {
+    let mut settled: Vec<(CompactString, Option<Takes>)> = Vec::new();
+    let mut uncertain: Vec<&str> = Vec::new();
+    for registered in filters {
+        if !registered.certain {
+            uncertain.push(&registered.name);
+        }
+        match settled
+            .iter_mut()
+            .find(|(existing, _)| *existing == registered.name)
+        {
+            Some((_, takes)) => *takes = registered.takes,
+            None => settled.push((registered.name.clone(), registered.takes)),
+        }
+    }
+    for (name, takes) in &mut settled {
+        if uncertain.contains(&name.as_str()) {
+            *takes = None;
+        }
+    }
+    settled.into_boxed_slice()
 }
 
 /// one entry per name, known only where the name is registered once and always
@@ -781,6 +807,7 @@ impl<'a> Reader<'a> {
             kind,
             tag: tag.filter(|_| certain),
             takes: takes.filter(|_| certain),
+            certain,
             range: handed.map_or(range, |handed| handed.range),
             documentation: handed.and_then(|handed| handed.documentation.clone()),
         });
@@ -921,6 +948,31 @@ impl<'a> Visitor<'a> for Reader<'a> {
                 }
                 self.conditional += 1;
                 self.visit_expr(&lambda.body);
+                self.conditional -= 1;
+                return;
+            }
+            // the operands after the first, the branches of a conditional expression and the
+            // parts of a comprehension may not run, or not once
+            Expr::BoolOp(operation) if let Some((first, rest)) = operation.values.split_first() => {
+                self.visit_expr(first);
+                self.conditional += 1;
+                for value in rest {
+                    self.visit_expr(value);
+                }
+                self.conditional -= 1;
+                return;
+            }
+            Expr::If(conditional) => {
+                self.visit_expr(&conditional.test);
+                self.conditional += 1;
+                self.visit_expr(&conditional.body);
+                self.visit_expr(&conditional.orelse);
+                self.conditional -= 1;
+                return;
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                self.conditional += 1;
+                walk_expr(self, expr);
                 self.conditional -= 1;
                 return;
             }
