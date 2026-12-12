@@ -9425,7 +9425,8 @@ struct AggregateAlias {
 
 /// [`AggregateAlias`] of `class`, a class inheriting django's `Aggregate`: `None` where a class of
 /// the project's makes the aggregate or its alias otherwise (its own `__init__`, `__new__`,
-/// `default_alias` or `get_source_expressions`), where its `name` isn't a string literal, and
+/// `_parse_expressions`, `default_alias` or `get_source_expressions`), where its `name` isn't a
+/// string literal, and
 /// where the constructor django's class reaches isn't one of those [`AggregateSources`] reads
 ///
 /// the stubs don't say django's `name`s, nor how its constructors hand on their arguments, so
@@ -9488,6 +9489,7 @@ fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
         if [
             "__init__",
             "__new__",
+            "_parse_expressions",
             "default_alias",
             "get_source_expressions",
         ]
@@ -9566,12 +9568,14 @@ pub(in crate::types) enum PositionalAlias {
 
 /// why an aggregate has no `default_alias`: it has a source expression that has no `name`, or
 /// more than one
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::types) enum UnnamedAggregate {
     /// `Count("*")` counts `Star()`, which has no `name`
     Star,
     /// the aggregate's `filter` is a source expression beside the one it aggregates
     Filtered,
+    /// the source expression is made in place, of a class whose instances have no `name`
+    Nameless(Name),
 }
 
 /// [`PositionalAlias`] of `argument`, a positional argument of `annotate()`, `alias()` or
@@ -9581,7 +9585,9 @@ pub(in crate::types) enum UnnamedAggregate {
 /// source expression that has a `name`: a string, which `Func` makes an `F()` of, or an `F()`.
 /// `filter` and `order_by` are source expressions too where they aren't `None`. it raises for
 /// any other, which is only told where the call certainly makes the aggregate: `Count("*")`,
-/// and an aggregate given a `filter` that is certainly not `None`, each given no other keyword
+/// an aggregate given a `filter` that is certainly not `None`, and one of an expression made in
+/// place whose class gives it no `name` ([`made_expression_class`], [`has_no_name`]), each given
+/// no other keyword
 pub(in crate::types) fn positional_aggregate_alias<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9670,9 +9676,159 @@ pub(in crate::types) fn positional_aggregate_alias<'db>(
         {
             literal.value.to_str()
         }
-        _ => return PositionalAlias::Unknown,
+        source => {
+            return made_expression_class(db, env, source, expression_type)
+                .filter(|class| made && has_no_name(db, *class))
+                .map_or(PositionalAlias::Unknown, |class| {
+                    PositionalAlias::Refused(UnnamedAggregate::Nameless(class.name(db).clone()))
+                });
+        }
     };
     PositionalAlias::Named(Name::new(format!("{source_name}__{}", alias.suffix)))
+}
+
+/// the class of the value `expr` makes, where that is certainly the class and not one inheriting
+/// it: a call of a class that makes its instances as `type` does, and an arithmetic operator
+/// django's `Combinable` makes a `CombinedExpression` for, of such a value on the left and a
+/// literal or another such value on the right. `expression_type` gives the type of an expression
+/// of it
+fn made_expression_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    expr: &ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Option<StaticClassLiteral<'db>> {
+    let is_combinables = |class: &StaticClassLiteral<'db>| {
+        class.name(db) == "Combinable"
+            && file_to_module(db, class.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.name(db) == EXPRESSIONS_MODULE)
+    };
+    // whether `Combinable` alone gives the operator's method of `class` and the `_combine` it
+    // calls, which makes a `CombinedExpression` of whatever the other operand is
+    let combines = |class: StaticClassLiteral<'db>, method: &str| {
+        runtime_classes(db, class).is_some_and(|classes| {
+            [method, "_combine"].iter().all(|member| {
+                let mut binders = classes
+                    .iter()
+                    .filter(|class| body_has(db, class.body_scope(db), member));
+                binders.next().is_some_and(is_combinables) && binders.next().is_none()
+            })
+        })
+    };
+    let combined = |expr: &ast::Expr| {
+        let class = instance_static_class(db, env, expression_type(expr)?)?;
+        (class.name(db) == "CombinedExpression"
+            && file_to_module(db, class.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.name(db) == EXPRESSIONS_MODULE))
+        .then_some(class)
+    };
+
+    match expr {
+        ast::Expr::Call(call) => {
+            let Type::ClassLiteral(class) = expression_type(&call.func)? else {
+                return None;
+            };
+            let class = class.as_static()?;
+            let made_as_type_makes = runtime_classes(db, class).is_some_and(|classes| {
+                classes.iter().all(|class| {
+                    matches!(
+                        class.metaclass(db),
+                        Type::ClassLiteral(meta) if meta.is_known(db, KnownClass::Type)
+                    ) && !body_has(db, class.body_scope(db), "__new__")
+                })
+            });
+            made_as_type_makes.then_some(class)
+        }
+        ast::Expr::BinOp(binary) => {
+            let (method, reflected) = match binary.op {
+                ast::Operator::Add => ("__add__", "__radd__"),
+                ast::Operator::Sub => ("__sub__", "__rsub__"),
+                ast::Operator::Mult => ("__mul__", "__rmul__"),
+                ast::Operator::Div => ("__truediv__", "__rtruediv__"),
+                ast::Operator::Mod => ("__mod__", "__rmod__"),
+                ast::Operator::Pow => ("__pow__", "__rpow__"),
+                _ => return None,
+            };
+            let left = made_expression_class(db, env, &binary.left, expression_type)?;
+            // python asks the right operand first where its class inherits the left's and has
+            // a reflected method of its own, so it must combine too unless it is a literal
+            let right_combines = match &*binary.right {
+                ast::Expr::NumberLiteral(_)
+                | ast::Expr::StringLiteral(_)
+                | ast::Expr::BooleanLiteral(_) => true,
+                right => made_expression_class(db, env, right, expression_type)
+                    .is_some_and(|right| combines(right, reflected)),
+            };
+            (combines(left, method) && right_combines)
+                .then(|| combined(expr))
+                .flatten()
+        }
+        ast::Expr::UnaryOp(unary) if unary.op == ast::UnaryOp::USub => {
+            let operand = made_expression_class(db, env, &unary.operand, expression_type)?;
+            combines(operand, "__neg__")
+                .then(|| combined(expr))
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+/// every class an instance of `class` finds its attributes on as it runs, but `object`: `class`
+/// and the bases each of them is written with, django's as its own modules define them rather
+/// than as the stubs describe them. `None` where a base isn't a class whose body is read
+#[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
+fn runtime_classes<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<Box<[StaticClassLiteral<'db>]>> {
+    let mut found = Vec::new();
+    let mut pending = vec![class];
+    while let Some(class) = pending.pop() {
+        if class.is_known(db, KnownClass::Object) {
+            continue;
+        }
+        let class = if class.program_file(db).file(db).is_stub(db) {
+            let is_djangos = file_to_module(db, class.program_file(db).resolver_file(db))
+                .is_some_and(|module| module.name(db).as_str().starts_with("django."));
+            if !is_djangos {
+                return None;
+            }
+            runtime_class(db, class)?
+        } else {
+            class
+        };
+        if found.contains(&class) {
+            continue;
+        }
+        found.push(class);
+        for base in class.explicit_bases(db) {
+            pending.push(match base {
+                Type::ClassLiteral(base) => base.as_static()?,
+                Type::GenericAlias(alias) => alias.origin(db).as_static()?,
+                _ => return None,
+            });
+        }
+    }
+    Some(found.into_boxed_slice())
+}
+
+/// whether an instance of `class` has no attribute `name`: no class it finds its attributes on
+/// ([`runtime_classes`]) binds `name` in its body or to `self.name` in a method, nor answers for
+/// the attributes it lacks with `__getattr__` or `__getattribute__`
+#[salsa::tracked(returns(copy))]
+fn has_no_name<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+    runtime_classes(db, class).is_some_and(|classes| {
+        classes.iter().all(|class| {
+            let body = class.body_scope(db);
+            !["name", "__getattr__", "__getattribute__"]
+                .iter()
+                .any(|member| body_has(db, body, member))
+                && !class
+                    .implicit_attribute_definition_names(db)
+                    .iter()
+                    .any(|attribute| attribute == "name")
+        })
+    })
 }
 
 /// an argument of a call of a queryset method that adds names, as [`with_added_names`] reads it:

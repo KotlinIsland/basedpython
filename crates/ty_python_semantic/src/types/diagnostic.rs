@@ -2048,7 +2048,8 @@ declare_lint! {
     /// ## Why is this bad?
     /// django names a positional aggregate by its `default_alias`, `"price__sum"` for
     /// `Sum("price")`, which it gives only an aggregate of one named source expression. for any
-    /// other, as `Count("*")` or an aggregate given a `filter`, it raises `TypeError`.
+    /// other, as `Count("*")`, an aggregate given a `filter` or `Sum(F("price") + 1)`, it raises
+    /// `TypeError`.
     /// `annotate()` and `alias()` raise `ValueError` for a keyword argument given the name a
     /// positional aggregate is given, as `annotate(Sum("price"), price__sum=...)`.
     ///

@@ -13745,11 +13745,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 django::UnnamedAggregate::Star => {
                     "django names an aggregate after the field it aggregates, and `Count(\"*\")` \
                      aggregates none"
+                        .to_string()
                 }
                 django::UnnamedAggregate::Filtered => {
                     "django names an aggregate after the field it aggregates, and its `filter` is \
                      aggregated beside it"
+                        .to_string()
                 }
+                django::UnnamedAggregate::Nameless(class) => format!(
+                    "django names an aggregate after the field it aggregates, and it aggregates \
+                     a `{class}`, which has no name"
+                ),
             });
             diagnostic.help(format_args!(
                 "give it a name as a keyword argument, as `{method}(name=...)`"

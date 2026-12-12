@@ -4837,6 +4837,44 @@ error[unnamed-aggregate]: `annotate()` raises `ValueError` for a keyword argumen
 help: give the aggregate a name of its own as a keyword
 ```
 
+An expression made in place has a `name` only where its class gives it one, as `F()` does. The
+arithmetic of expressions makes a `CombinedExpression`, and a function such as `Lower()` and a
+`Value()` have none either, so `default_alias` raises for an aggregate of them:
+
+`nameless_source.py`:
+
+```py
+from django.db.models import F, Func, Max, Sum, Value
+from django.db.models.functions import Lower
+from main import Post
+
+class Absolute(Func):
+    function = "ABS"
+    name = "absolute"
+
+Post.objects.annotate(Sum(F("pages")))  # ok
+Post.objects.annotate(total=Sum(F("pages") + 1))  # ok
+Post.objects.annotate(Sum(Absolute("pages"))).order_by("absolute__sum")  # ok
+# snapshot: unnamed-aggregate
+Post.objects.annotate(Sum(F("pages") + 1))
+# error: [unnamed-aggregate] "`aggregate()` raises `TypeError` for an aggregate it can't name"
+Post.objects.aggregate(Max(Lower("title")))
+# error: [unnamed-aggregate] "`alias()` raises `TypeError` for an aggregate it can't name"
+Post.objects.alias(Sum(-F("pages")))
+# error: [unnamed-aggregate] "`annotate()` raises `TypeError` for an aggregate it can't name"
+Post.objects.annotate(Sum(Value(1)))
+```
+
+```snapshot
+error[unnamed-aggregate]: `annotate()` raises `TypeError` for an aggregate it can't name
+  --> src/nameless_source.py:13:23
+   |
+13 | Post.objects.annotate(Sum(F("pages") + 1))
+   |                       ^^^^^^^^^^^^^^^^^^^
+info: django names an aggregate after the field it aggregates, and it aggregates a `CombinedExpression`, which has no name
+help: give it a name as a keyword argument, as `annotate(name=...)`
+```
+
 A project's aggregate is named by the `name` it gives, and is left alone where it makes its name
 otherwise. An aggregate `default_alias` can't name, such as `Count("*")`, which django refuses, and
 the names of a `**` argument, which come from a mapping, leave a queryset with names that aren't
@@ -4848,7 +4886,7 @@ reading the model alone still reports either:
 ```py
 from typing import Any
 
-from django.db.models import Count
+from django.db.models import Count, F
 from main import Post
 from typing_extensions import override
 
@@ -4861,8 +4899,14 @@ class Renamed(Count):
     def default_alias(self) -> str:
         return "renamed"
 
+class Reparsed(Count):
+    def _parse_expressions(self, *expressions: Any) -> list[Any]:
+        return [F("pages")]
+
 Post.objects.annotate(Loud("tags")).order_by("tags__loud")  # ok
 Post.objects.annotate(Renamed("tags")).order_by("renamed")  # ok
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+reveal_type(Post.objects.annotate(Reparsed("tags")))
 
 # error: [invalid-field-lookup] "Model `Tag` has no field `count`"
 Post.objects.annotate(Loud("tags")).order_by("tags__count")
