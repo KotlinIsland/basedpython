@@ -2,10 +2,10 @@
 
 A statement-level call ends the flow when the function it calls cannot return, that is, when its
 return type is `Never`. A function annotated `-> NoReturn` says so in its signature. With
-`infer-unannotated-signatures` (which `sound-types` implies), a function that leaves its return type
-out has it recovered from its body: when no path through the body reaches a `return` or the end of
-the body without passing something that cannot complete — a `raise`, a loop that never exits, or
-another call that cannot return — the function returns `Never`, and the code after a call to it is
+`return-type-inference` (which `sound-types` implies), a function that leaves its return type out
+has it recovered from its body: when no path through the body reaches a `return` or the end of the
+body without passing something that cannot complete — a `raise`, a loop that never exits, or another
+call that cannot return — the function returns `Never`, and the code after a call to it is
 unreachable.
 
 ```toml
@@ -13,7 +13,7 @@ unreachable.
 python-version = "3.13"
 
 [analysis]
-infer-unannotated-signatures = true
+return-type-inference = "always"
 ```
 
 ## a function that exits
@@ -957,15 +957,16 @@ def f(flag: bool):
 
 ## `sound-types` implies the setting
 
-`sound-types` turns `infer-unannotated-signatures` on, so a call to a function that cannot return
-ends the flow even where the setting itself is off:
+`sound-types` turns `return-type-inference` on where the setting is left out, so a call to a
+function that cannot return ends the flow even under a preset that leaves the setting off:
 
 ```toml
+type-checking-preset = "ty-compatible"
+
 [environment]
 python-version = "3.13"
 
 [analysis]
-infer-unannotated-signatures = false
 sound-types = true
 ```
 
@@ -982,6 +983,34 @@ def f(flag: bool):
     else:
         x = "test"
     reveal_type(x)  # revealed: Literal["test"]
+```
+
+## the setting turned off beside `sound-types`
+
+the setting written out wins over what `sound-types` implies:
+
+```toml
+[environment]
+python-version = "3.13"
+
+[analysis]
+return-type-inference = "never"
+sound-types = true
+```
+
+```py
+import sys
+
+def die():
+    sys.exit(1)
+
+def f(flag: bool):
+    if flag:
+        x = "terminal"
+        die()
+    else:
+        x = "test"
+    reveal_type(x)  # revealed: Literal["terminal", "test"]
 ```
 
 ## a module-level call into a module that reads the package back

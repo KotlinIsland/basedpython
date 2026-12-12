@@ -52,7 +52,7 @@ use ty_python_semantic::lint::{Level, LintRegistry, LintSource, RuleSelection};
 use ty_python_semantic::{
     AnalysisSettings, ExperimentalSettings, PythonEnvironment, PythonVersionFileSource,
     PythonVersionSource, PythonVersionWithSource, ReturnTypeInference, SitePackagesDiscoveryError,
-    SitePackagesPaths, SysPrefixPathOrigin, TypeCheckingPreset,
+    SitePackagesPaths, SoundTypesImplications, SysPrefixPathOrigin, TypeCheckingPreset,
     inferred_python_version_source_annotation,
 };
 use ty_static::EnvVars;
@@ -2812,7 +2812,6 @@ impl ExperimentalOptions {
     Eq,
     PartialEq,
     Hash,
-    Combine,
     Serialize,
     Deserialize,
     OptionsMetadata,
@@ -2833,7 +2832,8 @@ pub struct AnalysisOptions {
     ///
     /// An explicit annotation always wins, and so does anything an overload group supplies. Lambda
     /// functions are not affected by this setting and their return type will always be inferred.
-    /// `sound-types` implies `"always"`.
+    /// `sound-types = true` implies `"always"`, unless this option is set in the same table or in
+    /// one that takes precedence over it.
     ///
     /// Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
     #[option(
@@ -3081,6 +3081,10 @@ pub struct AnalysisOptions {
     ///
     /// An explicit annotation always takes priority over any of the above.
     ///
+    /// The first three are the options `infer-unannotated-signatures` and `return-type-inference`. A
+    /// table that turns this on turns them on too, unless it sets them itself or a table that takes
+    /// precedence over it does. `sound-types = false` does not turn them off.
+    ///
     /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[option(
@@ -3106,6 +3110,8 @@ pub struct AnalysisOptions {
     /// `def ident(x): return x` is inferred as the identity function.
     ///
     /// A missing return type is recovered separately, by `return-type-inference`.
+    /// `sound-types = true` implies `true`, unless this option is set in the same table or in one
+    /// that takes precedence over it.
     ///
     /// Nothing is invented from a use this analysis cannot read, so such a parameter stays gradual
     /// and its body keeps type-checking exactly as it did. An explicit annotation always wins, and
@@ -3562,7 +3568,101 @@ pub struct AnalysisOptions {
     pub exported_dependencies: Option<Vec<RangedValue<String>>>,
 }
 
+impl Combine for AnalysisOptions {
+    fn combine_with(&mut self, mut other: Self) {
+        self.resolve_sound_types_implications();
+        other.resolve_sound_types_implications();
+        let Self {
+            return_type_inference,
+            strict_generic_narrowing,
+            strict_equality_semantics,
+            respect_type_ignore_comments,
+            allowed_unresolved_imports,
+            replace_imports_with_any,
+            block_scoped_declarations,
+            strict_float,
+            disable_fluid_specializations,
+            sound_types,
+            infer_unannotated_signatures,
+            bivariant_private_attributes,
+            precise_unsolved_typevars,
+            checked_operator_operands,
+            float_literal_types,
+            precise_raising_literal_operations,
+            lexical_return_callable_typevars,
+            lexical_return_callable_typevars_in_typeshed,
+            overlapping_condition_exempt_types,
+            overlapping_condition_assume_truthy_instances,
+            implicit_object_repr_exempt_types,
+            implicit_object_repr_report_types,
+            dependency_groups,
+            shipped_modules,
+            exported_dependencies,
+        } = other;
+        self.return_type_inference
+            .combine_with(return_type_inference);
+        self.strict_generic_narrowing
+            .combine_with(strict_generic_narrowing);
+        self.strict_equality_semantics
+            .combine_with(strict_equality_semantics);
+        self.respect_type_ignore_comments
+            .combine_with(respect_type_ignore_comments);
+        self.allowed_unresolved_imports
+            .combine_with(allowed_unresolved_imports);
+        self.replace_imports_with_any
+            .combine_with(replace_imports_with_any);
+        self.block_scoped_declarations
+            .combine_with(block_scoped_declarations);
+        self.strict_float.combine_with(strict_float);
+        self.disable_fluid_specializations
+            .combine_with(disable_fluid_specializations);
+        self.sound_types.combine_with(sound_types);
+        self.infer_unannotated_signatures
+            .combine_with(infer_unannotated_signatures);
+        self.bivariant_private_attributes
+            .combine_with(bivariant_private_attributes);
+        self.precise_unsolved_typevars
+            .combine_with(precise_unsolved_typevars);
+        self.checked_operator_operands
+            .combine_with(checked_operator_operands);
+        self.float_literal_types.combine_with(float_literal_types);
+        self.precise_raising_literal_operations
+            .combine_with(precise_raising_literal_operations);
+        self.lexical_return_callable_typevars
+            .combine_with(lexical_return_callable_typevars);
+        self.lexical_return_callable_typevars_in_typeshed
+            .combine_with(lexical_return_callable_typevars_in_typeshed);
+        self.overlapping_condition_exempt_types
+            .combine_with(overlapping_condition_exempt_types);
+        self.overlapping_condition_assume_truthy_instances
+            .combine_with(overlapping_condition_assume_truthy_instances);
+        self.implicit_object_repr_exempt_types
+            .combine_with(implicit_object_repr_exempt_types);
+        self.implicit_object_repr_report_types
+            .combine_with(implicit_object_repr_report_types);
+        self.dependency_groups.combine_with(dependency_groups);
+        self.shipped_modules.combine_with(shipped_modules);
+        self.exported_dependencies
+            .combine_with(exported_dependencies);
+    }
+}
+
 impl AnalysisOptions {
+    /// writes into this table what its own `sound-types = true` implies, see
+    /// [`SoundTypesImplications`]
+    fn resolve_sound_types_implications(&mut self) {
+        let SoundTypesImplications {
+            return_type_inference,
+            infer_unannotated_signatures,
+        } = SoundTypesImplications::resolve(
+            self.sound_types,
+            self.return_type_inference,
+            self.infer_unannotated_signatures,
+        );
+        self.return_type_inference = return_type_inference;
+        self.infer_unannotated_signatures = infer_unannotated_signatures;
+    }
+
     fn lint_override(&self, db: &dyn Db, diagnostics: &mut Vec<OptionDiagnostic>) {
         let mut lint_patterns = |patterns: &[RangedValue<String>], name| {
             let mut builder = ModuleGlobSetBuilder::new();
@@ -3620,6 +3720,15 @@ impl AnalysisOptions {
             shipped_modules,
             exported_dependencies,
         } = self;
+
+        let SoundTypesImplications {
+            return_type_inference,
+            infer_unannotated_signatures,
+        } = SoundTypesImplications::resolve(
+            *sound_types,
+            *return_type_inference,
+            *infer_unannotated_signatures,
+        );
 
         let AnalysisSettings {
             return_type_inference: return_type_inference_default,

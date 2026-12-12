@@ -557,6 +557,8 @@ body. Naming the hole is what keeps what a call passes in connected to what it g
 `def ident(x): return x` is inferred as the identity function.
 
 A missing return type is recovered separately, by `return-type-inference`.
+`sound-types = true` implies `true`, unless this option is set in the same table or in one
+that takes precedence over it.
 
 Nothing is invented from a use this analysis cannot read, so such a parameter stays gradual
 and its body keeps type-checking exactly as it did. An explicit annotation always wins, and
@@ -953,7 +955,8 @@ return type annotation.
 
 An explicit annotation always wins, and so does anything an overload group supplies. Lambda
 functions are not affected by this setting and their return type will always be inferred.
-`sound-types` implies `"always"`.
+`sound-types = true` implies `"always"`, unless this option is set in the same table or in
+one that takes precedence over it.
 
 Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
 
@@ -1038,6 +1041,10 @@ guarantee and uses the precise type instead. It affects:
   call solves from it precisely instead of leaking `Unknown`.
 
 An explicit annotation always takes priority over any of the above.
+
+The first three are the options `infer-unannotated-signatures` and `return-type-inference`. A
+table that turns this on turns them on too, unless it sets them itself or a table that takes
+precedence over it does. `sound-types = false` does not turn them off.
 
 Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
 
@@ -2713,6 +2720,8 @@ body. Naming the hole is what keeps what a call passes in connected to what it g
 `def ident(x): return x` is inferred as the identity function.
 
 A missing return type is recovered separately, by `return-type-inference`.
+`sound-types = true` implies `true`, unless this option is set in the same table or in one
+that takes precedence over it.
 
 Nothing is invented from a use this analysis cannot read, so such a parameter stays gradual
 and its body keeps type-checking exactly as it did. An explicit annotation always wins, and
@@ -3163,7 +3172,8 @@ return type annotation.
 
 An explicit annotation always wins, and so does anything an overload group supplies. Lambda
 functions are not affected by this setting and their return type will always be inferred.
-`sound-types` implies `"always"`.
+`sound-types = true` implies `"always"`, unless this option is set in the same table or in
+one that takes precedence over it.
 
 Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
 
@@ -3260,6 +3270,10 @@ guarantee and uses the precise type instead. It affects:
   call solves from it precisely instead of leaking `Unknown`.
 
 An explicit annotation always takes priority over any of the above.
+
+The first three are the options `infer-unannotated-signatures` and `return-type-inference`. A
+table that turns this on turns them on too, unless it sets them itself or a table that takes
+precedence over it does. `sound-types = false` does not turn them off.
 
 Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
 

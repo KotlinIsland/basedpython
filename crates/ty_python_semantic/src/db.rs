@@ -213,15 +213,10 @@ pub(crate) mod tests {
         /// recovered for the parts nobody wrote.
         /// The gradual baseline: nothing is recovered that an annotation did not write down.
         ///
-        /// `sound-types` reaches the same positions from the other side, so a test that wants a
-        /// signature to say only what the source says has to start from the preset that leaves
-        /// both off rather than from the default one.
+        /// The `ty-compatible` preset leaves every option recovering a signature off.
         pub(crate) fn without_inferred_signatures(mut self) -> Self {
-            self.analysis_settings = AnalysisSettings {
-                infer_unannotated_signatures: false,
-                ..AnalysisSettings::from_preset(TypeCheckingPreset::TyCompatible)
-            }
-            .into();
+            self.analysis_settings =
+                AnalysisSettings::from_preset(TypeCheckingPreset::TyCompatible).into();
             self
         }
 

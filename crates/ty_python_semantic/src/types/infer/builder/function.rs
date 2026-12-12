@@ -37,8 +37,9 @@ use crate::{
         extensions,
         function::{
             FunctionBodyKind, FunctionDecorators, FunctionLiteral, FunctionType, KnownFunction,
-            OverloadLiteral, function_body_kind, infers_return_types, is_implicit_classmethod,
-            report_revealed_type, revealed_declared_type, same_module_uncached_raw_signature,
+            OverloadLiteral, function_body_kind, infers_return_types,
+            infers_unannotated_signatures, is_implicit_classmethod, report_revealed_type,
+            revealed_declared_type, same_module_uncached_raw_signature,
         },
         generics::{enclosing_generic_contexts, typing_self},
         infer::{
@@ -2683,9 +2684,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             parameter_type
         } else if let Some(default_expr) = default {
             let default_ty = self.file_expression_type(default_expr);
-            if self.settings().sound_types {
+            if infers_unannotated_signatures(self.db(), self.file()) {
                 // basedpython: same rule as an unannotated function parameter with a default —
-                // the parameter takes the default's promoted type instead of folding in `Unknown`
+                // the parameter takes the default's promoted type instead of folding in `Unknown`.
+                // the lambda's signature reads the same setting, so its call sites check what the
+                // body assumes
                 default_ty.promote_numbers_in(self.db(), env, self.file())
             } else {
                 UnionType::from_two_elements(

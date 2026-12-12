@@ -353,6 +353,149 @@ fn sound_types_is_per_module() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `sound-types` implies `return-type-inference = "always"` only where `return-type-inference` is
+/// left out: the preset's `sound-types` loses to a written-out `"never"`, and an override's
+/// `sound-types` beats the `"never"` of the table it overrides
+#[test]
+fn sound_types_implies_return_type_inference_by_precedence() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [tool.ty.environment]
+            python-version = "3.13"
+
+            # the default preset turns `sound-types` on, but this is written out
+            [tool.ty.analysis]
+            return-type-inference = "never"
+
+            [[tool.ty.overrides]]
+            include = ["sound/**"]
+
+            [tool.ty.overrides.analysis]
+            sound-types = true
+            "#,
+        ),
+        (
+            "gradual/lib.pyi",
+            r#"
+            def f() -> None: ...
+            "#,
+        ),
+        (
+            "sound/lib.pyi",
+            r#"
+            def f() -> None: ...
+            "#,
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    warning[redundant-return-annotation]: Redundant `-> None` return annotation
+     --> sound/lib.pyi:2:12
+      |
+    2 | def f() -> None: ...
+      |            ^^^^
+    info: a `def` that leaves out its return type already returns `None`
+    help: Remove the annotation
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+/// what `sound-types = true` implies belongs to the table that writes it, so a table of higher
+/// precedence setting only `sound-types = false` leaves it in place, whichever way the tables are
+/// merged: `[tool.basedpython]` over `[tool.ty]`, one override over the root, and two overrides
+/// over the root
+#[test]
+fn sound_types_implication_belongs_to_its_table() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [tool.basedpython]
+            type-checking-preset = "ty-compatible"
+
+            [tool.basedpython.analysis]
+            sound-types = false
+
+            [tool.ty.environment]
+            python-version = "3.13"
+
+            [tool.ty.analysis]
+            sound-types = true
+
+            [[tool.ty.overrides]]
+            include = ["one/**", "two/**"]
+
+            [tool.ty.overrides.analysis]
+            sound-types = false
+
+            [[tool.ty.overrides]]
+            include = ["two/**"]
+
+            [tool.ty.overrides.analysis]
+            strict-float = true
+            "#,
+        ),
+        (
+            "root.pyi",
+            r#"
+            def f(): ...
+            "#,
+        ),
+        (
+            "one/lib.pyi",
+            r#"
+            def f(): ...
+            "#,
+        ),
+        (
+            "two/lib.pyi",
+            r#"
+            def f(): ...
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import root
+            import one.lib
+            import two.lib
+
+            # each stub's module governs it, so each `f` returns `None`
+            reveal_type(root.f())
+            reveal_type(one.lib.f())
+            reveal_type(two.lib.f())
+            "#,
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format=concise"), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    main.py:7:1: warning[undefined-reveal] `reveal_type` used without importing it
+    main.py:7:13: info[revealed-type] Revealed type: `None`
+    main.py:8:1: warning[undefined-reveal] `reveal_type` used without importing it
+    main.py:8:13: info[revealed-type] Revealed type: `None`
+    main.py:9:1: warning[undefined-reveal] `reveal_type` used without importing it
+    main.py:9:13: info[revealed-type] Revealed type: `None`
+    Found 6 diagnostics
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// `precise-unsolved-typevars` is resolved per module: the module that *declares* a function
 /// governs how a call leaving its type variables unsolved is solved, and callers see the result
 /// regardless of their own setting.

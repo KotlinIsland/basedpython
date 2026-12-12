@@ -2674,7 +2674,8 @@ fn is_decorator_keyword_def(function: &ast::StmtFunctionDef) -> bool {
 /// types its body determines.
 ///
 /// `sound-types` is a mode for inferring a precise type wherever one is available rather than
-/// falling back to a gradual one, so it implies this; the dedicated option turns it on by itself.
+/// falling back to a gradual one, so it implies this; the settings already hold that implication
+/// (see `SoundTypesImplications`), and an explicit setting of this option wins over it.
 ///
 /// A vendored stub is part of the language ty defines rather than the consumer's own code, so what
 /// its unannotated forms mean cannot depend on a consumer's setting: `list.append` returns `None`
@@ -2685,19 +2686,19 @@ pub(crate) fn infers_unannotated_signatures(db: &dyn Db, file: File) -> bool {
         return true;
     }
     let settings = db.analysis_settings(file);
-    settings.infer_unannotated_signatures || settings.sound_types
+    settings.infer_unannotated_signatures
 }
 
 /// basedpython: whether a function in `file` with no return annotation is given the return type
-/// its body (or the method it overrides) determines — the `return-type-inference` option, implied
-/// by `sound-types` as [`infers_unannotated_signatures`] is, and always on in a vendored stub for
-/// the same reason
+/// its body (or the method it overrides) determines — the `return-type-inference` option, which
+/// `sound-types` implies as it does [`infers_unannotated_signatures`], and always on in a vendored
+/// stub for the same reason
 pub(crate) fn infers_return_types(db: &dyn Db, file: File) -> bool {
     if file.path(db).is_vendored_path() {
         return true;
     }
     let settings = db.analysis_settings(file);
-    settings.return_type_inference.is_active() || settings.sound_types
+    settings.return_type_inference.is_active()
 }
 
 /// basedpython: what a method is bound to when it is looked up on an instance

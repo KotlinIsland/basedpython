@@ -22,7 +22,8 @@ use ty_python_semantic::dependency::DependencyMetadata;
 use ty_python_semantic::lint::{LintRegistry, LintRegistryBuilder, LintStatus, RuleSelection};
 use ty_python_semantic::{
     AnalysisSettings, Db as SemanticDb, ExperimentalSettings, PythonVersionWithSource,
-    TypeCheckingPreset, check_file_unwrap, declare_lint, django_settings, register_lints,
+    SoundTypesImplications, TypeCheckingPreset, check_file_unwrap, declare_lint, django_settings,
+    register_lints,
 };
 
 /// where a test's files are written unless it gives an absolute path
@@ -502,6 +503,15 @@ fn mdtest_analysis_settings(
         compatibility: compatibility_default,
     } = mdtest_defaults(preset);
 
+    let SoundTypesImplications {
+        return_type_inference,
+        infer_unannotated_signatures,
+    } = SoundTypesImplications::resolve(
+        options.sound_types,
+        options.return_type_inference,
+        options.infer_unannotated_signatures,
+    );
+
     let allowed_unresolved_imports =
         if let Some(allowed_unresolved_imports) = options.allowed_unresolved_imports.as_deref() {
             let mut builder = ModuleGlobSetBuilder::new();
@@ -529,9 +539,7 @@ fn mdtest_analysis_settings(
         };
 
     AnalysisSettings {
-        return_type_inference: options
-            .return_type_inference
-            .unwrap_or(return_type_inference_default),
+        return_type_inference: return_type_inference.unwrap_or(return_type_inference_default),
         strict_generic_narrowing: options
             .strict_generic_narrowing
             .unwrap_or(strict_generic_narrowing_default),
@@ -551,8 +559,7 @@ fn mdtest_analysis_settings(
             .disable_fluid_specializations
             .unwrap_or(disable_fluid_specializations_default),
         sound_types: options.sound_types.unwrap_or(sound_types_default),
-        infer_unannotated_signatures: options
-            .infer_unannotated_signatures
+        infer_unannotated_signatures: infer_unannotated_signatures
             .unwrap_or(infer_unannotated_signatures_default),
         bivariant_private_attributes: options
             .bivariant_private_attributes

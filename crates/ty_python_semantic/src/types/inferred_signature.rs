@@ -2,10 +2,11 @@
 //!
 //! Python's gradual guarantee makes an unannotated `def` say nothing: its
 //! parameters accept anything and it returns `Unknown`. Under
-//! [`sound-types`](crate::AnalysisSettings::sound_types) that trade is refused,
-//! and the signature is recovered from what the function itself already
-//! determines — the body it returns from, and the uses its parameters are put
-//! to.
+//! [`infer-unannotated-signatures`](crate::AnalysisSettings::infer_unannotated_signatures)
+//! and [`return-type-inference`](crate::AnalysisSettings::return_type_inference),
+//! both of which `sound-types` implies, that trade is refused, and the signature
+//! is recovered from what the function itself already determines — the body it
+//! returns from, and the uses its parameters are put to.
 //!
 //! Only the *missing* half is recovered. An explicit annotation always wins, and
 //! so does anything an overload group or an overridden base method already

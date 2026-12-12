@@ -1631,8 +1631,8 @@ infer-unannotated-signatures = true
 ```
 
 recovering an unannotated signature is its own option. `sound-types` is a mode for inferring a
-precise type wherever one is available, so it implies this; the dedicated option turns it on by
-itself, without the rest of `sound-types`:
+precise type wherever one is available, so it implies this unless the option is written out; the
+dedicated option turns it on by itself, without the rest of `sound-types`:
 
 ```py
 class A:
@@ -1669,6 +1669,32 @@ def f(x):
 reveal_type(f)  # revealed: def f(x) -> Literal[1]
 
 f("anything")  # ok
+```
+
+## its own option, turned off beside `sound-types`
+
+```toml
+[environment]
+python-version = "3.13"
+
+[analysis]
+sound-types = true
+infer-unannotated-signatures = false
+```
+
+the option written out wins over what `sound-types` implies, so a parameter with no annotation is
+gradual even with `sound-types` on. a lambda's body reads the same setting as its signature, so a
+lambda whose signature accepts anything doesn't assume its default's type inside:
+
+```py
+def f(a=1):
+    return a
+
+f("anything")  # ok
+
+g = lambda a=1: a
+
+reveal_type(g("x"))  # revealed: Unknown | Literal[1]
 ```
 
 ## the standard library does not ask
@@ -2435,7 +2461,8 @@ sound-types = true
 redundant-return-annotation = "warn"
 ```
 
-`sound-types` implies recovering the signature, so it turns this on too.
+`sound-types` implies recovering the signature, so it turns this on too where
+`return-type-inference` is left out.
 
 ### the headline, under `sound-types`
 
@@ -2463,6 +2490,39 @@ class Sub(Base):
 
     def different(self) -> None:
         print("hi")
+```
+
+## a redundant `-> None`, with return-type inference off beside `sound-types`
+
+```toml
+[environment]
+python-version = "3.12"
+
+[analysis]
+sound-types = true
+return-type-inference = "never"
+
+[rules]
+redundant-return-annotation = "warn"
+```
+
+`return-type-inference` written out wins over what `sound-types` implies, so a stub's bodyless `def`
+returns `Unknown` without an annotation, and its `-> None` is load-bearing:
+
+`mod.pyi`:
+
+```pyi
+def f() -> None: ...
+def g(): ...
+```
+
+`main.py`:
+
+```py
+from mod import f, g
+
+reveal_type(f())  # revealed: None
+reveal_type(g())  # revealed: Unknown
 ```
 
 ## a redundant `-> None`, off by default

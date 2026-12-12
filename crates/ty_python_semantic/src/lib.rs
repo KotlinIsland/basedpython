@@ -507,6 +507,33 @@ impl Default for AnalysisSettings {
     }
 }
 
+/// basedpython: the options `sound-types` implies, as one table of settings gives them: the table's
+/// own setting of each, or else on where the same table turns `sound-types` on
+///
+/// The implication belongs to the table that writes `sound-types`, so it is resolved in each table
+/// before tables are merged. A table of higher precedence that sets only `sound-types` therefore
+/// leaves a lower table's implication in place, and `sound-types = false` turns nothing off
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundTypesImplications {
+    pub return_type_inference: Option<ReturnTypeInference>,
+    pub infer_unannotated_signatures: Option<bool>,
+}
+
+impl SoundTypesImplications {
+    pub fn resolve(
+        sound_types: Option<bool>,
+        return_type_inference: Option<ReturnTypeInference>,
+        infer_unannotated_signatures: Option<bool>,
+    ) -> Self {
+        let implied = sound_types == Some(true);
+        Self {
+            return_type_inference: return_type_inference
+                .or(implied.then_some(ReturnTypeInference::Always)),
+            infer_unannotated_signatures: infer_unannotated_signatures.or(implied.then_some(true)),
+        }
+    }
+}
+
 /// Controls return type inference for functions without explicit return annotations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

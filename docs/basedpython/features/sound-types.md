@@ -26,6 +26,18 @@ sound-types = false
 
 an explicit annotation always wins over anything inferred by this option
 
+recovering parameter types and return types are options of their own,
+`analysis.infer-unannotated-signatures` and `analysis.return-type-inference`. `sound-types = true`
+turns them on unless they are written out, so either can be kept off with the rest of
+`sound-types` on. `sound-types = false` turns nothing off: under the default preset both stay on
+until they are set themselves
+
+```toml
+[analysis]
+# a function without a return annotation returns `Unknown`
+return-type-inference = "never"
+```
+
 ## per-module configuration
 
 the option is resolved per module, so a project migrating from a gradual checker can turn it off
@@ -34,6 +46,8 @@ and adopt it a directory at a time
 ```toml
 [analysis]
 sound-types = false
+infer-unannotated-signatures = false
+return-type-inference = "never"
 
 [[overrides]]
 include = ["src/core/**"]
@@ -41,6 +55,9 @@ include = ["src/core/**"]
 [overrides.analysis]
 sound-types = true
 ```
+
+the override's `sound-types = true` turns both options back on for `src/core`, as an override takes
+precedence over the top-level table
 
 the rule is that **the module declaring a construct governs how that construct's types are
 inferred**, and consumers see the result whatever their own setting is. so a sound module's
