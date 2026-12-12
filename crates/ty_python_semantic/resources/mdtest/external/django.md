@@ -5401,6 +5401,93 @@ error[invalid-field-lookup]: `fieldsets` can't name the many-to-many field `tags
    |                                        ^^^^^^
 ```
 
+## The names in a `ModelAdmin`'s `fieldsets`
+
+The change form's `get_form()` flattens the `fields` of every pair of `fieldsets`, where it is set,
+and hands the names to `modelform_factory` as it does `fields`, less those `readonly_fields` and
+`exclude` give. The form raises a `FieldError` for a name that is neither a field of the model nor
+one the admin's form declares, and for a field that isn't editable. A pair `get_form()` can't
+flatten raises before the form is made, so a `fieldsets` holding one is left alone.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+    code = models.CharField(max_length=10, editable=False)
+
+class Bin(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+`main/admin.py`:
+
+```py
+from django import forms
+from django.contrib import admin
+
+from main.models import Bin, Box, Shelf
+
+class ShelfForm(forms.ModelForm[Shelf]):
+    extra = forms.CharField()
+
+@admin.register(Shelf)
+class ShelfAdmin(admin.ModelAdmin[Shelf]):
+    form = ShelfForm
+    fieldsets = [(None, {"fields": ["name", ("label", "extra")]})]  # ok
+    readonly_fields = ["label"]
+
+    @admin.display(description="label")
+    def label(self, obj: Shelf) -> str:
+        return obj.name
+
+@admin.register(Box)
+class BoxAdmin(admin.ModelAdmin[Box]):
+    fieldsets = [
+        (None, {"fields": ["name"]}),
+        # error: [invalid-field-lookup] "Model `Box` has no field `nme` (in `fieldsets`)"
+        # error: [invalid-field-lookup] "`code` of model `Box` is not an editable field, which a model form can't name (in `fieldsets`)"
+        ("More", {"fields": [("nme", "code")], "classes": ["collapse"]}),
+    ]
+
+@admin.register(Bin)
+class BinAdmin(admin.ModelAdmin[Bin]):
+    fieldsets = [  # error: [invalid-assignment]
+        (None, {"fields": ["name", "nme"]}),  # ok
+        # error: [missing-typed-dict-key]
+        ("More", {"classes": ["collapse"]}),
+    ]
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own

@@ -32,8 +32,9 @@ use super::{
 };
 use super::{
     KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
-    added_names, added_names_read, django_queryset_method, is_method_own_keyword,
-    list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
+    added_names, added_names_read, django_queryset_method, fieldsets_checked_entries,
+    fieldsets_form_entries, is_method_own_keyword, list_or_tuple_elements,
+    manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
     queryset_or_manager_lookup_models, resolve_prefetch_related, resolve_select_related,
     resolve_update_kwarg, resolves_added_name,
 };
@@ -203,9 +204,13 @@ pub(in crate::types) enum FieldReading<'db> {
     Admin {
         option: AdminOption,
         admin: StaticClassLiteral<'db>,
-        /// for `fields`, whether `ModelAdminChecks._check_fields` reads each entry, as it does
-        /// where the option holds field names alone, none twice (see [`fields_checked_entrywise`])
+        /// for `fields` and `fieldsets`, whether `ModelAdminChecks._check_field_spec` reads the
+        /// entry: for `fields`, as it does where the option holds field names alone, none twice
+        /// (see [`fields_checked_entrywise`])
         entrywise: bool,
+        /// for `fields` and `fieldsets`, whether `ModelAdmin.get_form` certainly hands the entry
+        /// to `modelform_factory`
+        form: bool,
     },
     /// neapolitan's `lookup_field`: a lookup `get_object` filters with, and an attribute
     /// `get_context_data` reads off the object it finds
@@ -439,6 +444,7 @@ impl<'db> FieldString<'db> {
                 option,
                 admin,
                 entrywise,
+                form,
             } => {
                 let path = match option {
                     AdminOption::SearchFields => value.strip_prefix(['^', '=', '@']),
@@ -467,17 +473,25 @@ impl<'db> FieldString<'db> {
                     segment.names = spelled_member(db, env, model, path)
                         .unwrap_or_else(|| SegmentNames::Attribute(Name::new(path)));
                 }
-                read.failure = if option == AdminOption::Fields {
-                    entrywise
-                        .then(|| admin_fields_through_failure(db, env, admin, model, value))
-                        .flatten()
-                        .or_else(|| admin_form_field_failure(db, env, admin, model, value))
-                } else if option == AdminOption::Fieldsets {
-                    admin_field_spec_failure(db, env, admin, model, value)
-                } else {
-                    option
+                read.failure = match option {
+                    AdminOption::Fields | AdminOption::Fieldsets => {
+                        let spec_failure = if !entrywise {
+                            None
+                        } else if option == AdminOption::Fields {
+                            admin_fields_through_failure(db, env, admin, model, value)
+                        } else {
+                            admin_field_spec_failure(db, env, admin, model, value)
+                        };
+                        spec_failure.or_else(|| {
+                            form.then(|| {
+                                admin_form_field_failure(db, env, option, admin, model, value)
+                            })
+                            .flatten()
+                        })
+                    }
+                    _ => option
                         .miss(db, env, admin, model, value)
-                        .map(FieldFailure::Admin)
+                        .map(FieldFailure::Admin),
                 };
                 read
             }
@@ -976,15 +990,17 @@ fn admin_field_spec_failure<'db>(
 /// the module of django's `ModelAdmin`, whose classes give an admin's defaults
 const ADMIN_OPTIONS: &str = "django.contrib.admin.options.";
 
-/// why the form `ModelAdmin.get_form` makes for `model` refuses `name`, an entry of the `fields`
-/// of `admin`: it hands `fields` to `modelform_factory` less the names `readonly_fields` and
-/// `exclude` give, and the form raises a `FieldError` for a name that is neither a field of the
-/// model nor one the admin's `form` declares, and for a field that isn't editable. read only where
-/// the admin's methods making the form are django's and `fieldsets` is unset, as `fields` is then
-/// what `get_fieldsets` gives
+/// why the form `ModelAdmin.get_form` makes for `model` refuses `name`, an entry of `option` of
+/// `admin`, `fields` or `fieldsets`: it hands the names `get_fieldsets` gives to
+/// `modelform_factory` less those `readonly_fields` and `exclude` give, and the form raises a
+/// `FieldError` for a name that is neither a field of the model nor one the admin's `form`
+/// declares, and for a field that isn't editable. read only where the admin's methods making the
+/// form are django's. `get_fieldsets` gives `fieldsets` where it is set, and `fields` where it
+/// isn't
 fn admin_form_field_failure<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    option: AdminOption,
     admin: StaticClassLiteral<'db>,
     model: StaticClassLiteral<'db>,
     name: &str,
@@ -992,14 +1008,18 @@ fn admin_form_field_failure<'db>(
     let methods = [
         "get_form",
         "get_fieldsets",
-        "get_fields",
         "get_readonly_fields",
         "get_exclude",
     ];
     if methods
         .iter()
         .any(|method| !member_definer_is_djangos(db, admin, method))
-        || !configured_none(db, env, admin, "fieldsets", "django.")
+    {
+        return None;
+    }
+    if option == AdminOption::Fields
+        && (!member_definer_is_djangos(db, admin, "get_fields")
+            || !configured_none(db, env, admin, "fieldsets", "django."))
     {
         return None;
     }
@@ -1203,17 +1223,44 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
         if models.is_empty() {
             return Vec::new();
         }
-        return strings(
-            FieldSite::Admin(option),
-            models,
-            FieldReading::Admin {
-                option,
-                admin: class,
-                entrywise: option == AdminOption::Fields && fields_checked_entrywise(value),
-            },
-            true,
-        )
-        .of(&option.entries(value));
+        let reading = |entrywise, form| FieldReading::Admin {
+            option,
+            admin: class,
+            entrywise,
+            form,
+        };
+        return match option {
+            AdminOption::Fieldsets => {
+                let checked = fieldsets_checked_entries(value).unwrap_or_default();
+                let form = fieldsets_form_entries(value).is_some();
+                option
+                    .entries(value)
+                    .into_iter()
+                    .flat_map(|literal| {
+                        let entrywise = checked
+                            .iter()
+                            .any(|checked| checked.range() == literal.range());
+                        strings(
+                            FieldSite::Admin(option),
+                            models.clone(),
+                            reading(entrywise, form),
+                            true,
+                        )
+                        .of(&[literal])
+                    })
+                    .collect()
+            }
+            _ => strings(
+                FieldSite::Admin(option),
+                models,
+                reading(
+                    option == AdminOption::Fields && fields_checked_entrywise(value),
+                    option == AdminOption::Fields,
+                ),
+                true,
+            )
+            .of(&option.entries(value)),
+        };
     }
 
     // `fields` / `exclude` / `ordering` all sit in a nested `Meta`; the view attributes sit in

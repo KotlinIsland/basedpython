@@ -12320,6 +12320,50 @@ fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLi
     Some(checked)
 }
 
+/// the names `flatten_fieldsets` gives `ModelAdmin.get_form` from `value`, an admin's
+/// `fieldsets`, for it to hand to `modelform_factory`: the names of the `fields` of every pair, a
+/// tuple of names among them read as its names. `None` where `flatten_fieldsets` may raise before
+/// the form is made, as it does for a pair that isn't two items or has no `fields`, or where a
+/// pair, its `fields` or an entry of them can't be read
+fn fieldsets_form_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiteral>> {
+    let mut names = Vec::new();
+    for fieldset in list_or_tuple_elements(value)? {
+        let [title, ast::Expr::Dict(options)] = list_or_tuple_elements(fieldset)? else {
+            return None;
+        };
+        if title.is_starred_expr() {
+            return None;
+        }
+        // a key that isn't a literal may be `"fields"`
+        if !options
+            .items
+            .iter()
+            .all(|item| item.key.as_ref().is_some_and(ast::Expr::is_literal_expr))
+        {
+            return None;
+        }
+        let fields = options.items.iter().rev().find_map(|item| {
+            item.key
+                .as_ref()?
+                .as_string_literal_expr()
+                .filter(|key| key.value.to_str() == "fields")
+                .map(|_| &item.value)
+        })?;
+        for entry in list_or_tuple_elements(fields)? {
+            match entry {
+                ast::Expr::StringLiteral(name) => names.push(name),
+                ast::Expr::Tuple(group) => {
+                    for name in &group.elts {
+                        names.push(name.as_string_literal_expr()?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(names)
+}
+
 /// the string literals among `elements`
 fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = &ast::ExprStringLiteral> {
     elements
@@ -12472,7 +12516,10 @@ impl AdminOption {
                     element => literal_strings(std::slice::from_ref(element)).collect::<Vec<_>>(),
                 })
                 .collect(),
-            Self::Fieldsets => fieldsets_checked_entries(value).unwrap_or_default(),
+            // the names `get_form` reads hold every name the admin checks read
+            Self::Fieldsets => fieldsets_form_entries(value)
+                .or_else(|| fieldsets_checked_entries(value))
+                .unwrap_or_default(),
             _ => list_or_tuple_elements(value)
                 .map(|elements| literal_strings(elements).collect())
                 .unwrap_or_default(),
