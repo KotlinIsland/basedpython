@@ -89,6 +89,10 @@ mod unused_binding_support;
 
 pub use crate::stub_mapping::map_stub_definition;
 pub use crate::types::dedicated::django::FIELD_SPELLED_MEMBERS as DJANGO_FIELD_SPELLED_MEMBERS;
+pub use crate::types::dedicated::django::{
+    FieldOptions as DjangoFieldOptions, WrittenOption as DjangoWrittenOption,
+    field_options as django_field_options,
+};
 use crate::types::definition_resolution::{
     self, find_symbol_in_scope, resolve_definition, user_visible_definitions,
 };

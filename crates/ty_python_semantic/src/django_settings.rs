@@ -17,15 +17,19 @@ use ruff_db::source::source_text;
 use ruff_db::system::SystemPath;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_text_size::Ranged;
 use ty_module_resolver::{ModuleName, file_to_module, resolve_module};
 
-use crate::Db;
+use crate::django_registry::settings::{SettingRead, module_settings};
+use crate::django_registry::{GLOBAL_SETTINGS, resolve_real};
 use crate::place::{ModuleGlobals, imported_symbol};
 use crate::types::ProgramEnvironment;
 use crate::types::{ClassType, Type};
+use crate::{Db, HasType, SemanticModel};
 use ty_module_resolver::ImportingFile;
-use ty_python_core::ProgramFile;
+use ty_python_core::definition::{DefinitionKind, DefinitionState};
+use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
 
 /// the environment variable a project names its settings module with
 const SETTINGS_MODULE_VARIABLE: &str = "DJANGO_SETTINGS_MODULE";
@@ -248,8 +252,87 @@ pub(crate) fn settings_member<'db>(
     describes_the_setting(db, env, member).then_some(member)
 }
 
+/// what the editor shows of a setting
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingSummary {
+    /// django's default for it, as `django.conf.global_settings` writes the value. `None` where
+    /// django gives it none
+    pub default: Option<Box<str>>,
+    /// whether the project's settings module sets it, `None` where that can't be told
+    pub set_by_project: Option<bool>,
+}
+
+/// [`SettingSummary`] of the setting `name`, read for the file `importing`. `None` where `name`
+/// isn't one django copies off a settings module, or what django's defaults make of it can't be
+/// told
+pub fn setting_summary(
+    db: &dyn Db,
+    importing: ImportingFile<'_>,
+    name: &Name,
+) -> Option<SettingSummary> {
+    if !is_setting_name(name) {
+        return None;
+    }
+    let defaults = resolve_real(db, importing, GLOBAL_SETTINGS)?;
+    let default = match module_settings(db, defaults).read(name) {
+        SettingRead::Unbound => None,
+        SettingRead::Bound(_) => Some(written_value(db, defaults, name)?),
+        SettingRead::Unknown => return None,
+    };
+    let set_by_project = db.django_settings_file().and_then(|settings| {
+        match module_settings(db, settings).read(name) {
+            SettingRead::Unbound => Some(false),
+            SettingRead::Bound(_) => Some(true),
+            SettingRead::Unknown => None,
+        }
+    });
+    Some(SettingSummary {
+        default,
+        set_by_project,
+    })
+}
+
+/// the setting `expression` names: an attribute of `django.conf.settings`, or a global the
+/// project's settings module binds
+pub fn setting_at(model: &SemanticModel<'_>, expression: ast::ExprRef<'_>) -> Option<Name> {
+    let db = model.db();
+    let name = match expression {
+        ast::ExprRef::Attribute(attribute) => {
+            let holder = attribute.value.inferred_type(model)?;
+            is_settings_instance(db, &model.program_environment(), holder)
+                .then(|| attribute.attr.id.clone())?
+        }
+        ast::ExprRef::Name(name) => (db.django_settings_file() == Some(model.file())
+            && model.resolves_to_module_scope(name) == Some(true))
+        .then(|| name.id.clone())?,
+        _ => return None,
+    };
+    is_setting_name(&name).then_some(name)
+}
+
+/// the text of the value the one top-level assignment of `name` in `file` gives it
+fn written_value(db: &dyn Db, file: File, name: &str) -> Option<Box<str>> {
+    let program_file = db.program_file(file);
+    let scope = global_scope(db, program_file);
+    let symbol = place_table(db, scope).symbol_id(name)?;
+    let DefinitionState::Defined(definition) = use_def_map(db, scope)
+        .end_of_scope_symbol_bindings(symbol)
+        .as_single()?
+        .binding
+    else {
+        return None;
+    };
+    let module = parsed_module(db, program_file.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => assignment.value(&module),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module)?,
+        _ => return None,
+    };
+    Some(source_text(db, file)[value.range()].into())
+}
+
 /// python's `str.isupper`, which is the test django copies a name by
-fn is_setting_name(name: &Name) -> bool {
+fn is_setting_name(name: &str) -> bool {
     let mut cased = false;
     for character in name.chars() {
         if character.is_lowercase() {

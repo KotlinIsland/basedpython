@@ -11,6 +11,7 @@ basedpython supports django models. the type checker understands django's unanno
 - `null=True` correctly widens field types to include `None`
 - field access on instances: `author.name` → `str`, `author.birthday` → `date | None`
 - field access on the class: `Author.name` → the descriptor type
+- hovering a field, where it is declared or read, shows what django makes of it as far as the call says: its column (`db_column`, or else its attname, `author_id` for a `ForeignKey`), `null`, its default, its `choices` and its `help_text`. an option a `**` splat may give is left out, and so is every option of a field class of the project's own, whose constructor may read them its own way
 - a relation field naming its model by a string points at the model django resolves: `ForeignKey("self")` at the model whose body declares it, `ForeignKey("Author")` at a model of that model's own app, and `ForeignKey("library.author")` at one of the app labelled `library`, the name compared in lower case. a string `through` names the intermediate model the same way. the model is looked for where django has registered it by the time it resolves the string: the `models` module of the app the label names, and the module declaring the field
     - a field declared on an abstract model is resolved against each concrete model inheriting it, each in its own app, so it keeps the stubs' gradual types, as does a string naming no model the app registry holds, an abstract one, or one swapped out by its `swappable` setting. without a settings module the installed apps can't be told, so only `"self"` is resolved
     - a field of an abstract model is a field of the models django copies it to, and of no other: a model whose own body binds the name, as `title = None` or `username = None` in a custom user model, or that has a class before the abstract model in its mro holding it, doesn't get the field, so it can't be looked up, constructed with or read as one, and may be annotated. what removes it is the value bound, whatever the name is declared as, and a declaration django-stubs give a field django declares nothing for doesn't govern that value. what the model binds, another field included (`code = IntegerField()` over `code = CharField()`), overrides nothing of the abstract model's, unless the abstract model declares the name. a concrete parent's field is reached through the link to the parent, so binding its name in the child removes nothing
@@ -217,6 +218,8 @@ settings.MY_OWN         # whatever your settings module assigns it
 the module comes from the `DJANGO_SETTINGS_MODULE` your own scripts assign — `manage.py` first, then `wsgi.py` or `asgi.py`. nothing is guessed: a project that configures settings with `settings.configure()`, or names the module only in its environment, gets today's `Any` for every setting
 
 a split-settings layout is read through its star import, so `from .base import *` in the module `manage.py` names brings `base`'s settings along
+
+hovering a setting, a name the settings module binds or `settings.NAME`, shows django's default for it from `django.conf.global_settings`, and whether the settings module sets it
 
 these stay `Any` on purpose:
 

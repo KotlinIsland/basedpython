@@ -21,12 +21,15 @@ use std::fmt::{self, Display, Formatter};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::types::ide_support::{
-    decorated_function, django_field_string_at, resolved_call_signature, typed_dict_key_hover,
+    DjangoWrittenOption, decorated_function, django_field_options, django_field_string_at,
+    resolved_call_signature, typed_dict_key_hover,
 };
 use ty_python_semantic::types::{
     BoundTypeVarInstance, KnownInstanceType, SpecialFormType, Type, TypeVarVariance,
 };
-use ty_python_semantic::{DisplaySettings, ProgramEnvironment};
+use ty_python_semantic::{
+    DisplaySettings, ProgramEnvironment, ResolvedDefinition, django_settings,
+};
 
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::{HasType, SemanticModel, TypeQualifiers, with_display_for_file};
@@ -304,6 +307,7 @@ fn hover_inner<'db>(
         contents.push(inferred_type_hover_content);
     }
 
+    contents.extend(django_hover_docs(&model, &goto_target, declared.as_ref()));
     contents.extend(docs);
 
     // Aliased docs should come after the docs of the target, if they exist
@@ -333,6 +337,76 @@ fn hover_inner<'db>(
             type_params_in_scope,
         },
     })
+}
+
+/// what django makes of what `goto_target` names: a field of a model, or a setting
+fn django_hover_docs<'db>(
+    model: &SemanticModel<'db>,
+    goto_target: &GotoTarget<'_>,
+    declared: Option<&Definitions<'db>>,
+) -> Option<HoverContent<'db>> {
+    let db = model.db();
+    if let GotoTarget::Expression(expression) = goto_target
+        && let Some(name) = django_settings::setting_at(model, *expression)
+    {
+        let summary = django_settings::setting_summary(
+            db,
+            model.program_file().as_importing_file(db),
+            &name,
+        )?;
+        let mut facts = vec![match summary.default {
+            Some(default) if is_inline_code(&default) => format!("django's default: `{default}`"),
+            Some(_) => "django gives a default in `django.conf.global_settings`".to_string(),
+            None => "django gives no default".to_string(),
+        }];
+        match summary.set_by_project {
+            Some(true) => facts.push("the project's settings set it".to_string()),
+            Some(false) => {
+                facts.push("the project's settings leave it at django's default".to_string());
+            }
+            None => {}
+        }
+        return Some(HoverContent::Docstring(Docstring::new(facts.join(" · "))));
+    }
+
+    let mut definitions = declared?.iter();
+    let (Some(ResolvedDefinition::Definition(definition)), None) =
+        (definitions.next(), definitions.next())
+    else {
+        return None;
+    };
+    let options = django_field_options(db, *definition)?;
+    let mut facts = Vec::new();
+    if let Some(column) = &options.column {
+        facts.push(format!("column `{column}`"));
+    }
+    if let Some(null) = options.null {
+        facts.push(format!("`null={}`", if null { "True" } else { "False" }));
+    }
+    match &options.default {
+        DjangoWrittenOption::Absent => facts.push("no default".to_string()),
+        DjangoWrittenOption::Given(default) if is_inline_code(default) => {
+            facts.push(format!("`default={default}`"));
+        }
+        DjangoWrittenOption::Given(_) => facts.push("a default".to_string()),
+        DjangoWrittenOption::Unknown => {}
+    }
+    match &options.choices {
+        DjangoWrittenOption::Given(choices) if is_inline_code(choices) => {
+            facts.push(format!("`choices={choices}`"));
+        }
+        DjangoWrittenOption::Given(_) => facts.push("choices".to_string()),
+        DjangoWrittenOption::Absent | DjangoWrittenOption::Unknown => {}
+    }
+    if let Some(help_text) = options.help_text {
+        facts.push(format!("help text: {help_text}"));
+    }
+    (!facts.is_empty()).then(|| HoverContent::Docstring(Docstring::new(facts.join(" · "))))
+}
+
+/// whether `text` reads as itself in a markdown code span
+fn is_inline_code(text: &str) -> bool {
+    !text.contains(['\n', '`'])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -977,6 +1051,241 @@ def q():
           |                                           | Cursor offset
           |                                           source
         "#);
+    }
+
+    /// a project whose models, settings and a module reading them `sources` gives, over
+    /// django's fields, settings object and default settings
+    fn django_options_test(sources: &[(&str, &str)]) -> CursorTest {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .with_django_settings()
+            .site_packages("django/__init__.pyi", "")
+            .site_packages("django/db/__init__.pyi", "from django.db import models as models")
+            .site_packages(
+                "django/db/models/__init__.pyi",
+                "from django.db.models.base import Model as Model\n\
+                 from django.db.models.fields import CharField as CharField\n\
+                 from django.db.models.fields.related import CASCADE as CASCADE, ForeignKey as ForeignKey",
+            )
+            .site_packages("django/db/models/base.pyi", "class Model: ...")
+            .site_packages(
+                "django/db/models/fields/__init__.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+                 \n\
+                 _ST = TypeVar(\"_ST\")\n\
+                 _GT = TypeVar(\"_GT\")\n\
+                 \n\
+                 class Field(Generic[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: Any\n\
+                 \x20   _pyi_private_get_type: Any\n\
+                 \x20   def __init__(self, verbose_name: str | None = None, name: str | None = None, \
+                 primary_key: bool = False, max_length: int | None = None, unique: bool = False, \
+                 blank: bool = False, null: bool = False, db_index: bool = False, rel: Any = None, \
+                 default: Any = ..., choices: Any = None, help_text: str = '', \
+                 db_column: str | None = None) -> None: ...\n\
+                 \x20   def __get__(self, instance: Any, owner: Any = None) -> _GT: ...\n\
+                 \n\
+                 class CharField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: str\n\
+                 \x20   _pyi_private_get_type: str",
+            )
+            .site_packages(
+                "django/db/models/fields/related.pyi",
+                "from typing import Any, TypeVar\n\
+                 from django.db.models.fields import Field\n\
+                 \n\
+                 _ST = TypeVar(\"_ST\")\n\
+                 _GT = TypeVar(\"_GT\")\n\
+                 \n\
+                 CASCADE: Any\n\
+                 \n\
+                 class ForeignKey(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: Any\n\
+                 \x20   _pyi_private_get_type: Any\n\
+                 \x20   def __init__(self, to: Any, on_delete: Any, related_name: str | None = None, \
+                 **kwargs: Any) -> None: ...",
+            )
+            .site_packages(
+                "django/conf/__init__.pyi",
+                "from typing import Any\n\
+                 \n\
+                 class LazySettings:\n\
+                 \x20   def __getattr__(self, name: str) -> Any: ...\n\
+                 \n\
+                 settings: LazySettings",
+            )
+            .site_packages(
+                "django/conf/global_settings.py",
+                "TIME_ZONE = 'America/Chicago'\nUSE_TZ = True\n",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+            )
+            .source("project/__init__.py", "")
+            .source("shop/__init__.py", "");
+        for (path, source) in sources {
+            builder.source(*path, *source);
+        }
+        builder.build()
+    }
+
+    /// a field's declaration shows what django makes of it, as the call says
+    #[test]
+    fn hover_django_field_declaration_shows_what_django_makes_of_it() {
+        let test = django_options_test(&[
+            ("project/settings.py", "INSTALLED_APPS = ['shop']\n"),
+            (
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Tag(models.Model):
+    na<CURSOR>me = models.CharField(max_length=10, null=True, default="x", help_text="the tag's name", db_column="label")
+"#,
+            ),
+        ]);
+
+        assert_snapshot!(test.hover(), @r#"
+        attribute shop.models.Tag.name
+        ---------------------------------------------
+        CharField[str | None, str | None]
+        ---------------------------------------------
+        column `label` · `null=True` · `default="x"` · help text: the tag's name
+
+        ---------------------------------------------
+        attribute `shop.models.Tag.name`
+        ---
+        ```python
+        CharField[str | None, str | None]
+        ```
+        ---
+        column `label` · `null=True` · `default="x"` · help text: the tag's name
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/shop/models.py:5:5
+          |
+        5 |     name = models.CharField(max_length=10, null=True, default="x", help_text="the tag's name", db_column="label")
+          |     ^^-^
+          |     | |
+          |     | Cursor offset
+          |     source
+        "#);
+    }
+
+    /// a read of a field shows the same, a relation's column its attname
+    #[test]
+    fn hover_django_field_read_shows_what_django_makes_of_it() {
+        let test = django_options_test(&[
+            ("project/settings.py", "INSTALLED_APPS = ['shop']\n"),
+            (
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Tag(models.Model):
+    parent = models.ForeignKey("self", on_delete=models.CASCADE)
+
+def read(tag: Tag):
+    return tag.par<CURSOR>ent
+"#,
+            ),
+        ]);
+
+        assert_snapshot!(test.hover(), @"
+        attribute shop.models.Tag.parent
+        ---------------------------------------------
+        Tag
+        ---------------------------------------------
+        column `parent_id` · `null=False` · no default
+
+        ---------------------------------------------
+        attribute `shop.models.Tag.parent`
+        ---
+        ```python
+        Tag
+        ```
+        ---
+        column `parent_id` · `null=False` · no default
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/shop/models.py:8:16
+          |
+        8 |     return tag.parent
+          |                ^^^-^^
+          |                |  |
+          |                |  Cursor offset
+          |                source
+        ");
+    }
+
+    /// a setting the settings module sets shows django's default for it
+    #[test]
+    fn hover_django_setting_in_the_settings_module() {
+        let test = django_options_test(&[(
+            "project/settings.py",
+            "INSTALLED_APPS = ['shop']\nTIME_<CURSOR>ZONE = 'UTC'\n",
+        )]);
+
+        assert_snapshot!(test.hover(), @r#"
+        variable project.settings.TIME_ZONE
+        ---------------------------------------------
+        Literal["UTC"]
+        ---------------------------------------------
+        django's default: `'America/Chicago'` · the project's settings set it
+
+        ---------------------------------------------
+        variable `project.settings.TIME_ZONE`
+        ---
+        ```python
+        Literal["UTC"]
+        ```
+        ---
+        django's default: `'America/Chicago'` · the project's settings set it
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/project/settings.py:2:1
+          |
+        2 | TIME_ZONE = 'UTC'
+          | ^^^^^-^^^
+          | |    |
+          | |    Cursor offset
+          | source
+        "#);
+    }
+
+    /// `settings.NAME` shows django's default, and that the project leaves it alone
+    #[test]
+    fn hover_django_setting_read_off_the_settings() {
+        let test = django_options_test(&[
+            ("project/settings.py", "INSTALLED_APPS = ['shop']\n"),
+            (
+                "shop/uses.py",
+                "from django.conf import settings\n\ndef tz():\n    return settings.USE<CURSOR>_TZ\n",
+            ),
+        ]);
+
+        assert_snapshot!(test.hover(), @"
+        Any
+        ---------------------------------------------
+        django's default: `True` · the project's settings leave it at django's default
+
+        ---------------------------------------------
+        ```python
+        Any
+        ```
+        ---
+        django's default: `True` · the project's settings leave it at django's default
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/shop/uses.py:4:21
+          |
+        4 |     return settings.USE_TZ
+          |                     ^^^-^^
+          |                     |  |
+          |                     |  Cursor offset
+          |                     source
+        ");
     }
 
     #[test]

@@ -42,7 +42,7 @@ use settings::{SettingRead, Value, module_settings};
 /// the setting that lists the installed apps
 const INSTALLED_APPS: &str = "INSTALLED_APPS";
 /// the module holding django's default for every setting
-const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
+pub(crate) const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
 
 /// the classes django gives a role to, by their qualified names
 pub(crate) const MODEL: &str = "django.db.models.base.Model";

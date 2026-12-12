@@ -846,6 +846,136 @@ fn field_facts_in<'db>(
     facts
 }
 
+/// what django makes of a field of a model, as far as the call making it says for certain
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldOptions {
+    /// the column of the model's table the field is stored in: its `db_column`, or else its
+    /// attname. `None` for a field stored in no column of the table, and where it can't be told
+    pub column: Option<Box<str>>,
+    /// whether the column may hold `NULL`
+    pub null: Option<bool>,
+    pub default: WrittenOption,
+    pub choices: WrittenOption,
+    /// a string literal given as `help_text`
+    pub help_text: Option<Box<str>>,
+}
+
+/// an option of a field as its call writes it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrittenOption {
+    /// the call doesn't give it
+    Absent,
+    /// the text of the argument giving it
+    Given(Box<str>),
+    /// whether, or what, the call gives can't be told
+    Unknown,
+}
+
+/// [`FieldOptions`] of the field `definition` assigns in the body of a model, `None` where it
+/// isn't one, or its class isn't one of django's own, whose constructor a class of the project's
+/// may read in a way of its own
+pub fn field_options<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<FieldOptions> {
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let (target, value) = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => {
+            (assignment.target(&module), assignment.value(&module))
+        }
+        DefinitionKind::AnnotatedAssignment(assignment) => {
+            (assignment.target(&module), assignment.value(&module)?)
+        }
+        _ => return None,
+    };
+    let ast::Expr::Name(target) = target else {
+        return None;
+    };
+    let call = value.as_call_expr()?;
+    let index = semantic_index(db, definition.program_file(db));
+    let owner = index.scope(definition.file_scope(db)).node().as_class()?;
+    let owner = original_class_type(db, index.expect_single_definition(db, owner))?.as_static()?;
+    if !is_model(db, owner) {
+        return None;
+    }
+    let reading = ArgumentReading::Ordinary;
+    let env = &reading.environment(db, definition);
+    let class = reading
+        .expression_type(db, definition, &call.func)
+        .as_class_literal()?
+        .as_static()?;
+    if !is_django_module(db, class.file(db)) || !has_base(db, class, KnownClass::DjangoField) {
+        return None;
+    }
+    let arguments = FieldConstructorArguments::bind(db, definition, call, reading);
+    let source = ruff_db::source::source_text(db, definition.file(db));
+    let written = |name: &str| match arguments.get(name) {
+        BoundArgument::Absent => WrittenOption::Absent,
+        BoundArgument::Given(argument) => {
+            WrittenOption::Given(source[argument.range()].to_string().into_boxed_str())
+        }
+        BoundArgument::Set(_) | BoundArgument::Unreadable => WrittenOption::Unknown,
+    };
+    // a string literal given, `Some(None)` where `None` is given or nothing is
+    let string = |name: &str| match arguments.get(name) {
+        BoundArgument::Absent => Some(None),
+        bound => {
+            let value = bound.value_type(db, definition, reading)?;
+            if value.is_none(db) {
+                Some(None)
+            } else {
+                Some(Some(Box::<str>::from(value.as_string_literal()?.value(db))))
+            }
+        }
+    };
+    let many_to_many = has_base(db, class, KnownClass::DjangoManyToManyField);
+    let foreign_key = has_base(db, class, KnownClass::DjangoForeignKey);
+    // a relation of many rows, and a `ForeignObject` that isn't a `ForeignKey`, store nothing in
+    // a column of the model's table
+    let stored = !many_to_many
+        && (foreign_key
+            || !has_base_named(
+                db,
+                class,
+                "django.db.models.fields.related",
+                "ForeignObject",
+            ));
+    // `get_attname`: the field's name, which a `name=` that isn't empty gives, and a
+    // `ForeignKey`'s with `_id` after it
+    let attname = || {
+        let name = match string("name")? {
+            Some(name) if !name.is_empty() => name,
+            _ => target.id.as_str().into(),
+        };
+        Some(if foreign_key {
+            format!("{name}_id").into_boxed_str()
+        } else {
+            name
+        })
+    };
+    let column = if stored {
+        string("db_column").and_then(|column| column.or_else(attname))
+    } else {
+        None
+    };
+    let null =
+        match arguments.get("null") {
+            _ if many_to_many => None,
+            BoundArgument::Absent => Some(false),
+            bound => bound.value_type(db, definition, reading).and_then(|null| {
+                match null.bool(db, env) {
+                    Truthiness::AlwaysTrue => Some(true),
+                    Truthiness::AlwaysFalse => Some(false),
+                    Truthiness::Ambiguous | Truthiness::Uninhabited => None,
+                }
+            }),
+        };
+    Some(FieldOptions {
+        column,
+        null,
+        default: written("default"),
+        choices: written("choices"),
+        help_text: string("help_text").flatten(),
+    })
+}
+
 /// an `on_delete` rule django's system checks refuse for the relation field
 /// it is given to, against the field's own options
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
