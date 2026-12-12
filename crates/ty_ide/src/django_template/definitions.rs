@@ -145,10 +145,10 @@ impl Takes {
 
 /// everything one library registers
 ///
-/// a name is `None` where what it is registered as can't be told: a tag registered
-/// more than once, a name registered only under a condition, or a filter wrapped by
-/// a decorator that isn't django's own. a filter registered more than once is what
-/// the last registration of it registers
+/// a name is `None` where what it is registered as can't be told: a name registered
+/// only under a condition, or a filter wrapped by a decorator that isn't django's
+/// own. a name registered more than once is what the last registration of it
+/// registers
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct Definitions {
     /// the dotted name of the library's module
@@ -342,11 +342,8 @@ pub(super) fn definitions(db: &dyn Db, file: File) -> Option<Definitions> {
 
     Some(Definitions {
         module: reading.module.clone(),
-        tags: settled(
-            tags.into_iter()
-                .map(|registered| (registered.name.clone(), registered.tag.clone())),
-        ),
-        filters: last_registered(&filters),
+        tags: last_registered(&tags, |registered| registered.tag.clone()),
+        filters: last_registered(&filters, |registered| registered.takes),
     })
 }
 
@@ -382,13 +379,16 @@ pub(super) fn templatetag_words(db: &dyn Db, defaulttags: File) -> Option<Box<[C
         .collect()
 }
 
-/// one entry per filter name: what the last registration of it takes, as `Library.filters` is a
-/// dict each registration sets the name in, known only where every registration of the name is
-/// certain, so that the last one written is the last one made
-fn last_registered(filters: &[&Registered]) -> Box<[(CompactString, Option<Takes>)]> {
-    let mut settled: Vec<(CompactString, Option<Takes>)> = Vec::new();
+/// one entry per name: what the last registration of it registers, as `Library.tags` and
+/// `Library.filters` are dicts each registration sets the name in, known only where every
+/// registration of the name is certain, so that the last one written is the last one made
+fn last_registered<T>(
+    registrations: &[&Registered],
+    form: impl Fn(&Registered) -> Option<T>,
+) -> Box<[(CompactString, Option<T>)]> {
+    let mut settled: Vec<(CompactString, Option<T>)> = Vec::new();
     let mut uncertain: Vec<&str> = Vec::new();
-    for registered in filters {
+    for registered in registrations {
         if !registered.certain {
             uncertain.push(&registered.name);
         }
@@ -396,27 +396,13 @@ fn last_registered(filters: &[&Registered]) -> Box<[(CompactString, Option<Takes
             .iter_mut()
             .find(|(existing, _)| *existing == registered.name)
         {
-            Some((_, takes)) => *takes = registered.takes,
-            None => settled.push((registered.name.clone(), registered.takes)),
+            Some((_, existing)) => *existing = form(registered),
+            None => settled.push((registered.name.clone(), form(registered))),
         }
     }
-    for (name, takes) in &mut settled {
+    for (name, form) in &mut settled {
         if uncertain.contains(&name.as_str()) {
-            *takes = None;
-        }
-    }
-    settled.into_boxed_slice()
-}
-
-/// one entry per name, known only where the name is registered once and always
-fn settled<T>(
-    found: impl IntoIterator<Item = (CompactString, Option<T>)>,
-) -> Box<[(CompactString, Option<T>)]> {
-    let mut settled: Vec<(CompactString, Option<T>)> = Vec::new();
-    for (name, form) in found {
-        match settled.iter_mut().find(|(existing, _)| *existing == name) {
-            Some((_, existing)) => *existing = None,
-            None => settled.push((name, form)),
+            *form = None;
         }
     }
     settled.into_boxed_slice()

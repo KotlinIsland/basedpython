@@ -3218,6 +3218,32 @@ mod tests {
                     register.filter('maybe', shout)
                     DEBUG = True
                     DEBUG and register.filter('maybe', pair)
+
+                    @register.simple_tag(name='swap')
+                    def swap_first(a): ...
+
+                    @register.inclusion_tag('shop/card.html', name='swap')
+                    def swap_last(): ...
+
+                    def compile_any(parser, token): ...
+
+                    register.tag('recompiled', compile_any)
+
+                    @register.simple_tag(name='recompiled')
+                    def recompiled_last(): ...
+
+                    @register.simple_block_tag(name='unboxed')
+                    def unboxed_first(content): ...
+
+                    @register.simple_tag(name='unboxed')
+                    def unboxed_last(): ...
+
+                    @register.simple_tag(name='later_tag')
+                    def later_tag_first(): ...
+
+                    def register_tag_later():
+                        @register.simple_tag(name='later_tag')
+                        def later_tag_last(a): ...
                     ",
                 ),
                 (
@@ -4160,6 +4186,31 @@ mod tests {
         assert_eq!(
             compiled("{% load replaced %}{{ x|later }}{{ x|later:1 }}{{ x|maybe }}{{ x|maybe:1 }}")
                 .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_tag_registered_twice_reads_the_template_as_the_last_registration_does() {
+        assert_eq!(
+            compiled(
+                "{% load replaced %}{% swap %}{% swap 1 %}{% swap as v %}\
+                 {% recompiled %}{% recompiled 1 %}{% unboxed %}{% unboxed %}x{% endunboxed %}"
+            )
+            .diagnostics(),
+            [
+                "invalid-template-tag-arguments Error: `swap` is given too many positional \
+                 arguments [1]",
+                "invalid-template-tag-arguments Error: `swap` is given too many positional \
+                 arguments [as]",
+                "invalid-template-tag-arguments Error: `recompiled` is given too many positional \
+                 arguments [1]",
+                "unmatched-template-close Error: `endunboxed` closes nothing [{% endunboxed %}]",
+            ]
+        );
+        // a registration a function makes may be the last one made
+        assert_eq!(
+            compiled("{% load replaced %}{% later_tag %}{% later_tag 1 %}").diagnostics(),
             Vec::<String>::new()
         );
     }
