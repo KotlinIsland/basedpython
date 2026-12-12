@@ -5303,6 +5303,104 @@ error[invalid-field-lookup]: `fields` can't name the many-to-many field `tags` o
   |                        ^^^^^^
 ```
 
+## A many-to-many field with a through model in a `ModelAdmin`'s `fieldsets`
+
+django's admin checks read the `fields` of each of an admin's `fieldsets` as they read `fields`, and
+refuse a many-to-many field given a through model of its own there too (`admin.E013`). They read
+them whether `fields` is set or not, and pass over a pair they refuse on its own, as one giving a
+name a pair before it gives (`admin.E012`).
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    name = models.CharField(max_length=10)
+
+class Item(models.Model):
+    price = models.IntegerField()
+    tags = models.ManyToManyField(Tag, through="Tagging", related_name="+")
+    plain = models.ManyToManyField(Tag, related_name="+")
+
+class Tagging(models.Model):
+    item = models.ForeignKey(Item, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Note(models.Model):
+    text = models.CharField(max_length=10)
+    tags = models.ManyToManyField(Tag, through="Noting", related_name="+")
+
+class Noting(models.Model):
+    note = models.ForeignKey(Note, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Entry(models.Model):
+    text = models.CharField(max_length=10)
+    tags = models.ManyToManyField(Tag, through="Filing", related_name="+")
+
+class Filing(models.Model):
+    entry = models.ForeignKey(Entry, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Entry, Item, Note
+
+@admin.register(Item)
+class ItemAdmin(admin.ModelAdmin[Item]):
+    fieldsets = [
+        (None, {"fields": ["price"]}),
+        # snapshot: invalid-field-lookup
+        ("Tags", {"fields": [("plain", "tags")]}),
+    ]
+
+@admin.register(Note)
+class NoteAdmin(admin.ModelAdmin[Note]):
+    fieldsets = [(None, {"fields": ["text", "tags"]})]  # ok
+    readonly_fields = ["tags"]
+
+@admin.register(Entry)
+class EntryAdmin(admin.ModelAdmin[Entry]):
+    fieldsets = [(None, {"fields": ["text"]}), (None, {"fields": ["text", "tags"]})]  # ok
+```
+
+```snapshot
+error[invalid-field-lookup]: `fieldsets` can't name the many-to-many field `tags` of model `Item`, which has a through model of its own
+  --> src/main/admin.py:10:40
+   |
+10 |         ("Tags", {"fields": [("plain", "tags")]}),
+   |                                        ^^^^^^
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own

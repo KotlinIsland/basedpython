@@ -170,7 +170,7 @@ impl AdminOption {
             Self::RadioFields => "radio buttons on the change form",
             Self::PrepopulatedFields => "prepopulated on the change form",
             Self::ListDisplayLinks => "a link to the change form on the change list",
-            Self::Fields => "a field of the change form",
+            Self::Fields | Self::Fieldsets => "a field of the change form",
         }
     }
 }
@@ -452,13 +452,14 @@ impl<'db> FieldString<'db> {
                     lookup_path(db, env, model, path, value.len() - path.len())
                 };
                 // `list_display` and `readonly_fields` take an attribute of the model's as well, and
-                // `list_display_links` and `fields` an entry of one of them
+                // `list_display_links`, `fields` and `fieldsets` an entry of one of them
                 if matches!(
                     option,
                     AdminOption::ListDisplay
                         | AdminOption::ReadonlyFields
                         | AdminOption::ListDisplayLinks
                         | AdminOption::Fields
+                        | AdminOption::Fieldsets
                 ) && let [(_, segment)] = read.segments.as_mut_slice()
                     && segment.names == SegmentNames::Unknown
                     && has_attribute(db, env, model, path)
@@ -471,6 +472,8 @@ impl<'db> FieldString<'db> {
                         .then(|| admin_fields_through_failure(db, env, admin, model, value))
                         .flatten()
                         .or_else(|| admin_form_field_failure(db, env, admin, model, value))
+                } else if option == AdminOption::Fieldsets {
+                    admin_field_spec_failure(db, env, admin, model, value)
                 } else {
                     option
                         .miss(db, env, admin, model, value)
@@ -930,9 +933,8 @@ fn fields_checked_entrywise(value: &ast::Expr) -> bool {
 }
 
 /// why `ModelAdminChecks._check_field_spec_item` refuses `name`, an entry of the `fields` of
-/// `admin` it reads (see [`fields_checked_entrywise`]): a many-to-many field of `model` with a
-/// through model of the project's own (`admin.E013`). it reads `fields` only where `fieldsets` is
-/// unset, and leaves out an entry of `readonly_fields`
+/// `admin` it reads (see [`fields_checked_entrywise`]), as [`admin_field_spec_failure`] says. it
+/// reads `fields` only where `fieldsets` is unset
 fn admin_fields_through_failure<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -943,6 +945,20 @@ fn admin_fields_through_failure<'db>(
     if !configured_none(db, env, admin, "fieldsets", "django.") {
         return None;
     }
+    admin_field_spec_failure(db, env, admin, model, name)
+}
+
+/// why `ModelAdminChecks._check_field_spec_item` refuses `name`, an entry it reads of the
+/// `fields` of `admin` or of one of its `fieldsets`: a many-to-many field of `model` with a
+/// through model of the project's own (`admin.E013`). it leaves out an entry of
+/// `readonly_fields`
+fn admin_field_spec_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    admin: StaticClassLiteral<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<FieldFailure> {
     match class_strings(db, admin, Name::new_static("readonly_fields")) {
         ClassStrings::Strings(entries) if !entries.iter().any(|entry| **entry == *name) => {}
         // `BaseModelAdmin.readonly_fields` is `()`

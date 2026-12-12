@@ -12231,6 +12231,95 @@ fn list_or_tuple_elements(value: &ast::Expr) -> Option<&[ast::Expr]> {
     }
 }
 
+/// the names `ModelAdminChecks._check_fieldsets` reads on their own in `value`, an admin's
+/// `fieldsets`, as `_check_field_spec` reads the `fields` of each: a name or a tuple of names in a
+/// pair of a title and a dictionary display holding `fields`, given none twice there nor in a
+/// pair before it. a pair it refuses on its own (`admin.E008` to `admin.E012`) is passed over.
+/// `None` where a pair or its `fields` can't be read, as an entry `_check_field_spec` can't read
+/// fails every check, and a name before it may be given again
+fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiteral>> {
+    // a value django certainly finds is not a list, a tuple or a dictionary
+    let is_other_literal = |value: &ast::Expr| {
+        matches!(
+            value,
+            ast::Expr::StringLiteral(_)
+                | ast::Expr::BytesLiteral(_)
+                | ast::Expr::NumberLiteral(_)
+                | ast::Expr::BooleanLiteral(_)
+                | ast::Expr::NoneLiteral(_)
+                | ast::Expr::Set(_)
+        )
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    let mut checked = Vec::new();
+    for fieldset in list_or_tuple_elements(value)? {
+        let pair = match fieldset {
+            ast::Expr::List(_) | ast::Expr::Tuple(_) => list_or_tuple_elements(fieldset)?,
+            ast::Expr::Dict(_) => continue,
+            fieldset if is_other_literal(fieldset) => continue,
+            _ => return None,
+        };
+        if pair.iter().any(ast::Expr::is_starred_expr) {
+            return None;
+        }
+        let [_, options] = pair else {
+            continue;
+        };
+        let options = match options {
+            ast::Expr::Dict(dict) => dict,
+            ast::Expr::List(_) | ast::Expr::Tuple(_) => continue,
+            options if is_other_literal(options) => continue,
+            _ => return None,
+        };
+        // a key that isn't a literal may be `"fields"`
+        if !options
+            .items
+            .iter()
+            .all(|item| item.key.as_ref().is_some_and(ast::Expr::is_literal_expr))
+        {
+            return None;
+        }
+        let Some(fields) = options.items.iter().rev().find_map(|item| {
+            item.key
+                .as_ref()?
+                .as_string_literal_expr()
+                .filter(|key| key.value.to_str() == "fields")
+                .map(|_| &item.value)
+        }) else {
+            continue;
+        };
+        let entries = match fields {
+            ast::Expr::List(_) | ast::Expr::Tuple(_) => list_or_tuple_elements(fields)?,
+            ast::Expr::Dict(_) => continue,
+            fields if is_other_literal(fields) => continue,
+            _ => return None,
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            match entry {
+                ast::Expr::StringLiteral(name) => names.push(name),
+                ast::Expr::Tuple(group) => {
+                    for name in &group.elts {
+                        names.push(name.as_string_literal_expr()?);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        seen.extend(names.iter().map(|name| name.value.to_str()));
+        let given_twice = names.iter().any(|name| {
+            seen.iter()
+                .filter(|seen| **seen == name.value.to_str())
+                .nth(1)
+                .is_some()
+        });
+        if !given_twice {
+            checked.extend(names);
+        }
+    }
+    Some(checked)
+}
+
 /// the string literals among `elements`
 fn literal_strings(elements: &[ast::Expr]) -> impl Iterator<Item = &ast::ExprStringLiteral> {
     elements
@@ -12313,6 +12402,7 @@ pub(in crate::types) enum AdminOption {
     PrepopulatedFields,
     ListDisplayLinks,
     Fields,
+    Fieldsets,
 }
 
 impl AdminOption {
@@ -12334,6 +12424,7 @@ impl AdminOption {
             "prepopulated_fields" => Self::PrepopulatedFields,
             "list_display_links" => Self::ListDisplayLinks,
             "fields" => Self::Fields,
+            "fieldsets" => Self::Fieldsets,
             _ => return None,
         })
     }
@@ -12381,6 +12472,7 @@ impl AdminOption {
                     element => literal_strings(std::slice::from_ref(element)).collect::<Vec<_>>(),
                 })
                 .collect(),
+            Self::Fieldsets => fieldsets_checked_entries(value).unwrap_or_default(),
             _ => list_or_tuple_elements(value)
                 .map(|elements| literal_strings(elements).collect())
                 .unwrap_or_default(),
@@ -12495,7 +12587,7 @@ impl AdminOption {
             // through model of its own (`admin.E013`), and the change form's `get_form` hands them
             // to `modelform_factory`, which raises a `FieldError` for a name naming no field of
             // the form
-            Self::Fields => None,
+            Self::Fields | Self::Fieldsets => None,
             // `admin.E121`, `E002`, `E037`, `E019`, `E022`, `E027` and `E030`
             Self::ListEditable
             | Self::RawIdFields
