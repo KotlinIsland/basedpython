@@ -150,11 +150,16 @@ fn report_lazy_import_policy(
     policy: LazyImportPolicy,
 ) {
     let mut diagnostic = checker.report_diagnostic(LazyImportMismatch { policy, name }, range);
-    let names = match stmt {
-        Stmt::Import(import) => &import.names,
-        Stmt::ImportFrom(import) => &import.names,
+    let (names, is_eager) = match stmt {
+        Stmt::Import(import) => (&import.names, import.is_eager),
+        Stmt::ImportFrom(import) => (&import.names, import.is_eager),
         _ => return,
     };
+    // basedpython: an `eager` import is written for what running it does, so it is not made
+    // lazy in its place
+    if is_eager && matches!(policy, LazyImportPolicy::RequireLazy) {
+        return;
+    }
     // Changing the entire statement could violate another imported name's policy.
     if names.len() != 1 || checker.semantic().lazy_modules.is_some() {
         return;

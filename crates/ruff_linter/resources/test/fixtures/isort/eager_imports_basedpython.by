@@ -1,0 +1,21 @@
+from b import z
+eager import os
+import json
+
+# an `eager` statement never merges with a plain one for the same module: the
+# merged import would defer the names it runs for, or run the ones it defers
+eager from math import pi
+from math import e
+
+eager from math import (
+    floor,
+    ceil,
+)
+
+eager from x export y
+
+# `eager` imports sort as the imports without it do, and `# isort: split` keeps
+# the one that has to run first above the other
+eager from PySide6.QtCore import QObject
+# isort: split
+eager from __feature__ import snake_case, true_property

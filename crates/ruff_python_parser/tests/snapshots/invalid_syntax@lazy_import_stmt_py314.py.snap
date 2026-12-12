@@ -28,6 +28,7 @@ Module(
                         },
                     ],
                     is_lazy: true,
+                    is_eager: false,
                 },
             ),
             ImportFrom(
@@ -56,6 +57,7 @@ Module(
                     ],
                     level: 0,
                     is_lazy: true,
+                    is_eager: false,
                     is_export: false,
                 },
             ),

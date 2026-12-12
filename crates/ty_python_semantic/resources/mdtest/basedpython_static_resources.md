@@ -284,6 +284,21 @@ import os, "data/config.json" as config
 lazy import "data/config.json" as config
 ```
 
+## A resource is never deferred
+
+`data/config.json`:
+
+```json
+{ "a": 1 }
+```
+
+`main.by`:
+
+```by
+# error: [invalid-syntax] "A static resource is read while the program is built, so it cannot be `eager`"
+eager import "data/config.json" as config
+```
+
 ## A resource has to say what it binds
 
 A path is not a name, so there is nothing for the import to fall back on.

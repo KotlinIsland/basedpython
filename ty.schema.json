@@ -656,6 +656,17 @@
               "type": "null"
             }
           ]
+        },
+        "lazy-imports": {
+          "description": "Whether an import is deferred until a name it binds is first used.\n\nBy default every module-level `import` and `from ... import` of a `.by` file is\nlowered lazily: with the PEP 810 `lazy` keyword on python 3.15 and later, and through\nbasedpython's runtime before that.\n\nWith `false`, an import runs where it is written, as python runs one. An import\nwritten `lazy` is still deferred, and one written `eager` runs where it is written\neither way.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false

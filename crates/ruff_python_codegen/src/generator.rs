@@ -830,12 +830,18 @@ impl<'a> Generator<'a> {
             Stmt::Import(ast::StmtImport {
                 names,
                 is_lazy,
+                is_eager,
                 range: _,
                 node_index: _,
             }) => {
                 statement!({
                     if *is_lazy {
                         self.p("lazy ");
+                    }
+                    // an eager import only has a spelling in basedpython; the python
+                    // rendering is its meaning, an import that runs where it is written
+                    if *is_eager && self.mode == Mode::BasedPython {
+                        self.p("eager ");
                     }
                     self.p("import ");
                     let mut first = true;
@@ -850,6 +856,7 @@ impl<'a> Generator<'a> {
                 names,
                 level,
                 is_lazy,
+                is_eager,
                 is_export,
                 range: _,
                 node_index: _,
@@ -860,6 +867,9 @@ impl<'a> Generator<'a> {
                 statement!({
                     if *is_lazy {
                         self.p("lazy ");
+                    }
+                    if *is_eager && self.mode == Mode::BasedPython {
+                        self.p("eager ");
                     }
                     self.p("from ");
                     if *level > 0 {

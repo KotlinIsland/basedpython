@@ -25,6 +25,9 @@ pub(crate) fn format_import(
     if alias.is_lazy {
         output.push_str("lazy ");
     }
+    if alias.is_eager {
+        output.push_str("eager ");
+    }
     if let Some(asname) = alias.asname {
         output.push_str("import ");
         output.push_str(alias.name);
@@ -131,6 +134,10 @@ fn format_single_line(
         output.push_str("lazy ");
         line_width = line_width.add_width(5);
     }
+    if import_from.is_eager {
+        output.push_str("eager ");
+        line_width = line_width.add_width(6);
+    }
     output.push_str("from ");
     output.push_str(&module_name);
     // `" export "` and `" import "` are both 8 columns wide
@@ -219,6 +226,9 @@ fn format_multi_line(
 
     if import_from.is_lazy {
         output.push_str("lazy ");
+    }
+    if import_from.is_eager {
+        output.push_str("eager ");
     }
     output.push_str("from ");
     output.push_str(&import_from.module_name());

@@ -1,0 +1,4 @@
+# the rewritten import keeps the `eager` written on the one it replaces
+eager from typing import Sequence
+
+Sequence

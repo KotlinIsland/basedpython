@@ -476,6 +476,7 @@ impl<'a> Importer<'a> {
                 names,
                 level,
                 is_lazy: _,
+                is_eager: _,
                 is_export,
                 range: _,
                 node_index: _,

@@ -747,6 +747,8 @@ impl<'a> ImportReplacer<'a> {
             .join(", ");
         let prefix = if self.import_from_stmt.is_lazy {
             "lazy "
+        } else if self.import_from_stmt.is_eager {
+            "eager "
         } else {
             ""
         };

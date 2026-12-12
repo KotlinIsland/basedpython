@@ -1,0 +1,59 @@
+---
+source: crates/ruff_linter/src/rules/isort/mod.rs
+---
+I001 [*] Import block is un-sorted or un-formatted
+  --> eager_imports_basedpython.by:1:1
+   |
+ 1 | / from b import z
+ 2 | | eager import os
+ 3 | | import json
+ 4 | |
+ 5 | | # an `eager` statement never merges with a plain one for the same module: the
+ 6 | | # merged import would defer the names it runs for, or run the ones it defers
+ 7 | | eager from math import pi
+ 8 | | from math import e
+ 9 | |
+10 | | eager from math import (
+11 | |     floor,
+12 | |     ceil,
+13 | | )
+14 | |
+15 | | eager from x export y
+16 | |
+17 | | # `eager` imports sort as the imports without it do, and `# isort: split` keeps
+18 | | # the one that has to run first above the other
+19 | | eager from PySide6.QtCore import QObject
+   | |________________________________________^
+20 |   # isort: split
+21 |   eager from __feature__ import snake_case, true_property
+   |
+help: Organize imports
+   |
+   - from b import z
+1  + import json
+2  | eager import os
+   - import json
+3  |
+4  | # an `eager` statement never merges with a plain one for the same module: the
+5  | # merged import would defer the names it runs for, or run the ones it defers
+   - eager from math import pi
+   - from math import e
+   -
+6  | eager from math import (
+7  +     ceil,
+8  |     floor,
+   -     ceil,
+9  +     pi,
+10 | )
+11 + from math import e
+12 |
+   - eager from x export y
+13 + from b import z
+14 |
+15 | # `eager` imports sort as the imports without it do, and `# isort: split` keeps
+16 | # the one that has to run first above the other
+17 | eager from PySide6.QtCore import QObject
+18 + eager from x export y
+19 +
+20 | # isort: split
+   |

@@ -2034,6 +2034,40 @@ PEP 586 admits only `None`, `int`, `bool`, `str`, `bytes` and enum members into
 
 ---
 
+### `lazy-imports`
+
+Whether an import is deferred until a name it binds is first used.
+
+By default every module-level `import` and `from ... import` of a `.by` file is
+lowered lazily: with the PEP 810 `lazy` keyword on python 3.15 and later, and through
+basedpython's runtime before that.
+
+With `false`, an import runs where it is written, as python runs one. An import
+written `lazy` is still deferred, and one written `eager` runs where it is written
+either way.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.lowering]
+    lazy-imports = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [lowering]
+    lazy-imports = false
+    ```
+
+---
+
 ## `overrides`
 
 Configuration override that applies to specific files based on glob patterns.

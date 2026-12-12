@@ -489,7 +489,8 @@ fn redefines<'db>(
 }
 
 /// `definition` as an import F401 reports when nothing reads it: not a `__future__`
-/// directive, and not an explicit re-export
+/// directive, not an explicit re-export, and not an `eager` import, which is written for
+/// what running it does rather than for the names it binds
 fn reportable_import<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
@@ -499,10 +500,11 @@ fn reportable_import<'db>(
         DefinitionKind::Import(import) => {
             let statement = import.import(parsed);
             let alias = import.alias(parsed);
-            if alias
-                .asname
-                .as_ref()
-                .is_some_and(|asname| asname.id == alias.name.id)
+            if statement.is_eager
+                || alias
+                    .asname
+                    .as_ref()
+                    .is_some_and(|asname| asname.id == alias.name.id)
             {
                 return None;
             }
@@ -526,6 +528,7 @@ fn reportable_import<'db>(
                 return None;
             }
             if statement.is_export
+                || statement.is_eager
                 || alias
                     .asname
                     .as_ref()

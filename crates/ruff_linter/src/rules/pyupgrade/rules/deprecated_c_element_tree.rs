@@ -66,6 +66,7 @@ pub(crate) fn deprecated_c_element_tree(checker: &Checker, stmt: &Stmt) {
         Stmt::Import(ast::StmtImport {
             names,
             is_lazy,
+            is_eager: _,
             range: _,
             node_index: _,
         }) => {
@@ -81,6 +82,7 @@ pub(crate) fn deprecated_c_element_tree(checker: &Checker, stmt: &Stmt) {
             names,
             level,
             is_lazy,
+            is_eager: _,
             is_export: _,
             range: _,
             node_index: _,

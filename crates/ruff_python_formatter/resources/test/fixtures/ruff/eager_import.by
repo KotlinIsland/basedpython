@@ -1,0 +1,32 @@
+eager import os
+
+eager   import os.path as path
+
+eager import a, b
+
+eager from x import y
+
+eager  from .mod import y
+
+eager from . import a, b
+
+eager from x import (
+    a,
+    b,
+)
+
+eager from x export y
+
+eager \
+    import os
+
+eager import os  # noqa
+
+if True:
+    eager import json
+
+eager = 1
+
+from eager import y
+
+import x as eager

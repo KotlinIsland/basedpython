@@ -16,6 +16,7 @@ Module(
                     range: 0..6,
                     names: [],
                     is_lazy: false,
+                    is_eager: false,
                 },
             ),
         ],

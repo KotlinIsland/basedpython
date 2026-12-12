@@ -10156,6 +10156,9 @@ pub struct StmtImport {
     pub range: ruff_text_size::TextRange,
     pub names: Vec<crate::Alias>,
     pub is_lazy: bool,
+    /// basedpython: the statement was spelled `eager import X`, which runs the
+    /// import where it is written even where imports are otherwise deferred.
+    pub is_eager: bool,
 }
 
 /// See also [ImportFrom](https://docs.python.org/3/library/ast.html#ast.ImportFrom)
@@ -10168,6 +10171,9 @@ pub struct StmtImportFrom {
     pub names: Vec<crate::Alias>,
     pub level: u32,
     pub is_lazy: bool,
+    /// basedpython: the statement was spelled `eager from X import Y`, which runs
+    /// the import where it is written even where imports are otherwise deferred.
+    pub is_eager: bool,
     /// basedpython: the statement was spelled `from X export Y`, which binds
     /// `Y` as an explicit re-export (the Python spelling is `from X import Y as Y`).
     pub is_export: bool,
@@ -11401,6 +11407,7 @@ impl StmtImport {
         let StmtImport {
             names,
             is_lazy: _,
+            is_eager: _,
             range: _,
             node_index: _,
         } = self;
@@ -11421,6 +11428,7 @@ impl StmtImportFrom {
             names,
             level: _,
             is_lazy: _,
+            is_eager: _,
             is_export: _,
             range: _,
             node_index: _,

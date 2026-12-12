@@ -10,3 +10,11 @@ def moved(when: date) -> None: ...
 
 
 def kept(when: date) raises DecimalException: ...
+
+
+# an `eager` import is written for what running it does, so it stays where it is
+# written even where the names it binds are only read in an annotation
+eager from fractions import Fraction
+
+
+def eager_kept(value: Fraction) -> None: ...

@@ -17,11 +17,13 @@ pub struct Config {
     /// that don't make sense for stubs (e.g. rewriting `typing_extensions`
     /// imports to `typing`, since stubs use `typing_extensions` intentionally)
     pub is_stub: bool,
-    /// when true (the default), every `import` / `from import` is lowered
-    /// to a lazy form: PEP 810 `lazy` keyword for `min_version >= 3.15`,
-    /// otherwise a runtime polyfill that wraps `importlib.util.LazyLoader`.
-    /// Tests that compare exact transpile output should set this to `false`
-    /// to keep their expected strings free of the lazy preamble
+    /// when true (the default), an `import` / `from import` written neither `lazy`
+    /// nor `eager` is lowered to a lazy form: PEP 810 `lazy` keyword for
+    /// `min_version >= 3.15`, otherwise a runtime polyfill that wraps
+    /// `importlib.util.LazyLoader`. off, only an import written `lazy` is, as the
+    /// project's `lowering.lazy-imports = false` asks. Tests that compare exact
+    /// transpile output set this to `false` to keep their expected strings free of
+    /// the lazy preamble
     pub lazy_imports: bool,
     /// when true (the default), the polyfill defers a `from` import below 3.15 by
     /// binding nothing where it is written and reading the name through the
@@ -45,6 +47,11 @@ pub struct Config {
     /// the arrow form). Tests that compare verbatim preservation should set
     /// this to `false`
     pub prune_unused_imports_after_reverse: bool,
+    /// when true (the default), an import from `ty_extensions`, which exists only for a
+    /// checker, is replaced by runtime bindings of the names it imports. Tests that compare
+    /// exact transpile output set this to `false` to keep their expected strings free of
+    /// those bindings
+    pub bind_ty_extensions: bool,
     /// which runtime `_soundness_check` insertions are enabled (all on by
     /// default). each field guards one syntactic position where ty's
     /// inference rests on an unverifiable assumption; see [`SoundnessPositions`].
@@ -144,6 +151,7 @@ impl Default for Config {
             defer_from_imports: true,
             inject_future_annotations: false,
             prune_unused_imports_after_reverse: true,
+            bind_ty_extensions: true,
             soundness: SoundnessPositions::defaults(),
             runtime_raises_checks: false,
             unique_loop_bindings: true,
@@ -161,7 +169,7 @@ impl Default for Config {
 
 impl Config {
     /// Config used by the in-tree transform unit tests. Identical to
-    /// [`Config::default`] but with `lazy_imports` and
+    /// [`Config::default`] but with `lazy_imports`, `bind_ty_extensions` and
     /// `prune_unused_imports_after_reverse` disabled so test expected
     /// strings don't need to include the lazy preamble or worry about pruning,
     /// and all soundness checks and class variance off so plain output isn't peppered
@@ -173,6 +181,7 @@ impl Config {
             compatibility: true,
             lazy_imports: false,
             prune_unused_imports_after_reverse: false,
+            bind_ty_extensions: false,
             soundness: SoundnessPositions::none(),
             class_variance: false,
             told_in_module: false,

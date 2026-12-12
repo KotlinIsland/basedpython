@@ -3048,6 +3048,15 @@ impl<'src> Parser<'src> {
                     }
                 }
 
+                // basedpython: `eager import x` and `eager from x import y` run the
+                // import where it is written, where an unmarked import is deferred
+                if token == TokenKind::Identifier
+                    && self.src_text(self.current_token_range()) == "eager"
+                    && matches!(self.peek(), TokenKind::Import | TokenKind::From)
+                {
+                    return self.parse_eager_import_statement();
+                }
+
                 if token == TokenKind::Type {
                     // Type is considered a soft keyword, so we will treat it as an identifier if
                     // it's followed by an unexpected token.
@@ -3364,6 +3373,42 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Parses basedpython's `eager import x` or `eager from x import y`.
+    ///
+    /// # Panics
+    ///
+    /// If the parser isn't positioned at an `eager` identifier followed by `import` or `from`.
+    fn parse_eager_import_statement(&mut self) -> Stmt {
+        let start = self.node_start();
+        self.error_if_not_basedpython("`eager` imports are not valid in `.py` files".to_string());
+        self.bump(TokenKind::Identifier);
+        let stmt = if self.at(TokenKind::Import) {
+            Stmt::Import(ast::StmtImport {
+                is_eager: true,
+                ..self.parse_import_statement(start, false)
+            })
+        } else {
+            Stmt::ImportFrom(ast::StmtImportFrom {
+                is_eager: true,
+                ..self.parse_from_import_statement(start, false)
+            })
+        };
+        // a static resource is read while the program is built, so no import of
+        // one is ever deferred
+        if let Stmt::Import(import) = &stmt
+            && let Some(resource) = import.names.iter().find(|alias| alias.is_resource)
+        {
+            self.add_error(
+                ParseErrorType::OtherError(
+                    "A static resource is read while the program is built, so it cannot be `eager`"
+                        .to_string(),
+                ),
+                resource.range(),
+            );
+        }
+        stmt
+    }
+
     /// Parses an import statement.
     ///
     /// # Panics
@@ -3425,6 +3470,7 @@ impl<'src> Parser<'src> {
         ast::StmtImport {
             names,
             is_lazy,
+            is_eager: false,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
         }
@@ -3610,6 +3656,7 @@ impl<'src> Parser<'src> {
             names,
             level: leading_dots,
             is_lazy,
+            is_eager: false,
             is_export,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,

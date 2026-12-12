@@ -28,6 +28,7 @@ Module(
                         },
                     ],
                     is_lazy: false,
+                    is_eager: false,
                 },
             ),
         ],

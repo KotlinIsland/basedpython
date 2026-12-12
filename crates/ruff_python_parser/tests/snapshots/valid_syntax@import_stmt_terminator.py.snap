@@ -39,6 +39,7 @@ Module(
                         },
                     ],
                     is_lazy: false,
+                    is_eager: false,
                 },
             ),
             Import(
@@ -70,6 +71,7 @@ Module(
                         },
                     ],
                     is_lazy: false,
+                    is_eager: false,
                 },
             ),
             Import(
@@ -101,6 +103,7 @@ Module(
                         },
                     ],
                     is_lazy: false,
+                    is_eager: false,
                 },
             ),
             Expr(

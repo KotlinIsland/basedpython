@@ -128,7 +128,7 @@ fn identify_executable(
 /// The transpile config a build ran under, in the record's own spelling.
 ///
 /// Only the settings a build can vary. The rest of [`Config`] is either fixed
-/// (`lazy_imports`, `inject_future_annotations`) or per-file (`is_python`,
+/// (`inject_future_annotations`) or per-file (`is_python`,
 /// `is_stub`), and a re-stage that re-derived those from the file it was handed
 /// gets the same answers the build did.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -142,6 +142,10 @@ pub struct ConfigRecord {
     unique_loop_bindings: bool,
     /// how a float or complex literal type was spelled, as the option takes it
     float_literals: String,
+    /// whether an import written neither `lazy` nor `eager` was deferred. defaulted, because
+    /// a tree written before a project could turn it off always deferred one
+    #[serde(default = "defers_unmarked_imports")]
+    lazy_imports: bool,
     /// the `build:` stamps the build settled, so a re-stage emits the same ones
     ///
     /// without this a re-staged file would fall back to the block's defaults and
@@ -238,6 +242,7 @@ impl BuildRecord {
                 runtime_raises_checks: config.runtime_raises_checks,
                 unique_loop_bindings: config.unique_loop_bindings,
                 float_literals: spell_float_literals(config.float_literals),
+                lazy_imports: config.lazy_imports,
                 stamps: config.stamps.clone(),
             },
         })
@@ -323,6 +328,7 @@ impl BuildRecord {
             runtime_raises_checks: self.config.runtime_raises_checks,
             unique_loop_bindings: self.config.unique_loop_bindings,
             float_literals: parse_float_literals(&self.config.float_literals)?,
+            lazy_imports: self.config.lazy_imports,
             stamps: self.config.stamps.clone(),
             ..Config::default()
         })
@@ -372,6 +378,11 @@ pub fn parse_soundness(spec: &str) -> anyhow::Result<SoundnessPositions> {
         }
     }
     Ok(positions)
+}
+
+/// what a record written without [`ConfigRecord::lazy_imports`] did with an unmarked import
+fn defers_unmarked_imports() -> bool {
+    true
 }
 
 /// Write a set of positions back as a spec [`parse_soundness`] reads.
@@ -574,6 +585,7 @@ mod tests {
             runtime_raises_checks: true,
             unique_loop_bindings: false,
             float_literals: FloatLiteralLowering::Literal,
+            lazy_imports: false,
             ..Config::default()
         };
 
@@ -592,6 +604,7 @@ mod tests {
         assert!(recovered.runtime_raises_checks);
         assert!(!recovered.unique_loop_bindings);
         assert_eq!(recovered.float_literals, FloatLiteralLowering::Literal);
+        assert!(!recovered.lazy_imports);
         assert_eq!(recovered.min_version, config.min_version);
         Ok(())
     }
@@ -682,6 +695,7 @@ mod tests {
                 runtime_raises_checks: false,
                 unique_loop_bindings: true,
                 float_literals: "nominal".to_owned(),
+                lazy_imports: true,
                 stamps: BTreeMap::new(),
             },
         };

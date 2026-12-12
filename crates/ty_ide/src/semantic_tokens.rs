@@ -577,6 +577,10 @@ const POSTFIX_AWAIT: &[&str] = &["await"];
 /// module and its names.
 const EXPORT_IMPORT: &[&str] = &["export"];
 
+/// The keyword of an import that runs where it is written, ahead of its `import`
+/// or `from`.
+const EAGER_IMPORT: &[&str] = &["eager"];
+
 /// The keywords that introduce an accessor inside a basedpython property
 /// construct. They are consumed by the parser: the members it synthesizes are
 /// ranged onto the accessor bodies, not onto the headers.
@@ -2193,6 +2197,13 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
                 self.in_match_type = prev_in_match_type;
             }
             ast::Stmt::Import(import) => {
+                if import.is_eager {
+                    self.add_consumed_keywords(
+                        import.start(),
+                        import.names.first().map_or(import.end(), Ranged::start),
+                        EAGER_IMPORT,
+                    );
+                }
                 for alias in &import.names {
                     if alias.is_resource {
                         // basedpython: `import "data/config.yaml" as config`. the
@@ -2228,6 +2239,20 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
                 }
             }
             ast::Stmt::ImportFrom(import) => {
+                if import.is_eager {
+                    // the scan ends ahead of the module so one *named* `eager` isn't
+                    // highlighted as the keyword
+                    self.add_consumed_keywords(
+                        import.start(),
+                        import
+                            .module
+                            .as_ref()
+                            .map(Ranged::start)
+                            .or_else(|| import.names.first().map(Ranged::start))
+                            .unwrap_or(import.end()),
+                        EAGER_IMPORT,
+                    );
+                }
                 if let Some(module) = &import.module {
                     // Create separate tokens for each part of a dotted module name
                     self.add_dotted_name_tokens(module, SemanticTokenType::Namespace);
@@ -7811,6 +7836,18 @@ from x import y
         "export" @ 8..14: Keyword
         "export" @ 24..30: Keyword
         "x" @ 38..39: Namespace
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_eager_import_keyword() {
+        let test = SemanticTokenTest::new_by("eager import a\neager from eager import b\n");
+
+        assert_snapshot!(test.to_snapshot(&test.highlight_file()), @r#"
+        "eager" @ 0..5: Keyword
+        "a" @ 13..14: Namespace
+        "eager" @ 15..20: Keyword
+        "eager" @ 26..31: Namespace
         "#);
     }
 

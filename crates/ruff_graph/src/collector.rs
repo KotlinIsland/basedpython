@@ -47,6 +47,7 @@ impl<'ast> SourceOrderVisitor<'ast> for Collector<'_> {
                 module,
                 level,
                 is_lazy: _,
+                is_eager: _,
                 is_export: _,
                 range: _,
                 node_index: _,
@@ -92,6 +93,7 @@ impl<'ast> SourceOrderVisitor<'ast> for Collector<'_> {
             Stmt::Import(ast::StmtImport {
                 names,
                 is_lazy: _,
+                is_eager: _,
                 range: _,
                 node_index: _,
             }) => {

@@ -94,6 +94,9 @@ pub(crate) fn manual_from_import(checker: &Checker, stmt: &Stmt, alias: &Alias, 
         let is_lazy = stmt
             .as_import_stmt()
             .is_some_and(|import_stmt| import_stmt.is_lazy);
+        let is_eager = stmt
+            .as_import_stmt()
+            .is_some_and(|import_stmt| import_stmt.is_eager);
         if !is_lazy && !checker.import_rewrite_preserves_laziness(&alias.name, module) {
             return;
         }
@@ -108,6 +111,7 @@ pub(crate) fn manual_from_import(checker: &Checker, stmt: &Stmt, alias: &Alias, 
             }],
             level: 0,
             is_lazy,
+            is_eager,
             is_export: false,
             range: TextRange::default(),
             node_index: ruff_python_ast::AtomicNodeIndex::NONE,

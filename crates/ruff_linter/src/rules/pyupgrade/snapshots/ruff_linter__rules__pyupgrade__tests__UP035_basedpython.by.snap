@@ -1,0 +1,19 @@
+---
+source: crates/ruff_linter/src/rules/pyupgrade/mod.rs
+---
+UP035 [*] Import from `collections.abc` instead: `Sequence`
+ --> UP035_basedpython.by:2:1
+  |
+1 | # the rewritten import keeps the `eager` written on the one it replaces
+2 | eager from typing import Sequence
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+3 |
+4 | Sequence
+  |
+help: Import from `collections.abc`
+  |
+1 | # the rewritten import keeps the `eager` written on the one it replaces
+  - eager from typing import Sequence
+2 + eager from collections.abc import Sequence
+3 |
+  |

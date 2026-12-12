@@ -3717,6 +3717,100 @@ fn basedpython_from_export() {
 }
 
 #[test]
+fn basedpython_eager_import() {
+    for source in [
+        "eager import os",
+        "eager import os.path as path",
+        "eager import a, b",
+        "eager from x import y",
+        "eager from . import a, b",
+        "eager from .mod import (a, b)",
+        "eager from x export y",
+    ] {
+        let parsed = parse_basedpython_module(source);
+        match parsed.syntax().body.as_slice() {
+            [Stmt::Import(import)] => {
+                assert!(import.is_eager, "`{source}` should set is_eager");
+                assert!(!import.is_lazy, "`{source}` is not lazy");
+                assert_eq!(
+                    import.range.start(),
+                    TextSize::new(0),
+                    "`{source}` starts at `eager`"
+                );
+            }
+            [Stmt::ImportFrom(import)] => {
+                assert!(import.is_eager, "`{source}` should set is_eager");
+                assert!(!import.is_lazy, "`{source}` is not lazy");
+                assert_eq!(
+                    import.range.start(),
+                    TextSize::new(0),
+                    "`{source}` starts at `eager`"
+                );
+            }
+            body => panic!("expected a single import for `{source}`, got {body:?}"),
+        }
+    }
+}
+
+#[test]
+fn basedpython_eager_is_still_a_name() {
+    // `eager` is a keyword only ahead of `import` or `from`
+    for source in [
+        "eager = 1",
+        "eager\nimport os",
+        "import eager",
+        "import x as eager",
+        "from eager import y",
+        "from x import eager",
+    ] {
+        let parsed = parse_basedpython_module(source);
+        assert!(
+            parsed.syntax().body.iter().all(|stmt| match stmt {
+                Stmt::Import(import) => !import.is_eager,
+                Stmt::ImportFrom(import) => !import.is_eager,
+                _ => true,
+            }),
+            "`{source}` has no eager import"
+        );
+    }
+}
+
+#[test]
+fn basedpython_eager_and_lazy_do_not_combine() {
+    for source in ["eager lazy import os", "lazy eager import os"] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert!(
+            !parsed.errors().is_empty(),
+            "expected a parse error for `{source}`"
+        );
+    }
+}
+
+#[test]
+fn basedpython_eager_static_resource_is_an_error() {
+    let parsed = parse_basedpython_module_with_errors("eager import \"config.yaml\" as config\n");
+    assert!(
+        !parsed.errors().is_empty(),
+        "a static resource is never deferred, so `eager` is an error on one"
+    );
+}
+
+#[test]
+fn basedpython_eager_import_rejected_in_py() {
+    for source in ["eager import os", "eager from x import y"] {
+        let parsed = crate::Parser::new(source, ParseOptions::from(Mode::Module))
+            .parse()
+            .try_into_module()
+            .expect("recovers to a module");
+        assert!(
+            parsed.errors().iter().any(ParseError::is_basedpython_only),
+            "expected a BasedPythonOnly error for `{source}`, got {:?}",
+            parsed.errors()
+        );
+    }
+}
+
+#[test]
 fn basedpython_from_export_module_less_relative() {
     // a relative import may omit its module, so `export` at the module position
     // is the keyword — unless `import` or a further `.` follows it

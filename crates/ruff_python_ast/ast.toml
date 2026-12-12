@@ -288,6 +288,8 @@ doc = "See also [Import](https://docs.python.org/3/library/ast.html#ast.Import)"
 fields = [
   { name = "names", type = "Alias*" },
   { name = "is_lazy", type = "bool" },
+  { name = "is_eager", type = "bool", doc = """basedpython: the statement was spelled `eager import X`, which runs the
+import where it is written even where imports are otherwise deferred.""" },
 ]
 
 [Stmt.nodes.StmtImportFrom]
@@ -297,6 +299,8 @@ fields = [
   { name = "names", type = "Alias*" },
   { name = "level", type = "u32" },
   { name = "is_lazy", type = "bool" },
+  { name = "is_eager", type = "bool", doc = """basedpython: the statement was spelled `eager from X import Y`, which runs
+the import where it is written even where imports are otherwise deferred.""" },
   { name = "is_export", type = "bool", doc = """basedpython: the statement was spelled `from X export Y`, which binds
 `Y` as an explicit re-export (the Python spelling is `from X import Y as Y`).""" },
 ]

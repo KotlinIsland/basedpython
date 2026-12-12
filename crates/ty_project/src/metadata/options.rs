@@ -2394,6 +2394,25 @@ pub struct LoweringOptions {
         "#
     )]
     pub compatibility: Option<RangedValue<bool>>,
+
+    /// Whether an import is deferred until a name it binds is first used.
+    ///
+    /// By default every module-level `import` and `from ... import` of a `.by` file is
+    /// lowered lazily: with the PEP 810 `lazy` keyword on python 3.15 and later, and through
+    /// basedpython's runtime before that.
+    ///
+    /// With `false`, an import runs where it is written, as python runs one. An import
+    /// written `lazy` is still deferred, and one written `eager` runs where it is written
+    /// either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = r#"bool"#,
+        example = r#"
+            lazy-imports = false
+        "#
+    )]
+    pub lazy_imports: Option<RangedValue<bool>>,
 }
 
 /// How a float or complex literal type reaches the transpiled python.

@@ -16,6 +16,10 @@ pub(crate) struct ImportFromData<'a> {
     pub(crate) module: Option<&'a str>,
     pub(crate) level: u32,
     pub(crate) is_lazy: bool,
+    /// basedpython: the statement was spelled `eager from x import y`. part of the
+    /// group key so an `eager` statement never merges with a plain one for the same
+    /// module, which would defer the names it runs for or run the ones it defers
+    pub(crate) is_eager: bool,
     /// basedpython: the statement was spelled `from x export y`. part of the
     /// group key so an `export` statement never merges with a plain `import`
     /// one for the same module
@@ -27,6 +31,8 @@ pub(crate) struct AliasData<'a> {
     pub(crate) name: &'a str,
     pub(crate) asname: Option<&'a str>,
     pub(crate) is_lazy: bool,
+    /// basedpython: the alias belongs to an `eager import`
+    pub(crate) is_eager: bool,
 }
 
 #[derive(Debug, Default, Clone)]

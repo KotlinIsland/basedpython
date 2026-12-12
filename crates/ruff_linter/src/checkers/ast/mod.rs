@@ -1199,6 +1199,7 @@ impl<'a> Visitor<'a> for Checker<'a> {
             Stmt::Import(ast::StmtImport {
                 names,
                 is_lazy: _,
+                is_eager: _,
                 range: _,
                 node_index: _,
             }) => {
@@ -1261,6 +1262,7 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 module,
                 level,
                 is_lazy,
+                is_eager: _,
                 is_export,
                 range: _,
                 node_index: _,

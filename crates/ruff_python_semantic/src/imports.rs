@@ -232,6 +232,7 @@ impl<'de> serde::de::Deserialize<'de> for NameImports {
                         names,
                         level,
                         is_lazy: _,
+                        is_eager: _,
                         is_export: _,
                         range: _,
                         node_index: _,
@@ -251,6 +252,7 @@ impl<'de> serde::de::Deserialize<'de> for NameImports {
                     Stmt::Import(ast::StmtImport {
                         names,
                         is_lazy: _,
+                        is_eager: _,
                         range: _,
                         node_index: _,
                     }) => names

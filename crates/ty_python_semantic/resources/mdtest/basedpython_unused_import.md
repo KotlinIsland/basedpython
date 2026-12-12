@@ -37,6 +37,15 @@ def dump(value: OrderedDict[str, int]) -> str:
     return json.dumps(value)
 ```
 
+## an eager import is not reported
+
+an import written `eager` is written for what running it does rather than for the names it binds
+
+```by
+eager import json
+eager from os import path
+```
+
 ## an import used only through an extension
 
 `colours` declares an extension of `Enum`, and `main` reads its member without ever reading the name

@@ -460,8 +460,19 @@ pub fn project_config(db: &ProjectDatabase) -> Config {
         float_literals: float_literal_lowering(
             db.project().metadata(db).to_merged_options().options(),
         ),
+        lazy_imports: lazy_imports(db.project().metadata(db).to_merged_options().options()),
         ..Config::default()
     }
+}
+
+/// whether a project configured with `options` defers an import written neither `lazy` nor
+/// `eager`
+pub fn lazy_imports(options: &Options) -> bool {
+    options
+        .lowering
+        .as_ref()
+        .and_then(|lowering| lowering.lazy_imports.as_deref().copied())
+        .unwrap_or(true)
 }
 
 /// how a project configured with `options` spells a float or complex literal type in the python

@@ -17,6 +17,7 @@ impl FormatNodeRule<StmtImportFrom> for FormatStmtImportFrom {
             names,
             level,
             is_lazy,
+            is_eager,
             is_export,
             range: _,
             node_index: _,
@@ -24,6 +25,9 @@ impl FormatNodeRule<StmtImportFrom> for FormatStmtImportFrom {
 
         if *is_lazy {
             write!(f, [token("lazy"), space()])?;
+        }
+        if *is_eager {
+            write!(f, [token("eager"), space()])?;
         }
 
         write!(

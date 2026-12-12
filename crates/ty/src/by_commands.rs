@@ -152,6 +152,7 @@ impl LoweringArgs {
         config.unique_loop_bindings = !*no_unique_loop_bindings;
         if let Some(project) = project {
             config.float_literals = project.float_literals();
+            config.lazy_imports = by_stage::emit::lazy_imports(&project.options);
         }
         // only what was asked for explicitly. what the build can work out for
         // itself needs the project root, which is settled after this

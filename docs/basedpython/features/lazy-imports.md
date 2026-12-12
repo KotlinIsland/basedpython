@@ -3,7 +3,9 @@
 every `import` and `from import` statement in a `.by` file is automatically
 marked lazy. the transpiler prepends the `lazy` keyword
 ([PEP 810](https://peps.python.org/pep-0810/), Python 3.15+) so the
-runtime defers module loading until first use
+runtime defers module loading until first use. an import written
+[`eager`](#eager-imports) runs where it is written, and a project can
+[turn lazy imports off](#turning-lazy-imports-off)
 
 ```by
 import os
@@ -36,11 +38,64 @@ what actually loads the module
 | `from os import path, getcwd` | `lazy from os import path, getcwd` |
 | `from .pkg import x`          | `lazy from .pkg import x`          |
 
-`import a.b` without an alias stays eager (write `import a.b as ab` to opt
-in). `from __future__ import …` and `from x import *` are always eager
+`from __future__ import …` and `from x import *` are always eager. below 3.15
+the polyfill also leaves `import a.b` without an alias eager, as described below
 
 a stub is never executed, so it has nothing to defer: a `.byi` keeps every import
 as written, less any `lazy`
+
+## eager imports
+
+`eager` runs an import where it is written, as python runs one:
+
+```by
+eager from PySide6.QtCore import QObject
+eager from __feature__ import snake_case, true_property
+```
+
+transpiles to:
+
+```python
+from PySide6.QtCore import QObject
+from __feature__ import snake_case, true_property
+```
+
+an import is written `eager` for what running it does rather than for the names it
+binds: it registers something, patches something, or acts on the module importing
+it, as `__feature__` does. deferred, an import whose names nothing reads never runs,
+and one whose effect depends on where it runs takes effect somewhere else. the names
+an `eager` import binds are never reported as unused
+
+`eager` says nothing about the imports around it. an import that needs one before
+it to have run needs that one written `eager` too: `__feature__` only exists once
+`PySide6` has been imported, so `eager` on the second line alone fails with a
+`ModuleNotFoundError`
+
+nor does it say anything about where an import is sorted to: isort orders an `eager`
+import among the others as it orders the import without it, and so moves
+`from __feature__` ahead of `from PySide6`. a `# isort: split` comment between two
+imports keeps the one above it above:
+
+```by
+eager from PySide6.QtCore import QObject
+# isort: split
+eager from __feature__ import snake_case, true_property
+```
+
+an import inside a function, a class body or a `try`, a `from x import *` and a
+`from __future__ import …` always run where they are written, so `eager` on one
+changes nothing
+
+## turning lazy imports off
+
+```toml
+[tool.basedpython.lowering]
+lazy-imports = false
+```
+
+with `lazy-imports` off, an import runs where it is written, as python runs one. an
+import written `lazy` is still deferred, with the `lazy` keyword or the polyfill as
+the [target version](#target-version) decides
 
 ## target version
 
@@ -67,6 +122,9 @@ os = _lazy_module("os")
 
 nothing stands in for the module, so this form behaves exactly like an eager
 import apart from when the body runs
+
+`import a.b` without an alias is left eager: it binds `a` rather than `a.b`, so a
+stand-in for `a.b` would never be read. write `import a.b as ab` to have it deferred
 
 `from json import dumps` binds nothing where it is written. every read of `dumps`
 is written as a read through one object the module keeps for its deferred names,

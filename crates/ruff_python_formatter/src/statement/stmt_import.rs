@@ -11,6 +11,7 @@ impl FormatNodeRule<StmtImport> for FormatStmtImport {
         let StmtImport {
             names,
             is_lazy,
+            is_eager,
             range: _,
             node_index: _,
         } = item;
@@ -21,6 +22,9 @@ impl FormatNodeRule<StmtImport> for FormatStmtImport {
         });
         if *is_lazy {
             write!(f, [token("lazy"), space()])?;
+        }
+        if *is_eager {
+            write!(f, [token("eager"), space()])?;
         }
         write!(f, [token("import"), space(), names])
     }

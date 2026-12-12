@@ -13335,9 +13335,9 @@ def slow(n: int) -> int:
 #[test]
 fn a_float_module_imports_without_any_extra_runtime_module() {
     // `float` transpiles through `JustFloat`, which the lazy-import pass binds
-    // locally. transpiling with `lazy_imports` off instead emits
-    // `from ty_extensions import JustFloat`, and the extension then fails to
-    // import at all — the embedded fallback runs at module init
+    // locally, with lazy imports turned off too. a `from ty_extensions import
+    // JustFloat` reaching the output fails to import at all — the embedded
+    // fallback runs at module init
     let Some((python, toolchain)) = environment() else {
         return;
     };

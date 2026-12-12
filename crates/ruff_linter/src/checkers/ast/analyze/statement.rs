@@ -595,6 +595,7 @@ pub(crate) fn statement(stmt: &Stmt, checker: &mut Checker) {
         Stmt::Import(ast::StmtImport {
             names,
             is_lazy: _,
+            is_eager: _,
             range: _,
             node_index: _,
         }) => {
@@ -757,6 +758,7 @@ pub(crate) fn statement(stmt: &Stmt, checker: &mut Checker) {
                 module,
                 level,
                 is_lazy: _,
+                is_eager: _,
                 is_export: _,
                 range: _,
                 node_index: _,

@@ -10,6 +10,15 @@
 //!     the name on first use — see [`deferrable_reads`]. The helpers live in
 //!     [`crate::runtime`] with the rest of what the emitted python calls
 //!
+//! An import is deferred where it is written `lazy`, and where it is written neither
+//! `lazy` nor `eager` and [`Config::lazy_imports`] is on, which it is unless the project
+//! turns it off. An `eager` import never is: the keyword reaches this pass as written,
+//! and is dropped here wherever it stands.
+//!
+//! The reverse direction writes no `eager`: nothing in a python import says whether it has
+//! to run where it is written or only binds names, so a python import reverses to a plain
+//! one.
+//!
 //! Both modes skip:
 //!   - `from __future__ import ...` — compiler directive
 //!   - `from x import *` — `lazy` is not allowed with star imports
@@ -30,6 +39,7 @@
 //! A stub defers nothing — see [`Deferral::Never`].
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::word_token_ranges;
 use ruff_python_ast::visitor::source_order::{
     SourceOrderVisitor, walk_interpolated_string_element, walk_t_string,
 };
@@ -37,6 +47,9 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::{HashMap, HashSet};
+
+#[cfg(doc)]
+use crate::Config;
 
 /// How a module-level import is deferred.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +84,11 @@ pub(crate) struct LazyImport<'src> {
     /// [`annotation_names`] and [`decorator_names`]
     eager_names: Vec<String>,
     deferral: Deferral,
+    /// whether an import written neither `lazy` nor `eager` is deferred
+    defer_unmarked: bool,
+    /// whether a `ty_extensions` import is replaced by runtime bindings, see
+    /// [`crate::Config::bind_ty_extensions`]
+    bind_ty_extensions: bool,
     pub(crate) edits: Vec<Fix>,
     /// True when at least one statement was rewritten to call
     /// `_lazy_module`; the preamble must define the module helper
@@ -106,9 +124,15 @@ pub(crate) struct LazyImport<'src> {
 }
 
 impl<'src> LazyImport<'src> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is an independent input of the one walk"
+    )]
     pub(crate) fn new(
         source: &'src str,
         deferral: Deferral,
+        defer_unmarked: bool,
+        bind_ty_extensions: bool,
         eager: &[String],
         eager_names: &[String],
         deferrable: HashSet<TextRange>,
@@ -123,6 +147,8 @@ impl<'src> LazyImport<'src> {
             eager: eager.to_vec(),
             eager_names: eager_names.to_vec(),
             deferral,
+            defer_unmarked,
+            bind_ty_extensions,
             edits: Vec::new(),
             needs_module_helper: false,
             deferrable,
@@ -136,34 +162,20 @@ impl<'src> LazyImport<'src> {
         }
     }
 
-    /// Strip the leading `lazy` keyword and any trailing whitespace from a
-    /// statement. Called when the statement falls into a skipped category
-    /// (star, `__future__`, polyfill-unsafe form) but the parser saw `lazy`
-    fn strip_lazy_keyword(&mut self, stmt_range: TextRange) {
-        let start = stmt_range.start();
-        let text = &self.source[usize::from(start)..usize::from(stmt_range.end())];
-        let mut drop_len = 0usize;
-        loop {
-            let rest = &text[drop_len..];
-            let Some(after_kw) = rest.strip_prefix("lazy") else {
-                break;
-            };
-            // require a word boundary so we don't eat "lazyfoo"
-            let next = after_kw.chars().next();
-            if matches!(next, Some(c) if !c.is_whitespace()) {
-                break;
-            }
-            let ws_len = after_kw.len() - after_kw.trim_start_matches([' ', '\t']).len();
-            drop_len += "lazy".len() + ws_len;
+    /// Strip the leading `lazy` or `eager` keyword of an import, with what separates it from
+    /// the `import` or `from` after it, a line continuation too. Called wherever the
+    /// statement is left as written
+    fn strip_import_keyword(&mut self, stmt_range: TextRange) {
+        let mut words = word_token_ranges(self.source, stmt_range);
+        if let (Some(keyword), Some(next)) = (words.next(), words.next())
+            && matches!(&self.source[keyword], "lazy" | "eager")
+        {
+            self.edits
+                .push(Fix::safe_edit(Edit::range_deletion(TextRange::new(
+                    keyword.start(),
+                    next.start(),
+                ))));
         }
-        if drop_len == 0 {
-            return;
-        }
-        let strip_end = start + TextSize::try_from(drop_len).unwrap();
-        self.edits
-            .push(Fix::safe_edit(Edit::range_deletion(TextRange::new(
-                start, strip_end,
-            ))));
     }
 
     fn insert_lazy_keyword(&mut self, at: TextSize) {
@@ -194,17 +206,25 @@ impl<'src> LazyImport<'src> {
         matches!(name, "sys" | "importlib" | "builtins") || name.starts_with("importlib.")
     }
 
+    /// whether an import runs where it is written: it was written `eager`, or written
+    /// neither way where an unmarked import is not deferred
+    fn stays_eager(&self, is_eager: bool, is_lazy: bool) -> bool {
+        is_eager || (!is_lazy && !self.defer_unmarked)
+    }
+
     fn process_import(&mut self, node: &StmtImport) {
+        let stays_eager = self.stays_eager(node.is_eager, node.is_lazy);
         // a stub defers nothing, and a module whose execution is the point of the
         // import is never deferred, whichever mechanism this target uses
-        if self.deferral == Deferral::Never
+        if stays_eager
+            || self.deferral == Deferral::Never
             || node
                 .names
                 .iter()
                 .any(|alias| self.is_eager(alias.name.id.as_str()))
         {
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -242,8 +262,8 @@ impl<'src> LazyImport<'src> {
         if lines.is_empty() {
             // Every alias was skipped — strip any `lazy` keyword the parser
             // saw so the output stays valid Python
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -262,9 +282,10 @@ impl<'src> LazyImport<'src> {
     }
 
     fn process_from(&mut self, node: &StmtImportFrom) {
+        let stays_eager = self.stays_eager(node.is_eager, node.is_lazy);
         if self.deferral == Deferral::Never {
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -282,8 +303,8 @@ impl<'src> LazyImport<'src> {
             .iter()
             .any(|a| a.asname.is_none() && a.name.id.as_str() == "TYPE_CHECKING");
         if binds_type_checking {
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -294,8 +315,8 @@ impl<'src> LazyImport<'src> {
             .as_ref()
             .is_some_and(|module| self.is_eager(module.id.as_str()))
         {
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -308,10 +329,22 @@ impl<'src> LazyImport<'src> {
                 .module
                 .as_ref()
                 .is_some_and(|m| m.id.as_str() == "ty_extensions");
+        if is_ty_extensions && !self.bind_ty_extensions {
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
+            }
+            return;
+        }
+        if stays_eager && !is_ty_extensions {
+            if node.is_eager {
+                self.strip_import_keyword(node.range());
+            }
+            return;
+        }
         if self.deferral == Deferral::Keyword && !is_ty_extensions {
             if is_future || is_star {
-                if node.is_lazy {
-                    self.strip_lazy_keyword(node.range());
+                if node.is_lazy || node.is_eager {
+                    self.strip_import_keyword(node.range());
                 }
                 return;
             }
@@ -332,8 +365,8 @@ impl<'src> LazyImport<'src> {
                     .is_some_and(|m| Self::is_bootstrap(m.id.as_str())))
             || (node.level == 0 && node.module.is_none());
         if polyfill_skip {
-            if node.is_lazy {
-                self.strip_lazy_keyword(node.range());
+            if node.is_lazy || node.is_eager {
+                self.strip_import_keyword(node.range());
             }
             return;
         }
@@ -411,7 +444,7 @@ impl<'src> LazyImport<'src> {
                 }
                 continue;
             }
-            let eager = self.eager_names.iter().any(|eager| eager == bind);
+            let eager = stays_eager || self.eager_names.iter().any(|eager| eager == bind);
             // `from . import x` is no different: `x` is read off the package, and
             // imported as its submodule only when the package has no `x`
             if !eager
@@ -760,30 +793,34 @@ impl<'ast> Visitor<'ast> for LazyImport<'_> {
             Stmt::Import(n) if self.at_module_level => self.process_import(n),
             Stmt::ImportFrom(n) if self.at_module_level => self.process_from(n),
             Stmt::Import(n) => {
-                if n.is_lazy {
-                    self.strip_lazy_keyword(n.range());
+                if n.is_lazy || n.is_eager {
+                    self.strip_import_keyword(n.range());
                 }
             }
             Stmt::ImportFrom(n) => {
-                if n.is_lazy {
-                    self.strip_lazy_keyword(n.range());
+                if n.is_lazy || n.is_eager {
+                    self.strip_import_keyword(n.range());
                 }
             }
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::Try(_) => {
-                let outer = std::mem::replace(&mut self.at_module_level, false);
-                walk_stmt(self, stmt);
-                self.at_module_level = outer;
-            }
-            // an `if TYPE_CHECKING:` body never runs, so an import inside it has
-            // no execution to defer — and the checker reading the emitted python
-            // needs the name it binds for the type expressions that read it
-            Stmt::If(node) if is_type_checking_test(&node.test) => {
+            _ if ends_deferral(stmt) => {
                 let outer = std::mem::replace(&mut self.at_module_level, false);
                 walk_stmt(self, stmt);
                 self.at_module_level = outer;
             }
             _ => walk_stmt(self, stmt),
         }
+    }
+}
+
+/// whether no import inside `stmt` is deferred: a function, a class body and a `try`, and
+/// an `if TYPE_CHECKING:` body, which never runs, so an import inside it has no execution
+/// to defer — and the checker reading the emitted python needs the name it binds for the
+/// type expressions that read it
+fn ends_deferral(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::Try(_) => true,
+        Stmt::If(node) => is_type_checking_test(&node.test),
+        _ => false,
     }
 }
 
@@ -843,6 +880,7 @@ mod tests {
             min_version: PythonVersion::from((3, 15)),
             ..Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             }
         }
@@ -933,6 +971,7 @@ mod tests {
             input,
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -977,6 +1016,7 @@ mod tests {
             "import os.path\n",
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1005,6 +1045,7 @@ mod tests {
             input,
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1121,6 +1162,7 @@ mod tests {
             "from os import *\n",
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1134,6 +1176,7 @@ mod tests {
             "from __future__ import annotations\n",
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1147,6 +1190,7 @@ mod tests {
             "import sys\n",
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1162,6 +1206,7 @@ mod tests {
             "class str:\n    pass\n\ndef f(a: object) -> bool:\n    return a is \"x\"\n",
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             },
         )
@@ -1566,6 +1611,7 @@ mod tests {
             source,
             &Config {
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 min_version: PythonVersion::from((3, 14)),
                 ..Config::test_default()
             },
@@ -1759,6 +1805,7 @@ mod tests {
                 is_python: true,
                 ..Config {
                     lazy_imports: true,
+                    bind_ty_extensions: true,
                     ..Config::test_default()
                 }
             },
@@ -1794,5 +1841,209 @@ mod tests {
                 "for {min_version}"
             );
         }
+    }
+
+    // ---- `eager`, and lazy imports turned off ----
+
+    fn check_eager_off(input: &str, min_version: (u8, u8), expected: &str) {
+        let config = Config {
+            min_version: PythonVersion::from(min_version),
+            ..Config::test_default()
+        };
+        assert_eq!(transpile(input, &config).unwrap(), expected);
+    }
+
+    #[test]
+    fn keyword_eager_import_runs_where_it_is_written() {
+        check(
+            "eager import os\nimport json\n",
+            "import os\nlazy import json\n",
+        );
+    }
+
+    #[test]
+    fn keyword_eager_from_import_runs_where_it_is_written() {
+        check(
+            "eager from PySide6.QtCore import QObject\neager from __feature__ import snake_case, true_property\nfrom os import path\n",
+            "from PySide6.QtCore import QObject\nfrom __feature__ import snake_case, true_property\nlazy from os import path\n",
+        );
+    }
+
+    #[test]
+    fn keyword_eager_dotted_import_without_alias() {
+        check("eager import os.path\n", "import os.path\n");
+    }
+
+    #[test]
+    fn keyword_eager_import_in_a_block() {
+        check(
+            "if True:\n    eager import os\nimport json\n",
+            "if True:\n    import os\nlazy import json\n",
+        );
+    }
+
+    #[test]
+    fn eager_import_where_nothing_is_deferred() {
+        check(
+            "def f():\n    eager import os\n",
+            "def f():\n    import os\n",
+        );
+    }
+
+    #[test]
+    fn polyfill_eager_import_runs_where_it_is_written() {
+        check_polyfill_body(
+            "eager import other\nimport second\n",
+            "import other\nsecond = _lazy_module(\"second\")\n",
+        );
+    }
+
+    #[test]
+    fn polyfill_eager_from_import_keeps_its_names_together() {
+        check_polyfill_body(
+            "eager from feature import a, b\nfrom json import dumps\n\ndumps(a, b)\n",
+            "from feature import a, b\n_lazy_from(_by_lazy, \"json\", {\"dumps\": \"dumps\"})\n\n_by_lazy.dumps(a, b)\n",
+        );
+    }
+
+    #[test]
+    fn lazy_imports_off_runs_every_import_where_it_is_written() {
+        for version in [(3, 10), (3, 15)] {
+            check_eager_off(
+                "import os\nfrom json import dumps\n\ndumps(os)\n",
+                version,
+                "import os\nfrom json import dumps\n\ndumps(os)\n",
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_imports_off_keeps_a_written_lazy_keyword() {
+        check_eager_off(
+            "lazy import os\nimport json\n",
+            (3, 15),
+            "lazy import os\nimport json\n",
+        );
+    }
+
+    #[test]
+    fn lazy_imports_off_defers_a_written_lazy_import_by_polyfill() {
+        let out = transpile("lazy import other\nimport json\n", &Config::test_default()).unwrap();
+        assert!(
+            out.ends_with("other = _lazy_module(\"other\")\nimport json\n"),
+            "expected the `lazy` import deferred and the other left as written, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn lazy_imports_off_still_binds_ty_extensions_names() {
+        let out = transpile(
+            "from ty_extensions import Intersection\n",
+            &Config {
+                bind_ty_extensions: true,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("Intersection = _ByIntersection"),
+            "a `ty_extensions` name has no module to import at run time, got:\n{out}"
+        );
+        assert!(
+            !out.contains("from ty_extensions import"),
+            "a `ty_extensions` import must not reach the runtime, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn eager_module_import() {
+        check_eager_off("eager import os\n", (3, 10), "import os\n");
+    }
+
+    #[test]
+    fn eager_from_import() {
+        check_eager_off(
+            "eager from os import path, sep\n",
+            (3, 10),
+            "from os import path, sep\n",
+        );
+    }
+
+    #[test]
+    fn eager_aliased_and_relative() {
+        check_eager_off(
+            "eager import os.path as p\neager from . import x as y\n",
+            (3, 10),
+            "import os.path as p\nfrom . import x as y\n",
+        );
+    }
+
+    #[test]
+    fn eager_export() {
+        check_eager_off("eager from x export y\n", (3, 10), "from x import y as y\n");
+    }
+
+    #[test]
+    fn eager_line_continuation() {
+        check(
+            "eager \\\n    import os\nimport json\n",
+            "import os\nlazy import json\n",
+        );
+    }
+
+    #[test]
+    fn lazy_line_continuation_where_nothing_is_deferred() {
+        check(
+            "def f():\n    lazy \\\n        import os\n",
+            "def f():\n    import os\n",
+        );
+    }
+
+    /// what marks an import eager is the statement it is written on, not the name it
+    /// binds: another import of the same name is deferred as it is written
+    #[test]
+    fn keyword_eager_import_leaves_another_import_of_the_name_deferred() {
+        check(
+            "if a:\n    eager from json import dumps as heavy\nelse:\n    lazy import heavy\n",
+            "if a:\n    from json import dumps as heavy\nelse:\n    lazy import heavy\n",
+        );
+    }
+
+    #[test]
+    fn polyfill_eager_import_leaves_another_import_of_the_name_deferred() {
+        check_polyfill_body(
+            "if a:\n    eager import heavy\nelse:\n    import heavy\n",
+            "if a:\n    import heavy\nelse:\n    heavy = _lazy_module(\"heavy\")\n",
+        );
+    }
+
+    /// a statement expression is lowered onto statements, which keep the keyword
+    #[test]
+    fn keyword_eager_import_in_a_statement_expression() {
+        let out = transpile(
+            "x = match 1:\n    case 1:\n        eager import side\n        2\n",
+            &cfg_315(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("        import side\n") && !out.contains("lazy import side"),
+            "the import should run where it is written, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn polyfill_eager_import_in_a_statement_expression() {
+        let out = transpile(
+            "x = if True:\n    eager import side\n    1\nelse:\n    2\n",
+            &Config {
+                lazy_imports: true,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("    import side\n") && !out.contains("_lazy_module(\"side\")"),
+            "the import should run where it is written, got:\n{out}"
+        );
     }
 }

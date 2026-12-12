@@ -103,6 +103,7 @@ fn fix_banned_relative_import(
     let Stmt::ImportFrom(ast::StmtImportFrom {
         names,
         is_lazy,
+        is_eager,
         is_export,
         ..
     }) = stmt
@@ -117,6 +118,7 @@ fn fix_banned_relative_import(
         names: names.clone(),
         level: 0,
         is_lazy: *is_lazy,
+        is_eager: *is_eager,
         is_export: *is_export,
         range: TextRange::default(),
         node_index: ruff_python_ast::AtomicNodeIndex::NONE,

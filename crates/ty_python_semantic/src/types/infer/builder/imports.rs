@@ -79,6 +79,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let ast::StmtImport {
             names,
             is_lazy: _,
+            is_eager: _,
             range: _,
             node_index: _,
         } = import;
@@ -499,6 +500,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             names,
             level: _,
             is_lazy: _,
+            is_eager: _,
             is_export: _,
             range: _,
             node_index: _,

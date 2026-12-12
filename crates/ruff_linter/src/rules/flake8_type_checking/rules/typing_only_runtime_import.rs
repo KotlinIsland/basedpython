@@ -390,6 +390,19 @@ pub(crate) fn typing_only_runtime_import(
             continue;
         }
 
+        // basedpython: an `eager` import is written for what running it does, which moving
+        // it under `TYPE_CHECKING` or deferring it would undo
+        if binding
+            .source
+            .is_some_and(|source| match checker.semantic().statement(source) {
+                Stmt::Import(import) => import.is_eager,
+                Stmt::ImportFrom(import) => import.is_eager,
+                _ => false,
+            })
+        {
+            continue;
+        }
+
         let typing_reference =
             TypingReference::from_references(binding, checker.semantic(), checker.settings());
 

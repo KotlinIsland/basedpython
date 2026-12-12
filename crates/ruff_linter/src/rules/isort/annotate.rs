@@ -27,6 +27,7 @@ pub(crate) fn annotate_imports<'a>(
                     names,
                     range,
                     is_lazy,
+                    is_eager,
                     node_index: _,
                 }) => {
                     // Find comments above.
@@ -54,6 +55,7 @@ pub(crate) fn annotate_imports<'a>(
                                 name: locator.slice(&alias.name),
                                 asname: alias.asname.as_ref().map(|asname| locator.slice(asname)),
                                 is_lazy: *is_lazy,
+                                is_eager: *is_eager,
                             })
                             .collect(),
                         atop,
@@ -65,6 +67,7 @@ pub(crate) fn annotate_imports<'a>(
                     names,
                     level,
                     is_lazy,
+                    is_eager,
                     is_export,
                     range: _,
                     node_index: _,
@@ -161,6 +164,7 @@ pub(crate) fn annotate_imports<'a>(
                         names: aliases,
                         level: *level,
                         is_lazy: *is_lazy,
+                        is_eager: *is_eager,
                         is_export: *is_export,
                         trailing_comma: if split_on_trailing_comma {
                             trailing_comma(import, tokens)

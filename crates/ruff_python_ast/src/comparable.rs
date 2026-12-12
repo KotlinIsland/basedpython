@@ -2165,18 +2165,21 @@ fn stmt_assert_fields(node: &ast::StmtAssert) -> StmtAssertFields<'_> {
 struct StmtImportFields<'a> {
     names: ComparableSlice<'a, ast::Alias, ComparableAlias<'a>>,
     is_lazy: bool,
+    is_eager: bool,
 }
 
 fn stmt_import_fields(node: &ast::StmtImport) -> StmtImportFields<'_> {
     let ast::StmtImport {
         names,
         is_lazy,
+        is_eager,
         range: _,
         node_index: _,
     } = node;
     StmtImportFields {
         names: ComparableSlice::new(names),
         is_lazy: *is_lazy,
+        is_eager: *is_eager,
     }
 }
 
@@ -2186,6 +2189,7 @@ struct StmtImportFromFields<'a> {
     names: ComparableSlice<'a, ast::Alias, ComparableAlias<'a>>,
     level: u32,
     is_lazy: bool,
+    is_eager: bool,
     is_export: bool,
 }
 
@@ -2195,6 +2199,7 @@ fn stmt_import_from_fields(node: &ast::StmtImportFrom) -> StmtImportFromFields<'
         names,
         level,
         is_lazy,
+        is_eager,
         is_export,
         range: _,
         node_index: _,
@@ -2204,6 +2209,7 @@ fn stmt_import_from_fields(node: &ast::StmtImportFrom) -> StmtImportFromFields<'
         names: ComparableSlice::new(names),
         level: *level,
         is_lazy: *is_lazy,
+        is_eager: *is_eager,
         is_export: *is_export,
     }
 }

@@ -1226,11 +1226,6 @@ fn run_lazy_import_phase(
     eager_names: &[String],
     quotes: &[String],
 ) -> Result<(String, Runs), String> {
-    if !config.lazy_imports {
-        let columns = columns::identity(&source);
-        return Ok((source, columns));
-    }
-
     let (db, file) = make_in_memory_python_db(&source);
     let source_ref = ruff_db::source::source_text(&db, file);
     let src = source_ref.as_str();
@@ -1278,6 +1273,8 @@ fn run_lazy_import_phase(
     let mut lazy = transforms::lazy_import::LazyImport::new(
         src,
         deferral,
+        config.lazy_imports,
+        config.bind_ty_extensions,
         &eager,
         &eager_names,
         deferrable.keys().copied().collect(),
@@ -3110,6 +3107,7 @@ mod transpile_error {
             let config = Config {
                 min_version: version,
                 lazy_imports: true,
+                bind_ty_extensions: true,
                 ..Config::test_default()
             };
             let refused = transpile(source, &config).is_err();
@@ -3584,6 +3582,7 @@ mod cross_file {
         // does when it is on
         let config = Config {
             lazy_imports: true,
+            bind_ty_extensions: true,
             ..Config::test_default()
         };
         let out = transpile_file(&project, "/main.by", &config);

@@ -290,6 +290,7 @@ pub(crate) fn deprecated_mock_import(checker: &Checker, stmt: &Stmt) {
         Stmt::Import(ast::StmtImport {
             names,
             is_lazy,
+            is_eager: _,
             range: _,
             node_index: _,
         }) if names

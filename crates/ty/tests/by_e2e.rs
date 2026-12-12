@@ -2795,6 +2795,75 @@ fn run_executes_module() {
     assert_eq!(output_text(&output.stdout).trim(), "hello from by run");
 }
 
+/// each imported module says when its body runs, so the order of what the program prints
+/// is the order the imports ran in: one run where it is written prints ahead of `main ran`,
+/// one deferred prints where its name is first read, and one never read prints nothing
+#[test]
+fn run_defers_the_imports_the_lowering_asks_it_to() {
+    let run = |lowering: &str, main: &str| {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            format!(
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n\
+                 [tool.basedpython.lowering]\n{lowering}"
+            ),
+        )
+        .unwrap();
+        for module in ["first", "second", "unread"] {
+            fs::write(
+                dir.path().join(format!("{module}.py")),
+                format!("print(\"{module} ran\")\n"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.path().join("main.by"), main).unwrap();
+        let ran = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["run", "main"])
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by");
+        assert!(ran.status.success(), "{}", output_text(&ran.stderr));
+        let built = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .arg("build")
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by");
+        assert!(built.status.success(), "{}", output_text(&built.stderr));
+        let record = fs::read_to_string(dir.path().join("build/_by_build.json")).unwrap();
+        (output_text(&ran.stdout), record)
+    };
+
+    // with lazy imports off, only the import written `lazy` is deferred
+    let (printed, record) = run(
+        "lazy-imports = false\n",
+        "import first\nlazy import second\nlazy import unread\n\
+         print(\"main ran\")\nprint(first.__name__, second.__name__)\n",
+    );
+    assert_eq!(
+        printed, "first ran\nmain ran\nsecond ran\nfirst second\n",
+        "{record}"
+    );
+    assert!(
+        record.contains("\"lazyImports\": false"),
+        "the build records that its imports were not deferred\n{record}"
+    );
+
+    // by default, only the import written `eager` runs where it is written
+    let (printed, record) = run(
+        "",
+        "eager import first\nimport second\nimport unread\n\
+         print(\"main ran\")\nprint(first.__name__, second.__name__)\n",
+    );
+    assert_eq!(
+        printed, "first ran\nmain ran\nsecond ran\nfirst second\n",
+        "{record}"
+    );
+    assert!(record.contains("\"lazyImports\": true"), "{record}");
+}
+
 /// a typed dict literal's class says it is closed, which only 3.15's `typing.TypedDict` can say.
 /// declared on `typing_extensions`'s instead, the program checked clean and then raised
 /// `ModuleNotFoundError` wherever that was not installed, which `by run` has no way to install
