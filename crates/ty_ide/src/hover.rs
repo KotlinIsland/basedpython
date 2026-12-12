@@ -377,6 +377,18 @@ fn django_hover_docs<'db>(
     };
     let options = django_field_options(db, *definition)?;
     let mut facts = Vec::new();
+    // a read of the field shows the type it reads as already
+    if let GotoTarget::Expression(ast::ExprRef::Name(name)) = goto_target
+        && name.ctx.is_store()
+        && let Some(read_type) = options.read_type
+        && !read_type.is_unknown()
+    {
+        let env = model.program_environment();
+        facts.push(format!(
+            "an instance reads it as `{}`",
+            read_type.display(db, &env)
+        ));
+    }
     if let Some(column) = &options.column {
         facts.push(format!("column `{column}`"));
     }
@@ -1151,7 +1163,7 @@ class Tag(models.Model):
         ---------------------------------------------
         CharField[str | None, str | None]
         ---------------------------------------------
-        column `label` · `null=True` · `default="x"` · help text: the tag's name
+        an instance reads it as `str | None` · column `label` · `null=True` · `default="x"` · help text: the tag's name
 
         ---------------------------------------------
         attribute `shop.models.Tag.name`
@@ -1160,7 +1172,7 @@ class Tag(models.Model):
         CharField[str | None, str | None]
         ```
         ---
-        column `label` · `null=True` · `default="x"` · help text: the tag's name
+        an instance reads it as `str | None` · column `label` · `null=True` · `default="x"` · help text: the tag's name
         ---------------------------------------------
         info[hover]: Hovered content is
          --> src/shop/models.py:5:5

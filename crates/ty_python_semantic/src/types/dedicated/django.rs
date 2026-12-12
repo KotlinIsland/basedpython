@@ -68,6 +68,7 @@ use crate::types::list_members::all_end_of_scope_members;
 use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameter, Parameters, Signature};
+use crate::types::visitor::any_over_type;
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType,
     GenericAlias, GenericContext, IntersectionBuilder, IntersectionType, KnownClass,
@@ -848,7 +849,9 @@ fn field_facts_in<'db>(
 
 /// what django makes of a field of a model, as far as the call making it says for certain
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldOptions {
+pub struct FieldOptions<'db> {
+    /// what reading the field off an instance of the model gives
+    pub read_type: Option<Type<'db>>,
     /// the column of the model's table the field is stored in: its `db_column`, or else its
     /// attname. `None` for a field stored in no column of the table, and where it can't be told
     pub column: Option<Box<str>>,
@@ -872,9 +875,12 @@ pub enum WrittenOption {
 }
 
 /// [`FieldOptions`] of the field `definition` assigns in the body of a model, `None` where it
-/// isn't one, or its class isn't one of django's own, whose constructor a class of the project's
-/// may read in a way of its own
-pub fn field_options<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<FieldOptions> {
+/// isn't one. the options of a field whose class isn't one of django's own are left unknown, as
+/// its constructor may read them in a way of its own
+pub fn field_options<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<FieldOptions<'db>> {
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let (target, value) = match definition.kind(db) {
         DefinitionKind::Assignment(assignment) => {
@@ -901,8 +907,30 @@ pub fn field_options<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Optio
         .expression_type(db, definition, &call.func)
         .as_class_literal()?
         .as_static()?;
-    if !is_django_module(db, class.file(db)) || !has_base(db, class, KnownClass::DjangoField) {
+    if !has_base(db, class, KnownClass::DjangoField) {
         return None;
+    }
+    // a read the checker couldn't settle, and the `Never` a call it refuses leaves, say nothing
+    // of what an instance holds
+    let read_type = Type::instance(db, env, owner.default_specialization(db))
+        .member(db, env, &target.id)
+        .place
+        .ignore_possibly_undefined()
+        .filter(|read| {
+            !read.is_never()
+                && !any_over_type(db, env, *read, false, |ty| {
+                    ty.is_unknown() || ty.is_divergent()
+                })
+        });
+    if !is_django_module(db, class.file(db)) {
+        return Some(FieldOptions {
+            read_type,
+            column: None,
+            null: None,
+            default: WrittenOption::Unknown,
+            choices: WrittenOption::Unknown,
+            help_text: None,
+        });
     }
     let arguments = FieldConstructorArguments::bind(db, definition, call, reading);
     let source = ruff_db::source::source_text(db, definition.file(db));
@@ -968,6 +996,7 @@ pub fn field_options<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Optio
             }),
         };
     Some(FieldOptions {
+        read_type,
         column,
         null,
         default: written("default"),
