@@ -316,7 +316,7 @@ fn watch_path_groups(db: &dyn Db, project: Project) -> ProjectWatchGroups {
         .chain(workspace_root)
         .chain(
             project
-                .included_paths_list(db)
+                .included_paths_or_root(db)
                 .iter()
                 .map(SystemPathBuf::as_path),
         )

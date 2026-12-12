@@ -12,10 +12,8 @@ from _typeshed import (
     ReadableBuffer,
     SupportsAdd,
     SupportsGetItem,
-    SupportsMod,
     SupportsMul,
     SupportsRAdd,
-    SupportsRMod,
     SupportsRMul,
     SupportsRSub,
     SupportsSub,
@@ -24,28 +22,36 @@ from collections.abc import Callable, Container, Iterable, MutableMapping, Mutab
 from operator export attrgetter, itemgetter, methodcaller
 from typing import ParamSpec, Protocol, TypeAlias, TypeVar, type_check_only
 
+_T = TypeVar("_T")
 
-# The following protocols return "Any" instead of bool, since the comparison
-# operators can be overloaded to return an arbitrary object. For example,
-# the numpy.array comparison dunders return another numpy.array.
+# The ordering functions in `operator` return the comparison result without testing its truth value.
+# The ordering protocols in `_typeshed` require `SupportsBool`, so we use local protocols
+# whose methods can return any object.
+@type_check_only
+private protocol SupportsDunderLT[in Input]:
+    def __lt__(self, other: Input, /) -> object
 
 @type_check_only
-private protocol SupportsDunderLT:
-    def __lt__(self, other: dynamic, /) -> dynamic
+private protocol SupportsDunderGT[in Input]:
+    def __gt__(self, other: Input, /) -> object
 
 @type_check_only
-private protocol SupportsDunderGT:
-    def __gt__(self, other: dynamic, /) -> dynamic
+private protocol SupportsDunderLE[in Input]:
+    def __le__(self, other: Input, /) -> object
 
 @type_check_only
-private protocol SupportsDunderLE:
-    def __le__(self, other: dynamic, /) -> dynamic
+private protocol SupportsDunderGE[in Input]:
+    def __ge__(self, other: Input, /) -> object
 
-@type_check_only
-private protocol SupportsDunderGE:
-    def __ge__(self, other: dynamic, /) -> dynamic
+_SupportsComparisonWith: TypeAlias = SupportsDunderLT[_T] | SupportsDunderGT[_T] | SupportsDunderLE[_T] | SupportsDunderGE[_T]
+private type SupportsComparison = _SupportsComparisonWith[dynamic]
 
-private type SupportsComparison = SupportsDunderLE | SupportsDunderGE | SupportsDunderGT | SupportsDunderLT
+# _T is the argument type accepted by the other operand's ordering method.
+# SupportsComparison preserves the rule that any two operands with
+# ordering methods are accepted. For example, if x.__lt__ has separate int and
+# str overloads and y is int | str, neither overload accepts the whole union.
+# The fallback accepts lt(x, y) because int and str each define an ordering method.
+_ComparisonOperand: TypeAlias = _T | SupportsComparison
 
 @type_check_only
 private protocol SupportsInversion[out Element]:
@@ -59,24 +65,168 @@ private protocol SupportsNeg[out Element]:
 private protocol SupportsPos[out Element]:
     def __pos__(self) -> Element
 
-# All four comparison functions must have the same signature, or we get false-positive errors
-def lt(a: SupportsComparison, b: SupportsComparison, /) -> dynamic:
+@type_check_only
+private protocol SupportsAnd[in Input, out Element]:
+    def __and__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRAnd[in Input, out Element]:
+    def __rand__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsLShift[in Input, out Element]:
+    def __lshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRLShift[in Input, out Element]:
+    def __rlshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRShift[in Input, out Element]:
+    def __rshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRRShift[in Input, out Element]:
+    def __rrshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsTrueDiv[in Input, out Element]:
+    def __truediv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRTrueDiv[in Input, out Element]:
+    def __rtruediv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsFloorDiv[in Input, out Element]:
+    def __floordiv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRFloorDiv[in Input, out Element]:
+    def __rfloordiv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsMod[in Input, out Element]:
+    def __mod__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRMod[in Input, out Element]:
+    def __rmod__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsMatMul[in Input, out Element]:
+    def __matmul__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRMatMul[in Input, out Element]:
+    def __rmatmul__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsOr[in Input, out Element]:
+    def __or__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsROr[in Input, out Element]:
+    def __ror__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsPow[in Input, out Element]:
+    def __pow__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRPow[in Input, out Element]:
+    def __rpow__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsXOr[in Input, out Element]:
+    def __xor__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsRXOr[in Input, out Element]:
+    def __rxor__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIAdd[in Input, out Element]:
+    def __iadd__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIAnd[in Input, out Element]:
+    def __iand__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsILShift[in Input, out Element]:
+    def __ilshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIMod[in Input, out Element]:
+    def __imod__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIMul[in Input, out Element]:
+    def __imul__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIMatMul[in Input, out Element]:
+    def __imatmul__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIOr[in Input, out Element]:
+    def __ior__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIPow[in Input, out Element]:
+    def __ipow__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIRShift[in Input, out Element]:
+    def __irshift__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsISub[in Input, out Element]:
+    def __isub__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsITrueDiv[in Input, out Element]:
+    def __itruediv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIXOr[in Input, out Element]:
+    def __ixor__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIFloorDiv[in Input, out Element]:
+    def __ifloordiv__(self, other: Input, /) -> Element
+
+@type_check_only
+private protocol SupportsIConcat[in Input, out Element]:
+    def __iadd__(self, value: Input, /) -> Element
+    def __getitem__(self, key: dynamic) -> dynamic  # method needs only exist
+
+# Either operand can implement the comparison. Keep the four ordering functions' signatures
+# identical so mypy infers a common callable type when they are stored in a dictionary (see check_operator.py).
+def lt[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a < b."""
+def lt[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
-def le(a: SupportsComparison, b: SupportsComparison, /) -> dynamic:
+def le[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a <= b."""
+def le[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
-def eq(a: object, b: object, /) -> dynamic:
+# Equality accepts any operands. Using Any lets mypy infer a callable value type for
+# ops = {"<": lt, "==": eq}, so ops[symbol](a, b) type-checks.
+def eq(a: dynamic, b: dynamic, /) -> dynamic:
     """Same as a == b."""
 
-def ne(a: object, b: object, /) -> dynamic:
+def ne(a: dynamic, b: dynamic, /) -> dynamic:
     """Same as a != b."""
 
-def ge(a: SupportsComparison, b: SupportsComparison, /) -> dynamic:
+def ge[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a >= b."""
+def ge[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
-def gt(a: SupportsComparison, b: SupportsComparison, /) -> dynamic:
+def gt[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a > b."""
+def gt[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
 def not_(a: object, /) -> bool:
     """Same as not a."""
@@ -97,11 +247,13 @@ def add[Input, Element](a: SupportsAdd[Input, Element], b: Input, /) -> Element:
     """Same as a + b."""
 def add[Input, Element](a: Input, b: SupportsRAdd[Input, Element], /) -> Element
 
-def and_(a, b, /):
+def and_[Input, Element](a: SupportsAnd[Input, Element], b: Input, /) -> Element:
     """Same as a & b."""
+def and_[Input, Element](a: Input, b: SupportsRAnd[Input, Element], /) -> Element
 
-def floordiv(a, b, /):
+def floordiv[Input, Element](a: SupportsFloorDiv[Input, Element], b: Input, /) -> Element:
     """Same as a // b."""
+def floordiv[Input, Element](a: Input, b: SupportsRFloorDiv[Input, Element], /) -> Element
 
 def index(a: SupportsIndex, /) -> int:
     """Same as a.__index__()"""
@@ -112,8 +264,9 @@ def inv[Element](a: SupportsInversion[Element], /) -> Element:
 def invert[Element](a: SupportsInversion[Element], /) -> Element:
     """Same as ~a."""
 
-def lshift(a, b, /):
+def lshift[Input, Element](a: SupportsLShift[Input, Element], b: Input, /) -> Element:
     """Same as a << b."""
+def lshift[Input, Element](a: Input, b: SupportsRLShift[Input, Element], /) -> Element
 
 def mod[Input, Element](a: SupportsMod[Input, Element], b: Input, /) -> Element:
     """Same as a % b."""
@@ -123,33 +276,39 @@ def mul[Input, Element](a: SupportsMul[Input, Element], b: Input, /) -> Element:
     """Same as a * b."""
 def mul[Input, Element](a: Input, b: SupportsRMul[Input, Element], /) -> Element
 
-def matmul(a, b, /):
+def matmul[Input, Element](a: SupportsMatMul[Input, Element], b: Input, /) -> Element:
     """Same as a @ b."""
+def matmul[Input, Element](a: Input, b: SupportsRMatMul[Input, Element], /) -> Element
 
 def neg[Element](a: SupportsNeg[Element], /) -> Element:
     """Same as -a."""
 
-def or_(a, b, /):
+def or_[Input, Element](a: SupportsOr[Input, Element], b: Input, /) -> Element:
     """Same as a | b."""
+def or_[Input, Element](a: Input, b: SupportsROr[Input, Element], /) -> Element
 
 def pos[Element](a: SupportsPos[Element], /) -> Element:
     """Same as +a."""
 
-def pow(a, b, /):
+def pow[Input, Element](a: SupportsPow[Input, Element], b: Input, /) -> Element:
     """Same as a ** b."""
+def pow[Input, Element](a: Input, b: SupportsRPow[Input, Element], /) -> Element
 
-def rshift(a, b, /):
+def rshift[Input, Element](a: SupportsRShift[Input, Element], b: Input, /) -> Element:
     """Same as a >> b."""
+def rshift[Input, Element](a: Input, b: SupportsRRShift[Input, Element], /) -> Element
 
 def sub[Input, Element](a: SupportsSub[Input, Element], b: Input, /) -> Element:
     """Same as a - b."""
 def sub[Input, Element](a: Input, b: SupportsRSub[Input, Element], /) -> Element
 
-def truediv(a, b, /):
+def truediv[Input, Element](a: SupportsTrueDiv[Input, Element], b: Input, /) -> Element:
     """Same as a / b."""
+def truediv[Input, Element](a: Input, b: SupportsRTrueDiv[Input, Element], /) -> Element
 
-def xor(a, b, /):
+def xor[Input, Element](a: SupportsXOr[Input, Element], b: Input, /) -> Element:
     """Same as a ^ b."""
+def xor[Input, Element](a: Input, b: SupportsRXOr[Input, Element], /) -> Element
 
 def concat[Element](a: Sequence[Element], b: Sequence[Element], /) -> Sequence[Element]:
     """Same as a + b, for a and b sequences."""
@@ -187,47 +346,73 @@ def length_hint(obj: object, default: int = 0, /) -> int:
     The result will be an integer >= 0.
     """
 
-def iadd(a, b, /):
+def iadd[Input, Element](a: SupportsIAdd[Input, Element], b: Input, /) -> Element:
     """Same as a += b."""
+def iadd[Input, Element](a: SupportsAdd[Input, Element], b: Input, /) -> Element
+def iadd[Input, Element](a: Input, b: SupportsRAdd[Input, Element], /) -> Element
 
-def iand(a, b, /):
+def iand[Input, Element](a: SupportsIAnd[Input, Element], b: Input, /) -> Element:
     """Same as a &= b."""
+def iand[Input, Element](a: SupportsAnd[Input, Element], b: Input, /) -> Element
+def iand[Input, Element](a: Input, b: SupportsRAnd[Input, Element], /) -> Element
 
-def iconcat(a, b, /):
+def iconcat[Input, Element](a: SupportsIConcat[Input, Element], b: Input, /) -> Element:
     """Same as a += b, for a and b sequences."""
 
-def ifloordiv(a, b, /):
+def ifloordiv[Input, Element](a: SupportsIFloorDiv[Input, Element], b: Input, /) -> Element:
     """Same as a //= b."""
+def ifloordiv[Input, Element](a: SupportsFloorDiv[Input, Element], b: Input, /) -> Element
+def ifloordiv[Input, Element](a: Input, b: SupportsRFloorDiv[Input, Element], /) -> Element
 
-def ilshift(a, b, /):
+def ilshift[Input, Element](a: SupportsILShift[Input, Element], b: Input, /) -> Element:
     """Same as a <<= b."""
+def ilshift[Input, Element](a: SupportsLShift[Input, Element], b: Input, /) -> Element
+def ilshift[Input, Element](a: Input, b: SupportsRLShift[Input, Element], /) -> Element
 
-def imod(a, b, /):
+def imod[Input, Element](a: SupportsIMod[Input, Element], b: Input, /) -> Element:
     """Same as a %= b."""
+def imod[Input, Element](a: SupportsMod[Input, Element], b: Input, /) -> Element
+def imod[Input, Element](a: Input, b: SupportsRMod[Input, Element], /) -> Element
 
-def imul(a, b, /):
+def imul[Input, Element](a: SupportsIMul[Input, Element], b: Input, /) -> Element:
     """Same as a *= b."""
+def imul[Input, Element](a: SupportsMul[Input, Element], b: Input, /) -> Element
+def imul[Input, Element](a: Input, b: SupportsRMul[Input, Element], /) -> Element
 
-def imatmul(a, b, /):
+def imatmul[Input, Element](a: SupportsIMatMul[Input, Element], b: Input, /) -> Element:
     """Same as a @= b."""
+def imatmul[Input, Element](a: SupportsMatMul[Input, Element], b: Input, /) -> Element
+def imatmul[Input, Element](a: Input, b: SupportsRMatMul[Input, Element], /) -> Element
 
-def ior(a, b, /):
+def ior[Input, Element](a: SupportsIOr[Input, Element], b: Input, /) -> Element:
     """Same as a |= b."""
+def ior[Input, Element](a: SupportsOr[Input, Element], b: Input, /) -> Element
+def ior[Input, Element](a: Input, b: SupportsROr[Input, Element], /) -> Element
 
-def ipow(a, b, /):
+def ipow[Input, Element](a: SupportsIPow[Input, Element], b: Input, /) -> Element:
     """Same as a **= b."""
+def ipow[Input, Element](a: SupportsPow[Input, Element], b: Input, /) -> Element
+def ipow[Input, Element](a: Input, b: SupportsRPow[Input, Element], /) -> Element
 
-def irshift(a, b, /):
+def irshift[Input, Element](a: SupportsIRShift[Input, Element], b: Input, /) -> Element:
     """Same as a >>= b."""
+def irshift[Input, Element](a: SupportsRShift[Input, Element], b: Input, /) -> Element
+def irshift[Input, Element](a: Input, b: SupportsRRShift[Input, Element], /) -> Element
 
-def isub(a, b, /):
+def isub[Input, Element](a: SupportsISub[Input, Element], b: Input, /) -> Element:
     """Same as a -= b."""
+def isub[Input, Element](a: SupportsSub[Input, Element], b: Input, /) -> Element
+def isub[Input, Element](a: Input, b: SupportsRSub[Input, Element], /) -> Element
 
-def itruediv(a, b, /):
+def itruediv[Input, Element](a: SupportsITrueDiv[Input, Element], b: Input, /) -> Element:
     """Same as a /= b."""
+def itruediv[Input, Element](a: SupportsTrueDiv[Input, Element], b: Input, /) -> Element
+def itruediv[Input, Element](a: Input, b: SupportsRTrueDiv[Input, Element], /) -> Element
 
-def ixor(a, b, /):
+def ixor[Input, Element](a: SupportsIXOr[Input, Element], b: Input, /) -> Element:
     """Same as a ^= b."""
+def ixor[Input, Element](a: SupportsXOr[Input, Element], b: Input, /) -> Element
+def ixor[Input, Element](a: Input, b: SupportsRXOr[Input, Element], /) -> Element
 
 if sys.version_info >= (3, 11):
     def call[Parameters: (*: *, **: *), R](obj: (**Parameters) -> R, /, *args: *Parameters, **kwargs: **Parameters) -> R:

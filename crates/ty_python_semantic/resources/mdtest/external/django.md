@@ -1239,7 +1239,7 @@ class Clip(models.Model):
 
 clip = Clip.objects.get(pk=1)
 reveal_type(clip.length)  # revealed: timedelta
-reveal_type(clip.data)  # revealed: bytes | memoryview[int] | None
+reveal_type(clip.data)  # revealed: bytes | memoryview[Any] | None
 clip.length = "1 day"  # ok
 ```
 
@@ -2098,6 +2098,8 @@ def _(ebook: Ebook, review: Review):
     reveal_type(ebook.book_id)  # revealed: UUID
     reveal_type(ebook.pk)  # revealed: UUID
     ebook.pk = ebook.book_id
+    ebook.pk = models.F("book_id")
+    ebook.book_id = 42  # error: [invalid-assignment]
     ebook.pk = ebook.book  # error: [invalid-assignment]
     ebook.id  # error: [missing-attribute]
 
@@ -2135,6 +2137,7 @@ def _(review: EbookReview):
     reveal_type(review.ebook)  # revealed: Ebook
     reveal_type(review.ebook_id)  # revealed: UUID
     reveal_type(review.pk)  # revealed: UUID
+    review.ebook_id = str(review.ebook_id)
 ```
 
 ### Primary keys under multi-table inheritance
@@ -2403,6 +2406,17 @@ def _(book: Book):
     book.editor = None
     book.author = None  # error: [invalid-assignment]
 
+# The ID accepts the target field's input types, `None` among them where the target's key takes
+# it, as an automatic primary key does
+def _(book: Book):
+    book.author_id = "1"
+    book.author_id = models.F("author_id")
+    book.author_id = book.author  # error: [invalid-assignment]
+    book.author_id = None  # ok
+
+    book.editor_id = None
+    book.editor_id = object()  # error: [invalid-assignment]
+
 # A `ForeignKey` adds a reverse accessor to the related model. By default, its name is the lowercase
 # source model name followed by `_set`. The `related_name` parameter overrides this name:
 def _(author: Author):
@@ -2428,25 +2442,28 @@ class Book(models.Model):
     isbn = models.CharField(max_length=13, primary_key=True)
 
 class Review(models.Model):
-    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+    book = models.ForeignKey(Book, on_delete=models.SET_NULL, null=True)
 
 def _(review: Review):
-    reveal_type(review.book)  # revealed: Book
+    reveal_type(review.book)  # revealed: Book | None
 
-    reveal_type(review.book_id)  # revealed: str
+    reveal_type(review.book_id)  # revealed: str | None
+    review.book_id = 123
+    review.book_id = None
 ```
 
 ### Explicit target field
 
 With `to_field`, `<field>_id` contains the value of that field instead of the primary key. In the
-following example, the foreign key refers to the `isbn` field, not to `Book`'s primary key (`id`):
+following example, the foreign key refers to the nullable `isbn` field. Every review must reference
+a book, so `review.book_id` cannot be `None`.
 
 ```py
 from django.db import models
 
 class Book(models.Model):
-    id = models.IntegerField(primary_key=True)
-    isbn = models.CharField(max_length=13, unique=True)
+    id = models.UUIDField(primary_key=True)
+    isbn = models.CharField(max_length=13, unique=True, null=True)
 
 class Review(models.Model):
     book = models.ForeignKey(Book, to_field="isbn", on_delete=models.CASCADE)
@@ -2455,6 +2472,9 @@ def _(review: Review):
     reveal_type(review.book)  # revealed: Book
 
     reveal_type(review.book_id)  # revealed: str
+    review.book_id = 123
+    # the ID takes what the target field takes, and `isbn` takes `None`
+    review.book_id = None  # ok
 ```
 
 ### Values an attname takes
@@ -8786,6 +8806,18 @@ def _(not_abstract: NotAbstract, abstract: Abstract):
     abstract.id  # error: [missing-attribute]
 ```
 
+A model can replace the inherited `Meta` with a new nested class. `ModelBase` takes `Meta` out of
+the namespace of a model that isn't abstract, so even a `Meta` that isn't a class overrides nothing.
+
+```py
+class Book(AbstractBook):
+    class Meta:  # ok
+        ordering = ["id"]
+
+class InvalidBook(AbstractBook):
+    Meta: int = 0  # ok
+```
+
 Configuration inherited from an ordinary class may have been reset: any model may have bound that
 class as its own `Meta`, and if that model was abstract, Django set the class's `abstract` to
 `False`. Whether the model is abstract can't be told, so it keeps the automatic primary key a
@@ -10030,6 +10062,46 @@ class Book(models.Model):
 
 # error: [unresolved-reference] "Name `published` used when not defined"
 Book.objects.filter(published.__class__ == 1)
+```
+
+## Model forms
+
+A model form is configured through a nested `Meta` class. Unlike a model's `Meta`, it stays on the
+class, so a `Meta` that doesn't inherit from the `Meta` of a base form is an incompatible override.
+
+```py
+from django import forms
+from django.contrib.auth.forms import UserCreationForm
+from django.contrib.auth.models import User
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=200)
+
+class BookForm(forms.ModelForm[Book]):
+    class Meta:
+        model = Book
+        fields = ["title"]
+
+class ChildForm(BookForm):
+    class Meta:  # error: [incompatible-attribute-override]
+        model = Book
+        fields = ["title"]
+
+class SignUpForm(UserCreationForm[User]):
+    class Meta:  # error: [incompatible-attribute-override]
+        model = User
+        fields = ["username"]
+```
+
+The `Meta` class of other forms has no special meaning.
+
+```py
+class PlainForm(forms.Form):
+    class Meta: ...
+
+class ChildPlainForm(PlainForm):
+    class Meta: ...  # error: [incompatible-attribute-override]
 ```
 
 ## Completions for generated members

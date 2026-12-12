@@ -38,7 +38,7 @@ reveal_type(track.plays)  # revealed: int
 reveal_type(track.liked)  # revealed: bool
 reveal_type(track.added)  # revealed: datetime
 reveal_type(track.length)  # revealed: timedelta
-reveal_type(track.artwork)  # revealed: bytes | memoryview[int]
+reveal_type(track.artwork)  # revealed: bytes | memoryview[Any]
 reveal_type(track.path)  # revealed: str
 reveal_type(track.pk)  # revealed: int
 

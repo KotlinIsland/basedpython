@@ -370,7 +370,7 @@ class Codec:
 
         """
 
-    def decode(self, input: bytes, errors: str = "strict") -> (str, int):
+    def decode(self, input: ReadableBuffer, errors: str = "strict") -> (str, int):
         """Decodes the object input and returns a tuple (output
         object, length consumed).
 

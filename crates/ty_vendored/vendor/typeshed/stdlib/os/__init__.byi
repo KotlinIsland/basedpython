@@ -28,6 +28,7 @@ from _typeshed import (
     FileDescriptor,
     FileDescriptorLike,
     FileDescriptorOrPath,
+    FloatInt,
     GenericPath,
     OpenBinaryMode,
     OpenBinaryModeReading,
@@ -242,12 +243,15 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         "AT_STATX_DONT_SYNC",
         "AT_STATX_FORCE_SYNC",
         "AT_STATX_SYNC_AS_STAT",
+        "RWF_ATOMIC",
+        "RWF_DONTCACHE",
         "STATX_ATIME",
         "STATX_BASIC_STATS",
         "STATX_BLOCKS",
         "STATX_BTIME",
         "STATX_CTIME",
         "STATX_DIOALIGN",
+        "STATX_DIO_READ_ALIGN",
         "STATX_GID",
         "STATX_INO",
         "STATX_MNT_ID",
@@ -256,8 +260,10 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         "STATX_MTIME",
         "STATX_NLINK",
         "STATX_SIZE",
+        "STATX_SUBVOL",
         "STATX_TYPE",
         "STATX_UID",
+        "STATX_WRITE_ATOMIC",
         "statx",
         "statx_result",
     ]
@@ -708,12 +714,15 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
     final AT_STATX_DONT_SYNC: int
     final AT_STATX_FORCE_SYNC: int
     final AT_STATX_SYNC_AS_STAT: int
+    final RWF_ATOMIC: int
+    final RWF_DONTCACHE: int
     final STATX_ATIME: int
     final STATX_BASIC_STATS: int
     final STATX_BLOCKS: int
     final STATX_BTIME: int
     final STATX_CTIME: int
     final STATX_DIOALIGN: int
+    final STATX_DIO_READ_ALIGN: int
     final STATX_GID: int
     final STATX_INO: int
     final STATX_MNT_ID: int
@@ -722,8 +731,10 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
     final STATX_MTIME: int
     final STATX_NLINK: int
     final STATX_SIZE: int
+    final STATX_SUBVOL: int
     final STATX_TYPE: int
     final STATX_UID: int
+    final STATX_WRITE_ATOMIC: int
 
 if sys.platform != "win32":
     final O_FSYNC: int
@@ -2120,6 +2131,12 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         let stx_mnt_id: int?
         let stx_dio_mem_align: int?
         let stx_dio_offset_align: int?
+        let stx_subvol: int?
+        let stx_atomic_write_unit_min: int?
+        let stx_atomic_write_unit_max: int?
+        let stx_atomic_write_segments_max: int?
+        let stx_dio_read_offset_align: int?
+        let stx_atomic_write_unit_max_opt: int?
 
     def statx(
         path: FileDescriptorOrPath, mask: int, *, flags: int = 0, dir_fd: int? = None, follow_symlinks: bool = True
@@ -2164,7 +2181,7 @@ def unlink(path: StrOrBytesPath, *, dir_fd: int? = None):
 
 def utime(
     path: FileDescriptorOrPath,
-    times: (int, int) | (float, float) | None = None,
+    times: (int, int) | (FloatInt, FloatInt) | None = None,
     *,
     ns: (int, int) = ...,
     dir_fd: int? = None,
@@ -3404,7 +3421,7 @@ if sys.version_info >= (3, 13) and sys.platform == "linux":
         """
 
     def timerfd_settime(
-        fd: FileDescriptor, /, *, flags: int = 0, initial: int | float = 0.0, interval: int | float = 0.0
+        fd: FileDescriptor, /, *, flags: int = 0, initial: FloatInt = 0.0, interval: FloatInt = 0.0
     ) -> (float, float):
         """Alter a timer file descriptor's internal timer in seconds.
 

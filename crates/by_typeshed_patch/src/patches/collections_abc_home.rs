@@ -29,9 +29,11 @@
 //!
 //! the `_collections_abc` import block is replaced wholesale rather than edited,
 //! because what the moved code needs is decided here and not by what upstream
-//! happened to import for its re-export. an upstream sync that adds an import to
-//! that module will lose it; `target_symbols` is what flags this patch for review
-//! when that happens
+//! happened to import for its re-export. the `_typeshed` helpers come along with
+//! the classes that use them, read off `typing`'s own import, so a helper a sync
+//! adds to a moved class is imported where the class lands. an upstream sync that
+//! adds any other import to that module will lose it; `target_symbols` is what
+//! flags this patch for review when that happens
 
 use std::path::Path;
 
@@ -74,13 +76,14 @@ const MOVED: &[&str] = &[
     "ValuesView",
 ];
 
-/// what `_collections_abc` imports once it owns the ABCs. `sys` and
-/// `MappingProxyType` are upstream's; the rest are what the moved code needs.
-/// `Overlapping` and `dynamic` are basedpython spellings that need no import
-const IMPORTS: &str = "\
+/// what `_collections_abc` imports once it owns the ABCs, ahead of and after the
+/// `_typeshed` helpers the moved code takes along ([`Relocation::typeshed_imports`]).
+/// `sys` and `MappingProxyType` are upstream's; the rest are what the moved code
+/// needs. `Overlapping` and `dynamic` are basedpython spellings that need no import
+const IMPORTS_BEFORE_TYPESHED: &str = "\
 import sys
-import typing_extensions
-from _typeshed import SupportsGetItem, SupportsGetItemViewable, SupportsKeysAndGetItem, Viewable
+import typing_extensions";
+const IMPORTS_AFTER_TYPESHED: &str = "\
 from abc import ABCMeta
 from types import MappingProxyType, TracebackType
 from typing import ByteString as ByteString, ClassVar, runtime_checkable  # noqa: Y022,Y038,UP035,Y057";
@@ -119,6 +122,9 @@ struct Relocation {
     /// byte ranges to cut from `typing`: the moved runs, plus the `Callable`
     /// declaration that is rewritten rather than moved
     cuts: Vec<(usize, usize)>,
+    /// the names `typing` imports from `_typeshed` that the moved runs use, rendered
+    /// as they are imported, in `typing` order
+    typeshed_imports: Vec<String>,
 }
 
 /// read `typing.byi` and work out what moves. returns `None` when there is
@@ -251,7 +257,29 @@ fn relocation(parsed: &Parsed<ModModule>, source: &str) -> Option<Relocation> {
         index += 1;
     }
 
-    (!definitions.is_empty()).then_some(Relocation { definitions, cuts })
+    if definitions.is_empty() {
+        return None;
+    }
+    let typeshed_imports = import_from(parsed, "_typeshed")
+        .map(|import| {
+            import
+                .names
+                .iter()
+                .filter(|alias| {
+                    let bound = alias.asname.as_ref().unwrap_or(&alias.name);
+                    definitions
+                        .iter()
+                        .any(|definition| references(definition, bound))
+                })
+                .map(render_alias)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Relocation {
+        definitions,
+        cuts,
+        typeshed_imports,
+    })
 }
 
 fn is_docstring(stmt: &Stmt) -> bool {
@@ -385,10 +413,18 @@ fn rewrite_collections_abc(
     // the whole import block is replaced: what the module imported was in
     // service of the re-export it no longer performs
     let (start, end) = span_of(first, last, source);
+    let typeshed = if relocation.typeshed_imports.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "from _typeshed import {}\n",
+            relocation.typeshed_imports.join(", ")
+        )
+    };
     let mut edits = vec![Edit {
         start,
         end,
-        replacement: format!("{IMPORTS}\n\n"),
+        replacement: format!("{IMPORTS_BEFORE_TYPESHED}\n{typeshed}{IMPORTS_AFTER_TYPESHED}\n\n"),
     }];
 
     let mut relocated = format!("{CALLABLE}\n");
@@ -545,6 +581,14 @@ final class dict_keys[out Key, out Value](KeysView[Key]):  # undocumented
         // the re-export import is gone, and the class it fed is still declared below
         assert!(!out.contains("KeysView as KeysView"), "{out}");
         assert!(out.contains("final class dict_keys"), "{out}");
+    }
+
+    #[test]
+    fn collections_abc_imports_the_helpers_the_moved_code_uses() {
+        let out = rewrite(&patch(), "_collections_abc.byi", COLLECTIONS_ABC);
+        // `KeysView` takes `Viewable` along; `IdentityFunction` stays a `typing` concern
+        assert!(out.contains("from _typeshed import Viewable\n"), "{out}");
+        assert!(!out.contains("IdentityFunction"), "{out}");
     }
 
     #[test]

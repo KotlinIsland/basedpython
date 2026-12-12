@@ -120,7 +120,7 @@ def f(c: bool) -> int:
 ## coroutines
 
 a coroutine that reaches the end of a statement is missing its `await`, which is
-`unused-awaitable`'s to report — so it is not reported twice. once awaited, what the coroutine
+`unused-coroutine`'s to report — so it is not reported twice. once awaited, what the coroutine
 answered with is an ordinary result
 
 ```python

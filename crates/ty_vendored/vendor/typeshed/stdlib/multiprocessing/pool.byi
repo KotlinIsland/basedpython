@@ -1,3 +1,4 @@
+from _typeshed import FloatInt
 from collections.abc import Callable, Iterable, Mapping
 from multiprocessing.context import DefaultContext, Process as _Process
 from types import GenericAlias, TracebackType
@@ -11,8 +12,8 @@ class ApplyResult[in out Element]:
     init(
         self, pool: Pool, callback: ((Element) -> object)?, error_callback: ((BaseException) -> object)?
     )
-    def get(self, timeout: (int | float)? = None) -> Element
-    def wait(self, timeout: (int | float)? = None)
+    def get(self, timeout: FloatInt? = None) -> Element
+    def wait(self, timeout: FloatInt? = None)
     def ready(self) -> bool
     def successful(self) -> bool
     def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
@@ -38,8 +39,8 @@ class MapResult[in out Element](ApplyResult[list[Element]]):
 class IMapIterator[in out Element]:
     init(self, pool: Pool)
     def __iter__(self) -> Self
-    def next(self, timeout: (int | float)? = None) -> Element
-    def __next__(self, timeout: (int | float)? = None) -> Element
+    def next(self, timeout: FloatInt? = None) -> Element
+    def __next__(self, timeout: FloatInt? = None) -> Element
 
 class IMapUnorderedIterator[in out Element](IMapIterator[Element])
 

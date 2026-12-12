@@ -15,7 +15,7 @@ from _typeshed import ReadableBuffer
 
 class Codec(codecs.Codec):
     override def encode(self, input: str, errors: str = "strict") -> (bytes, int)
-    override def decode(self, input: bytes, errors: str = "strict") -> (str, int)
+    override def decode(self, input: ReadableBuffer, errors: str = "strict") -> (str, int)
 
 class IncrementalEncoder(codecs.IncrementalEncoder):
     override def encode(self, input: str, final: bool = False) -> bytes

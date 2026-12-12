@@ -36,13 +36,12 @@ type Unused = object  # stable
 # for more information.
 type MaybeNone = dynamic  # stable
 
-# typeshed-internal type aliases to facilitate transition from
-# `float` to either `float | int` or `float` (and similar for `complex`).
-# When you encounter one of these type aliases, you are encouraged to
-# replace them with the correct type. Please don't use them outside typeshed.
+# typeshed-internal type alias to facilitate transition from
+# `float` to either `float | int` or `float`. When you encounter this type
+# alias, you are encouraged to replace it with the correct type. Please don't
+# use it outside typeshed.
 # See https://github.com/python/typeshed/issues/16059 for details.
 type FloatInt = float | int
-type ComplexInt = complex | float | int
 
 # Used to mark arguments that default to a sentinel value. This prevents
 # stubtest from complaining about the default value not matching.
@@ -121,6 +120,15 @@ protocol SupportsDivMod[in Input, out Element]:
 
 protocol SupportsRDivMod[in Input, out Element]:
     def __rdivmod__(self, other: Input, /) -> Element
+
+protocol SupportsRAnd[in Input, out Element]:
+    def __rand__(self, other: Input, /) -> Element
+
+protocol SupportsROr[in Input, out Element]:
+    def __ror__(self, other: Input, /) -> Element
+
+protocol SupportsRXor[in Input, out Element]:
+    def __rxor__(self, other: Input, /) -> Element
 
 # This protocol is generic over the iterator type, while Iterable is
 # generic over the type that is iterated over.

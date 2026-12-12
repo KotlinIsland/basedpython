@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::plumbing::AsId;
 
+use super::VarianceContext;
 use crate::types::{
     BoundMethodType, BoundTypeVarIdentity, ClassType, FunctionType, GenericAlias, RecursiveType,
     StaticClassLiteral, TypeAliasType, TypeVarVariance, TypedDictType,
@@ -291,7 +292,8 @@ impl<'db> VarianceVariable<'db> {
             VarianceOrigin::Union(sum) => VarianceTerm::Join(sum),
             VarianceOrigin::TypedDict(class) => {
                 let env = ProgramEnvironment::from_file(class.class_literal(db).program_file(db));
-                TypedDictType::new(class).variance_of_items(db, &env, typevar)
+                TypedDictType::new(class)
+                    .variance_of_items(&VarianceContext::new(db, &env, typevar))
             }
         }
     }

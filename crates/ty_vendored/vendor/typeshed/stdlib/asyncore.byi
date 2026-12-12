@@ -20,7 +20,7 @@ sophisticated high-performance network servers and clients a snap.
 """
 
 import sys
-from _typeshed import FileDescriptorLike, ReadableBuffer
+from _typeshed import FileDescriptorLike, FloatInt, ReadableBuffer
 from socket import socket
 from typing import TypeAlias
 
@@ -35,12 +35,12 @@ class ExitNow(Exception)
 def read(obj: dynamic)
 def write(obj: dynamic)
 def readwrite(obj: dynamic, flags: int)
-def poll(timeout: int | float = 0.0, map: _MapType? = None)
-def poll2(timeout: int | float = 0.0, map: _MapType? = None)
+def poll(timeout: FloatInt = 0.0, map: _MapType? = None)
+def poll2(timeout: FloatInt = 0.0, map: _MapType? = None)
 
 poll3 = poll2
 
-def loop(timeout: int | float = 30.0, use_poll: bool = False, map: _MapType? = None, count: int? = None)
+def loop(timeout: FloatInt = 30.0, use_poll: bool = False, map: _MapType? = None, count: int? = None)
 
 # Not really subclass of socket.socket; it's only delegation.
 # It is not covariant to it.

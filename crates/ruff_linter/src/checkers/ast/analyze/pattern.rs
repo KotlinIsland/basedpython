@@ -1,4 +1,4 @@
-use ruff_python_ast::{self as ast, Identifier, Pattern};
+use ruff_python_ast::Identifier;
 use ruff_python_semantic::ScopeKind;
 use ruff_text_size::Ranged;
 
@@ -6,25 +6,8 @@ use crate::checkers::ast::Checker;
 use crate::codes::Rule;
 use crate::rules::pep8_naming;
 
-/// Run lint rules over a [`Pattern`] syntax node.
-pub(crate) fn pattern(pattern: &Pattern, checker: &Checker) {
-    let (Pattern::MatchAs(ast::PatternMatchAs {
-        name: Some(name), ..
-    })
-    | Pattern::MatchStar(ast::PatternMatchStar {
-        name: Some(name), ..
-    })
-    | Pattern::MatchMapping(ast::PatternMatchMapping {
-        rest: Some(name), ..
-    })) = pattern
-    else {
-        return;
-    };
-
-    check_pattern_name(checker, name);
-}
-
-fn check_pattern_name(checker: &Checker, name: &Identifier) {
+/// Check the name bound by a pattern.
+pub(crate) fn pattern_name(name: &Identifier, checker: &Checker) {
     // basedpython: a bare `case Red:` naming an `enum class` variant is a
     // reference to that member, not a variable — so the naming rules, which are
     // about what a *variable* should be called, have nothing to say about it.

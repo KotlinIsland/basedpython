@@ -139,12 +139,12 @@ Module(
 
   |
 1 | let Point(x, y) and Point(x, y) := origin
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ Syntax Error: an `and` pattern is basedpython syntax and is not valid in .py files
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Syntax Error: a destructuring `let` is not valid in .py files
 
 
   |
 1 | let Point(x, y) and Point(x, y) := origin
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Syntax Error: a destructuring `let` is not valid in .py files
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ Syntax Error: an `and` pattern is basedpython syntax and is not valid in .py files
 
 
 ## Semantic Syntax Errors

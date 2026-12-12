@@ -189,15 +189,15 @@ reveal_type(round(1.0, 2))  # revealed: float
 
 ## a constrained type variable is solved from the argument
 
-`statistics.mean` is generic over a constraint list that upstream writes as `float`, meaning
-`int | float`. The constraint is reached by the argument a call supplies, so it is widened like a
-parameter and a list of `int`s still has a mean.
+`statistics.mean` is generic over a constraint list that names `float` and `int` apart. The
+constraint is chosen by the argument a call supplies, so a list of `int`s has an `int` mean and a
+list of `float`s a `float` one.
 
 ```by
 import statistics
 
-reveal_type(statistics.mean([1, 2, 3]))  # revealed: int | float
-reveal_type(statistics.mean([1.0, 2.0]))  # revealed: int | float
+reveal_type(statistics.mean([1, 2, 3]))  # revealed: int
+reveal_type(statistics.mean([1.0, 2.0]))  # revealed: float
 ```
 
 ## an attribute says what the library really keeps in it
@@ -213,7 +213,7 @@ class Server(socketserver.TCPServer):
     timeout = 5
 
 def f(server: socketserver.TCPServer) -> None:
-    reveal_type(server.timeout)  # revealed: int | float | None
+    reveal_type(server.timeout)  # revealed: float | int | None
     server.timeout = 5
 ```
 

@@ -73,7 +73,7 @@ is destroyed.
 """
 
 import sys
-from _typeshed import ReadableBuffer, StrOrBytesPath, Unused
+from _typeshed import FloatInt, ReadableBuffer, StrOrBytesPath, Unused
 from typing import Final, Literal, NamedTuple, TypeAlias
 from typing_extensions import Never, Self, deprecated
 
@@ -201,7 +201,7 @@ class Wave_write:
     def getnchannels(self) -> int
     def setsampwidth(self, sampwidth: int)
     def getsampwidth(self) -> int
-    def setframerate(self, framerate: int | float)
+    def setframerate(self, framerate: FloatInt)
     def getframerate(self) -> int
     if sys.version_info >= (3, 15):
         def setformat(self, format: int)

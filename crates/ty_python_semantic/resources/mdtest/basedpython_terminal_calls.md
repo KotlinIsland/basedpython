@@ -898,7 +898,7 @@ async def exits_when_awaited():
 async def g(flag: bool):
     if flag:
         x = "created"
-        exits_when_awaited()  # error: [unused-awaitable]
+        exits_when_awaited()  # error: [unused-coroutine]
     else:
         x = "test"
     reveal_type(x)  # revealed: Literal["created", "test"]

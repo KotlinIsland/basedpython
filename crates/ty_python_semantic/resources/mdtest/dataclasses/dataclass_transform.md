@@ -169,7 +169,7 @@ This is an unclear area in the typing spec, which should be clarified. Pyright d
 less useful in practice, and Pydantic relies on the behavior we implement.
 
 ```py
-# revealed: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: dict[str, Any], /, **kwds: Any) -> None]
+# revealed: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: _TypeNamespace, /, **kwds: Any) -> None]
 reveal_type(RegistryMeta.__init__)
 ```
 

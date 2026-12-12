@@ -335,6 +335,8 @@ pub enum KnownModule {
     DjangoDbModelsManager,
     #[strum(serialize = "django.db.models.query")]
     DjangoDbModelsQuery,
+    #[strum(serialize = "django.forms.models")]
+    DjangoFormsModels,
     #[strum(serialize = "factory.base")]
     FactoryBase,
     #[strum(serialize = "pydantic.config")]
@@ -352,6 +354,9 @@ pub enum KnownModule {
     #[strum(serialize = "pydantic.types")]
     PydanticTypes,
     Pytest,
+    /// Defines the `pytest_asyncio.fixture` decorator.
+    #[strum(serialize = "pytest_asyncio.plugin")]
+    PytestAsyncioPlugin,
     #[strum(serialize = "_pytest.config")]
     PytestConfig,
     #[strum(serialize = "_pytest.fixtures")]
@@ -360,8 +365,6 @@ pub enum KnownModule {
     PytestMarkStructures,
     #[strum(serialize = "_pytest._version")]
     PytestVersion,
-    #[strum(serialize = "pytest_asyncio.plugin")]
-    PytestAsyncioPlugin,
     #[strum(serialize = "anyio.pytest_plugin")]
     AnyioPytestPlugin,
     #[strum(serialize = "pytest_django.plugin")]
@@ -374,6 +377,10 @@ pub enum KnownModule {
     SqlalchemyOrmBase,
     #[strum(serialize = "sqlalchemy.orm.decl_api")]
     SqlalchemyOrmDeclApi,
+    #[strum(serialize = "_pytest.outcomes")]
+    PytestOutcomes,
+    #[strum(serialize = "sqlmodel.main")]
+    SqlModelMain,
     // basedpython-ui framework modules. unlike the third-party modules above
     // these are recognised on *any* search path: the framework is developed in
     // place as a first-party package, and installed as a third-party one
@@ -435,6 +442,7 @@ impl KnownModule {
             }
             Self::DjangoDbModelsManager => "django.db.models.manager",
             Self::DjangoDbModelsQuery => "django.db.models.query",
+            Self::DjangoFormsModels => "django.forms.models",
             Self::FactoryBase => "factory.base",
             Self::PydanticConfig => "pydantic.config",
             Self::PydanticFields => "pydantic.fields",
@@ -444,17 +452,19 @@ impl KnownModule {
             Self::PydanticSettingsMain => "pydantic_settings.main",
             Self::PydanticTypes => "pydantic.types",
             Self::Pytest => "pytest",
+            Self::PytestAsyncioPlugin => "pytest_asyncio.plugin",
             Self::PytestConfig => "_pytest.config",
             Self::PytestFixtures => "_pytest.fixtures",
             Self::PytestMarkStructures => "_pytest.mark.structures",
             Self::PytestVersion => "_pytest._version",
-            Self::PytestAsyncioPlugin => "pytest_asyncio.plugin",
             Self::AnyioPytestPlugin => "anyio.pytest_plugin",
             Self::PytestDjangoPlugin => "pytest_django.plugin",
             Self::PytestRandomly => "pytest_randomly",
             Self::PytestHtmlBaseReport => "pytest_html.basereport",
             Self::SqlalchemyOrmBase => "sqlalchemy.orm.base",
             Self::SqlalchemyOrmDeclApi => "sqlalchemy.orm.decl_api",
+            Self::PytestOutcomes => "_pytest.outcomes",
+            Self::SqlModelMain => "sqlmodel.main",
             Self::BasedpythonUi => "basedpython_ui",
             Self::BasedpythonUiRuntime => "basedpython_ui.runtime",
             Self::BasedpythonUiWidgets => "basedpython_ui.widgets",
@@ -509,6 +519,7 @@ impl KnownModule {
             | Self::DjangoDbModelsFieldsRelatedDescriptors
             | Self::DjangoDbModelsManager
             | Self::DjangoDbModelsQuery
+            | Self::DjangoFormsModels
             | Self::FactoryBase
             | Self::PydanticConfig
             | Self::PydanticFields
@@ -518,17 +529,19 @@ impl KnownModule {
             | Self::PydanticSettingsMain
             | Self::PydanticTypes
             | Self::Pytest
+            | Self::PytestAsyncioPlugin
             | Self::PytestConfig
             | Self::PytestFixtures
             | Self::PytestMarkStructures
             | Self::PytestVersion
-            | Self::PytestAsyncioPlugin
             | Self::AnyioPytestPlugin
             | Self::PytestDjangoPlugin
             | Self::PytestRandomly
             | Self::PytestHtmlBaseReport
             | Self::SqlalchemyOrmBase
             | Self::SqlalchemyOrmDeclApi
+            | Self::PytestOutcomes
+            | Self::SqlModelMain
             | Self::BasedpythonUi
             | Self::BasedpythonUiRuntime
             | Self::BasedpythonUiWidgets

@@ -6,6 +6,7 @@ use ty_python_core::scope::ScopeId;
 use crate::Db;
 use crate::types::Type;
 use crate::types::call::{Binding, Bindings};
+use crate::types::narrow::WalrusAssignments;
 use crate::types::narrowing_guards::{
     GuardRoot, guard_root, narrowed_place, narrowed_receiver_place, narrowed_scope_place,
 };
@@ -25,10 +26,18 @@ pub(super) fn bind_type_guard_return_type<'db>(
         overload.signature.all_narrowing_guards(db).first().cloned()
     };
 
+    // the callee runs once every argument is evaluated, so it tests the value an argument read,
+    // which is not the binding a walrus later in the call leaves: `is_int(x, (x := "s"))` says
+    // nothing about the `x` after it
+    let assignments = WalrusAssignments::in_call(db, scope, call);
+
     // the receiver of a bound call is not among its arguments; it is the callee's own value
-    let receiver = || match call.func.as_ref() {
-        ast::Expr::Attribute(attribute) => Some(&*attribute.value),
-        _ => None,
+    let receiver = || {
+        match call.func.as_ref() {
+            ast::Expr::Attribute(attribute) => Some(&*attribute.value),
+            _ => None,
+        }
+        .filter(|receiver| !assignments.rebind_after(receiver))
     };
 
     let find_narrowed_place = || {
@@ -44,13 +53,17 @@ pub(super) fn bind_type_guard_return_type<'db>(
                 }
                 GuardRoot::Parameter(_) => {}
                 GuardRoot::Receiver(receiver) => {
+                    if assignments.rebind_after(receiver) {
+                        return None;
+                    }
                     return narrowed_receiver_place(db, scope, &guard, receiver);
                 }
                 GuardRoot::Scope => return narrowed_scope_place(db, scope, &guard),
             }
         }
 
-        let argument = narrowed_argument(db, bindings, call)?;
+        let argument = narrowed_argument(db, bindings, call)
+            .filter(|argument| !assignments.rebind_after(argument.value()))?;
 
         match guard() {
             // the guard may name a member of the argument: `-> x.data is str`

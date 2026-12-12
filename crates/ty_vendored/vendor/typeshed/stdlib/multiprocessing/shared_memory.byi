@@ -5,7 +5,7 @@ documentation for details.
 """
 
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from types import GenericAlias
 from typing import Generic, TypeVar
 from typing_extensions import Self
@@ -62,7 +62,7 @@ class SharedMemory:
 
     def __del__(self)
 
-class ShareableList[in out SLT in (int, float, bool, str, bytes, None)]:
+class ShareableList[in out SLT in (float, int, bool, str, bytes, None)]:
     """Pattern for a mutable list-like object shareable via a shared
     memory block.  It differs from the built-in list type in that these
     lists can not change their overall length (i.e. no append, insert,
@@ -82,6 +82,7 @@ class ShareableList[in out SLT in (int, float, bool, str, bytes, None)]:
     def __setitem__(self, position: int, value: SLT)
     override def __reduce__(self) -> (Self, (*: SLT))
     def __len__(self) -> int
+    def __iter__(self) -> Iterator[SLT]
     let format: str
 
     def count(self, value: SLT) -> int:

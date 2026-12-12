@@ -9,6 +9,7 @@ from _asyncio export (
     _register_task,
     _unregister_task,
 )
+from _typeshed import FloatInt
 from collections.abc import AsyncIterator, Awaitable, Coroutine, Generator, Iterable, Iterator
 from typing import Final, Literal, Protocol, TypeAlias, TypeVar, type_check_only
 
@@ -84,7 +85,7 @@ if sys.version_info >= (3, 13):
     @type_check_only
     private protocol SyncAndAsyncIterator[in out Element](Iterator[Coroutine[dynamic, dynamic, Element]], AsyncIterator[Future[Element]])
 
-    def as_completed[Element](fs: Iterable[_FutureLike[Element]], *, timeout: (int | float)? = None) -> SyncAndAsyncIterator[Element]:
+    def as_completed[Element](fs: Iterable[_FutureLike[Element]], *, timeout: FloatInt? = None) -> SyncAndAsyncIterator[Element]:
         """Create an iterator of awaitables or their results in completion order.
 
         Run the supplied awaitables concurrently. The returned object can be
@@ -134,7 +135,7 @@ if sys.version_info >= (3, 13):
         """
 
 else:
-    def as_completed[Element](fs: Iterable[_FutureLike[Element]], *, timeout: (int | float)? = None) -> Iterator[Future[Element]]:
+    def as_completed[Element](fs: Iterable[_FutureLike[Element]], *, timeout: FloatInt? = None) -> Iterator[Future[Element]]:
         """Return an iterator whose values are coroutines.
 
         When waiting for the yielded coroutines you'll get the results (or
@@ -332,11 +333,11 @@ def shield[Element](arg: _FutureLike[Element]) -> Future[Element]:
     may get garbage collected at any time, even before it's done.
     """
 
-async def sleep(delay: int | float) -> None:
+async def sleep(delay: FloatInt) -> None:
     """Coroutine that completes after a given time (in seconds)."""
-async def sleep[Element](delay: int | float, result: Element) -> Element
+async def sleep[Element](delay: FloatInt, result: Element) -> Element
 
-async def wait_for[Element](fut: _FutureLike[Element], timeout: (int | float)?) -> Element:
+async def wait_for[Element](fut: _FutureLike[Element], timeout: FloatInt?) -> Element:
     """Wait for the single Future or coroutine to complete, with timeout.
 
     Returns result of the Future or coroutine.  When a timeout occurs,
@@ -353,7 +354,7 @@ async def wait_for[Element](fut: _FutureLike[Element], timeout: (int | float)?) 
 
 if sys.version_info >= (3, 11):
     async def wait[FT: Future[dynamic]](
-        fs: Iterable[FT], *, timeout: (int | float)? = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[FT], *, timeout: FloatInt? = None, return_when: str = "ALL_COMPLETED"
     ) -> (set[FT], set[FT]):
         """Wait for the Futures or Tasks given by fs to complete.
 
@@ -371,7 +372,7 @@ if sys.version_info >= (3, 11):
 
 else:
     async def wait[FT: Future[dynamic]](
-        fs: Iterable[FT], *, timeout: (int | float)? = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[FT], *, timeout: FloatInt? = None, return_when: str = "ALL_COMPLETED"
     ) -> (set[FT], set[FT]):
         """Wait for the Futures and coroutines given by fs to complete.
 
@@ -389,7 +390,7 @@ else:
         when the timeout occurs are returned in the second set.
         """
     async def wait[Element](
-        fs: Iterable[Awaitable[Element]], *, timeout: (int | float)? = None, return_when: str = "ALL_COMPLETED"
+        fs: Iterable[Awaitable[Element]], *, timeout: FloatInt? = None, return_when: str = "ALL_COMPLETED"
     ) -> (set[Task[Element]], set[Task[Element]])
 
 if sys.version_info >= (3, 12):

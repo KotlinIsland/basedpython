@@ -4,9 +4,7 @@ use camino::Utf8Path;
 pub use mdtest::RunOptions;
 use mdtest::matcher::{self, Failure};
 use mdtest::parser::{self};
-use mdtest::{
-    Failures, FileFailures, MarkdownEdit, OutputFormat, TestFile, TestOutcome, attempt_test,
-};
+use mdtest::{Failures, MarkdownEdits, OutputFormat, TestFile, TestOutcome, attempt_test};
 use ruff_db::Db;
 use ruff_db::cancellation::CancellationTokenSource;
 use ruff_db::diagnostic::{DiagnosticId, ProgramIdentity};
@@ -96,7 +94,7 @@ fn run_test(
     assertion: &mut String,
     output_format: OutputFormat,
     options: RunOptions,
-) -> Result<(TestOutcome, Vec<MarkdownEdit>), Failures> {
+) -> Result<(TestOutcome, MarkdownEdits), Failures> {
     let FixturePaths {
         absolute: absolute_fixture_path,
         relative: relative_fixture_path,
@@ -142,7 +140,7 @@ fn run_test(
     let venv_for_external_dependencies = SystemPathBuf::from("/.venv");
     if let Some(dependencies) = test.configuration().dependencies() {
         if !std::env::var(MDTEST_EXTERNAL).is_ok_and(|v| v == "1") {
-            return Ok((TestOutcome::Skipped, vec![]));
+            return Ok((TestOutcome::Skipped, MarkdownEdits::default()));
         }
 
         let python_platform = test.configuration().python_platform().expect(
@@ -352,12 +350,12 @@ fn run_test(
     let mut all_diagnostics = vec![];
 
     // Edits for updating changed inline snapshots.
-    let mut markdown_edits = vec![];
+    let mut markdown_edits = MarkdownEdits::default();
 
     let mut any_pull_types_failures = false;
     let mut panic_info = None;
 
-    let mut failures: Failures = test_files
+    let mut failures: Vec<_> = test_files
         .iter()
         .filter_map(|test_file| {
             let mdtest_result = attempt_test(
@@ -372,7 +370,12 @@ fn run_test(
                         return None;
                     }
 
-                    return Some(failures.into_file_failures(db, "run mdtest", None));
+                    return Some(failures.into_file_failures(
+                        db,
+                        "run mdtest",
+                        None,
+                        options.qualifier,
+                    ));
                 }
             };
 
@@ -394,10 +397,7 @@ fn run_test(
                 )
             }) {
                 Ok(()) => None,
-                Err(line_failures) => Some(FileFailures {
-                    backtick_offsets: test_file.to_code_block_backtick_offsets(),
-                    by_line: line_failures,
-                }),
+                Err(by_line) => Some(test_file.failures(by_line, options.qualifier)),
             };
 
             all_diagnostics.extend(diagnostics);
@@ -416,6 +416,7 @@ fn run_test(
                                 "Note: either fix the panic or add the `<!-- pull-types:skip -->` \
                     directive to this test",
                             ),
+                            options.qualifier,
                         ));
                     }
                 }
@@ -436,11 +437,7 @@ fn run_test(
                  succeeded for all files in the test.",
             )],
         );
-        let failure = FileFailures {
-            backtick_offsets: test_files[0].to_code_block_backtick_offsets(),
-            by_line,
-        };
-        failures.push(failure);
+        failures.push(test_files[0].failures(by_line, options.qualifier));
     }
 
     // Filter out `revealed-type` and `undefined-reveal` diagnostics from snapshots,
@@ -506,11 +503,7 @@ fn run_test(
                     mdtest::render_diagnostic(db, ProgramIdentity::BASEDPYTHON, &diagnostic)
                 ))],
             );
-            let failure = FileFailures {
-                backtick_offsets: test_file.to_code_block_backtick_offsets(),
-                by_line,
-            };
-            failures.push(failure);
+            failures.push(test_file.failures(by_line, options.qualifier));
         }
     }
 
@@ -525,7 +518,7 @@ fn run_test(
     if failures.is_empty() && inconsistencies.is_ok() {
         Ok((TestOutcome::Success, markdown_edits))
     } else {
-        Err(failures)
+        Err(Failures::Files(failures))
     }
 }
 
@@ -645,12 +638,13 @@ fn normalize_site_packages_paths(rendered: &str, python_version: PythonVersion) 
 }
 
 /// `line` with each path of the test's file system it quotes, one rooted at `/`, written with `/`
-/// alone: on windows a path joined to one of them takes `\`, as `/src/lib/ns\b.py`
+/// alone: on windows the file system writes its root as `\`, and a path joined to one of its
+/// paths takes `\`, as `\src\lib\config.by` or `/src/lib/ns\b.py`
 fn with_test_paths_slashed(line: &str) -> String {
     line.split('`')
         .enumerate()
         .map(|(index, part)| {
-            if index % 2 == 1 && part.starts_with('/') {
+            if index % 2 == 1 && part.starts_with(['/', '\\']) {
                 part.replace('\\', "/")
             } else {
                 part.to_owned()
@@ -771,6 +765,16 @@ mod tests {
                 "info: `by check` resolves `ns.b` to `/src/lib/ns\\b.py`, not `a\\b`"
             ),
             "info: `by check` resolves `ns.b` to `/src/lib/ns/b.py`, not `a\\b`"
+        );
+    }
+
+    #[test]
+    fn a_test_path_quoted_from_the_windows_root_is_written_with_slashes() {
+        assert_eq!(
+            super::with_test_paths_slashed(
+                "info: `by check` resolves `config` to `\\src\\lib\\config.by`, not `a\\b`"
+            ),
+            "info: `by check` resolves `config` to `/src/lib/config.by`, not `a\\b`"
         );
     }
 }

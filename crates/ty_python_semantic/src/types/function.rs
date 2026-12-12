@@ -105,9 +105,9 @@ use crate::types::visitor::any_over_type;
 use crate::types::{
     ApplyTypeMappingVisitor, BindingContext, BoundMethodType, BoundTypeVarIdentity,
     BoundTypeVarInstance, CallableType, ClassLiteral, ClassType, DataclassFlags, DataclassParams,
-    FindLegacyTypeVarsVisitor, KnownClass, MemberLookupPolicy, SubclassOfInner, SubclassOfType,
-    Type, TypeContext, TypeIsType, TypeMapping, UnionType, binding_type,
-    definition_expression_type,
+    FindLegacyTypeVarsVisitor, KnownClass, MemberLookupPolicy, RecursiveTypeNormalizer,
+    SubclassOfInner, SubclassOfType, Type, TypeContext, TypeIsType, TypeMapping, UnionType,
+    binding_type, definition_expression_type,
 };
 use crate::{Db, FxOrderSet, ProgramEnvironment};
 use ty_python_core::ast_ids::HasScopedUseId;
@@ -424,13 +424,7 @@ fn overloads_and_implementation_ending_at<'db>(
     db: &'db dyn Db,
     last: OverloadLiteral<'db>,
 ) -> (Box<[OverloadLiteral<'db>]>, Option<OverloadLiteral<'db>>) {
-    let mut current = last;
-    let mut overloads = vec![];
-
-    while let Some(previous) = current.previous_overload_in_chain(db) {
-        overloads.push(previous);
-        current = previous;
-    }
+    let mut overloads: Vec<_> = last.previous_overloads(db).collect();
 
     // Overloads are inserted in reverse order, from bottom to top.
     overloads.reverse();
@@ -1106,6 +1100,13 @@ impl<'db> OverloadLiteral<'db> {
         index.expect_single_definition(db, node)
     }
 
+    /// Walk the preceding overload declarations, newest first.
+    fn previous_overloads(self, db: &'db dyn Db) -> impl Iterator<Item = Self> + 'db {
+        std::iter::successors(self.previous_overload_in_chain(db), move |current| {
+            current.previous_overload_in_chain(db)
+        })
+    }
+
     /// Overload sets ending at different declarations share their earlier links.
     #[salsa::tracked(
         returns(copy),
@@ -1200,29 +1201,27 @@ impl<'db> OverloadLiteral<'db> {
     /// over-invalidation.
     pub(crate) fn signature(self, db: &'db dyn Db) -> Signature<'db> {
         let scope = self.body_scope(db);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
         let mut signature = if self.is_overload(db) {
             self.public_overload_signature(db).clone()
         } else {
             self.raw_signature(db, ReturnCallableTypeVarScope::Public)
         };
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
-        let file_scope_id = scope.file_scope_id(db);
-        let function_node = function_node_ref(index, file_scope_id).node(&module);
-        let is_generator = file_scope_id.is_generator_function(index);
 
-        if function_node.is_async && !is_generator {
-            let env = ProgramEnvironment::from_file(program_file);
-            signature.return_ty = KnownClass::CoroutineType.to_specialized_instance(
-                db,
-                &env,
-                &[Type::any(), Type::any(), signature.return_ty],
-            );
+        if self.returns_coroutine(db) {
+            let index = semantic_index(db, scope.program_file(db));
+            let env = ProgramEnvironment::from_program(index.program);
+            signature.return_ty = signature.return_ty.wrap_in_coroutine(db, &env);
         }
 
         signature
+    }
+
+    /// basedpython: whether a call to this function returns a coroutine of what its body
+    /// returns, as an `async def` that is not an asynchronous generator does
+    fn returns_coroutine(self, db: &'db dyn Db) -> bool {
+        let scope = self.body_scope(db);
+        let index = semantic_index(db, scope.program_file(db));
+        self.header(db).is_async && !scope.file_scope_id(db).is_generator_function(index)
     }
 
     /// basedpython: the signatures a `decorator def` is called with, if this is one.
@@ -1359,11 +1358,9 @@ impl<'db> OverloadLiteral<'db> {
         }
 
         let scope = self.body_scope(db);
-        let env = &ProgramEnvironment::from_scope(scope);
-        let program_file = scope.program_file(db);
-        let python_file = program_file.python_file(db);
-        let module = parsed_module(db, python_file).load(db);
-        let index = semantic_index(db, program_file);
+        let index = semantic_index(db, scope.program_file(db));
+        let env = &ProgramEnvironment::from_program(index.program);
+        let module = parsed_module(db, index.python_file).load(db);
         let file_scope_id = scope.file_scope_id(db);
         let function_stmt_node = function_node_ref(index, file_scope_id).node(&module);
         let definition = index.expect_single_definition(db, function_stmt_node);
@@ -1697,7 +1694,7 @@ impl<'db> OverloadLiteral<'db> {
         // takes the union of what it returns, and `None` when it can also fall off the end
         let mut reads_body_for_guards = false;
         match self.return_type_source(db, env, false, |base| {
-            Self::overridden_return_type(db, env, base)
+            Self::overridden_return_type(db, env, base, self.returns_coroutine(db))
         }) {
             ReturnTypeSource::Overridden(ty)
             | ReturnTypeSource::Overloads(ty)
@@ -1883,7 +1880,7 @@ impl<'db> OverloadLiteral<'db> {
         from_body: impl FnOnce() -> Type<'db>,
     ) -> Type<'db> {
         match self.return_type_source(db, env, true, |base| {
-            Self::overridden_return_type(db, env, base)
+            Self::overridden_return_type(db, env, base, self.returns_coroutine(db))
         }) {
             ReturnTypeSource::PropertyInitialiser(ty)
             | ReturnTypeSource::Overridden(ty)
@@ -2003,16 +2000,21 @@ impl<'db> OverloadLiteral<'db> {
     /// `def __len__(self): ...` under `Collection.__len__` returns `int`, not the `None` that
     /// running its placeholder body would give. this reads `base`'s whole signature, so a base
     /// that writes no return type either supplies the one it recovers in turn
+    ///
+    /// an override that `returns_coroutine` returns a coroutine of what its body returns, so what
+    /// stands for that is what awaiting a call to `base` gives: `str` under
+    /// `async def m(self) -> str`, and `int` under `def m(self) -> Awaitable[int]`
     fn overridden_return_type(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         base: FunctionType<'db>,
+        returns_coroutine: bool,
     ) -> OverriddenReturnType<'db> {
-        if base.signature(db).overloads.len() != 1 {
+        let [public] = base.signature(db).overloads.as_slice() else {
             // which type an overloaded base returns depends on the arguments, so there is no one
             // type to copy
             return OverriddenReturnType::Inexpressible;
-        }
+        };
         let signature = base_raw_signature(db, base);
         // a `bool` the base's body was recovered to test a place with is a claim about that body,
         // as a `TypeIs` is, so an override answers it with what its own body tests
@@ -2023,7 +2025,15 @@ impl<'db> OverloadLiteral<'db> {
         {
             return OverriddenReturnType::NotOverridden;
         }
-        OverriddenReturnType::of(db, env, signature.return_ty)
+        if !returns_coroutine {
+            return OverriddenReturnType::of(db, env, signature.return_ty);
+        }
+        match public.return_ty.try_await(db, env) {
+            Ok(awaited) => OverriddenReturnType::of(db, env, awaited),
+            // the base returns nothing a coroutine could stand for, so no result of the
+            // override's body does either
+            Err(_) => OverriddenReturnType::Inexpressible,
+        }
     }
 
     /// basedpython: how to name the method this one overrides, for a diagnostic about it.
@@ -2415,6 +2425,20 @@ impl<'db> FunctionLiteral<'db> {
 
     fn spans(self, db: &'db dyn Db) -> FunctionSpans {
         self.last_definition.spans(db)
+    }
+
+    pub(super) fn declarations_rev(
+        self,
+        db: &'db dyn Db,
+    ) -> impl Iterator<Item = Definition<'db>> + 'db {
+        let previous = self
+            .overloaded
+            .then_some(self.last_definition)
+            .into_iter()
+            .flat_map(move |last| last.previous_overloads(db));
+        std::iter::once(self.last_definition)
+            .chain(previous)
+            .map(move |overload| overload.definition(db))
     }
 
     fn overloads_and_implementation(
@@ -3773,13 +3797,13 @@ impl<'db> FunctionType<'db> {
         }
     }
 
-    pub(crate) fn recursive_type_normalized_impl(
+    pub(super) fn normalize_recursive(
         self,
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        div: Type<'db>,
+        normalizer: &mut RecursiveTypeNormalizer<'_, 'db>,
         nested: bool,
     ) -> Option<Self> {
+        let env = normalizer.env;
         visit_recursive_type_normalization(
             self.literal(db),
             nested,
@@ -3788,15 +3812,23 @@ impl<'db> FunctionType<'db> {
                 let mut literal = self.literal(db);
                 // A field specifier may refer back to this function or its result.
                 if let Some(params) = literal.last_definition.dataclass_transformer_params(db) {
-                    let params = params.recursive_type_normalized_impl(db, env, div, nested)?;
+                    let params = params.recursive_type_normalized_impl(
+                        db,
+                        env,
+                        normalizer.marker(),
+                        nested,
+                    )?;
                     literal.last_definition = literal
                         .last_definition
                         .with_dataclass_transformer_params(db, params);
                 }
                 let updated_signature = match self.updated_signature(db) {
-                    Some(signature) => {
-                        Some(signature.recursive_type_normalized_impl(db, env, div, nested)?)
-                    }
+                    Some(signature) => Some(signature.recursive_type_normalized_impl(
+                        db,
+                        env,
+                        normalizer.marker(),
+                        nested,
+                    )?),
                     None => None,
                 };
                 let updated_implementation_callables =
@@ -3805,7 +3837,12 @@ impl<'db> FunctionType<'db> {
                             callables
                                 .iter()
                                 .map(|callable| {
-                                    callable.recursive_type_normalized_impl(db, env, div, nested)
+                                    callable.recursive_type_normalized_impl(
+                                        db,
+                                        env,
+                                        normalizer.marker(),
+                                        nested,
+                                    )
                                 })
                                 .collect::<Option<Box<_>>>()?,
                         ),
@@ -3890,7 +3927,15 @@ pub(super) fn function_body_kind<'db>(
             range: _,
         } = raise
     {
-        if infer_type(exc).is_subtype_of(
+        let exception = infer_type(exc);
+
+        // `Never` is a subtype of every exception. An operand of this type
+        // cannot produce an exception for `raise` to raise.
+        if exception.is_equivalent_to(db, env, Type::Never) {
+            return FunctionBodyKind::Regular;
+        }
+
+        if exception.is_subtype_of(
             db,
             env,
             UnionType::from_two_elements(
@@ -4030,6 +4075,9 @@ pub enum KnownFunction {
     /// `_pytest.fixtures.fixture` — the `@pytest.fixture` decorator
     #[strum(serialize = "fixture")]
     PytestFixture,
+    /// `_pytest.outcomes.importorskip`, re-exported as `pytest.importorskip`.
+    #[strum(serialize = "importorskip")]
+    PytestImportOrSkip,
     /// `_pytest.fixtures.yield_fixture`
     #[strum(serialize = "yield_fixture")]
     PytestYieldFixture,
@@ -4236,10 +4284,10 @@ impl KnownFunction {
             Self::PydanticFieldValidator => {
                 matches!(module, KnownModule::PydanticFunctionalValidators)
             }
-            Self::PytestFixture | Self::PytestYieldFixture => {
-                matches!(module, KnownModule::PytestFixtures)
-            }
+            Self::PytestFixture => matches!(module, KnownModule::PytestFixtures),
             Self::PytestAsyncioFixture => matches!(module, KnownModule::PytestAsyncioPlugin),
+            Self::PytestImportOrSkip => matches!(module, KnownModule::PytestOutcomes),
+            Self::PytestYieldFixture => matches!(module, KnownModule::PytestFixtures),
             Self::TotalOrdering => module.is_functools(),
             Self::GetattrStatic => module.is_inspect(),
             Self::StaticAssert | Self::IgnorableReturnValue | Self::MustUseReturnValue => {
@@ -4399,6 +4447,7 @@ pub(crate) mod tests {
                 KnownFunction::BasedpythonUiRunApp | KnownFunction::BasedpythonUiComposeTest => {
                     KnownModule::BasedpythonUiApp
                 }
+                KnownFunction::PytestImportOrSkip => KnownModule::PytestOutcomes,
 
                 KnownFunction::GetattrStatic => KnownModule::Inspect,
 

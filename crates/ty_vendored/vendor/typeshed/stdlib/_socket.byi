@@ -4,7 +4,7 @@ See the socket module for documentation.
 """
 
 import sys
-from _typeshed import ReadableBuffer, WriteableBuffer
+from _typeshed import FloatInt, ReadableBuffer, WriteableBuffer
 from collections.abc import Iterable
 from socket export error, gaierror, herror, timeout
 from typing import Final, TypeAlias
@@ -103,6 +103,8 @@ if sys.platform != "win32" and sys.platform != "darwin" and sys.platform != "lin
     final SO_SETFIB: int
 if sys.platform == "linux" and sys.version_info >= (3, 13):
     final SO_BINDTOIFINDEX: int
+if sys.platform == "linux" and sys.version_info >= (3, 15):
+    final SO_PASSRIGHTS: int
 
 final SOMAXCONN: int
 
@@ -1170,7 +1172,7 @@ class socket:
         setblocking(False) is equivalent to settimeout(0.0).
         """
 
-    def settimeout(self, value: (int | float)?, /):
+    def settimeout(self, value: FloatInt?, /):
         """settimeout(timeout)
 
         Set a timeout on socket operations.  'timeout' can be a float,
@@ -1329,7 +1331,7 @@ def getdefaulttimeout() -> float?:
     """
 
 # F811: "Redefinition of unused `timeout`"
-def setdefaulttimeout(timeout: (int | float)?, /):
+def setdefaulttimeout(timeout: FloatInt?, /):
     """setdefaulttimeout(timeout)
 
     Set the default timeout in seconds (real number) for new socket objects.

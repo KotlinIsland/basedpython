@@ -15,7 +15,7 @@ to modify the meaning of the API call itself.
 
 import ssl
 import sys
-from _typeshed import FileDescriptorLike, ReadableBuffer, WriteableBuffer
+from _typeshed import FileDescriptorLike, FloatInt, ReadableBuffer, WriteableBuffer
 from asyncio import _AwaitableLike, _CoroutineLike
 from asyncio.events import AbstractEventLoop, AbstractServer, Handle, TimerHandle, _TaskFactory
 from asyncio.futures import Future
@@ -46,8 +46,8 @@ class Server(AbstractServer):
             protocol_factory: _ProtocolFactory,
             ssl_context: _SSLContext,
             backlog: int,
-            ssl_handshake_timeout: (int | float)?,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt?,
+            ssl_shutdown_timeout: FloatInt? = None,
         ) -> None
     else:
         def __init__(
@@ -57,7 +57,7 @@ class Server(AbstractServer):
             protocol_factory: _ProtocolFactory,
             ssl_context: _SSLContext,
             backlog: int,
-            ssl_handshake_timeout: (int | float)?,
+            ssl_handshake_timeout: FloatInt?,
         ) -> None
 
     if sys.version_info >= (3, 13):
@@ -142,7 +142,7 @@ class BaseEventLoop(AbstractEventLoop):
         """
 
     override def call_later[*Args](
-        self, delay: int | float, callback: (*Args) -> object, *args: *Args, context: Context? = None
+        self, delay: FloatInt, callback: (*Args) -> object, *args: *Args, context: Context? = None
     ) -> TimerHandle:
         """Arrange for a callback to be called at a given time.
 
@@ -161,7 +161,7 @@ class BaseEventLoop(AbstractEventLoop):
         """
 
     override def call_at[*Args](
-        self, when: int | float, callback: (*Args) -> object, *args: *Args, context: Context? = None
+        self, when: FloatInt, callback: (*Args) -> object, *args: *Args, context: Context? = None
     ) -> TimerHandle:
         """Like call_later(), but uses an absolute time.
 
@@ -260,9 +260,9 @@ class BaseEventLoop(AbstractEventLoop):
             sock: None = None,
             local_addr: (str, int)? = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
             all_errors: bool = False,
         ) -> (Transport, ProtocolT):
@@ -290,9 +290,9 @@ class BaseEventLoop(AbstractEventLoop):
             sock: socket,
             local_addr: None = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
             all_errors: bool = False,
         ) -> (Transport, ProtocolT)
@@ -310,9 +310,9 @@ class BaseEventLoop(AbstractEventLoop):
             sock: None = None,
             local_addr: (str, int)? = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
         ) -> (Transport, ProtocolT):
             """Connect to a TCP server.
@@ -339,9 +339,9 @@ class BaseEventLoop(AbstractEventLoop):
             sock: socket,
             local_addr: None = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
         ) -> (Transport, ProtocolT)
     else:
@@ -358,8 +358,8 @@ class BaseEventLoop(AbstractEventLoop):
             sock: None = None,
             local_addr: (str, int)? = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
         ) -> (Transport, ProtocolT):
             """Connect to a TCP server.
@@ -386,8 +386,8 @@ class BaseEventLoop(AbstractEventLoop):
             sock: socket,
             local_addr: None = None,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            happy_eyeballs_delay: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            happy_eyeballs_delay: FloatInt? = None,
             interleave: int? = None,
         ) -> (Transport, ProtocolT)
 
@@ -407,8 +407,8 @@ class BaseEventLoop(AbstractEventLoop):
             reuse_address: bool? = None,
             reuse_port: bool? = None,
             keep_alive: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server:
             """Create a TCP server.
@@ -440,8 +440,8 @@ class BaseEventLoop(AbstractEventLoop):
             reuse_address: bool? = None,
             reuse_port: bool? = None,
             keep_alive: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -458,8 +458,8 @@ class BaseEventLoop(AbstractEventLoop):
             reuse_address: bool? = None,
             reuse_port: bool? = None,
             keep_alive: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -476,8 +476,8 @@ class BaseEventLoop(AbstractEventLoop):
             reuse_address: bool? = None,
             reuse_port: bool? = None,
             keep_alive: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
     elif sys.version_info >= (3, 11):
@@ -494,8 +494,8 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server:
             """Create a TCP server.
@@ -526,8 +526,8 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -543,8 +543,8 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -560,8 +560,8 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
     else:
@@ -578,7 +578,7 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server:
             """Create a TCP server.
@@ -609,7 +609,7 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -625,7 +625,7 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
         async def create_server(
@@ -641,7 +641,7 @@ class BaseEventLoop(AbstractEventLoop):
             ssl: _SSLContext = None,
             reuse_address: bool? = None,
             reuse_port: bool? = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
             start_serving: bool = True,
         ) -> Server
 
@@ -654,8 +654,8 @@ class BaseEventLoop(AbstractEventLoop):
             *,
             server_side: bool = False,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
         ) -> Transport?:
             """Upgrade transport to TLS.
 
@@ -669,8 +669,8 @@ class BaseEventLoop(AbstractEventLoop):
             sock: socket,
             *,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: (int | float)? = None,
-            ssl_shutdown_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
+            ssl_shutdown_timeout: FloatInt? = None,
         ) -> (Transport, ProtocolT)
     else:
         async def start_tls(
@@ -681,7 +681,7 @@ class BaseEventLoop(AbstractEventLoop):
             *,
             server_side: bool = False,
             server_hostname: str? = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
         ) -> Transport?:
             """Upgrade transport to TLS.
 
@@ -695,7 +695,7 @@ class BaseEventLoop(AbstractEventLoop):
             sock: socket,
             *,
             ssl: _SSLContext = None,
-            ssl_handshake_timeout: (int | float)? = None,
+            ssl_handshake_timeout: FloatInt? = None,
         ) -> (Transport, ProtocolT)
 
     override async def sock_sendfile(
@@ -879,7 +879,7 @@ class BaseEventLoop(AbstractEventLoop):
     override def get_debug(self) -> bool
     override def set_debug(self, enabled: bool)
     if sys.version_info >= (3, 12):
-        override async def shutdown_default_executor(self, timeout: (int | float)? = None) -> None:
+        override async def shutdown_default_executor(self, timeout: FloatInt? = None) -> None:
             """Schedule the shutdown of the default executor.
 
             The timeout parameter specifies the amount of time the executor will

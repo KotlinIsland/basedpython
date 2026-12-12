@@ -681,6 +681,30 @@ def f(a: int | None, b: int | None):
     reveal_type(a)  # revealed: int | None
 ```
 
+## a walrus later in the call ends what a guard says about an argument
+
+the guard tests the value the argument read, and the walrus binds another one before the callee runs
+
+```by
+def assert_int(x: object, log: object = None) -> asserts x is int:
+    assert isinstance(x, int)
+
+def check_int(x: object, log: object = None) -> x is int:
+    return isinstance(x, int)
+
+def f(a: object):
+    assert_int(a, (a := "done"))
+    reveal_type(a)  # revealed: "done"
+
+def g(a: object):
+    if check_int(a, (a := "done")):
+        reveal_type(a)  # revealed: "done"
+
+def h(v: object):
+    assert_int(a := v)
+    reveal_type(a)  # revealed: int
+```
+
 ## an unpacked argument doesn't say which parameter it reaches
 
 ```by

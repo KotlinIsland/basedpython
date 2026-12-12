@@ -21,6 +21,7 @@ from _typeshed import (
     ConvertibleToFloat,
     ConvertibleToInt,
     FileDescriptorOrPath,
+    FloatInt,
     OpenBinaryMode,
     OpenBinaryModeReading,
     OpenBinaryModeUpdating,
@@ -37,9 +38,13 @@ from _typeshed import (
     SupportsLenAndGetItem,
     SupportsNext,
     SupportsRAdd,
+    SupportsRAnd,
     SupportsRDivMod,
     SupportsRichComparison,
     SupportsRichComparisonT,
+    SupportsROr,
+    SupportsRSub,
+    SupportsRXor,
     SupportsWrite,
 )
 from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, MutableSet, Set as AbstractSet, Sized
@@ -59,10 +64,16 @@ if sys.version_info >= (3, 14):
     from _typeshed import AnnotateFunc
 
 _T = TypeVar("_T")
+# Type ignore needed because of https://github.com/python/mypy/issues/20184.
 
 # NOTE: step could differ from start and stop, (e.g. datetime/timedelta)l
 #   the default (start|stop) is chosen to cater to the most common case of int/index slices.
 # FIXME: https://github.com/python/typing/issues/213 (replace step=start|stop with step=start&stop)
+
+if sys.version_info >= (3, 15):
+    type _TypeNamespace = dict[str, dynamic] | frozendict[str, dynamic]
+else:
+    type _TypeNamespace = dict[str, dynamic]
 
 @disjoint_base
 class object:
@@ -191,29 +202,42 @@ class type:
     type(name, bases, dict, **kwds) -> a new type
     """
 
+    # On CPython, `type.__dict__["__basicsize__"]` holds a member descriptor, while `int.__basicsize__` returns an integer.
+    # Annotating these attributes as `types.MemberDescriptorType` would give reads the type `Any` because its `__get__`
+    # stub returns `Any`. We use `@property` so type checkers infer each attribute's type from its getter.
+    #
     # object.__base__ is None. Otherwise, it would be a type.
-    let __base__: type?
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __base__(self) -> type?
     __bases__: (*: type)
-    let __basicsize__: int
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __basicsize__(self) -> int
     final let __dict__: types.MappingProxyType[str, out dynamic]
-    let __dictoffset__: int
-    let __flags__: int
-    let __itemsize__: int
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __dictoffset__(self) -> int
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __flags__(self) -> int
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __itemsize__(self) -> int
     __module__: str
-    # kept as a property: a data descriptor, not a read-only value — ty relies on the descriptor
-    @property
-    def __mro__(self) -> (*: type)
+    # As with member descriptors, the stub for `types.GetSetDescriptorType.__get__` returns `Any`.
+    # Type checkers special-case `property` so they can infer each attribute's type from its getter.
+    @property  # `types.GetSetDescriptorType` on CPython (`types.MemberDescriptorType` before 3.12)
+    final def __mro__(self) -> (*: type)
+    @property  # `types.GetSetDescriptorType` on CPython
+    final def __text_signature__(self) -> str?
+    @property  # `types.MemberDescriptorType` on CPython
+    final def __weakrefoffset__(self) -> int
+
     __name__: str
     __qualname__: str
-    let __text_signature__: str?
-    let __weakrefoffset__: int
 
     init(self, o: object, /)
-    init(self, name: str, bases: (*: type), dict: dict[str, dynamic], /, **kwds: dynamic)
+    init(self, name: str, bases: (*: type), dict: _TypeNamespace, /, **kwds: dynamic)
 
     def __new__(cls, o: object, /) -> type
     def __new__(
-        cls: type[_typeshed.Self], name: str, bases: (*: type), namespace: dict[str, dynamic], /, **kwds: dynamic
+        cls: type[_typeshed.Self], name: str, bases: (*: type), namespace: _TypeNamespace, /, **kwds: dynamic
     ) -> _typeshed.Self
 
     def __call__(self, *args: dynamic, **kwds: dynamic) -> dynamic:
@@ -628,59 +652,59 @@ class float:
     def conjugate(self) -> float:
         """Return self, the complex conjugate of any float."""
 
-    def __add__(self, value: int | float, /) -> float:
+    def __add__(self, value: FloatInt, /) -> float:
         """Return self+value."""
 
-    def __sub__(self, value: int | float, /) -> float:
+    def __sub__(self, value: FloatInt, /) -> float:
         """Return self-value."""
 
-    def __mul__(self, value: int | float, /) -> float:
+    def __mul__(self, value: FloatInt, /) -> float:
         """Return self*value."""
 
-    def __floordiv__(self, value: int | float, /) -> float:
+    def __floordiv__(self, value: FloatInt, /) -> float:
         """Return self//value."""
 
-    def __truediv__(self, value: int | float, /) -> float:
+    def __truediv__(self, value: FloatInt, /) -> float:
         """Return self/value."""
 
-    def __mod__(self, value: int | float, /) -> float:
+    def __mod__(self, value: FloatInt, /) -> float:
         """Return self%value."""
 
-    def __divmod__(self, value: int | float, /) -> (float, float):
+    def __divmod__(self, value: FloatInt, /) -> (float, float):
         """Return divmod(self, value)."""
 
     def __pow__(self, value: int, mod: None = None, /) -> float:
         """Return pow(self, value, mod)."""
     # positive __value -> float; negative __value -> complex
     # return type must be Any as `float | complex` causes too many false-positive errors
-    def __pow__(self, value: int | float, mod: None = None, /) -> dynamic
+    def __pow__(self, value: FloatInt, mod: None = None, /) -> dynamic
 
-    def __radd__(self, value: int | float, /) -> float:
+    def __radd__(self, value: FloatInt, /) -> float:
         """Return value+self."""
 
-    def __rsub__(self, value: int | float, /) -> float:
+    def __rsub__(self, value: FloatInt, /) -> float:
         """Return value-self."""
 
-    def __rmul__(self, value: int | float, /) -> float:
+    def __rmul__(self, value: FloatInt, /) -> float:
         """Return value*self."""
 
-    def __rfloordiv__(self, value: int | float, /) -> float:
+    def __rfloordiv__(self, value: FloatInt, /) -> float:
         """Return value//self."""
 
-    def __rtruediv__(self, value: int | float, /) -> float:
+    def __rtruediv__(self, value: FloatInt, /) -> float:
         """Return value/self."""
 
-    def __rmod__(self, value: int | float, /) -> float:
+    def __rmod__(self, value: FloatInt, /) -> float:
         """Return value%self."""
 
-    def __rdivmod__(self, value: int | float, /) -> (float, float):
+    def __rdivmod__(self, value: FloatInt, /) -> (float, float):
         """Return divmod(value, self)."""
 
     def __rpow__(self, value: PositiveInteger, mod: None = None, /) -> float:
         """Return pow(value, self, mod)."""
     def __rpow__(self, value: NegativeInteger, mod: None = None, /) -> complex
     # Returning `complex` for the general case gives too many false-positive errors.
-    def __rpow__(self, value: int | float, mod: None = None, /) -> dynamic
+    def __rpow__(self, value: FloatInt, mod: None = None, /) -> dynamic
 
     def __getnewargs__(self) -> (float,)
     def __trunc__(self) -> int:
@@ -701,10 +725,10 @@ class float:
 
     override def __eq__(self, value: object, /) -> bool
     override def __ne__(self, value: object, /) -> bool
-    def __lt__(self, value: int | float, /) -> bool
-    def __le__(self, value: int | float, /) -> bool
-    def __gt__(self, value: int | float, /) -> bool
-    def __ge__(self, value: int | float, /) -> bool
+    def __lt__(self, value: FloatInt, /) -> bool
+    def __le__(self, value: FloatInt, /) -> bool
+    def __gt__(self, value: FloatInt, /) -> bool
+    def __ge__(self, value: FloatInt, /) -> bool
     def __neg__(self) -> float:
         """-self"""
 
@@ -728,7 +752,7 @@ class float:
         """Formats the float according to format_spec."""
 
     if sys.version_info >= (3, 14):
-        class def from_number(cls, number: int | float | SupportsIndex | SupportsFloat, /) -> Self:
+        class def from_number(cls, number: SupportsIndex | SupportsFloat, /) -> Self:
             """Convert real number to a floating-point number."""
 
 @disjoint_base
@@ -747,7 +771,7 @@ class complex:
         real: int | float | complex | SupportsComplex | SupportsFloat | SupportsIndex = 0,
         imag: int | float | complex | SupportsFloat | SupportsIndex = 0,
     ) -> Self
-    def __new__(cls, real: str | SupportsComplex | SupportsFloat | SupportsIndex | int | float | complex) -> Self
+    def __new__(cls, real: str | SupportsComplex | SupportsFloat | SupportsIndex | complex | float | int) -> Self
 
     let real: float
 
@@ -756,34 +780,34 @@ class complex:
     def conjugate(self) -> complex:
         """Return the complex conjugate of its argument. (3-4j).conjugate() == 3+4j."""
 
-    def __add__(self, value: int | float | complex, /) -> complex:
+    def __add__(self, value: complex | float | int, /) -> complex:
         """Return self+value."""
 
-    def __sub__(self, value: int | float | complex, /) -> complex:
+    def __sub__(self, value: complex | float | int, /) -> complex:
         """Return self-value."""
 
-    def __mul__(self, value: int | float | complex, /) -> complex:
+    def __mul__(self, value: complex | float | int, /) -> complex:
         """Return self*value."""
 
-    def __pow__(self, value: int | float | complex, mod: None = None, /) -> complex:
+    def __pow__(self, value: complex | float | int, mod: None = None, /) -> complex:
         """Return pow(self, value, mod)."""
 
-    def __truediv__(self, value: int | float | complex, /) -> complex:
+    def __truediv__(self, value: complex | float | int, /) -> complex:
         """Return self/value."""
 
-    def __radd__(self, value: int | float | complex, /) -> complex:
+    def __radd__(self, value: complex | float | int, /) -> complex:
         """Return value+self."""
 
-    def __rsub__(self, value: int | float | complex, /) -> complex:
+    def __rsub__(self, value: complex | float | int, /) -> complex:
         """Return value-self."""
 
-    def __rmul__(self, value: int | float | complex, /) -> complex:
+    def __rmul__(self, value: complex | float | int, /) -> complex:
         """Return value*self."""
 
-    def __rpow__(self, value: int | float | complex, mod: None = None, /) -> complex:
+    def __rpow__(self, value: complex | float | int, mod: None = None, /) -> complex:
         """Return pow(value, self, mod)."""
 
-    def __rtruediv__(self, value: int | float | complex, /) -> complex:
+    def __rtruediv__(self, value: complex | float | int, /) -> complex:
         """Return value/self."""
 
     override def __eq__(self, value: object, /) -> bool
@@ -809,7 +833,7 @@ class complex:
             """Convert this value to exact type complex."""
 
     if sys.version_info >= (3, 14):
-        class def from_number(cls, number: int | float | complex | SupportsComplex | SupportsFloat | SupportsIndex, /) -> Self:
+        class def from_number(cls, number: SupportsComplex | SupportsFloat | SupportsIndex, /) -> Self:
             """Convert number to a complex floating-point number."""
 
 @type_check_only
@@ -2377,7 +2401,7 @@ class bytearray(MutableSequence[int]):
 
 private type IntegerFormats = "b" | "B" | "@b" | "@B" | "h" | "H" | "@h" | "@H" | "i" | "I" | "@i" | "@I" | "l" | "L" | "@l" | "@L" | "q" | "Q" | "@q" | "@Q" | "P" | "@P"
 
-final class memoryview[in out I = int](Sequence[I]):
+final class memoryview[in out I in (int, bytes, float, bool) = dynamic](Sequence[I]):
     """Create a new memoryview object which references the given object."""
 
     let format: str
@@ -2419,7 +2443,7 @@ final class memoryview[in out I = int](Sequence[I]):
         """Cast a memoryview to a new format or shape."""
     def cast(self, format: "f" | "@f" | "d" | "@d", shape: list[int] | (*: int) = ...) -> memoryview[int | float]
     def cast(self, format: "?", shape: list[int] | (*: int) = ...) -> memoryview[bool]
-    def cast(self, format: IntegerFormats, shape: list[int] | (*: int) = ...) -> memoryview
+    def cast(self, format: IntegerFormats, shape: list[int] | (*: int) = ...) -> memoryview[int]
 
     override def __getitem__(self, key: SupportsIndex | (*: SupportsIndex), /) -> I:
         """Return self[key]."""
@@ -2906,15 +2930,15 @@ if sys.version_info >= (3, 15):
         """
 
         def __new__(cls, /) -> frozendict[dynamic, dynamic]
-        def __new__(cls: type[frozendict[str, Value]], /, **kwargs: Value) -> frozendict[str, Value]
-        def __new__(cls, map: SupportsKeysAndGetItem[Key, Value], /) -> frozendict[Key, Value]
-        def __new__(
-            cls: type[frozendict[str, Value]], map: SupportsKeysAndGetItem[str, Value], /, **kwargs: Value
-        ) -> frozendict[str, Value]
-        def __new__(cls, iterable: Iterable[(Key, Value)], /) -> frozendict[Key, Value]
-        def __new__(
-            cls: type[frozendict[str, Value]], iterable: Iterable[(str, Value)], /, **kwargs: Value
-        ) -> frozendict[str, Value]
+        def __new__[VT](cls: type[frozendict[str, VT]], /, **kwargs: VT) -> frozendict[str, VT]
+        def __new__[VT](cls, map: SupportsKeysAndGetItem[Key, VT], /) -> frozendict[Key, VT]
+        def __new__[VT](
+            cls: type[frozendict[str, VT]], map: SupportsKeysAndGetItem[str, VT], /, **kwargs: VT
+        ) -> frozendict[str, VT]
+        def __new__[VT](cls, iterable: Iterable[(Key, VT)], /) -> frozendict[Key, VT]
+        def __new__[VT](
+            cls: type[frozendict[str, VT]], iterable: Iterable[(str, VT)], /, **kwargs: VT
+        ) -> frozendict[str, VT]
 
         def copy(self) -> frozendict[Key, Value]:
             """Return a shallow copy of the frozendict."""
@@ -2949,6 +2973,8 @@ if sys.version_info >= (3, 15):
         override def __iter__(self) -> Iterator[Key]:
             """Implement iter(self)."""
 
+        override def __eq__(self, value: object, /) -> bool
+        override def __ne__(self, value: object, /) -> bool
         override def __hash__(self) -> int
         def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
             """frozendicts are generic over two types, signifying (respectively) the types of the frozendict's keys and values"""
@@ -3031,41 +3057,45 @@ class set[in out Element: Hashable](MutableSet[Element]):
     override def __iter__(self) -> Iterator[Element]:
         """Implement iter(self)."""
 
-    override def __and__[WidenElement = Never](self, value: AbstractSet[object], /) -> set[Element | WidenElement]:
+    override def __and__[WidenElement = Never](self, value: set[dynamic] | frozenset[dynamic], /) -> set[Element | WidenElement]:
         """Return self&value."""
 
-    override def __iand__(self, value: AbstractSet[object], /) -> Self:
+    override def __iand__(self, value: set[dynamic] | frozenset[dynamic], /) -> Self:
         """Return self&=value."""
+    def __iand__[R](self, value: SupportsRAnd[set[Element], R], /) -> R
 
-    def __rand__[Other](self, value: set[Other], /) -> set[Other]:
+    override def __rand__[Other](self, value: set[Other], /) -> set[Other]:
         """Return value&self."""
     def __rand__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
-    override def __or__[Other, WidenElement = Never](self, value: AbstractSet[Other], /) -> set[Element | Other | WidenElement]:
+    override def __or__[Other, WidenElement = Never](self, value: set[Other] | frozenset[Other], /) -> set[Element | Other | WidenElement]:
         """Return self|value."""
 
-    override def __ior__(self, value: AbstractSet[Element], /) -> Self:
+    override def __ior__(self, value: set[Element] | frozenset[Element], /) -> Self:
         """Return self|=value."""
+    def __ior__[R](self, value: SupportsROr[set[Element], R], /) -> R
 
-    def __ror__[Other, WidenElement = Never](self, value: set[Other], /) -> set[Element | Other | WidenElement]:
+    override def __ror__[Other, WidenElement = Never](self, value: set[Other], /) -> set[Element | Other | WidenElement]:
         """Return value|self."""
     def __ror__[Other](self, value: frozenset[Other], /) -> frozenset[Element | Other]
 
-    override def __sub__[WidenElement = Never](self, value: AbstractSet[object], /) -> set[Element | WidenElement]:
+    override def __sub__[WidenElement = Never](self, value: set[dynamic] | frozenset[dynamic], /) -> set[Element | WidenElement]:
         """Return self-value."""
 
-    override def __isub__(self, value: AbstractSet[object], /) -> Self:
+    override def __isub__(self, value: set[dynamic] | frozenset[dynamic], /) -> Self:
         """Return self-=value."""
+    def __isub__[R](self, value: SupportsRSub[set[Element], R], /) -> R
 
-    def __rsub__[Other](self, value: set[Other], /) -> set[Other]:
+    override def __rsub__[Other](self, value: set[Other], /) -> set[Other]:
         """Return value-self."""
     def __rsub__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
     override def __xor__[Other, WidenElement = Never](self, value: set[Other] | frozenset[Other], /) -> set[Element | Other | WidenElement]:
         """Return self^value."""
 
-    override def __ixor__(self, value: AbstractSet[Element], /) -> Self:
+    override def __ixor__(self, value: set[Element] | frozenset[Element], /) -> Self:
         """Return self^=value."""
+    def __ixor__[R](self, value: SupportsRXor[set[Element], R], /) -> R
 
     override def __rxor__[Other, WidenElement = Never](self, value: set[Other], /) -> set[Element | Other | WidenElement]:
         """Return value^self."""
@@ -3120,24 +3150,26 @@ class frozenset[out Element: Hashable](AbstractSet[Element]):
     override def __iter__(self) -> Iterator[Element]:
         """Implement iter(self)."""
 
-    override def __and__(self, value: AbstractSet[object], /) -> frozenset[Element]:
+    # The binary operators only support set and frozenset. For other operands,
+    # Python falls back to the operand's reflected method.
+    override def __and__(self, value: set[dynamic] | frozenset[dynamic], /) -> frozenset[Element]:
         """Return self&value."""
 
-    def __rand__[Other](self, value: set[Other], /) -> set[Other]:
+    override def __rand__[Other](self, value: set[Other], /) -> set[Other]:
         """Return value&self."""
     def __rand__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
-    override def __or__[Other](self, value: AbstractSet[Other], /) -> frozenset[Element | Other]:
+    override def __or__[Other](self, value: set[Other] | frozenset[Other], /) -> frozenset[Element | Other]:
         """Return self|value."""
 
-    def __ror__[Other](self, value: set[Other], /) -> set[Element | Other]:
+    override def __ror__[Other](self, value: set[Other], /) -> set[Element | Other]:
         """Return value|self."""
     def __ror__[Other](self, value: frozenset[Other], /) -> frozenset[Element | Other]
 
-    override def __sub__(self, value: AbstractSet[object], /) -> frozenset[Element]:
+    override def __sub__(self, value: set[dynamic] | frozenset[dynamic], /) -> frozenset[Element]:
         """Return self-value."""
 
-    def __rsub__[Other](self, value: set[Other], /) -> set[Other]:
+    override def __rsub__[Other](self, value: set[Other], /) -> set[Other]:
         """Return value-self."""
     def __rsub__[Other](self, value: frozenset[Other], /) -> frozenset[Other]
 
@@ -3279,6 +3311,9 @@ class property:
         fdel: ((dynamic) -> None)? = None,
         doc: str? = None,
     )
+    def __set_name__(self, owner: type, name: str, /):
+        """Method to set name of a property."""
+
     def getter(self, fget: (dynamic) -> dynamic, /) -> property:
         """Descriptor to obtain a copy of the property with a different getter."""
 
@@ -4216,7 +4251,7 @@ def pow(base: int, exp: PositiveInteger, mod: None = None) -> int
 def pow(base: int, exp: NegativeInteger, mod: None = None) -> float
 
 # int base & positive-int exp -> int; int base & negative-int exp -> float
-# return type must be Any as `int | float` causes too many false-positive errors
+# return type must be Any as `float | int` causes too many false-positive errors
 def pow(base: int, exp: int, mod: None = None) -> dynamic
 def pow(base: PositiveInteger, exp: int | float, mod: None = None) -> float
 def pow(base: NegativeInteger, exp: int | float, mod: None = None) -> complex
@@ -4225,12 +4260,12 @@ def pow(base: int | float, exp: int, mod: None = None) -> float
 # float base & float exp could return float or complex
 # return type must be Any (same as complex base, complex exp),
 # as `float | complex` causes too many false-positive errors
-def pow(base: int | float, exp: int | float | complex | SupportsSomeKindOfPow, mod: None = None) -> dynamic
-def pow(base: int | float | complex, exp: int | float | complex | SupportsSomeKindOfPow, mod: None = None) -> complex
+def pow(base: int | float, exp: complex | float | int | SupportsSomeKindOfPow, mod: None = None) -> dynamic
+def pow(base: int | float | complex, exp: complex | float | int | SupportsSomeKindOfPow, mod: None = None) -> complex
 def pow[E, Element](base: SupportsPow2[E, Element], exp: E, mod: None = None) -> Element
 def pow[E, Element](base: SupportsPow3NoneOnly[E, Element], exp: E, mod: None = None) -> Element
 def pow[E, M, Element](base: SupportsPow3[E, M, Element], exp: E, mod: M) -> Element
-def pow(base: SupportsSomeKindOfPow, exp: int | float, mod: None = None) -> dynamic
+def pow(base: SupportsSomeKindOfPow, exp: float | int, mod: None = None) -> dynamic
 def pow(base: SupportsSomeKindOfPow, exp: int | float | complex, mod: None = None) -> complex
 
 quit: _sitebuiltins.Quitter
@@ -4433,7 +4468,7 @@ if sys.version_info >= (3, 15):
         locals: Mapping[str, object]? = None,
         fromlist: Sequence[str]? = (),
         level: int = 0,
-    ) -> dynamic:
+    ) -> types.LazyImportType:
         """Lazily imports a module.
 
         Returns either the module to be imported or a imp.lazy_module object

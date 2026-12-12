@@ -860,7 +860,7 @@ async def check(a: int | None):
     assert a
 
 async def f(x: int | None):
-    check(x)  # error: [unused-awaitable]
+    check(x)  # error: [unused-coroutine]
     reveal_type(x)  # revealed: int | None
 ```
 

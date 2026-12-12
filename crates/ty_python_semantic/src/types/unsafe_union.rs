@@ -28,10 +28,8 @@ use crate::place::{
 };
 use crate::types::ProgramEnvironment;
 use crate::types::set_theoretic::UnionType;
-use crate::types::variance::{VarianceInferable, VarianceTerm};
-use crate::types::{
-    BoundTypeVarIdentity, InstanceProjection, Type, TypeQualifiers, TypeVarVariance, visitor,
-};
+use crate::types::variance::{VarianceContext, VarianceInferable, VarianceTerm};
+use crate::types::{InstanceProjection, Type, TypeQualifiers, TypeVarVariance, visitor};
 
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct UnsafeUnionType<'db> {
@@ -330,18 +328,13 @@ impl<'db> VarianceInferable<'db> for UnsafeUnionType<'db> {
     /// An `UnsafeUnion` is invariant in its elements: each one is reachable in both
     /// directions (a value can be assigned *to* the type through it, and read *out* of the
     /// type as it), so neither polarity alone describes it.
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         VarianceTerm::join(
-            db,
-            self.elements(db).iter().map(|element| {
+            context.db,
+            self.elements(context.db).iter().map(|element| {
                 element
                     .with_polarity(TypeVarVariance::Invariant)
-                    .variance_of(db, env, typevar)
+                    .build_variance_term(context)
             }),
         )
     }

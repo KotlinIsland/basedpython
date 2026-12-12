@@ -33,7 +33,7 @@ The sqlite3 module is written by Gerhard Häring <gh@ghaering.de>.
 """
 
 import sys
-from _typeshed import MaybeNone, ReadableBuffer, StrOrBytesPath, SupportsLenAndGetItem, Unused
+from _typeshed import FloatInt, MaybeNone, ReadableBuffer, StrOrBytesPath, SupportsLenAndGetItem, Unused
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from sqlite3.dbapi2 export (
     PARSE_COLNAMES,
@@ -248,7 +248,7 @@ if sys.version_info >= (3, 11):
 if sys.version_info < (3, 12):
     from sqlite3.dbapi2 export enable_shared_cache, version
 
-private type SqliteData = str | ReadableBuffer | int | float | None
+private type SqliteData = str | ReadableBuffer | float | int | None
 # Data that is passed through adapters can be of any type accepted by an adapter.
 private type AdaptedInputData = SqliteData | dynamic
 # The Mapping must really be a dict, but making it invariant is too annoying.
@@ -342,7 +342,7 @@ class Connection:
         def __init__(
             self,
             database: StrOrBytesPath,
-            timeout: int | float = 5.0,
+            timeout: FloatInt = 5.0,
             detect_types: int = 0,
             isolation_level: _IsolationLevel = "DEFERRED",
             check_same_thread: bool = True,
@@ -355,7 +355,7 @@ class Connection:
         def __init__(
             self,
             database: StrOrBytesPath,
-            timeout: int | float = 5.0,
+            timeout: FloatInt = 5.0,
             detect_types: int = 0,
             isolation_level: _IsolationLevel = "DEFERRED",
             check_same_thread: bool = True,
@@ -567,7 +567,7 @@ class Connection:
         pages: int = -1,
         progress: ((int, int, int) -> object)? = None,
         name: str = "main",
-        sleep: int | float = 0.25,
+        sleep: FloatInt = 0.25,
     ):
         """Makes a backup of the database."""
 

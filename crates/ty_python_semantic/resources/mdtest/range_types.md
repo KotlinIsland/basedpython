@@ -389,6 +389,45 @@ def _(literals_2: Literal[0, 1], flag: bool):
     reveal_type(literals_8192 if flag else -5)  # revealed: LiteralRange[-5, 8192]
 ```
 
+a value that reaches the union after it has widened joins the range, so the same values give the
+same range in whatever order they come:
+
+```py
+from typing import Literal
+
+Digit = Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+
+def _(a: Digit, b: Digit, c: Digit, d: Digit):
+    high = (a * 10 + b) << 8
+    low = c * 10 + d
+
+    reveal_type(low | high)  # revealed: LiteralRange[0, 25444]
+    reveal_type((99 << 8) - high + low)  # revealed: LiteralRange[0, 25444]
+```
+
+### A widened range another member absorbs
+
+a member that absorbs the widened range takes it out of the union, and the int literals after it
+start a set of their own, which is not widened:
+
+```by
+from typing import Literal, Union
+from ty_extensions import Intersection, Not, LiteralRange
+
+Positive = Intersection[int, Not[LiteralRange[None, 0]]]
+
+def _(bits: Literal[0, 1]):
+    bits_4 = 2 * bits + bits
+    bits_16 = 4 * bits_4 + bits_4
+    bits_256 = 16 * bits_16 + bits_16
+    bits_4096 = 16 * bits_256 + bits_16
+    evens = 2 * bits_4096 + 2
+    odds = 2 * bits_4096 + 3
+
+    def f(x: Union[typeof evens, typeof odds, Literal[9000], Positive, Literal[-7], Literal[-100]]):
+        reveal_type(x)  # revealed: (int & not LiteralRange[None, 0]) | -7 | -100
+```
+
 ### Joining intersections
 
 Two intersections with the same positive part, whose negative parts differ only in their int

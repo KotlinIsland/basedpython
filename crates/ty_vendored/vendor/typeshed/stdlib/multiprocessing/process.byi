@@ -1,4 +1,5 @@
 import sys
+from _typeshed import FloatInt
 from collections.abc import Iterable, Mapping
 
 __all__ = ["BaseProcess", "current_process", "active_children", "parent_process"]
@@ -76,7 +77,7 @@ class BaseProcess:
         an error to call this method if the child process is still running.
         """
 
-    def join(self, timeout: (int | float)? = None):
+    def join(self, timeout: FloatInt? = None):
         """
         Wait until child process terminates
         """

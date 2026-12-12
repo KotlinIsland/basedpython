@@ -123,7 +123,7 @@ def make() -> None:
 
     #[test]
     fn a_builtin_is_its_stub() {
-        assert_snapshot!(test().type_declaration("builtins.list"), @"class builtins.list at stdlib/builtins.byi:2659");
+        assert_snapshot!(test().type_declaration("builtins.list"), @"class builtins.list at stdlib/builtins.byi:2683");
     }
 
     /// a module whose source imports a class from where it is implemented, as `collections` does

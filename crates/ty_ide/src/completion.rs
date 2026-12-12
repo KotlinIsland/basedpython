@@ -378,15 +378,7 @@ pub fn completion<'db>(
                         &importer,
                         &members,
                         context.cursor.is_in_type_expression(&model),
-                        |module_name: &ModuleName, symbol: &str| match settings.import_style {
-                            AutoImportStyle::FromImport => {
-                                ImportRequest::import_from(module_name.as_str(), symbol)
-                            }
-                            AutoImportStyle::ModuleImport => {
-                                ImportRequest::import(module_name.as_str(), symbol)
-                            }
-                        },
-                        &mut completions,
+                        AutoImportTargets::Completions(&mut completions, settings.import_style),
                     );
                 }
             }
@@ -955,7 +947,7 @@ impl<'db> CompletionBuilder<'db> {
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
         });
         let (label, insert, insert_text_format, command) = if insert_is_a_bare_name
-            && collection_context.should_complete_callable_parentheses(kind)
+            && collection_context.should_complete_callable_parentheses(db, kind, self.ty)
         {
             let label = self.insert.unwrap_or_else(|| self.name.clone());
             // a call that takes nothing has nothing to type between its parentheses, so the
@@ -1653,10 +1645,26 @@ impl<'m> ContextCursor<'m> {
     }
 
     fn next_token_is_open_parenthesis(&self) -> bool {
+        // the name the cursor is in is the one completed, so the `(` that counts is the one
+        // after that name: `ca<CURSOR>ll()` is already a call
+        let mut completed_name_end = self.offset;
+        for token in self.tokens.at_offset(self.offset) {
+            if token.start() < self.offset
+                && self.offset < token.end()
+                && !is_name_like_token(&token)
+            {
+                return false;
+            }
+            if token.start() < self.offset && is_name_like_token(&token) {
+                completed_name_end = token.end();
+            }
+        }
         self.tokens
-            .at_offset(self.offset)
-            .last()
-            .is_some_and(|token| token.kind() == TokenKind::Lpar)
+            .after(completed_name_end)
+            .first()
+            .is_some_and(|token| {
+                token.kind() == TokenKind::Lpar && token.start() == completed_name_end
+            })
     }
 
     fn is_in_decorator_name(&self) -> bool {
@@ -2811,12 +2819,24 @@ impl<'db> CollectionContext<'db> {
         false
     }
 
-    fn should_complete_callable_parentheses(&self, kind: Option<CompletionKind>) -> bool {
+    fn should_complete_callable_parentheses(
+        &self,
+        db: &'db dyn Db,
+        kind: Option<CompletionKind>,
+        ty: Option<Type<'db>>,
+    ) -> bool {
         match kind {
             Some(CompletionKind::Function | CompletionKind::Method) => {
                 self.complete_function_and_method_parentheses
             }
-            Some(CompletionKind::Class) => self.complete_class_parentheses,
+            Some(CompletionKind::Class) => {
+                // Prefer member access when an enum has known members. An empty enum
+                // can instead be called to create a new enum class.
+                self.complete_class_parentheses
+                    && !ty
+                        .and_then(Type::as_class_literal)
+                        .is_some_and(|class| class.has_known_enum_members(db))
+            }
             _ => false,
         }
     }
@@ -3341,13 +3361,12 @@ pub(crate) fn unresolved_fixes<'db>(
     node: AnyNodeRef,
 ) -> UnresolvedFixes {
     let query = UserQuery::exactly(symbol);
-    let ctx = CollectionContext::none();
 
     let importer = import_order::importer(db, file, parsed);
     let members = importer.members_in_scope_at(node, node.start());
 
-    // Request imports we could add to put the symbol in scope
-    let mut completions = Completions::new(db, file, ctx.clone(), query.clone());
+    let mut imports = Completions::new(db, file, CollectionContext::none(), query.clone());
+    let mut qualifications = Completions::new(db, file, CollectionContext::none(), query);
     add_unimported_completions(
         db,
         file,
@@ -3356,27 +3375,13 @@ pub(crate) fn unresolved_fixes<'db>(
         // the name this fixes is unresolved, so it is not one of the names a
         // basedpython file has without an import — those resolve
         false,
-        |module_name: &ModuleName, symbol: &str| {
-            ImportRequest::import_from(module_name.as_str(), symbol).force()
+        AutoImportTargets::QuickFixes {
+            imports: &mut imports,
+            qualifications: &mut qualifications,
         },
-        &mut completions,
     );
-    let mut imports = completions.into_imports();
-
-    // Request qualifications we could apply to the symbol to make it resolve
-    let mut completions = Completions::new(db, file, ctx, query);
-    add_unimported_completions(
-        db,
-        file,
-        &importer,
-        &members,
-        false,
-        |module_name: &ModuleName, symbol: &str| {
-            ImportRequest::import(module_name.as_str(), symbol).force()
-        },
-        &mut completions,
-    );
-    let qualifications = completions.into_qualifications(node.range());
+    let mut imports = imports.into_imports();
+    let qualifications = qualifications.into_qualifications(node.range());
 
     // an unresolved `np` is the name a common alias would have bound, so offer to write the
     // import that binds it — the same one the completions above `np.` carry
@@ -3389,11 +3394,11 @@ pub(crate) fn unresolved_fixes<'db>(
 }
 
 /// The import that would bind `symbol`, when it is a common alias of a module the project has.
-fn alias_import(
+fn alias_import<'ast>(
     db: &dyn Db,
     file: ProgramFile<'_>,
-    importer: &Importer<'_>,
-    members: &MembersInScope<'_>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
     symbol: &str,
 ) -> Option<ImportEdit> {
     let module_name = common_aliases::module_of(db, symbol)?;
@@ -5275,63 +5280,59 @@ fn add_string_literal_completions<'db>(
     }
 }
 
-/// Adds completions not in scope.
-///
-/// `scoped` should be information about the identified scope
-/// in which the cursor is currently placed.
-///
-/// The completions returned will auto-insert import statements
-/// when selected into `File`.
-fn add_unimported_completions<'db>(
+enum AutoImportTargets<'a, 'db> {
+    /// basedpython: a module's member is imported in `style`
+    Completions(&'a mut Completions<'db>, AutoImportStyle),
+    /// Rank imports and qualifications independently, but share the symbol search and scope.
+    QuickFixes {
+        imports: &'a mut Completions<'db>,
+        qualifications: &'a mut Completions<'db>,
+    },
+}
+
+/// Find importable symbols once, even when a quick fix needs both import styles.
+fn add_unimported_completions<'db, 'ast>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-    importer: &Importer<'_>,
-    members: &MembersInScope<'_>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
     // basedpython: whether a type is being written here, which is where some of
     // the names that need no import mean what they do
     in_type_expression: bool,
-    create_import_request: impl for<'a> Fn(&'a ModuleName, &'a str) -> ImportRequest<'a>,
-    completions: &mut Completions<'db>,
+    mut targets: AutoImportTargets<'_, 'db>,
 ) {
-    // This is redundant since `all_symbols` will also bail
-    // when the query can match everything. But we bail here
-    // to avoid other plausibly costly work when we know we
-    // won't use it.
-    if completions.query.will_match_everything() {
+    let query = match &targets {
+        AutoImportTargets::Completions(completions, _) => &completions.query,
+        AutoImportTargets::QuickFixes { imports, .. } => &imports.query,
+    };
+    let symbols = all_symbols(db, file, &query.pattern);
+    if symbols.is_empty() {
         return;
     }
+    let typed = query.exact.clone();
 
     let source_file = file.file(db);
     let importing_file = ImportingFile::File(source_file, file.resolver_environment(db));
     let model = SemanticModel::new(db, file);
 
-    for symbol in all_symbols(db, file, &completions.query.pattern) {
+    for symbol in symbols {
         if symbol.file() == source_file || symbol.module().is_known(db, KnownModule::Builtins) {
             continue;
         }
 
         let module_name = symbol.module().name(db);
-        let (name, request) = symbol
-            .name_in_file()
-            .map(|name| (name, create_import_request(module_name, name)))
-            .unwrap_or_else(|| {
-                let name = module_name.as_str();
-                (name, ImportRequest::module(name))
-            });
+        let module = module_name.as_str();
+        let member = symbol.name_in_file();
+        let name = member.unwrap_or(module);
 
         // basedpython: a name the file has not imported is one the user is
         // recalling by how it begins, so the letters typed have to start where a
         // word of it does. `ret` offers `return` and `reveal_type` but not the
         // import of `secrets` or `urlretrieve`, which only contain the letters in
         // order, and which would otherwise crowd out the names in scope
-        if let Some(typed) = completions.query.exact.as_deref()
+        if let Some(typed) = typed.as_deref()
             && !matches_from_a_word_start(typed, name)
         {
-            continue;
-        }
-
-        // Don't suggest symbols that are already imported.
-        if members.satisfies(db, importing_file, &request) {
             continue;
         }
 
@@ -5343,25 +5344,53 @@ fn add_unimported_completions<'db>(
             continue;
         }
 
-        let import_action = importer.import(request, members);
+        let add = |target: &mut Completions<'db>, request: Option<ImportRequest<'_>>| {
+            let request = request.unwrap_or(ImportRequest::module(module));
+            // Don't suggest symbols that are already imported.
+            if members.satisfies(db, importing_file, &request) {
+                return;
+            }
 
-        // N.B. We use `add_skip_query` here because `all_symbols`
-        // already takes our query into account.
-        completions.add_skip_query(
-            Completion::builder(name)
-                .qualified(symbol.qualified())
-                .insert(import_action.symbol_text())
-                .kind(symbol.kind().to_completion_kind())
-                .module_name(module_name)
-                .import(import_action.import().cloned())
-                .deprecated(symbol.deprecated())
-                .type_check_only(is_type_check_only_module(db, file, symbol.module()))
-                .module_dependency_kind(ModuleDependencyKind::from_module(
-                    db,
-                    file.file(db),
-                    symbol.module(),
-                )),
-        );
+            let action = importer.import(request, members);
+            // We use `add_skip_query` because `all_symbols` has already matched the query.
+            target.add_skip_query(
+                Completion::builder(name)
+                    .qualified(symbol.qualified())
+                    .insert(action.symbol_text())
+                    .kind(symbol.kind().to_completion_kind())
+                    .module_name(module_name)
+                    .import(action.import().cloned())
+                    .deprecated(symbol.deprecated())
+                    .type_check_only(is_type_check_only_module(db, file, symbol.module()))
+                    .module_dependency_kind(ModuleDependencyKind::from_module(
+                        db,
+                        source_file,
+                        symbol.module(),
+                    )),
+            );
+        };
+        let from_import = member.map(|name| ImportRequest::import_from(module, name));
+        match &mut targets {
+            AutoImportTargets::Completions(completions, style) => {
+                let request = match style {
+                    AutoImportStyle::FromImport => from_import,
+                    AutoImportStyle::ModuleImport => {
+                        member.map(|name| ImportRequest::import(module, name))
+                    }
+                };
+                add(completions, request);
+            }
+            AutoImportTargets::QuickFixes {
+                imports,
+                qualifications,
+            } => {
+                add(imports, from_import.map(ImportRequest::force));
+                add(
+                    qualifications,
+                    member.map(|name| ImportRequest::import(module, name).force()),
+                );
+            }
+        }
     }
 }
 
@@ -5433,11 +5462,11 @@ fn matching_aliases<'db>(db: &'db dyn Db, query: &UserQuery) -> Vec<(&'db str, M
 ///
 /// Accepting one writes the `import numpy as np` that binds the name, so this is the same offer
 /// auto-import makes for a symbol, for the module a name conventionally stands for.
-fn add_alias_completions<'db>(
+fn add_alias_completions<'db, 'ast>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-    importer: &Importer<'_>,
-    members: &MembersInScope<'_>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
     aliases: &[(&str, ModuleName)],
     in_scope: &FxHashSet<CompactString>,
     completions: &mut Completions<'db>,
@@ -5478,12 +5507,12 @@ fn add_alias_completions<'db>(
 /// `np` means numpy in a file that never imported it just as surely as in one that did, so this
 /// offers what an `import numpy as np` would have made available, and carries that import along
 /// with whatever the user accepts.
-fn add_aliased_module_completions<'db>(
+fn add_aliased_module_completions<'db, 'ast>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     model: &SemanticModel<'db>,
-    importer: &Importer<'_>,
-    members: &MembersInScope<'_>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
     expr: &ast::ExprAttribute,
     completions: &mut Completions<'db>,
 ) {
@@ -5535,12 +5564,12 @@ fn add_aliased_module_completions<'db>(
 /// `Asdf.n` in a file that never imported `Asdf` still names the class an import would bind, so
 /// this offers that class's members, and carries the `from mod import Asdf` along with whatever
 /// the user accepts. The same goes for a whole module: `mod.A` offers what `import mod` reaches.
-fn add_unimported_attribute_completions<'db>(
+fn add_unimported_attribute_completions<'db, 'ast>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     model: &SemanticModel<'db>,
-    importer: &Importer<'_>,
-    members: &MembersInScope<'_>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
     expr: &ast::ExprAttribute,
     completions: &mut Completions<'db>,
 ) {
@@ -5712,30 +5741,9 @@ fn attribute_chain(expr: &ast::ExprAttribute) -> Option<(&ast::ExprName, Vec<&st
 /// The kind of tokens identified under the cursor.
 #[derive(Debug)]
 enum CompletionTargetTokens<'t> {
-    /// A `object.attribute` token form was found, where
-    /// `attribute` may be empty.
-    ///
-    /// This requires an identifier token followed by a dot token.
-    ///
-    /// This is "possibly" an `object.attribute` because
-    /// the object token may not correspond to an object
-    /// or it may correspond to *part* of an object.
-    /// This is resolved when we try to find an overlapping
-    /// AST `ExprAttribute` node later. If we couldn't, then
-    /// this is probably not an `object.attribute`.
-    PossibleObjectDot {
-        /// The token preceding the dot.
-        object: &'t Token,
-        /// The token, if non-empty, following the dot.
-        ///
-        /// For right now, this is only used to determine which
-        /// module in an `import` statement to return submodule
-        /// completions for. But we could use it for other things,
-        /// like only returning completions that start with a prefix
-        /// corresponding to this token.
-        #[expect(dead_code)]
-        attribute: Option<&'t Token>,
-    },
+    /// A dot from a possible `object.attribute` access.
+    /// The attribute name may be missing.
+    PossibleObjectDot { dot: &'t Token },
     /// A token was found under the cursor, but it didn't
     /// match any of our anticipated token patterns.
     Generic { token: &'t Token },
@@ -5747,29 +5755,15 @@ enum CompletionTargetTokens<'t> {
 impl<'t> CompletionTargetTokens<'t> {
     /// Look for the best matching token pattern at the given offset.
     fn find(cursor: &ContextCursor<'t>) -> Option<CompletionTargetTokens<'t>> {
-        static OBJECT_DOT_EMPTY: [TokenKind; 1] = [TokenKind::Dot];
-
         let before = cursor.tokens_before;
         Some(
-            // Our strategy when it comes to `object.attribute` here is
-            // to look for the `.` and then take the token immediately
-            // preceding it. Later, we look for an `ExprAttribute` AST
-            // node that overlaps (even partially) with this token. And
-            // that's the object we try to complete attributes for.
-            if let Some([_dot]) = token_suffix_by_kinds(before, OBJECT_DOT_EMPTY) {
-                let object = before[..before.len() - 1].last()?;
-                CompletionTargetTokens::PossibleObjectDot {
-                    object,
-                    attribute: None,
-                }
-            } else if let [.., object, dot, attribute] = before
+            if let Some([dot]) = token_suffix_by_kinds(before, [TokenKind::Dot]) {
+                CompletionTargetTokens::PossibleObjectDot { dot }
+            } else if let [.., dot, attribute] = before
                 && dot.kind() == TokenKind::Dot
                 && is_name_like_token(attribute)
             {
-                CompletionTargetTokens::PossibleObjectDot {
-                    object,
-                    attribute: Some(attribute),
-                }
+                CompletionTargetTokens::PossibleObjectDot { dot }
             } else if let Some([_]) = token_suffix_by_kinds(before, [TokenKind::Ellipsis]) {
                 // Similarly as above. If we've just typed an ellipsis,
                 // then we shouldn't show completions. Note that
@@ -5788,35 +5782,11 @@ impl<'t> CompletionTargetTokens<'t> {
 
     /// Returns a corresponding AST node for these tokens.
     ///
-    /// `offset` should be the offset of the cursor.
-    ///
     /// If no plausible AST node could be found, then `None` is returned.
     fn ast(&self, cursor: &ContextCursor<'t>) -> Option<CompletionTargetAst<'t>> {
         match *self {
-            CompletionTargetTokens::PossibleObjectDot { object, .. } => {
-                let covering_node = cursor
-                    .covering_node(object.range())
-                    .find_last(|node| {
-                        // We require that the end of the node range not
-                        // exceed the cursor offset. This avoids selecting
-                        // a node "too high" in the AST in cases where
-                        // completions are requested in the middle of an
-                        // expression. e.g., `foo.<CURSOR>.bar`.
-                        if node.is_expr_attribute() {
-                            return node.range().end() <= cursor.offset;
-                        }
-                        // For import statements though, they can't be
-                        // nested, so we don't care as much about the
-                        // cursor being strictly after the statement.
-                        // And indeed, sometimes it won't be! e.g.,
-                        //
-                        //   import re, os.p<CURSOR>, zlib
-                        //
-                        // So just return once we find an import.
-                        node.is_stmt_import() || node.is_stmt_import_from()
-                    })
-                    .ok()?;
-                match covering_node.node() {
+            CompletionTargetTokens::PossibleObjectDot { dot } => {
+                match cursor.covering_node(dot.range()).node() {
                     ast::AnyNodeRef::ExprAttribute(expr) => {
                         Some(CompletionTargetAst::ObjectDot { expr })
                     }
@@ -8464,7 +8434,7 @@ Meta.<CURSOR>
                 __getattribute__() :: def __getattribute__(self, name: str, /) -> Any
                 __getstate__() :: def __getstate__(self) -> object
                 __hash__() :: def __hash__(self) -> int
-                __init__() :: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: dict[str, Any], /, **kwds: Any) -> None]
+                __init__() :: Overload[(self, o: object, /) -> None, (self, name: str, bases: tuple[type, ...], dict: _TypeNamespace, /, **kwds: Any) -> None]
                 __init_subclass__() :: bound method <class 'Meta'>.__init_subclass__()
                 __instancecheck__() :: def __instancecheck__(self, instance: Any, /) -> bool
                 __itemsize__ :: int
@@ -8908,6 +8878,26 @@ bar(o<CURSOR>
             @"
         okay=
         foo
+        "
+        );
+    }
+
+    #[test]
+    fn call_keyword_argument_before_next_statement() {
+        let builder = completion_test_builder(
+            r#"
+            print(<CURSOR>
+            if True: pass
+            "#,
+        );
+
+        assert_snapshot!(
+            builder.skip_keywords().skip_builtins().skip_auto_import().build().snapshot(),
+            @"
+        end=
+        file=
+        flush=
+        sep=
         "
         );
     }
@@ -9423,6 +9413,68 @@ Re<CURSOR>
             .build()
             .contains("isdisjoint")
             .not_contains("isinstance");
+    }
+
+    #[test]
+    fn attribute_access_cursor_inside_existing_name() {
+        // basedpython completes a method with its parentheses unless a `(` follows the name
+        // the cursor is in
+        for (expression, expected) in [
+            ("service.client.<CURSOR>call()", "call()\nclose()"),
+            ("service.client.ca<CURSOR>ll().upper()", "call"),
+        ] {
+            let source = format!(
+                "
+                class Client:
+                    def call(self) -> str: ...
+                    def close(self) -> None: ...
+
+                class Service:
+                    client: Client
+                    cancel: int
+
+                service = Service()
+                {expression}
+                ",
+            );
+            let builder = completion_test_builder(&source)
+                .skip_auto_import()
+                .skip_dunders()
+                .skip_postfix_templates();
+
+            let completions = builder.build();
+
+            assert_eq!(completions.snapshot(), expected, "{expression}");
+        }
+    }
+
+    #[test]
+    fn attribute_access_cursor_before_following_dot() {
+        for expression in [
+            "service.client<CURSOR>.client_only",
+            "service. <CURSOR>.client_only",
+        ] {
+            let source = format!(
+                "
+                class Client:
+                    client_only: int
+
+                class Service:
+                    client: Client
+
+                service = Service()
+                {expression}
+                ",
+            );
+            let builder = completion_test_builder(&source)
+                .skip_auto_import()
+                .skip_dunders()
+                .skip_postfix_templates();
+
+            let completions = builder.build();
+
+            assert_eq!(completions.snapshot(), "client", "{expression}");
+        }
     }
 
     #[test]
@@ -11775,6 +11827,38 @@ func("<CURSOR>")
         w :: Literal["w"]
         "#,
         );
+    }
+
+    #[test]
+    fn string_literal_completions_follow_earlier_overload_arguments() {
+        for (call, expected) in [
+            (r#"func(0, "<CURSOR>")"#, "read"),
+            (r#"func(1, "<CURSOR>")"#, "write"),
+            (r#"func(1, "<CURSOR>"#, "write"),
+            (r#"func(1, "<CURSOR>read")"#, "write"),
+            (r#"func(2, "<CURSOR>")"#, "<No completions found>"),
+            (r#"func(3, "<CURSOR>")"#, "read\nwrite"),
+            (r#"func(key, "<CURSOR>")"#, "read\nwrite"),
+        ] {
+            let source = format!(
+                r#"
+from typing import Literal, overload
+
+@overload
+def func(key: Literal[0], mode: Literal["read"]) -> int: ...
+@overload
+def func(key: Literal[1], mode: Literal["write"]) -> str: ...
+@overload
+def func(key: Literal[2], mode: str) -> str: ...
+def func(key: int, mode: str) -> int | str: ...
+
+def example(key: Literal[0, 1]):
+    {call}
+"#
+            );
+            let builder = completion_test_builder(&source);
+            assert_eq!(builder.build().snapshot(), expected, "{call}");
+        }
     }
 
     #[test]
@@ -17235,6 +17319,84 @@ value = Call<CURSOR>
             builder.skip_auto_import().skip_builtins().build().snapshot(),
             @"CallableType()",
         );
+    }
+
+    #[test]
+    fn complete_class_parentheses_enum_subclass_of_subclass() {
+        let builder = completion_test_builder(
+            "\
+from enum import Enum
+
+class Base(Enum):
+    pass
+
+class Mid(Base):
+    pass
+
+class Foo(Mid):
+    C = 'C'
+
+value = Fo<CURSOR>
+",
+        );
+        assert_snapshot!(
+            builder
+                .skip_auto_import()
+                .complete_function_parentheses()
+                .filter(|completion| completion.name == "Foo")
+                .build()
+                .snapshot(),
+            @"Foo",
+        );
+    }
+
+    #[test]
+    fn complete_class_parentheses_str_enum() {
+        let builder = completion_test_builder(
+            "\
+from enum import StrEnum
+
+class Foo(StrEnum):
+    A = 'A'
+
+value = Fo<CURSOR>
+",
+        );
+        assert_snapshot!(
+            builder
+                .skip_auto_import()
+                .complete_function_parentheses()
+                .filter(|completion| completion.name == "Foo")
+                .build()
+                .snapshot(),
+            @"Foo",
+        );
+    }
+
+    #[test]
+    fn empty_enums_complete_with_parentheses() {
+        let builder = completion_test_builder(
+            "
+            from enum import Enum
+
+            class PaletteBase(Enum):
+                pass
+
+            PaletteFactory = Enum('PaletteFactory', [])
+            PaletteMembers = Enum('PaletteMembers', 'RED')
+
+            value = Palette<CURSOR>
+            ",
+        )
+        .skip_auto_import()
+        .skip_builtins()
+        .complete_function_parentheses();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        PaletteBase()
+        PaletteFactory()
+        PaletteMembers
+        ");
     }
 
     #[test]

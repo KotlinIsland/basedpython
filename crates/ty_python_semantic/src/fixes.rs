@@ -692,12 +692,14 @@ fn prepare_fixes(
             }
 
             let db = db.as_ref();
-            let python_file = crate::types::context::chosen_python_file(db, file.file);
-            let parsed = parsed_module(db, python_file);
+            salsa::attach_allow_change(db, || {
+                let python_file = crate::types::context::chosen_python_file(db, file.file);
+                let parsed = parsed_module(db, python_file);
 
-            if !parsed.load(db).has_syntax_errors() {
-                *fixes = Some(fix_mode.fixes(db, python_file, fixable.iter().copied()));
-            }
+                if !parsed.load(db).has_syntax_errors() {
+                    *fixes = Some(fix_mode.fixes(db, python_file, fixable.iter().copied()));
+                }
+            });
         });
 
     if cancellation_token.is_cancelled() {
@@ -757,12 +759,10 @@ where
             for (mut file, applied_fixes) in changes {
                 let db = db.dyn_clone();
 
-                scope.spawn(move |_| {
+                let check = move |db: &dyn Db| {
                     if cancellation_token.is_cancelled() {
                         return;
                     }
-
-                    let db = &*db;
 
                     let python_file = crate::types::context::chosen_python_file(db, file.file);
                     let parsed = parsed_module(db, python_file);
@@ -799,7 +799,9 @@ where
                     }
 
                     outcomes.lock().unwrap().push((file, result));
-                });
+                };
+
+                scope.spawn(move |_| salsa::attach_allow_change(&*db, || check(&*db)));
             }
         });
     }

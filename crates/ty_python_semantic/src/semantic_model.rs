@@ -3099,6 +3099,7 @@ macro_rules! impl_expression_has_type {
     };
 }
 
+impl_expression_has_type!(ast::Expr);
 impl_expression_has_type!(ast::ExprBoolOp);
 impl_expression_has_type!(ast::ExprNamed);
 impl_expression_has_type!(ast::ExprBinOp);
@@ -3136,50 +3137,6 @@ impl_expression_has_type!(ast::ExprCallableType);
 impl_expression_has_type!(ast::ExprProtocolType);
 impl_expression_has_type!(ast::ExprProtocolMethod);
 impl_expression_has_type!(ast::ExprStatement);
-
-impl HasType for ast::Expr {
-    fn inferred_type<'db>(&self, model: &SemanticModel<'db>) -> Option<Type<'db>> {
-        match self {
-            Expr::BoolOp(inner) => inner.inferred_type(model),
-            Expr::Named(inner) => inner.inferred_type(model),
-            Expr::BinOp(inner) => inner.inferred_type(model),
-            Expr::UnaryOp(inner) => inner.inferred_type(model),
-            Expr::Lambda(inner) => inner.inferred_type(model),
-            Expr::If(inner) => inner.inferred_type(model),
-            Expr::Dict(inner) => inner.inferred_type(model),
-            Expr::Set(inner) => inner.inferred_type(model),
-            Expr::ListComp(inner) => inner.inferred_type(model),
-            Expr::SetComp(inner) => inner.inferred_type(model),
-            Expr::DictComp(inner) => inner.inferred_type(model),
-            Expr::Generator(inner) => inner.inferred_type(model),
-            Expr::Await(inner) => inner.inferred_type(model),
-            Expr::Yield(inner) => inner.inferred_type(model),
-            Expr::YieldFrom(inner) => inner.inferred_type(model),
-            Expr::Compare(inner) => inner.inferred_type(model),
-            Expr::Call(inner) => inner.inferred_type(model),
-            Expr::FString(inner) => inner.inferred_type(model),
-            Expr::TString(inner) => inner.inferred_type(model),
-            Expr::StringLiteral(inner) => inner.inferred_type(model),
-            Expr::BytesLiteral(inner) => inner.inferred_type(model),
-            Expr::NumberLiteral(inner) => inner.inferred_type(model),
-            Expr::BooleanLiteral(inner) => inner.inferred_type(model),
-            Expr::NoneLiteral(inner) => inner.inferred_type(model),
-            Expr::EllipsisLiteral(inner) => inner.inferred_type(model),
-            Expr::Attribute(inner) => inner.inferred_type(model),
-            Expr::Subscript(inner) => inner.inferred_type(model),
-            Expr::Starred(inner) => inner.inferred_type(model),
-            Expr::Name(inner) => inner.inferred_type(model),
-            Expr::List(inner) => inner.inferred_type(model),
-            Expr::Tuple(inner) => inner.inferred_type(model),
-            Expr::Slice(inner) => inner.inferred_type(model),
-            Expr::IpyEscapeCommand(inner) => inner.inferred_type(model),
-            Expr::CallableType(inner) => inner.inferred_type(model),
-            Expr::ProtocolType(inner) => inner.inferred_type(model),
-            Expr::ProtocolMethod(inner) => inner.inferred_type(model),
-            Expr::Statement(inner) => inner.inferred_type(model),
-        }
-    }
-}
 
 /// basedpython: the class object a `class` statement binds, or `None` where the
 /// semantic index holds no single definition for it.

@@ -16,18 +16,19 @@ HLS: Hue, Luminance, Saturation
 HSV: Hue, Saturation, Value
 """
 
+from _typeshed import FloatInt
 from typing import Final
 
 __all__ = ["rgb_to_yiq", "yiq_to_rgb", "rgb_to_hls", "hls_to_rgb", "rgb_to_hsv", "hsv_to_rgb"]
 
-def rgb_to_yiq(r: int | float, g: int | float, b: int | float) -> (float, float, float)
-def yiq_to_rgb(y: int | float, i: int | float, q: int | float) -> (float, float, float)
-def rgb_to_hls(r: int | float, g: int | float, b: int | float) -> (float, float, float)
-def hls_to_rgb(h: int | float, l: int | float, s: int | float) -> (int | float, int | float, int | float)
-def rgb_to_hsv(r: int | float, g: int | float, b: int | float) -> (float, float, int | float)
-def hsv_to_rgb(h: int | float, s: int | float, v: int | float) -> (int | float, int | float, int | float)
+def rgb_to_yiq(r: FloatInt, g: FloatInt, b: FloatInt) -> (float, float, float)
+def yiq_to_rgb(y: FloatInt, i: FloatInt, q: FloatInt) -> (float, float, float)
+def rgb_to_hls(r: FloatInt, g: FloatInt, b: FloatInt) -> (float, float, float)
+def hls_to_rgb(h: FloatInt, l: FloatInt, s: FloatInt) -> (int | float, int | float, int | float)
+def rgb_to_hsv(r: FloatInt, g: FloatInt, b: FloatInt) -> (float, float, int | float)
+def hsv_to_rgb(h: FloatInt, s: FloatInt, v: FloatInt) -> (int | float, int | float, int | float)
 
 # undocumented
-final ONE_SIXTH: float
 final ONE_THIRD: float
+final ONE_SIXTH: float
 final TWO_THIRD: float

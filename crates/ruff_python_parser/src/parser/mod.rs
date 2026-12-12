@@ -310,8 +310,12 @@ impl<'src> Parser<'src> {
             "Parser should be at the end of the file."
         );
         // TODO consider re-integrating lexical error handling into the parser?
-        let parse_errors = self.errors;
+        let mut parse_errors = self.errors;
+        // read before sorting: the flag is about the first error the parser met, not the first
+        // in source order
         let ran_out_of_input = !parse_errors.is_empty() && self.first_error_at_end;
+        // Recovery can report errors at earlier positions than errors already collected.
+        parse_errors.sort_by_key(|error| error.location.start());
         let (tokens, lex_errors) = self.tokens.finish();
 
         // Fast path for when there are no lex errors.

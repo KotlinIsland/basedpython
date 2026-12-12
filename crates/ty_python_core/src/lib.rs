@@ -4,9 +4,12 @@
 )]
 use ruff_python_ast as ast;
 use std::iter::{FusedIterator, once};
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::{PythonFile, files::File};
 
 use ruff_index::{FrozenIndexVec, IndexSlice};
 use ruff_python_ast::helpers::BindingKeyword;
@@ -299,11 +302,20 @@ pub enum EnclosingSnapshotResult<'map, 'db> {
 /// The place tables and use-def maps for all scopes in a file.
 #[derive(Debug, get_size2::GetSize, salsa::SalsaValue)]
 pub struct SemanticIndex<'db> {
+    // Inference needs these keys together. Resolve them once per index.
+    pub program_file: ProgramFile<'db>,
+    pub program: Program<'db>,
+    pub python_file: PythonFile<'db>,
+    pub file: File,
+
     /// List of all place tables in this file, indexed by scope.
     place_tables: FrozenIndexVec<FileScopeId, Arc<PlaceTable>>,
 
     /// List of all scopes in this file.
     scopes: FrozenIndexVec<FileScopeId, Scope>,
+
+    /// Whether we've finished prefetching scopes for this file.
+    prefetching_completed: AtomicBool,
 
     /// Map from a standalone expression to its [`Expression`] ingredient.
     expressions_by_node: FxHashMap<ExpressionNodeKey, Expression<'db>>,
@@ -610,6 +622,35 @@ impl<'db> SemanticIndex<'db> {
 
     pub fn scope_ids(&self) -> impl Iterator<Item = ScopeId<'db>> + '_ {
         self.scope_ids_by_scope.iter().copied()
+    }
+
+    /// Returns the scopes that can be inferred independently without type context.
+    ///
+    /// Note that scopes such as lambda or comprehension expressions require type context
+    /// from their enclosing scope.
+    pub fn independent_scopes(&self) -> impl Iterator<Item = ScopeId<'db>> + '_ {
+        self.scopes
+            .iter_enumerated()
+            .filter(|(_, scope)| !scope.accepts_type_context())
+            .map(|(id, _)| self.scope_id(id))
+    }
+
+    /// Returns the direct children of `scope` that can be inferred without type context.
+    pub fn independent_child_scopes(
+        &self,
+        scope: FileScopeId,
+    ) -> impl Iterator<Item = FileScopeId> + '_ {
+        self.child_scopes(scope)
+            .filter(|(_, child)| !child.accepts_type_context())
+            .map(|(id, _)| id)
+    }
+
+    pub fn prefetching_completed(&self) -> bool {
+        self.prefetching_completed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_prefetching_completed(&self) {
+        self.prefetching_completed.store(true, Ordering::Relaxed);
     }
 
     pub fn symbol_is_global_in_scope(&self, symbol: ScopedSymbolId, scope: FileScopeId) -> bool {
@@ -1090,17 +1131,15 @@ impl FusedIterator for DescendantsIter<'_> {}
 impl ExactSizeIterator for DescendantsIter<'_> {}
 
 pub struct ChildrenIter<'a> {
-    parent: FileScopeId,
-    descendants: DescendantsIter<'a>,
+    scopes: &'a IndexSlice<FileScopeId, Scope>,
+    remaining: Range<FileScopeId>,
 }
 
 impl<'a> ChildrenIter<'a> {
     fn new(scopes: &'a IndexSlice<FileScopeId, Scope>, parent: FileScopeId) -> Self {
-        let descendants = DescendantsIter::new(scopes, parent);
-
         Self {
-            parent,
-            descendants,
+            scopes,
+            remaining: scopes[parent].descendants(),
         }
     }
 }
@@ -1109,8 +1148,16 @@ impl<'a> Iterator for ChildrenIter<'a> {
     type Item = (FileScopeId, &'a Scope);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.descendants
-            .find(|(_, scope)| scope.parent() == Some(self.parent))
+        if self.remaining.is_empty() {
+            return None;
+        }
+
+        // Jump to the next sibling scope directly.
+        let id = self.remaining.start;
+        let child = &self.scopes[id];
+        self.remaining.start = child.descendants().end;
+
+        Some((id, child))
     }
 }
 

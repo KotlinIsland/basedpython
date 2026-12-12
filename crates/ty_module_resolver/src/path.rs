@@ -810,7 +810,7 @@ impl SearchPath {
     }
 
     /// Is this search path provided by an editable installation?
-    pub fn is_editable(&self) -> bool {
+    pub(crate) fn is_editable(&self) -> bool {
         matches!(&*self.0, SearchPathInner::Editable(_, _))
     }
 

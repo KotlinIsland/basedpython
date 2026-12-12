@@ -3,7 +3,7 @@
 import _thread
 import sys
 from _thread import _ExceptHookArgs, get_native_id as get_native_id
-from _typeshed import ProfileFunction, TraceFunction
+from _typeshed import FloatInt, ProfileFunction, TraceFunction
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import Context
 from types import TracebackType
@@ -368,7 +368,7 @@ class Thread:
 
         """
 
-    def join(self, timeout: (int | float)? = None):
+    def join(self, timeout: FloatInt? = None):
         """Wait until the thread terminates.
 
         This blocks the calling thread until the thread whose join() method is
@@ -455,7 +455,7 @@ final class _RLock:
 
     _count: int
     @ignorable_return_value
-    def acquire(self, blocking: bool = True, timeout: int | float = -1) -> bool:
+    def acquire(self, blocking: bool = True, timeout: FloatInt = -1) -> bool:
         """Acquire a lock, blocking or non-blocking.
 
         When invoked without arguments: if this thread already owns the lock,
@@ -525,13 +525,13 @@ class Condition:
     def __exit__(
         self, exc_type: type[BaseException]?, exc_val: BaseException?, exc_tb: TracebackType?
     )
-    def acquire(self, blocking: bool = True, timeout: int | float = -1) -> bool
+    def acquire(self, blocking: bool = True, timeout: FloatInt = -1) -> bool
     def release(self)
     if sys.version_info >= (3, 14):
         def locked(self) -> bool
 
     @ignorable_return_value
-    def wait(self, timeout: (int | float)? = None) -> bool:
+    def wait(self, timeout: FloatInt? = None) -> bool:
         """Wait until notified or until a timeout occurs.
 
         If the calling thread has not acquired the lock when this method is
@@ -555,7 +555,7 @@ class Condition:
 
         """
 
-    def wait_for[Element](self, predicate: () -> Element, timeout: (int | float)? = None) -> Element:
+    def wait_for[Element](self, predicate: () -> Element, timeout: FloatInt? = None) -> Element:
         """Wait until a condition evaluates to True.
 
         predicate should be a callable which result will be interpreted as a
@@ -605,7 +605,7 @@ class Semaphore:
     init(self, value: int = 1)
     def __exit__(self, t: type[BaseException]?, v: BaseException?, tb: TracebackType?)
     @ignorable_return_value
-    def acquire(self, blocking: bool = True, timeout: (int | float)? = None) -> bool:
+    def acquire(self, blocking: bool = True, timeout: FloatInt? = None) -> bool:
         """Acquire a semaphore, decrementing the internal counter by one.
 
         When invoked without arguments: if the internal counter is larger than
@@ -630,7 +630,7 @@ class Semaphore:
 
         """
 
-    def __enter__(self, blocking: bool = True, timeout: (int | float)? = None) -> bool:
+    def __enter__(self, blocking: bool = True, timeout: FloatInt? = None) -> bool:
         """Acquire a semaphore, decrementing the internal counter by one.
 
         When invoked without arguments: if the internal counter is larger than
@@ -717,7 +717,7 @@ class Event:
         """
 
     @ignorable_return_value
-    def wait(self, timeout: (int | float)? = None) -> bool:
+    def wait(self, timeout: FloatInt? = None) -> bool:
         """Block until the internal flag is true.
 
         If the internal flag is true on entry, return immediately. Otherwise,
@@ -750,12 +750,12 @@ class Timer(Thread):
     args: Iterable[dynamic]  # undocumented
     finished: Event  # undocumented
     function: (...) -> dynamic  # undocumented
-    interval: int | float  # undocumented
+    interval: FloatInt  # undocumented
     kwargs: Mapping[str, dynamic]  # undocumented
 
     init(
         self,
-        interval: int | float,
+        interval: FloatInt,
         function: (...) -> object,
         args: Iterable[dynamic]? = None,
         kwargs: Mapping[str, dynamic]? = None,
@@ -778,7 +778,7 @@ class Barrier:
 
     let broken: bool
 
-    init(self, parties: int, action: (() -> None)? = None, timeout: (int | float)? = None):
+    init(self, parties: int, action: (() -> None)? = None, timeout: FloatInt? = None):
         """Create a barrier, initialised to 'parties' threads.
 
         'action' is a callable which, when supplied, will be called by one of
@@ -788,7 +788,7 @@ class Barrier:
 
         """
 
-    def wait(self, timeout: (int | float)? = None) -> int:
+    def wait(self, timeout: FloatInt? = None) -> int:
         """Wait for the barrier.
 
         When the specified number of threads have started waiting, they are all

@@ -189,7 +189,7 @@ mod tests {
         /main.py:20:21 B :: main
         /main.py:36:37 C :: main
         /main.py:7:8 A :: main
-        vendored://stdlib/builtins.byi:2319:2325 object :: builtins
+        vendored://stdlib/builtins.byi:2637:2643 object :: builtins
         ");
     }
 
@@ -293,7 +293,7 @@ mod tests {
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:2319:2325 object :: builtins",
+            @"vendored://stdlib/builtins.byi:2637:2643 object :: builtins",
         );
     }
 
@@ -407,7 +407,7 @@ mod tests {
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
         vendored://stdlib/email/headerregistry.byi:731:741 BaseHeader :: email.headerregistry
-        vendored://stdlib/enum.byi:17910:17917 StrEnum :: enum
+        vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
         vendored://stdlib/ty_extensions/__init__.pyi:12758:12767 Character :: ty_extensions
         vendored://stdlib/xxlimited.byi:98:101 Str :: xxlimited
@@ -440,7 +440,7 @@ mod tests {
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
         vendored://stdlib/email/headerregistry.byi:731:741 BaseHeader :: email.headerregistry
-        vendored://stdlib/enum.byi:17910:17917 StrEnum :: enum
+        vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         /main.py:77:89 MyEventTypeA :: main
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
         vendored://stdlib/ty_extensions/__init__.pyi:12758:12767 Character :: ty_extensions
@@ -509,12 +509,12 @@ mod tests {
         let item = test.prepare().unwrap();
         insta::assert_snapshot!(
             snapshot(&test.db, &[item]),
-            @"vendored://stdlib/builtins.byi:7008:7012 type :: builtins",
+            @"vendored://stdlib/builtins.byi:7326:7330 type :: builtins",
         );
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:2319:2325 object :: builtins",
+            @"vendored://stdlib/builtins.byi:2637:2643 object :: builtins",
         );
     }
 
@@ -566,7 +566,7 @@ mod tests {
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:97634:97639 tuple :: builtins",
+            @"vendored://stdlib/builtins.byi:98932:98937 tuple :: builtins",
         );
     }
 

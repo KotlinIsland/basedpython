@@ -193,13 +193,14 @@ impl<'a> FoldingRangeVisitor<'a> {
             .is_none_or(|range_filter| range_filter.contains_range(range))
     }
 
+    fn is_foldable(&self, range: TextRange) -> bool {
+        self.contains_range_filter(range) && self.is_multiline(range)
+    }
+
     /// Add the given folding range if it spans multiple lines.
     fn add_range(&mut self, folding_range: impl Into<FoldingRange>) -> bool {
         let folding_range = folding_range.into();
-        if !self.contains_range_filter(folding_range.range) {
-            return false;
-        }
-        if !self.is_multiline(folding_range.range) {
+        if !self.is_foldable(folding_range.range) {
             return false;
         }
         self.ranges.push(folding_range);
@@ -227,11 +228,19 @@ impl<'a> FoldingRangeVisitor<'a> {
     /// Adds a folding range for an expression.
     fn add_expression_range(&mut self, range: impl Into<FoldingRange>) -> bool {
         let range = range.into();
+        // Skip single-line expressions before calling `line_start`, which scans backward to the
+        // start of the line. With many short string literals on one line, those repeated scans
+        // can take quadratic time.
+        if !self.is_foldable(range.range) {
+            return false;
+        }
+
         if self.starts_on_block_fold_line(range.range) {
             return false;
         }
 
-        self.add_range(range)
+        self.ranges.push(range);
+        true
     }
 
     /// whether `range` starts on the line a block fold starts on. block folds preserve statement

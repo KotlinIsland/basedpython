@@ -12,7 +12,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::{
     Mode, ParseError, ParseErrorType, ParseOptions, Parsed, parse, parse_cells_unchecked,
-    parse_expression, parse_module,
+    parse_expression, parse_module, parse_unchecked,
 };
 
 /// Parse a module in basedpython mode so tests for `.by`-only syntax don't
@@ -351,6 +351,33 @@ fn basedpython_flexible_keyword_name_may_not_span_lines() {
             .errors()
             .iter()
             .any(|error| error.to_string().contains("may not span lines")),
+        "{:?}",
+        parsed.errors()
+    );
+}
+
+#[test]
+fn yield_recovery_reports_errors_in_source_order() {
+    let source = "def f():\n    yield if flag\n";
+    let parsed = parse_unchecked(source, ParseOptions::from(Mode::Module));
+
+    assert!(
+        matches!(
+            parsed.errors(),
+            [
+                ParseError {
+                    error: ParseErrorType::UnparenthesizedYieldExpression,
+                    location: yield_range,
+                },
+                ParseError {
+                    error: ParseErrorType::ExpectedToken {
+                        expected: TokenKind::Else,
+                        ..
+                    },
+                    location: else_range,
+                },
+            ] if yield_range.start() < else_range.start()
+        ),
         "{:?}",
         parsed.errors()
     );

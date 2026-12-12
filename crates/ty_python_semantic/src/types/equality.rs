@@ -16,7 +16,7 @@ use crate::{AnalysisSettings, Db, Program, ProgramEnvironment, place::PlaceAndQu
 use super::{
     CallArguments, EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass,
     LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, SubclassOfInner, Truthiness, Type,
-    TypeContext, TypeVarBoundOrConstraints, UnionBuilder,
+    TypeContext, TypeVarBoundOrConstraints, UnionBuilder, UnionType,
     bool::BoolError,
     cyclic::ActiveRecursionDetector,
     enums::{enum_member_literals, enum_metadata},
@@ -27,8 +27,10 @@ use super::{
 
 mod enums;
 
-pub(super) use self::enums::enum_has_distinct_member_equality;
 use self::enums::evaluate_enum_comparison;
+pub(super) use self::enums::{
+    complement_member_truthiness, enum_has_distinct_member_equality, enum_value_comparison_pairs,
+};
 
 /// The result of evaluating a runtime comparison between two types.
 ///
@@ -264,6 +266,7 @@ fn evaluate_type_comparison<'db>(
         .or_else(|| {
             builtin_literal_constraint(db, env, left, right, operator, condition_expects_equality)
         })
+        .or_else(|| enums::enum_value_constraint(db, env, left, right, operator, branch))
         .or_else(|| {
             ComparisonEvaluator::new(db, env, soundness_policy)
                 .evaluate(left, right, branch, operator)
@@ -345,6 +348,13 @@ impl<'db> ContainerElementEqualityEvaluator<'db> {
             return Ok(truthiness);
         }
 
+        // Both the normal and reflected methods on these builtins return `bool`.
+        // Calling them cannot refine an ambiguous result, and binding a reflected
+        // method to every literal in a wide union can itself be quadratic.
+        if has_builtin_scalar_equality(db, left) && has_builtin_scalar_equality(db, right) {
+            return Ok(Truthiness::Ambiguous);
+        }
+
         let Ok(result) = RichCompareOperator::Eq.try_call(
             db,
             &self.evaluator.env,
@@ -366,6 +376,39 @@ impl<'db> ContainerElementEqualityEvaluator<'db> {
             Truthiness::Uninhabited => Truthiness::AlwaysTrue,
             Truthiness::AlwaysFalse | Truthiness::Ambiguous => Truthiness::Ambiguous,
         })
+    }
+}
+
+fn is_builtin_scalar<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    match ty {
+        Type::LiteralValue(literal) => literal.kind().known_class().is_some(),
+        Type::NominalInstance(instance) => matches!(
+            instance.known_class(db),
+            Some(
+                KnownClass::Int
+                    | KnownClass::Bool
+                    | KnownClass::Str
+                    | KnownClass::Bytes
+                    | KnownClass::NoneType
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn has_builtin_scalar_equality<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    // Membership can compare the same union against every element in a container.
+    #[salsa::tracked(returns(copy))]
+    fn all_builtin_scalars<'db>(db: &'db dyn Db, union: UnionType<'db>) -> bool {
+        union
+            .elements(db)
+            .iter()
+            .all(|&ty| is_builtin_scalar(db, ty))
+    }
+
+    match ty.resolve_type_alias(db) {
+        Type::Union(union) => all_builtin_scalars(db, union),
+        ty => is_builtin_scalar(db, ty),
     }
 }
 
@@ -973,21 +1016,13 @@ fn all_values_compare_equal<'db>(
 
 /// Return whether `ty` is handled by [`builtin_literal_constraint`].
 ///
-/// This includes `int`, `bool`, `str`, and `bytes` literals, along with `bool` itself because its
-/// only possible values are `Literal[True]` and `Literal[False]`.
-fn is_builtin_literal_type(db: &dyn Db, ty: Type) -> bool {
-    match ty.resolve_type_alias(db) {
-        Type::LiteralValue(literal) => matches!(
-            literal.kind(),
-            LiteralValueTypeKind::Int(_)
-                | LiteralValueTypeKind::IntRange(_)
-                | LiteralValueTypeKind::Bool(_)
-                | LiteralValueTypeKind::String(_)
-                | LiteralValueTypeKind::Bytes(_)
-        ),
-        Type::NominalInstance(instance) => instance.has_known_class(db, KnownClass::Bool),
-        _ => false,
-    }
+/// basedpython: a range of ints compares as each int it holds does
+fn is_builtin_literal_type<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    ty.is_builtin_literal_or_bool(db)
+        || matches!(
+            ty.as_literal_value_kind(),
+            Some(LiteralValueTypeKind::IntRange(_))
+        )
 }
 
 /// Return a constraint for comparison with an `int`, `bool`, `str`, or `bytes` literal.
@@ -1047,8 +1082,7 @@ fn builtin_literal_constraint<'db>(
         Type::Union(union) => union
             .elements(db)
             .iter()
-            .copied()
-            .all(|element| is_builtin_literal_type(db, element)),
+            .all(|ty| is_builtin_literal_type(db, ty.resolve_type_alias(db))),
         left => is_builtin_literal_type(db, left),
     }
     .then_some(equal_to_right)
@@ -1927,6 +1961,14 @@ enum ComparisonOperator {
 }
 
 impl ComparisonOperator {
+    fn from_rich(op: RichCompareOperator) -> Option<Self> {
+        match op {
+            RichCompareOperator::Eq => Some(Self::Equality),
+            RichCompareOperator::Ne => Some(Self::Inequality),
+            _ => None,
+        }
+    }
+
     const fn dunder(self) -> &'static str {
         match self {
             ComparisonOperator::Equality => "__eq__",

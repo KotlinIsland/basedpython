@@ -357,7 +357,7 @@ if sys.version_info >= (3, 11):
         a corresponding enum member.
         """
 
-        def __set_name__(self, ownerclass: type[Enum], name: str)
+        override def __set_name__(self, ownerclass: type[Enum], name: str)
         name: str
         clsname: str
         member: Enum?

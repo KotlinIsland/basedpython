@@ -280,7 +280,7 @@ def _(x: int | str | bytes | memoryview | range):
     if isinstance(x, int | str):
         reveal_type(x)  # revealed: int | str
     elif isinstance(x, bytes | memoryview):
-        reveal_type(x)  # revealed: bytes | memoryview[int]
+        reveal_type(x)  # revealed: bytes | memoryview[Any]
     else:
         reveal_type(x)  # revealed: range[int]
 ```
@@ -455,7 +455,7 @@ def _(x: int | str | bytes | memoryview | range):
     if isinstance(x, IntOrStr):
         reveal_type(x)  # revealed: int | str
     elif isinstance(x, Union[bytes, memoryview]):
-        reveal_type(x)  # revealed: bytes | memoryview[int]
+        reveal_type(x)  # revealed: bytes | memoryview[Any]
     else:
         reveal_type(x)  # revealed: range[int]
 
@@ -2013,6 +2013,19 @@ def f():
     else:
         reveal_type(value)  # revealed: str
         reveal_type(result)  # revealed: Literal[False]
+```
+
+A named expression later in the call binds the name after `isinstance()` read it, so the check says
+nothing about the value the branch sees:
+
+```py
+def g(x: object):
+    if isinstance(x, (x := int)):
+        reveal_type(x)  # revealed: <class 'int'>
+
+def h(x: object):
+    if isinstance(x, str) or isinstance(x, (x := int)):
+        reveal_type(x)  # revealed: str | <class 'int'>
 ```
 
 ## Preserving TypedDict interfaces when narrowing mappings

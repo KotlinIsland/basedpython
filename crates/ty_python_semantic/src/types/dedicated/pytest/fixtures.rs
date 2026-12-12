@@ -8,8 +8,8 @@
 //!
 //! The model distinguishes four concepts:
 //!
-//! - A [`FixtureDeclaration`] is a function decorated with pytest's canonical `fixture` or
-//!   `yield_fixture` decorator.
+//! - A [`FixtureDeclaration`] is a function decorated with `pytest.fixture`, `pytest.yield_fixture`,
+//!   or `pytest_asyncio.fixture`.
 //! - A [`FixtureExposure`] is the name under which that declaration is available during fixture
 //!   lookup. The decorator's `name` argument can make this differ from the Python binding name.
 //! - A fixture request is a parameter that pytest fills from a fixture, in a collected test or in
@@ -3477,8 +3477,8 @@ fn unwrap_static_method<'a>(
     }
 }
 
-/// Returns a fixture declaration for a function with a canonical pytest fixture decorator, or for
-/// an assignment that applies the decorator by calling it.
+/// Returns a fixture declaration for a function with a recognized fixture decorator, or for an
+/// assignment that applies the decorator by calling it.
 ///
 /// reading the decorators may compare the function's signature, and a return type recovered from
 /// the body asks what the fixtures its parameters request provide, which may ask what the tests of
@@ -4084,6 +4084,14 @@ fn fixture_exposures_from_import<'db>(
         return Vec::new();
     };
 
+    // The standard library doesn't provide pytest fixtures, so no need to look any further.
+    if imported_module
+        .search_path(db)
+        .is_some_and(SearchPath::is_standard_library)
+    {
+        return Vec::new();
+    }
+
     let Some(imported_file) = imported_module.file(db) else {
         return Vec::new();
     };
@@ -4384,6 +4392,49 @@ def test_module_staticmethod(module_staticmethod): ...
             test.function("test_module_staticmethod")
                 .fixture_resolution("module_staticmethod"),
             @"No fixture resolved for parameter `module_staticmethod`"
+        );
+    }
+
+    #[test]
+    fn resolves_pytest_asyncio_fixtures_and_dependencies() {
+        let test = PytestTestCase::with_files(
+            "/src/test_example.py",
+            &[
+                (
+                    "/.venv/lib/python3.13/site-packages/pytest_asyncio/__init__.pyi",
+                    "from .plugin import fixture as fixture",
+                ),
+                (
+                    "/.venv/lib/python3.13/site-packages/pytest_asyncio/plugin.pyi",
+                    "def fixture(*args, **kwargs): ...",
+                ),
+                (
+                    "/src/test_example.py",
+                    r#"
+                    import pytest_asyncio
+                    from pytest_asyncio import fixture as async_fixture
+
+                    @pytest_asyncio.fixture
+                    async def connection(): ...
+
+                    @async_fixture(name="client")
+                    async def make_client(connection): ...
+
+                    async def test_request(client): ...
+                    "#,
+                ),
+            ],
+        );
+
+        test.function("make_client").assert_fixture(
+            "connection",
+            "/src/test_example.py",
+            "connection",
+        );
+        test.function("test_request").assert_fixture(
+            "client",
+            "/src/test_example.py",
+            "make_client",
         );
     }
 
@@ -5697,6 +5748,54 @@ def test_use(outer_fixture): ...
         5 | def outer_fixture(): ...
           |     -------------
         ");
+    }
+
+    #[test]
+    fn resolves_conftest_fixtures_outside_the_project_root() {
+        let test = PytestTestCase::with_files_and_src_roots(
+            "/shared/test_example.py",
+            &[
+                (
+                    "/shared/conftest.py",
+                    "
+                    import pytest
+
+                    @pytest.fixture
+                    def resource(): ...
+                    ",
+                ),
+                ("/shared/test_example.py", "def test_use(resource): ..."),
+            ],
+            vec![SystemPathBuf::from("/shared")],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/shared/conftest.py", "resource");
+    }
+
+    #[test]
+    fn resolves_pytest_plugins_registered_above_the_import_root() {
+        let test = PytestTestCase::with_files_and_src_roots(
+            "/src/tests/test_example.py",
+            &[
+                ("/src/conftest.py", r#"pytest_plugins = ["resources"]"#),
+                ("/src/tests/conftest.py", ""),
+                (
+                    "/src/tests/resources.py",
+                    r#"
+import pytest
+
+@pytest.fixture
+def resource(): ...
+"#,
+                ),
+                ("/src/tests/test_example.py", "def test_use(resource): ..."),
+            ],
+            vec![SystemPathBuf::from("/src/tests")],
+        );
+
+        test.function("test_use")
+            .assert_fixture("resource", "/src/tests/resources.py", "resource");
     }
 
     #[test]

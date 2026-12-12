@@ -103,7 +103,7 @@ The close() method is called automatically when the class instance
 is destroyed.
 """
 
-from _typeshed import Unused
+from _typeshed import FloatInt, Unused
 from typing import Final, Literal, NamedTuple, TypeAlias
 from typing_extensions import Never, Self
 
@@ -166,7 +166,7 @@ class Au_write:
     def getnchannels(self) -> int
     def setsampwidth(self, sampwidth: int)
     def getsampwidth(self) -> int
-    def setframerate(self, framerate: int | float)
+    def setframerate(self, framerate: FloatInt)
     def getframerate(self) -> int
     def setnframes(self, nframes: int)
     def getnframes(self) -> int

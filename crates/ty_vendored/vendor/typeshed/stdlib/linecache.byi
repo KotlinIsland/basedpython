@@ -5,13 +5,14 @@ is not found, it will look down the module search path for a file by
 that name.
 """
 
+from _typeshed import FloatInt
 from collections.abc import Callable
 from typing import TypeAlias
 
 __all__ = ["getline", "clearcache", "checkcache", "lazycache"]
 
 type _ModuleGlobals = dict[str, dynamic]
-private type ModuleMetadata = (int, float?, list[str], str)
+private type ModuleMetadata = (int, FloatInt?, list[str], str)
 
 private type SourceLoader = (() -> str?,)
 

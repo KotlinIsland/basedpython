@@ -25,14 +25,14 @@ use crate::{
         DefinedPlace, Definedness, Place, PlaceAndQualifiers, Provenance, place_from_declarations,
     },
     types::{
-        ApplyTypeMappingVisitor, BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance,
-        CallableType, ClassBase, ClassLiteral, ClassType, DeferredOperation, DeferredType,
-        ErrorContext, FindLegacyTypeVarsVisitor, GenericAlias, GenericContext,
+        ApplyTypeMappingVisitor, BindingContext, BoundTypeVarInstance, CallableType, ClassBase,
+        ClassLiteral, ClassType, DeferredOperation, DeferredType, ErrorContext,
+        FindLegacyTypeVarsVisitor, GenericAlias, GenericContext,
         InstanceFallbackShadowsNonDataDescriptor, KnownFunction, KnownInstanceType,
         MaterializationKind, MemberLookupErrorKind, MemberLookupKey, MemberLookupPolicy,
         MemberLookupResult, Parameter, ProtocolInstanceType, SelfBinding, Signature,
         StaticClassLiteral, Type, TypeMapping, TypeQualifiers, TypeVarVariance, UnionType,
-        VarianceInferable, VarianceTerm,
+        VarianceContext, VarianceInferable, VarianceTerm,
         constraints::{ConstraintSet, IteratorConstraintsExtension, OptionConstraintsExtension},
         context::InferContext,
         diagnostic::{INVALID_PROTOCOL, report_undeclared_protocol_member},
@@ -1011,14 +1011,14 @@ impl<'db> ProtocolInterface<'db> {
     {
         let members: BTreeMap<_, _> = members
             .into_iter()
-            .map(|(name, ty)| {
-                (
-                    Name::new(name),
-                    ProtocolMemberData::property(Some(ProtocolPropertyType::new(ty)), None, None),
-                )
-            })
+            .map(|(name, ty)| (Name::new(name), ProtocolMemberData::readonly_property(ty)))
             .collect();
         Self::new(db, env.program(db), members, Box::default())
+    }
+
+    pub(super) fn single_readonly_member(self, db: &'db dyn Db, ty: Type<'db>) -> Option<&'db str> {
+        let member = self.members(db).exactly_one().ok()?;
+        (member.data == &ProtocolMemberData::readonly_property(ty)).then_some(member.name())
     }
 
     /// Synthesize a new protocol interface with the given methods.
@@ -1471,16 +1471,11 @@ impl<'db> ProtocolMemberWrite<'db> {
 }
 
 impl<'db> VarianceInferable<'db> for ProtocolInterface<'db> {
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         VarianceTerm::join(
-            db,
-            self.variance_types(db, env)
-                .map(|(ty, variance)| ty.with_polarity(variance).variance_of(db, env, typevar)),
+            context.db,
+            self.variance_types(context.db, context.env)
+                .map(|(ty, variance)| ty.with_polarity(variance).build_variance_term(context)),
         )
     }
 }
@@ -2085,10 +2080,12 @@ impl<'db> ProtocolMemberData<'db> {
                 definition: None,
             },
             InlineProtocolMember::Method(callable) => Self::method(db, callable, None),
-            InlineProtocolMember::ReadOnlyAttribute(ty) => {
-                Self::property(Some(ProtocolPropertyType::new(ty)), None, None)
-            }
+            InlineProtocolMember::ReadOnlyAttribute(ty) => Self::readonly_property(ty),
         }
+    }
+
+    fn readonly_property(ty: Type<'db>) -> Self {
+        Self::property(Some(ProtocolPropertyType::new(ty)), None, None)
     }
 
     fn property(

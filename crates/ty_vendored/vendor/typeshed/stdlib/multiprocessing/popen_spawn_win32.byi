@@ -1,4 +1,5 @@
 import sys
+from _typeshed import FloatInt
 from multiprocessing.process import BaseProcess
 from typing import ClassVar, Final
 
@@ -25,7 +26,7 @@ if sys.platform == "win32":
 
         init(self, process_obj: BaseProcess)
         def duplicate_for_child(self, handle: int) -> int
-        def wait(self, timeout: (int | float)? = None) -> int?
+        def wait(self, timeout: FloatInt? = None) -> int?
         def poll(self) -> int?
         def terminate(self)
 

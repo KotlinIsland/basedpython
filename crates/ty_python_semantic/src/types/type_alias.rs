@@ -17,7 +17,7 @@ use crate::{
             walk_specialization_types,
         },
         match_type::{MatchTypeOutcome, evaluate_match_type},
-        variance::{VarianceInferable, VarianceOrigin},
+        variance::{VarianceContext, VarianceInferable, VarianceOrigin},
         visitor,
     },
 };
@@ -843,11 +843,15 @@ impl<'db> TypeAliasType<'db> {
                     // definition can also capture outer typevars. Expand only when those
                     // captures change; changing arguments alone must retain the alias.
                     let raw = self.raw_value_type(db);
+                    let previous = visitor.freshening_expanded_alias.get();
                     let mapped =
                         raw.apply_type_mapping_impl(db, visitor.env, type_mapping, tcx, visitor);
+                    // The raw value was only inspected for captures.
+                    visitor.freshening_expanded_alias.set(previous);
                     if mapped == raw || mapped == ty {
                         Type::TypeAlias(self.map_stored_specialization(db, type_mapping, visitor))
                     } else {
+                        visitor.freshening_expanded_alias.set(true);
                         self.value_type_with_recursion(db, visitor.recursion_context)
                             .apply_type_mapping_impl(db, visitor.env, type_mapping, tcx, visitor)
                     }
@@ -971,13 +975,8 @@ impl<'db> TypeAliasType<'db> {
 }
 
 impl<'db> VarianceInferable<'db> for TypeAliasType<'db> {
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        _: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
-        VarianceTerm::variable(db, VarianceOrigin::TypeAlias(self), typevar)
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
+        VarianceTerm::variable(context.db, VarianceOrigin::TypeAlias(self), context.typevar)
     }
 }
 

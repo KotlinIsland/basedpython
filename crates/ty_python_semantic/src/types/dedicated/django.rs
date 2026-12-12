@@ -117,9 +117,8 @@ fn has_base(db: &dyn Db, class: StaticClassLiteral<'_>, base: KnownClass) -> boo
 /// `class` has a base declared as `name` in the module `module`
 ///
 /// the classes this identifies (drf's view and serializer bases, django's
-/// `ModelForm`) carry no runtime magic of their own, so they earn no
-/// `KnownClass` variant; matching the declaring module and name keeps the
-/// recognition just as exact
+/// `ModelForm`) carry no runtime magic of their own; matching the declaring
+/// module and name recognises them as exactly as a `KnownClass` variant would
 fn has_base_named(db: &dyn Db, class: StaticClassLiteral<'_>, module: &str, name: &str) -> bool {
     class
         .iter_mro(db, None)
@@ -3712,7 +3711,7 @@ fn attname_write_type<'db>(
 
 /// the type of a to-one relation field's `<name>_id` attname: the value of
 /// the target model's `to_field=` field, or of its primary key without one,
-/// `| None` when the field is nullable
+/// with `None` only when the field is nullable
 fn attname_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -3757,7 +3756,9 @@ fn attname_type_visiting<'db>(
     Some(if *null {
         UnionType::from_two_elements(db, env, target_value, Type::none(db, env))
     } else {
-        target_value
+        // the column of a relation that isn't nullable is never `NULL`, even where the field it
+        // points at is
+        target_value.filter_union(db, env, |ty| !ty.is_none(db))
     })
 }
 

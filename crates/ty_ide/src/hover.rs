@@ -2722,6 +2722,30 @@ def q():
     }
 
     #[test]
+    fn hover_recursive_enum_value() {
+        let test = hover_test(
+            r#"
+        from enum import Enum
+
+        class Group(Enum):
+            ALL = [group.value for group in list["Group"]()]
+
+            def read(self):
+                return self.<CURSOR>value
+        "#,
+        );
+
+        let hover = test.hover();
+        // basedpython: a hover puts a header naming the property ahead of its type
+        assert!(
+            hover.starts_with(
+                "property enum.Enum.value\n---------------------------------------------\nlist[Divergent]\n"
+            ),
+            "{hover}"
+        );
+    }
+
+    #[test]
     fn hover_typeddict_constructor() {
         let test = hover_test(
             r#"
@@ -3206,6 +3230,52 @@ def q():
            | |Cursor offset
            | source
         ");
+    }
+
+    #[test]
+    fn hover_recursive_decorator() {
+        // Hovering in the body before checking the file can make decorator inference
+        // the head of the cycle. In either order, hovering over `f` and the lambda
+        // returned by its decorator should agree. See https://github.com/astral-sh/ty/issues/5228.
+        for (lambda, expected) in [
+            ("lambda: f", "() -> Divergent"),
+            ("lambda n: [f(0), [f(0)]] if n else 0", "(n) -> Divergent"),
+        ] {
+            let source = format!(
+                "
+                @lambda _: {lambda}
+                def f(x: int):
+                    return <CURSOR>f
+                "
+            );
+            for check_first in [false, true] {
+                let test = cursor_test(&source);
+                if check_first {
+                    assert!(
+                        ty_python_semantic::Db::check_file(&test.db, test.cursor.file).is_empty()
+                    );
+                }
+                let hover_at = |offset| {
+                    hover(&test.db, test.program_file(test.cursor.file), offset)
+                        .unwrap()
+                        .display(&test.db, MarkupKind::PlainText)
+                        .to_string()
+                };
+                // basedpython: a hover puts a header and the declaration around the type, each
+                // a section of its own
+                let shows_type = |hover: String| {
+                    assert!(
+                        hover
+                            .split("\n---------------------------------------------\n")
+                            .any(|section| section == expected),
+                        "{hover}"
+                    );
+                };
+                shows_type(hover_at(test.cursor.offset));
+                let lambda_offset = test.cursor.source.find(lambda).unwrap();
+                shows_type(hover_at(lambda_offset.try_into().unwrap()));
+            }
+        }
     }
 
     #[test]

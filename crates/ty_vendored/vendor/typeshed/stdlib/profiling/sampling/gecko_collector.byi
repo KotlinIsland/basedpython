@@ -1,4 +1,4 @@
-from _typeshed import Incomplete, StrOrBytesPath, StrPath
+from _typeshed import FloatInt, Incomplete, StrOrBytesPath, StrPath
 from collections.abc import Generator, Sequence
 from tempfile import TemporaryDirectory
 from typing import ClassVar, Final, TypedDict, type_check_only
@@ -61,9 +61,9 @@ class GeckoThreadSpill:
     sample_count: int
     marker_count: int
     init(self, directory: StrPath, tid: int)
-    def append_sample(self, stack_index: int, time_ms: int | float)
+    def append_sample(self, stack_index: int, time_ms: FloatInt)
     def append_marker(
-        self, name_idx: int, start_time: int | float, end_time: int | float, phase: int, category: int, data: dict[str, dynamic]
+        self, name_idx: int, start_time: FloatInt, end_time: FloatInt, phase: int, category: int, data: dict[str, dynamic]
     )
     def prepare_read(self)
 
@@ -73,7 +73,7 @@ class GeckoCollector(Collector):
     sample_interval_usec: int
     skip_idle: bool
     opcodes_enabled: bool
-    start_time: float
+    start_time: FloatInt
 
     global_strings: list[str]
     global_string_map: dict[str, int]
@@ -85,8 +85,8 @@ class GeckoCollector(Collector):
     libs: list[Incomplete]
 
     sample_count: int
-    last_sample_time: float
-    interval: float
+    last_sample_time: FloatInt
+    interval: FloatInt
 
     has_gil_start: dict[Incomplete, Incomplete]
     no_gil_start: dict[Incomplete, Incomplete]
@@ -98,11 +98,11 @@ class GeckoCollector(Collector):
     exception_start: dict[Incomplete, Incomplete]
     no_exception_start: dict[Incomplete, Incomplete]
 
-    gc_start_per_thread: dict[int, float]
+    gc_start_per_thread: dict[int, FloatInt]
 
     initialized_threads: set[Incomplete]
 
-    opcode_state: dict[int, (Incomplete, int, int, str, str, float)]
+    opcode_state: dict[int, (Incomplete, int, int, str, str, FloatInt)]
 
     init(self, sample_interval_usec: int, *, skip_idle: bool = False, opcodes: bool = False)
     override def collect(self, stack_frames: Sequence[InterpreterInfo] | Sequence[AwaitedInfo], timestamps_us: _Timestamps = None):

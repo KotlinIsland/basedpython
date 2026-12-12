@@ -348,7 +348,7 @@ class _SingleDispatchCallable[in out Element]:
     registry: types.MappingProxyType[dynamic, (...) -> Element]
     def dispatch(self, cls: dynamic) -> (...) -> Element
 
-    # @fun.register(complex)
+    # @fun.register(complex | float | int)
     # def _(arg, verbose=False): ...
     def register(self, cls: _RegType, func: None = None) -> ((...) -> Element) -> (...) -> Element
     # @fun.register

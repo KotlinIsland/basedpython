@@ -227,7 +227,7 @@ class Clip(models.Model):
 
 clip = Clip.objects.get(pk=1)
 reveal_type(clip.length)  # revealed: timedelta
-reveal_type(clip.data)  # revealed: bytes | memoryview[int] | None
+reveal_type(clip.data)  # revealed: bytes | memoryview[Any] | None
 clip.length = "1 day"  # ok
 ```
 

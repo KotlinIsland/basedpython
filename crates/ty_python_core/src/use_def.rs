@@ -248,6 +248,7 @@
 
 use bitvec::slice::BitSlice;
 use hashbrown::hash_table::Entry;
+use std::borrow::{Borrow, Cow};
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 use std::ops::Index;
 use std::rc::Rc;
@@ -288,10 +289,10 @@ use crate::{
 mod exception_checkpoint;
 mod place_state;
 
-pub(super) use exception_checkpoint::ExceptionCheckpointKey;
 use exception_checkpoint::{
     CheckpointCoverage, ExceptionCheckpointSnapshot, ExceptionCheckpointState,
 };
+pub(super) use exception_checkpoint::{ExceptionCheckpointKey, ExceptionCheckpoints};
 pub use place_state::LiveBinding;
 pub use place_state::ScopedDefinitionId;
 pub(super) use place_state::{FutureDefinitions, PreviousDefinitions};
@@ -1991,6 +1992,17 @@ pub struct BindingWithConstraintsIterator<'map, 'db> {
 }
 
 impl<'map, 'db> BindingWithConstraintsIterator<'map, 'db> {
+    /// Whether every remaining binding is implicit and unbound. The optional
+    /// initial unbound entry always qualifies, so only the live bindings matter.
+    #[inline]
+    pub fn is_unbound(&self) -> bool {
+        match self.inner.as_slice() {
+            [] => true,
+            [binding] => binding.binding().is_unbound(),
+            _ => false,
+        }
+    }
+
     /// Returns the only remaining binding if there is exactly one.
     pub fn as_single(&self) -> Option<BindingWithConstraints<'map, 'db>> {
         let len = self.inner.len() + usize::from(self.initial_unbound.is_some());
@@ -2318,10 +2330,11 @@ enum PendingNodeKind {
     Fork,
 }
 
-/// Narrowing from the node that stores this prefix through `fork`, starting at `ALWAYS_TRUE`.
+/// Narrowing from the node that stores this prefix through `fork`, starting at `input`.
 #[derive(Clone, Copy, Debug)]
 struct NarrowingPrefix {
     fork: PendingReachabilityId,
+    input: ScopedNarrowingConstraint,
     constraint: ScopedNarrowingConstraint,
 }
 
@@ -2544,19 +2557,46 @@ impl PendingReachability {
         &pending.state
     }
 
-    /// Combines the narrowing gates after `ancestor` through `target` into one constraint.
+    /// Remember the result so a later fork on the same path can extend it.
+    fn narrowing_at_fork(
+        &mut self,
+        start: PendingReachabilityId,
+        fork: PendingReachabilityId,
+        input: ScopedNarrowingConstraint,
+        narrowing: &mut NarrowingConstraintsBuilder,
+    ) -> ScopedNarrowingConstraint {
+        let constraint = self.apply_narrowing_between(start, fork, input, narrowing);
+        let prefix = &mut self.constraints[start].narrowing_prefix;
+        // Many bindings can share the unconstrained prefix. If narrowed and
+        // unconstrained bindings alternate, evicting it repeats the walk at every fork.
+        if input == ScopedNarrowingConstraint::ALWAYS_TRUE
+            || prefix.is_none_or(|cached| cached.input != ScopedNarrowingConstraint::ALWAYS_TRUE)
+        {
+            *prefix = Some(NarrowingPrefix {
+                fork,
+                input,
+                constraint,
+            });
+        }
+        constraint
+    }
+
+    /// Applies the narrowing gates after `ancestor` through `target` to `input`.
     ///
     /// `ancestor` must be an ancestor of `target`.
-    fn narrowing_constraint_between(
+    fn apply_narrowing_between(
         &mut self,
         ancestor: PendingReachabilityId,
         target: PendingReachabilityId,
+        input: ScopedNarrowingConstraint,
         narrowing_constraints: &mut NarrowingConstraintsBuilder,
     ) -> ScopedNarrowingConstraint {
         let mut unapplied = SmallVec::<[PendingReachabilityId; 4]>::new();
         let mut current = target;
-        let mut constraint = ScopedNarrowingConstraint::ALWAYS_TRUE;
-        let prefix = self.constraints[ancestor].narrowing_prefix;
+        let mut constraint = input;
+        let prefix = self.constraints[ancestor]
+            .narrowing_prefix
+            .filter(|prefix| prefix.input == input);
         while current != ancestor {
             // The previous fork need not be on this path. Only reuse its
             // conjunction if the walk actually reaches it.
@@ -2701,6 +2741,12 @@ struct PendingPlaceState {
     narrowing: PendingReachabilityId,
 }
 
+impl From<&PendingPlaceState> for PendingPlaceState {
+    fn from(state: &PendingPlaceState) -> Self {
+        state.clone()
+    }
+}
+
 impl PendingPlaceState {
     fn new(state: PlaceState, reachability: PendingReachabilityId) -> Self {
         Self {
@@ -2778,9 +2824,18 @@ impl PendingReachability {
                 // of that test is possible.
                 PendingNarrowing::Join(self.current, tip)
             } else {
-                let current =
-                    self.narrowing_constraint_between(common_ancestor, self.current, narrowing);
-                let incoming = self.narrowing_constraint_between(common_ancestor, tip, narrowing);
+                let current = self.apply_narrowing_between(
+                    common_ancestor,
+                    self.current,
+                    ScopedNarrowingConstraint::ALWAYS_TRUE,
+                    narrowing,
+                );
+                let incoming = self.apply_narrowing_between(
+                    common_ancestor,
+                    tip,
+                    ScopedNarrowingConstraint::ALWAYS_TRUE,
+                    narrowing,
+                );
                 PendingNarrowing::Constraint(narrowing.add_or_constraint(current, incoming))
             };
             let parent = &self.constraints[common_ancestor];
@@ -2814,8 +2869,9 @@ impl PendingReachability {
 
     /// Materializes a place on the incoming branch, reusing narrowing up to its last fork.
     ///
-    /// When all bindings start at `ALWAYS_TRUE`, they follow the same sequence of ANDs.
-    /// Computing that prefix once preserves the order even at the constraint limit.
+    /// In a short-circuit expression, a place narrowed by one operand can reach many
+    /// later forks with that same initial constraint. Extend its previous result instead
+    /// of walking back to that operand for every fork.
     fn materialize_branch<'a>(
         &mut self,
         pending: &'a mut PendingPlaceState,
@@ -2828,15 +2884,18 @@ impl PendingReachability {
         let bindings = pending.state.bindings().as_slice();
         // Both cursors lie on the path to the tip, so their indices give their order.
         if start.index() < fork.index()
-            && !bindings.is_empty()
-            && bindings.iter().all(|binding| {
-                binding.narrowing_constraint() == ScopedNarrowingConstraint::ALWAYS_TRUE
-            })
+            && let Some((first, rest)) = bindings.split_first()
+            && rest
+                .iter()
+                .all(|binding| binding.narrowing_constraint() == first.narrowing_constraint())
         {
-            let constraint = self.narrowing_constraint_between(start, fork, narrowing_constraints);
-            self.constraints[start].narrowing_prefix = Some(NarrowingPrefix { fork, constraint });
-            Rc::make_mut(&mut pending.state)
-                .record_narrowing_constraint(narrowing_constraints, constraint);
+            let constraint = self.narrowing_at_fork(
+                start,
+                fork,
+                first.narrowing_constraint(),
+                narrowing_constraints,
+            );
+            Rc::make_mut(&mut pending.state).map_narrowing_constraints(|_| constraint);
             pending.narrowing = fork;
         }
         self.materialize_ref(
@@ -2852,25 +2911,55 @@ impl PendingReachability {
     /// Shared states can stay pending. For other places, merge the incoming bindings and
     /// declarations unless an earlier exception checkpoint already covers them. A place
     /// absent from the incoming branch is undefined on that path.
-    fn merge_place_states<I: Idx>(
+    fn merge_place_states<I: Idx, P: Borrow<PendingPlaceState> + Into<PendingPlaceState>>(
         &mut self,
         current_states: &mut IndexVec<I, PendingPlaceState>,
-        branch_states: IndexVec<I, PendingPlaceState>,
+        branch_states: impl Borrow<IndexVec<I, PendingPlaceState>> + IntoIterator<Item = P>,
         covered: Option<&BitSlice>,
         branch: PendingBranch,
         narrowing_constraints: &mut NarrowingConstraintsBuilder,
         reachability_constraints: &mut ReachabilityConstraintsBuilder,
     ) {
         let mut last_singleton_merge = None;
+        // Joining different tips creates a node newer than every checkpoint. If the
+        // join still has the incoming tip, all earlier checkpoints had that tip too.
+        // A covered place either still shares its state or was already merged at this
+        // tip, so there are no new gates to apply. If either arena fills, resume
+        // visiting every place, including places missing from the incoming branch.
+        //
+        // Search the mask only when we can skip most of the table. An owning
+        // iterator still has to visit each skipped state to drop it.
+        let mut remaining = covered.filter(|mask| {
+            !std::mem::needs_drop::<P>()
+                && branch.tip == branch.joined
+                && mask.count_zeros() * 2 < current_states.len()
+        });
+        let mut current_states = current_states.iter_mut().enumerate();
         let mut branch_states = branch_states.into_iter();
-        for (index, current) in current_states.iter_mut().enumerate() {
+        loop {
+            if let Some(mask) = remaining
+                && !reachability_constraints.is_saturated()
+                && !narrowing_constraints.is_saturated()
+            {
+                let Some(skip) = mask.first_zero() else {
+                    break;
+                };
+                remaining = Some(&mask[skip + 1..]);
+                if skip > 0 {
+                    current_states.nth(skip - 1);
+                    branch_states.nth(skip - 1);
+                }
+            }
+            let Some((index, current)) = current_states.next() else {
+                break;
+            };
             let incoming = branch_states.next();
 
             // Both paths lead to the same place. Its pending gates now
             // include the joined branch, so its state can remain shared.
             if incoming
                 .as_ref()
-                .is_some_and(|other| current.shares_state_with(other))
+                .is_some_and(|other| current.shares_state_with(other.borrow()))
             {
                 continue;
             }
@@ -2894,7 +2983,7 @@ impl PendingReachability {
                 continue;
             }
 
-            let Some(mut branch_state) = incoming else {
+            let Some(incoming) = incoming else {
                 let state = self.materialize(
                     current,
                     self.current,
@@ -2913,6 +3002,7 @@ impl PendingReachability {
             // Distinct definitions can carry the same path constraints. When both branches
             // retain the same binding and declaration for a place, only these constraints
             // change. Reuse an earlier eager merge with identical inputs and pending paths.
+            let branch_state = incoming.borrow();
             let inputs = current
                 .state
                 .singleton_merge_inputs(&branch_state.state)
@@ -2933,6 +3023,7 @@ impl PendingReachability {
                 continue;
             }
 
+            let mut branch_state = incoming.into();
             let branch_state = self.materialize_branch(
                 &mut branch_state,
                 branch,
@@ -4254,50 +4345,16 @@ impl<'db> UseDefMapBuilder<'db> {
         previous
     }
 
-    /// Enters the exceptional path and returns the normal exit of the `try` or `with` suite.
-    /// With no checkpoints, leaves the current state unchanged and returns `None`.
-    pub(super) fn merge_exception_checkpoints(
-        &mut self,
-        snapshots: Vec<FlowSnapshot>,
-    ) -> Option<FlowSnapshot> {
-        let mut snapshots = snapshots.into_iter();
-        let first = snapshots.next()?;
-        let rest = snapshots.as_slice();
-
-        // Once either arena fills, no later merge can use coverage. An arena can
-        // also fill during a merge, so we recheck saturation for each place.
-        if rest.is_empty()
-            || self.has_finally_terminal_predicate
-            || self.reachability_constraints.is_saturated()
-            || self.narrowing_constraints.is_saturated()
-        {
-            let normal_exit = self.restore(first);
-            for snapshot in snapshots {
-                self.merge(snapshot);
-            }
-            return Some(normal_exit);
-        }
-
-        // Compare the original snapshots before consuming them in source order.
-        // Keeping only the masks lets the merges take ownership of the place states.
-        let coverage = self.pending_reachability.checkpoint_coverage(&first, rest);
-        let normal_exit = self.restore(first);
-        for (snapshot, covered) in snapshots.zip(coverage) {
-            self.merge_with_coverage(snapshot, covered.as_ref());
-        }
-        Some(normal_exit)
-    }
-
     /// Merge the given snapshot into the current state, reflecting that we might have taken either
     /// path to get here. The new state for each place should include definitions from both the
     /// prior state and the snapshot.
     pub(super) fn merge(&mut self, snapshot: FlowSnapshot) {
-        self.merge_with_coverage(snapshot, None);
+        self.merge_with_coverage(Cow::Owned(snapshot), None);
     }
 
     fn merge_with_coverage(
         &mut self,
-        snapshot: FlowSnapshot,
+        snapshot: Cow<'_, FlowSnapshot>,
         covered: Option<&CheckpointCoverage>,
     ) {
         // As an optimization, if we know statically that either of the snapshots is always
@@ -4311,7 +4368,7 @@ impl<'db> UseDefMapBuilder<'db> {
             return;
         }
         if self.reachability == ScopedReachabilityConstraintId::ALWAYS_FALSE {
-            self.restore(snapshot);
+            self.restore(snapshot.into_owned());
             return;
         }
 
@@ -4331,9 +4388,38 @@ impl<'db> UseDefMapBuilder<'db> {
             self.reachability,
             &mut self.narrowing_constraints,
         );
+        let checkpoint_flow = snapshot.checkpoint_flow;
+        match snapshot {
+            Cow::Owned(snapshot) => self.merge_tables(
+                snapshot.symbol_states,
+                snapshot.member_states,
+                covered,
+                branch,
+            ),
+            Cow::Borrowed(snapshot) => self.merge_tables(
+                &snapshot.symbol_states,
+                &snapshot.member_states,
+                covered,
+                branch,
+            ),
+        }
+
+        self.pending_reachability.current = branch.joined;
+        self.checkpoint_flow = self
+            .reachability_constraints
+            .add_or_constraint(self.checkpoint_flow, checkpoint_flow);
+    }
+
+    fn merge_tables<P: Borrow<PendingPlaceState> + Into<PendingPlaceState>>(
+        &mut self,
+        symbols: impl Borrow<IndexVec<ScopedSymbolId, PendingPlaceState>> + IntoIterator<Item = P>,
+        members: impl Borrow<IndexVec<ScopedMemberId, PendingPlaceState>> + IntoIterator<Item = P>,
+        covered: Option<&CheckpointCoverage>,
+        branch: PendingBranch,
+    ) {
         self.pending_reachability.merge_place_states(
             &mut self.symbol_states,
-            snapshot.symbol_states,
+            symbols,
             covered.map(|coverage| coverage.symbols.as_bitslice()),
             branch,
             &mut self.narrowing_constraints,
@@ -4342,18 +4428,13 @@ impl<'db> UseDefMapBuilder<'db> {
         if !self.member_states.is_empty() {
             self.pending_reachability.merge_place_states(
                 &mut self.member_states,
-                snapshot.member_states,
+                members,
                 covered.map(|coverage| coverage.members.as_bitslice()),
                 branch,
                 &mut self.narrowing_constraints,
                 &mut self.reachability_constraints,
             );
         }
-
-        self.pending_reachability.current = branch.joined;
-        self.checkpoint_flow = self
-            .reachability_constraints
-            .add_or_constraint(self.checkpoint_flow, snapshot.checkpoint_flow);
     }
 
     /// Records deferred stub parameters in definition order so duplicate names retain

@@ -1,5 +1,6 @@
 import ctypes
 from _ctypes import _CData
+from _typeshed import FloatInt
 from collections.abc import Callable, Iterable, Sequence
 from ctypes import _SimpleCData, c_char
 from multiprocessing.context import BaseContext
@@ -26,19 +27,22 @@ def Value[CT: _CData](typecode_or_type: type[CT], *args: dynamic, lock: False, c
     """
     Return a synchronization wrapper for a Value
     """
+def Value[Element](
+    typecode_or_type: type[_SimpleCData[Element]], *args: dynamic, lock: True | _LockLike = True, ctx: BaseContext? = None
+) -> Synchronized[Element]
 def Value[CT: _CData](
     typecode_or_type: type[CT], *args: dynamic, lock: True | _LockLike = True, ctx: BaseContext? = None
 ) -> SynchronizedBase[CT]
 def Value(
     typecode_or_type: str, *args: dynamic, lock: True | _LockLike = True, ctx: BaseContext? = None
-) -> SynchronizedBase[dynamic]
+) -> Synchronized[dynamic]
 def Value(
     typecode_or_type: str | type[_CData], *args: dynamic, lock: bool | _LockLike = True, ctx: BaseContext? = None
 ) -> dynamic
 
 def Array[CT: _CData](
     typecode_or_type: type[CT], size_or_initializer: int | Sequence[dynamic], *, lock: False, ctx: BaseContext? = None
-) -> CT:
+) -> ctypes.Array[CT]:
     """
     Return a synchronization wrapper for a RawArray
     """
@@ -82,7 +86,7 @@ def synchronized[CT: _CData](obj: CT, lock: _LockLike? = None, ctx: dynamic? = N
 
 @type_check_only
 private protocol AcquireFunc:
-    def __call__(self, block: bool = ..., timeout: (int | float)? = ..., /) -> bool
+    def __call__(self, block: bool = ..., timeout: FloatInt? = ..., /) -> bool
 
 class SynchronizedBase[in out CT: _CData]:
     acquire: AcquireFunc

@@ -32,6 +32,7 @@ use std::collections::{BTreeSet, hash_set};
 use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::sync::Arc;
+use std::time::Duration;
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, PythonEnvironmentError};
 pub use ty_python_semantic::Db as SemanticDb;
@@ -55,6 +56,7 @@ pub mod git_merge;
 pub mod glob;
 pub mod metadata;
 pub mod parallel;
+mod prefetch;
 mod script;
 pub mod uv;
 mod walk;
@@ -111,38 +113,20 @@ pub struct Project {
     #[returns(ref)]
     pub program_settings: ProgramSettings,
 
-    /// The paths that should be included when checking this project.
-    ///
-    /// The default (when this list is empty) is to include all files in the project root
-    /// (that satisfy the configured include and exclude patterns).
-    /// However, it's sometimes desired to only check a subset of the project, e.g. to see
-    /// the diagnostics for a single file or a folder.
-    ///
-    /// This list gets initialized by the paths passed to `ty check <paths>`
-    ///
-    /// ## How is this different from `open_files`?
-    ///
-    /// The `included_paths` is closely related to `open_files`. The only difference is that
-    /// `open_files` is already a resolved set of files whereas `included_paths` is only a list of paths
-    /// that are resolved to files by indexing them. The other difference is that
-    /// new files added to any directory in `included_paths` will be indexed and added to the project
-    /// whereas `open_files` needs to be updated manually (e.g. by the IDE).
-    ///
-    /// In short, `open_files` is cheaper in contexts where the set of files is known, like
-    /// in an IDE when the user only wants to check the open tabs. This could be modeled
-    /// with `included_paths` too but it would require an explicit walk dir step that's simply unnecessary.
+    /// How to discover project files, independently of open-file bookkeeping and import resolution.
+    /// Unlike `open_fileset`, indexing discovers new files beneath its configured paths.
     #[default]
-    #[returns(deref)]
-    included_paths_list: Vec<SystemPathBuf>,
+    #[returns(ref)]
+    indexing_mode: ProjectIndexing,
 
     /// Diagnostics that were generated when resolving the project settings.
     #[returns(deref)]
     settings_diagnostics: Vec<OptionDiagnostic>,
 
-    /// The mode in which the project should be checked.
+    /// The check mode requested by the caller.
     ///
-    /// This changes the behavior of `check` to either check only the open files or all files in
-    /// the project including the virtual files that might exists in the editor.
+    /// Project-wide checks cover only open files while indexing is disabled. The project
+    /// retains the requested mode so it can use it when indexing resumes.
     #[default]
     #[returns(copy)]
     check_mode: CheckMode,
@@ -160,7 +144,7 @@ pub struct Project {
 /// the inputs of a [`Project`] besides its settings that decide which of its files are checked
 #[derive(Debug)]
 struct CheckInputs {
-    included_paths: Vec<SystemPathBuf>,
+    indexing: ProjectIndexing,
     check_mode: CheckMode,
     verbose: bool,
     force_exclude: bool,
@@ -217,6 +201,20 @@ pub trait ProjectChecker: Send + Sync + std::panic::RefUnwindSafe {
     /// Must be answered by a Salsa query, or an edit to the script that names the
     /// module leaves every type inferred from it stale.
     fn django_settings_file(&self, db: &dyn Db) -> Option<File>;
+}
+
+/// Controls discovery of indexed project members.
+///
+/// Disabling indexing still allows imports and analysis of eligible open files.
+#[derive(Default, Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub enum ProjectIndexing {
+    /// Discover files beneath the project root, applying the project's file filters.
+    #[default]
+    ProjectRoot,
+    /// Discover files from explicit paths, applying the project's file filters.
+    Paths(Box<[SystemPathBuf]>),
+    /// Keep indexed membership empty, including when files are opened or created.
+    Disabled,
 }
 
 /// A progress reporter.
@@ -315,7 +313,7 @@ impl Project {
     /// [`ProjectDatabase::frozen_copy`]
     fn check_inputs(self, db: &dyn Db) -> CheckInputs {
         CheckInputs {
-            included_paths: self.included_paths_list(db).to_vec(),
+            indexing: self.indexing_mode(db).clone(),
             check_mode: self.check_mode(db),
             verbose: self.verbose_flag(db),
             force_exclude: self.force_exclude_flag(db),
@@ -323,7 +321,7 @@ impl Project {
     }
 
     fn copy_check_inputs(self, db: &mut dyn Db, inputs: CheckInputs) {
-        self.set_included_paths_list(db).to(inputs.included_paths);
+        self.set_indexing_mode(db).to(inputs.indexing);
         self.set_check_mode(db).to(inputs.check_mode);
         self.set_verbose_flag(db).to(inputs.verbose);
         self.set_force_exclude_flag(db).to(inputs.force_exclude);
@@ -337,7 +335,7 @@ impl Project {
         let program_settings = self.program_settings(db).clone();
         let metadata = Box::new(self.metadata(db).clone());
         let settings = Box::new(self.settings(db).clone());
-        let included_paths = self.included_paths_list(db).to_vec();
+        let indexing = self.indexing_mode(db).clone();
         let check_mode = self.check_mode(db);
         let verbose = self.verbose_flag(db);
         let force_exclude = self.force_exclude_flag(db);
@@ -351,9 +349,9 @@ impl Project {
         self.set_program_settings(db)
             .with_durability(durability)
             .to(program_settings);
-        self.set_included_paths_list(db)
+        self.set_indexing_mode(db)
             .with_durability(durability)
-            .to(included_paths);
+            .to(indexing);
         self.set_check_mode(db)
             .with_durability(durability)
             .to(check_mode);
@@ -481,7 +479,7 @@ impl Project {
         self.settings(db).to_rules()
     }
 
-    /// Returns whether `path` is part of the project and included (see `included_paths_list`).
+    /// Returns whether `path` is included by the indexing policy and project file filters.
     ///
     /// Unlike [Self::files], this method does not respect `.gitignore` files. It only checks
     /// the project's include and exclude settings as well as the paths that were passed to `ty check <paths>`.
@@ -645,6 +643,16 @@ impl Project {
         true
     }
 
+    /// Returns the effective check mode, which may differ from the one explicitly requested.
+    ///
+    /// Specifically, when indexing is disabled, project-wide checks cover only open files.
+    fn effective_check_mode(self, db: &dyn Db) -> CheckMode {
+        match self.indexing_mode(db) {
+            ProjectIndexing::Disabled => CheckMode::OpenFiles,
+            ProjectIndexing::ProjectRoot | ProjectIndexing::Paths(_) => self.check_mode(db),
+        }
+    }
+
     /// Checks the project and its dependencies according to the project's check mode.
     fn check(self, db: &ProjectDatabase, reporter: &mut dyn ProgressReporter) {
         let project_span = tracing::debug_span!("Project::check");
@@ -652,7 +660,7 @@ impl Project {
 
         tracing::debug!(
             "Checking {} in project '{name}'",
-            self.check_mode(db),
+            self.effective_check_mode(db),
             name = self.name(db)
         );
 
@@ -698,7 +706,7 @@ impl Project {
                 let _entered = check_file_span.entered();
                 let program_file = db.program_file(file);
 
-                match check_file_impl(db, program_file) {
+                match check_program_file(db, program_file) {
                     Ok(diagnostics) => {
                         reporter.report_checked_file(db, file, diagnostics);
 
@@ -721,8 +729,8 @@ impl Project {
                             parsed.clear();
                         }
                     }
-                    Err(io_error) => {
-                        reporter.report_checked_file(db, file, std::slice::from_ref(io_error));
+                    Err(diagnostic) => {
+                        reporter.report_checked_file(db, file, &[diagnostic]);
                     }
                 }
             });
@@ -775,7 +783,19 @@ impl Project {
     pub fn set_included_paths(self, db: &mut dyn Db, paths: Vec<SystemPathBuf>) {
         tracing::debug!("Setting included paths: {paths}", paths = paths.len());
 
-        self.set_included_paths_list(db).to(paths);
+        self.set_indexing(
+            db,
+            if paths.is_empty() {
+                ProjectIndexing::ProjectRoot
+            } else {
+                ProjectIndexing::Paths(paths.into_boxed_slice())
+            },
+        );
+    }
+
+    /// Changes project-file discovery and invalidates any previously indexed membership.
+    fn set_indexing(self, db: &mut dyn Db, indexing: ProjectIndexing) {
+        self.set_indexing_mode(db).to(indexing);
         self.reload_files(db);
     }
 
@@ -810,9 +830,10 @@ impl Project {
     /// This can be useful to check arbitrary files, but it isn't something we recommend.
     /// We should try to support this use case but it's okay if there are some limitations around it.
     fn included_paths_or_root(self, db: &dyn Db) -> &[SystemPathBuf] {
-        match self.included_paths_list(db) {
-            [] => std::slice::from_ref(&self.metadata(db).root),
-            paths => paths,
+        match self.indexing_mode(db) {
+            ProjectIndexing::ProjectRoot => std::slice::from_ref(&self.metadata(db).root),
+            ProjectIndexing::Paths(paths) => paths,
+            ProjectIndexing::Disabled => &[],
         }
     }
 
@@ -952,13 +973,13 @@ impl Project {
         index.did_change()
     }
 
-    /// Returns whether `file` itself is an explicit check path.
+    /// Returns whether `path` itself is an explicit check path.
     ///
     /// Including a parent directory does not count as explicitly including the file.
-    fn is_file_explicitly_included(self, db: &dyn Db, file: File) -> bool {
+    fn is_file_explicitly_included(self, db: &dyn Db, path: &SystemPath) -> bool {
         self.included_paths_or_root(db)
             .iter()
-            .any(|path| file.path(db) == path)
+            .any(|included| included.as_path() == path)
     }
 
     /// Returns the files belonging to this project.
@@ -995,7 +1016,12 @@ impl Project {
     /// on which other files were named beside it. this is [`Self::files`] when no check paths
     /// narrow the project, and otherwise a walk of its own, made the first time it is asked for
     pub fn source_files(self, db: &dyn Db) -> Indexed<'_> {
-        if self.included_paths_list(db).is_empty() {
+        // indexing that is disabled leaves the project without files, which a walk of its own
+        // would defeat
+        if matches!(
+            self.indexing_mode(db),
+            ProjectIndexing::ProjectRoot | ProjectIndexing::Disabled
+        ) {
             return self.files(db);
         }
 
@@ -1133,9 +1159,9 @@ pub fn check_file_ignoring_check_mode(db: &dyn Db, file: File) -> Vec<Diagnostic
         return Vec::new();
     }
 
-    check_file_impl(db, db.program_file(file))
+    check_program_file(db, db.program_file(file))
         .map(<[Diagnostic]>::to_vec)
-        .unwrap_or_else(|diagnostic| vec![diagnostic.clone()])
+        .unwrap_or_else(|diagnostic| vec![diagnostic])
 }
 
 /// Returns whether semantic checking and semantic diagnostics should run for `file`.
@@ -1173,7 +1199,9 @@ pub(crate) fn is_project_file(db: &dyn Db, file: File) -> bool {
 /// Call this outside Salsa queries because uv initialization progress is untracked.
 fn should_report_diagnostics(db: &dyn Db, file: File) -> bool {
     let project = db.project();
-    if project.check_mode(db) == CheckMode::OpenFiles && !project.open_files(db).contains(&file) {
+    if project.effective_check_mode(db) == CheckMode::OpenFiles
+        && !project.open_files(db).contains(&file)
+    {
         tracing::trace!(
             "Not reporting diagnostics for {} because it is not open",
             file.path(db)
@@ -1264,6 +1292,28 @@ pub enum ProjectReloadResult {
     },
 }
 
+fn check_program_file<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> Result<&'db [Diagnostic], Diagnostic> {
+    let start = ruff_db::Instant::now();
+
+    // Prefetching runs outside of the file-scoped Salsa query, allowing us to check
+    // scopes in parallel while retaining cached inference for the outer file.
+    let result = prefetch::prefetch_scopes(db, file)
+        .and_then(|()| check_file_impl(db, file).map_err(Clone::clone));
+
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_millis(100) {
+        tracing::info!(
+            "Checking file `{path}` took more than 100ms ({elapsed:?})",
+            path = file.file(db).path(db)
+        );
+    }
+
+    result
+}
+
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn check_file_impl(
     db: &dyn Db,
@@ -1328,7 +1378,7 @@ enum ProjectFiles<'a> {
 
 impl<'a> ProjectFiles<'a> {
     fn new(db: &'a dyn Db, project: Project) -> Self {
-        match project.check_mode(db) {
+        match project.effective_check_mode(db) {
             CheckMode::OpenFiles => ProjectFiles::OpenFiles(project.open_files(db)),
             CheckMode::AllFiles => ProjectFiles::Indexed(project.files(db)),
         }
@@ -1357,15 +1407,7 @@ impl<'a> ProjectFiles<'a> {
             std::cmp::Reverse(bytes)
         });
 
-        // Rayon splits the work into contiguous ranges. Keep its job granularity
-        // but give each worker the next file when it's ready. The counter only
-        // assigns unique indices into an immutable list.
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        rayon::iter::Either::Right(
-            (0..files.len())
-                .into_par_iter()
-                .map(move |_| files[next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)]),
-        )
+        rayon::iter::Either::Right(parallel::schedule_in_order(files))
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
@@ -1498,14 +1540,17 @@ where
 mod tests {
     use crate::db::Db as _;
     use crate::db::testing::TestDb;
-    use crate::{IncludeResult, ProjectMetadata};
+    use crate::watch::{ChangeEvent, CreatedKind};
+    use crate::{IncludeResult, ProjectDatabase, ProjectIndexing, ProjectMetadata};
     use crate::{catch_panic, check_file_impl};
     use ruff_db::diagnostic::DiagnosticId;
     use ruff_db::files::system_path_to_file;
     use ruff_db::panic::PanicActivity;
     use ruff_db::parsed::parsed_module;
     use ruff_db::source::source_text;
-    use ruff_db::system::{DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemPathBuf};
+    use ruff_db::system::{
+        DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemPathBuf, TestSystem,
+    };
     use ruff_db::testing::assert_function_query_was_not_run;
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
@@ -1727,5 +1772,72 @@ mod tests {
                 literal_match: Some(true)
             }
         );
+    }
+
+    #[test]
+    fn disabling_indexing_limits_checks_to_open_files_until_reenabled() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/project");
+        let open_path = root.join("open.py");
+        let closed_path = root.join("closed.py");
+        system
+            .memory_file_system()
+            .write_files_all([(&open_path, "missing"), (&closed_path, "missing")])?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        let project = db.project();
+        let open_file = system_path_to_file(&db, &open_path)?;
+        let closed_file = system_path_to_file(&db, &closed_path)?;
+        project.open_file(&mut db, open_file);
+
+        let diagnostic_files = |db: &ProjectDatabase| {
+            let mut files: Vec<_> = db
+                .check()
+                .iter()
+                .map(|diagnostic| {
+                    diagnostic
+                        .primary_span()
+                        .expect("expected a source diagnostic")
+                        .expect_ty_file()
+                })
+                .collect();
+            files.sort_unstable();
+            files
+        };
+
+        project.set_indexing(&mut db, ProjectIndexing::Disabled);
+        assert_eq!(diagnostic_files(&db), [open_file]);
+
+        let mut both_files = [open_file, closed_file];
+        both_files.sort_unstable();
+        project.set_indexing(&mut db, ProjectIndexing::ProjectRoot);
+        assert_eq!(diagnostic_files(&db), both_files);
+
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_reload_preserves_disabled_indexing() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/project");
+        system
+            .memory_file_system()
+            .write_file_all(root.join("main.py"), "value = 1")?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        let project = db.project();
+        project.set_indexing(&mut db, ProjectIndexing::Disabled);
+
+        let config = root.join("ty.toml");
+        db.write_file(&config, "[src]\nexclude = ['ignored.py']")?;
+        let change = db.apply_changes(&[ChangeEvent::Created {
+            path: config,
+            kind: CreatedKind::File,
+        }]);
+
+        assert!(change.project_changed());
+        assert!(project.files(&db).is_empty());
+
+        Ok(())
     }
 }

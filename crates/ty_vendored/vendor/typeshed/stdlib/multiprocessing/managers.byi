@@ -2,7 +2,7 @@ import builtins
 import queue
 import sys
 import threading
-from _typeshed import SupportsKeysAndGetItem, SupportsRichComparison, SupportsRichComparisonT
+from _typeshed import FloatInt, SupportsKeysAndGetItem, SupportsRichComparison, SupportsRichComparisonT
 from collections.abc import (
     Callable,
     Iterable,
@@ -65,7 +65,9 @@ class BaseProxy:
         manager_owned: bool = False,
     )
     def __deepcopy__(self, memo: dynamic?) -> dynamic
-    def _callmethod(self, methodname: str, args: (*: dynamic) = (), kwds: dict[dynamic, dynamic] = {}):
+    def _callmethod(
+        self, methodname: str, args: (*: dynamic) = (), kwds: dict[str, dynamic] = {}
+    ) -> dynamic:  # returns proxied call's return value or a proxy to a new object
         """
         Try to call a method of the referent and return a copy of the result
         """
@@ -192,9 +194,9 @@ if sys.version_info >= (3, 14):
         override def __ge__(self, value: AbstractSet[object], /) -> bool
         override def __gt__(self, value: AbstractSet[object], /) -> bool
         override def __eq__(self, value: object, /) -> bool
-        def __rand__(self, value: AbstractSet[object], /) -> set[Element]
-        def __ror__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
-        def __rsub__(self, value: AbstractSet[Element], /) -> set[Element]
+        override def __rand__(self, value: AbstractSet[object], /) -> set[Element]
+        override def __ror__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
+        override def __rsub__(self, value: AbstractSet[Element], /) -> set[Element]
         override def __rxor__[Other](self, value: AbstractSet[Other], /) -> set[Element | Other]
         def __class_getitem__(cls, item: dynamic, /) -> GenericAlias
 
@@ -332,7 +334,7 @@ class BaseManager:
             serializer: str = "pickle",
             ctx: BaseContext? = None,
             *,
-            shutdown_timeout: int | float = 1.0,
+            shutdown_timeout: FloatInt = 1.0,
         ) -> None
     else:
         def __init__(
@@ -359,7 +361,7 @@ class BaseManager:
         """
 
     shutdown: _Finalize  # only available after start() was called
-    def join(self, timeout: (int | float)? = None):  # undocumented
+    def join(self, timeout: FloatInt? = None):  # undocumented
         """
         Join the manager process (if it has been spawned)
         """
@@ -395,7 +397,7 @@ class SyncManager(BaseManager):
     """
 
     def Barrier(
-        self, parties: int, action: (() -> None)? = None, timeout: (int | float)? = None
+        self, parties: int, action: (() -> None)? = None, timeout: FloatInt? = None
     ) -> threading.Barrier
     def BoundedSemaphore(self, value: int = 1) -> threading.BoundedSemaphore
     def Condition(self, lock: threading.Lock | threading._RLock | None = None) -> threading.Condition

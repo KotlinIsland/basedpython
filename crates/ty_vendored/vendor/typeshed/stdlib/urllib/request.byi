@@ -69,7 +69,7 @@ f = urllib.request.urlopen('https://www.python.org/')
 
 import ssl
 import sys
-from _typeshed import ReadableBuffer, StrOrBytesPath, SupportsItems, SupportsRead
+from _typeshed import FloatInt, ReadableBuffer, StrOrBytesPath, SupportsItems, SupportsRead
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from email.message import Message
 from http.client import HTTPConnection, HTTPMessage, HTTPResponse
@@ -129,7 +129,11 @@ private type DataType = ReadableBuffer | SupportsRead[bytes] | Iterable[bytes] |
 
 if sys.version_info >= (3, 13):
     def urlopen(
-        url: str | Request, data: DataType? = None, timeout: (int | float)? = ..., *, context: ssl.SSLContext? = None
+        url: str | Request,
+        data: DataType? = None,
+        timeout: FloatInt? = ...,
+        *,
+        context: ssl.SSLContext? = None,
     ) -> UrlopenRet:
         """Open the URL url, which can be either a string or a Request object.
 
@@ -176,7 +180,7 @@ else:
     def urlopen(
         url: str | Request,
         data: DataType? = None,
-        timeout: (int | float)? = ...,
+        timeout: FloatInt? = ...,
         *,
         cafile: None = None,
         capath: None = None,
@@ -239,7 +243,7 @@ else:
     def urlopen(
         url: str | Request,
         data: DataType? = None,
-        timeout: (int | float)? = ...,
+        timeout: FloatInt? = ...,
         *,
         cafile: StrOrBytesPath? = None,
         capath: StrOrBytesPath? = None,
@@ -363,7 +367,7 @@ class Request:
     unredirected_hdrs: dict[str, str]
     unverifiable: bool
     method: str?
-    timeout: (int | float)?  # Undocumented, only set after __init__() by OpenerDirector.open()
+    timeout: FloatInt?  # Undocumented, only set after __init__() by OpenerDirector.open()
     init(
         self,
         url: str,
@@ -392,7 +396,7 @@ class Request:
 class OpenerDirector:
     addheaders: list[(str, str)]
     def add_handler(self, handler: BaseHandler)
-    def open(self, fullurl: str | Request, data: DataType = None, timeout: (int | float)? = ...) -> UrlopenRet
+    def open(self, fullurl: str | Request, data: DataType = None, timeout: FloatInt? = ...) -> UrlopenRet
     def error(self, proto: str, *args: dynamic) -> UrlopenRet
     def close(self)
 
@@ -522,7 +526,7 @@ private protocol HTTPConnectionProtocol:
         /,
         *,
         port: int? = ...,
-        timeout: int | float = ...,
+        timeout: FloatInt = ...,
         source_address: (str, int)? = ...,
         blocksize: int = ...,
     ) -> HTTPConnection
@@ -571,7 +575,7 @@ class ftpwrapper:  # undocumented
     """Class used by open_ftp() for cache of open FTP connections."""
 
     init(
-        self, user: str, passwd: str, host: str, port: int, dirs: str, timeout: (int | float)? = None, persistent: bool = True
+        self, user: str, passwd: str, host: str, port: int, dirs: str, timeout: FloatInt? = None, persistent: bool = True
     )
     def close(self)
     def endtransfer(self)
@@ -583,11 +587,11 @@ class ftpwrapper:  # undocumented
 class FTPHandler(BaseHandler):
     def ftp_open(self, req: Request) -> addinfourl
     def connect_ftp(
-        self, user: str, passwd: str, host: str, port: int, dirs: str, timeout: int | float
+        self, user: str, passwd: str, host: str, port: int, dirs: str, timeout: FloatInt
     ) -> ftpwrapper  # undocumented
 
 class CacheFTPHandler(FTPHandler):
-    def setTimeout(self, t: int | float)
+    def setTimeout(self, t: FloatInt)
     def setMaxConns(self, m: int)
     def check_cache(self)  # undocumented
     def clear_cache(self)  # undocumented

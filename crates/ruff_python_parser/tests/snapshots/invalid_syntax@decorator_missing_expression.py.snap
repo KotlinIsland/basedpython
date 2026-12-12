@@ -276,18 +276,18 @@ Module(
 
 
   |
-5 | def foo(): ...
-6 | @test
-7 | @
-  |  ^ Syntax Error: Expected an expression
-8 | class Test
-  |
-
-
-  |
 4 |   @@
 5 |   def foo(): ...
 6 | / @test
 7 | | @
 8 | | class Test
   | |__________^ Syntax Error: class without body requires `: ...` in .py files
+
+
+  |
+5 | def foo(): ...
+6 | @test
+7 | @
+  |  ^ Syntax Error: Expected an expression
+8 | class Test
+  |

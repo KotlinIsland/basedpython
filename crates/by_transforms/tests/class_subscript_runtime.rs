@@ -10,9 +10,13 @@
 //! the program reads it back, and a generic function that erases its type arguments, which has
 //! nothing to subscript wherever the subscript stands.
 
+use std::fs;
 use std::process::Command;
 
-use by_transforms::{Config, PythonVersion, transpile, transpile_analysed_at};
+use by_transforms::{Config, PythonVersion, transpile, transpile_analysed_at, transpile_typed};
+use ruff_db::files::system_path_to_file;
+use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
+use ty_project::{ProjectMetadata, TestDb};
 
 mod common;
 mod interpreters;
@@ -489,21 +493,50 @@ fn a_default_naming_a_class_of_the_function_is_spelled_in_it() {
     );
 }
 
-/// below 3.14 the runtime has no `memoryview[...]` to ask for, and the checker reads a bare one
-/// as a `memoryview[int]` all the same
+/// `Buffer`'s stub gives it an invariant type parameter defaulting to `int` and a subscript only
+/// from 3.14, as its module does. no class of the standard library has both, `memoryview`'s
+/// default being `Any`
+const BUFFERS: &[(&str, &str)] = &[
+    (
+        "/buffers.byi",
+        indoc::indoc! {"
+            import sys
+            from types import GenericAlias
+
+            class Buffer[in out T = int]:
+                if sys.version_info >= (3, 14):
+                    def __class_getitem__(cls, item: object, /) -> GenericAlias
+        "},
+    ),
+    (
+        "/buffers.py",
+        indoc::indoc! {"
+            import sys
+            from types import GenericAlias
+
+            class Buffer:
+                if sys.version_info >= (3, 14):
+                    __class_getitem__ = classmethod(GenericAlias)
+        "},
+    ),
+];
+
+/// below 3.14 the runtime has no `Buffer[...]` to ask for, and the checker reads a bare one as a
+/// `Buffer[int]` all the same
 #[test]
 fn a_class_with_defaults_the_target_cannot_subscript_is_what_they_solve() {
     let Some(interpreter) = common::python(PythonVersion::PY313) else {
         return;
     };
     let program = indoc::indoc! {"
+        from buffers import Buffer
         def chk[T](x: object) -> bool:
             return x is T
         class Out[out T]: ...
-        print(chk[Out[memoryview]](Out[memoryview]()))
-        print(chk[Out[memoryview]](Out[memoryview[int]]()))
-        print(chk[Out[memoryview]](Out[memoryview[bytes]]()))
-        print(chk[Out[memoryview[bytes]]](Out[memoryview]()))
+        print(chk[Out[Buffer]](Out[Buffer]()))
+        print(chk[Out[Buffer]](Out[Buffer[int]]()))
+        print(chk[Out[Buffer]](Out[Buffer[bytes]]()))
+        print(chk[Out[Buffer[bytes]]](Out[Buffer]()))
     "};
     let config = Config {
         min_version: PythonVersion::PY313,
@@ -511,12 +544,33 @@ fn a_class_with_defaults_the_target_cannot_subscript_is_what_they_solve() {
     };
     // analysed at the version it is written for, or at one that has the subscript
     for analysed_at in [PythonVersion::PY313, PythonVersion::latest_ty()] {
-        let transpiled = transpile_analysed_at(program, &config, analysed_at).unwrap();
-        assert!(
-            transpiled.contains("_by_subscript(memoryview, int)"),
-            "{transpiled}"
-        );
-        let output = common::run_source(&mut Command::new(&interpreter.command), &transpiled);
+        let mut db = TestDb::new(ProjectMetadata::new(
+            ruff_python_ast::name::Name::new_static(""),
+            SystemPathBuf::from("/"),
+        ));
+        db.init_program_with_python_version(analysed_at)
+            .expect("program init failed");
+        for (path, source) in BUFFERS {
+            db.write_file(path, source).expect("write file failed");
+        }
+        db.write_file("/main.by", program)
+            .expect("write file failed");
+        let file = system_path_to_file(&db, "/main.by").expect("file not in db");
+        let transpiled = transpile_typed(&db, file, &config, None).unwrap();
+        assert!(transpiled.contains("Buffer, int)"), "{transpiled}");
+        // a directory of its own, so a run beside another, from the same checkout, neither
+        // reads nor deletes the other's modules
+        let dir = tempfile::Builder::new()
+            .prefix("class_subscript_buffers")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("create case dir");
+        fs::write(dir.path().join("buffers.py"), BUFFERS[1].1).expect("write module");
+        fs::write(dir.path().join("main.py"), &transpiled).expect("write module");
+        let output = Command::new(&interpreter.command)
+            .arg("main.py")
+            .current_dir(&dir)
+            .output()
+            .expect("failed to spawn python");
         assert!(
             output.status.success(),
             "failed on {interpreter}:\n{}\n--- transpiled ---\n{transpiled}",

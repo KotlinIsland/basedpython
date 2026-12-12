@@ -32,7 +32,7 @@ tk.mainloop()
 
 import _tkinter
 import sys
-from _typeshed import FileDescriptorLike, Incomplete, MaybeNone, StrOrBytesPath
+from _typeshed import FileDescriptorLike, FloatInt, Incomplete, MaybeNone, StrOrBytesPath
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from tkinter.constants import *
 from tkinter.font import _FontDescription
@@ -546,7 +546,7 @@ class IntVar(Variable):
 class DoubleVar(Variable):
     """Value holder for float variables."""
 
-    init(self, master: Misc? = None, value: (int | float)? = None, name: str? = None):
+    init(self, master: Misc? = None, value: int | float | None = None, name: str? = None):
         """Construct a float variable.
 
         MASTER can be given as master widget.
@@ -597,8 +597,8 @@ def getboolean(s) -> bool:
 
 @type_check_only
 class _GridIndexInfo(TypedDict, total=False):
-    minsize: int | float | str
-    pad: int | float | str
+    minsize: int
+    pad: int
     uniform: str?
     weight: int
 
@@ -1051,7 +1051,7 @@ class Misc:
     def winfo_exists(self) -> bool:
         """Return true if this widget exists."""
 
-    def winfo_fpixels(self, number: int | float | str) -> float:
+    def winfo_fpixels(self, number: float | int | str) -> float:
         """Return the number of pixels for the given distance NUMBER
         (e.g. "3c") as float.
         """
@@ -1838,7 +1838,7 @@ class Wm:
 
     # wm_attributes: Set an attribute (old variant using string that starts with "-")
     def wm_attributes(self, option: str, /)
-    def wm_attributes(self, option: "-alpha", value: int | float, /) -> ""
+    def wm_attributes(self, option: "-alpha", value: float | int, /) -> ""
     def wm_attributes(self, option: "-fullscreen", value: bool, /) -> ""
     def wm_attributes(self, option: "-topmost", value: bool, /) -> ""
     if sys.platform == "darwin":
@@ -1900,7 +1900,7 @@ class Wm:
             def wm_attributes(
                 self,
                 *,
-                alpha: int | float = ...,
+                alpha: float | int = ...,
                 fullscreen: bool = ...,
                 modified: bool = ...,
                 notify: bool = ...,
@@ -1924,7 +1924,7 @@ class Wm:
             def wm_attributes(
                 self,
                 *,
-                alpha: int | float = ...,
+                alpha: float | int = ...,
                 transparentcolor: str = ...,
                 disabled: bool = ...,
                 fullscreen: bool = ...,
@@ -1946,7 +1946,13 @@ class Wm:
         else:
             # X11
             def wm_attributes(
-                self, *, alpha: int | float = ..., topmost: bool = ..., zoomed: bool = ..., fullscreen: bool = ..., type: str = ...
+                self,
+                *,
+                alpha: float | int = ...,
+                topmost: bool = ...,
+                zoomed: bool = ...,
+                fullscreen: bool = ...,
+                type: str = ...,
             ) -> None:
                 """Return or sets platform specific attributes.
 
@@ -2217,27 +2223,27 @@ class Tk(Misc, Wm):
         is the name of the widget class.
         """
 
-    # Keep this in sync with ttktheme.ThemedTk. See issue #13858
+    # Keep this in sync with ttkthemes.ThemedTk. See issue #13858
     override def configure(
         self,
         cnf: dict[str, dynamic]? = None,
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         menu: Menu = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -2411,10 +2417,10 @@ class Place:
         x: int | float | str = ...,
         y: int | float | str = ...,
         # str allowed for compatibility with place_info()
-        relheight: str | int | float = ...,
-        relwidth: str | int | float = ...,
-        relx: str | int | float = ...,
-        rely: str | int | float = ...,
+        relheight: float | int = ...,
+        relwidth: float | int = ...,
+        relx: float | int | str = ...,
+        rely: float | int | str = ...,
         in_: Misc = ...,
         **kw: dynamic,  # allow keyword argument named 'in', see #4836
     ):
@@ -2717,7 +2723,7 @@ class Button(Widget):
         repeatinterval: int = ...,
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        text: int | float | str = "",
+        text: str | int | float = "",
         # We allow the textvariable to be any Variable, not necessarily
         # StringVar. This is useful for e.g. a button that displays the value
         # of an IntVar.
@@ -2780,7 +2786,7 @@ class Button(Widget):
         repeatinterval: int = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: str | int | float = ...,
         textvariable: Variable = ...,
         underline: int = ...,
         width: int | float | str = ...,
@@ -2834,7 +2840,7 @@ class Canvas(Widget, XView, YView):
         bg: str = ...,
         border: int | float | str = 0,
         borderwidth: int | float | str = 0,
-        closeenough: int | float = 1.0,
+        closeenough: float | int = 1.0,
         confine: bool = True,
         cursor: _Cursor = "",
         height: int | float | str = ...,  # see COORDINATES in canvas manual page
@@ -2859,9 +2865,9 @@ class Canvas(Widget, XView, YView):
         state: "normal" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         width: int | float | str = ...,
-        xscrollcommand: str | ((float, float) -> object) = "",
+        xscrollcommand: ((str, str) -> object) | str = "",
         xscrollincrement: int | float | str = 0,
-        yscrollcommand: str | ((float, float) -> object) = "",
+        yscrollcommand: ((str, str) -> object) | str = "",
         yscrollincrement: int | float | str = 0,
     ):
         """Construct a canvas widget with the parent MASTER.
@@ -2884,7 +2890,7 @@ class Canvas(Widget, XView, YView):
         bg: str = ...,
         border: int | float | str = ...,
         borderwidth: int | float | str = ...,
-        closeenough: int | float = ...,
+        closeenough: float | int = ...,
         confine: bool = ...,
         cursor: _Cursor = ...,
         height: int | float | str = ...,
@@ -2905,9 +2911,9 @@ class Canvas(Widget, XView, YView):
         state: "normal" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         width: int | float | str = ...,
-        xscrollcommand: str | ((float, float) -> object) = ...,
+        xscrollcommand: ((str, str) -> object) | str = ...,
         xscrollincrement: int | float | str = ...,
-        yscrollcommand: str | ((float, float) -> object) = ...,
+        yscrollcommand: ((str, str) -> object) | str = ...,
         yscrollincrement: int | float | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
@@ -2938,7 +2944,12 @@ class Canvas(Widget, XView, YView):
         """Add tag NEWTAG to all items below TAGORID."""
 
     def addtag_closest(
-        self, newtag: str, x: int | float | str, y: int | float | str, halo: int | float | str | None = None, start: str | int | None = None
+        self,
+        newtag: str,
+        x: FloatInt | str,
+        y: FloatInt | str,
+        halo: FloatInt | str | None = None,
+        start: str | int | None = None,
     ):
         """Add tag NEWTAG to item which is closest to pixel at X, Y.
         If several match take the top-most.
@@ -2946,12 +2957,16 @@ class Canvas(Widget, XView, YView):
         closest). If START is specified the next below this tag is taken.
         """
 
-    def addtag_enclosed(self, newtag: str, x1: int | float | str, y1: int | float | str, x2: int | float | str, y2: int | float | str):
+    def addtag_enclosed(
+        self, newtag: str, x1: FloatInt | str, y1: FloatInt | str, x2: FloatInt | str, y2: FloatInt | str
+    ):
         """Add tag NEWTAG to all items in the rectangle defined
         by X1,Y1,X2,Y2.
         """
 
-    def addtag_overlapping(self, newtag: str, x1: int | float | str, y1: int | float | str, x2: int | float | str, y2: int | float | str):
+    def addtag_overlapping(
+        self, newtag: str, x1: FloatInt | str, y1: FloatInt | str, x2: FloatInt | str, y2: FloatInt | str
+    ):
         """Add tag NEWTAG to all items which overlap the rectangle
         defined by X1,Y1,X2,Y2.
         """
@@ -2972,7 +2987,7 @@ class Canvas(Widget, XView, YView):
         """Return all items below TAGORID."""
 
     def find_closest(
-        self, x: int | float | str, y: int | float | str, halo: int | float | str | None = None, start: str | int | None = None
+        self, x: FloatInt | str, y: FloatInt | str, halo: FloatInt | str | None = None, start: str | int | None = None
     ) -> (*: int):
         """Return item which is closest to pixel at X, Y.
         If several match take the top-most.
@@ -2980,12 +2995,12 @@ class Canvas(Widget, XView, YView):
         closest). If START is specified the next below this tag is taken.
         """
 
-    def find_enclosed(self, x1: int | float | str, y1: int | float | str, x2: int | float | str, y2: int | float | str) -> (*: int):
+    def find_enclosed(self, x1: FloatInt | str, y1: FloatInt | str, x2: FloatInt | str, y2: FloatInt | str) -> (*: int):
         """Return all items in rectangle defined
         by X1,Y1,X2,Y2.
         """
 
-    def find_overlapping(self, x1: int | float | str, y1: int | float | str, x2: int | float | str, y2: int | float) -> (*: int):
+    def find_overlapping(self, x1: FloatInt | str, y1: FloatInt | str, x2: FloatInt | str, y2: FloatInt) -> (*: int):
         """Return all items which overlap the rectangle
         defined by X1,Y1,X2,Y2.
         """
@@ -3022,20 +3037,20 @@ class Canvas(Widget, XView, YView):
         function identified with FUNCID.
         """
 
-    def canvasx(self, screenx: int | float | str, gridspacing: int | float | str | None = None) -> float:
+    def canvasx(self, screenx: FloatInt | str, gridspacing: FloatInt | str | None = None) -> float:
         """Return the canvas x coordinate of pixel position SCREENX rounded
         to nearest multiple of GRIDSPACING units.
         """
 
-    def canvasy(self, screeny: int | float | str, gridspacing: int | float | str | None = None) -> float:
+    def canvasy(self, screeny: FloatInt | str, gridspacing: FloatInt | str | None = None) -> float:
         """Return the canvas y coordinate of pixel position SCREENY rounded
         to nearest multiple of GRIDSPACING units.
         """
 
     def coords(self, tagOrId: str | int, /) -> list[float]:
         """Return a list of coordinates for the item given in ARGS."""
-    def coords(self, tagOrId: str | int, args: list[int] | list[float] | (*: int | float), /) -> None
-    def coords(self, tagOrId: str | int, x1: int | float, y1: int | float, /, *args: int | float) -> None
+    def coords(self, tagOrId: str | int, args: list[int] | list[FloatInt] | (*: FloatInt), /) -> None
+    def coords(self, tagOrId: str | int, x1: FloatInt, y1: FloatInt, /, *args: FloatInt) -> None
 
     # create_foo() methods accept coords as a list or tuple, or as separate arguments.
     # Lists and tuples can be flat as in [1, 2, 3, 4], or nested as in [(1, 2), (3, 4)].
@@ -3051,107 +3066,107 @@ class Canvas(Widget, XView, YView):
 
     def create_line(
         self,
-        x0: int | float,
-        y0: int | float,
-        x1: int | float,
-        y1: int | float,
+        x0: FloatInt,
+        y0: FloatInt,
+        x1: FloatInt,
+        y1: FloatInt,
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
         activefill: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         arrow: "first" | "last" | "both" = ...,
-        arrowshape: (int | float, int | float, int | float) = ...,
+        arrowshape: (FloatInt, FloatInt, FloatInt) = ...,
         capstyle: "round" | "projecting" | "butt" = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int:
         """Create line with coordinates x1,y1,...,xn,yn."""
     def create_line(
         self,
-        xy_pair_0: (int | float, int | float),
-        xy_pair_1: (int | float, int | float),
+        xy_pair_0: (FloatInt, FloatInt),
+        xy_pair_1: (FloatInt, FloatInt),
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
         activefill: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         arrow: "first" | "last" | "both" = ...,
-        arrowshape: (int | float, int | float, int | float) = ...,
+        arrowshape: (FloatInt, FloatInt, FloatInt) = ...,
         capstyle: "round" | "projecting" | "butt" = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
     def create_line(
         self,
         coords: (
-            (int | float, int | float, int | float, int | float)
-            | ((int | float, int | float), (int | float, int | float))
+            (FloatInt, FloatInt, FloatInt, FloatInt)
+            | ((FloatInt, FloatInt), (FloatInt, FloatInt))
             | list[int]
-            | list[float]
+            | list[FloatInt]
             | list[(int, int)]
-            | list[(float, float)]
+            | list[(FloatInt, FloatInt)]
         ),
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
         activefill: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         arrow: "first" | "last" | "both" = ...,
-        arrowshape: (int | float, int | float, int | float) = ...,
+        arrowshape: (FloatInt, FloatInt, FloatInt) = ...,
         capstyle: "round" | "projecting" | "butt" = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
 
     def create_oval(
         self,
-        x0: int | float,
-        y0: int | float,
-        x1: int | float,
-        y1: int | float,
+        x0: FloatInt,
+        y0: FloatInt,
+        x1: FloatInt,
+        y1: FloatInt,
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
@@ -3159,30 +3174,30 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int:
         """Create oval with coordinates x1,y1,x2,y2."""
     def create_oval(
         self,
-        xy_pair_0: (int | float, int | float),
-        xy_pair_1: (int | float, int | float),
+        xy_pair_0: (FloatInt, FloatInt),
+        xy_pair_1: (FloatInt, FloatInt),
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
@@ -3190,34 +3205,34 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
     def create_oval(
         self,
         coords: (
-            (int | float, int | float, int | float, int | float)
-            | ((int | float, int | float), (int | float, int | float))
+            (FloatInt, FloatInt, FloatInt, FloatInt)
+            | ((FloatInt, FloatInt), (FloatInt, FloatInt))
             | list[int]
-            | list[float]
+            | list[FloatInt]
             | list[(int, int)]
-            | list[(float, float)]
+            | list[(FloatInt, FloatInt)]
         ),
         /,
         *,
@@ -3226,104 +3241,104 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
 
     def create_polygon(
         self,
-        x0: int | float,
-        y0: int | float,
-        x1: int | float,
-        y1: int | float,
+        x0: FloatInt,
+        y0: FloatInt,
+        x1: FloatInt,
+        y1: FloatInt,
         /,
-        *xy_pairs: int | float,
+        *xy_pairs: FloatInt,
         activedash: str | int | list[int] | (*: int) = ...,
         activefill: str = ...,
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int:
         """Create polygon with coordinates x1,y1,...,xn,yn."""
     def create_polygon(
         self,
-        xy_pair_0: (int | float, int | float),
-        xy_pair_1: (int | float, int | float),
+        xy_pair_0: (FloatInt, FloatInt),
+        xy_pair_1: (FloatInt, FloatInt),
         /,
-        *xy_pairs: (int | float, int | float),
+        *xy_pairs: (FloatInt, FloatInt),
         activedash: str | int | list[int] | (*: int) = ...,
         activefill: str = ...,
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
     def create_polygon(
         self,
         coords: (
-            (*: int | float)
-            | (*: (int | float, int | float))
+            (*: FloatInt)
+            | (*: (FloatInt, FloatInt))
             | list[int]
-            | list[float]
+            | list[FloatInt]
             | list[(int, int)]
-            | list[(float, float)]
+            | list[(FloatInt, FloatInt)]
         ),
         /,
         *,
@@ -3332,35 +3347,35 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
         joinstyle: "round" | "bevel" | "miter" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         smooth: bool = ...,
-        splinesteps: int | float = ...,
+        splinesteps: FloatInt = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
 
     def create_rectangle(
         self,
-        x0: int | float,
-        y0: int | float,
-        x1: int | float,
-        y1: int | float,
+        x0: FloatInt,
+        y0: FloatInt,
+        x1: FloatInt,
+        y1: FloatInt,
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
@@ -3368,30 +3383,30 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int:
         """Create rectangle with coordinates x1,y1,x2,y2."""
     def create_rectangle(
         self,
-        xy_pair_0: (int | float, int | float),
-        xy_pair_1: (int | float, int | float),
+        xy_pair_0: (FloatInt, FloatInt),
+        xy_pair_1: (FloatInt, FloatInt),
         /,
         *,
         activedash: str | int | list[int] | (*: int) = ...,
@@ -3399,34 +3414,34 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
     def create_rectangle(
         self,
         coords: (
-            (int | float, int | float, int | float, int | float)
-            | ((int | float, int | float), (int | float, int | float))
+            (FloatInt, FloatInt, FloatInt, FloatInt)
+            | ((FloatInt, FloatInt), (FloatInt, FloatInt))
             | list[int]
-            | list[float]
+            | list[FloatInt]
             | list[(int, int)]
-            | list[(float, float)]
+            | list[(FloatInt, FloatInt)]
         ),
         /,
         *,
@@ -3435,95 +3450,95 @@ class Canvas(Widget, XView, YView):
         activeoutline: str = ...,
         activeoutlinestipple: str = ...,
         activestipple: str = ...,
-        activewidth: int | float | str = ...,
+        activewidth: FloatInt | str = ...,
         dash: str | int | list[int] | (*: int) = ...,
-        dashoffset: int | float | str = ...,
+        dashoffset: FloatInt | str = ...,
         disableddash: str | int | list[int] | (*: int) = ...,
         disabledfill: str = ...,
         disabledoutline: str = ...,
         disabledoutlinestipple: str = ...,
         disabledstipple: str = ...,
-        disabledwidth: int | float | str = ...,
+        disabledwidth: FloatInt | str = ...,
         fill: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         outline: str = ...,
-        outlineoffset: int | float | str = ...,
+        outlineoffset: FloatInt | str = ...,
         outlinestipple: str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
 
     def create_text(
         self,
-        x: int | float,
-        y: int | float,
+        x: FloatInt,
+        y: FloatInt,
         /,
         *,
         activefill: str = ...,
         activestipple: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
-        angle: int | float | str = ...,
+        angle: FloatInt | str = ...,
         disabledfill: str = ...,
         disabledstipple: str = ...,
         fill: str = ...,
         font: _FontDescription = ...,
         justify: "left" | "center" | "right" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        text: int | float | str = ...,
-        width: int | float | str = ...,
+        text: FloatInt | str = ...,
+        width: FloatInt | str = ...,
     ) -> int:
         """Create text with coordinates x1,y1."""
     def create_text(
         self,
-        coords: (int | float, int | float) | list[int] | list[float],
+        coords: (FloatInt, FloatInt) | list[int] | list[FloatInt],
         /,
         *,
         activefill: str = ...,
         activestipple: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
-        angle: int | float | str = ...,
+        angle: FloatInt | str = ...,
         disabledfill: str = ...,
         disabledstipple: str = ...,
         fill: str = ...,
         font: _FontDescription = ...,
         justify: "left" | "center" | "right" = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         stipple: str = ...,
         tags: str | list[str] | (*: str) = ...,
-        text: int | float | str = ...,
-        width: int | float | str = ...,
+        text: FloatInt | str = ...,
+        width: FloatInt | str = ...,
     ) -> int
 
     def create_window(
         self,
-        x: int | float,
-        y: int | float,
+        x: FloatInt,
+        y: FloatInt,
         /,
         *,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
         window: Widget = ...,
     ) -> int:
         """Create window with coordinates x1,y1,x2,y2."""
     def create_window(
         self,
-        coords: (int | float, int | float) | list[int] | list[float],
+        coords: (FloatInt, FloatInt) | list[int] | list[FloatInt],
         /,
         *,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         state: "normal" | "hidden" | "disabled" = ...,
         tags: str | list[str] | (*: str) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
         window: Widget = ...,
     ) -> int
 
@@ -3576,7 +3591,7 @@ class Canvas(Widget, XView, YView):
     def move(self, *args):
         """Move an item TAGORID given in ARGS."""
 
-    def moveto(self, tagOrId: str | int, x: "" | int | float = "", y: "" | int | float = ""):
+    def moveto(self, tagOrId: str | int, x: "" | FloatInt = "", y: "" | FloatInt = ""):
         """Move the items given by TAGORID in the canvas coordinate
         space so that the first coordinate pair of the bottommost
         item with tag TAGORID is located at position (X,Y).
@@ -3622,7 +3637,9 @@ class Canvas(Widget, XView, YView):
         (optional above another item).
         """
 
-    def scale(self, tagOrId: str | int, xOrigin: int | float | str, yOrigin: int | float | str, xScale: int | float, yScale: int | float, /):
+    def scale(
+        self, tagOrId: str | int, xOrigin: FloatInt | str, yOrigin: FloatInt | str, xScale: FloatInt, yScale: FloatInt, /
+    ):
         """Scale item TAGORID with XORIGIN, YORIGIN, XSCALE, YSCALE."""
 
     def scan_mark(self, x, y):
@@ -3664,11 +3681,11 @@ class Checkbutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = "center",
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = "",
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: str | (() -> dynamic) = "",
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = "none",
         cursor: _Cursor = "",
@@ -3676,10 +3693,10 @@ class Checkbutton(Widget):
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 1,
+        highlightthickness: FloatInt | str = 1,
         image: _Image | str = "",
         indicatoron: bool = True,
         justify: "left" | "center" | "right" = "center",
@@ -3698,21 +3715,21 @@ class Checkbutton(Widget):
         offvalue: dynamic = 0,
         onvalue: dynamic = 1,
         overrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" | "" = "",
-        padx: int | float | str = 1,
-        pady: int | float | str = 1,
+        padx: FloatInt | str = 1,
+        pady: FloatInt | str = 1,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         selectcolor: str = ...,
         selectimage: _Image | str = "",
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         textvariable: Variable = ...,
         tristateimage: _Image | str = "",
         tristatevalue: dynamic = "",
         underline: int = -1,
         variable: Variable | "" = ...,
-        width: int | float | str = 0,
-        wraplength: int | float | str = 0,
+        width: FloatInt | str = 0,
+        wraplength: FloatInt | str = 0,
     ):
         """Construct a checkbutton widget with the parent MASTER.
 
@@ -3734,11 +3751,11 @@ class Checkbutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: str | (() -> dynamic) = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = ...,
         cursor: _Cursor = ...,
@@ -3746,10 +3763,10 @@ class Checkbutton(Widget):
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         image: _Image | str = ...,
         indicatoron: bool = ...,
         justify: "left" | "center" | "right" = ...,
@@ -3757,21 +3774,21 @@ class Checkbutton(Widget):
         offvalue: dynamic = ...,
         onvalue: dynamic = ...,
         overrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" | "" = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectcolor: str = ...,
         selectimage: _Image | str = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: FloatInt | str = ...,
         textvariable: Variable = ...,
         tristateimage: _Image | str = ...,
         tristatevalue: dynamic = ...,
         underline: int = ...,
         variable: Variable | "" = ...,
-        width: int | float | str = ...,
-        wraplength: int | float | str = ...,
+        width: FloatInt | str = ...,
+        wraplength: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -3812,10 +3829,10 @@ class Entry(Widget, XView):
         cnf: dict[str, dynamic]? = {},
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = "xterm",
         disabledbackground: str = ...,
         disabledforeground: str = ...,
@@ -3825,12 +3842,12 @@ class Entry(Widget, XView):
         foreground: str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = 0,
+        insertborderwidth: FloatInt | str = 0,
         insertofftime: int = 300,
         insertontime: int = 600,
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         invalidcommand: str | list[str] | (*: str) | (() -> object) = "",
         invcmd: str | list[str] | (*: str) | (() -> object) = "",  # same as invalidcommand
         justify: "left" | "center" | "right" = "left",
@@ -3838,7 +3855,7 @@ class Entry(Widget, XView):
         readonlybackground: str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "sunken",
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         show: str = "",
         state: "normal" | "disabled" | "readonly" = "normal",
@@ -3848,7 +3865,7 @@ class Entry(Widget, XView):
         validatecommand: str | list[str] | (*: str) | (() -> bool) = "",
         vcmd: str | list[str] | (*: str) | (() -> bool) = "",  # same as validatecommand
         width: int = 20,
-        xscrollcommand: str | ((float, float) -> object) = "",
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
     ):
         """Construct an entry widget with the parent MASTER.
 
@@ -3869,10 +3886,10 @@ class Entry(Widget, XView):
         cnf: dict[str, dynamic]? = None,
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         disabledbackground: str = ...,
         disabledforeground: str = ...,
@@ -3882,19 +3899,19 @@ class Entry(Widget, XView):
         foreground: str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = ...,
+        insertborderwidth: FloatInt | str = ...,
         insertofftime: int = ...,
         insertontime: int = ...,
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         invalidcommand: str | list[str] | (*: str) | (() -> object) = ...,
         invcmd: str | list[str] | (*: str) | (() -> object) = ...,
         justify: "left" | "center" | "right" = ...,
         readonlybackground: str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         show: str = ...,
         state: "normal" | "disabled" | "readonly" = ...,
@@ -3904,7 +3921,7 @@ class Entry(Widget, XView):
         validatecommand: str | list[str] | (*: str) | (() -> bool) = ...,
         vcmd: str | list[str] | (*: str) | (() -> bool) = ...,
         width: int = ...,
-        xscrollcommand: str | ((float, float) -> object) = ...,
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -3981,25 +3998,25 @@ class Frame(Widget):
         cnf: dict[str, dynamic]? = {},
         *,
         background: str = ...,
-        bd: int | float | str = 0,
+        bd: FloatInt | str = 0,
         bg: str = ...,
-        border: int | float | str = 0,
-        borderwidth: int | float | str = 0,
+        border: FloatInt | str = 0,
+        borderwidth: FloatInt | str = 0,
         class_: str = "Frame",  # can't be changed with configure()
         colormap: "new" | "" | Misc = "",  # can't be changed with configure()
         container: bool = False,  # can't be changed with configure()
         cursor: _Cursor = "",
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         name: str = ...,
-        padx: int | float | str = 0,
-        pady: int | float | str = 0,
+        padx: FloatInt | str = 0,
+        pady: FloatInt | str = 0,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = 0,
         visual: str | (str, int) = "",  # can't be changed with configure()
-        width: int | float | str = 0,
+        width: FloatInt | str = 0,
     ):
         """Construct a frame widget with the parent MASTER.
 
@@ -4015,20 +4032,20 @@ class Frame(Widget):
         cnf: dict[str, dynamic]? = None,
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -4058,34 +4075,34 @@ class Label(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = "center",
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = "",
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = "none",
         cursor: _Cursor = "",
         disabledforeground: str = ...,
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         image: _Image | str = "",
         justify: "left" | "center" | "right" = "center",
         name: str = ...,
-        padx: int | float | str = 1,
-        pady: int | float | str = 1,
+        padx: FloatInt | str = 1,
+        pady: FloatInt | str = 1,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = 0,
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         textvariable: Variable = ...,
         underline: int = -1,
-        width: int | float | str = 0,
-        wraplength: int | float | str = 0,
+        width: FloatInt | str = 0,
+        wraplength: FloatInt | str = 0,
     ):
         """Construct a label widget with the parent MASTER.
 
@@ -4114,33 +4131,33 @@ class Label(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = ...,
         cursor: _Cursor = ...,
         disabledforeground: str = ...,
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         image: _Image | str = ...,
         justify: "left" | "center" | "right" = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: FloatInt | str = ...,
         textvariable: Variable = ...,
         underline: int = ...,
-        width: int | float | str = ...,
-        wraplength: int | float | str = ...,
+        width: FloatInt | str = ...,
+        wraplength: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -4168,10 +4185,10 @@ class Listbox(Widget, XView, YView):
         *,
         activestyle: "dotbox" | "none" | "underline" = ...,
         background: str = ...,
-        bd: int | float | str = 1,
+        bd: FloatInt | str = 1,
         bg: str = ...,
-        border: int | float | str = 1,
-        borderwidth: int | float | str = 1,
+        border: FloatInt | str = 1,
+        borderwidth: FloatInt | str = 1,
         cursor: _Cursor = "",
         disabledforeground: str = ...,
         exportselection: bool | 0 | 1 = 1,
@@ -4181,7 +4198,7 @@ class Listbox(Widget, XView, YView):
         height: int = 10,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         justify: "left" | "center" | "right" = "left",
         # There's no tkinter.ListVar, but seems like bare tkinter.Variable
         # actually works for this:
@@ -4196,7 +4213,7 @@ class Listbox(Widget, XView, YView):
         name: str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = 0,
+        selectborderwidth: FloatInt | str = 0,
         selectforeground: str = ...,
         # from listbox man page: "The value of the [selectmode] option may be
         # arbitrary, but the default bindings expect it to be either single,
@@ -4209,8 +4226,8 @@ class Listbox(Widget, XView, YView):
         state: "normal" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         width: int = 20,
-        xscrollcommand: str | ((float, float) -> object) = "",
-        yscrollcommand: str | ((float, float) -> object) = "",
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
+        yscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
     ):
         """Construct a listbox widget with the parent MASTER.
 
@@ -4230,10 +4247,10 @@ class Listbox(Widget, XView, YView):
         *,
         activestyle: "dotbox" | "none" | "underline" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         disabledforeground: str = ...,
         exportselection: bool = ...,
@@ -4243,20 +4260,20 @@ class Listbox(Widget, XView, YView):
         height: int = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         justify: "left" | "center" | "right" = ...,
         listvariable: Variable = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         selectmode: str | "single" | "browse" | "multiple" | "extended" = ...,  # noqa: Y051
         setgrid: bool = ...,
         state: "normal" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         width: int = ...,
-        xscrollcommand: str | ((float, float) -> object) = ...,
-        yscrollcommand: str | ((float, float) -> object) = ...,
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
+        yscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -4293,7 +4310,7 @@ class Listbox(Widget, XView, YView):
     def index(self, index: str | int) -> int:
         """Return index of item identified with INDEX."""
 
-    def insert(self, index: str | int, *elements: str | int | float):
+    def insert(self, index: str | int, *elements: str | FloatInt):
         """Insert ELEMENTS at INDEX."""
 
     def nearest(self, y):
@@ -4352,13 +4369,13 @@ class Menu(Widget):
         cnf: dict[str, dynamic]? = {},
         *,
         activebackground: str = ...,
-        activeborderwidth: int | float | str = ...,
+        activeborderwidth: FloatInt | str = ...,
         activeforeground: str = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = "arrow",
         disabledforeground: str = ...,
         fg: str = ...,
@@ -4391,13 +4408,13 @@ class Menu(Widget):
         cnf: dict[str, dynamic]? = None,
         *,
         activebackground: str = ...,
-        activeborderwidth: int | float | str = ...,
+        activeborderwidth: FloatInt | str = ...,
         activeforeground: str = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         disabledforeground: str = ...,
         fg: str = ...,
@@ -4702,11 +4719,11 @@ class Menubutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = "",
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = "none",
         cursor: _Cursor = "",
         direction: "above" | "below" | "left" | "right" | "flush" = "below",
@@ -4714,25 +4731,25 @@ class Menubutton(Widget):
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         image: _Image | str = "",
         indicatoron: bool = ...,
         justify: "left" | "center" | "right" = ...,
         menu: Menu = ...,
         name: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = 0,
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         textvariable: Variable = ...,
         underline: int = -1,
-        width: int | float | str = 0,
-        wraplength: int | float | str = 0,
+        width: FloatInt | str = 0,
+        wraplength: FloatInt | str = 0,
     ):
         """Construct a menubutton widget with the parent MASTER.
 
@@ -4752,11 +4769,11 @@ class Menubutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = ...,
         cursor: _Cursor = ...,
         direction: "above" | "below" | "left" | "right" | "flush" = ...,
@@ -4764,24 +4781,24 @@ class Menubutton(Widget):
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         image: _Image | str = ...,
         indicatoron: bool = ...,
         justify: "left" | "center" | "right" = ...,
         menu: Menu = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: FloatInt | str = ...,
         textvariable: Variable = ...,
         underline: int = ...,
-        width: int | float | str = ...,
-        wraplength: int | float | str = ...,
+        width: FloatInt | str = ...,
+        wraplength: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -4810,27 +4827,27 @@ class Message(Widget):
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = "center",
         aspect: int = 150,
         background: str = ...,
-        bd: int | float | str = 1,
+        bd: FloatInt | str = 1,
         bg: str = ...,
-        border: int | float | str = 1,
-        borderwidth: int | float | str = 1,
+        border: FloatInt | str = 1,
+        borderwidth: FloatInt | str = 1,
         cursor: _Cursor = "",
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         justify: "left" | "center" | "right" = "left",
         name: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = 0,
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         textvariable: Variable = ...,
         # there's width but no height
-        width: int | float | str = 0,
+        width: FloatInt | str = 0,
     ):
         """Construct a message widget with the parent MASTER.
 
@@ -4847,25 +4864,25 @@ class Message(Widget):
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         aspect: int = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         justify: "left" | "center" | "right" = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: FloatInt | str = ...,
         textvariable: Variable = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -4895,11 +4912,11 @@ class Radiobutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = "center",
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = "",
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: str | (() -> dynamic) = "",
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = "none",
         cursor: _Cursor = "",
@@ -4907,32 +4924,32 @@ class Radiobutton(Widget):
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 1,
+        highlightthickness: FloatInt | str = 1,
         image: _Image | str = "",
         indicatoron: bool = True,
         justify: "left" | "center" | "right" = "center",
         name: str = ...,
         offrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         overrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" | "" = "",
-        padx: int | float | str = 1,
-        pady: int | float | str = 1,
+        padx: FloatInt | str = 1,
+        pady: FloatInt | str = 1,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         selectcolor: str = ...,
         selectimage: _Image | str = "",
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         textvariable: Variable = ...,
         tristateimage: _Image | str = "",
         tristatevalue: dynamic = "",
         underline: int = -1,
         value: dynamic = "",
         variable: Variable | "" = ...,
-        width: int | float | str = 0,
-        wraplength: int | float | str = 0,
+        width: FloatInt | str = 0,
+        wraplength: FloatInt | str = 0,
     ):
         """Construct a radiobutton widget with the parent MASTER.
 
@@ -4954,11 +4971,11 @@ class Radiobutton(Widget):
         activeforeground: str = ...,
         anchor: "nw" | "n" | "ne" | "w" | "center" | "e" | "sw" | "s" | "se" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         bitmap: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: str | (() -> dynamic) = ...,
         compound: "top" | "left" | "center" | "right" | "bottom" | "none" = ...,
         cursor: _Cursor = ...,
@@ -4966,31 +4983,31 @@ class Radiobutton(Widget):
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         image: _Image | str = ...,
         indicatoron: bool = ...,
         justify: "left" | "center" | "right" = ...,
         offrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         overrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" | "" = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectcolor: str = ...,
         selectimage: _Image | str = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
+        text: FloatInt | str = ...,
         textvariable: Variable = ...,
         tristateimage: _Image | str = ...,
         tristatevalue: dynamic = ...,
         underline: int = ...,
         value: dynamic = ...,
         variable: Variable | "" = ...,
-        width: int | float | str = ...,
-        wraplength: int | float | str = ...,
+        width: FloatInt | str = ...,
+        wraplength: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -5029,11 +5046,11 @@ class Scale(Widget):
         *,
         activebackground: str = ...,
         background: str = ...,
-        bd: int | float | str = 1,
+        bd: FloatInt | str = 1,
         bg: str = ...,
-        bigincrement: int | float = 0.0,
-        border: int | float | str = 1,
-        borderwidth: int | float | str = 1,
+        bigincrement: FloatInt = 0.0,
+        border: FloatInt | str = 1,
+        borderwidth: FloatInt | str = 1,
         # don't know why the callback gets string instead of float
         command: str | ((str) -> object) = "",
         cursor: _Cursor = "",
@@ -5041,28 +5058,28 @@ class Scale(Widget):
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        from_: int | float = 0.0,
+        from_: FloatInt = 0.0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         label: str = "",
-        length: int | float | str = 100,
+        length: FloatInt | str = 100,
         name: str = ...,
         orient: "horizontal" | "vertical" = "vertical",
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         repeatdelay: int = 300,
         repeatinterval: int = 100,
-        resolution: int | float = 1.0,
+        resolution: FloatInt = 1.0,
         showvalue: bool = True,
-        sliderlength: int | float | str = 30,
+        sliderlength: FloatInt | str = 30,
         sliderrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "raised",
         state: "normal" | "active" | "disabled" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        tickinterval: int | float = 0.0,
-        to: int | float = 100.0,
+        tickinterval: FloatInt = 0.0,
+        to: FloatInt = 100.0,
         troughcolor: str = ...,
         variable: IntVar | DoubleVar = ...,
-        width: int | float | str = 15,
+        width: FloatInt | str = 15,
     ):
         """Construct a scale widget with the parent MASTER.
 
@@ -5080,38 +5097,38 @@ class Scale(Widget):
         *,
         activebackground: str = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        bigincrement: int | float = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        bigincrement: FloatInt = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: str | ((str) -> object) = ...,
         cursor: _Cursor = ...,
         digits: int = ...,
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        from_: int | float = ...,
+        from_: FloatInt = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         label: str = ...,
-        length: int | float | str = ...,
+        length: FloatInt | str = ...,
         orient: "horizontal" | "vertical" = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         repeatdelay: int = ...,
         repeatinterval: int = ...,
-        resolution: int | float = ...,
+        resolution: FloatInt = ...,
         showvalue: bool = ...,
-        sliderlength: int | float | str = ...,
+        sliderlength: FloatInt | str = ...,
         sliderrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         state: "normal" | "active" | "disabled" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        tickinterval: int | float = ...,
-        to: int | float = ...,
+        tickinterval: FloatInt = ...,
+        to: FloatInt = ...,
         troughcolor: str = ...,
         variable: IntVar | DoubleVar = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -5134,7 +5151,7 @@ class Scale(Widget):
     def set(self, value):
         """Set the value to VALUE."""
 
-    def coords(self, value: (int | float)? = None) -> (int, int):
+    def coords(self, value: FloatInt? = None) -> (int, int):
         """Return a tuple (X,Y) of the point along the centerline of the
         trough that corresponds to VALUE or the current value if None is
         given.
@@ -5156,20 +5173,20 @@ class Scrollbar(Widget):
         activebackground: str = ...,
         activerelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "raised",
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         # There are many ways how the command may get called. Search for
         # 'SCROLLING COMMANDS' in scrollbar man page. There doesn't seem to
         # be any way to specify an overloaded callback function, so we say
         # that it can take any args while it can't in reality.
         command: (...) -> (int | float, int | float)? | str = "",
         cursor: _Cursor = "",
-        elementborderwidth: int | float | str = -1,
+        elementborderwidth: FloatInt | str = -1,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         jump: bool = False,
         name: str = ...,
         orient: "horizontal" | "vertical" = "vertical",
@@ -5178,7 +5195,7 @@ class Scrollbar(Widget):
         repeatinterval: int = 100,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         troughcolor: str = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ):
         """Construct a scrollbar widget with the parent MASTER.
 
@@ -5197,16 +5214,16 @@ class Scrollbar(Widget):
         activebackground: str = ...,
         activerelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         command: (...) -> (int | float, int | float)? | str = ...,
         cursor: _Cursor = ...,
-        elementborderwidth: int | float | str = ...,
+        elementborderwidth: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         jump: bool = ...,
         orient: "horizontal" | "vertical" = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
@@ -5214,7 +5231,7 @@ class Scrollbar(Widget):
         repeatinterval: int = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         troughcolor: str = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -5260,7 +5277,7 @@ class Scrollbar(Widget):
         of the slider position.
         """
 
-    def set(self, first: int | float | str, last: int | float | str):
+    def set(self, first: FloatInt | str, last: FloatInt | str):
         """Set the fractional values of the slider position (upper and
         lower ends as value between 0 and 1).
         """
@@ -5277,11 +5294,11 @@ class Text(Widget, XView, YView):
         *,
         autoseparators: bool = True,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         blockcursor: bool = False,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = "xterm",
         endline: int | "" = "",
         exportselection: bool = True,
@@ -5291,40 +5308,40 @@ class Text(Widget, XView, YView):
         # width is always int, but height is allowed to be screen units.
         # This doesn't make any sense to me, and this isn't documented.
         # The docs seem to say that both should be integers.
-        height: int | float | str = 24,
+        height: FloatInt | str = 24,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         inactiveselectbackground: str = ...,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = 0,
+        insertborderwidth: FloatInt | str = 0,
         insertofftime: int = 300,
         insertontime: int = 600,
         insertunfocussed: "none" | "hollow" | "solid" = "none",
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         maxundo: int = 0,
         name: str = ...,
-        padx: int | float | str = 1,
-        pady: int | float | str = 1,
+        padx: FloatInt | str = 1,
+        pady: FloatInt | str = 1,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         setgrid: bool = False,
-        spacing1: int | float | str = 0,
-        spacing2: int | float | str = 0,
-        spacing3: int | float | str = 0,
+        spacing1: FloatInt | str = 0,
+        spacing2: FloatInt | str = 0,
+        spacing3: FloatInt | str = 0,
         startline: int | "" = "",
         state: "normal" | "disabled" = "normal",
         # Literal inside Tuple doesn't actually work
-        tabs: int | float | str | (*: int | float | str) = "",
+        tabs: FloatInt | str | (*: FloatInt | str) = "",
         tabstyle: "tabular" | "wordprocessor" = "tabular",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         undo: bool = False,
         width: int = 80,
         wrap: "none" | "char" | "word" = "char",
-        xscrollcommand: str | ((float, float) -> object) = "",
-        yscrollcommand: str | ((float, float) -> object) = "",
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
+        yscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
     ):
         """Construct a text widget with the parent MASTER.
 
@@ -5357,49 +5374,49 @@ class Text(Widget, XView, YView):
         *,
         autoseparators: bool = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
         blockcursor: bool = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         endline: int | "" = ...,
         exportselection: bool = ...,
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         inactiveselectbackground: str = ...,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = ...,
+        insertborderwidth: FloatInt | str = ...,
         insertofftime: int = ...,
         insertontime: int = ...,
         insertunfocussed: "none" | "hollow" | "solid" = ...,
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         maxundo: int = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         setgrid: bool = ...,
-        spacing1: int | float | str = ...,
-        spacing2: int | float | str = ...,
-        spacing3: int | float | str = ...,
+        spacing1: FloatInt | str = ...,
+        spacing2: FloatInt | str = ...,
+        spacing3: FloatInt | str = ...,
         startline: int | "" = ...,
         state: "normal" | "disabled" = ...,
-        tabs: int | float | str | (*: int | float | str) = ...,
+        tabs: FloatInt | str | (*: FloatInt | str) = ...,
         tabstyle: "tabular" | "wordprocessor" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         undo: bool = ...,
         width: int = ...,
         wrap: "none" | "char" | "word" = ...,
-        xscrollcommand: str | ((float, float) -> object) = ...,
-        yscrollcommand: str | ((float, float) -> object) = ...,
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
+        yscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -5416,16 +5433,16 @@ class Text(Widget, XView, YView):
     def configure(self, cnf: str) -> (str, str, str, dynamic, dynamic)
 
     config = configure
-    override def bbox(self, index: str | int | float | _tkinter.Tcl_Obj | Widget) -> (int, int, int, int)?:
+    override def bbox(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget) -> (int, int, int, int)?:
         """Return a tuple of (x,y,width,height) which gives the bounding
         box of the visible part of the character at the given index.
         """
 
     def compare(
         self,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         op: "<" | "<=" | "==" | ">=" | ">" | "!=",
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
     ) -> bool:
         """Return whether between index INDEX1 and index INDEX2 the
         relation OP is satisfied. OP is one of <, <=, ==, >=, >, or !=.
@@ -5434,8 +5451,8 @@ class Text(Widget, XView, YView):
     if sys.version_info >= (3, 13):
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             *,
             return_ints: True,
         ) -> int:
@@ -5457,8 +5474,8 @@ class Text(Widget, XView, YView):
             """
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg: WhatToCount | "update",
             /,
             *,
@@ -5466,8 +5483,8 @@ class Text(Widget, XView, YView):
         ) -> int
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: "update",
             arg2: WhatToCount,
             /,
@@ -5476,8 +5493,8 @@ class Text(Widget, XView, YView):
         ) -> int
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: "update",
             /,
@@ -5486,8 +5503,8 @@ class Text(Widget, XView, YView):
         ) -> int
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: WhatToCount,
             /,
@@ -5496,8 +5513,8 @@ class Text(Widget, XView, YView):
         ) -> (int, int)
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount | "update",
             arg2: WhatToCount | "update",
             arg3: WhatToCount | "update",
@@ -5507,15 +5524,15 @@ class Text(Widget, XView, YView):
         ) -> (*: int)
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             *,
             return_ints: False = False,
         ) -> (int,)?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg: WhatToCount | "update",
             /,
             *,
@@ -5523,8 +5540,8 @@ class Text(Widget, XView, YView):
         ) -> (int,)?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: "update",
             arg2: WhatToCount,
             /,
@@ -5533,8 +5550,8 @@ class Text(Widget, XView, YView):
         ) -> int?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: "update",
             /,
@@ -5543,8 +5560,8 @@ class Text(Widget, XView, YView):
         ) -> int?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: WhatToCount,
             /,
@@ -5553,8 +5570,8 @@ class Text(Widget, XView, YView):
         ) -> (int, int)
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount | "update",
             arg2: WhatToCount | "update",
             arg3: WhatToCount | "update",
@@ -5564,7 +5581,7 @@ class Text(Widget, XView, YView):
         ) -> (*: int)
     else:
         def count(
-            self, index1: str | int | float | _tkinter.Tcl_Obj | Widget, index2: str | int | float | _tkinter.Tcl_Obj | Widget
+            self, index1: str | FloatInt | _tkinter.Tcl_Obj | Widget, index2: str | FloatInt | _tkinter.Tcl_Obj | Widget
         ) -> (int,)?:
             """Counts the number of relevant things between the two indices.
             If index1 is after index2, the result will be a negative number
@@ -5580,39 +5597,39 @@ class Text(Widget, XView, YView):
             """
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg: WhatToCount | "update",
             /,
         ) -> (int,)?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: "update",
             arg2: WhatToCount,
             /,
         ) -> int?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: "update",
             /,
         ) -> int?
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount,
             arg2: WhatToCount,
             /,
         ) -> (int, int)
         def count(
             self,
-            index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-            index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+            index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
             arg1: WhatToCount | "update",
             arg2: WhatToCount | "update",
             arg3: WhatToCount | "update",
@@ -5627,11 +5644,11 @@ class Text(Widget, XView, YView):
     def debug(self, boolean: bool) -> None
 
     def delete(
-        self, index1: str | int | float | _tkinter.Tcl_Obj | Widget, index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None
+        self, index1: str | FloatInt | _tkinter.Tcl_Obj | Widget, index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None
     ):
         """Delete the characters between INDEX1 and INDEX2 (not included)."""
 
-    def dlineinfo(self, index: str | int | float | _tkinter.Tcl_Obj | Widget) -> (int, int, int, int, int)?:
+    def dlineinfo(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget) -> (int, int, int, int, int)?:
         """Return tuple (x,y,width,height,baseline) giving the bounding box
         and baseline position of the visible part of the line containing
         the character at INDEX.
@@ -5639,8 +5656,8 @@ class Text(Widget, XView, YView):
 
     def dump(
         self,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
         command: None = None,
         *,
         all: bool = ...,
@@ -5664,8 +5681,8 @@ class Text(Widget, XView, YView):
         """
     def dump(
         self,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None,
         command: ((str, str, str) -> object) | str,
         *,
         all: bool = ...,
@@ -5677,8 +5694,8 @@ class Text(Widget, XView, YView):
     ) -> None
     def dump(
         self,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
         *,
         command: ((str, str, str) -> object) | str,
         all: bool = ...,
@@ -5743,19 +5760,21 @@ class Text(Widget, XView, YView):
         """
 
     def get(
-        self, index1: str | int | float | _tkinter.Tcl_Obj | Widget, index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None
+        self, index1: str | FloatInt | _tkinter.Tcl_Obj | Widget, index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None
     ) -> str:
         """Return the text from INDEX1 to INDEX2 (not included)."""
 
-    def image_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "image" | "name") -> str:
+    def image_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "image" | "name") -> str:
         """Return the value of OPTION of an embedded image at INDEX."""
-    def image_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "padx" | "pady") -> int
+    def image_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "padx" | "pady") -> int
     def image_cget(
-        self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "align"
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "align"
     ) -> "baseline" | "bottom" | "center" | "top"
-    def image_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: str) -> dynamic
+    def image_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: str) -> dynamic
 
-    def image_configure(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, cnf: str) -> (str, str, str, str, str | int):
+    def image_configure(
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, cnf: str
+    ) -> (str, str, str, str, str | int):
         """Query or modify the configuration options of an embedded image at INDEX.
 
         Similar to configure() except that it applies to the specified
@@ -5763,37 +5782,37 @@ class Text(Widget, XView, YView):
         """
     def image_configure(
         self,
-        index: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         cnf: dict[str, dynamic]? = None,
         *,
         align: "baseline" | "bottom" | "center" | "top" = ...,
         image: _Image | str = ...,
         name: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, str, str | int)]?
 
     def image_create(
         self,
-        index: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         cnf: dict[str, dynamic]? = {},
         *,
         align: "baseline" | "bottom" | "center" | "top" = ...,
         image: _Image | str = ...,
         name: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
     ) -> str:
         """Create an embedded image at INDEX."""
 
     override def image_names(self) -> (*: str):
         """Return all names of embedded images in this widget."""
 
-    def index(self, index: str | int | float | _tkinter.Tcl_Obj | Widget) -> str:
+    def index(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget) -> str:
         """Return the index in the form line.char for INDEX."""
 
     def insert(
-        self, index: str | int | float | _tkinter.Tcl_Obj | Widget, chars: str, *args: str | list[str] | (*: str)
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, chars: str, *args: str | list[str] | (*: str)
     ):
         """Insert CHARS before the characters at INDEX. An additional
         tag can be given in ARGS. Additional CHARS and tags can follow in ARGS.
@@ -5808,16 +5827,16 @@ class Text(Widget, XView, YView):
     def mark_names(self) -> (*: str):
         """Return all mark names."""
 
-    def mark_set(self, markName: str, index: str | int | float | _tkinter.Tcl_Obj | Widget):
+    def mark_set(self, markName: str, index: str | FloatInt | _tkinter.Tcl_Obj | Widget):
         """Set mark MARKNAME before the character at INDEX."""
 
     def mark_unset(self, *markNames: str):
         """Delete all marks in MARKNAMES."""
 
-    def mark_next(self, index: str | int | float | _tkinter.Tcl_Obj | Widget) -> str?:
+    def mark_next(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget) -> str?:
         """Return the name of the next mark after INDEX."""
 
-    def mark_previous(self, index: str | int | float | _tkinter.Tcl_Obj | Widget) -> str?:
+    def mark_previous(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget) -> str?:
         """Return the name of the previous mark before INDEX."""
 
     # **kw of peer_create is same as the kwargs of Text.__init__
@@ -5835,8 +5854,8 @@ class Text(Widget, XView, YView):
 
     def replace(
         self,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         chars: str,
         *args: str | list[str] | (*: str),
     ):
@@ -5860,8 +5879,8 @@ class Text(Widget, XView, YView):
         def search(
             self,
             pattern: str,
-            index: str | int | float | _tkinter.Tcl_Obj | Widget,
-            stopindex: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+            index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            stopindex: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
             forwards: bool? = None,
             backwards: bool? = None,
             exact: bool? = None,
@@ -5881,8 +5900,8 @@ class Text(Widget, XView, YView):
         def search_all(
             self,
             pattern: str,
-            index: str | int | float | _tkinter.Tcl_Obj | Widget,
-            stopindex: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+            index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            stopindex: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
             *,
             forwards: bool? = None,
             backwards: bool? = None,
@@ -5903,8 +5922,8 @@ class Text(Widget, XView, YView):
         def search(
             self,
             pattern: str,
-            index: str | int | float | _tkinter.Tcl_Obj | Widget,
-            stopindex: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+            index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+            stopindex: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
             forwards: bool? = None,
             backwards: bool? = None,
             exact: bool? = None,
@@ -5918,11 +5937,11 @@ class Text(Widget, XView, YView):
             empty string.
             """
 
-    def see(self, index: str | int | float | _tkinter.Tcl_Obj | Widget):
+    def see(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget):
         """Scroll such that the character at INDEX is visible."""
 
     def tag_add(
-        self, tagName: str, index1: str | int | float | _tkinter.Tcl_Obj | Widget, *args: str | int | float | _tkinter.Tcl_Obj | Widget
+        self, tagName: str, index1: str | FloatInt | _tkinter.Tcl_Obj | Widget, *args: str | FloatInt | _tkinter.Tcl_Obj | Widget
     ):
         """Add tag TAGNAME to all characters between INDEX1 and index2 in ARGS.
         Additional pairs of indices may follow in ARGS.
@@ -5960,27 +5979,27 @@ class Text(Widget, XView, YView):
         *,
         background: str = ...,
         bgstipple: str = ...,
-        borderwidth: int | float | str = ...,
-        border: int | float | str = ...,  # alias for borderwidth
+        borderwidth: FloatInt | str = ...,
+        border: FloatInt | str = ...,  # alias for borderwidth
         elide: bool = ...,
         fgstipple: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
         justify: "left" | "right" | "center" = ...,
-        lmargin1: int | float | str = ...,
-        lmargin2: int | float | str = ...,
+        lmargin1: FloatInt | str = ...,
+        lmargin2: FloatInt | str = ...,
         lmargincolor: str = ...,
-        offset: int | float | str = ...,
+        offset: FloatInt | str = ...,
         overstrike: bool = ...,
         overstrikefg: str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
-        rmargin: int | float | str = ...,
+        rmargin: FloatInt | str = ...,
         rmargincolor: str = ...,
         selectbackground: str = ...,
         selectforeground: str = ...,
-        spacing1: int | float | str = ...,
-        spacing2: int | float | str = ...,
-        spacing3: int | float | str = ...,
+        spacing1: FloatInt | str = ...,
+        spacing2: FloatInt | str = ...,
+        spacing3: FloatInt | str = ...,
         tabs: dynamic = ...,  # the exact type is kind of complicated, see manual page
         tabstyle: "tabular" | "wordprocessor" = ...,
         underline: bool = ...,
@@ -6002,14 +6021,14 @@ class Text(Widget, XView, YView):
         than the priority of BELOWTHIS.
         """
 
-    def tag_names(self, index: str | int | float | _tkinter.Tcl_Obj | Widget | None = None) -> (*: str):
+    def tag_names(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None) -> (*: str):
         """Return a list of all tag names."""
 
     def tag_nextrange(
         self,
         tagName: str,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
     ) -> (str, str) | tuple[()]:
         """Return a list of start and end index for the first sequence of
         characters between INDEX1 and INDEX2 which all have tag TAGNAME.
@@ -6019,8 +6038,8 @@ class Text(Widget, XView, YView):
     def tag_prevrange(
         self,
         tagName: str,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
     ) -> (str, str) | tuple[()]:
         """Return a list of start and end index for the first sequence of
         characters between INDEX1 and INDEX2 which all have tag TAGNAME.
@@ -6039,23 +6058,25 @@ class Text(Widget, XView, YView):
     def tag_remove(
         self,
         tagName: str,
-        index1: str | int | float | _tkinter.Tcl_Obj | Widget,
-        index2: str | int | float | _tkinter.Tcl_Obj | Widget | None = None,
+        index1: str | FloatInt | _tkinter.Tcl_Obj | Widget,
+        index2: str | FloatInt | _tkinter.Tcl_Obj | Widget | None = None,
     ):
         """Remove tag TAGNAME from all characters between INDEX1 and INDEX2."""
 
-    def window_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "padx" | "pady") -> int:
+    def window_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "padx" | "pady") -> int:
         """Return the value of OPTION of an embedded window at INDEX."""
     def window_cget(
-        self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "stretch"
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "stretch"
     ) -> bool  # actually returns Literal[0, 1]
     def window_cget(
-        self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "align"
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "align"
     ) -> "baseline" | "bottom" | "center" | "top"
-    def window_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: "create" | "window") -> str
-    def window_cget(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, option: str) -> dynamic
+    def window_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: "create" | "window") -> str
+    def window_cget(self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, option: str) -> dynamic
 
-    def window_configure(self, index: str | int | float | _tkinter.Tcl_Obj | Widget, cnf: str) -> (str, str, str, str, str | int):
+    def window_configure(
+        self, index: str | FloatInt | _tkinter.Tcl_Obj | Widget, cnf: str
+    ) -> (str, str, str, str, str | int):
         """Query or modify the configuration options of an embedded window at INDEX.
 
         Similar to configure() except that it applies to the specified
@@ -6063,13 +6084,13 @@ class Text(Widget, XView, YView):
         """
     def window_configure(
         self,
-        index: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         cnf: dict[str, dynamic]? = None,
         *,
         align: "baseline" | "bottom" | "center" | "top" = ...,
         create: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         stretch: bool | 0 | 1 = ...,
         window: Misc | str = ...,
     ) -> dict[str, (str, str, str, str, str | int)]?
@@ -6077,13 +6098,13 @@ class Text(Widget, XView, YView):
     window_config = window_configure
     def window_create(
         self,
-        index: str | int | float | _tkinter.Tcl_Obj | Widget,
+        index: str | FloatInt | _tkinter.Tcl_Obj | Widget,
         cnf: dict[str, dynamic]? = {},
         *,
         align: "baseline" | "bottom" | "center" | "top" = ...,
         create: str = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         stretch: bool | 0 | 1 = ...,
         window: Misc | str = ...,
     ):
@@ -6191,7 +6212,7 @@ class PhotoImage(Image, _PhotoImageLike):
         data: str | bytes = ...,  # not same as data argument of put()
         format: str = ...,
         file: StrOrBytesPath = ...,
-        gamma: int | float = ...,
+        gamma: FloatInt = ...,
         height: int = ...,
         palette: int | str = ...,
         width: int = ...,
@@ -6208,7 +6229,7 @@ class PhotoImage(Image, _PhotoImageLike):
         data: str | bytes = ...,
         format: str = ...,
         file: StrOrBytesPath = ...,
-        gamma: int | float = ...,
+        gamma: FloatInt = ...,
         height: int = ...,
         palette: int | str = ...,
         width: int = ...,
@@ -6504,10 +6525,10 @@ class Spinbox(Widget, XView):
         *,
         activebackground: str = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         buttonbackground: str = ...,
         buttoncursor: _Cursor = "",
         buttondownrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
@@ -6522,16 +6543,16 @@ class Spinbox(Widget, XView):
         font: _FontDescription = "TkTextFont",
         foreground: str = ...,
         format: str = "",
-        from_: int | float = 0.0,
+        from_: FloatInt = 0.0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
-        increment: int | float = 1.0,
+        highlightthickness: FloatInt | str = ...,
+        increment: FloatInt = 1.0,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = 0,
+        insertborderwidth: FloatInt | str = 0,
         insertofftime: int = 300,
         insertontime: int = 600,
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         invalidcommand: str | list[str] | (*: str) | (() -> object) = "",
         invcmd: str | list[str] | (*: str) | (() -> object) = "",
         justify: "left" | "center" | "right" = "left",
@@ -6541,19 +6562,19 @@ class Spinbox(Widget, XView):
         repeatdelay: int = 400,
         repeatinterval: int = 100,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         state: "normal" | "disabled" | "readonly" = "normal",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         textvariable: Variable = ...,
-        to: int | float = 0.0,
+        to: FloatInt = 0.0,
         validate: "none" | "focus" | "focusin" | "focusout" | "key" | "all" = "none",
         validatecommand: str | list[str] | (*: str) | (() -> bool) = "",
         vcmd: str | list[str] | (*: str) | (() -> bool) = "",
         values: list[str] | (*: str) = ...,
         width: int = 20,
         wrap: bool = False,
-        xscrollcommand: str | ((float, float) -> object) = "",
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = "",
     ):
         """Construct a spinbox widget with the parent MASTER.
 
@@ -6591,10 +6612,10 @@ class Spinbox(Widget, XView):
         *,
         activebackground: str = ...,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         buttonbackground: str = ...,
         buttoncursor: _Cursor = ...,
         buttondownrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
@@ -6608,16 +6629,16 @@ class Spinbox(Widget, XView):
         font: _FontDescription = ...,
         foreground: str = ...,
         format: str = ...,
-        from_: int | float = ...,
+        from_: FloatInt = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
-        increment: int | float = ...,
+        highlightthickness: FloatInt | str = ...,
+        increment: FloatInt = ...,
         insertbackground: str = ...,
-        insertborderwidth: int | float | str = ...,
+        insertborderwidth: FloatInt | str = ...,
         insertofftime: int = ...,
         insertontime: int = ...,
-        insertwidth: int | float | str = ...,
+        insertwidth: FloatInt | str = ...,
         invalidcommand: str | list[str] | (*: str) | (() -> object) = ...,
         invcmd: str | list[str] | (*: str) | (() -> object) = ...,
         justify: "left" | "center" | "right" = ...,
@@ -6626,19 +6647,19 @@ class Spinbox(Widget, XView):
         repeatdelay: int = ...,
         repeatinterval: int = ...,
         selectbackground: str = ...,
-        selectborderwidth: int | float | str = ...,
+        selectborderwidth: FloatInt | str = ...,
         selectforeground: str = ...,
         state: "normal" | "disabled" | "readonly" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         textvariable: Variable = ...,
-        to: int | float = ...,
+        to: FloatInt = ...,
         validate: "none" | "focus" | "focusin" | "focusout" | "key" | "all" = ...,
         validatecommand: str | list[str] | (*: str) | (() -> bool) = ...,
         vcmd: str | list[str] | (*: str) | (() -> bool) = ...,
         values: list[str] | (*: str) = ...,
         width: int = ...,
         wrap: bool = ...,
-        xscrollcommand: str | ((float, float) -> object) = ...,
+        xscrollcommand: str | ((FloatInt, FloatInt) -> object) = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -6786,10 +6807,10 @@ class LabelFrame(Widget):
         cnf: dict[str, dynamic]? = {},
         *,
         background: str = ...,
-        bd: int | float | str = 2,
+        bd: FloatInt | str = 2,
         bg: str = ...,
-        border: int | float | str = 2,
-        borderwidth: int | float | str = 2,
+        border: FloatInt | str = 2,
+        borderwidth: FloatInt | str = 2,
         class_: str = "Labelframe",  # can't be changed with configure()
         colormap: "new" | "" | Misc = "",  # can't be changed with configure()
         container: bool = False,  # undocumented, can't be changed with configure()
@@ -6797,21 +6818,21 @@ class LabelFrame(Widget):
         fg: str = ...,
         font: _FontDescription = "TkDefaultFont",
         foreground: str = ...,
-        height: int | float | str = 0,
+        height: FloatInt | str = 0,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = 0,
+        highlightthickness: FloatInt | str = 0,
         # 'ne' and 'en' are valid labelanchors, but only 'ne' is a valid _Anchor.
         labelanchor: "nw" | "n" | "ne" | "en" | "e" | "es" | "se" | "s" | "sw" | "ws" | "w" | "wn" = "nw",
         labelwidget: Misc = ...,
         name: str = ...,
-        padx: int | float | str = 0,
-        pady: int | float | str = 0,
+        padx: FloatInt | str = 0,
+        pady: FloatInt | str = 0,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "groove",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = 0,
-        text: int | float | str = "",
+        text: FloatInt | str = "",
         visual: str | (str, int) = "",  # can't be changed with configure()
-        width: int | float | str = 0,
+        width: FloatInt | str = 0,
     ):
         """Construct a labelframe widget with the parent MASTER.
 
@@ -6834,26 +6855,26 @@ class LabelFrame(Widget):
         cnf: dict[str, dynamic]? = None,
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
         fg: str = ...,
         font: _FontDescription = ...,
         foreground: str = ...,
-        height: int | float | str = ...,
+        height: FloatInt | str = ...,
         highlightbackground: str = ...,
         highlightcolor: str = ...,
-        highlightthickness: int | float | str = ...,
+        highlightthickness: FloatInt | str = ...,
         labelanchor: "nw" | "n" | "ne" | "en" | "e" | "es" | "se" | "s" | "sw" | "ws" | "w" | "wn" = ...,
         labelwidget: Misc = ...,
-        padx: int | float | str = ...,
-        pady: int | float | str = ...,
+        padx: FloatInt | str = ...,
+        pady: FloatInt | str = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
-        text: int | float | str = ...,
-        width: int | float | str = ...,
+        text: FloatInt | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 
@@ -6880,27 +6901,27 @@ class PanedWindow(Widget):
         cnf: dict[str, dynamic]? = {},
         *,
         background: str = ...,
-        bd: int | float | str = 1,
+        bd: FloatInt | str = 1,
         bg: str = ...,
-        border: int | float | str = 1,
-        borderwidth: int | float | str = 1,
+        border: FloatInt | str = 1,
+        borderwidth: FloatInt | str = 1,
         cursor: _Cursor = "",
-        handlepad: int | float | str = 8,
-        handlesize: int | float | str = 8,
-        height: int | float | str = "",
+        handlepad: FloatInt | str = 8,
+        handlesize: FloatInt | str = 8,
+        height: FloatInt | str = "",
         name: str = ...,
         opaqueresize: bool = True,
         orient: "horizontal" | "vertical" = "horizontal",
         proxybackground: str = "",
-        proxyborderwidth: int | float | str = 2,
+        proxyborderwidth: FloatInt | str = 2,
         proxyrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
         sashcursor: _Cursor = "",
-        sashpad: int | float | str = 0,
+        sashpad: FloatInt | str = 0,
         sashrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = "flat",
-        sashwidth: int | float | str = 3,
+        sashwidth: FloatInt | str = 3,
         showhandle: bool = False,
-        width: int | float | str = "",
+        width: FloatInt | str = "",
     ):
         """Construct a panedwindow widget with the parent MASTER.
 
@@ -6922,26 +6943,26 @@ class PanedWindow(Widget):
         cnf: dict[str, dynamic]? = None,
         *,
         background: str = ...,
-        bd: int | float | str = ...,
+        bd: FloatInt | str = ...,
         bg: str = ...,
-        border: int | float | str = ...,
-        borderwidth: int | float | str = ...,
+        border: FloatInt | str = ...,
+        borderwidth: FloatInt | str = ...,
         cursor: _Cursor = ...,
-        handlepad: int | float | str = ...,
-        handlesize: int | float | str = ...,
-        height: int | float | str = ...,
+        handlepad: FloatInt | str = ...,
+        handlesize: FloatInt | str = ...,
+        height: FloatInt | str = ...,
         opaqueresize: bool = ...,
         orient: "horizontal" | "vertical" = ...,
         proxybackground: str = ...,
-        proxyborderwidth: int | float | str = ...,
+        proxyborderwidth: FloatInt | str = ...,
         proxyrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         sashcursor: _Cursor = ...,
-        sashpad: int | float | str = ...,
+        sashpad: FloatInt | str = ...,
         sashrelief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
-        sashwidth: int | float | str = ...,
+        sashwidth: FloatInt | str = ...,
         showhandle: bool = ...,
-        width: int | float | str = ...,
+        width: FloatInt | str = ...,
     ) -> dict[str, (str, str, str, dynamic, dynamic)]?:
         """Query or modify the configuration options of the widget.
 

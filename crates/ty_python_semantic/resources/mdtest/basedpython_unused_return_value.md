@@ -284,7 +284,7 @@ Query().where("id = 1")
 parse("1")  # error: [unused-return-value]
 ```
 
-## a coroutine is `unused-awaitable`'s to report
+## a coroutine is `unused-coroutine`'s to report
 
 what went missing is the `await`, not the use of what it would have produced. once awaited, the
 result is an ordinary one.
@@ -294,7 +294,7 @@ async def fetch() -> bytes:
     return b""
 
 async def main() -> None:
-    fetch()  # error: [unused-awaitable]
+    fetch()  # error: [unused-coroutine]
     await fetch()  # error: [unused-return-value]
 ```
 

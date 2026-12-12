@@ -6,7 +6,7 @@ Based on the J. Myers POP3 draft, Jan. 96
 import socket
 import ssl
 import sys
-from _typeshed import StrOrBytesPath
+from _typeshed import FloatInt, StrOrBytesPath
 from builtins import list as _list  # conflicts with a method named "list"
 from re import Pattern
 from typing import Final, TypeAlias
@@ -75,7 +75,7 @@ class POP3:
     sock: socket.socket
     file: BinaryIO
     welcome: bytes
-    init(self, host: str, port: int = 110, timeout: int | float = ...)
+    init(self, host: str, port: int = 110, timeout: FloatInt = ...)
     def getwelcome(self) -> bytes
     def set_debuglevel(self, level: int)
     def user(self, user: str) -> bytes:
@@ -204,7 +204,7 @@ class POP3_SSL(POP3):
 
     if sys.version_info >= (3, 12):
         def __init__(
-            self, host: str, port: int = 995, *, timeout: int | float = ..., context: ssl.SSLContext? = None
+            self, host: str, port: int = 995, *, timeout: FloatInt = ..., context: ssl.SSLContext? = None
         ) -> None
         override def stls(self, context: dynamic = None) -> Never:
             """The method unconditionally raises an exception since the
@@ -219,7 +219,7 @@ class POP3_SSL(POP3):
             port: int = 995,
             keyfile: None = None,
             certfile: None = None,
-            timeout: int | float = ...,
+            timeout: FloatInt = ...,
             context: ssl.SSLContext? = None,
         ) -> None
         @deprecated(
@@ -232,7 +232,7 @@ class POP3_SSL(POP3):
             port: int = 995,
             keyfile: StrOrBytesPath? = None,
             certfile: StrOrBytesPath? = None,
-            timeout: int | float = ...,
+            timeout: FloatInt = ...,
             context: None = None,
         ) -> None
 

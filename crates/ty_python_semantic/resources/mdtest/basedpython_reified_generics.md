@@ -604,57 +604,89 @@ def given(value: dep.B) -> None:
 
 ## a class whose default asks for a subscript the runtime doesn't have
 
-`memoryview` has a type parameter with a default, so even bare it asks for a specialization, and it
-can't be subscripted before python 3.14. dropping the type arguments doesn't help, `isinstance` does
+`Buffer` has an invariant type parameter with a default, so even bare it asks for a specialization,
+`Buffer[int]`, and it can't be subscripted before python 3.14. dropping the type arguments doesn't
+help, `isinstance` does. no class of the standard library has both, so `buffers.byi` declares one
 
 ```toml
 [environment]
 python-version = "3.13"
 ```
 
+`buffers.byi`:
+
+```byi
+import sys
+from types import GenericAlias
+
+class Buffer[in out T = int]:
+    if sys.version_info >= (3, 14):
+        def __class_getitem__(cls, item: object, /) -> GenericAlias
+```
+
+`main.by`:
+
+```by
+from buffers import Buffer
+
+def chk[T](x: object) -> bool:
+    return x is T
+
+chk[Buffer](1)  # snapshot: erased-type-check
+
+def in_place(x: object) -> bool:
+    return x is Buffer  # snapshot: erased-type-check
+
+def written(x: object) -> bool:
+    return x is Buffer[bytes]  # snapshot: erased-type-check
+
+def plain(x: object) -> bool:
+    return isinstance(x, Buffer)  # no diagnostic
+```
+
+```snapshot
+error[erased-type-check]: `is Buffer` cannot be checked at runtime: the target class cannot be subscripted
+ --> src/main.by:6:5
+  |
+6 | chk[Buffer](1)  # snapshot: erased-type-check
+  |     ^^^^^^
+info: `Buffer` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
+info: test with `isinstance(value, Buffer)`, which asks only about the class
+info: `chk` tests a value against its type parameter `T`
+
+
+error[erased-type-check]: `is Buffer` cannot be checked at runtime: the target class cannot be subscripted
+ --> src/main.by:9:12
+  |
+9 |     return x is Buffer  # snapshot: erased-type-check
+  |            ^^^^^^^^^^^
+info: `Buffer` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
+info: test with `isinstance(value, Buffer)`, which asks only about the class
+
+
+error[erased-type-check]: `is Buffer[bytes]` cannot be checked at runtime: the target class cannot be subscripted
+  --> src/main.by:12:12
+   |
+12 |     return x is Buffer[bytes]  # snapshot: erased-type-check
+   |            ^^^^^^^^^^^^^^^^^^
+info: `Buffer` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
+info: test with `isinstance(value, Buffer)`, which asks only about the class
+```
+
+`memoryview` can't be subscripted before python 3.14 either, but its default is `Any`, so a bare
+`memoryview` is every specialization and asks only about the class
+
+`views.by`:
+
 ```by
 def chk[T](x: object) -> bool:
     return x is T
 
-chk[memoryview](1)  # snapshot: erased-type-check
-
 def in_place(x: object) -> bool:
-    return x is memoryview  # snapshot: erased-type-check
+    return x is memoryview  # ok
 
-def written(x: object) -> bool:
-    return x is memoryview[bytes]  # snapshot: erased-type-check
-
-def plain(x: object) -> bool:
-    return isinstance(x, memoryview)  # no diagnostic
-```
-
-```snapshot
-error[erased-type-check]: `is memoryview` cannot be checked at runtime: the target class cannot be subscripted
- --> src/mdtest_snippet.by:4:5
-  |
-4 | chk[memoryview](1)  # snapshot: erased-type-check
-  |     ^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
-info: test with `isinstance(value, memoryview)`, which asks only about the class
-info: `chk` tests a value against its type parameter `T`
-
-
-error[erased-type-check]: `is memoryview` cannot be checked at runtime: the target class cannot be subscripted
- --> src/mdtest_snippet.by:7:12
-  |
-7 |     return x is memoryview  # snapshot: erased-type-check
-  |            ^^^^^^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
-info: test with `isinstance(value, memoryview)`, which asks only about the class
-
-
-error[erased-type-check]: `is memoryview[bytes]` cannot be checked at runtime: the target class cannot be subscripted
-  --> src/mdtest_snippet.by:10:12
-   |
-10 |     return x is memoryview[bytes]  # snapshot: erased-type-check
-   |            ^^^^^^^^^^^^^^^^^^^^^^
-info: `memoryview` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
-info: test with `isinstance(value, memoryview)`, which asks only about the class
+def through_a_parameter(x: object) -> bool:
+    return chk[memoryview](x)  # ok
 ```
 
 ## a class whose default holds every instance

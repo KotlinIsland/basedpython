@@ -19,6 +19,7 @@ use crate::types::{
         original_class_type,
     },
     special_form::TypeQualifier,
+    typed_dict::typed_dict_params_from_class_def,
 };
 use ruff_python_ast as ast;
 use ruff_python_ast::helpers::{
@@ -347,6 +348,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 && ClassLiteral::protocols_lower_onto_the_runtime_base(db, self.program_file()),
         );
         let class_name = name.id.clone();
+        let typed_dict_params = typed_dict_params_from_class_def(class_node);
         let infer_original_class_ty = |deprecated,
                                        type_check_only,
                                        dataclass_params,
@@ -376,6 +378,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     StaticClassHeader {
                         known: maybe_known_class,
                         dataclass_params,
+                        typed_dict_params,
                         has_explicit_bases,
                         has_explicit_metaclass,
                     },

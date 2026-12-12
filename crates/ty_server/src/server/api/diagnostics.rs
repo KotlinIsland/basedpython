@@ -34,7 +34,7 @@ use crate::server::schedule::{BackgroundSchedule, Task};
 use crate::session::client::Client;
 use crate::session::{DocumentRequestTarget, GlobalSettings, OpenDocumentHandle};
 use crate::system::{AnySystemPath, file_to_uri};
-use crate::{DIAGNOSTIC_NAME, Db, DiagnosticMode};
+use crate::{DIAGNOSTIC_NAME, Db};
 use crate::{PositionEncoding, Session};
 
 #[derive(Debug)]
@@ -358,7 +358,7 @@ pub(in crate::server) fn publish_document_diagnostics(uri: Uri, version: Documen
     )
 }
 
-/// Publishes settings diagnostics for all the project at the given path
+/// Publishes settings diagnostics for the project at the given path
 /// using the [publish diagnostics notification].
 ///
 /// [publish diagnostics notification]: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_publishDiagnostics
@@ -367,20 +367,15 @@ pub(crate) fn publish_settings_diagnostics(
     client: &Client,
     path: SystemPathBuf,
 ) {
-    // Don't publish settings diagnostics for workspace that are already doing full diagnostics.
-    //
-    // Note we DO NOT respect the fact that clients support pulls because these are
-    // files they *specifically* won't pull diagnostics from us for, because we don't
-    // claim to be an LSP for them.
-    match session.global_settings().diagnostic_mode() {
-        DiagnosticMode::Workspace | DiagnosticMode::Off => {
-            return;
-        }
-        DiagnosticMode::OpenFilesOnly => {}
+    // ty's language server doesn't support TOML files, so we push settings diagnostics
+    // in open-files mode. Workspace pulls already include them.
+    let mode = session.global_settings().diagnostic_mode();
+    let client_capabilities = session.client_capabilities();
+    if mode.is_off() || (mode.is_workspace() && client_capabilities.supports_pull_diagnostics()) {
+        return;
     }
 
     let session_encoding = session.position_encoding();
-    let client_capabilities = session.client_capabilities();
 
     let project_path = AnySystemPath::System(path);
 

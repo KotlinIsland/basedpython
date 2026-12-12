@@ -535,13 +535,22 @@ fn markdown_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Stub `reveal_type` (an mdtest debugging device with no runtime binding)
-/// after the `__future__` import, which must stay first.
+/// after the `__future__` imports, which must stay first.
 fn with_reveal_stub(transpiled: &str) -> String {
     const STUB: &str = "def reveal_type(x, *a, **k):\n    return x\n";
-    match transpiled.strip_prefix("from __future__ import annotations\n") {
-        Some(rest) => format!("from __future__ import annotations\n{STUB}{rest}"),
-        None => format!("{STUB}{transpiled}"),
-    }
+    // a `__future__` import may carry a comment, as `from __future__ import annotations  # ok`
+    let future_imports: usize = transpiled
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("from __future__ import "))
+        .map(str::len)
+        .sum();
+    let (future, rest) = transpiled.split_at(future_imports);
+    let separator = if future.is_empty() || future.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    format!("{future}{separator}{STUB}{rest}")
 }
 
 /// how many tests the blocks are spread over. each is a test of its own, so nextest runs them

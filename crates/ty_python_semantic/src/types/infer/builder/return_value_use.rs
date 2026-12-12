@@ -142,7 +142,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// `result` is the type of the whole statement expression, which for
     /// `await f()` is what the coroutine resolved to rather than the coroutine.
     /// An unawaited coroutine never reaches here: a missing `await` is
-    /// `unused-awaitable`'s to report.
+    /// `unused-coroutine`'s to report.
     pub(super) fn check_unused_return_value(&mut self, value: &ast::Expr, result: Type<'db>) {
         if !self.context.is_lint_enabled(&UNUSED_RETURN_VALUE) {
             return;

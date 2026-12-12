@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 use itertools::{Either, EitherOrBoth, Itertools};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
@@ -165,6 +165,32 @@ enum ExplicitSpecializationError {
     TooManyArguments,
     /// This error overrides the errors above, causing the type itself to be `Unknown`.
     NonGeneric,
+}
+
+/// The original receiver type when checking a subscript assignment or deletion
+/// against individual members of a union or intersection.
+struct SubscriptedType<'db> {
+    ty: Type<'db>,
+    note: OnceCell<String>,
+}
+
+impl<'db> SubscriptedType<'db> {
+    fn new(ty: Type<'db>) -> Self {
+        Self {
+            ty,
+            note: OnceCell::new(),
+        }
+    }
+
+    /// Format the full type on the first error and reuse the note for other failing members.
+    fn note(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> &str {
+        self.note.get_or_init(|| {
+            format!(
+                "The full type of the subscripted object is `{}`",
+                self.ty.display(db, env)
+            )
+        })
+    }
 }
 
 impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
@@ -2754,7 +2780,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn validate_subscript_assignment_impl(
         &mut self,
         target: &ast::ExprSubscript,
-        full_object_ty: Option<Type<'db>>,
+        full_object_ty: Option<&SubscriptedType<'db>>,
         object_ty: Type<'db>,
         infer_slice_ty: &mut dyn FnMut(&mut Self, TypeContext<'db>) -> Type<'db>,
         rhs_value_node: &ast::Expr,
@@ -2764,12 +2790,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let env = self.program_environment();
         let db = self.db();
 
+        let receiver = SubscriptedType::new(object_ty);
         let attach_original_type_info = |diagnostic: &mut LintDiagnosticGuard| {
             if let Some(full_object_ty) = full_object_ty {
-                diagnostic.info(format_args!(
-                    "The full type of the subscripted object is `{}`",
-                    full_object_ty.display(db, env)
-                ));
+                diagnostic.info(full_object_ty.note(db, env));
             }
         };
 
@@ -2790,7 +2814,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 for element_ty in union.elements(db) {
                     valid &= self.validate_subscript_assignment_impl(
                         target,
-                        full_object_ty.or(Some(object_ty)),
+                        full_object_ty.or(Some(&receiver)),
                         *element_ty,
                         &mut |builder, tcx| infer_slice_ty.infer_silent(builder, tcx),
                         rhs_value_node,
@@ -2816,7 +2840,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     for element_ty in intersection.positive_elements_or_object(db) {
                         valid |= self.validate_subscript_assignment_impl(
                             target,
-                            full_object_ty.or(Some(object_ty)),
+                            full_object_ty.or(Some(&receiver)),
                             element_ty,
                             &mut |builder, tcx| infer_slice_ty.infer_silent(builder, tcx),
                             rhs_value_node,
@@ -2969,7 +2993,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     valid &= TypedDictKeyAssignment {
                         context: &self.context,
                         typed_dict,
-                        full_object_ty,
+                        full_object_ty: full_object_ty.map(|receiver| receiver.ty),
                         key,
                         value_ty,
                         typed_dict_node: target.value.as_ref().into(),
@@ -3062,7 +3086,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                         TypedDictKeyAssignment {
                                             context: &self.context,
                                             typed_dict,
-                                            full_object_ty,
+                                            full_object_ty: full_object_ty
+                                                .map(|receiver| receiver.ty),
                                             key,
                                             value_ty: rhs_value_ty,
                                             typed_dict_node: target.value.as_ref().into(),
@@ -3210,19 +3235,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn validate_subscript_deletion_impl(
         &self,
         target: &'ast ast::ExprSubscript,
-        full_object_ty: Option<Type<'db>>,
+        full_object_ty: Option<&SubscriptedType<'db>>,
         object_ty: Type<'db>,
         slice_ty: Type<'db>,
     ) {
         let env = self.program_environment();
         let db = self.db();
 
+        let receiver = SubscriptedType::new(object_ty);
         let attach_original_type_info = |diagnostic: &mut LintDiagnosticGuard| {
             if let Some(full_object_ty) = full_object_ty {
-                diagnostic.info(format_args!(
-                    "The full type of the subscripted object is `{}`",
-                    full_object_ty.display(db, env)
-                ));
+                diagnostic.info(full_object_ty.note(db, env));
             }
         };
 
@@ -3231,7 +3254,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 for element_ty in union.elements(db) {
                     self.validate_subscript_deletion_impl(
                         target,
-                        full_object_ty.or(Some(object_ty)),
+                        full_object_ty.or(Some(&receiver)),
                         *element_ty,
                         slice_ty,
                     );
@@ -3258,7 +3281,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 if !any_valid && let Some(element_ty) = first {
                     self.validate_subscript_deletion_impl(
                         target,
-                        full_object_ty.or(Some(object_ty)),
+                        full_object_ty.or(Some(&receiver)),
                         element_ty,
                         slice_ty,
                     );

@@ -1,5 +1,5 @@
 import sys
-from _typeshed import ReadableBuffer, StrOrBytesPath
+from _typeshed import FloatInt, ReadableBuffer, StrOrBytesPath
 from collections.abc import Callable
 from sqlite3 import (
     Connection as Connection,
@@ -25,7 +25,7 @@ if sys.version_info >= (3, 11):
     from sqlite3 export Blob
 
 _T = TypeVar("_T")
-private type SqliteData = str | ReadableBuffer | int | float | None
+private type SqliteData = str | ReadableBuffer | float | int | None
 _Adapter: TypeAlias = (_T) -> SqliteData
 private type Converter = (bytes) -> dynamic
 
@@ -225,7 +225,7 @@ def complete_statement(statement: str) -> bool:
 if sys.version_info >= (3, 12):
     def connect(
         database: StrOrBytesPath,
-        timeout: int | float = 5.0,
+        timeout: FloatInt = 5.0,
         detect_types: int = 0,
         isolation_level: _IsolationLevel = "DEFERRED",
         check_same_thread: bool = True,
@@ -241,7 +241,7 @@ if sys.version_info >= (3, 12):
         """
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
-        timeout: int | float,
+        timeout: FloatInt,
         detect_types: int,
         isolation_level: _IsolationLevel,
         check_same_thread: bool,
@@ -253,7 +253,7 @@ if sys.version_info >= (3, 12):
     ) -> ConnectionT
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
-        timeout: int | float = 5.0,
+        timeout: FloatInt = 5.0,
         detect_types: int = 0,
         isolation_level: _IsolationLevel = "DEFERRED",
         check_same_thread: bool = True,
@@ -266,7 +266,7 @@ if sys.version_info >= (3, 12):
 else:
     def connect(
         database: StrOrBytesPath,
-        timeout: int | float = 5.0,
+        timeout: FloatInt = 5.0,
         detect_types: int = 0,
         isolation_level: _IsolationLevel = "DEFERRED",
         check_same_thread: bool = True,
@@ -280,7 +280,7 @@ else:
         """
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
-        timeout: int | float,
+        timeout: FloatInt,
         detect_types: int,
         isolation_level: _IsolationLevel,
         check_same_thread: bool,
@@ -290,7 +290,7 @@ else:
     ) -> ConnectionT
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
-        timeout: int | float = 5.0,
+        timeout: FloatInt = 5.0,
         detect_types: int = 0,
         isolation_level: _IsolationLevel = "DEFERRED",
         check_same_thread: bool = True,

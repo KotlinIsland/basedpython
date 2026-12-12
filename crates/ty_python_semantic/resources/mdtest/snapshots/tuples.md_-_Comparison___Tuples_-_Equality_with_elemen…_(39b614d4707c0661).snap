@@ -36,15 +36,15 @@ mdtest path: crates/ty_python_semantic/resources/mdtest/comparison/tuples.md
 
 ```
 error[incompatible-method-override]: Invalid override of method `__eq__`
-  --> src/mdtest_snippet.py:6:9
-   |
- 6 |     def __eq__(self, other) -> NotBoolable:
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Definition is incompatible with `object.__eq__`
-   |
-  ::: stdlib/builtins.byi:91:9
-   |
-91 |     def __eq__(self, value: object, /) -> bool
-   |         -------------------------------------- `object.__eq__` defined here
+   --> src/mdtest_snippet.py:6:9
+    |
+  6 |     def __eq__(self, other) -> NotBoolable:
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Definition is incompatible with `object.__eq__`
+    |
+   ::: stdlib/builtins.byi:102:9
+    |
+102 |     def __eq__(self, value: object, /) -> bool
+    |         -------------------------------------- `object.__eq__` defined here
 info: incompatible return types: `NotBoolable` is not assignable to `bool`
 info: This violates the Liskov Substitution Principle
 help: It is recommended for `__eq__` to work with arbitrary objects, for example:

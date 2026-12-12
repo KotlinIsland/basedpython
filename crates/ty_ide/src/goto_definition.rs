@@ -861,6 +861,39 @@ def f(items):
     }
 
     #[test]
+    fn goto_definition_resolves_pytest_fixture_above_import_root() {
+        let test = pytest_cursor_test_builder()
+            .import_roots(&["src"])
+            .source(
+                "conftest.py",
+                "
+                import pytest
+
+                @pytest.fixture
+                def resource(): ...
+                ",
+            )
+            .source(
+                "tests/test_example.py",
+                "def test_use(resource<CURSOR>): ...",
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/tests/test_example.py:1:14
+          |
+        1 | def test_use(resource): ...
+          |              ^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/conftest.py:5:5
+          |
+        5 | def resource(): ...
+          |     --------
+        ");
+    }
+
+    #[test]
     fn goto_definition_uses_pytest_plugins() {
         let test = pytest_cursor_test_builder()
             .source(
@@ -3806,10 +3839,10 @@ p = Point<CURSOR>(1, 2)
         LL | Foo.__dictoffset__
            |     ^^^^^^^^^^^^^^ Clicking here
         info: Found 1 definition
-          --> stdlib/builtins.byi:LL:9
+          --> stdlib/builtins.byi:LL:15
            |
-        LL |     let __dictoffset__: int
-           |         --------------
+        LL |     final def __dictoffset__(self) -> int
+           |               --------------
         ");
     }
 
@@ -3890,10 +3923,10 @@ p = Point<CURSOR>(1, 2)
         LL | type.__dictoffset__
            |      ^^^^^^^^^^^^^^ Clicking here
         info: Found 1 definition
-          --> stdlib/builtins.byi:LL:9
+          --> stdlib/builtins.byi:LL:15
            |
-        LL |     let __dictoffset__: int
-           |         --------------
+        LL |     final def __dictoffset__(self) -> int
+           |               --------------
         ");
     }
 

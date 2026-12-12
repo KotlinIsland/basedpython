@@ -250,3 +250,12 @@ def g(x: int | str):
     if not isinstance(x, str) or (x := "a"):
         reveal_type(x)  # revealed: int | Literal["a"]
 ```
+
+an operand of an `or` that holds skips the operands after it, so what it says still narrows the
+value its path sees:
+
+```py
+def h(x: int | str | None, y: int | None):
+    if isinstance(x, int) or (x := y) is not None:
+        reveal_type(x)  # revealed: int
+```

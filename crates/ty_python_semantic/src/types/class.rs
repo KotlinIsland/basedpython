@@ -58,8 +58,8 @@ use crate::types::variance::VarianceOrigin;
 use crate::types::{
     ApplyTypeMappingVisitor, CallableType, CallableTypes, DataclassFlags, DataclassParams,
     ErrorContext, FindLegacyTypeVarsVisitor, IntersectionType, RecursiveTypeNormalizer,
-    TypeContext, TypeMapping, TypeVarVariance, TypingModule, UnionBuilder, VarianceInferable,
-    VarianceTerm,
+    TypeContext, TypeMapping, TypeVarVariance, TypingModule, UnionBuilder, VarianceContext,
+    VarianceInferable, VarianceTerm,
 };
 use crate::{
     Db, FxIndexMap, FxIndexSet, FxOrderSet,
@@ -551,12 +551,8 @@ impl<'db> From<GenericAlias<'db>> for Type<'db> {
 }
 
 impl<'db> VarianceInferable<'db> for GenericAlias<'db> {
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
+        let db = context.db;
         match self.specialization(db).tuple(db) {
             Some(tuple) => {
                 let elements = match tuple {
@@ -568,9 +564,9 @@ impl<'db> VarianceInferable<'db> for GenericAlias<'db> {
                             .chain(tuple.iter_suffix_elements()),
                     ),
                 };
-                VarianceTerm::join(db, elements.map(|ty| ty.variance_of(db, env, typevar)))
+                VarianceTerm::join(db, elements.map(|ty| ty.build_variance_term(context)))
             }
-            None => VarianceTerm::variable(db, VarianceOrigin::GenericAlias(self), typevar),
+            None => VarianceTerm::variable(db, VarianceOrigin::GenericAlias(self), context.typevar),
         }
     }
 }
@@ -584,7 +580,7 @@ impl<'db> GenericAlias<'db> {
             let env = ProgramEnvironment::from_program(
                 alias.specialization(db).generic_context(db).program(db),
             );
-            Err(Box::new(StaticMroError::cycle(db, &env, ClassType::Generic(alias))))
+            Err(Box::new(StaticMroError::cycle_in_environment(db, &env)))
         },
         heap_size=ruff_memory_usage::heap_size
     )]
@@ -784,25 +780,33 @@ impl<'db> ClassLiteral<'db> {
             .expect("`object` should always be a non-generic class in typeshed")
     }
 
-    pub(super) fn recursive_type_normalized_impl(
+    pub(super) fn normalize_recursive(
         self,
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        div: Type<'db>,
+        normalizer: &mut RecursiveTypeNormalizer<'_, 'db>,
         nested: bool,
     ) -> Option<Self> {
+        let env = normalizer.env;
         match self {
-            Self::Dynamic(dynamic) => Some(Self::Dynamic(
-                dynamic.recursive_type_normalized_impl(db, env, div, nested)?,
-            )),
+            Self::Dynamic(dynamic) => Some(Self::Dynamic(dynamic.recursive_type_normalized_impl(
+                db,
+                env,
+                normalizer.marker(),
+                nested,
+            )?)),
             Self::DynamicNamedTuple(named_tuple) => Some(Self::DynamicNamedTuple(
-                named_tuple.recursive_type_normalized_impl(db, env, div, nested)?,
+                named_tuple.recursive_type_normalized_impl(db, env, normalizer.marker(), nested)?,
             )),
             Self::DynamicTypedDict(typed_dict) => Some(Self::DynamicTypedDict(
-                typed_dict.recursive_type_normalized_impl(db, env, div, nested)?,
+                typed_dict.recursive_type_normalized_impl(db, env, normalizer.marker(), nested)?,
             )),
             Self::DynamicEnum(enum_literal) => Some(Self::DynamicEnum(
-                enum_literal.recursive_type_normalized_impl(db, env, div, nested)?,
+                enum_literal.recursive_type_normalized_impl(
+                    db,
+                    env,
+                    normalizer.marker(),
+                    nested,
+                )?,
             )),
             Self::Static(_) => Some(self),
         }
@@ -1088,14 +1092,16 @@ impl<'db> ClassLiteral<'db> {
         self.as_static().and_then(|class| class.deprecated(db))
     }
 
+    /// Returns `true` if this class has at least one known enum member.
+    pub fn has_known_enum_members(self, db: &'db dyn Db) -> bool {
+        enum_metadata(db, self).is_some_and(|metadata| !metadata.members.is_empty())
+    }
+
     /// Returns whether this class is final.
     pub(crate) fn is_final(self, db: &'db dyn Db) -> bool {
         match self {
             Self::Static(class) => class.is_final(db),
-            Self::DynamicEnum(enum_lit) => {
-                crate::types::enums::enum_metadata(db, Self::DynamicEnum(enum_lit))
-                    .is_some_and(|metadata| !metadata.members.is_empty())
-            }
+            Self::DynamicEnum(_) => self.has_known_enum_members(db),
             // Dynamic classes created via `type()`, `collections.namedtuple()`, etc. cannot be
             // marked as final.
             Self::Dynamic(_) | Self::DynamicNamedTuple(_) | Self::DynamicTypedDict(_) => false,
@@ -1441,7 +1447,7 @@ impl<'db> ClassType<'db> {
     ) -> Option<Self> {
         match self {
             Self::NonGeneric(class) => Some(Self::NonGeneric(
-                class.recursive_type_normalized_impl(db, normalizer.env, normalizer.div, nested)?,
+                class.normalize_recursive(db, normalizer, nested)?,
             )),
             Self::Generic(generic) => Some(Self::Generic(
                 generic.normalize_recursive(db, normalizer, nested)?,
@@ -2756,21 +2762,16 @@ impl<'db> From<ClassType<'db>> for Type<'db> {
 }
 
 impl<'db> VarianceInferable<'db> for ClassType<'db> {
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         match self {
-            Self::NonGeneric(ClassLiteral::Static(class)) => class.variance_of(db, env, typevar),
+            Self::NonGeneric(ClassLiteral::Static(class)) => class.build_variance_term(context),
             Self::NonGeneric(
                 ClassLiteral::Dynamic(_)
                 | ClassLiteral::DynamicNamedTuple(_)
                 | ClassLiteral::DynamicTypedDict(_)
                 | ClassLiteral::DynamicEnum(_),
             ) => VarianceTerm::BIVARIANT,
-            Self::Generic(generic) => generic.variance_of(db, env, typevar),
+            Self::Generic(generic) => generic.build_variance_term(context),
         }
     }
 }
@@ -3023,14 +3024,9 @@ impl<'db> Field<'db> {
 }
 
 impl<'db> VarianceInferable<'db> for ClassLiteral<'db> {
-    fn variance_of(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         match self {
-            Self::Static(class) => class.variance_of(db, env, typevar),
+            Self::Static(class) => class.build_variance_term(context),
             Self::Dynamic(_)
             | Self::DynamicNamedTuple(_)
             | Self::DynamicTypedDict(_)

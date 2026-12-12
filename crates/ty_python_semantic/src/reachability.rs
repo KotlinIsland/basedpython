@@ -281,7 +281,7 @@ pub(crate) fn type_narrowed_by_previous_patterns<'db>(
                 .unwrap_or(subject_ty),
         };
     };
-    type_narrowed_after_pattern_in(db, env, *previous, expansion)
+    type_narrowed_after_pattern_in(db, env, previous, expansion)
 }
 
 /// [`type_narrowed_after_pattern`] as the reading of `env` reads it, see
@@ -368,6 +368,14 @@ fn type_narrowed_after_pattern_with<'db>(
     predicate: PatternPredicate<'db>,
     expansion: PatternSubjectExpansion,
 ) -> Type<'db> {
+    let checkpoint = match expansion {
+        PatternSubjectExpansion::Raw => predicate.binding_checkpoint(db),
+        PatternSubjectExpansion::Expanded => predicate.reachability_checkpoint(db),
+    };
+    if let Some(checkpoint) = checkpoint {
+        // Cache the result so the recursion below can stop at this checkpoint.
+        type_narrowed_after_pattern_in(db, env, checkpoint, expansion);
+    }
     let narrowed_by_previous_patterns =
         type_narrowed_by_previous_patterns(db, env, predicate, expansion);
 
@@ -556,7 +564,7 @@ fn analyze_enum_literal_union_pattern_predicate<'db>(
 
     let mut previous_predicate = predicate;
     while let Some(previous) = previous_predicate.previous_predicate(db) {
-        previous_predicate = *previous;
+        previous_predicate = previous;
 
         if !pattern_guard_allows_all_matches(db, env, previous_predicate) {
             continue;
@@ -1506,7 +1514,7 @@ pub(crate) fn narrow_type_by_constraint<'db>(
         place,
         base_ty,
     )
-    .narrow(id, base_ty)
+    .narrow(id, base_ty, ProjectionSharing::Isolated)
 }
 
 fn apply_accumulated_narrowing<'db>(
@@ -1598,7 +1606,11 @@ impl<'db> ProjectedNarrowingGraph<'db> {
 enum ProjectedNarrowingCheckpoint<'db> {
     Unreachable,
     Unconstrained,
-    Narrowed(Type<'db>),
+    Narrowed {
+        ty: Type<'db>,
+        /// The constraint before this guard, if it projected to `ALWAYS_TRUE` for this place.
+        prefix: Option<ScopedNarrowingConstraint>,
+    },
 }
 
 impl<'db> ProjectedNarrowingCheckpoint<'db> {
@@ -1606,7 +1618,7 @@ impl<'db> ProjectedNarrowingCheckpoint<'db> {
         match self {
             Self::Unreachable => Type::Never,
             Self::Unconstrained => base_ty,
-            Self::Narrowed(ty) => ty,
+            Self::Narrowed { ty, .. } => ty,
         }
     }
 }
@@ -1619,18 +1631,24 @@ impl<'db> ProjectedNarrowingCheckpoint<'db> {
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, id, _, _, _, _, _| NarrowingCheckpoint {
-        projection: ProjectedNarrowingCheckpoint::Narrowed(Type::divergent(id)),
+        projection: ProjectedNarrowingCheckpoint::Narrowed {
+            ty: Type::divergent(id),
+            prefix: None,
+        },
         readings: Box::default(),
     },
     cycle_fn = |db: &'db dyn Db, cycle, previous: &NarrowingCheckpoint<'db>, result: NarrowingCheckpoint<'db>, scope: ScopeId<'db>, _, _, base_ty| {
         match result.projection {
-            ProjectedNarrowingCheckpoint::Narrowed(ty) => NarrowingCheckpoint {
-                projection: ProjectedNarrowingCheckpoint::Narrowed(ty.cycle_normalized(
-                    db,
-                    &ProgramEnvironment::from_scope(scope),
-                    previous.projection.ty(base_ty),
-                    cycle,
-                )),
+            ProjectedNarrowingCheckpoint::Narrowed { ty, .. } => NarrowingCheckpoint {
+                projection: ProjectedNarrowingCheckpoint::Narrowed {
+                    ty: ty.cycle_normalized(
+                        db,
+                        &ProgramEnvironment::from_scope(scope),
+                        previous.projection.ty(base_ty),
+                        cycle,
+                    ),
+                    prefix: None,
+                },
                 readings: result.readings,
             },
             _ => result,
@@ -1657,11 +1675,19 @@ fn evaluate_projected_narrowing_checkpoint<'db>(
         place,
         base_ty,
     );
-    let root = projector.project(constraint, false);
+    let root = projector.project(constraint, ProjectionRoot::Checkpoint);
     let projection = match root {
         ProjectedNarrowingNodeId::ALWAYS_FALSE => ProjectedNarrowingCheckpoint::Unreachable,
         ProjectedNarrowingNodeId::ALWAYS_TRUE => ProjectedNarrowingCheckpoint::Unconstrained,
-        _ => ProjectedNarrowingCheckpoint::Narrowed(projector.narrow_projected(root, base_ty)),
+        _ => ProjectedNarrowingCheckpoint::Narrowed {
+            prefix: guarded_prefix(projector.constraints.get_interior_node(constraint)).filter(
+                |prefix| {
+                    projector.project_cache.get(prefix)
+                        == Some(&ProjectedNarrowingNodeId::ALWAYS_TRUE)
+                },
+            ),
+            ty: projector.narrow_projected(root, base_ty),
+        },
     };
     let mut readings = projector.readings;
     readings.sort_unstable();
@@ -1681,6 +1707,36 @@ struct NarrowingCheckpoint<'db> {
 }
 
 type ProjectionCache = FxHashMap<ScopedNarrowingConstraint, ProjectedNarrowingNodeId>;
+
+/// Returns the earlier constraint in `guard && prefix` or `!guard && prefix`.
+fn guarded_prefix(node: &NarrowingNode) -> Option<ScopedNarrowingConstraint> {
+    const FALSE: ScopedNarrowingConstraint = ScopedNarrowingConstraint::ALWAYS_FALSE;
+    match (node.if_true, node.if_uncertain, node.if_false) {
+        (prefix, FALSE, FALSE) | (FALSE, FALSE, prefix) if !prefix.is_terminal() => Some(prefix),
+        _ => None,
+    }
+}
+
+/// Whether another binding can reuse the same [`NarrowingProjector`].
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectionSharing {
+    /// The projector narrows a single constraint in a fresh graph.
+    Isolated,
+    /// Several bindings may reuse the predicates expanded in this graph.
+    Shared,
+}
+
+/// Why the projector is visiting the root of a constraint.
+#[derive(Clone, Copy)]
+enum ProjectionRoot {
+    /// Narrow a type, using the root's checkpoint if available.
+    Binding(ProjectionSharing),
+    /// Compute a checkpoint in a fresh graph. Project the root directly to avoid querying itself.
+    Checkpoint,
+    /// Expand a checkpoint in the current graph so a join can combine its predicates
+    /// with those of the other branch.
+    Expansion,
+}
 
 /// Narrows bindings of one place while reusing their shared constraint suffixes.
 pub(crate) struct NarrowingProjector<'a, 'db> {
@@ -1744,6 +1800,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
         &mut self,
         constraint: ScopedNarrowingConstraint,
         base_ty: Type<'db>,
+        sharing: ProjectionSharing,
     ) -> Type<'db> {
         match constraint {
             ScopedNarrowingConstraint::ALWAYS_TRUE => return base_ty,
@@ -1778,7 +1835,7 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             self.base_ty = base_ty;
         }
 
-        let root = self.project(constraint, true);
+        let root = self.project(constraint, ProjectionRoot::Binding(sharing));
         self.narrow_projected(root, base_ty)
     }
 
@@ -2003,14 +2060,39 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
             return cached;
         }
         self.project_cache.remove(&constraint);
-        self.project(constraint, false)
+        self.project(constraint, ProjectionRoot::Expansion)
+    }
+
+    /// Finds the preceding constraint for a guard or a guarded call. For
+    /// `if guard: call()`, the taken path requires `guard && prefix` and
+    /// the bypass requires `!guard && prefix`. Both lead back to `prefix`.
+    fn common_prefix(&self, node: &NarrowingNode) -> Option<ScopedNarrowingConstraint> {
+        if let Some(prefix) = guarded_prefix(node) {
+            return Some(prefix);
+        }
+        if !matches!(
+            self.predicates.entries[node.atom].node,
+            PredicateNode::IsNonTerminalCall(_)
+        ) || node.if_false != ScopedNarrowingConstraint::ALWAYS_FALSE
+            || node.if_true.is_terminal()
+            || node.if_uncertain.is_terminal()
+        {
+            return None;
+        }
+        let taken = self.constraints.get_interior_node(node.if_true);
+        let bypass = self.constraints.get_interior_node(node.if_uncertain);
+        let prefix = guarded_prefix(taken)?;
+        (taken.atom == bypass.atom
+            && guarded_prefix(bypass) == Some(prefix)
+            && self.can_narrow(taken.atom))
+        .then_some(prefix)
     }
 
     /// Projects one constraint node into the graph for this place.
     fn project(
         &mut self,
         root: ScopedNarrowingConstraint,
-        use_root_checkpoint: bool,
+        origin: ProjectionRoot,
     ) -> ProjectedNarrowingNodeId {
         type Id = ScopedNarrowingConstraint;
         enum Action<'a> {
@@ -2021,6 +2103,15 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
         }
         let db = self.db;
 
+        // Expanding a checkpoint also expands some of its descendants. Another
+        // branch (e.g. an exception handler) or binding may reuse those expanded
+        // predicates when narrowing. Skip a prefix only when every path to its
+        // descendants from this projector's sole root passes through the prefix.
+        let mut common_prefix = matches!(
+            origin,
+            ProjectionRoot::Binding(ProjectionSharing::Isolated) | ProjectionRoot::Checkpoint
+        )
+        .then_some(root);
         let mut actions = SmallVec::<[Action; 8]>::new();
         actions.push(Action::Visit(root));
 
@@ -2032,11 +2123,14 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                     }
 
                     let node = self.constraints.get_interior_node(id);
+                    if common_prefix == Some(id) {
+                        common_prefix = self.common_prefix(node);
+                    }
                     let predicate = self.predicates.entries[node.atom];
                     let index = node.atom.index();
                     let checkpoint_position =
                         index ^ (index / NARROWING_EVALUATION_CHECKPOINT_INTERVAL);
-                    if (id != root || use_root_checkpoint)
+                    if (id != root || matches!(origin, ProjectionRoot::Binding(_)))
                         && !creation::is_statement_reading(db, self.env)
                         && (checkpoint_position + 1)
                             .is_multiple_of(NARROWING_EVALUATION_CHECKPOINT_INTERVAL)
@@ -2075,7 +2169,15 @@ impl<'a, 'db> NarrowingProjector<'a, 'db> {
                                 ProjectedNarrowingCheckpoint::Unconstrained => {
                                     ProjectedNarrowingNodeId::ALWAYS_TRUE
                                 }
-                                ProjectedNarrowingCheckpoint::Narrowed(ty) => {
+                                ProjectedNarrowingCheckpoint::Narrowed { ty, prefix } => {
+                                    if let Some(prefix) = prefix
+                                        && common_prefix == Some(prefix)
+                                    {
+                                        // Let the ordinary expansion combine both arms of
+                                        // the guard without revisiting the earlier calls.
+                                        self.project_cache
+                                            .insert(prefix, ProjectedNarrowingNodeId::ALWAYS_TRUE);
+                                    }
                                     let projected =
                                         ProjectedNarrowingNodeId(self.graph.nodes.len());
                                     self.graph.nodes.push(ProjectedNarrowingEntry::Checkpoint {
@@ -3976,12 +4078,44 @@ class TargetB:
                 );
 
                 assert_eq!(
-                    projector.project(ScopedNarrowingConstraint::new(DEPTH - 1), false),
+                    projector.project(
+                        ScopedNarrowingConstraint::new(DEPTH - 1),
+                        super::ProjectionRoot::Checkpoint
+                    ),
                     ProjectedNarrowingNodeId::ALWAYS_TRUE
                 );
                 Ok(())
             })?;
 
         handle.join().expect("projection thread panicked")
+    }
+
+    #[test]
+    fn late_capture_in_large_match() -> anyhow::Result<()> {
+        let handle = std::thread::Builder::new()
+            .name("late-match-capture".into())
+            .stack_size(ruff_db::STACK_SIZE)
+            .spawn(|| -> anyhow::Result<()> {
+                let mut db = setup_db();
+                // Repeating `None` keeps the type small. With no earlier captures,
+                // ty first needs the remaining type when it reaches `rest`.
+                let cases = "        case None: pass\n".repeat(20_000);
+                db.write_file(
+                    "/src/test.py",
+                    format!(
+                        "from typing_extensions import assert_type
+def f(x: int | str | None):
+    match x:
+{cases}        case str(): pass
+        case rest: assert_type(rest, int)"
+                    ),
+                )?;
+                let file = system_path_to_file(&db, "/src/test.py")?;
+                let diagnostics = db.check_file(file);
+                assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+                Ok(())
+            })?;
+
+        handle.join().expect("match inference thread panicked")
     }
 }

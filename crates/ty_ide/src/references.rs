@@ -12,7 +12,8 @@
 
 use crate::goto::{
     ClassCallName, Definitions, GotoTarget, django_lookup_definitions,
-    django_spelled_member_definition, find_goto_target, spelled_field_range,
+    django_spelled_member_definition, find_goto_target, property_getter_definitions,
+    spelled_field_range,
 };
 use crate::{Db, ReferenceKind, ReferenceTarget};
 use memchr::memmem::Finder;
@@ -28,11 +29,12 @@ use ruff_python_ast::{
 use ruff_python_trivia::NameMatcher;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use ty_project::parallel::{ParallelIteratorExt, minimum_parallel_job_len};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
-use ty_python_semantic::types::ide_support::django_field_string_at;
+use ty_python_semantic::types::ide_support::{django_field_string_at, function_definitions_rev};
 use ty_python_semantic::{
     DJANGO_FIELD_SPELLED_MEMBERS, Db as SemanticDb, FixtureExposure, FixtureNameSource,
     HasDefinition, ImportAliasResolution, LiteralFixtureRequest, ResolvedDefinition, SemanticModel,
@@ -357,7 +359,7 @@ impl<'db> PreparedSearch<'db> {
         Some(Self {
             search: LocalReferenceSearch {
                 target_text,
-                target_definitions,
+                target_definitions: target_definitions.iter().cloned().collect(),
                 declaring_scopes,
                 import_alias_resolution,
                 fixture_resolution,
@@ -500,6 +502,7 @@ fn references_for_keyword_arguments_in_file(
         references: &mut references,
         mode,
         fixture_match_cache: FxHashMap::default(),
+        overload_match_cache: FxHashMap::default(),
         ancestors: Vec::new(),
     });
 
@@ -564,6 +567,7 @@ fn references_in_module(
         references: &mut references,
         mode,
         fixture_match_cache: FxHashMap::default(),
+        overload_match_cache: FxHashMap::default(),
         ancestors: Vec::new(),
     };
 
@@ -651,7 +655,7 @@ impl<'db> FixtureReferenceTarget<'db> {
     ) -> Option<Vec<ReferenceTarget>> {
         let search = LocalReferenceSearch {
             target_text: self.name.to_string(),
-            target_definitions: Definitions::new(Vec::new()),
+            target_definitions: FxHashSet::default(),
             declaring_scopes: FxHashSet::default(),
             import_alias_resolution: ImportAliasResolution::PreserveAliases,
             fixture_resolution: Some(self.resolution),
@@ -791,7 +795,7 @@ impl<'a> FilePrefilter<'a> {
 struct LocalReferenceSearch<'db> {
     /// the name the target is written by in python
     target_text: String,
-    target_definitions: Definitions<'db>,
+    target_definitions: FxHashSet<ResolvedDefinition<'db>>,
     /// the scopes the target is declared in. without `includeDeclaration`, what declares the
     /// target in one of them is left out, and what binds it anywhere else is a use of it: an
     /// import of it, an attribute assignment through an instance or from another method
@@ -960,6 +964,7 @@ struct LocalReferencesFinder<'a> {
     references: &'a mut Vec<ReferenceTarget>,
     mode: ReferencesMode,
     fixture_match_cache: FxHashMap<Definition<'a>, bool>,
+    overload_match_cache: FxHashMap<Definition<'a>, bool>,
     ancestors: Vec<AnyNodeRef<'a>>,
 }
 
@@ -1071,6 +1076,7 @@ impl<'a> SourceOrderVisitor<'a> for LocalReferencesFinder<'a> {
                         references: self.references,
                         mode: self.mode,
                         fixture_match_cache: FxHashMap::default(),
+                        overload_match_cache: FxHashMap::default(),
                         ancestors: Vec::new(),
                     };
                     sub_finder.visit_expr(sub_ast.expr());
@@ -1194,15 +1200,8 @@ impl<'a> LocalReferencesFinder<'a> {
         // Fall back to Python definitions if fixture matching did not identify this occurrence.
         // A search starting from an explicit fixture-name literal has no Python definitions.
         let ordinary_match = !fixture_match
-            && self.search.target_definitions.iter().next().is_some()
-            && (goto_target
-                .definitions(self.model, self.search.import_alias_resolution)
-                .and_then(|definitions| {
-                    definitions.goto_declaration(self.model, &goto_target, ClassCallName::Class)
-                })
-                .is_some_and(|definitions| {
-                    self.search.target_definitions.intersects(&definitions)
-                })
+            && !self.search.target_definitions.is_empty()
+            && (self.matches_declaration(&goto_target)
                 || self.is_django_lookup_root_of_target(&goto_target));
 
         if !fixture_match && !ordinary_match {
@@ -1236,6 +1235,55 @@ impl<'a> LocalReferencesFinder<'a> {
             kind.to_reference_kind(),
         );
         self.references.push(target);
+    }
+
+    /// A reference can expose only part of the target's definitions, or expose
+    /// them in a different order. Any shared definition is enough.
+    fn matches_declaration(&mut self, target: &GotoTarget<'_>) -> bool {
+        let targets = &self.search.target_definitions;
+        let aliases = self.search.import_alias_resolution;
+        if let GotoTarget::FunctionDef(function) = target {
+            let mut chain = function_definitions_rev(self.model, function);
+            if chain.next().is_some_and(|definition| {
+                targets.contains(&ResolvedDefinition::Definition(definition))
+            }) {
+                return true;
+            }
+
+            // Only cache preceding overloads. The first definition can also appear
+            // on its own when a decorator strips the overloads. Each predecessor
+            // always includes the same prefix, so we can reuse its match result.
+            let mut pending = SmallVec::<[_; 2]>::new();
+            let matched = chain
+                .find_map(|definition| {
+                    if let Some(&matched) = self.overload_match_cache.get(&definition) {
+                        return Some(matched);
+                    }
+                    pending.push(definition);
+                    targets
+                        .contains(&ResolvedDefinition::Definition(definition))
+                        .then_some(true)
+                })
+                .unwrap_or(false);
+            self.overload_match_cache
+                .extend(pending.into_iter().map(|definition| (definition, matched)));
+
+            // A getter is a co-definition of this accessor only.
+            return matched
+                || property_getter_definitions(function, self.model, aliases)
+                    .is_some_and(|getters| getters.iter().any(|getter| targets.contains(getter)));
+        }
+
+        target
+            .definitions(self.model, aliases)
+            .and_then(|definitions| {
+                definitions.goto_declaration(self.model, target, ClassCallName::Class)
+            })
+            .is_some_and(|definitions| {
+                definitions
+                    .iter()
+                    .any(|definition| targets.contains(definition))
+            })
     }
 
     /// whether `definition`, which an occurrence of `name` resolves to, requests the target fixture
@@ -1329,8 +1377,11 @@ impl<'a> LocalReferencesFinder<'a> {
             return false;
         }
         let parsed = parsed_module(db, self.model.program_file().python_file(db)).load(db);
-        django_lookup_definitions(self.model, &parsed, goto_target)
-            .is_some_and(|definitions| self.search.target_definitions.intersects(&definitions))
+        django_lookup_definitions(self.model, &parsed, goto_target).is_some_and(|definitions| {
+            definitions
+                .iter()
+                .any(|definition| self.search.target_definitions.contains(definition))
+        })
     }
 
     /// Checks a string literal that may name the target as a field of a django model, or as a

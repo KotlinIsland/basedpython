@@ -71,7 +71,7 @@ use super::match_pattern::is_typed_dict_runtime_domain;
 use itertools::{Either, Itertools};
 use ruff_python_ast as ast;
 use ruff_python_ast::{BoolOp, ExprBoolOp};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec, smallvec_inline};
 
@@ -364,6 +364,9 @@ fn asserts_guard_targets_with<'db>(
         return Box::default();
     };
 
+    // the callee runs once every argument is evaluated, so it tests the value an argument read,
+    // which is not the binding a walrus later in the call leaves
+    let assignments = WalrusAssignments::in_call(db, scope, call);
     guards
         .iter()
         .filter_map(|guard| {
@@ -383,10 +386,14 @@ fn asserts_guard_targets_with<'db>(
                         signature.parameters(),
                         parameter_index,
                         &guard.name,
-                    )?;
+                    )
+                    .filter(|argument| !assignments.rebind_after(argument))?;
                     narrowed_place(db, scope, guard, argument)?
                 }
                 GuardRoot::Receiver(receiver) if receiver_is_first_parameter(db, callee_ty) => {
+                    if assignments.rebind_after(receiver) {
+                        return None;
+                    }
                     narrowed_receiver_place(db, scope, guard, receiver)?
                 }
                 GuardRoot::Receiver(_) => return None,
@@ -408,6 +415,71 @@ fn asserts_guard_targets_with<'db>(
             Some((target, narrowed_to))
         })
         .collect()
+}
+
+/// where each name a walrus in some expressions assigns is bound last, so that a narrowing can
+/// tell whether the value it tested is the one the name holds once the expressions are evaluated
+pub(crate) struct WalrusAssignments {
+    last: FxHashMap<Name, TextSize>,
+}
+
+impl WalrusAssignments {
+    fn in_expressions<'a>(
+        db: &dyn Db,
+        scope: ScopeId<'_>,
+        expressions: impl IntoIterator<Item = &'a ast::Expr>,
+    ) -> Self {
+        let mut last = FxHashMap::default();
+        for expression in expressions {
+            any_over_expr(expression, |expr| {
+                if let ast::Expr::Named(named) = expr
+                    && let Some(name) = named.target.as_name_expr()
+                {
+                    // A comprehension forwards the assignment to its enclosing scope.
+                    // A nested lambda body binds its own local name.
+                    let index = semantic_index(db, scope.program_file(db));
+                    if let Some(inner) = index.try_expression_scope_id(expr)
+                        && index
+                            .ancestor_scopes(inner)
+                            .take_while(|(id, _)| *id != scope.file_scope_id(db))
+                            .any(|(_, inner)| inner.kind() == ScopeKind::Lambda)
+                    {
+                        return false;
+                    }
+                    let end = last.entry(name.id.clone()).or_default();
+                    *end = std::cmp::max(*end, named.end());
+                }
+                false
+            });
+        }
+        Self { last }
+    }
+
+    /// the assignments of a walrus in the callee or the arguments of `call`, which are all
+    /// evaluated before the callee runs
+    pub(crate) fn in_call(db: &dyn Db, scope: ScopeId<'_>, call: &ast::ExprCall) -> Self {
+        Self::in_expressions(
+            db,
+            scope,
+            std::iter::once(&*call.func).chain(
+                call.arguments
+                    .iter_source_order()
+                    .map(ast::ArgOrKeyword::value),
+            ),
+        )
+    }
+
+    /// whether a walrus after `read` binds a name `read` reads, so that what a test of the value
+    /// `read` evaluated to says is not about the name's binding afterwards: in
+    /// `isinstance(x, (x := int))` the branch sees the `x` the walrus bound
+    pub(crate) fn rebind_after(&self, read: &ast::Expr) -> bool {
+        !self.last.is_empty()
+            && any_over_expr(read, |part| {
+                part.as_name_expr()
+                    .and_then(|name| self.last.get(&name.id))
+                    .is_some_and(|end| *end > read.end())
+            })
+    }
 }
 
 /// The argument `call` supplies for the parameter at `parameter_index`, named `name`.
@@ -5119,41 +5191,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
 
         // A comparison constrains the value that was read. In `type(x) == (x := C)` the
         // branch sees a later binding of x. Collect assignments once for the whole chain.
-        let last_assignments = LazyCell::new(|| {
-            let mut ends = FxHashMap::default();
-            for operand in operands {
-                any_over_expr(operand, |expr| {
-                    if let ast::Expr::Named(named) = expr
-                        && let Some(name) = named.target.as_name_expr()
-                    {
-                        // A comprehension forwards the assignment to its enclosing scope.
-                        // A nested lambda body binds its own local name.
-                        let scope = expression.scope(db);
-                        let index = semantic_index(db, scope.program_file(db));
-                        if let Some(inner) = index.try_expression_scope_id(expr)
-                            && index
-                                .ancestor_scopes(inner)
-                                .take_while(|(id, _)| *id != scope.file_scope_id(db))
-                                .any(|(_, inner)| inner.kind() == ScopeKind::Lambda)
-                        {
-                            return false;
-                        }
-                        let end = ends.entry(name.id.clone()).or_default();
-                        *end = std::cmp::max(*end, named.end());
-                    }
-                    false
-                });
-            }
-            ends
-        });
-        let rebound_after = |target: &ast::Expr| {
-            !last_assignments.is_empty()
-                && any_over_expr(target, |part| {
-                    part.as_name_expr()
-                        .and_then(|name| last_assignments.get(&name.id))
-                        .is_some_and(|end| *end > target.end())
-                })
-        };
+        let last_assignments =
+            LazyCell::new(|| WalrusAssignments::in_expressions(db, expression.scope(db), operands));
+        let rebound_after = |target: &ast::Expr| last_assignments.rebind_after(target);
 
         if let Some((
             left,
@@ -5355,12 +5395,14 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 )
             {
                 let place = self.expect_place(&narrowable);
-                // Use the narrowed type for subsequent comparisons in a chain.
-                last_rhs_ty = Some(
-                    NarrowingConstraint::intersection(rhs_ty)
-                        .merge_constraint_and(constraint.clone())
-                        .evaluate_constraint_type(db, &self.env),
-                );
+                // Only the next comparison in a chain needs the narrowed right operand.
+                if index + 1 < expr_compare.ops.len() {
+                    last_rhs_ty = Some(
+                        NarrowingConstraint::intersection(rhs_ty)
+                            .merge_constraint_and(constraint.clone())
+                            .evaluate_constraint_type(db, &self.env),
+                    );
+                }
                 constraints
                     .entry(place)
                     .and_modify(|existing| {
@@ -5393,6 +5435,12 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             return None;
         }
 
+        // the callee runs once every argument is evaluated, so it tests the value an argument
+        // read, which is not the binding a walrus later in the call leaves: in
+        // `isinstance(x, (x := int))` the branch sees the class `int`
+        let scope = self.scope();
+        let assignments = LazyCell::new(|| WalrusAssignments::in_call(db, scope, expr_call));
+
         // basedpython `<value> cast <type>` narrows the value place to the target
         // type wholesale: the cast is an assertion that overrides the static
         // type, so the whole prior type is replaced (unlike `isinstance`, which
@@ -5406,6 +5454,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             Some(ast::CastKind::Static | ast::CastKind::Checked)
         ) && is_positive
             && let [_type_arg, value_arg] = &*expr_call.arguments.args
+            && !assignments.rebind_after(value_arg)
             && let Some(target) = PlaceExpr::try_from_expr(value_arg)
         {
             let place = self.expect_place(&target);
@@ -5444,6 +5493,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     && function_type.known(db) == Some(KnownFunction::Len) =>
             {
                 let arg = &expr_call.arguments.args[0];
+                if assignments.rebind_after(arg) {
+                    return None;
+                }
                 let arg_ty = inference.expression_type(arg);
 
                 // Narrow only the parts of the type that are safe to narrow based on len().
@@ -5466,6 +5518,9 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 let [_, second_arg] = &*expr_call.arguments.args else {
                     return None;
                 };
+                if assignments.rebind_after(first_arg) {
+                    return None;
+                }
                 let first_arg = PlaceExpr::try_from_expr(first_arg)?;
                 let place = self.expect_place(&first_arg);
 
@@ -5681,6 +5736,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         }
 
         let scope = self.scope();
+        let assignments = WalrusAssignments::in_call(db, scope, expr_call);
         let mut constraints = NarrowingConstraints::default();
         for guard in &signature.narrowing_guards {
             let NarrowingGuardKind::InferredPredicate { positive, negative } = guard.kind else {
@@ -5696,8 +5752,12 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                     parameter_index,
                     &guard.name,
                 )
+                .filter(|argument| !assignments.rebind_after(argument))
                 .and_then(|argument| narrowed_place(db, scope, guard, argument)),
-                GuardRoot::Receiver(receiver) if receiver_is_first_parameter(db, callee_ty) => {
+                GuardRoot::Receiver(receiver)
+                    if receiver_is_first_parameter(db, callee_ty)
+                        && !assignments.rebind_after(receiver) =>
+                {
                     narrowed_receiver_place(db, scope, guard, receiver)
                 }
                 GuardRoot::Receiver(_) => None,
@@ -6035,11 +6095,19 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
         let inference =
             infer_expression_types_in(db, &self.env, expression, TypeContext::default());
         let env = self.env.clone();
+        // every operand holds when the constraints are conjoined, so each was evaluated
+        let conjunctive = matches!(
+            (expr_bool_op.op, is_positive),
+            (BoolOp::And, true) | (BoolOp::Or, false)
+        );
         // the places a walrus in each operand rebinds. a constraint an operand puts on a place
-        // describes its value as that operand saw it, so a later operand that rebinds the place
-        // leaves the constraint describing a binding that is gone: in
-        // `x > 3 and (x := x - 10) < 0`, the body sees the `x` the walrus bound, which `x > 3`
-        // says nothing about
+        // describes its value as that operand saw it, so where every operand was evaluated a
+        // later operand that rebinds the place leaves the constraint describing a binding that
+        // is gone: in `x > 3 and (x := x - 10) < 0`, the body sees the `x` the walrus bound,
+        // which `x > 3` says nothing about. a disjunct holds on the path where the operands
+        // after it never ran, so its constraint still describes the binding that path sees: in
+        // `x == y or (x := z) is not None`, `x == y` is about the `x` the body sees on the path
+        // where it holds
         let rebound: Vec<Vec<ScopedPlaceId>> = expr_bool_op
             .values
             .iter()
@@ -6072,7 +6140,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             .map(|(index, sub_expr)| {
                 let mut constraints =
                     self.evaluate_expression_node_predicate(sub_expr, expression, is_positive);
-                if let Some(constraints) = constraints.as_mut() {
+                if conjunctive && let Some(constraints) = constraints.as_mut() {
                     let places = self.places();
                     for target in rebound[index + 1..].iter().flatten() {
                         constraints.retain(|place, _| {

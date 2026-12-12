@@ -101,7 +101,7 @@ class ThreadPoolExecutor(Executor):
         _create_worker_context: () -> WorkerContext
         _resolve_work_item_task: ResolveTaskFunc
     else:
-        _initializer: (...) -> None?
+        _initializer: (...) -> object?
         _initargs: (*: dynamic)
     _work_queue: queue.SimpleQueue[_WorkItem[dynamic]]
 

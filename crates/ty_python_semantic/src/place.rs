@@ -16,8 +16,8 @@ use crate::place_load::{
     PlaceLoadSource, PlaceLoadSourceKind,
 };
 use crate::reachability::{
-    NarrowingProjector, ReachabilityConstraintsExtension, ReachabilityEvaluationCache,
-    evaluate_reachability_with_cache, reachability_by_readings,
+    NarrowingProjector, ProjectionSharing, ReachabilityConstraintsExtension,
+    ReachabilityEvaluationCache, evaluate_reachability_with_cache, reachability_by_readings,
 };
 use crate::types::check_order::InferredInCheckOrder;
 use crate::types::stub_implementation::stub_declared_type;
@@ -3251,6 +3251,12 @@ fn place_from_bindings_impl<'db>(
     requires_explicit_reexport: RequiresExplicitReExport,
     reachability_cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> PlaceWithDefinition<'db> {
+    if bindings_with_constraints.is_unbound() {
+        return PlaceWithDefinition {
+            place: Place::Undefined,
+            first_definition: None,
+        };
+    }
     if !requires_explicit_reexport.is_yes()
         && let Some(binding) = bindings_with_constraints.single_unconstrained_binding()
     {
@@ -3264,6 +3270,11 @@ fn place_from_bindings_impl<'db>(
     let predicates = bindings_with_constraints.predicates();
     let reachability_constraints = bindings_with_constraints.reachability_constraints();
     let boundness_analysis = bindings_with_constraints.boundness_analysis();
+    let sharing = if bindings_with_constraints.as_single().is_some() {
+        ProjectionSharing::Isolated
+    } else {
+        ProjectionSharing::Shared
+    };
     let mut bindings_with_constraints = bindings_with_constraints.peekable();
 
     let is_non_exported = |binding: Definition<'db>| {
@@ -3445,7 +3456,7 @@ fn place_from_bindings_impl<'db>(
                         )
                         .with_reachability_cache(reachability_cache, reachability_constraints)
                     })
-                    .narrow(constraint, binding_ty),
+                    .narrow(constraint, binding_ty, sharing),
             };
             Some((narrowed, static_reachability))
         },

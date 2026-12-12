@@ -52,7 +52,7 @@ payload enums (with associated values) also require explicit unions.
 
 ### `model_dump()` return type
 
-`model_dump()` returns `Unknown` rather than `dict[str, Any]`. this is sound but less precise than ideal. use a type assertion if you need to treat the result as a dict:
+with pydantic older than 2.14, `model_dump()` returns `Unknown` rather than `dict[str, Any]`. this is sound but less precise than ideal. use a type assertion if you need to treat the result as a dict:
 
 ```by
 data = model.model_dump() as dict[str, object]

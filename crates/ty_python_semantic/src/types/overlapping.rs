@@ -20,9 +20,9 @@
 
 use std::cell::RefCell;
 
-use super::variance::{VarianceInferable, VarianceTerm};
+use super::variance::{VarianceContext, VarianceInferable, VarianceTerm};
 use super::visitor::any_over_type;
-use super::{BoundTypeVarIdentity, Type, UnionType, visitor};
+use super::{Type, UnionType, visitor};
 use crate::types::ProgramEnvironment;
 use crate::types::generics::AliasPolicy;
 use crate::{Db, FxIndexSet};
@@ -238,12 +238,7 @@ impl<'db> VarianceInferable<'db> for OverlappingType<'db> {
     // neither direction, matching the escape-hatch semantics (its whole purpose
     // is to let a covariant typevar appear in an input position without forcing
     // invariance).
-    fn variance_of(
-        self,
-        _db: &'db dyn Db,
-        _env: &ProgramEnvironment<'db>,
-        _typevar: BoundTypeVarIdentity<'db>,
-    ) -> VarianceTerm<'db> {
+    fn build_variance_term(self, _context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         VarianceTerm::BIVARIANT
     }
 }
