@@ -4442,7 +4442,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         else {
             return;
         };
-        if self.is_method_call_on_fluid_candidate(call) {
+        if self.is_method_call_on_collection_display(call) {
             return;
         }
         let scope = self.current_scope_id();
@@ -4463,10 +4463,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.record_non_terminal_call(callable, call_expr, is_await, true);
     }
 
-    /// whether `call` calls a method of a fluid specialization candidate, `a.append(1)` after
-    /// `a = []`, which records no non-terminal-call constraint (see the statement-level call in
-    /// `visit_stmt_impl` for why)
-    fn is_method_call_on_fluid_candidate(&self, call: &ast::ExprCall) -> bool {
+    /// whether `call` calls a method of a binding made from a collection display, `a.append(1)`
+    /// after `a = []`, which records no non-terminal-call constraint (see the statement-level
+    /// call in `visit_stmt_impl` for why)
+    ///
+    /// a binding made from a call, `a = A()`, is a fluid specialization candidate too, but its
+    /// class may have methods that never return, so a call on it records its constraint
+    fn is_method_call_on_collection_display(&self, call: &ast::ExprCall) -> bool {
         call.func
             .as_attribute_expr()
             .and_then(|attribute| {
@@ -4474,7 +4477,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     .try_scoped_use(self.current_scope(), &*attribute.value)
             })
             .and_then(|use_id| self.fluid_candidate_binding(use_id))
-            .is_some()
+            .and_then(|definition| definition.kind(self.db).as_unannotated_assignment())
+            .is_some_and(|assignment| is_collection_display(assignment.value(self.module)))
     }
 
     fn add_standalone_statement(&mut self, statement_node: &ast::Stmt) -> Statement<'db> {
@@ -7541,21 +7545,24 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     StatementCall::from_expression(value)
                 {
                     let func = call.func.as_ref();
-                    // Avoid creating reachability nodes for calls on fluid specialization
-                    // candidates. Without this short-circuit, performing reachability analysis
+                    // Avoid creating reachability nodes for calls on unannotated collection
+                    // literals. Without this short-circuit, performing reachability analysis
                     // can lead to quadratic blowup of cycle dependencies during full-scope
-                    // fluid specialization inference, as Salsa flattens the dependencies of all
-                    // cycle participants, and the reachability analysis of a given use of the
-                    // candidate may create dependencies on all previous uses, leading to
+                    // collection inference, as Salsa flattens the dependencies of all cycle
+                    // participants, and the reachability analysis of a given use of the
+                    // collection may create dependencies on all previous uses, leading to
                     // significant performance regressions.
                     //
                     // Note that built-in collection types do not have methods that explicitly
-                    // return `Never`, so this rarely has a meaningful semantic impact.
+                    // return `Never`, so this does not have a meaningful semantic impact, except in
+                    // the rare case where a collection is explicitly marked as having elements
+                    // of type `Never`.
                     //
-                    // basedpython: the fluid short-circuit is about reachability only. An
-                    // assertion guard called on such a receiver (`a = A(); a.f()`) still has
-                    // to narrow, so its predicate is recorded either way.
-                    let is_terminal_call_candidate = !self.is_method_call_on_fluid_candidate(call);
+                    // basedpython: the short-circuit is about reachability only. An assertion
+                    // guard called on such a receiver still has to narrow, so its predicate is
+                    // recorded either way.
+                    let is_terminal_call_candidate =
+                        !self.is_method_call_on_collection_display(call);
 
                     if !self.source_type.is_stub() {
                         let callable =
@@ -9186,13 +9193,19 @@ pub(super) fn environment_check(
 /// inference.
 fn is_fluid_specialization_candidate(expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::List(_) | ast::Expr::Set(_) | ast::Expr::Dict(_) => true,
         ast::Expr::Call(call) => matches!(
             call.func.as_ref(),
             ast::Expr::Name(_) | ast::Expr::Attribute(_)
         ),
-        _ => false,
+        _ => is_collection_display(expr),
     }
+}
+
+fn is_collection_display(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::List(_) | ast::Expr::Set(_) | ast::Expr::Dict(_)
+    )
 }
 
 /// basedpython: the symbol an anonymous `def` (`a = def (x: int) -> int:`) binds. it has

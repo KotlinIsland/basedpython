@@ -4203,9 +4203,8 @@ def shadowed_constructor() -> int:
     result = set()
     reveal_type(result)  # revealed: Result
     result.abort()
-    # a fluid-candidate receiver suppresses the reachability node for this call, so the
-    # `Never` return no longer marks the code below as unreachable
-    return "unreachable"  # error: [invalid-explicit-return]
+    # `abort` never returns, so the code below is unreachable
+    return "unreachable"  # ok
 ```
 
 ```py

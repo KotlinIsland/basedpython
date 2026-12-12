@@ -3567,6 +3567,35 @@ fn benchmark_fluid_nested_widening_calls(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[fluid_nested_widening_calls]", &code);
 }
 
+fn benchmark_fluid_receiver_statement_calls(criterion: &mut Criterion) {
+    const NUM_CALLS: usize = 200;
+
+    // Two fluid specialization candidates bound from constructor calls, each the receiver of many
+    // statement-level method calls, and each an argument of the other's calls. A method of such a
+    // receiver may never return, so every call records a non-terminal-call constraint that gates
+    // the statements after it, and deciding one reads the receiver's flow-sensitive type at the
+    // call. That type is solved from the candidate's later uses, whose statements are themselves
+    // gated by the calls before them, so the constraints and the candidates' inference form one
+    // cycle, and this tracks what solving it costs.
+    let mut code = "\
+class Box[T]:
+    def __init__(self, item: T) -> None: ...
+    def put(self, item: object) -> None: ...
+    def get(self) -> T: ...
+
+def f() -> None:
+    a = Box(1)
+    b = Box('s')
+"
+    .to_string();
+    for _ in 0..NUM_CALLS {
+        writeln!(&mut code, "    a.put(b)").ok();
+        writeln!(&mut code, "    b.put(a.get())").ok();
+    }
+
+    benchmark_micro_case(criterion, "ty_micro[fluid_receiver_statement_calls]", &code);
+}
+
 struct PreparedProject<'a> {
     project: InstalledProject<'a>,
     fs: MemoryFileSystem,
@@ -3802,6 +3831,7 @@ criterion_group!(
     benchmark_repeated_statement_calls,
     benchmark_fluid_many_widenings,
     benchmark_fluid_nested_widening_calls,
+    benchmark_fluid_receiver_statement_calls,
     benchmark_diagnostic_range_reachability,
     benchmark_repeated_suppressing_context_managers,
     benchmark_repeated_narrowed_assignments,

@@ -1397,6 +1397,83 @@ def _():
     x  # No possibly-unresolved-references diagnostic here.
 ```
 
+### Methods of a local bound from a call
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+A method returning `NoReturn` is terminal when its receiver is a local variable bound from a call,
+as it is when the receiver is a parameter.
+
+```py
+import argparse
+
+def _(flag: bool):
+    parser = argparse.ArgumentParser()
+    if flag:
+        x = 3
+    else:
+        parser.exit()
+
+    x  # ok
+
+def _():
+    parser = argparse.ArgumentParser()
+    try:
+        x = int("3")
+    except ValueError:
+        parser.exit()
+
+    x  # ok
+```
+
+This holds for an instance of a generic class too, whose specialization later uses of the variable
+may widen:
+
+```py
+from typing import NoReturn
+
+class Box[T]:
+    def __init__(self, item: T):
+        self.item = item
+
+    def add(self, item: T): ...
+    def fail(self) -> NoReturn:
+        raise RuntimeError
+
+def _(flag: bool):
+    box = Box(1)
+    box.add("a")
+    reveal_type(box)  # revealed: Box[int | str]
+    if flag:
+        x = 3
+    else:
+        box.fail()
+
+    x  # ok
+```
+
+A construction that no argument specializes, like `Future()`, starts as `Future[Never]`, and a use
+in a nested scope does not widen it. So a call like `result()`, which returns the element type, is
+read as terminal, even when a nested scope gives the future its result. This changes once fluid
+specializations count uses in nested scopes:
+
+```py
+import threading
+from concurrent.futures import Future
+
+def _():
+    fut = Future()
+    threading.Thread(target=lambda: fut.set_result(1)).start()
+    reveal_type(fut)  # revealed: Future[Never]
+    fut.result()
+    # TODO: this runs, and should be `unresolved-reference`. The absence of a diagnostic
+    # confirms that this code is treated as unreachable.
+    missing_after_result
+```
+
 ### Bindings in branches
 
 In case of a `NoReturn` call being present in conditionals, the revealed type of the end of the
