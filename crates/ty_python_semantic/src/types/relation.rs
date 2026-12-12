@@ -32,9 +32,9 @@ use crate::types::visitor::{any_over_type, any_over_type_expanding_aliases};
 use crate::types::{
     ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
     IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType,
-    LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy, PropertyInstanceType,
-    ProtocolInstanceType, SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType,
-    UnsafeUnionType, UpcastPolicy,
+    LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy, OverlappingType,
+    PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
+    TypeVarBoundOrConstraints, UnionType, UnsafeUnionType, UpcastPolicy,
 };
 use crate::{
     Db, Program,
@@ -2676,6 +2676,54 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         (!try_constraint!(self.try_is_never_satisfied(db, when))).then_some(when)
     }
 
+    /// basedpython: a lazy comparison where either side is `Overlapping[Key]`
+    ///
+    /// the marker relates as the type its body sees (see its arms in `check_type_pair`), which
+    /// says nothing of `Key`. that is the right answer to the yes-or-no question an eager
+    /// comparison asks. a lazy one is also recording what the two sides say about the type
+    /// variables being solved, and `Key` carries the argument such a solve is after:
+    /// `def element[T](items: Container[T]) -> T` solves `T` to `str` for a `Named[str]` only by
+    /// reading `has(x: Overlapping[T])` against `has(x: Overlapping[str])` as `T` against `str`
+    ///
+    /// so the keys are read as well: `T` is bounded by `str` there, and by `object` for an
+    /// `Anything` whose `has` takes `object`, which solves `measurer[T: int](items: Container[T])`
+    /// to `int`
+    fn check_overlapping_when_solving(
+        &self,
+        db: &'db dyn Db,
+        source: Type<'db>,
+        target: Type<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let env = self.env;
+        let parts = |ty: Type<'db>| match ty {
+            Type::Overlapping(overlapping) => (
+                overlapping.type_argument(db),
+                overlapping.value_type(db, env),
+            ),
+            other => (other, other),
+        };
+        let (source_key, source_ceiling) = parts(source);
+        let (target_key, target_ceiling) = parts(target);
+        let when = self.check_type_pair(db, source_ceiling, target_ceiling);
+
+        let mentions_solvable = |ty: Type<'db>| {
+            any_over_type(
+                db,
+                env,
+                ty,
+                false,
+                |ty| matches!(ty, Type::TypeVar(typevar) if typevar.is_inferable(db, self.inferable)),
+            )
+        };
+        if !mentions_solvable(source_key) && !mentions_solvable(target_key) {
+            return when;
+        }
+
+        when.and(db, self.constraints, || {
+            self.check_type_pair(db, source_key, target_key)
+        })
+    }
+
     /// Return a constraint set indicating the conditions under which `self.relation` holds between `source` and `target`.
     pub(super) fn check_type_pair(
         &self,
@@ -2708,14 +2756,10 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         // With lazy evaluation, collect a bound on an inferable variable. A caller-fixed
         // variable on the other side becomes part of that bound.
         if self.typevar_evaluation.is_lazy() {
-            // basedpython: `Overlapping[Key]` relates as `Key` (see its arms below), and it is
-            // unwrapped before a type variable on the other side becomes a constraint, so the
-            // marker never ends up in a type variable's bound
-            if let Type::Overlapping(source_overlapping) = source {
-                return self.check_type_pair(db, source_overlapping.type_argument(db), target);
-            }
-            if let Type::Overlapping(target_overlapping) = target {
-                return self.check_type_pair(db, source, target_overlapping.type_argument(db));
+            // basedpython: `Overlapping[Key]` is unwrapped before a type variable on the other
+            // side becomes a constraint, so the marker never ends up in a type variable's bound
+            if matches!(source, Type::Overlapping(_)) || matches!(target, Type::Overlapping(_)) {
+                return self.check_overlapping_when_solving(db, source, target);
             }
 
             // A typevar satisfies a relation when...it satisfies the relation. Yes that's a
@@ -2844,18 +2888,49 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 })
             }
 
-            // `Overlapping[Key]` is a parameter-only marker; for general relations
-            // (subtyping, assignability, override compatibility) it behaves as its
-            // wrapped type `Key`. this is what lets a subclass override a method
-            // typed `Overlapping[Key]` with `key: Key` (or the bare upper bound):
-            // the special overlap admissibility is applied only at the call site,
-            // not in the type relation
+            // redundancy decides whether a union may drop a member without changing what the
+            // union means. a call checks an argument it admits through an `Overlapping` member
+            // against `Key` as well as against the type the body sees, so dropping a member into
+            // a marker would add that check: `Overlapping[int] | None` keeps its `None`. only a
+            // marker with the same key and the same body type means the same as another
+            (Type::Overlapping(source_overlapping), Type::Overlapping(target_overlapping))
+                if matches!(self.relation, TypeRelation::Redundancy { .. }) =>
+            {
+                let parts = |overlapping: OverlappingType<'db>| {
+                    [
+                        overlapping.type_argument(db),
+                        overlapping.value_type(db, env),
+                    ]
+                };
+                let pairs = parts(source_overlapping)
+                    .into_iter()
+                    .zip(parts(target_overlapping));
+                pairs.when_all(db, self.constraints, |(source, target)| {
+                    self.check_type_pair(db, source, target)
+                        .and(db, self.constraints, || {
+                            self.check_type_pair(db, target, source)
+                        })
+                })
+            }
+
+            (_, Type::Overlapping(_))
+                if matches!(self.relation, TypeRelation::Redundancy { .. }) =>
+            {
+                self.never()
+            }
+
+            // `Overlapping[Key]` is a parameter-only marker, and a value of it is what the body
+            // sees, `Key`'s upper bound: `tuple[int]`, whose `__contains__` takes
+            // `Overlapping[int]` and whose body sees `object`, satisfies a protocol whose
+            // `__contains__` takes `object`. a call also rejects an argument disjoint from
+            // `Key`, but that checks what the call means, not whether one type can stand in
+            // for another
             (Type::Overlapping(source_overlapping), _) => {
-                self.check_type_pair(db, source_overlapping.type_argument(db), target)
+                self.check_type_pair(db, source_overlapping.value_type(db, env), target)
             }
 
             (_, Type::Overlapping(target_overlapping)) => {
-                self.check_type_pair(db, source, target_overlapping.type_argument(db))
+                self.check_type_pair(db, source, target_overlapping.value_type(db, env))
             }
 
             // basedpython: a use-site modifier (`literal T`, `final T`) narrows the
@@ -4711,11 +4786,11 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             }),
 
             (Type::Overlapping(overlapping), _) => {
-                self.check_type_pair(db, overlapping.type_argument(db), right)
+                self.check_type_pair(db, overlapping.value_type(db, self.env), right)
             }
 
             (_, Type::Overlapping(overlapping)) => {
-                self.check_type_pair(db, left, overlapping.type_argument(db))
+                self.check_type_pair(db, left, overlapping.value_type(db, self.env))
             }
 
             // `final A` inhabits only the values whose runtime class is exactly

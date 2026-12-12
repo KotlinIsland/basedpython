@@ -1067,6 +1067,8 @@ a key looked up in a mapping, an argument to an overloaded callee every reading 
 anything
 
 ```py
+from collections.abc import Mapping
+
 def shown(x):
     x.foo()
     print(x)
@@ -1077,11 +1079,11 @@ def shown(x):
 # revealed: def shown(x: some <Protocol with members 'foo'>) -> (x & ~AlwaysFalsy) | Literal[0]
 reveal_type(shown)
 
-def keyed(x, d: dict[str, int]):
+def keyed(x, d: Mapping[str, int]):
     x.foo()
     return d[x] if x in d else 0
 
-# revealed: def keyed(x: some <Protocol with members 'foo'>, d: dict[str, int]) -> int
+# revealed: def keyed(x: some <Protocol with members 'foo'>, d: Mapping[str, int]) -> int
 reveal_type(keyed)
 ```
 

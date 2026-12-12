@@ -2315,13 +2315,51 @@ fn method_override_types<'db>(
 
     let superclass_callable = superclass_type
         .try_upcast_to_callable(db, env)?
-        .map(|callable| callable.into_regular(db));
+        .map(|callable| with_overlapping_parameters_as_key(db, env, callable.into_regular(db)));
 
     Some(OverrideTypes {
         subclass: subclass_type,
         superclass: superclass_callable.to_type(db, env),
         compared_by_equality,
     })
+}
+
+/// basedpython: `callable` with each parameter typed `Overlapping[Key]` taking `Key`, so that an
+/// override may narrow such a parameter to `Key`: a `Mapping[str, V]` may define
+/// `__getitem__(self, key: str)` against `Mapping.__getitem__(self, key: Overlapping[Key])`, and
+/// `get(self, key: str | None)` against `get(self, key: Overlapping[Key] | None)`
+///
+/// the type relation reads `Overlapping[Key]` as the type the base's body sees, `Key`'s upper
+/// bound, and by that reading the override is unsound: a value the override can't take reaches
+/// it wherever the base is used, as `m[object()]` does through a `Mapping[str, V]`, and as
+/// `"a" in xs` does through a protocol whose `__contains__` takes `object`, which a `list[int]`
+/// satisfies. the design accepts this hole for overrides, so the rule lives here rather than in
+/// the relation, where reading a source `Overlapping[int]` of `Box[int]`, whose body sees
+/// `object`, as `int` would make its method equivalent both to one taking `object` and to one
+/// taking `int`
+fn with_overlapping_parameters_as_key<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: CallableType<'db>,
+) -> CallableType<'db> {
+    let signatures =
+        CallableSignature::from_overloads(callable.signatures(db).iter().map(|signature| {
+            signature.parameters().iter().enumerate().fold(
+                signature.clone(),
+                |signature, (index, parameter)| {
+                    let annotated = parameter.annotated_type();
+                    let as_key = annotated.map_overlapping_members(db, env, |overlapping| {
+                        overlapping.type_argument(db)
+                    });
+                    if as_key == annotated {
+                        signature
+                    } else {
+                        signature.with_parameter_type(index, as_key)
+                    }
+                },
+            )
+        }));
+    callable.with_signatures(db, signatures)
 }
 
 /// Whether an attribute declaration is a class variable or an instance variable.

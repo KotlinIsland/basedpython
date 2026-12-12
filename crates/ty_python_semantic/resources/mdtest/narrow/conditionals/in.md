@@ -944,6 +944,9 @@ def final_iterable(x: Payload | Literal["missing"], values: FinalIterable):
 For `list`, `set`, `frozenset`, and `tuple`, ty uses the container's element type to describe the
 values compared by membership. For `dict`, it uses the key type.
 
+A `TypedDict` is a `dict` at runtime, which can't be hashed, so testing whether one is in a `set` or
+a `frozenset` is reported: the lookup raises `TypeError`. The narrowing is the same.
+
 ```py
 from typing import Literal, TypedDict
 
@@ -955,14 +958,14 @@ def builtin_list(x: Payload | Literal["missing"], values: list[Literal["missing"
         reveal_type(x)  # revealed: Literal["missing"]
 
 def builtin_set(x: Payload | Literal["missing"], values: set[Literal["missing"]]):
-    if x in values:
+    if x in values:  # error: [unsupported-operator]
         reveal_type(x)  # revealed: Literal["missing"]
 
 def builtin_frozenset(
     x: Payload | Literal["missing"],
     values: frozenset[Literal["missing"]],
 ):
-    if x in values:
+    if x in values:  # error: [unsupported-operator]
         reveal_type(x)  # revealed: Literal["missing"]
 
 def builtin_dict(
@@ -987,7 +990,8 @@ definition.
 #### Inherited built-in implementations
 
 When no custom `__contains__` is visible in the MRO, a subclass uses the element or key type of its
-specialized built-in base.
+specialized built-in base. The `set` and `frozenset` lookups of a `TypedDict` are reported, as they
+are for the bases.
 
 ```py
 from typing import Literal, TypedDict
@@ -1006,14 +1010,14 @@ def inherited_list_contains(x: Payload | Literal["missing"], values: MissingList
         reveal_type(x)  # revealed: Literal["missing"]
 
 def inherited_set_contains(x: Payload | Literal["missing"], values: MissingSet):
-    if x in values:
+    if x in values:  # error: [unsupported-operator]
         reveal_type(x)  # revealed: Literal["missing"]
 
 def inherited_frozenset_contains(
     x: Payload | Literal["missing"],
     values: MissingFrozenSet,
 ):
-    if x in values:
+    if x in values:  # error: [unsupported-operator]
         reveal_type(x)  # revealed: Literal["missing"]
 
 def inherited_dict_contains(x: Payload | Literal["missing"], values: MissingDict):

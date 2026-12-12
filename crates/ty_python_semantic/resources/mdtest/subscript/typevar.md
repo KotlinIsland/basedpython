@@ -155,9 +155,11 @@ from typing import Protocol
 class SupportsLessThan(Protocol):
     def __lt__(self, other, /) -> bool: ...
 
-# `SupportsLessThan` says nothing about hashing, and a `dict` key must be `Hashable`
+# `SupportsLessThan` says nothing about hashing, and a `dict` key must be `Hashable`, so the lookup
+# is reported too
 # error: [invalid-type-arguments]
 def f[K: SupportsLessThan](dictionary: dict[K, int], key: K):
+    # error: [invalid-argument-type]
     reveal_type(dictionary[key])  # revealed: int
 ```
 

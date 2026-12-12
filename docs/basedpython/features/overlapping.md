@@ -29,12 +29,11 @@ def f(m: Mapping[int, object], o: object):
     "a" in m   # error — str is disjoint from int
 ```
 
-- **at the call site**, an argument is accepted iff it is *not disjoint from* the
-    specialized `Key` — i.e. their types overlap (`Overlapping[T]` means exactly
-    "not disjoint from `T`"). so a provably-unrelated argument like `"a"` is
-    rejected, but a could-be-a-`Key` argument like `o` is allowed. this is
-    looser than a plain `Key` parameter (which would reject `o`) and
-    stricter than `object` (which would accept `"a"`)
+- **at the call site**, an argument is accepted when the body can take it and
+    it is *not disjoint from* the specialized `Key`: their types overlap. so a
+    provably-unrelated argument like `"a"` is rejected, but a could-be-a-`Key`
+    argument like `o` is allowed. this is looser than a plain `Key` parameter
+    (which would reject `o`) and stricter than `object` (which would accept `"a"`)
 - **inside the body**, the parameter is seen as the upper bound of `Key`, so the
     consumed value can never be written back into `Key`-typed covariant storage.
     that erasure is the soundness guard: the value flows *in* at full precision
@@ -55,10 +54,26 @@ deriving from `Container`/`Collection`. `dict.__getitem__` and `dict.get` (and
 `Mapping.__getitem__`/`get`) consume the covariant key the same way, so a lookup
 `d[k]` accepts exactly the keys a membership test `k in d` would
 
-because `Overlapping[Key]` relates as `Key` for subtyping and override
-compatibility (only the *call site* applies the overlap admissibility check), a
-subclass can override such a method with the bare `Key` (or its upper bound)
-without a Liskov violation
+outside a call, `Overlapping[Key]` relates as the type its body sees, so a
+`list[int]` satisfies a protocol whose `__contains__` takes `object`, or `str`.
+the overlap check belongs to a call, not to whether one type can stand in for
+another
+
+```by
+from typing import Protocol
+
+class HasStrContains(Protocol):
+    def __contains__(self, x: str, /) -> bool
+
+xs: HasStrContains = [1, 2]  # ok — `"a" in xs` is just `False`
+```
+
+a subclass may still override such a method with the bare `Key` (or its upper
+bound): an override check reads the base's `Overlapping[Key]` as `Key`. this
+accepts a known hole: the base's body would have seen `object`, so a value the
+override can't take reaches it wherever the base is used, as `m[object()]` does
+through a `Mapping[str, int]`, and as `"a" in xs` does through a protocol that a
+`list[int]` satisfies
 
 a membership test whose operands can never overlap is a definite bug, so `in` and
 `not in` report `unsupported-operator` when the value is provably disjoint from

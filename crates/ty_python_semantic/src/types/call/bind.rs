@@ -9510,25 +9510,45 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             || is_valid_isinstance_target()
         {
             false
-        } else if let Type::Overlapping(overlapping) = expected_ty {
-            // `Overlapping[Key]` accepts an argument that is assignable to `Key`
-            // (the ordinary check, which still infers typevars in `Key` — so a
-            // generic or `isinstance`-narrowed `dict` keeps working) OR that
-            // merely overlaps `Key` (is not disjoint from it). only a value
-            // that is neither — a provably-impossible key like `"a"` for a
-            // `Mapping[int, ...]` — is rejected. dynamic arguments and dynamic
-            // keys are assignable, so they are always admitted here.
+        } else if let Some((markers, others)) = expected_ty.split_overlapping_members(db, self.env)
+        {
+            // `Overlapping[Key]` accepts an argument the body can take that is
+            // assignable to `Key` (the ordinary check, which still infers typevars
+            // in `Key` — so a generic or `isinstance`-narrowed `dict` keeps
+            // working) OR merely overlaps `Key` (is not disjoint from it). a
+            // provably-impossible key like `"a"` for a `Mapping[int, ...]` is
+            // rejected, and so is a value the body could not take. dynamic
+            // arguments and dynamic keys are assignable, so they are always
+            // admitted here
             //
-            // a `Never` key admits anything: it is not a real key domain but a
-            // materialization artifact (e.g. `isinstance(x, dict)` narrows to
-            // `Top[dict[Unknown, Unknown]]`, whose key projects to `Never`),
-            // where every key must remain admissible
-            let key = overlapping.type_argument(self.db);
-            !key.is_never()
-                && argument_type
-                    .when_assignable_to_owned(db, self.env, key, self.inferable_typevars)
+            // a parameter `Overlapping[Key] | None` takes what either member takes: the members of
+            // a union argument that the other members of the parameter don't take are passed
+            // through a marker, which checks them together, as overlap is a question about the
+            // argument as a whole: `str | None` overlaps `str`. they may instead be passed one
+            // by one, each through a marker of its own
+            let assignable = |argument: Type<'db>, target: Type<'db>| {
+                !argument
+                    .when_assignable_to_owned(db, self.env, target, self.inferable_typevars)
                     .query(|_, when| when.is_never_satisfied(db, self.env, self.inferable_typevars))
-                && key.is_disjoint_from(db, self.env, argument_type)
+            };
+            let through_a_marker = |argument: Type<'db>| {
+                markers.iter().any(|overlapping| {
+                    assignable(argument, overlapping.value_type(db, self.env))
+                        && (assignable(argument, overlapping.type_argument(db))
+                            || overlapping.admits_by_overlap(db, self.env, argument))
+                })
+            };
+            let elements = match argument_type {
+                Type::Union(union) => union.elements(db).to_vec(),
+                _ => vec![argument_type],
+            };
+            let rest: Vec<_> = elements
+                .into_iter()
+                .filter(|&element| others.is_none_or(|others| !assignable(element, others)))
+                .collect();
+            !(rest.is_empty()
+                || through_a_marker(UnionType::from_elements(db, self.env, rest.iter().copied()))
+                || rest.iter().all(|&element| through_a_marker(element)))
         } else {
             argument_type
                 .when_assignable_to_owned(db, self.env, expected_ty, self.inferable_typevars)

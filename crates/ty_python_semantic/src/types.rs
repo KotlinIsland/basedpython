@@ -5371,10 +5371,9 @@ impl<'db> Type<'db> {
                 .type_argument(db)
                 .recursive_type_normalized_impl(db, env, div, true)
                 .map(|ty| TypeFormType::from_type_expression(db, ty)),
-            Type::Overlapping(overlapping) => overlapping
-                .type_argument(db)
-                .recursive_type_normalized_impl(db, env, div, true)
-                .map(|ty| OverlappingType::from_type_expression(db, ty)),
+            Type::Overlapping(overlapping) => overlapping.try_map(db, env, |ty| {
+                ty.recursive_type_normalized_impl(db, env, div, true)
+            }),
             // `final T` and `literal T` narrow which values fit without changing what a value is,
             // so the modifier is not a level of nesting: a top-level `final list[Divergent]`
             // keeps its shape like `list[Divergent]` does, rather than collapsing to the bare
@@ -12642,16 +12641,9 @@ impl<'db> Type<'db> {
             }),
 
             Type::Overlapping(overlapping) => visitor.visit(db, self, type_mapping, || {
-                OverlappingType::from_type_expression(
-                    db,
-                    overlapping.type_argument(db).apply_type_mapping_impl(
-                        db,
-                        env,
-                        type_mapping,
-                        tcx,
-                        visitor,
-                    ),
-                )
+                overlapping.map(db, env, |ty| {
+                    ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
+                })
             }),
             Type::Restricted(restricted) => visitor.visit(db, self, type_mapping, || {
                 let inner = restricted.type_argument(db).apply_type_mapping_impl(
@@ -13666,6 +13658,11 @@ impl<'db> Type<'db> {
         }
 
         match self {
+            // basedpython: a union keeps an `Overlapping` marker as a member of its own, as the
+            // redundancy relation does, so neither the marker nor its complement makes it `object`
+            _ if matches!(self, Type::Overlapping(_)) || matches!(target, Type::Overlapping(_)) => {
+                false
+            }
             // The complement contains non-callable objects, which no callable can cover.
             Type::Callable(_) if matches!(target, Type::Callable(_)) => false,
             Type::Intersection(intersection) => {
