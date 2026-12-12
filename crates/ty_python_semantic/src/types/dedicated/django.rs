@@ -3518,17 +3518,21 @@ fn field_write_type<'db>(
     }
 }
 
-/// what assigning the automatic `id` of `class` takes. the automatic key is an `AutoField()`,
-/// pinned the way the constructor call would be
+/// what assigning the automatic `id` of `class` takes. the automatic key is an instance of the
+/// class the app's `default_auto_field` names ([`auto_key_field_class`]), and of `AutoField` where
+/// that can't be told, pinned the way the constructor call would be
 fn auto_key_write_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
 ) -> Type<'db> {
-    known_module_symbol(db, env, KnownModule::DjangoDbModelsFields, "AutoField")
-        .place
-        .ignore_possibly_undefined()
-        .and_then(|auto_field| auto_field.as_class_literal()?.as_static())
+    auto_key_field_class(db, env, class)
+        .or_else(|| {
+            known_module_symbol(db, env, KnownModule::DjangoDbModelsFields, "AutoField")
+                .place
+                .ignore_possibly_undefined()
+                .and_then(|auto_field| auto_field.as_class_literal()?.as_static())
+        })
         .and_then(|auto_field| field_instance_for_model(db, env, auto_field, None, None, None))
         .map_or_else(
             || KnownClass::Int.to_instance(db, env),

@@ -372,6 +372,73 @@ def _(ebook: Ebook):
     reveal_type(ebook.id)  # revealed: int
 ```
 
+## The class of the automatic key
+
+Django makes the automatic `id` of a model from the field class the `default_auto_field` of its
+app's config names, which is the `DEFAULT_AUTO_FIELD` setting unless the config gives its own, so
+the key is assigned what that class takes. These stubs' `BigAutoField` takes what `IntegerField`
+does, a `float` included, where their `AutoField` declares a narrower type that leaves it out:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet", "boxes.apps.BoxesConfig"]
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+```
+
+`boxes/__init__.py`:
+
+```py
+```
+
+`boxes/apps.py`:
+
+```py
+from django.apps import AppConfig
+
+class BoxesConfig(AppConfig):
+    name = "boxes"
+    default_auto_field = "django.db.models.AutoField"
+```
+
+`boxes/models.py`:
+
+```py
+from django.db import models
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+```py
+from django.db import models
+from boxes.models import Box
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Bin(models.Model):
+    id = models.BigAutoField(primary_key=True)
+
+def _(shelf: Shelf, bin: Bin, box: Box):
+    shelf.id = 1.5  # ok
+    shelf.pk = 1.5  # ok
+    bin.id = 1.5  # ok
+    box.id = "1"  # ok
+
+    shelf.id = b"1"  # error: [invalid-assignment]
+    box.id = 1.5  # error: [invalid-assignment]
+    box.pk = 1.5  # error: [invalid-assignment]
+```
+
 ## Reverse accessors
 
 `author.book_set` is defined by `Book`, not `Author`: ty synthesizes reverse accessors from the
