@@ -9,10 +9,11 @@ sentinel MISSING
 transpiles to:
 
 ```python
-from typing_extensions import Sentinel
-
-MISSING = Sentinel("MISSING")
+MISSING = sentinel("MISSING")
 ```
+
+for a target of python 3.15 or later, where `sentinel` is a builtin. an older
+target gets [a polyfill](#polyfill)
 
 ## syntax
 
@@ -33,5 +34,17 @@ sentinel UNSET
 
 ## polyfill
 
-[PEP 661](https://peps.python.org/pep-0661/) proposes a builtin `sentinel`
-function. until python ships it, `typing_extensions.Sentinel` is used
+python 3.15 ships [PEP 661](https://peps.python.org/pep-0661/)'s builtin
+`sentinel`. for a target before 3.15, `typing_extensions.Sentinel` is used
+instead, so `typing_extensions` 4.14 or later has to be installed where the
+program runs:
+
+```python
+from typing_extensions import Sentinel
+
+MISSING = Sentinel("MISSING")
+```
+
+from `typing_extensions` 4.16 the polyfill reprs as `MISSING`, as the builtin
+does, and pickling or copying it gives back the same object. 4.14 and 4.15
+repr it as `<MISSING>` and cannot pickle or copy it

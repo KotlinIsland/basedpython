@@ -1,35 +1,47 @@
-//! Lowers basedpython `sentinel A` to `A = Sentinel("A")`.
+//! lowers basedpython `sentinel A` to `A = sentinel("A")`, PEP 661's builtin, on python 3.15
+//! and later, and to `A = Sentinel("A")` from `typing_extensions` before it
 //!
-//! The parser emits the surface form as a synthetic
+//! the parser emits the surface form as a synthetic
 //! `AnnAssign { target: A, annotation: __sentinel__, value: None }`.
-//! The annotation's range covers the `sentinel` keyword text.
-//!
-//! `typing_extensions.Sentinel` exists since `typing_extensions` 4.13. PEP 661
-//! proposes a builtin `sentinel` for a future Python release; no shipping
-//! version provides it yet, so the polyfill always imports from
-//! `typing_extensions`.
+//! the annotation's range covers the `sentinel` keyword text
 
 use std::cell::Cell;
 
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::transformer::{Transformer, walk_stmt};
 use ruff_python_ast::{
-    Arguments, AtomicNodeIndex, Expr, ExprCall, ExprContext, ExprName, ExprStringLiteral, Stmt,
-    StmtAssign, StringLiteral, StringLiteralFlags, StringLiteralValue,
+    Arguments, AtomicNodeIndex, Expr, ExprCall, ExprContext, ExprName, ExprStringLiteral,
+    PythonVersion, Stmt, StmtAssign, StringLiteral, StringLiteralFlags, StringLiteralValue,
 };
 use ruff_text_size::TextRange;
 
+use super::repeated_underscore::WrittenNames;
+
 pub(crate) struct Sentinel {
-    /// the name `typing_extensions.Sentinel` is written under
+    /// the name the constructor is written under
     constructor: String,
+    /// the import that binds the constructor, `None` for the builtin. a module that binds
+    /// `sentinel` itself reads the builtin under another name, which
+    /// [`WrittenNames::builtin_imports`] imports
+    import: Option<String>,
     changed: Cell<bool>,
     ever_changed: Cell<bool>,
 }
 
 impl Sentinel {
-    pub(crate) fn new(constructor: String) -> Self {
+    /// the lowering for a module that runs on `min_version` and later
+    pub(crate) fn new(written: WrittenNames, min_version: PythonVersion) -> Self {
+        let (constructor, import) = if min_version >= PythonVersion::PY315 {
+            (written.builtin("sentinel"), None)
+        } else {
+            (
+                written.imported("typing_extensions", "Sentinel"),
+                Some(written.import_from("typing_extensions", &["Sentinel"])),
+            )
+        };
         Self {
             constructor,
+            import,
             changed: Cell::new(false),
             ever_changed: Cell::new(false),
         }
@@ -39,8 +51,9 @@ impl Sentinel {
         &self.changed
     }
 
-    pub(crate) fn ever_changed(&self) -> bool {
-        self.ever_changed.get()
+    /// the import the lowered declarations need, once one has been lowered
+    pub(crate) fn import(&self) -> Option<&str> {
+        self.import.as_deref().filter(|_| self.ever_changed.get())
     }
 }
 
@@ -105,11 +118,19 @@ impl Transformer for Sentinel {
 #[cfg(test)]
 mod tests {
     use crate::python_passthrough::unchanged;
-    use crate::{Config, transpile};
+    use crate::{Config, PythonVersion, transpile};
     use indoc::indoc;
 
     fn check(input: &str, expected: &str) {
         assert_eq!(transpile(input, &Config::test_default()).unwrap(), expected);
+    }
+
+    fn check_at(min_version: PythonVersion, input: &str, expected: &str) {
+        let config = Config {
+            min_version,
+            ..Config::test_default()
+        };
+        assert_eq!(transpile(input, &config).unwrap(), expected);
     }
 
     #[test]
@@ -134,6 +155,80 @@ mod tests {
                 from typing_extensions import Sentinel
                 MISSING = Sentinel(\"MISSING\")
                 UNSET = Sentinel(\"UNSET\")
+            "},
+        );
+    }
+
+    #[test]
+    fn polyfill_before_3_15() {
+        check_at(
+            PythonVersion::PY314,
+            "sentinel A\n",
+            indoc! {"
+                from typing_extensions import Sentinel
+                A = Sentinel(\"A\")
+            "},
+        );
+    }
+
+    #[test]
+    fn builtin_from_3_15() {
+        check_at(
+            PythonVersion::PY315,
+            "sentinel A\n",
+            "A = sentinel(\"A\")\n",
+        );
+    }
+
+    #[test]
+    fn builtin_the_module_binds_is_imported_under_another_name() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                sentinel = 5
+                sentinel A
+            "},
+            indoc! {"
+                from builtins import sentinel as _sentinel
+                sentinel = 5
+                A = _sentinel(\"A\")
+            "},
+        );
+    }
+
+    #[test]
+    fn builtin_a_function_binds_is_imported_under_another_name() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                def f():
+                    sentinel = 5
+                    sentinel A
+                    return A
+            "},
+            indoc! {"
+                from builtins import sentinel as _sentinel
+                def f():
+                    sentinel = 5
+                    A = _sentinel(\"A\")
+                    return A
+            "},
+        );
+    }
+
+    #[test]
+    fn builtin_the_module_imports_under_another_name_is_read_under_it() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                from builtins import sentinel as make
+                sentinel = 5
+                sentinel A
+            "},
+            indoc! {"
+                from builtins import sentinel as make
+                sentinel = 5
+                A = make(\"A\")
             "},
         );
     }

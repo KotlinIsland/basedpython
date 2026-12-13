@@ -1,9 +1,9 @@
 # basedpython: sentinel declarations
 
-`sentinel NAME` declares a module-level sentinel. it lowers to `NAME = Sentinel("NAME")` (where
-`Sentinel` is the `typing_extensions` polyfill of [PEP 661](https://peps.python.org/pep-0661/)). ty
-treats the declared target as unknown — the declaration is accepted without diagnostics and does not
-require a value
+`sentinel NAME` declares a module-level sentinel. it lowers to `NAME = sentinel("NAME")`, the
+builtin of [PEP 661](https://peps.python.org/pep-0661/), on python 3.15 and later, and to
+`NAME = Sentinel("NAME")` from `typing_extensions` before it. ty treats the declared target as
+unknown — the declaration is accepted without diagnostics and does not require a value
 
 ```toml
 [environment]

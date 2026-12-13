@@ -914,7 +914,7 @@ impl<'src> Parser<'src> {
             return Some(self.parse_decorator_def(start));
         }
 
-        // `sentinel NAME` → lowered to `NAME = Sentinel("NAME")`
+        // `sentinel NAME` → lowered to `NAME = sentinel("NAME")`
         if kw == "sentinel"
             && declares_a_name(self.peek())
             && matches!(
@@ -1838,7 +1838,8 @@ impl<'src> Parser<'src> {
 
     /// Parses `sentinel A` → produces a synthetic
     /// `AnnAssign { target: A, annotation: __sentinel__, value: None }`
-    /// that the `sentinel` transform rewrites to `A = Sentinel("A")`.
+    /// that the `sentinel` transform rewrites to `A = sentinel("A")`, or before python 3.15
+    /// `A = Sentinel("A")` from `typing_extensions`.
     fn parse_sentinel_decl(&mut self, start: TextSize) -> Stmt {
         let kw_range = self.current_token_range();
         self.bump(TokenKind::Identifier); // consume "sentinel"

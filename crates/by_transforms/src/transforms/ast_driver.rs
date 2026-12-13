@@ -1933,7 +1933,7 @@ pub(crate) fn run_against_source<'a>(
 
     let decorated_binding_pass = decorated_binding::DecoratedBindingPass::new(source_ref, written);
 
-    let sentinel_inner = sentinel::Sentinel::new(written.imported("typing_extensions", "Sentinel"));
+    let sentinel_inner = sentinel::Sentinel::new(written, config.min_version);
     let sentinel_pass = VisitorPass {
         inner: &sentinel_inner,
         changed_cell: sentinel_inner.changed_cell(),
@@ -2464,9 +2464,8 @@ pub(crate) fn run_against_source<'a>(
     // them is never re-rendered (see `typed_lambda`); collect them here
     ctx.text_edits.extend(typed_lambda_inner.take_edits());
     authorship.finished(Author::driver(typed_lambda_pass.name(), None), &mut ctx);
-    if sentinel_inner.ever_changed() {
-        ctx.required_imports
-            .push(written.import_from("typing_extensions", &["Sentinel"]));
+    if let Some(import) = sentinel_inner.import() {
+        ctx.required_imports.push(import.to_owned());
     }
 
     // collapse the padding `blank` left behind. these are ordinary edits, so a

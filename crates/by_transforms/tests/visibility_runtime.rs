@@ -838,25 +838,43 @@ fn a_renamed_symbol_never_takes_a_name_the_module_already_has() {
     interpreters::ran(&interpreter, target);
 }
 
-/// a class member `protected` renames to the name the lowerings of the same class body would
-/// read a builtin under: `staticmethod`, which a `static def` is decorated with
+/// class members `protected` renames to the names the lowerings of the same class body would
+/// read a builtin under: `staticmethod`, which a `static def` is decorated with, and
+/// `sentinel`, which a `sentinel` declaration calls on python 3.15 and later
 const MEMBERS_NAMED_AS_BUILTINS: &str = r#"
 class A:
     protected staticmethod: int = 3
+    protected sentinel: int = 1
+    sentinel MISSING
 
     static def helper() -> int:
         return 1
 
     def read(self) -> int:
-        return self.staticmethod
+        return self.staticmethod + self.sentinel
 
-assert A.helper() == 1 and A().read() == 3
+assert A.helper() == 1 and A().read() == 4 and A.MISSING === A.MISSING
 print("ok")
 "#;
 
 #[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
 fn a_renamed_member_never_takes_the_name_a_builtin_is_read_under() {
-    for interpreter in interpreters::interpreters() {
+    let found = interpreters::interpreters();
+    // 3.15 calls the builtin `sentinel`, and an older version `typing_extensions.Sentinel`
+    let able: Vec<&interpreters::Interpreter> = found
+        .iter()
+        .filter(|interpreter| {
+            interpreter.version >= PythonVersion::PY315 || interpreter.typing_extensions
+        })
+        .collect();
+    if able.is_empty() {
+        eprintln!("skipping: no interpreter of python 3.15 or later, or with `typing_extensions`");
+    }
+    for interpreter in able {
         let config = Config {
             min_version: interpreter.version,
             ..Config::default()
@@ -875,7 +893,7 @@ fn a_renamed_member_never_takes_the_name_a_builtin_is_read_under() {
             String::from_utf8_lossy(&output.stderr),
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
-        interpreters::ran(&interpreter, interpreter.version);
+        interpreters::ran(interpreter, interpreter.version);
     }
 }
 
