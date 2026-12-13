@@ -2,6 +2,82 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.8
+
+```sh
+uv add --dev "basedpython>=0.0.8"
+```
+
+### language
+
+- [`eager` imports](https://kotlinisland.github.io/basedpython/features/lazy-imports/#eager-imports):
+    an import written `eager` runs where it is written, rather than when a name it binds is first
+    read, for an import that is run for what it does, as PySide6's
+    `from __feature__ import snake_case, true_property`. with
+    [`lazy-imports = false`](https://kotlinisland.github.io/basedpython/features/lazy-imports/#turning-lazy-imports-off)
+    every import not written `lazy` runs that way. an `eager` import is never reported as unused
+
+### type checking
+
+- a tuple, a list, a set or a frozenset satisfies a protocol whose `__contains__` takes `object`,
+    as numpy's `ArrayLike` asks of a default like `(0.4, 0.8)`
+- a call of a method whose parameter is `Overlapping[Key]` asks that the argument be one its body
+    can take, so a key of a `dict` and an element of a `set` or a `frozenset` must be `Hashable`
+- a union holding an `Overlapping` marker keeps its members, so `Overlapping[K] | None` accepts
+    `None`
+- an explicit `return-type-inference` or `infer-unannotated-signatures` wins over `sound-types`,
+    where it had no effect while `sound-types` was on, as it is under the default preset
+- a method that never returns, called on a local bound from a call, ends the branch, as
+    `parser.exit()` does for `parser = argparse.ArgumentParser()`
+
+### django
+
+- more of what django refuses in a
+    [model's definition](https://kotlinisland.github.io/basedpython/frameworks/django/#model-definition-checks)
+    is `invalid-model-definition`: a relation to a model of an app that isn't installed, a relation
+    naming an abstract model by a string, and a relation whose reverse accessor or query name
+    clashes with a name of the model it points at or of another relation to it
+- a `JSONField`, `ArrayField` or `HStoreField` whose default is neither `None` nor callable, as
+    `default=[]`, is reported as `shared-field-default`, a warning
+- an aggregate django can't name given to `annotate()`, `alias()` or `aggregate()` positionally, as
+    `Count("*")`, one given a `filter` or `Sum(F("price") + 1)`, is reported as
+    `unnamed-aggregate`, as is a keyword argument given the name django gives a positional one
+- the name a positional aggregate is given, as `shelf__count` for `annotate(Count("shelf"))`, and
+    an annotation whose name holds `__` can be filtered and ordered by
+- `None` as the value of a lookup other than `exact` and `iexact`, as `filter(pages__gt=None)`, is
+    `invalid-field-lookup`, the automatic key's lookups included
+- a relation takes only the lookups django registers on one, so `shelf__iexact` and
+    `shelf__range` are `invalid-field-lookup`, and a lookup past a forward many-to-many field is read
+    on the model it points at
+- `prefetch_related()` through a manager `as_manager()` or `from_queryset()` makes is checked
+- the automatic key is assigned what the class `DEFAULT_AUTO_FIELD` or the app's
+    `default_auto_field` names takes
+- a `ModelAdmin`'s `list_display_links`, `fields` and the `fields` of its `fieldsets` are checked,
+    as is a many-to-many field with a through model of its own named in them
+- a function connected to a signal that takes no `**kwargs` is reported as
+    `invalid-signal-receiver`
+- a drf `SerializerMethodField` whose method its serializer doesn't have is reported as
+    `invalid-serializer-field`
+- a route without a name is checked against its view, and the route names the editor and the
+    [route checks](https://kotlinisland.github.io/basedpython/frameworks/django/#template-and-route-names)
+    read are read from `urlpatterns` as `reverse()` reads them. a `{% url %}` naming a route of the
+    admin, as `{% url 'admin:index' %}`, is no longer `unresolved-route`
+- a template tag or filter a library registers twice is checked against its last registration
+- hovering a model field shows its column, whether it is `null`, its default, its help text and
+    what an instance reads it as, and hovering a setting shows django's default for it and whether
+    the project sets it
+
+### transpiling
+
+- `X[*]` is lowered wherever a type holds it: a typed dict literal, an inline protocol, a callable
+    or tuple type, an intersection and a type parameter's bound, and `*tuple[int, *]` unpacks at
+    python 3.11
+
+### other changes
+
+- `--output-format` `github`, `junit` and `sarif` name basedpython, where they named ty
+- includes upstream ruff and ty as of astral-sh/ruff 91da9cefa4ea
+
 ## 0.0.7
 
 ```sh

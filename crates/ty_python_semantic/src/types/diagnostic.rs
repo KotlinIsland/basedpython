@@ -2035,7 +2035,7 @@ declare_lint! {
     /// ```
     pub(crate) static SLICED_QUERYSET_CHANGE = {
         summary: "detects a change to the query of a django queryset a slice was taken of",
-        status: LintStatus::stable("0.0.6"),
+        status: LintStatus::stable("0.0.7"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
@@ -2067,7 +2067,7 @@ declare_lint! {
     /// ```
     pub(crate) static UNNAMED_AGGREGATE = {
         summary: "detects a positional aggregate django can't name",
-        status: LintStatus::stable("0.0.7"),
+        status: LintStatus::stable("0.0.8"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
@@ -2130,7 +2130,7 @@ declare_lint! {
     /// ```
     pub(crate) static INVALID_SERIALIZER_FIELD = {
         summary: "detects a drf serializer field drf raises on as it serializes",
-        status: LintStatus::stable("0.0.7"),
+        status: LintStatus::stable("0.0.8"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
@@ -2167,7 +2167,7 @@ declare_lint! {
     /// ```
     pub(crate) static INVALID_SIGNAL_RECEIVER = {
         summary: "detects a django signal receiver that takes no `**kwargs`",
-        status: LintStatus::stable("0.0.7"),
+        status: LintStatus::stable("0.0.8"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }
@@ -2199,7 +2199,7 @@ declare_lint! {
     /// ```
     pub(crate) static SHARED_FIELD_DEFAULT = {
         summary: "detects a django field default shared between the model's instances",
-        status: LintStatus::stable("0.0.7"),
+        status: LintStatus::stable("0.0.8"),
         default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }
