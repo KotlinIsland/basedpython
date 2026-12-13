@@ -717,6 +717,168 @@ merged.merge(other)  # ok
 reveal_type(merged)  # revealed: Group[((x: int)) & ((s: str, /))]
 ```
 
+## uses in nested scopes
+
+the checker can't tell when a function or lambda defined in the binding's scope is called, so its
+uses take effect where it is defined: every use from there on sees what they widen
+
+```py
+from typing import Callable
+
+class Cell[T]:
+    def set(self, t: T) -> None: ...
+    def get(self) -> T:
+        raise NotImplementedError
+
+def run(*callbacks: Callable[[], object]) -> None: ...
+def _():
+    cell = Cell()
+    run(lambda: cell.set(1))
+    reveal_type(cell)  # revealed: Cell[int]
+
+    # `get` returns `int` rather than `Never`, so what follows it is reachable
+    cell.get()
+    1 + ""  # error: [unsupported-operator]
+```
+
+a use before the nested function is defined doesn't see what the function widens. the nested scope
+itself sees the binding's public type, which every use widens
+
+```py
+def _():
+    cell = Cell()
+    reveal_type(cell)  # revealed: Cell[Never]
+
+    def setter() -> None:
+        cell.set("a")
+    reveal_type(cell)  # revealed: Cell[str]
+
+    def reader() -> None:
+        reveal_type(cell)  # revealed: Cell[str | int]
+    cell.set(1)
+```
+
+nothing tells when, or in what order, two nested scopes run, so each sees what the other widens,
+even when they are created in the same statement
+
+```py
+def take_int(cell: Cell[int]) -> None: ...
+def _():
+    cell = Cell()
+    # error: [invalid-argument-type] "Expected `Cell[int]`, found `Cell[str]`"
+    run(lambda: cell.set("a"), lambda: take_int(cell))
+```
+
+a nested scope that hands the value to an observer the checker doesn't track locks it, like an
+escape in the binding's own scope does. returning it is such an escape: the caller gets the value,
+and the binding lives on
+
+```py
+def _():
+    cell = Cell()
+    run(lambda: (cell,))
+    reveal_type(cell)  # revealed: Cell[Unknown]
+
+def _():
+    cell = Cell()
+
+    def get_cell():
+        return cell
+    get_cell().set(1)  # ok
+    reveal_type(cell)  # revealed: Cell[Unknown]
+```
+
+a nested scope that can't tell which of several bindings it sees is an escape of each of them
+
+```py
+def _(flag: bool):
+    cell = Cell()
+    if flag:
+        cell = Cell()
+    run(lambda: cell.set(1))
+    reveal_type(cell)  # revealed: Cell[Unknown]
+```
+
+the public type of an empty creation that nothing widens stays gradual, so a nested scope doesn't
+read it as holding nothing. a module-level binding is also seen by other modules, which the checker
+doesn't follow
+
+```py
+pending = Cell()
+
+def wait() -> None:
+    reveal_type(pending)  # revealed: Cell[Unknown]
+    pending.get()
+    1 + ""  # error: [unsupported-operator]
+```
+
+## instance attributes
+
+an instance attribute that one method assigns is fluid across the class: a use in any method takes
+effect where the attribute is assigned
+
+```py
+class Cell[T]:
+    def set(self, t: T) -> None: ...
+    def get(self) -> T:
+        raise NotImplementedError
+
+class Worker:
+    def __init__(self) -> None:
+        self.done = Cell()
+
+    def finish(self, value: int) -> None:
+        self.done.set(value)
+
+    def wait(self) -> None:
+        reveal_type(self.done)  # revealed: Cell[int]
+        self.done.get()
+        1 + ""  # error: [unsupported-operator]
+```
+
+an attribute assigned in more than one place isn't fluid, so it is gradual
+
+```py
+class Restartable:
+    def __init__(self) -> None:
+        self.done = Cell()
+
+    def restart(self) -> None:
+        self.done = Cell()
+
+    def finish(self, value: int) -> None:
+        self.done.set(value)
+
+    def wait(self) -> None:
+        reveal_type(self.done)  # revealed: Cell[Unknown]
+```
+
+## a gradual declared type locks
+
+a declared type with a gradual type argument still says what its observer relies on, so it is
+adopted and locks the specialization
+
+```py
+from typing import Any
+from ty_extensions import Unknown
+
+class Cell[T]:
+    def set(self, t: T) -> None: ...
+    def get(self) -> T:
+        raise NotImplementedError
+
+def take_any(cell: Cell[Any]) -> None: ...
+def take_unknown(cell: Cell[Unknown]) -> None: ...
+def _():
+    a = Cell()
+    take_any(a)
+    reveal_type(a)  # revealed: Cell[Any]
+
+    b = Cell()
+    take_unknown(b)
+    reveal_type(b)  # revealed: Cell[Unknown]
+```
+
 ## disabling fluid specializations
 
 the feature can be turned off with `analysis.disable-fluid-specializations`. each binding then keeps

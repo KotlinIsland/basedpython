@@ -84,6 +84,10 @@ classified:
 - *escapes* — any use the checker can't analyze (aliasing to another name, storing in a
     container, an un-called bound method, ...) — promote the current specialization and lock it
 
+a declared type with a gradual type argument counts as constraining the typevars: a parameter
+typed `Future[Any]` relies on `Future[Any]` as much as one typed `Future[int]` relies on
+`Future[int]`, so `fut = Future()` passed to it becomes `Future[Any]`
+
 contexts that are blind to the class typevars (e.g. `print(a)`, `len(a)`, a parameter typed
 `object`) place no requirements on the specialization and don't lock the binding. neither do
 parametric contexts: a generic function parameter like `list[T]` adapts to whatever the caller
@@ -139,9 +143,51 @@ an invariant element type is promoted at creation time (`a = [1]` is `list[int]`
 through widening events as promoted types — literal precision is currently traded for performance
 there (see the note above); a covariant parameter keeps its literals
 
+### uses in nested scopes
+
+the checker can't tell when a function or lambda is called, so a use inside one takes effect
+where it is defined: every use from that point on sees what it widens, and an escape inside it
+locks the binding there. returning the value from it is such an escape, and so is a use that can't
+tell which of several bindings it sees. its literal types are promoted, as a loop's are
+
+```python
+import threading
+from concurrent.futures import Future
+
+fut = Future()  # Future[Never]
+threading.Thread(target=lambda: fut.set_result(1)).start()
+fut             # Future[int]
+fut.result()    # int — not `Never`, so the code after it is reachable
+```
+
+the nested scope itself sees the binding's public type, as does a method reading an instance
+attribute
+
+### instance attributes
+
+an instance attribute that exactly one method assigns, and that the class body neither binds nor
+declares, is fluid across the class. a use in any method takes effect where the attribute is
+assigned:
+
+```python
+class Worker:
+    def __init__(self) -> None:
+        self.done = Future()   # Future[Never]
+
+    def finish(self, value: int) -> None:
+        self.done.set_result(value)
+
+    def wait(self) -> int:
+        return self.done.result()  # self.done is Future[int]
+```
+
+### the public type
+
 the binding's public type — what nested scopes and post-lock uses see — is the solution at
-the lock (or at the end of the scope), so the flow-sensitive narrowing is always a refinement
-of the public type
+the lock (or once every use is counted), so the flow-sensitive narrowing is always a refinement
+of the public type. an empty creation that nothing widens, like `Future()` or `[]`, is gradual in
+it (`Future[Unknown]`): other modules see the public type too, and the checker doesn't follow what
+they do with it
 
 ## scope
 
@@ -150,9 +196,14 @@ output, and it applies to plain python files as well as `.by` files
 
 known limitations:
 
-- uses in nested scopes (closures, comprehensions) are not tracked; the binding's public type
-    is what such scopes observe
+- uses in other modules are not tracked
+- an instance attribute used through anything but a method's first parameter (`other.done`, or
+    `self.done` inside a lambda) is not tracked
+- a use through a `global` declaration is not tracked
+- a comprehension is treated like a nested function, though it runs where it is written
 - a use whose binding is not unique (e.g. conditionally reassigned names) is not fluid
+- a widening in a loop or a nested scope that feeds on its own result (`a.append([a[0]])`) doesn't
+    settle on a type, and leaves the binding gradual
 - inside a loop, a widening event is conservatively visible to every use in the loop,
     including uses that appear earlier in the source. a loop event may execute any number of
     times with different values, so its literal types are promoted wherever promotion applies at

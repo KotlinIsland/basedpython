@@ -119,7 +119,7 @@ class Foo:
     def method(self):
         self.mylist[0] = 42
 
-reveal_type(Foo().mylist)  # revealed: list[None | Unknown]
+reveal_type(Foo().mylist)  # revealed: list[None | Unknown | int]
 ```
 
 ## List comprehensions

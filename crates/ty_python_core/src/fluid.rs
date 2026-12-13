@@ -12,9 +12,10 @@
 //! (empty) collection literals to non-empty collection literals and
 //! constructor calls
 
-use ruff_text_size::TextRange;
+use ruff_text_size::{TextRange, TextSize};
 
 use crate::ast_ids::ExpressionNodeKey;
+use crate::scope::FileScopeId;
 use crate::statement::Statement;
 
 /// how a use of a fluid candidate binding interacts with its specialization
@@ -67,20 +68,81 @@ pub struct FluidUse<'db> {
     pub statement_range: TextRange,
     /// ranges of enclosing loop statements, outermost first. a use and an
     /// event that share an enclosing loop can execute in either order
-    /// regardless of their source positions
+    /// regardless of their source positions. for a deferred use, the loops
+    /// around the point its nested scope is created at
     pub loops: Box<[TextRange]>,
-    /// the containing statement, for roles that contribute constraints
-    pub statement: Option<Statement<'db>>,
+    /// when the use can execute relative to the other uses
+    pub timing: FluidUseTiming,
+    /// where the constraints learned at the use are read back from, for roles
+    /// that contribute constraints
+    pub region: Option<FluidUseRegion<'db>>,
 }
 
 impl FluidUse<'_> {
+    /// whether `event` belongs to the statement this use is in, in the sense that
+    /// the statement's arguments are evaluated before the statement's event: they
+    /// share the statement, and run in the same scope. a nested scope inside the
+    /// statement runs after the statement's own flow uses, and in no particular
+    /// order with another nested scope
+    pub fn shares_statement_with(&self, event: &FluidUse) -> bool {
+        self.statement_range == event.statement_range
+            && match (self.timing, event.timing) {
+                (FluidUseTiming::Flow, _) => true,
+                (FluidUseTiming::Deferred { .. }, FluidUseTiming::Flow) => false,
+                (
+                    FluidUseTiming::Deferred { scope, .. },
+                    FluidUseTiming::Deferred {
+                        scope: event_scope, ..
+                    },
+                ) => scope == event_scope,
+            }
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.timing, FluidUseTiming::Deferred { .. })
+    }
+
     /// whether `event` can have executed before this use: it appears earlier
-    /// in the source, or shares an enclosing loop with this use
+    /// in the source, or shares an enclosing loop with this use. a deferred use
+    /// can execute after every other use, and a deferred event as soon as its
+    /// nested scope is created
     pub fn may_follow(&self, event: &FluidUse) -> bool {
-        event.range.start() <= self.range.start()
+        if self.is_deferred() {
+            return true;
+        }
+        let event_start = match event.timing {
+            FluidUseTiming::Flow => event.range.start(),
+            FluidUseTiming::Deferred { creation, .. } => creation,
+        };
+        event_start <= self.range.start()
             || self
                 .loops
                 .iter()
                 .any(|loop_range| event.loops.contains(loop_range))
     }
+}
+
+/// when a use of a fluid candidate binding can execute
+#[derive(Clone, Copy, Debug, PartialEq, Eq, salsa::SalsaValue, get_size2::GetSize)]
+pub enum FluidUseTiming {
+    /// in the flow of the binding's own scope, at the use's position
+    Flow,
+    /// in a scope nested in the binding's scope (a function, a lambda, a
+    /// comprehension or a class body): at any time after the outermost such
+    /// scope is created, any number of times. `creation` is where that scope's
+    /// code can start running, and `scope` is the scope the use is in
+    Deferred {
+        creation: TextSize,
+        scope: FileScopeId,
+    },
+}
+
+/// the inference a use of a fluid candidate binding is read back from
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue, get_size2::GetSize)]
+pub enum FluidUseRegion<'db> {
+    /// the standalone inference of the use's statement
+    Statement(Statement<'db>),
+    /// the inference of the lambda or comprehension scope the use is in, whose
+    /// statement belongs to an enclosing scope
+    Scope(FileScopeId),
 }

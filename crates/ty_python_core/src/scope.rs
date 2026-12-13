@@ -3,6 +3,7 @@ use std::ops::Range;
 use ruff_db::{PythonFile, files::File, parsed::ParsedModuleRef};
 use ruff_index::newtype_index;
 use ruff_python_ast::{self as ast, NodeIndex};
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::{
     Db, Program, ProgramFile, SemanticIndex, ast_node_ref::AstNodeRef, definition::Definition,
@@ -337,6 +338,45 @@ impl NodeWithScopeRef<'_> {
             }
             NodeWithScopeRef::GeneratorExpression(generator) => {
                 NodeWithScopeKind::GeneratorExpression(AstNodeRef::new(module, generator))
+            }
+        }
+    }
+
+    /// where the code of the scope can start running: the first statement of a body, the body
+    /// of a lambda, or the end of a comprehension's first iterable. what comes before it
+    /// (decorators, defaults, bases, that iterable) is evaluated by the enclosing scope. the
+    /// module scope starts at the beginning of the file
+    pub(crate) fn body_start(self) -> TextSize {
+        let suite_start =
+            |body: &[ast::Stmt], fallback: TextSize| body.first().map_or(fallback, Ranged::start);
+        let first_iterable_end = |generators: &[ast::Comprehension]| {
+            generators
+                .first()
+                .map_or(TextSize::default(), |generator| generator.iter.end())
+        };
+        match self {
+            NodeWithScopeRef::Module => TextSize::default(),
+            NodeWithScopeRef::Class(class) | NodeWithScopeRef::ClassTypeParameters(class) => {
+                suite_start(&class.body, class.end())
+            }
+            NodeWithScopeRef::Function(function)
+            | NodeWithScopeRef::FunctionTypeParameters(function) => {
+                suite_start(&function.body, function.end())
+            }
+            NodeWithScopeRef::Lambda(lambda) => lambda.body.start(),
+            NodeWithScopeRef::TypeAlias(type_alias)
+            | NodeWithScopeRef::TypeAliasTypeParameters(type_alias) => type_alias.value.start(),
+            NodeWithScopeRef::ListComprehension(comprehension) => {
+                first_iterable_end(&comprehension.generators)
+            }
+            NodeWithScopeRef::SetComprehension(comprehension) => {
+                first_iterable_end(&comprehension.generators)
+            }
+            NodeWithScopeRef::DictComprehension(comprehension) => {
+                first_iterable_end(&comprehension.generators)
+            }
+            NodeWithScopeRef::GeneratorExpression(generator) => {
+                first_iterable_end(&generator.generators)
             }
         }
     }

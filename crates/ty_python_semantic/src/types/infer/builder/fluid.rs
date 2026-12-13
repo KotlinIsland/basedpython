@@ -39,24 +39,26 @@ use ruff_python_ast as ast;
 use ruff_python_ast::helpers::TypeModifier;
 use rustc_hash::FxHashSet;
 
-use ty_python_core::Statement;
 use ty_python_core::ast_ids::ExpressionNodeKey;
 use ty_python_core::definition::{Definition, DefinitionNodeKey};
-use ty_python_core::fluid::FluidUseRole;
+use ty_python_core::fluid::{FluidUseRegion, FluidUseRole};
 use ty_python_core::scope::ScopeKind;
 
 use super::TypeInferenceBuilder;
-use crate::Db;
 use crate::types::ProgramEnvironment;
 use crate::types::any_over_type;
 use crate::types::binding_type;
-use crate::types::constraints::ConstraintSetBuilder;
+use crate::types::constraints::{CandidateTypeVarSolution, ConstraintSetBuilder};
 use crate::types::generics::{GenericContext, SpecializationBuilder};
-use crate::types::infer::{InferenceRegion, infer_expression_types_in, infer_statement_types};
+use crate::types::infer::{
+    InferenceRegion, ScopeInference, StatementInference, infer_expression_types_in,
+    infer_scope_types, infer_statement_types,
+};
 use crate::types::member::inherited_class_body_declaration;
 use crate::types::{
     ClassLiteral, KnownFunction, RestrictedType, Specialization, Type, TypeContext, TypeVarVariance,
 };
+use crate::{Db, FxIndexSet};
 
 /// the constraining and locking events of a fluid candidate binding that can
 /// have executed before a given program point
@@ -228,6 +230,38 @@ struct FluidView<'db> {
     snapshot: Option<usize>,
 }
 
+/// the inference a use of a fluid candidate is read back from, see [`FluidUseRegion`]
+enum FluidRegionInference<'db> {
+    Statement(StatementInference<'db>),
+    Scope(&'db ScopeInference<'db>),
+}
+
+impl<'db> FluidRegionInference<'db> {
+    fn expression_type(&self, expression: ExpressionNodeKey) -> Type<'db> {
+        match self {
+            Self::Statement(inference) => inference.expression_type(expression),
+            Self::Scope(inference) => inference.expression_type(expression),
+        }
+    }
+
+    fn collection_use_constraints(
+        &self,
+        candidate_def: Definition<'db>,
+    ) -> Option<&FxIndexSet<Type<'db>>> {
+        match self {
+            Self::Statement(inference) => inference.collection_use_constraints(candidate_def),
+            Self::Scope(inference) => inference.collection_use_constraints(candidate_def),
+        }
+    }
+
+    fn fluid_adoption(&self, use_expression: ExpressionNodeKey) -> Option<Type<'db>> {
+        match self {
+            Self::Statement(inference) => inference.fluid_adoption(use_expression),
+            Self::Scope(inference) => inference.fluid_adoption(use_expression),
+        }
+    }
+}
+
 /// incrementally folds resolved constraint instances into one specialization,
 /// snapshotting the cumulative solution after each event
 struct FluidFold<'db, 'c> {
@@ -330,6 +364,21 @@ fn build_fluid_solution<'db>(
 }
 
 impl<'db> TypeInferenceBuilder<'db, '_> {
+    /// the inference the constraints learned at a use of a fluid candidate are read from
+    fn fluid_region_inference(&self, region: FluidUseRegion<'db>) -> FluidRegionInference<'db> {
+        let db = self.db();
+        match region {
+            FluidUseRegion::Statement(statement) => {
+                FluidRegionInference::Statement(infer_statement_types(db, statement))
+            }
+            FluidUseRegion::Scope(scope) => FluidRegionInference::Scope(infer_scope_types(
+                db,
+                scope.to_scope_id(db, self.program_file()),
+                TypeContext::default(),
+            )),
+        }
+    }
+
     /// if the current region is the inference of a fluid candidate's assigned value —
     /// either the standalone inference of a collection literal, or the definition
     /// inference of a constructor-call assignment — returns the candidate definition
@@ -646,6 +695,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         }
 
                         let adopted = parameter_ty.apply_specialization(db, specialization);
+                        // unlike a declared context, the observer's view is solved, so a type
+                        // argument the call left gradual is one it could not solve, and the
+                        // observer relies on nothing there
+                        if let Some((class_literal, _)) =
+                            self.fluid_class_specialization(self.expression_type(argument_value))
+                            && let Some(generic_context) = class_literal.generic_context(db)
+                            && !self.fluid_constraint_binds_typevars(
+                                Type::instance(db, env, class_literal.identity_specialization(db)),
+                                generic_context,
+                                adopted,
+                            )
+                        {
+                            continue;
+                        }
                         self.fluid_adoptions
                             .insert(ExpressionNodeKey::from(argument_value), adopted);
                     }
@@ -683,7 +746,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let mut locked = false;
         let mut promote_on_lock = false;
         // Constraints are tracked per statement; only read each statement once.
-        let mut seen_statements: FxHashSet<Statement<'db>> = FxHashSet::default();
+        let mut seen_statements: FxHashSet<FluidUseRegion<'db>> = FxHashSet::default();
 
         for use_ in uses {
             if let Some(upto) = upto
@@ -704,7 +767,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         upto.role,
                         FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
                     ))
-                && use_.statement_range == upto.statement_range
+                && upto.shares_statement_with(use_)
                 && use_.role.contributes_constraints()
             {
                 continue;
@@ -722,15 +785,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 FluidUseRole::MethodReceiver
                 | FluidUseRole::SubscriptStore
                 | FluidUseRole::TypeContextual => {
-                    let Some(statement) = use_.statement else {
-                        // Constraint-bearing roles always carry a statement; be
+                    let Some(region) = use_.region else {
+                        // Constraint-bearing roles always carry a region; be
                         // conservative if one is somehow missing.
                         locked = true;
                         promote_on_lock = true;
                         break;
                     };
 
-                    let statement_use_types = infer_statement_types(db, statement);
+                    let statement_use_types = self.fluid_region_inference(region);
 
                     if let Some(divergent) = statement_use_types
                         .expression_type(use_.use_expression)
@@ -753,7 +816,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         if let Some(adoption) =
                             statement_use_types.fluid_adoption(use_.use_expression)
                             && !adoption.has_unspecialized_type_var(db, env)
-                            && self.fluid_constraint_binds_typevars(
+                            && self.fluid_context_binds_typevars(
                                 identity_instance,
                                 generic_context,
                                 adoption,
@@ -779,7 +842,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // all-dynamic constraint, which must not promote the creation-time
                     // literals. Constraints are tracked per statement; only record
                     // each statement's constraints once.
-                    if seen_statements.insert(statement) {
+                    if seen_statements.insert(region) {
                         constraints.extend(use_constraints.iter().filter_map(|constraint| {
                             self.resolve_fluid_widening_constraint(
                                 identity_instance,
@@ -836,7 +899,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
 
         // Constraints are tracked per statement; only read each statement once.
-        let mut seen_statements: FxHashSet<Statement<'db>> = FxHashSet::default();
+        let mut seen_statements: FxHashSet<FluidUseRegion<'db>> = FxHashSet::default();
 
         for use_ in uses {
             match use_.role {
@@ -856,8 +919,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 FluidUseRole::MethodReceiver
                 | FluidUseRole::SubscriptStore
                 | FluidUseRole::TypeContextual => {
-                    let Some(statement) = use_.statement else {
-                        // Constraint-bearing roles always carry a statement; be
+                    let Some(region) = use_.region else {
+                        // Constraint-bearing roles always carry a region; be
                         // conservative if one is somehow missing.
                         fold.record(
                             db,
@@ -869,7 +932,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         break;
                     };
 
-                    let statement_use_types = infer_statement_types(db, statement);
+                    let statement_use_types = self.fluid_region_inference(region);
 
                     if let Some(divergent) = statement_use_types
                         .expression_type(use_.use_expression)
@@ -899,7 +962,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         if let Some(adoption) =
                             statement_use_types.fluid_adoption(use_.use_expression)
                             && !adoption.has_unspecialized_type_var(db, env)
-                            && self.fluid_constraint_binds_typevars(
+                            && self.fluid_context_binds_typevars(
                                 identity_instance,
                                 generic_context,
                                 adoption,
@@ -929,7 +992,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // class typevars: a read-only method call (`a.pop()`) records an
                     // all-dynamic constraint, which must not promote the creation-time
                     // literals.
-                    if seen_statements.insert(statement) {
+                    if seen_statements.insert(region) {
                         for constraint in use_constraints {
                             let Some(resolved) = self.resolve_fluid_widening_constraint(
                                 identity_instance,
@@ -1014,7 +1077,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         upto.role,
                         FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
                     ))
-                    && use_.statement_range == upto.statement_range
+                    && upto.shares_statement_with(use_)
                     && use_.role.contributes_constraints()
             });
 
@@ -1094,6 +1157,43 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .types(db)
             .iter()
             .any(|ty| !ty.is_dynamic() && !ty.is_never())
+    }
+
+    /// whether a declared type context the candidate's value is handed to constrains the class
+    /// typevars: solving the identity specialization against it gives one of them a bound
+    ///
+    /// unlike [`Self::fluid_constraint_binds_typevars`], a gradual type argument counts. the
+    /// context declares it: `def g(f: Future[Any])` is an observer that relies on `Future[Any]`
+    /// as much as `def g(f: Future[int])` relies on `Future[int]`. a context blind to the class
+    /// typevars (`object`, `Sized`) still gives them no bound
+    fn fluid_context_binds_typevars(
+        &self,
+        identity_instance: Type<'db>,
+        generic_context: GenericContext<'db>,
+        context: Type<'db>,
+    ) -> bool {
+        let env = self.program_environment();
+        let db = self.db();
+        let constraints = ConstraintSetBuilder::new();
+        let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
+
+        if builder.infer(identity_instance, context).is_err() {
+            // an incompatible context still hands the value to another observer
+            return true;
+        }
+
+        let mut gradual_lower_bound = false;
+        let specialization = builder.build_merged_with(|_, bounds| {
+            gradual_lower_bound |= bounds
+                .and_then(CandidateTypeVarSolution::inference_lower)
+                .is_some_and(|lower| lower.is_dynamic());
+            None
+        });
+        gradual_lower_bound
+            || specialization
+                .types(db)
+                .iter()
+                .any(|ty| !ty.is_dynamic() && !ty.is_never())
     }
 
     /// the constraint a widening use folds into the candidate's specialization, or `None` when
@@ -1289,6 +1389,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         ) {
             return Some(creation);
         }
+        // the creation's own type arguments say what it binds. a `Never` argument is the fill for
+        // a type parameter nothing solved, not evidence, and for a constrained type variable it
+        // is no solution at all: re-solving from it settles on the first constraint
+        if let Some((_, specialization)) = self.fluid_class_specialization(creation) {
+            return specialization
+                .types(self.db())
+                .iter()
+                .any(|ty| !ty.is_dynamic() && !ty.is_never())
+                .then_some(creation);
+        }
         self.fluid_constraint_binds_typevars(identity_instance, generic_context, creation)
             .then_some(creation)
     }
@@ -1409,6 +1519,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         use_expr: ast::ExprRef<'_>,
         constraints: &[Type<'db>],
     ) -> FluidWidening<'db> {
+        // a use that observes the public type widens it by whatever it adds, and is checked
+        // against it
+        if self.fluid_use_observes_public_type(candidate_def, use_expr.into()) {
+            return FluidWidening::Untracked;
+        }
         let Some(view) = self.fluid_use_view(candidate_def, use_expr, true) else {
             return FluidWidening::Untracked;
         };
@@ -1435,6 +1550,42 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
+    /// whether a use of a fluid candidate is a deferred one: a use in a nested scope, or of an
+    /// instance attribute in another method
+    pub(super) fn is_deferred_fluid_use(
+        &self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+    ) -> bool {
+        self.index
+            .fluid_uses(candidate_def)
+            .iter()
+            .any(|use_| use_.use_expression == use_key && use_.is_deferred())
+    }
+
+    /// whether a use of a fluid candidate observes the binding's public type, as a deferred use
+    /// does: it runs at no particular point of the binding's flow
+    ///
+    /// a deferred use whose statement also widens the binding (`a.append(a)` in a nested
+    /// function) observes the view before that statement instead, as a use in the binding's own
+    /// flow does, which keeps the widening from feeding on itself
+    fn fluid_use_observes_public_type(
+        &self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+    ) -> bool {
+        let uses = self.index.fluid_uses(candidate_def);
+        let Some(use_) = uses.iter().find(|use_| use_.use_expression == use_key) else {
+            return false;
+        };
+        use_.is_deferred()
+            && !uses.iter().any(|event| {
+                event.use_expression != use_key
+                    && event.role.contributes_constraints()
+                    && use_.shares_statement_with(event)
+            })
+    }
+
     /// the flow-sensitive type of a use of a fluid candidate binding: the
     /// solution of the creation-time constraints plus the constraining events
     /// that can have executed before this use (including events from the use's
@@ -1450,6 +1601,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let env = self.program_environment();
         let db = self.db();
 
+        if self.fluid_use_observes_public_type(candidate_def, use_expr.into()) {
+            return fallback;
+        }
         let Some(view) = self.fluid_use_view(candidate_def, use_expr, false) else {
             return fallback;
         };
@@ -1496,7 +1650,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // the adopted view is the value the declared view shares, so a value that does not
             // fit the context even then shares nothing: the use is rejected, and the binding keeps
             // the view it had
-            if self.fluid_constraint_binds_typevars(
+            if self.fluid_context_binds_typevars(
                 view.identity_instance,
                 view.generic_context,
                 annotation,

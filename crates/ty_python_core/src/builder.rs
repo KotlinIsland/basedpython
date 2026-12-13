@@ -27,7 +27,7 @@ use ruff_python_parser::semantic_errors::{
     LazyImportContext, SemanticSyntaxChecker, SemanticSyntaxContext, SemanticSyntaxError,
     SemanticSyntaxErrorKind, YieldOutsideFunctionKind,
 };
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use smallvec::SmallVec;
 use ty_module_resolver::{
     ImportingFile, ModuleName, ResolverEnvironment, resolve_module_for_import_from,
@@ -51,7 +51,7 @@ use crate::definition::{
 };
 use crate::evaluation_order;
 use crate::expression::{Expression, ExpressionContext, ExpressionKind};
-use crate::fluid::{FluidUse, FluidUseRole};
+use crate::fluid::{FluidUse, FluidUseRegion, FluidUseRole, FluidUseTiming};
 use crate::frozen::{FrozenMap, FrozenSet};
 use crate::member::MemberExprBuilder;
 use crate::node_key::NodeKey;
@@ -176,7 +176,16 @@ struct ScopeInfo<'ast> {
     /// populate `nested_global_or_nonlocal_declarations` when we reach end of scope.
     this_scope_global_or_nonlocal_declarations: FxHashMap<Name, TextRange>,
     /// Free symbol uses from nested scopes that may resolve to this scope.
-    pending_captures: PendingCaptures,
+    pending_captures: PendingCaptures<'ast>,
+    /// loads of names this scope binds nothing for (yet), which may refer to a fluid
+    /// specialization candidate of an enclosing scope. they are passed on with this scope's free
+    /// names when it is popped, see [`PendingFluidUse`]
+    fluid_free_uses: FxHashMap<Name, Vec<PendingFluidUse<'ast>>>,
+    /// where the code of this scope can start running, and the loops around that point: what a
+    /// use in it of a fluid candidate bound in an enclosing scope is ordered by. see
+    /// [`crate::fluid::FluidUseTiming::Deferred`]
+    fluid_creation: TextSize,
+    fluid_creation_loops: Box<[TextRange]>,
 }
 
 type NestedGlobalOrNonlocalDeclarations = FxHashMap<Name, SmallVec<[NestedDeclaration; 1]>>;
@@ -195,32 +204,89 @@ type NestedGlobalOrNonlocalDeclarations = FxHashMap<Name, SmallVec<[NestedDeclar
 ///
 /// Each pending capture remembers the bindings visible when the nested scope was created and, for
 /// lazy scopes, any bindings added afterward.
-type PendingCaptures = FxHashMap<Name, SmallVec<[PendingCapture; 1]>>;
+type PendingCaptures<'ast> = FxHashMap<Name, SmallVec<[PendingCapture<'ast>; 1]>>;
 type RecoveredScopePlaces = FxHashMap<Name, Vec<(Name, Box<[Name]>)>>;
 
 #[derive(Debug)]
-struct PendingCapture {
+struct PendingCapture<'ast> {
     nested_scope: FileScopeId,
     laziness: ScopeLaziness,
     binding_definition_ids: SmallVec<[ScopedDefinitionId; 2]>,
+    /// the loads of the name in the nested scopes, should it resolve to a fluid specialization
+    /// candidate
+    fluid_uses: Vec<PendingFluidUse<'ast>>,
 }
 
 #[derive(Debug)]
-struct UnresolvedCapture {
+struct UnresolvedCapture<'ast> {
     /// The scope containing the free symbol use. Retaining this lets final resolution apply class
     /// scope visibility rules correctly as the capture is propagated outward.
     nested_scope: FileScopeId,
     name: Name,
     laziness: ScopeLaziness,
+    fluid_uses: Vec<PendingFluidUse<'ast>>,
 }
 
-impl UnresolvedCapture {
-    fn through_scope(mut self, scope_laziness: ScopeLaziness) -> Self {
+impl UnresolvedCapture<'_> {
+    /// the capture as the scope enclosing `scope` sees it: a nested scope runs no earlier than
+    /// the scope it is nested in, so its uses are ordered by where `scope` starts running
+    fn through_scope(
+        mut self,
+        scope_laziness: ScopeLaziness,
+        creation: TextSize,
+        creation_loops: &[TextRange],
+    ) -> Self {
         if scope_laziness.is_lazy() {
             self.laziness = ScopeLaziness::Lazy;
         }
+        for fluid_use in &mut self.fluid_uses {
+            fluid_use.creation = creation;
+            fluid_use.creation_loops = creation_loops.into();
+        }
         self
     }
+}
+
+/// what the methods of a class do with an instance attribute they assign through their first
+/// parameter (`self.done = Future()`), collected until the class is complete
+///
+/// an attribute the methods assign once, with a fluid specialization candidate, is fluid across
+/// the class: each method runs at some time after the assignment, any number of times, so a load
+/// of the attribute in any of them is a [`FluidUseTiming::Deferred`] use of the assignment
+#[derive(Default)]
+struct InstanceAttributeFluidUses<'ast, 'db> {
+    /// every definition of the attribute in the methods
+    definitions: SmallVec<[InstanceAttributeDefinition<'db>; 1]>,
+    /// the loads of the attribute in the methods that bind nothing in their own scope
+    uses: Vec<PendingFluidUse<'ast>>,
+}
+
+/// a definition of an instance attribute in a method, see [`InstanceAttributeFluidUses`]
+struct InstanceAttributeDefinition<'db> {
+    definition: Definition<'db>,
+    /// where the attribute is bound by the definition
+    bound_at: TextSize,
+    /// the loops around that point
+    loops: Box<[TextRange]>,
+}
+
+/// a load of a name in a nested scope, which may refer to a fluid specialization candidate the
+/// name is bound to in an enclosing scope. whether it does is known once that scope is complete:
+/// the use is carried outward with the free names of each scope it is nested in until then
+#[derive(Debug, Clone)]
+struct PendingFluidUse<'ast> {
+    use_expression: ExpressionNodeKey,
+    range: TextRange,
+    /// the scope the use is in
+    use_scope: FileScopeId,
+    /// the innermost statement containing the use, and the scope the statement is in. for a use
+    /// in a lambda or a comprehension, that is a statement of an enclosing scope
+    statement: &'ast ast::Stmt,
+    statement_scope: FileScopeId,
+    /// where the outermost nested scope the use has been carried out of starts running, and the
+    /// loops around that point
+    creation: TextSize,
+    creation_loops: Box<[TextRange]>,
 }
 
 #[derive(Copy, Clone, Debug, get_size2::GetSize)]
@@ -353,6 +419,10 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     fluid_candidates_by_use: FxHashMap<ExpressionNodeKey, (Definition<'db>, usize)>,
     // A map from a fluid specialization candidate definition to its classified uses.
     fluid_uses_by_candidate: FxHashMap<Definition<'db>, Vec<FluidUse<'db>>>,
+    // basedpython: for each class whose methods are being visited, what they do with each
+    // instance attribute they assign through their first parameter
+    instance_attribute_fluid_uses:
+        FxHashMap<FileScopeId, FxHashMap<Name, InstanceAttributeFluidUses<'ast, 'db>>>,
     /// Ranges of the loop statements enclosing the current traversal position, outermost first.
     loop_ranges: Vec<TextRange>,
     /// Hashset of all [`FileScopeId`]s that correspond to [generator functions].
@@ -490,6 +560,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             enclosing_lambda_statements: FxHashMap::default(),
             fluid_candidates_by_use: FxHashMap::default(),
             fluid_uses_by_candidate: FxHashMap::default(),
+            instance_attribute_fluid_uses: FxHashMap::default(),
             loop_ranges: Vec::new(),
 
             seen_submodule_imports: FxHashSet::default(),
@@ -711,6 +782,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             nested_global_or_nonlocal_declarations: FxHashMap::default(),
             this_scope_global_or_nonlocal_declarations: FxHashMap::default(),
             pending_captures: FxHashMap::default(),
+            fluid_free_uses: FxHashMap::default(),
+            fluid_creation: node.body_start(),
+            fluid_creation_loops: self.loop_ranges.as_slice().into(),
         });
     }
 
@@ -782,7 +856,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             })
     }
 
-    fn register_pending_capture(&mut self, capture: UnresolvedCapture) {
+    fn register_pending_capture(&mut self, capture: UnresolvedCapture<'ast>) {
         let current_scope = self.current_scope();
         let binding_definition_ids = self.place_tables[current_scope]
             .symbol_id(&capture.name)
@@ -802,6 +876,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 nested_scope: capture.nested_scope,
                 laziness: capture.laziness,
                 binding_definition_ids,
+                fluid_uses: capture.fluid_uses,
             });
     }
 
@@ -835,19 +910,28 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         &mut self,
         popped_scope_id: FileScopeId,
         popped_scope_laziness: ScopeLaziness,
-        pending_captures: PendingCaptures,
-    ) -> Vec<UnresolvedCapture> {
+        pending_captures: PendingCaptures<'ast>,
+        mut fluid_free_uses: FxHashMap<Name, Vec<PendingFluidUse<'ast>>>,
+        fluid_creation: TextSize,
+        fluid_creation_loops: &[TextRange],
+    ) -> Vec<UnresolvedCapture<'ast>> {
         let mut unresolved = Vec::new();
 
         #[expect(
             clippy::iter_over_hash_type,
-            reason = "capture resolution and usage marking are order-independent"
+            reason = "capture resolution and usage marking are order-independent, and the fluid \
+                      uses a capture resolves are put in source order when the index is built"
         )]
         for (name, captures) in pending_captures {
             for capture in captures {
                 if self.resolve_nested_reference_scope(capture.nested_scope, &name)
                     == Some(popped_scope_id)
                 {
+                    self.resolve_nested_fluid_uses(
+                        popped_scope_id,
+                        &capture.binding_definition_ids,
+                        capture.fluid_uses,
+                    );
                     self.use_def_maps[popped_scope_id]
                         .mark_binding_definitions_used(capture.binding_definition_ids);
                 } else {
@@ -856,8 +940,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             nested_scope: capture.nested_scope,
                             name: name.clone(),
                             laziness: capture.laziness,
+                            fluid_uses: capture.fluid_uses,
                         }
-                        .through_scope(popped_scope_laziness),
+                        .through_scope(
+                            popped_scope_laziness,
+                            fluid_creation,
+                            fluid_creation_loops,
+                        ),
                     );
                 }
             }
@@ -865,15 +954,120 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         for symbol in self.place_tables[popped_scope_id].symbols() {
             if symbol.is_used() && !symbol.is_local() && !symbol.is_global() {
-                unresolved.push(UnresolvedCapture {
-                    nested_scope: popped_scope_id,
-                    name: symbol.name().clone(),
-                    laziness: popped_scope_laziness,
-                });
+                unresolved.push(
+                    UnresolvedCapture {
+                        nested_scope: popped_scope_id,
+                        name: symbol.name().clone(),
+                        laziness: popped_scope_laziness,
+                        fluid_uses: fluid_free_uses.remove(symbol.name()).unwrap_or_default(),
+                    }
+                    .through_scope(
+                        popped_scope_laziness,
+                        fluid_creation,
+                        fluid_creation_loops,
+                    ),
+                );
             }
         }
 
         unresolved
+    }
+
+    /// record the uses of a name in nested scopes as uses of the fluid specialization candidate
+    /// the name refers to in `owner_scope`, if those scopes see exactly one binding of the name
+    /// there and it is a candidate (see [`Self::fluid_candidate_binding`] for a use in the
+    /// candidate's own scope)
+    ///
+    /// a nested scope's code runs at some point after the scope is created, any number of times,
+    /// so each use is [`FluidUseTiming::Deferred`]
+    fn resolve_nested_fluid_uses(
+        &mut self,
+        owner_scope: FileScopeId,
+        binding_definition_ids: &[ScopedDefinitionId],
+        fluid_uses: Vec<PendingFluidUse<'ast>>,
+    ) {
+        if fluid_uses.is_empty() {
+            return;
+        }
+        let candidate_defs: SmallVec<[Definition<'db>; 2]> = binding_definition_ids
+            .iter()
+            .filter_map(|&id| self.use_def_maps[owner_scope].definition(id).definition())
+            .unique()
+            .collect();
+        if let [candidate_def] = candidate_defs.as_slice() {
+            self.record_deferred_fluid_uses(*candidate_def, fluid_uses, false);
+        } else {
+            // the uses can't tell which of the bindings they observe, so each is an escape of
+            // every one of them
+            for candidate_def in candidate_defs {
+                self.record_deferred_fluid_uses(candidate_def, fluid_uses.clone(), true);
+            }
+        }
+    }
+
+    /// record `fluid_uses`, loads in scopes or methods other than the one `candidate_def` is in,
+    /// as [`FluidUseTiming::Deferred`] uses of it, if it is a fluid specialization candidate
+    fn record_deferred_fluid_uses(
+        &mut self,
+        candidate_def: Definition<'db>,
+        fluid_uses: Vec<PendingFluidUse<'ast>>,
+        escaping: bool,
+    ) {
+        if !candidate_def
+            .kind(self.db)
+            .as_unannotated_assignment()
+            .is_some_and(|assignment| {
+                is_fluid_specialization_candidate(assignment.value(self.module))
+            })
+        {
+            return;
+        }
+
+        for pending in fluid_uses {
+            let (mut role, discarded_call_result) =
+                classify_fluid_use(pending.statement, pending.use_expression);
+            // a nested function that returns the value hands its caller an alias of a binding
+            // that lives on
+            if escaping
+                || (pending.use_scope == pending.statement_scope
+                    && matches!(pending.statement, ast::Stmt::Return(_)))
+            {
+                role = FluidUseRole::Escape;
+            }
+            // a use in a lambda or a comprehension is inferred by that scope, which is where its
+            // constraints are read back from; any other use is inferred by its statement
+            let region =
+                if pending.use_scope == pending.statement_scope {
+                    if role.contributes_constraints() && !is_simple_statement(pending.statement) {
+                        role = FluidUseRole::Escape;
+                    }
+                    role.contributes_constraints().then(|| {
+                        FluidUseRegion::Statement(self.add_standalone_statement_in(
+                            pending.statement,
+                            pending.statement_scope,
+                        ))
+                    })
+                } else {
+                    role.contributes_constraints()
+                        .then_some(FluidUseRegion::Scope(pending.use_scope))
+                };
+            self.record_fluid_use(
+                candidate_def,
+                FluidUse {
+                    use_expression: pending.use_expression,
+                    range: pending.range,
+                    role,
+                    discarded_call_result,
+                    statement_range: pending.statement.range(),
+                    loops: pending.creation_loops,
+                    timing: FluidUseTiming::Deferred {
+                        creation: pending.creation,
+                        scope: pending.use_scope,
+                    },
+                    region,
+                },
+            );
+        }
     }
 
     // Records snapshots of the place states visible from the current lazy scope.
@@ -1062,6 +1256,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             nested_global_or_nonlocal_declarations,
             this_scope_global_or_nonlocal_declarations,
             pending_captures,
+            fluid_free_uses,
+            fluid_creation,
+            fluid_creation_loops,
             ..
         } = self
             .scope_stack
@@ -1080,14 +1277,24 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let popped_scope_laziness = popped_scope.kind().laziness();
 
+        if popped_scope_kind == ScopeKind::Class {
+            self.resolve_instance_attribute_fluid_uses(popped_scope_id);
+        }
+
         if popped_scope_laziness.is_eager() {
             self.record_eager_snapshots(popped_scope_id);
         } else {
             self.record_lazy_snapshots(popped_scope_id);
         }
 
-        let unresolved_captures =
-            self.finish_pending_captures(popped_scope_id, popped_scope_laziness, pending_captures);
+        let unresolved_captures = self.finish_pending_captures(
+            popped_scope_id,
+            popped_scope_laziness,
+            pending_captures,
+            fluid_free_uses,
+            fluid_creation,
+            &fluid_creation_loops,
+        );
         if !self.scope_stack.is_empty() {
             for capture in unresolved_captures {
                 self.register_pending_capture(capture);
@@ -2186,6 +2393,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         definition: Definition<'db>,
         previous_definitions: Option<PreviousDefinitions>,
     ) {
+        self.record_instance_attribute_definition(place, definition);
         let kind = definition.kind(self.db);
         let category = kind.category(self.source_type.is_stub(), self.module);
         match category {
@@ -4415,9 +4623,24 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         expression_kind: ExpressionKind,
         assigned_to: Option<&ast::StmtAssign>,
     ) -> Expression<'db> {
+        self.add_standalone_expression_in(
+            expression_node,
+            expression_kind,
+            assigned_to,
+            self.current_scope(),
+        )
+    }
+
+    fn add_standalone_expression_in(
+        &mut self,
+        expression_node: &ast::Expr,
+        expression_kind: ExpressionKind,
+        assigned_to: Option<&ast::StmtAssign>,
+        scope: FileScopeId,
+    ) -> Expression<'db> {
         let expression = Expression::new(
             self.db,
-            self.current_scope_id(),
+            self.scope_ids_by_scope[scope],
             AstNodeRef::new(self.module, expression_node),
             assigned_to.map(|assigned_to| AstNodeRef::new(self.module, assigned_to)),
             expression_kind,
@@ -4499,6 +4722,27 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     }
 
     fn add_standalone_statement(&mut self, statement_node: &ast::Stmt) -> Statement<'db> {
+        self.add_standalone_statement_impl(statement_node, self.current_scope())
+    }
+
+    /// the standalone statement for `statement_node`, a statement of `scope` that has already
+    /// been visited, made one now if it is not one yet
+    fn add_standalone_statement_in(
+        &mut self,
+        statement_node: &ast::Stmt,
+        scope: FileScopeId,
+    ) -> Statement<'db> {
+        if let Some(statement) = self.statements_by_node.get(&statement_node.into()) {
+            return *statement;
+        }
+        self.add_standalone_statement_impl(statement_node, scope)
+    }
+
+    fn add_standalone_statement_impl(
+        &mut self,
+        statement_node: &ast::Stmt,
+        scope: FileScopeId,
+    ) -> Statement<'db> {
         // Avoid allocating a salsa ingredient if the statement represents an existing
         // definition or standalone expression.
         let statement = match statement_node {
@@ -4509,7 +4753,17 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 Some(Statement::Definition(self.expect_single_definition(class)))
             }
             ast::Stmt::Expr(ast::StmtExpr { value, .. }) => {
-                Some(Statement::Expression(self.add_standalone_expression(value)))
+                // a statement call is already standalone, for its non-terminal-call predicate
+                let expression = match self.expressions_by_node.get(&(&**value).into()) {
+                    Some(expression) => *expression,
+                    None => self.add_standalone_expression_in(
+                        value,
+                        ExpressionKind::Normal,
+                        None,
+                        scope,
+                    ),
+                };
+                Some(Statement::Expression(expression))
             }
             ast::Stmt::Assign(assign) => {
                 if let [ast::Expr::Name(name)] = &assign.targets[..] {
@@ -4536,7 +4790,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             Statement::Other(StatementInner::new(
                 self.db,
                 self.file,
-                self.current_scope(),
+                scope,
                 AstNodeRef::new(self.module, statement_node),
             ))
         };
@@ -5165,10 +5419,18 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         semantic_syntax_errors.shrink_to_fit();
         // Node indices follow source order, while semantic visitation may not.
         self.annotations.sort_unstable();
+        let mut fluid_candidates_by_use = self.fluid_candidates_by_use;
         let fluid_uses_by_candidate = FrozenMap::from_entries(
             self.fluid_uses_by_candidate
                 .into_iter()
-                .map(|(definition, uses)| (definition, uses.into_boxed_slice()))
+                .map(|(definition, uses)| {
+                    let uses = order_deferred_fluid_uses(uses);
+                    for (position, fluid_use) in uses.iter().enumerate() {
+                        fluid_candidates_by_use
+                            .insert(fluid_use.use_expression, (definition, position));
+                    }
+                    (definition, uses.into_boxed_slice())
+                })
                 .collect(),
         );
 
@@ -5220,7 +5482,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             scopes_by_node: self.scopes_by_node,
             use_def_maps: self.use_def_maps.finish(),
             enclosing_lambda_statements: FrozenMap::from(self.enclosing_lambda_statements),
-            fluid_candidates_by_use: FrozenMap::from(self.fluid_candidates_by_use),
+            fluid_candidates_by_use: FrozenMap::from(fluid_candidates_by_use),
             fluid_uses_by_candidate,
             imported_modules: FrozenSet::from(self.imported_modules),
             has_future_annotations: self.has_future_annotations,
@@ -5367,6 +5629,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                                     loops,
                                 ));
                             }
+                        } else {
+                            self.record_pending_fluid_use(place_id, use_id, expr);
                         }
                     }
 
@@ -7613,6 +7877,173 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
+    /// keep a load the current scope binds nothing for so far, which may be a use of a fluid
+    /// specialization candidate bound elsewhere, until that is known: a name an enclosing scope
+    /// may bind (see [`PendingFluidUse`]), or an instance attribute another method may assign
+    /// (see [`InstanceAttributeFluidUses`])
+    fn record_pending_fluid_use(
+        &mut self,
+        place_id: ScopedPlaceId,
+        use_id: ScopedUseId,
+        expr: &ast::Expr,
+    ) {
+        let current_scope = self.current_scope();
+        let use_def = self.current_use_def_map();
+        if use_def
+            .bindings_at_use(use_id)
+            .any(|binding| use_def.definition(binding.binding()).definition().is_some())
+        {
+            return;
+        }
+        let Some(&(statement, statement_scope)) = self
+            .current_statements
+            .last()
+            .and_then(|current_statement| current_statement.node.as_ref())
+        else {
+            return;
+        };
+        let pending = PendingFluidUse {
+            use_expression: expr.into(),
+            range: expr.range(),
+            use_scope: current_scope,
+            statement,
+            statement_scope,
+            creation: TextSize::default(),
+            creation_loops: Box::default(),
+        };
+        match (expr, place_id) {
+            (ast::Expr::Name(name), ScopedPlaceId::Symbol(_))
+                if current_scope != FileScopeId::global() =>
+            {
+                self.current_scope_info_mut()
+                    .fluid_free_uses
+                    .entry(name.id.clone())
+                    .or_default()
+                    .push(pending);
+            }
+            (ast::Expr::Attribute(_), ScopedPlaceId::Member(member)) => {
+                let Some(attribute) = self
+                    .current_place_table()
+                    .member(member)
+                    .as_instance_attribute()
+                else {
+                    return;
+                };
+                let attribute = Name::new(attribute);
+                let Some(class) = self.enclosing_method_class() else {
+                    return;
+                };
+                self.instance_attribute_fluid_uses
+                    .entry(class)
+                    .or_default()
+                    .entry(attribute)
+                    .or_default()
+                    .uses
+                    .push(pending);
+            }
+            _ => {}
+        }
+    }
+
+    /// the class whose method the current scope is, or is executed eagerly in
+    fn enclosing_method_class(&self) -> Option<FileScopeId> {
+        let method = self.is_method_or_eagerly_executed_in_method()?;
+        let parent = self.scopes[method].parent()?;
+        if self.scopes[parent].kind() == ScopeKind::Class {
+            Some(parent)
+        } else {
+            self.scopes[parent].parent()
+        }
+    }
+
+    /// record a definition of an instance attribute a method assigns through its first
+    /// parameter, see [`InstanceAttributeFluidUses`]
+    fn record_instance_attribute_definition(
+        &mut self,
+        place: ScopedPlaceId,
+        definition: Definition<'db>,
+    ) {
+        let ScopedPlaceId::Member(member) = place else {
+            return;
+        };
+        let Some(attribute) = self
+            .current_place_table()
+            .member(member)
+            .as_instance_attribute()
+        else {
+            return;
+        };
+        let attribute = Name::new(attribute);
+        let Some(class) = self.enclosing_method_class() else {
+            return;
+        };
+        let bound_at = self
+            .current_statements
+            .last()
+            .and_then(|current_statement| current_statement.node)
+            .map_or(TextSize::default(), |(statement, _)| statement.end());
+        let loops = self.loop_ranges.as_slice().into();
+        self.instance_attribute_fluid_uses
+            .entry(class)
+            .or_default()
+            .entry(attribute)
+            .or_default()
+            .definitions
+            .push(InstanceAttributeDefinition {
+                definition,
+                bound_at,
+                loops,
+            });
+    }
+
+    /// record the loads of each instance attribute the methods of `class` assign once, with a
+    /// fluid specialization candidate, as uses of that assignment. an attribute the class body
+    /// binds or declares is the class body's
+    fn resolve_instance_attribute_fluid_uses(&mut self, class: FileScopeId) {
+        let Some(attributes) = self.instance_attribute_fluid_uses.remove(&class) else {
+            return;
+        };
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "each attribute's uses are recorded independently, and put in source order \
+                      when the index is built"
+        )]
+        for (
+            attribute,
+            InstanceAttributeFluidUses {
+                definitions,
+                mut uses,
+            },
+        ) in attributes
+        {
+            let [
+                InstanceAttributeDefinition {
+                    definition,
+                    bound_at,
+                    loops,
+                },
+            ] = definitions.as_slice()
+            else {
+                continue;
+            };
+            if uses.is_empty()
+                || self.place_tables[class]
+                    .symbol_id(&attribute)
+                    .is_some_and(|symbol| {
+                        let symbol = self.place_tables[class].symbol(symbol);
+                        symbol.is_bound() || symbol.is_declared()
+                    })
+            {
+                continue;
+            }
+            for pending in &mut uses {
+                pending.creation = *bound_at;
+                pending.creation_loops.clone_from(loops);
+            }
+            self.record_deferred_fluid_uses(*definition, uses, false);
+        }
+    }
+
     /// record `fluid_use` among the uses of `candidate_def`, and where among them it is
     fn record_fluid_use(&mut self, candidate_def: Definition<'db>, fluid_use: FluidUse<'db>) {
         let uses = self
@@ -7703,6 +8134,7 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
                 .collect()
         };
         self.push_statement(CurrentStatement {
+            node: Some((stmt, self.current_scope())),
             terminal_call_candidates,
             ..CurrentStatement::default()
         });
@@ -7751,7 +8183,8 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
                         discarded_call_result,
                         statement_range: stmt.range(),
                         loops,
-                        statement: None,
+                        timing: FluidUseTiming::Flow,
+                        region: None,
                     },
                 )
             })
@@ -7787,7 +8220,7 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
         // part of a standalone inferable statement to avoid large scope-level cycles.
         for (candidate_def, mut fluid_use) in classified {
             if fluid_use.role.contributes_constraints() {
-                fluid_use.statement = Some(standalone_statement);
+                fluid_use.region = Some(FluidUseRegion::Statement(standalone_statement));
             }
 
             self.record_fluid_use(candidate_def, fluid_use);
@@ -8206,6 +8639,8 @@ impl CurrentAssignment<'_, '_> {
 
 #[derive(Default)]
 struct CurrentStatement<'ast, 'db> {
+    /// the statement, and the scope it is in
+    node: Option<(&'ast ast::Stmt, FileScopeId)>,
     /// A list of lambda expressions contained in this statement.
     lambda_expressions: Vec<&'ast ast::ExprLambda>,
     /// basedpython: the calls inside this statement that it certainly makes, by the expression
@@ -8238,6 +8673,37 @@ fn is_basedpython_ui_argument_callee(func: &ast::Expr) -> bool {
         ast::Expr::Name(name) => matches!(name.id.as_str(), "derived" | "remember"),
         _ => false,
     }
+}
+
+/// put each deferred use of a fluid candidate where its nested scope is created among the uses of
+/// the candidate's own scope, which are in the order the semantic index visited them
+///
+/// the deferred uses are resolved once the candidate's scope is complete, so they come after all
+/// of its own uses. a deferred use goes before the first use of the candidate's scope that starts
+/// after its creation point, which keeps uses that share a creation point in source order
+fn order_deferred_fluid_uses(uses: Vec<FluidUse<'_>>) -> Vec<FluidUse<'_>> {
+    let (flow, mut deferred): (Vec<_>, Vec<_>) = uses
+        .into_iter()
+        .partition(|fluid_use| fluid_use.timing == FluidUseTiming::Flow);
+    if deferred.is_empty() {
+        return flow;
+    }
+    let creation = |fluid_use: &FluidUse| match fluid_use.timing {
+        FluidUseTiming::Deferred { creation, .. } => creation,
+        FluidUseTiming::Flow => fluid_use.range.start(),
+    };
+    deferred.sort_by_key(|fluid_use| (creation(fluid_use), fluid_use.range.start()));
+
+    let mut ordered = Vec::with_capacity(flow.len() + deferred.len());
+    let mut deferred = deferred.into_iter().peekable();
+    for fluid_use in flow {
+        while let Some(next) = deferred.next_if(|next| creation(next) < fluid_use.range.start()) {
+            ordered.push(next);
+        }
+        ordered.push(fluid_use);
+    }
+    ordered.extend(deferred);
+    ordered
 }
 
 /// Whether constraints learned at a fluid-candidate use in this statement can be read

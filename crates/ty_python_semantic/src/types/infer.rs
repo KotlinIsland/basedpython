@@ -1429,6 +1429,24 @@ impl<'db> ScopeInference<'db> {
             .map_or(&[], |extra| &extra.legacy_aliases)
     }
 
+    fn collection_use_constraints(
+        &self,
+        collection_def: Definition<'db>,
+    ) -> Option<&FxIndexSet<Type<'db>>> {
+        self.extra
+            .as_deref()?
+            .collection_use_constraints
+            .get(&collection_def)
+    }
+
+    fn fluid_adoption(&self, use_expression: ExpressionNodeKey) -> Option<Type<'db>> {
+        self.extra
+            .as_deref()?
+            .fluid_adoptions
+            .get(&use_expression)
+            .copied()
+    }
+
     pub(crate) fn expression_type(&self, expression: impl Into<ExpressionNodeKey>) -> Type<'db> {
         self.try_expression_type(expression)
             .unwrap_or_else(Type::unknown)

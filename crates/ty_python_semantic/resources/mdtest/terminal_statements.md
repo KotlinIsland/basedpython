@@ -1455,10 +1455,9 @@ def _(flag: bool):
     x  # ok
 ```
 
-A construction that no argument specializes, like `Future()`, starts as `Future[Never]`, and a use
-in a nested scope does not widen it. So a call like `result()`, which returns the element type, is
-read as terminal, even when a nested scope gives the future its result. This changes once fluid
-specializations count uses in nested scopes:
+A construction that no argument specializes, like `Future()`, starts as `Future[Never]`. A use in a
+nested scope widens it, so a call like `result()`, which returns the element type, is not terminal
+once a nested scope gives the future its result:
 
 ```py
 import threading
@@ -1467,11 +1466,9 @@ from concurrent.futures import Future
 def _():
     fut = Future()
     threading.Thread(target=lambda: fut.set_result(1)).start()
-    reveal_type(fut)  # revealed: Future[Never]
+    reveal_type(fut)  # revealed: Future[int]
     fut.result()
-    # TODO: this runs, and should be `unresolved-reference`. The absence of a diagnostic
-    # confirms that this code is treated as unreachable.
-    missing_after_result
+    missing_after_result  # error: [unresolved-reference]
 ```
 
 ### Bindings in branches

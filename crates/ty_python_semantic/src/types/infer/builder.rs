@@ -1328,16 +1328,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
 
-            #[expect(
-                clippy::iter_over_hash_type,
-                reason = "constraints for distinct collection definitions are merged independently"
-            )]
-            for (collection_def, constraints) in &extra.collection_use_constraints {
-                self.collection_use_constraints
-                    .entry(*collection_def)
-                    .and_modify(|this| this.extend(constraints))
-                    .or_insert(constraints.clone());
-            }
+            // basedpython: the constraints a lambda or a comprehension puts on a fluid candidate
+            // of an enclosing scope are not the enclosing statement's: the nested scope's code
+            // runs later, and its uses read them back from the nested scope's own inference
 
             self.fluid_adoptions.extend(extra.fluid_adoptions.iter());
 
@@ -9442,7 +9435,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // each use solves the specialization from the events that can have
             // executed before it, adopting any bidirectional type context that
             // constrains the specialization.
-            if expression.is_name_expr() {
+            //
+            // basedpython: an instance attribute's uses in other methods are typed the same way.
+            // the attribute's own type is its public type, which most of them observe
+            if expression.is_name_expr()
+                || (expression.is_attribute_expr()
+                    && self.is_deferred_fluid_use(candidate_def, expression.into()))
+            {
                 ty = self.fluid_type_at_use(candidate_def, ast::ExprRef::from(expression), ty, tcx);
             }
 
@@ -13387,7 +13386,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let (callable_type, in_chain) =
             self.basedpython_chain_receiver(&call_expression.func, callable_type);
 
-        let return_type = self.infer_call_expression_impl(call_expression, callable_type, tcx);
+        // a constructor call assigned to an attribute (`self.done = Future()`) is a standalone
+        // expression, whose inference is where a fluid candidate's creation type is recorded
+        let return_type = self.infer_fluid_constructor_call(call_expression, callable_type, tcx);
         let return_type =
             self.basedpython_symbolic_call(call_expression, callable_type, return_type);
 
