@@ -4757,6 +4757,34 @@ async def rows() -> None:
     (await counted.aget()).n  # ok
 ```
 
+The attribute is what django's resolution of the expression's `output_field` gives, where the code
+makes that certain. `Count()` is an `int`, and `Sum()`, `Max()` and `Min()` read their source's
+field, a path through relations included, and are `None` over no rows unless given a `default`.
+`Avg()` is a `float` of an integer field. `Value()` follows its value, and `F()` the field it names
+or what an earlier `annotate()` added under the name. Anything else is `Unknown`, as is an `F()` of
+a path, which reads as `None` where a relation has no row:
+
+`row_attribute_types.py`:
+
+```py
+from django.db.models import Avg, Count, F, Max, Sum, Value
+from django.db.models.functions import Upper
+from main import Author, Post
+
+reveal_type(Post.objects.annotate(n=Count("tags")).get().n)  # revealed: int
+reveal_type(Author.objects.annotate(total=Sum("post__pages")).get().total)  # revealed: int | None
+reveal_type(Author.objects.annotate(total=Sum("post__pages", default=0)).get().total)  # revealed: int
+reveal_type(Author.objects.annotate(mean=Avg("post__pages")).get().mean)  # revealed: float | None
+reveal_type(Post.objects.annotate(longest=Max("tags__name")).get().longest)  # revealed: str | None
+reveal_type(Post.objects.annotate(one=Value(1), label=Value("x")).get().one)  # revealed: int
+reveal_type(Post.objects.annotate(heading=F("title")).get().heading)  # revealed: str
+
+counted = Post.objects.annotate(n=Count("tags"))
+reveal_type(counted.annotate(m=F("n")).get().m)  # revealed: int
+reveal_type(Post.objects.annotate(name=F("author__name")).get().name)  # revealed: Unknown
+reveal_type(Post.objects.annotate(loud=Upper("title")).get().loud)  # revealed: Unknown
+```
+
 A name `alias()` adds isn't selected, so a row has no attribute for it, nor for a name `annotate()`
 added that `alias()` adds again. Nor does a `FilteredRelation` give a row an attribute, and a row
 `create()` or `get_or_create()` makes is made rather than read, so it has its model's attributes

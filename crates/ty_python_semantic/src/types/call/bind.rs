@@ -2637,6 +2637,7 @@ impl<'db> BindingsElement<'db> {
                                     kind: argument.kind(),
                                     ty: argument.source_types().get_default(),
                                     name: None,
+                                    attribute: None,
                                 });
                         if let Some(refined) = django::with_added_names(
                             db,

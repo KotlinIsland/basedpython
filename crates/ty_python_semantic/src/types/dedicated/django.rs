@@ -125,11 +125,7 @@ fn has_base_named(db: &dyn Db, class: StaticClassLiteral<'_>, module: &str, name
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|candidate| candidate.class_literal(db).as_static())
-        .any(|candidate| {
-            candidate.name(db) == name
-                && file_to_module(db, candidate.program_file(db).resolver_file(db))
-                    .is_some_and(|candidate_module| candidate_module.name(db) == module)
-        })
+        .any(|candidate| is_literal_named(db, candidate, module, name))
 }
 
 /// `class` is a drf view or viewset — the classes whose `queryset` names the
@@ -4278,11 +4274,22 @@ fn is_manager_class(db: &dyn Db, class: ClassType<'_>) -> Option<bool> {
 
 /// whether `class` is the class declared as `name` in the module `module`
 fn is_class_named(db: &dyn Db, class: ClassType<'_>, module: &str, name: &str) -> bool {
-    class.class_literal(db).as_static().is_some_and(|literal| {
-        literal.name(db) == name
-            && file_to_module(db, literal.program_file(db).resolver_file(db))
-                .is_some_and(|literal_module| literal_module.name(db) == module)
-    })
+    class
+        .class_literal(db)
+        .as_static()
+        .is_some_and(|literal| is_literal_named(db, literal, module, name))
+}
+
+/// whether `literal` is the class declared as `name` in the module `module`
+fn is_literal_named(
+    db: &dyn Db,
+    literal: StaticClassLiteral<'_>,
+    module: &str,
+    name: &str,
+) -> bool {
+    literal.name(db) == name
+        && file_to_module(db, literal.program_file(db).resolver_file(db))
+            .is_some_and(|literal_module| literal_module.name(db) == module)
 }
 
 // ---------------------------------------------------------------------------
@@ -10168,6 +10175,183 @@ pub(in crate::types) struct AddedNamesArgument<'a, 'db> {
     pub(in crate::types) kind: Argument<'a>,
     pub(in crate::types) ty: Option<Type<'db>>,
     pub(in crate::types) name: Option<Name>,
+    /// the type of the attribute `annotate()` gives a row for the argument, `None` for `Unknown`
+    /// (see [`annotation_attribute_type`])
+    pub(in crate::types) attribute: Option<Type<'db>>,
+}
+
+/// the type of the attribute django sets on a row for `value`, an expression `annotate()` adds
+/// to the queryset `receiver`: what django's resolution of the expression's `output_field` gives
+/// where that is certain from the code, and `None` otherwise. `expression_type` gives the type
+/// of an expression of it
+///
+/// only django's own classes are read, as a subclass may resolve its `output_field` or convert
+/// its value otherwise:
+///
+/// - `Count()` is an `IntegerField` that gives `0` for no rows
+/// - `Sum()`, `Max()` and `Min()` take the field of their source, a field of the model or one a
+///   path through relations reaches, and give `None` for no rows unless given a `default` that
+///   isn't `None`. `Sum()` is read for a numeric field alone, as a database sums another as it
+///   likes
+/// - `Avg()` gives a `float` of an `IntegerField` or a `FloatField`, and a `Decimal` of a
+///   `DecimalField` (`NumericOutputFieldMixin`)
+/// - `Value()` gives the field its value's class resolves to: a `str`, `bool`, `int` or `float`
+/// - `F()` of a field of the model gives what the field reads as, and of a name an earlier
+///   `annotate()` added what that attribute is. a path may reach a field through a relation no
+///   row has, which reads as `None`, so it isn't read
+pub(in crate::types) fn annotation_attribute_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+    value: &ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Option<Type<'db>> {
+    const FIELDS_MODULE: &str = "django.db.models.fields";
+    let model = queryset_or_manager_model(db, env, receiver)?;
+    let rows = added_names(db, env, receiver).rows;
+    let call = value.as_call_expr()?;
+    let Type::ClassLiteral(class) = expression_type(&call.func)? else {
+        return None;
+    };
+    let class = class.as_static()?;
+    let is = |module: &str, name: &str| is_literal_named(db, class, module, name);
+    let arguments = &call.arguments;
+    // the one positional argument a call is given, where it has no `*` or `**` argument and no
+    // keyword but those of `keywords`
+    let only_argument = |keywords: &[&str]| -> Option<&ast::Expr> {
+        let [argument] = &*arguments.args else {
+            return None;
+        };
+        (!argument.is_starred_expr()
+            && arguments.keywords.iter().all(|keyword| {
+                keyword
+                    .arg
+                    .as_ref()
+                    .is_some_and(|name| keywords.contains(&name.as_str()))
+            }))
+        .then_some(argument)
+    };
+    // the field a string literal, or an `F()` of one, names: a concrete field of `model`, or of
+    // a model a path through its relations reaches
+    let source_field = |source: &ast::Expr| -> Option<FieldRef<'db>> {
+        let source = match source {
+            ast::Expr::Call(call) => {
+                let Type::ClassLiteral(class) = expression_type(&call.func)? else {
+                    return None;
+                };
+                let class = class.as_static()?;
+                if !is_literal_named(db, class, EXPRESSIONS_MODULE, "F")
+                    || !call.arguments.keywords.is_empty()
+                {
+                    return None;
+                }
+                let [name] = &*call.arguments.args else {
+                    return None;
+                };
+                name
+            }
+            source => source,
+        };
+        let path = source.as_string_literal_expr()?.value.to_str();
+        let segments: Vec<&str> = path.split("__").collect();
+        let (last, through) = segments.split_last()?;
+        let mut model = model;
+        for segment in through {
+            model = match LookupField::resolve(db, env, model, segment) {
+                LookupField::Field(field) if field.is_relation => field.relation_model?,
+                // a many-to-many field, which the model reads as a manager, is a relation to
+                // its `_To`
+                LookupField::Field(FieldRef {
+                    declared_type: Some(declared),
+                    ..
+                }) if is_many_to_many_instance(db, env, declared) => {
+                    let (target, _) = m2m_target_and_through(db, env, declared)?;
+                    as_model(db, env, target)?
+                }
+                LookupField::Reverse { source, .. } => source,
+                _ => return None,
+            };
+        }
+        let field = field_ref(db, env, model, last)?;
+        (!field.is_relation && !field.value_type.is_dynamic()).then_some(field)
+    };
+    let field_class_is = |field: &FieldRef<'db>, name: &str| {
+        field
+            .declared_type
+            .and_then(|ty| instance_static_class(db, env, ty))
+            .is_some_and(|class| has_base_named(db, class, FIELDS_MODULE, name))
+    };
+    // what an aggregate gives over no rows: `None`, unless its `default` certainly isn't
+    let or_empty = |ty: Type<'db>| {
+        let default = arguments
+            .find_keyword("default")
+            .and_then(|keyword| expression_type(&keyword.value));
+        if default.is_some_and(|default| {
+            !default.is_dynamic() && !default.is_assignable_to(db, env, Type::none(db, env))
+        }) {
+            ty
+        } else {
+            UnionType::from_two_elements(db, env, ty, Type::none(db, env))
+        }
+    };
+    let not_none = |ty: Type<'db>| ty.filter_union(db, env, |element| !element.is_none(db));
+    let aggregate_keywords = ["distinct", "filter", "default"];
+
+    if is(AGGREGATES_MODULE, "Count") {
+        return Some(KnownClass::Int.to_instance(db, env));
+    }
+    if is(AGGREGATES_MODULE, "Max") || is(AGGREGATES_MODULE, "Min") {
+        let field = source_field(only_argument(&aggregate_keywords)?)?;
+        return Some(or_empty(not_none(field.value_type)));
+    }
+    if is(AGGREGATES_MODULE, "Sum") {
+        let field = source_field(only_argument(&aggregate_keywords)?)?;
+        return ["IntegerField", "FloatField", "DecimalField"]
+            .iter()
+            .any(|name| field_class_is(&field, name))
+            .then(|| or_empty(not_none(field.value_type)));
+    }
+    if is(AGGREGATES_MODULE, "Avg") {
+        let field = source_field(only_argument(&aggregate_keywords)?)?;
+        let average = if field_class_is(&field, "DecimalField") {
+            not_none(field.value_type)
+        } else if field_class_is(&field, "IntegerField") || field_class_is(&field, "FloatField") {
+            KnownClass::Float.to_instance(db, env)
+        } else {
+            return None;
+        };
+        return Some(or_empty(average));
+    }
+    if is(EXPRESSIONS_MODULE, "Value") {
+        let value = expression_type(only_argument(&[])?)?;
+        if value.is_dynamic() {
+            return None;
+        }
+        // the order `Value._resolve_output_field` tries the classes in
+        return [
+            KnownClass::Str,
+            KnownClass::Bool,
+            KnownClass::Int,
+            KnownClass::Float,
+        ]
+        .into_iter()
+        .map(|class| class.to_instance(db, env))
+        .find(|class| value.is_assignable_to(db, env, *class));
+    }
+    if is(EXPRESSIONS_MODULE, "F") {
+        let name = only_argument(&[])?.as_string_literal_expr()?.value.to_str();
+        if let Some((_, ty)) = row_attributes(db, rows)
+            .into_iter()
+            .find(|(attribute, _)| attribute == name)
+        {
+            return Some(ty);
+        }
+        if name.contains("__") {
+            return None;
+        }
+        return source_field(only_argument(&[])?).map(|field| field.value_type);
+    }
+    None
 }
 
 /// the type a call of django's queryset method `method` returns, with the names the receiver's
@@ -10243,7 +10427,11 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                         if relation != Some(false) {
                             add(&mut names.relations, name);
                         }
-                        set_row_attribute(keyword, (relation != Some(true)).then(Type::unknown));
+                        set_row_attribute(
+                            keyword,
+                            (relation != Some(true))
+                                .then(|| argument.attribute.unwrap_or_else(Type::unknown)),
+                        );
                     }
                     Argument::Keywords => {
                         names.annotations = any_name;
@@ -10266,7 +10454,10 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                             && let Some(name) = &argument.name =>
                     {
                         add(&mut names.annotations, Type::string_literal(db, name));
-                        set_row_attribute(name, Some(Type::unknown()));
+                        set_row_attribute(
+                            name,
+                            Some(argument.attribute.unwrap_or_else(Type::unknown)),
+                        );
                     }
                     Argument::Positional | Argument::Variadic => names.annotations = any_name,
                 }
