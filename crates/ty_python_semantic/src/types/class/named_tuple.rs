@@ -11,14 +11,17 @@ use crate::{
         KnownClass, KnownInstanceType, MemberLookupPolicy, Parameter, Parameters,
         PropertyInstanceType, SelfTypeVarOrigin, Signature, SubclassOfType, Type, TypeContext,
         TypeMapping,
-        class::{DynamicClassHeaderAnchor, DynamicClassScopeOffset, dynamic_class_header_range},
+        class::{
+            DynamicClassHeaderAnchor, DynamicClassScopeOffset, StaticClassLiteral,
+            dynamic_class_header_range,
+        },
         definition_expression_type,
         member::Member,
         mro::Mro,
         tuple::TupleType,
     },
 };
-use ty_python_core::{definition::Definition, scope::ScopeId};
+use ty_python_core::{definition::Definition, global_scope, scope::ScopeId};
 
 /// Synthesize a namedtuple class member given the field information.
 ///
@@ -195,7 +198,8 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
             DynamicNamedTupleAnchor::CollectionsDefinition { definition, .. }
             | DynamicNamedTupleAnchor::TypingDefinition(definition) => Some(*definition),
             DynamicNamedTupleAnchor::ScopeOffset { .. }
-            | DynamicNamedTupleAnchor::Anonymous { .. } => None,
+            | DynamicNamedTupleAnchor::Anonymous { .. }
+            | DynamicNamedTupleAnchor::Owned { .. } => None,
         }
     }
 
@@ -206,6 +210,9 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
             | DynamicNamedTupleAnchor::TypingDefinition(definition) => definition.scope(db),
             DynamicNamedTupleAnchor::ScopeOffset { scope, .. }
             | DynamicNamedTupleAnchor::Anonymous { scope, .. } => *scope,
+            DynamicNamedTupleAnchor::Owned { owner, .. } => {
+                global_scope(db, owner.program_file(db))
+            }
         }
     }
 
@@ -228,6 +235,7 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
             DynamicNamedTupleAnchor::Anonymous { .. } => {
                 DynamicClassHeaderAnchor::ScopeOffset(DynamicClassScopeOffset::Node(0))
             }
+            DynamicNamedTupleAnchor::Owned { owner, .. } => return owner.header_range(db),
         };
         dynamic_class_header_range(db, self.scope(db), anchor)
     }
@@ -479,7 +487,8 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
         match self.anchor(db) {
             DynamicNamedTupleAnchor::CollectionsDefinition { spec, .. }
             | DynamicNamedTupleAnchor::ScopeOffset { spec, .. }
-            | DynamicNamedTupleAnchor::Anonymous { spec, .. } => *spec,
+            | DynamicNamedTupleAnchor::Anonymous { spec, .. }
+            | DynamicNamedTupleAnchor::Owned { spec, .. } => *spec,
             DynamicNamedTupleAnchor::TypingDefinition(_) => deferred_spec(db, self),
         }
     }
@@ -562,6 +571,15 @@ pub enum DynamicNamedTupleAnchor<'db> {
         scope: ScopeId<'db>,
         spec: NamedTupleSpec<'db>,
     },
+
+    /// a named tuple class a library makes at runtime for the rows it reads of `owner`, as
+    /// django's `values_list(named=True)` makes one of the names of the columns it selects.
+    /// the library makes one class of each set of names, so the class is the same wherever
+    /// rows of `owner` are read with the same spec, and its header is `owner`'s
+    Owned {
+        owner: StaticClassLiteral<'db>,
+        spec: NamedTupleSpec<'db>,
+    },
 }
 
 impl<'db> DynamicNamedTupleAnchor<'db> {
@@ -591,7 +609,17 @@ impl<'db> DynamicNamedTupleAnchor<'db> {
                 scope: *scope,
                 spec: spec.recursive_type_normalized_impl(db, env, div, nested)?,
             }),
+            Self::Owned { owner, spec } => Some(Self::Owned {
+                owner: *owner,
+                spec: spec.recursive_type_normalized_impl(db, env, div, nested)?,
+            }),
         }
+    }
+
+    /// whether this is the class a library makes for the rows of a class
+    /// ([`DynamicNamedTupleAnchor::Owned`])
+    pub(crate) fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned { .. })
     }
 
     /// the field specification an anonymous named tuple form made this class from, or
@@ -601,7 +629,8 @@ impl<'db> DynamicNamedTupleAnchor<'db> {
             Self::Anonymous { spec, .. } => Some(*spec),
             Self::CollectionsDefinition { .. }
             | Self::TypingDefinition(_)
-            | Self::ScopeOffset { .. } => None,
+            | Self::ScopeOffset { .. }
+            | Self::Owned { .. } => None,
         }
     }
 }

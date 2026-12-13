@@ -2,7 +2,10 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 
 use crate::types::call::Argument;
-use crate::types::class::{ClassLiteral, DynamicClassAnchor, DynamicClassLiteral};
+use crate::types::class::{
+    ClassLiteral, DynamicClassAnchor, DynamicClassLiteral, DynamicNamedTupleAnchor,
+    DynamicNamedTupleLiteral, NamedTupleField, NamedTupleSpec,
+};
 use crate::types::dedicated::django::{self, AddedNamesArgument, QuerysetManagerReturns};
 use crate::types::infer::builder::TypeInferenceBuilder;
 use crate::types::{ClassType, GenericAlias, Type};
@@ -141,6 +144,79 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     },
                 });
         django::with_added_names(db, env, method, receiver, arguments, return_type)
+    }
+
+    /// basedpython: a call of django's `values_list(*fields, named=True)` returns a queryset whose
+    /// rows are instances of the `namedtuple` class `Row` django makes of the fields' names, one
+    /// class of each set of names (`create_namedtuple_class` is cached), with the columns
+    /// [`django::named_values_list_columns`] reads. `None` where a field isn't a string literal
+    /// or the columns aren't known
+    pub(super) fn django_named_values_list(
+        &self,
+        call_expression: &ast::ExprCall,
+        callable_type: Type<'db>,
+        return_type: Type<'db>,
+    ) -> Option<Type<'db>> {
+        let db = self.db();
+        let env = self.program_environment();
+        let Type::BoundMethod(bound_method) = callable_type else {
+            return None;
+        };
+        if bound_method.function(db)?.name(db) != "values_list" {
+            return None;
+        }
+        let arguments = &call_expression.arguments;
+        let is_true = |name: &str| {
+            arguments.find_keyword(name).is_some_and(|keyword| {
+                self.try_expression_type(&keyword.value) == Some(Type::bool_literal(true))
+            })
+        };
+        if !is_true("named")
+            || is_true("flat")
+            || arguments
+                .keywords
+                .iter()
+                .any(|keyword| keyword.arg.is_none())
+            || !django::runs_django_queryset_method(db, env, bound_method)
+        {
+            return None;
+        }
+        let fields = arguments
+            .args
+            .iter()
+            .map(|argument| {
+                if argument.is_starred_expr() {
+                    return None;
+                }
+                Some(
+                    self.try_expression_type(argument)?
+                        .as_string_literal()?
+                        .value(db),
+                )
+            })
+            .collect::<Option<Vec<&str>>>()?;
+        let model = django::queryset_or_manager_model(db, env, bound_method.self_instance(db))?;
+        let columns = django::named_values_list_columns(db, env, model, &fields)?;
+        let spec = NamedTupleSpec::known(
+            db,
+            columns
+                .into_iter()
+                .map(|(name, ty)| NamedTupleField {
+                    name,
+                    ty,
+                    default: None,
+                    definition: None,
+                })
+                .collect(),
+        );
+        let anchor = DynamicNamedTupleAnchor::Owned { owner: model, spec };
+        let row = DynamicNamedTupleLiteral::new(db, Name::new_static("Row"), anchor);
+        let row = Type::instance(
+            db,
+            env,
+            ClassType::NonGeneric(ClassLiteral::DynamicNamedTuple(row)),
+        );
+        django::with_queryset_row(db, env, return_type, row)
     }
 
     /// the names the `select` of an `extra()` call adds, where it is a dict display of string

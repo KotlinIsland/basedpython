@@ -386,7 +386,7 @@ class PostQuerySet(models.QuerySet[Post]):
 
 `extra()` returns a queryset of its receiver's class, model and rows, as `all()` does. each key of a `select` dict display is a name `order_by()`, `values()`, `values_list()`, `earliest()` and `latest()` take, which `filter()` and the other methods refuse, and an attribute of the rows, typed `Unknown`. a `select` that isn't a dict display has names that aren't known to the methods that take one, and gives the rows no attributes
 
-a `values()` row is a `dict[str, Any]` once it has a name the chain added, and the row of `values_list()` is `Any` unless every column is a field
+a `values()` row is a `dict[str, Any]` once it has a name the chain added, and the row of `values_list()` is `Any` unless every column is a field. a row of `values_list("title", "pages", named=True)` is an instance of the named tuple class `Row` django makes of the fields' names, so `row.title` is a `str` and `row.title` is reported. a field given twice, which django renames, leaves the row `Any`
 
 ## incompatible patterns
 

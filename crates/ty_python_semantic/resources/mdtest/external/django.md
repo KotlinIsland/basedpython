@@ -9505,8 +9505,8 @@ reveal_type(author.edited_books)  # revealed: ManyRelatedManager[Book, Unknown]
 
 The stubs type these as `QuerySet[Model, dict[str, Any]]` / `QuerySet[Model, Any]`; ty refines the
 row type from the literal field arguments (a bare relation reads as its target pk, `flat=True`
-unwraps a single field). `named=True`, `values_list()` with no fields, and any non-literal field
-fall back to the stub type.
+unwraps a single field). `values_list()` with no fields and any non-literal field fall back to the
+stub type.
 
 ```py
 from django.db import models
@@ -9526,8 +9526,39 @@ reveal_type(Book.objects.values_list("author__name", flat=True))  # revealed: Qu
 reveal_type(Book.objects.values_list("author", flat=True))  # revealed: QuerySet[Book, int]
 
 # not refined — fall back to the stub row type
-reveal_type(Author.objects.values_list("name", named=True))  # revealed: QuerySet[Author, Any]
 reveal_type(Author.objects.values_list())  # revealed: QuerySet[Author, Any]
+```
+
+A row of `values_list(named=True)` is an instance of the named tuple class `Row` django makes of the
+names of its fields, each column typed as the row of a plain `values_list()` types it:
+
+```py
+row = Book.objects.values_list("title", "author__name", named=True).get()
+reveal_type(row)  # revealed: Row
+reveal_type(row.title)  # revealed: str
+reveal_type(row.author__name)  # revealed: str
+reveal_type(row[0])  # revealed: str
+
+# error: [missing-attribute] "Object of type `Row` has no attribute `name`"
+row.name
+```
+
+Django makes one class of each set of names, so two calls that select the same fields give rows of
+the same class, and a queryset of them combines with another:
+
+```py
+titled = Book.objects.values_list("title", named=True)
+titled | Book.objects.values_list("title", named=True)  # ok
+```
+
+A field given twice is renamed by django, and a field that isn't a literal leaves the columns
+unknown, so those rows fall back to the stub type:
+
+```py
+reveal_type(Book.objects.values_list("title", "title", named=True))  # revealed: QuerySet[Book, Any]
+
+def named(field: str):
+    reveal_type(Book.objects.values_list(field, named=True))  # revealed: QuerySet[Book, Any]
 ```
 
 `values_list()` raises a `TypeError` for `flat` given with `named`, and for `flat` given more than

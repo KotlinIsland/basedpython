@@ -18,6 +18,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
@@ -13775,8 +13776,9 @@ pub(in crate::types) fn values_list_row_type<'db>(
     flat: bool,
     named: bool,
 ) -> Option<Type<'db>> {
-    // a synthesized namedtuple is out of scope; `values_list()` with no fields
-    // selects every field — neither is refined here
+    // the namedtuple class of a named row is made where the call is read
+    // (`named_values_list_columns`), and `values_list()` with no fields selects
+    // every field, which isn't refined here
     if named || fields.is_empty() {
         return None;
     }
@@ -13790,6 +13792,34 @@ pub(in crate::types) fn values_list_row_type<'db>(
         return (values.len() == 1).then(|| values[0]);
     }
     Some(Type::heterogeneous_tuple(db, env, values))
+}
+
+/// the columns of a row of `values_list(*fields, named=True)`, each the field's name and read
+/// type: django's `NamedValuesListIterable` makes each row an instance of a `namedtuple` class
+/// named `Row` whose fields are the queryset's `_fields`, the names as given. `None` to keep the
+/// stub type, where a field doesn't resolve, or where `namedtuple` refuses the names, which
+/// it does for a name that isn't an identifier (a keyword among them), starts with `_` or
+/// repeats one before it
+pub(in crate::types) fn named_values_list_columns<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    fields: &[&str],
+) -> Option<Vec<(Name, Type<'db>)>> {
+    if fields.is_empty() {
+        return None;
+    }
+    let mut columns: Vec<(Name, Type<'db>)> = Vec::with_capacity(fields.len());
+    for field in fields {
+        if !is_identifier(field)
+            || field.starts_with('_')
+            || columns.iter().any(|(name, _)| name == field)
+        {
+            return None;
+        }
+        columns.push((Name::new(field), field_value_type(db, env, model, field)?));
+    }
+    Some(columns)
 }
 
 /// refine a `values(*fields)` call's row type to `dict[str, <union of the
@@ -13816,13 +13846,29 @@ pub(in crate::types) fn values_row_type<'db>(
     ))
 }
 
-/// rebuild a `QuerySet[Model, _Row]` return type with a refined `_Row`
+/// rebuild a `QuerySet[Model, _Row]` return type with a refined `_Row`, the queryset of an
+/// intersection that holds one beside the names its chain added
 pub(in crate::types) fn with_queryset_row<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     queryset_ty: Type<'db>,
     row: Type<'db>,
 ) -> Option<Type<'db>> {
+    if let Type::Intersection(intersection) = queryset_ty {
+        let (own, _) = split_added_names(db, env, queryset_ty);
+        if own == queryset_ty {
+            return None;
+        }
+        let refined = with_queryset_row(db, env, own, row)?;
+        let mut builder = IntersectionBuilder::new(db, env);
+        for element in intersection.iter_positive(db) {
+            builder.add_positive_in_place(if element == own { refined } else { element });
+        }
+        for element in intersection.iter_negative(db) {
+            builder.add_negative_in_place(element);
+        }
+        return Some(builder.build());
+    }
     let ClassType::Generic(alias) = nominal_class(db, env, queryset_ty)? else {
         return None;
     };

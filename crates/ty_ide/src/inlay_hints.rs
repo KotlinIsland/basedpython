@@ -17733,6 +17733,159 @@ def each(fn: (int) -> None) -> None:
         ");
     }
 
+    /// django's `values_list(named=True)` gives rows of a named tuple class `Row` it makes at
+    /// runtime, which no name binds, so the hint offers no annotation
+    #[test]
+    fn a_named_values_list_row_is_hinted_without_an_annotation() {
+        let installed = [
+            ("django/__init__.pyi", ""),
+            (
+                "django/db/__init__.pyi",
+                "from django.db import models as models",
+            ),
+            (
+                "django/db/models/__init__.pyi",
+                "from django.db.models.base import Model as Model\n\
+                 from django.db.models.fields import CharField as CharField",
+            ),
+            (
+                "django/db/models/base.pyi",
+                "from typing import ClassVar\n\
+                 from typing_extensions import Self\n\
+                 from django.db.models.manager import Manager\n\
+                 \n\
+                 class Model:\n\
+                 \x20   objects: ClassVar[Manager[Self]]",
+            ),
+            (
+                "django/db/models/manager.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+                 from django.db.models.query import QuerySet\n\
+                 \n\
+                 _M = TypeVar(\"_M\")\n\
+                 \n\
+                 class Manager(Generic[_M]):\n\
+                 \x20   def values_list(self, *fields: str, flat: bool = False, named: bool = False) -> QuerySet[_M, Any]: ...",
+            ),
+            (
+                "django/db/models/query.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+                 \n\
+                 _M = TypeVar(\"_M\")\n\
+                 _Row = TypeVar(\"_Row\")\n\
+                 \n\
+                 class QuerySet(Generic[_M, _Row]):\n\
+                 \x20   def get(self, *args: Any, **kwargs: Any) -> _Row: ...",
+            ),
+            (
+                "django/db/models/fields/__init__.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+                 \n\
+                 _ST = TypeVar(\"_ST\")\n\
+                 _GT = TypeVar(\"_GT\")\n\
+                 \n\
+                 class Field(Generic[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: Any\n\
+                 \x20   _pyi_private_get_type: Any\n\
+                 \x20   def __init__(self, **kwargs: Any) -> None: ...\n\
+                 \x20   def __get__(self, instance: Any, owner: Any = None) -> _GT: ...\n\
+                 \n\
+                 class CharField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: str\n\
+                 \x20   _pyi_private_get_type: str",
+            ),
+        ];
+        let mut test = site_packages_inlay_hint_test_in(
+            "models.py",
+            "
+            from django.db import models
+
+            class Book(models.Model):
+                title = models.CharField()
+
+            row = Book.objects.values_list(\"title\", named=True).get()
+            title = row.title
+            ",
+            Options::default(),
+            &installed,
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            variable_types: true,
+            ..InlayHintSettings::none()
+        }), @r#"
+
+        from django.db import models
+
+        class Book(models.Model):
+            title[: CharField[str, str]] = models.CharField()
+
+        row[: Row] = Book.objects.values_list("title", named=True).get()
+        title[: str] = row.title
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> site-packages/django/db/models/fields/__init__.pyi:12:7
+           |
+        12 | class CharField(Field[_ST, _GT]):
+           |       ^^^^^^^^^
+        info: Source
+         --> main2.py:5:13
+          |
+        5 |     title[: CharField[str, str]] = models.CharField()
+          |             ^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:23
+           |
+        LL |     title[: CharField[str, str]] = models.CharField()
+           |                       ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:28
+           |
+        LL |     title[: CharField[str, str]] = models.CharField()
+           |                            ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:9
+           |
+        LL | title[: str] = row.title
+           |         ^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> models.py:1:1
+          |
+        2 | from django.db import models
+        3 + from django.db.models.fields import CharField
+        4 |
+        5 | class Book(models.Model):
+          -     title = models.CharField()
+        6 +     title: CharField[str, str] = models.CharField()
+        7 |
+        8 | row = Book.objects.values_list("title", named=True).get()
+          - title = row.title
+        9 + title: str = row.title
+          |
+        "#);
+    }
+
     /// a parameter pytest fills from a fixture is hinted with the type the body sees it as: the
     /// fixture's, recovered from its body where it writes no return annotation, and pytest's own
     /// `request`, imported from `pytest`, which exports it, rather than from the private module

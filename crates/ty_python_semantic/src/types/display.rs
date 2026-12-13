@@ -1711,6 +1711,13 @@ impl<'db> FmtDetailed<'db> for ClassDisplay<'_, 'db> {
             let offset = self.class.header_range(self.db).start();
             fmt_file_location(self.db, file, offset, f)?;
         }
+        // a named tuple class a library makes at runtime is bound to no name an annotation
+        // could write
+        if let ClassLiteral::DynamicNamedTuple(nt) = self.class
+            && nt.anchor(self.db).is_owned()
+        {
+            f.set_invalid_type_annotation();
+        }
         Ok(())
     }
 }

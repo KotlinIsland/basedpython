@@ -1066,6 +1066,62 @@ def q():
         "#);
     }
 
+    #[test]
+    fn hover_django_named_values_list_row() {
+        // django's `values_list(named=True)` makes each row an instance of a named tuple class
+        let test = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    row = Book.objects.values_list("title", named=True).get()
+    return r<CURSOR>ow.title
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             from django.db.models.query import QuerySet\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def values_list(self, *fields: str, flat: bool = False, named: bool = False) -> QuerySet[_M, Any]: ...",
+        )
+        .site_packages(
+            "django/db/models/query.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             _Row = TypeVar(\"_Row\")\n\
+             \n\
+             class QuerySet(Generic[_M, _Row]):\n\
+             \x20   def get(self, *args: Any, **kwargs: Any) -> _Row: ...",
+        )
+        .build();
+
+        assert_snapshot!(test.hover(), @"
+        variable row
+        ---------------------------------------------
+        Row
+        ---------------------------------------------
+        variable `row`
+        ---
+        ```python
+        Row
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/blog/queries.by:6:12
+          |
+        6 |     return row.title
+          |            ^-^
+          |            ||
+          |            |Cursor offset
+          |            source
+        ");
+    }
+
     /// a project whose models, settings and a module reading them `sources` gives, over
     /// django's fields, settings object and default settings
     fn django_options_test(sources: &[(&str, &str)]) -> CursorTest {
