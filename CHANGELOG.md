@@ -46,6 +46,8 @@ uv add --dev "basedpython>=0.0.7"
 - every operand of a boolean operation read as a type in a `.by` file, `1 or 2` or `A and B`, is
     reachable and checked, and a declared alias, a `TypeForm` argument or a value returned as a
     `TypeForm` spelled that way is lowered as a type
+- a loop of a few `or`s and `and`s in a `.by` file no longer infers `Unknown` for what its body
+    binds, and narrowing through a long `try` body of them is no longer lost
 - `a = b = if c:` with a suite that declares a name no longer panics the checker
 
 ### django
@@ -53,7 +55,8 @@ uv add --dev "basedpython>=0.0.7"
 - [what django refuses in a model's definition](https://kotlinisland.github.io/basedpython/frameworks/django/#model-definition-checks)
     is reported as `invalid-model-definition`: an `on_delete` of `SET_NULL` or `SET_DEFAULT` the
     field can't take, a relation to an abstract model, and a name a model's `Meta` binds that isn't
-    one of its options. calling an abstract model is `abstract-class-instantiation`
+    one of its options. calling an abstract model is `abstract-class-instantiation`. a field a
+    model inherits from an abstract one is checked on the model that inherits it
 - a [generic view or model form written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#generic-views-and-model-forms),
     a bare `DetailView`, `ListView`, `UpdateView`, `CreateView`, `DeleteView` or `ModelForm`, is
     read at the model django reads off the class, rather than with `Unknown` members
@@ -74,11 +77,21 @@ uv add --dev "basedpython>=0.0.7"
 - the `Q`s an expression holds, as `Count("shelf", filter=Q(...))` or `When(Q(...), then=1)`, are
     checked as lookups and renamed with the fields they name
 - a lookup takes what the field's own preparation of its value takes, as `filter(active="t")` or
-    `filter(count=Decimal("1.5"))`
+    `filter(count=Decimal("1.5"))`. a pattern lookup, as `startswith`, takes any value, and a
+    `contains` or `contained_by` on a `JSONField`, `ArrayField` or `HStoreField` takes what the
+    field takes
+- `_meta.get_field("title")` is the field django gives for the name, and a name it raises
+    `FieldDoesNotExist` for is `invalid-field-lookup`
+- a model's `_default_manager` and `_base_manager` are the managers django gives, rather than
+    `Manager[Self]`
 - a manager has the `QuerySet` methods django copies onto it that its stub leaves out, as
     `fetch_mode()`
 - renaming a field rewrites `get_<name>_display()`, `get_next_by_<name>()` and
-    `get_previous_by_<name>()`, and a relation's attname in a drf serializer's `Meta.fields`
+    `get_previous_by_<name>()`, wherever a string names them, as a drf serializer's `Meta.fields`
+    or an admin's `list_display`, and a relation's attname in a drf serializer's `Meta.fields`
+- the endpoints view reads `urlpatterns` as `reverse()` does, so a list built with `*`, `+` or
+    `static(...)`, one imported from another module, and a view class's own `as_view()` give
+    their endpoints
 - a model form's or filterset's `Meta.fields` may name only a field it declares beside the model's,
     and a `Meta` deriving from another names the other's model
 - the options of an abstract model's `Meta` are checked for the models that inherit them
@@ -114,6 +127,13 @@ uv add --dev "basedpython>=0.0.7"
     modules and `pytest_fixture_setup` wrappers as pytest does
 - pytest's checks are reported from the check pass, and pytest support never ties a project's
     checking into one salsa cycle
+- what pytest passes a test is not checked where pytest never collects it, beside a test whose
+    collection fails in the same module or class
+
+### transpiling
+
+- `X[*]` holding a type variable tuple below python 3.12, as `tuple[*Ts, *]`, and an `X[*]` inside
+    another, as `dict[*, list[*]]`, are lowered, where they were a transform conflict
 
 ### editor
 
