@@ -9539,8 +9539,30 @@ pub(in crate::types) fn resolves_added_name<'db>(
 pub(in crate::types) fn adds_queryset_names(method: &str) -> bool {
     matches!(
         method,
-        "annotate" | "alias" | "values" | "values_list" | "dates" | "datetimes"
+        "annotate" | "alias" | "values" | "values_list" | "dates" | "datetimes" | "extra"
     )
+}
+
+/// what a call of django's `QuerySet.extra()` on `receiver` returns, which the stubs give as
+/// `QuerySet[Any, Any]`: `self._chain()`, as `all()` returns, a queryset of the receiver's class,
+/// model and rows. `None` where the receiver's `all()` isn't django's own
+pub(in crate::types) fn extra_queryset<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+) -> Option<Type<'db>> {
+    let all = receiver
+        .member(db, env, "all")
+        .place
+        .ignore_possibly_undefined()?;
+    let Type::BoundMethod(method) = all else {
+        return None;
+    };
+    if !runs_django_queryset_method(db, env, method) {
+        return None;
+    }
+    let bindings = all.try_call(db, env, &CallArguments::none()).ok()?;
+    Some(bindings.return_type(db, env))
 }
 
 /// whether a value of type `ty` is a `FilteredRelation`, `None` where it may be
@@ -10032,6 +10054,24 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
         |ty: Option<Type<'db>>| ty.is_some_and(|ty| ty.is_assignable_to(db, env, any_name));
     match method {
         "dates" | "datetimes" => names.annotations = any_name,
+        // `extra()` adds the names its `select`, its first parameter, gives, which aren't read
+        "extra" => {
+            let mut positional = 0;
+            for argument in arguments {
+                let select = match argument.kind {
+                    Argument::Positional => {
+                        positional += 1;
+                        positional == 1
+                    }
+                    Argument::Keyword(name) => name == "select",
+                    Argument::Variadic | Argument::Keywords => true,
+                    Argument::Synthetic => false,
+                };
+                if select && !argument.ty.is_some_and(|ty| ty.is_none(db)) {
+                    names.annotations = any_name;
+                }
+            }
+        }
         _ => {
             for argument in arguments {
                 let ty = argument.ty;

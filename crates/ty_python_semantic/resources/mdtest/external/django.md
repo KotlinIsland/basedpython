@@ -4963,6 +4963,35 @@ Post.posts.counted().order_by("nn")
 Author().post_set.annotate(n=Count("tags")).order_by("nn")
 ```
 
+`extra()` returns a queryset of its receiver's class, model and rows, as `all()` does, with the
+names the chain added. The names its `select` adds aren't read, so a queryset given a `select` has
+names that aren't known:
+
+`extra.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+reveal_type(Post.objects.extra(where=["pages > 1"]))  # revealed: QuerySet[Post, Post]
+reveal_type(Post.posts.extra(where=["pages > 1"]))  # revealed: PostQuerySet
+reveal_type(Post.objects.values("title").extra(where=["pages > 1"]))  # revealed: QuerySet[Post, dict[str, str]]
+counted = Post.objects.annotate(n=Count("tags"))
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+reveal_type(counted.extra(where=["pages > 1"]))
+counted.extra(where=["pages > 1"]).order_by("n")  # ok
+
+selected = Post.objects.extra(select={"long": "pages > 100"})
+reveal_type(selected)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+selected.order_by("long")  # ok
+Post.objects.extra({"long": "pages > 100"}).order_by("long")  # ok
+
+# error: [invalid-field-lookup] "Model `Post` has no field `titel`"
+Post.objects.extra(where=["pages > 1"]).order_by("titel")
+# error: [invalid-field-lookup] "Model `Post` has no field `long`"
+Post.objects.extra(select=None, where=["pages > 1"]).order_by("long")
+```
+
 ## Annotation names a model's fields have
 
 `annotate()` and `alias()` refuse to add an expression under the name of one of the fields

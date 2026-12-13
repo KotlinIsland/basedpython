@@ -383,7 +383,7 @@ class PostQuerySet(models.QuerySet[Post]):
 
 `django_stubs_ext.WithAnnotations[Post]` reads as `Post`, so `QuerySet[WithAnnotations[Post]]` doesn't bring them back. the names are also lost by a slice (`counted[:5]`), by a variable that holds an annotated queryset on one path and a plain one on another, and by a `@final` queryset class
 
-`extra()` returns a queryset of no known model, so nothing called after it is checked
+`extra()` returns a queryset of its receiver's class, model and rows, as `all()` does, but the names its `select` adds aren't read, so after a `select` the queryset may have any name
 
 a `values()` row is a `dict[str, Any]` once it has a name the chain added, and the row of `values_list()` is `Any` unless every column is a field
 

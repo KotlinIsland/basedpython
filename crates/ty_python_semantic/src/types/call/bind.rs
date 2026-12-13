@@ -2575,6 +2575,11 @@ impl<'db> BindingsElement<'db> {
                     {
                         let method = function.name(db).as_str();
                         let receiver = bound_method.self_instance(db);
+                        if method == "extra"
+                            && let Some(chained) = django::extra_queryset(db, env, receiver)
+                        {
+                            overload.set_return_type(chained);
+                        }
                         if matches!(method, "values" | "values_list")
                             && let Some(model) =
                                 django::queryset_or_manager_model(db, env, receiver)
