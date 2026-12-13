@@ -19,3 +19,12 @@ RUF012 Mutable default value for class attribute
 19 |     let names: list[str] = []  # RUF012
    |                            ^^
 help: Consider initializing in `__init__` or annotating with `typing.ClassVar`
+
+RUF012 Mutable default value for class attribute
+  --> RUF012_basedpython.by:36:24
+   |
+34 | class OptionalItems:
+35 |     items: Sequence[int]? = []
+36 |     tags: list[str]? = []  # RUF012
+   |                        ^^
+help: Consider initializing in `__init__` or annotating with `typing.ClassVar`

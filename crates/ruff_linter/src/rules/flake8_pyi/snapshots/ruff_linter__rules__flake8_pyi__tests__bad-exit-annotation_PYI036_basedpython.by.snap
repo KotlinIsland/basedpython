@@ -1,0 +1,74 @@
+---
+source: crates/ruff_linter/src/rules/flake8_pyi/mod.rs
+---
+PYI036 The first argument in `__exit__` should be annotated with `object` or `type[BaseException] | None`
+  --> PYI036_basedpython.by:19:29
+   |
+17 | # `None?` has no member other than `None`
+18 | class OnlyNone:
+19 |     def __exit__(self, typ: None?, exc: None?, tb: None?) -> None: ...  # PYI036 x3
+   |                             ^^^^^
+
+PYI036 The second argument in `__exit__` should be annotated with `object` or `BaseException | None`
+  --> PYI036_basedpython.by:19:41
+   |
+17 | # `None?` has no member other than `None`
+18 | class OnlyNone:
+19 |     def __exit__(self, typ: None?, exc: None?, tb: None?) -> None: ...  # PYI036 x3
+   |                                         ^^^^^
+
+PYI036 The third argument in `__exit__` should be annotated with `object` or `types.TracebackType | None`
+  --> PYI036_basedpython.by:19:52
+   |
+17 | # `None?` has no member other than `None`
+18 | class OnlyNone:
+19 |     def __exit__(self, typ: None?, exc: None?, tb: None?) -> None: ...  # PYI036 x3
+   |                                                    ^^^^^
+
+PYI036 The first argument in `__exit__` should be annotated with `object` or `type[BaseException] | None`
+  --> PYI036_basedpython.by:24:29
+   |
+22 | # `T? E` is a result type, which does not include `None`
+23 | class Result:
+24 |     def __exit__(self, typ: type[BaseException]? str, exc: BaseException? str, tb: TracebackType? str) -> None: ...  # PYI036 x3
+   |                             ^^^^^^^^^^^^^^^^^^^^^^^^
+
+PYI036 The second argument in `__exit__` should be annotated with `object` or `BaseException | None`
+  --> PYI036_basedpython.by:24:60
+   |
+22 | # `T? E` is a result type, which does not include `None`
+23 | class Result:
+24 |     def __exit__(self, typ: type[BaseException]? str, exc: BaseException? str, tb: TracebackType? str) -> None: ...  # PYI036 x3
+   |                                                            ^^^^^^^^^^^^^^^^^^
+
+PYI036 The third argument in `__exit__` should be annotated with `object` or `types.TracebackType | None`
+  --> PYI036_basedpython.by:24:84
+   |
+22 | # `T? E` is a result type, which does not include `None`
+23 | class Result:
+24 |     def __exit__(self, typ: type[BaseException]? str, exc: BaseException? str, tb: TracebackType? str) -> None: ...  # PYI036 x3
+   |                                                                                    ^^^^^^^^^^^^^^^^^^
+
+PYI036 The first argument in `__exit__` should be annotated with `object` or `type[BaseException] | None`
+  --> PYI036_basedpython.by:29:29
+   |
+27 | # `T??` is a wrapped optional, not the `T | None` python passes `__exit__`
+28 | class Wrapped:
+29 |     def __exit__(self, typ: type[BaseException]??, exc: BaseException??, tb: TracebackType??) -> None: ...  # PYI036 x3
+   |                             ^^^^^^^^^^^^^^^^^^^^^
+
+PYI036 The second argument in `__exit__` should be annotated with `object` or `BaseException | None`
+  --> PYI036_basedpython.by:29:57
+   |
+27 | # `T??` is a wrapped optional, not the `T | None` python passes `__exit__`
+28 | class Wrapped:
+29 |     def __exit__(self, typ: type[BaseException]??, exc: BaseException??, tb: TracebackType??) -> None: ...  # PYI036 x3
+   |                                                         ^^^^^^^^^^^^^^^
+
+PYI036 The third argument in `__exit__` should be annotated with `object` or `types.TracebackType | None`
+  --> PYI036_basedpython.by:29:78
+   |
+27 | # `T??` is a wrapped optional, not the `T | None` python passes `__exit__`
+28 | class Wrapped:
+29 |     def __exit__(self, typ: type[BaseException]??, exc: BaseException??, tb: TracebackType??) -> None: ...  # PYI036 x3
+   |                                                                              ^^^^^^^^^^^^^^^

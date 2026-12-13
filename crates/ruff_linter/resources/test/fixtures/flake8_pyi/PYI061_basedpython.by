@@ -1,0 +1,8 @@
+# `T?` has a `None` of its own, so `Literal[None]` inside one is reported without
+# a fix, as it is inside a union with `None`
+from typing import Literal
+
+a: Literal[None]? = None  # PYI061
+b: Literal[None, 1]? = None  # PYI061
+c: Literal[None] | None = None  # PYI061
+d: Literal[None] = None  # PYI061

@@ -1,0 +1,15 @@
+---
+source: crates/ruff_linter/src/rules/ruff/mod.rs
+---
+RUF013 [*] PEP 484 prohibits implicit `Optional`
+ --> RUF013_basedpython.by:5:17
+  |
+5 | def implicit(a: int = None) -> None: ...  # RUF013
+  |                 ^^^
+help: Convert to `T | None`
+  |
+4 |
+  - def implicit(a: int = None) -> None: ...  # RUF013
+5 + def implicit(a: int | None = None) -> None: ...  # RUF013
+  |
+note: This is an unsafe fix and may change runtime behavior

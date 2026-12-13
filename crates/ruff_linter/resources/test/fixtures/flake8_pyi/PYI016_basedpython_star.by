@@ -1,0 +1,6 @@
+# a star import may bind a type variable over a builtin name, so an `x?` over one is
+# opaque in a module with a star import
+from module import *
+
+
+def builtin(a: int? | None, b: int | int | (str?)) -> None: ...  # PYI016

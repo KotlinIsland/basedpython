@@ -1,0 +1,5 @@
+# `T?` is `T | None`, so a `None` default is allowed by the annotation itself
+def optional(a: int? = None, b: (int | str)? = None, c: int? | str = None) -> None: ...
+
+
+def implicit(a: int = None) -> None: ...  # RUF013

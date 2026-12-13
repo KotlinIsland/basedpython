@@ -51,4 +51,14 @@ mod tests {
         assert_diagnostics!(diagnostics);
         Ok(())
     }
+
+    #[test]
+    fn any_type_basedpython() -> Result<()> {
+        let diagnostics = test_path(
+            Path::new("flake8_annotations/ANN401_basedpython.by"),
+            &LinterSettings::for_rule(Rule::AnyType),
+        )?;
+        assert_diagnostics!(diagnostics);
+        Ok(())
+    }
 }

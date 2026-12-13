@@ -20,12 +20,16 @@ mod tests {
     )]
     #[test_case(Rule::AssignmentDefaultInStub, Path::new("PYI015.py"))]
     #[test_case(Rule::AssignmentDefaultInStub, Path::new("PYI015.pyi"))]
+    #[test_case(Rule::AssignmentDefaultInStub, Path::new("PYI015_basedpython.byi"))]
     #[test_case(Rule::BadExitAnnotation, Path::new("PYI036.py"))]
+    #[test_case(Rule::BadExitAnnotation, Path::new("PYI036_basedpython.by"))]
     #[test_case(Rule::BadVersionInfoOrder, Path::new("PYI066.py"))]
     #[test_case(Rule::DuplicateLiteralMember, Path::new("PYI062.py"))]
     #[test_case(Rule::DuplicateLiteralMember, Path::new("PYI062.pyi"))]
     #[test_case(Rule::DuplicateUnionMember, Path::new("PYI016.py"))]
     #[test_case(Rule::DuplicateUnionMember, Path::new("PYI016.pyi"))]
+    #[test_case(Rule::DuplicateUnionMember, Path::new("PYI016_basedpython.by"))]
+    #[test_case(Rule::DuplicateUnionMember, Path::new("PYI016_basedpython_star.by"))]
     #[test_case(Rule::EllipsisInNonEmptyClassBody, Path::new("PYI013.py"))]
     #[test_case(Rule::IterMethodWithGeneratorReturnAnnotation, Path::new("PYI058.py"))]
     #[test_case(Rule::GenericNotLastBaseClass, Path::new("PYI059.py"))]
@@ -40,6 +44,7 @@ mod tests {
     #[test_case(Rule::StringOrBytesTooLongInStub, Path::new("PYI053.py"))]
     #[test_case(Rule::UnannotatedTypeAliasInStub, Path::new("PYI026.py"))]
     #[test_case(Rule::UnannotatedTypeAliasInStub, Path::new("PYI026.pyi"))]
+    #[test_case(Rule::UnannotatedTypeAliasInStub, Path::new("PYI026_basedpython.byi"))]
     #[test_case(
         Rule::ComplexDefaultForAnnotatedParameterInStub,
         Path::new("PYI011.py")
@@ -53,6 +58,7 @@ mod tests {
     #[test_case(Rule::UnusedPrivateTypedDict, Path::new("PYI049.py"))]
     #[test_case(Rule::RedundantNoneLiteral, Path::new("PYI061.py"))]
     #[test_case(Rule::RedundantNoneLiteral, Path::new("PYI061.pyi"))]
+    #[test_case(Rule::RedundantNoneLiteral, Path::new("PYI061_basedpython.by"))]
     fn rules(rule_code: Rule, path: &Path) -> Result<()> {
         let snapshot = format!("{}_{}", rule_code.name(), path.to_string_lossy());
         let diagnostics = test_path(

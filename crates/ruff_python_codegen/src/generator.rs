@@ -1320,6 +1320,7 @@ impl<'a> Generator<'a> {
                 node_index: _,
             }) => {
                 let op_is_postfix = op.is_postfix();
+                let op_is_optional = op.is_optional();
                 let (op, prec) = opprec!(
                     un,
                     op,
@@ -1328,16 +1329,26 @@ impl<'a> Generator<'a> {
                     Not("not ", NOT),
                     UAdd("+", UADD),
                     USub("-", USUB),
-                    // basedpython postfix operators render after the operand;
-                    // MAX precedence so they read as trailers (`load()^.value`)
-                    // and parenthesise looser operands (`(a + b)!`)
-                    Optional("?", MAX),
+                    // basedpython postfix operators render after the operand. `^`
+                    // and `!` take MAX precedence so they read as trailers
+                    // (`load()^.value`) and parenthesise looser operands (`(a + b)!`)
+                    Optional("?", OR),
                     Propagate("^", MAX),
                     Force("!", MAX),
                 );
+                // the optional type's `?` applies to the whole expression it ends, as `??`
+                // does, so it takes `or`'s precedence where it stands: `str | (int?)` and
+                // `(int?).bit_length` keep their parentheses.
+                // its operand is parenthesised as a trailer's is, since `(int | str)?`
+                // reads more plainly than the equivalent `int | str?`
+                let operand_level = if op_is_optional {
+                    precedence::MAX
+                } else {
+                    prec
+                };
                 group_if!(prec, {
                     if op_is_postfix {
-                        self.unparse_expr(operand, prec);
+                        self.unparse_expr(operand, operand_level);
                         self.p(op);
                     } else {
                         self.p(op);
@@ -2953,6 +2964,22 @@ if True:
             based_round_trip(contents),
             contents.replace('\n', LineEnding::default().as_str())
         );
+    }
+
+    /// basedpython: the optional type's `?` binds looser than `|`, so it is parenthesised
+    /// wherever an operator or a trailer follows it, or the source would read back as the
+    /// optional of a larger expression
+    #[test_case::test_case("x: str | (int?)", "x: str | (int?)" ; "right of a union")]
+    #[test_case::test_case("x: int? | str", "x: (int?) | str" ; "left of a union")]
+    #[test_case::test_case("x: (int | str)?", "x: (int | str)?" ; "over a union")]
+    #[test_case::test_case("x: int??", "x: (int?)?" ; "over an optional")]
+    #[test_case::test_case("x: list[int?]", "x: list[int?]" ; "in a subscript")]
+    #[test_case::test_case("x = (a?).b", "x = (a?).b" ; "before an attribute")]
+    #[test_case::test_case("x = (a?)[0]", "x = (a?)[0]" ; "before a subscript")]
+    #[test_case::test_case("x = a and (b?)", "x = a and (b?)" ; "right of a boolean operator")]
+    fn basedpython_optional_type_parentheses(contents: &str, expected: &str) {
+        assert_eq!(based_round_trip(contents), expected);
+        assert_eq!(based_round_trip(expected), expected);
     }
 
     /// basedpython: a match type is a clause header plus a suite of `case` blocks, and a

@@ -1,0 +1,7 @@
+# `T?` is `T | None`, so assigning one is a type alias that `TypeAlias` should
+# annotate, as assigning `T | None` is
+from collections.abc import Sequence
+
+optional = int?  # PYI026
+nested = Sequence[int?]?  # PYI026
+member = int? | str  # PYI026

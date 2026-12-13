@@ -1,0 +1,6 @@
+# `T?` is `T | None`, so assigning one is a type alias, as assigning `T | None` is
+from collections.abc import Sequence
+
+optional = int?
+nested = Sequence[int?]?
+member = int? | str

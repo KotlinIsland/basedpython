@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use ruff_python_ast::{Expr, ExprStringLiteral};
 use ruff_python_semantic::{ScopeId, Snapshot};
 
@@ -36,4 +38,7 @@ pub(crate) struct Analyze {
     pub(crate) for_loops: Vec<Snapshot>,
     pub(crate) with_statements: Vec<Snapshot>,
     pub(crate) comprehensions: Vec<Snapshot>,
+    /// the type unions of a basedpython file to check for duplicate members, which are checked once
+    /// every binding of the module is known, as the type checker reads its annotations
+    pub(crate) union_types: RefCell<Vec<Snapshot>>,
 }

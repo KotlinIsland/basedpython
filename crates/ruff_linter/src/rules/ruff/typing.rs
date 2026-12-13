@@ -50,7 +50,8 @@ enum TypingTarget<'a> {
     /// A `typing.Literal` type e.g., `Literal[1, 2, 3]`.
     Literal(Option<&'a Expr>),
 
-    /// A `typing.Optional` type e.g., `Optional[int]`.
+    /// A `typing.Optional` type e.g., `Optional[int]`, or a basedpython optional type e.g.,
+    /// `int?`.
     Optional(Option<&'a Expr>),
 
     /// A `typing.Annotated` type e.g., `Annotated[int, ...]`.
@@ -111,6 +112,9 @@ impl<'a> TypingTarget<'a> {
                 ..
             }) => Some(TypingTarget::PEP604Union(left, right)),
             Expr::NoneLiteral(_) => Some(TypingTarget::None),
+            _ if let Some(operand) = expr.as_union_optional_operand() => {
+                Some(TypingTarget::Optional(Some(operand)))
+            }
             Expr::StringLiteral(string_expr) => checker
                 .parse_type_annotation(string_expr)
                 .ok()

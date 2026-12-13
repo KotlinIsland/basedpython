@@ -165,19 +165,18 @@ fn create_fix(
 ) -> Result<Option<Fix>> {
     let semantic = checker.semantic();
 
-    let enclosing_pep604_union = semantic
-        .current_expressions()
-        .skip(1)
-        .take_while(|expr| {
-            matches!(
-                expr,
-                Expr::BinOp(ExprBinOp {
-                    op: Operator::BitOr,
-                    ..
-                })
-            )
-        })
-        .last();
+    let mut enclosing_pep604_union = None;
+    for parent in semantic.current_expressions().skip(1) {
+        match parent {
+            Expr::BinOp(ExprBinOp {
+                op: Operator::BitOr,
+                ..
+            }) => enclosing_pep604_union = Some(parent),
+            // basedpython: an `x?` has a `None` of its own, which the fix's would repeat
+            _ if parent.as_optional_type_operand().is_some() => return Ok(None),
+            _ => break,
+        }
+    }
 
     if let Some(enclosing_pep604_union) = enclosing_pep604_union {
         let mut is_fixable = true;

@@ -1,0 +1,51 @@
+---
+source: crates/ruff_linter/src/rules/flake8_pyi/mod.rs
+---
+PYI061 Use `None` rather than `Literal[None]`
+ --> PYI061_basedpython.by:5:12
+  |
+3 | from typing import Literal
+4 |
+5 | a: Literal[None]? = None  # PYI061
+  |            ^^^^
+6 | b: Literal[None, 1]? = None  # PYI061
+7 | c: Literal[None] | None = None  # PYI061
+  |
+help: Replace with `None`
+
+PYI061 Use `Literal[...] | None` rather than `Literal[None, ...]`
+ --> PYI061_basedpython.by:6:12
+  |
+5 | a: Literal[None]? = None  # PYI061
+6 | b: Literal[None, 1]? = None  # PYI061
+  |            ^^^^
+7 | c: Literal[None] | None = None  # PYI061
+8 | d: Literal[None] = None  # PYI061
+  |
+help: Replace with `Literal[...] | None`
+
+PYI061 Use `None` rather than `Literal[None]`
+ --> PYI061_basedpython.by:7:12
+  |
+5 | a: Literal[None]? = None  # PYI061
+6 | b: Literal[None, 1]? = None  # PYI061
+7 | c: Literal[None] | None = None  # PYI061
+  |            ^^^^
+8 | d: Literal[None] = None  # PYI061
+  |
+help: Replace with `None`
+
+PYI061 [*] Use `None` rather than `Literal[None]`
+ --> PYI061_basedpython.by:8:12
+  |
+6 | b: Literal[None, 1]? = None  # PYI061
+7 | c: Literal[None] | None = None  # PYI061
+8 | d: Literal[None] = None  # PYI061
+  |            ^^^^
+help: Replace with `None`
+  |
+7 | c: Literal[None] | None = None  # PYI061
+  - d: Literal[None] = None  # PYI061
+8 + d: None = None  # PYI061
+  |
+note: This is an unsafe fix and may change runtime behavior

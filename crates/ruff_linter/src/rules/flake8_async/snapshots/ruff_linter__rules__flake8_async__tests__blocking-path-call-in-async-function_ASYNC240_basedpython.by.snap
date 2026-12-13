@@ -1,0 +1,17 @@
+---
+source: crates/ruff_linter/src/rules/flake8_async/mod.rs
+---
+ASYNC240 Async functions should not perform blocking pathlib.Path operations
+ --> ASYNC240_basedpython.by:6:5
+  |
+4 | # `Path?` is `Path | None`, so a parameter annotated with it is a path
+5 | async def optional(path: Path?):
+6 |     path.exists()  # ASYNC240
+  |     ^^^^^^^^^^^
+
+ASYNC240 Async functions should not perform blocking pathlib.Path operations
+  --> ASYNC240_basedpython.by:10:5
+   |
+ 9 | async def nested(path: (str | Path)?):
+10 |     path.exists()  # ASYNC240
+   |     ^^^^^^^^^^^

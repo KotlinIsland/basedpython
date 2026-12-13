@@ -1,0 +1,15 @@
+---
+source: crates/ruff_linter/src/rules/flake8_boolean_trap/mod.rs
+---
+FBT001 Boolean-annotated positional parameter in function definition
+ --> FBT001_basedpython.by:2:14
+  |
+1 | # `bool?` is `bool | None`, so it is a boolean type hint as `bool | None` is
+2 | def optional(flag: bool?) -> None: ...  # FBT001
+  |              ^^^^
+
+FBT001 Boolean-annotated positional parameter in function definition
+ --> FBT001_basedpython.by:5:12
+  |
+5 | def nested(flag: (int | bool)?) -> None: ...  # FBT001
+  |            ^^^^

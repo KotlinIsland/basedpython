@@ -3,8 +3,8 @@
 use crate::AtomicNodeIndex;
 use crate::generated::{
     ExprBytesLiteral, ExprCall, ExprCompare, ExprDict, ExprFString, ExprList, ExprName, ExprNamed,
-    ExprSet, ExprStringLiteral, ExprTString, ExprTuple, PatternMatchAnd, PatternMatchAs,
-    PatternMatchOr, StmtClassDef, StmtImportFrom,
+    ExprSet, ExprStringLiteral, ExprTString, ExprTuple, ExprUnaryOp, PatternMatchAnd,
+    PatternMatchAs, PatternMatchOr, StmtClassDef, StmtImportFrom,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -347,6 +347,33 @@ impl Expr {
     /// Return the [`OperatorPrecedence`] of this expression
     pub fn precedence(&self) -> OperatorPrecedence {
         OperatorPrecedence::from(self)
+    }
+
+    /// basedpython: returns `T` if the expression is the optional type `T?`
+    ///
+    /// a `T?` is the union `T | None`, except over another optional (`int??`) or over a type
+    /// variable other than `Self`, where it is a distinct wrapped type. the result type `T ? E`
+    /// is a [`Operator::Result`] binary operation, not an optional type
+    pub fn as_optional_type_operand(&self) -> Option<&Expr> {
+        match self {
+            Expr::UnaryOp(ExprUnaryOp {
+                op: UnaryOp::Optional,
+                operand,
+                ..
+            }) => Some(operand),
+            _ => None,
+        }
+    }
+
+    /// basedpython: returns `T` if the expression is an optional type `T?` whose `T` is not
+    /// itself an optional type, which makes it the union `T | None`
+    ///
+    /// a `T?` over a type variable is a wrapped type too, which the syntax cannot tell apart: a
+    /// caller that relies on the union rules a type variable out from `T` itself, as matching
+    /// `T` against a known class does
+    pub fn as_union_optional_operand(&self) -> Option<&Expr> {
+        self.as_optional_type_operand()
+            .filter(|operand| operand.as_optional_type_operand().is_none())
     }
 }
 

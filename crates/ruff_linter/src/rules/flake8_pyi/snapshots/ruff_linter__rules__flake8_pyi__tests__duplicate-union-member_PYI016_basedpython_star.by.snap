@@ -1,0 +1,14 @@
+---
+source: crates/ruff_linter/src/rules/flake8_pyi/mod.rs
+---
+PYI016 [*] Duplicate union member `int`
+ --> PYI016_basedpython_star.by:6:38
+  |
+6 | def builtin(a: int? | None, b: int | int | (str?)) -> None: ...  # PYI016
+  |                                      ^^^
+help: Remove duplicate union member `int`
+  |
+5 |
+  - def builtin(a: int? | None, b: int | int | (str?)) -> None: ...  # PYI016
+6 + def builtin(a: int? | None, b: int | (str?)) -> None: ...  # PYI016
+  |

@@ -1,0 +1,150 @@
+# `T?` is `T | None`, so a `None` it repeats is a duplicate union member, as one
+# that `Optional[T]` repeats is
+import typing
+from pathlib import Path
+from typing import TYPE_CHECKING, Never, Optional, Self, TypeVar, Union
+
+
+def ok(a: int?, b: (int | str)?, c: int? | str) -> None: ...
+
+
+def optional_and_none(a: int? | None, b: Union[int?, None]) -> None: ...  # PYI016 x2
+
+
+def nested_none(a: (int | None)?, c: None?) -> None: ...  # PYI016 x2
+
+
+def nested_member(a: (int | int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+
+
+class Fluent:
+    def chain(self, other: Self? | None) -> None: ...  # PYI016
+
+
+# `T??` is a wrapped optional, distinct from `T | None`, and so is `T?` over a
+# type variable. neither has a `None` member for a union to repeat
+def wrapped(a: int?? | None, b: list[int??]) -> None: ...
+
+
+def generic[T](a: T? | None, b: T? | T, c: T??, d: typing.Annotated[T, 1]? | None) -> None: ...
+
+
+class Generic[T]:
+    def method(self, a: T? | None) -> None: ...
+
+
+Legacy = TypeVar("Legacy")
+
+
+def legacy(a: Legacy? | None) -> None: ...
+
+
+# a `T?` over a name the module does not define could be over a type variable, so
+# it is one opaque member, which supplies no `None`
+def imported(a: Path? | None) -> None: ...
+
+
+# the other members of a union with an opaque `T?` are still checked, and the fix
+# keeps the opaque member as it is
+def imported_repeated(
+    a: int | int | (Path?),  # PYI016
+    b: Path? | None | None,  # PYI016
+    c: Union[Path?, str, str],  # PYI016
+) -> None: ...
+
+
+def generic_repeated[T](a: T? | int | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+
+
+# a `?` that ends a union applies to all of it, and an optional union is never
+# wrapped, so its `None` is a member
+def imported_union(a: int | int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+
+
+# an opaque `T?` that is written twice is a repeated member like any other
+def imported_twice(a: (Path?) | (Path?)) -> None: ...  # PYI016
+
+
+# a union whose members reduce to one type variable is that type variable, so a `?`
+# over it may wrap too. the union it wraps is still checked, wherever the `?` is
+def reduced[T](
+    a: (T | T)?,  # PYI016
+    b: ((T | Never)?) | None,
+    c: Optional[(T | T)?],  # PYI016
+    d: list[(T | T)?],  # PYI016
+    e: ((T | T)?) | None,  # PYI016
+    f: (T | T)??,  # PYI016
+) -> None: ...
+
+
+# the `?` of a `T??` wraps the inner one, and the union under both is still checked,
+# as is the `None` of the inner one
+def doubled(
+    a: ((int | int)?)?,  # PYI016
+    b: (int | int)??,  # PYI016
+    c: ((int | None)?)?,  # PYI016
+    d: Union[(int | int)??, str],  # PYI016
+    e: Optional[(int | int)??],  # PYI016
+) -> None: ...
+
+
+# the fix keeps a `?` that is the union, and does not leave it over another one alone,
+# which would wrap it
+def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+
+
+# nor does it remove a `None` that made the `?` the union, as the `?` would then wrap
+# what is left
+def kept_union[T](
+    a: (T | None)?,  # PYI016
+    b: Optional[T]?,  # PYI016
+    c: ((T | None)?)?,  # PYI016
+    d: (T | None)??,  # PYI016
+) -> None: ...
+
+
+# `Annotated` is available without an import, but the linter cannot tell that a bare
+# `Annotated[T, 1]` is the type `T`, so an `x?` over it is opaque
+def implicit[T](a: Annotated[T, 1]? | None) -> None: ...
+
+
+# a name bound more than once may be a type variable, whichever binding the linter
+# sees
+if TYPE_CHECKING:
+    Shadowed = TypeVar("Shadowed")
+else:
+    class Shadowed: ...
+
+
+def shadowed(a: Shadowed? | None) -> None: ...
+
+
+# the type checker reads an annotation once every binding of the module is known, so a
+# binding after it counts too, as one that a `global` statement makes does
+def later(a: float? | None) -> None: ...
+
+
+float = TypeVar("float")
+
+
+class Later:
+    def method(self, a: str? | None) -> None: ...
+
+    str = TypeVar("str")
+
+
+def setter() -> None:
+    global bytes
+    bytes = TypeVar("bytes")
+
+
+def rebound_globally(a: bytes? | None) -> None: ...
+
+
+# a fix that keeps a `T?` member writes it in parentheses wherever it is followed
+# by more of the union
+def kept(a: Union[str, int??] | str) -> None: ...  # PYI016
+
+
+# `T? E` is a result type, which does not include `None`
+def result(a: int? None, b: (int? str) | None) -> None: ...

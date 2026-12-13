@@ -1,0 +1,8 @@
+from typing import Any
+
+
+# `Any?` is `Any | None`, so it is as dynamic as `Any | None` is
+def optional(a: Any?) -> Any?: ...  # ANN401 x2
+
+
+def result(a: Any? str) -> None: ...

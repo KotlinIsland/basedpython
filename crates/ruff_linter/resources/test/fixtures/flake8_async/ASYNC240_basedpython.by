@@ -1,0 +1,15 @@
+from pathlib import Path
+
+
+# `Path?` is `Path | None`, so a parameter annotated with it is a path
+async def optional(path: Path?):
+    path.exists()  # ASYNC240
+
+
+async def nested(path: (str | Path)?):
+    path.exists()  # ASYNC240
+
+
+# `Path??` is a wrapped optional rather than a union with `Path`
+async def wrapped(path: Path??):
+    path.exists()

@@ -16,6 +16,10 @@ mod tests {
     use crate::{assert_diagnostics, settings};
 
     #[test_case(Rule::BooleanAnnotatedPositionalParameter, Path::new("FBT.py"))]
+    #[test_case(
+        Rule::BooleanAnnotatedPositionalParameter,
+        Path::new("FBT001_basedpython.by")
+    )]
     #[test_case(Rule::BooleanPositionalParameterDefault, Path::new("FBT.py"))]
     #[test_case(Rule::BooleanPositionalValueInCall, Path::new("FBT.py"))]
     fn rules(rule_code: Rule, path: &Path) -> Result<()> {

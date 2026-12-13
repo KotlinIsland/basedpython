@@ -25,3 +25,12 @@ class ClassScoped:
     class items = []
     class var tags: list[str] = []
     class let names: list[str] = []
+
+
+# `T?` is `T | None`, so it is immutable when `T` is
+from collections.abc import Sequence
+
+
+class OptionalItems:
+    items: Sequence[int]? = []
+    tags: list[str]? = []  # RUF012

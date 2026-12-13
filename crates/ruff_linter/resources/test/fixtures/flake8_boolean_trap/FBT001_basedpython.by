@@ -1,0 +1,12 @@
+# `bool?` is `bool | None`, so it is a boolean type hint as `bool | None` is
+def optional(flag: bool?) -> None: ...  # FBT001
+
+
+def nested(flag: (int | bool)?) -> None: ...  # FBT001
+
+
+def keyword(*, flag: bool?) -> None: ...
+
+
+# `bool??` is a wrapped optional rather than a union with `bool`
+def wrapped(flag: bool??) -> None: ...

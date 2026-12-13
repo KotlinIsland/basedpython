@@ -1,0 +1,29 @@
+# `T?` is `T | None`, so it annotates the three arguments as `T | None` does
+from types import TracebackType
+
+
+class Exit:
+    def __enter__(self) -> str:
+        return "123"
+
+    def __exit__(self, exc_type: type[BaseException]?, exc_val: BaseException?, exc_tb: TracebackType?) -> bool?:
+        return False
+
+
+class AsyncExit:
+    async def __aexit__(self, typ: type[BaseException]?, exc: BaseException?, tb: TracebackType?) -> None: ...
+
+
+# `None?` has no member other than `None`
+class OnlyNone:
+    def __exit__(self, typ: None?, exc: None?, tb: None?) -> None: ...  # PYI036 x3
+
+
+# `T? E` is a result type, which does not include `None`
+class Result:
+    def __exit__(self, typ: type[BaseException]? str, exc: BaseException? str, tb: TracebackType? str) -> None: ...  # PYI036 x3
+
+
+# `T??` is a wrapped optional, not the `T | None` python passes `__exit__`
+class Wrapped:
+    def __exit__(self, typ: type[BaseException]??, exc: BaseException??, tb: TracebackType??) -> None: ...  # PYI036 x3

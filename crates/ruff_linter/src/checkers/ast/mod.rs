@@ -585,6 +585,21 @@ impl<'a> Checker<'a> {
         &self.semantic
     }
 
+    /// check the type union at the current expression for duplicate members, which in a
+    /// basedpython file is deferred until every binding of the module is known
+    fn check_union_type(&self, expr: &Expr) {
+        // whether a basedpython `x?` is the union `x | None` depends on the bindings of the name it
+        // is over, which the type checker reads once the module's are complete. python has no `x?`
+        if self.is_basedpython() {
+            self.analyze
+                .union_types
+                .borrow_mut()
+                .push(self.semantic.snapshot());
+        } else {
+            flake8_pyi::rules::duplicate_union_member(self, expr);
+        }
+    }
+
     /// The [`LinterSettings`] for the current analysis, including the enabled rules.
     pub(crate) const fn settings(&self) -> &'a LinterSettings {
         self.context.settings
@@ -3871,6 +3886,7 @@ pub(crate) fn check_ast(
     // Check docstrings, bindings, and unresolved references.
     analyze::deferred_lambdas(&mut checker);
     analyze::deferred_for_loops(&mut checker);
+    analyze::deferred_union_types(&mut checker);
     analyze::deferred_comprehensions(&mut checker);
     analyze::definitions(&mut checker);
     analyze::bindings(&checker);

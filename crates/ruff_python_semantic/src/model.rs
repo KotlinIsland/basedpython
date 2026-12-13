@@ -2150,15 +2150,17 @@ impl<'a> SemanticModel<'a> {
     }
 
     /// Return `true` if the model is directly inside an Optional (e.g., the inner `Union` in
-    /// `Optional[Union[int, str]]`).
+    /// `Optional[Union[int, str]]` or in basedpython's `(int | str)?`).
     pub fn inside_optional(&self) -> bool {
         let mut parent_expressions = self.current_expressions().skip(1);
-        matches!(
-            parent_expressions.next(),
+        match parent_expressions.next() {
             // The parent expression is a single `typing.Optional`.
             // Ex) `Optional[EXPR]`
-            Some(Expr::Subscript(parent)) if self.match_typing_expr(&parent.value, "Optional")
-        )
+            Some(Expr::Subscript(parent)) => self.match_typing_expr(&parent.value, "Optional"),
+            // Ex) `EXPR?`
+            Some(parent) => parent.as_optional_type_operand().is_some(),
+            None => false,
+        }
     }
 
     /// Return `true` if the model is in a nested literal expression (e.g., the inner `Literal` in

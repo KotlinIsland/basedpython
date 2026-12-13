@@ -343,6 +343,10 @@ pub fn is_immutable_annotation(
                 && is_immutable_annotation(right, semantic, extend_immutable_calls)
         }
         Expr::NoneLiteral(_) => true,
+        // Ex) `x?`
+        _ if let Some(operand) = expr.as_union_optional_operand() => {
+            is_immutable_annotation(operand, semantic, extend_immutable_calls)
+        }
         _ => false,
     }
 }
@@ -473,7 +477,8 @@ pub fn is_sys_version_block(stmt: &ast::StmtIf, semantic: &SemanticModel) -> boo
 
 /// Traverse a "union" type annotation, applying `func` to each union member.
 ///
-/// Supports traversal of `Union` and `|` union expressions.
+/// Supports traversal of `Union` and `|` union expressions. An `Optional[x]` or basedpython `x?`
+/// member is not traversed, and is passed to `func` whole.
 ///
 /// The function is called with each expression in the union (excluding declarations of nested
 /// unions) and the parent expression.
@@ -486,12 +491,34 @@ where
 
 /// Traverse a "union" type annotation, applying `func` to each union member.
 ///
-/// Supports traversal of `Union`, `|`, and `Optional` union expressions.
+/// Supports traversal of `Union`, `|`, `Optional` and basedpython `x?` union expressions.
 ///
 /// The function is called with each expression in the union (excluding declarations of nested
-/// unions) and the parent expression.
+/// unions) and the parent expression. An optional has no expression for its `None` member, so
+/// `func` is called with the expression standing in for it before the optional's operand: the
+/// `Optional` name of `Optional[x]`, whose parent is the subscript, or the whole `x?`, which is
+/// its own parent.
+///
+/// a basedpython `x??` is a wrapped type rather than a union, and is passed to `func` whole. an
+/// `x?` over a type variable is a wrapped type too, which the traversal cannot tell apart, so it
+/// is traversed: a caller that treats members as opaque rules type variables out with
+/// [`traverse_union_and_optional_where`] (see [`Expr::as_union_optional_operand`])
 pub fn traverse_union_and_optional<'a, F>(func: &mut F, semantic: &SemanticModel, expr: &'a Expr)
 where
+    F: FnMut(&'a Expr, &'a Expr),
+{
+    traverse_union_and_optional_where(func, semantic, expr, |_, _| true);
+}
+
+/// traverse a union as [`traverse_union_and_optional`] does, except that a basedpython `x?` for
+/// which `is_union_optional` returns false is not traversed, and is passed to `func` whole as a
+/// member
+pub fn traverse_union_and_optional_where<'a, F>(
+    func: &mut F,
+    semantic: &SemanticModel,
+    expr: &'a Expr,
+    is_union_optional: fn(&Expr, &SemanticModel) -> bool,
+) where
     F: FnMut(&'a Expr, &'a Expr),
 {
     traverse_union_options(
@@ -499,7 +526,7 @@ where
         semantic,
         expr,
         UnionTraversalOptions {
-            traverse_optional: true,
+            optional: Some(is_union_optional),
         },
     );
 }
@@ -509,7 +536,9 @@ where
 ///
 /// See also [`traverse_union_options`].
 struct UnionTraversalOptions {
-    traverse_optional: bool,
+    /// whether `Optional[x]` is traversed, and which basedpython `x?` that
+    /// [`Expr::as_union_optional_operand`] accepts are: none if this is `None`
+    optional: Option<fn(&Expr, &SemanticModel) -> bool>,
 }
 
 fn traverse_union_options<'a, F>(
@@ -570,11 +599,21 @@ fn traverse_union_options<'a, F>(
                 return;
             }
             // Ex) `Optional[x]`
-            if options.traverse_optional && semantic.match_typing_expr(value, "Optional") {
+            if options.optional.is_some() && semantic.match_typing_expr(value, "Optional") {
                 inner(func, semantic, value, Some(expr), options);
                 inner(func, semantic, slice, Some(expr), options);
                 return;
             }
+        }
+
+        // Ex) `x?`
+        if let Some(is_union_optional) = options.optional
+            && let Some(operand) = expr.as_union_optional_operand()
+            && is_union_optional(expr, semantic)
+        {
+            func(expr, expr);
+            inner(func, semantic, operand, Some(expr), options);
+            return;
         }
 
         // Otherwise, call the function on expression, if it's not the top-level expression.

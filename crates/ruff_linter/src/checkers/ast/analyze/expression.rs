@@ -114,7 +114,7 @@ pub(crate) fn expression(expr: &Expr, checker: &Checker) {
                     if checker.is_rule_enabled(Rule::DuplicateUnionMember)
                         && !checker.semantic.inside_optional()
                     {
-                        flake8_pyi::rules::duplicate_union_member(checker, expr);
+                        checker.check_union_type(expr);
                     }
                     if checker.is_rule_enabled(Rule::LiteralUnionWithSupertype) {
                         flake8_pyi::rules::literal_union_with_supertype(checker, expr);
@@ -1411,7 +1411,7 @@ pub(crate) fn expression(expr: &Expr, checker: &Checker) {
                     && checker.semantic.in_type_definition()
                     && !checker.semantic.inside_optional()
                 {
-                    flake8_pyi::rules::duplicate_union_member(checker, expr);
+                    checker.check_union_type(expr);
                 }
                 if checker.is_rule_enabled(Rule::UnnecessaryLiteralUnion) {
                     flake8_pyi::rules::unnecessary_literal_union(checker, expr);
@@ -1451,6 +1451,15 @@ pub(crate) fn expression(expr: &Expr, checker: &Checker) {
             }
             if checker.is_rule_enabled(Rule::DoubleNegation) {
                 flake8_simplify::rules::double_negation(checker, expr, *op, operand);
+            }
+            // Ex) `str?`, which is `str | None`, and `(int | int)??`, which wraps a union. whether
+            // an `x?` is a union is known only once the module's bindings are, so the rule decides
+            // which `x?` to check
+            if expr.as_optional_type_operand().is_some()
+                && checker.is_rule_enabled(Rule::DuplicateUnionMember)
+                && checker.semantic.in_type_definition()
+            {
+                checker.check_union_type(expr);
             }
         }
         // basedpython: `x is T` is a type test, whose right-hand side is a type

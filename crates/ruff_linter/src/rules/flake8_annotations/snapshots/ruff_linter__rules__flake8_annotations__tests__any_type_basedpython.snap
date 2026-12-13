@@ -1,0 +1,16 @@
+---
+source: crates/ruff_linter/src/rules/flake8_annotations/mod.rs
+---
+ANN401 Dynamically typed expressions (typing.Any) are disallowed in `a`
+ --> ANN401_basedpython.by:5:17
+  |
+4 | # `Any?` is `Any | None`, so it is as dynamic as `Any | None` is
+5 | def optional(a: Any?) -> Any?: ...  # ANN401 x2
+  |                 ^^^^
+
+ANN401 Dynamically typed expressions (typing.Any) are disallowed in `optional`
+ --> ANN401_basedpython.by:5:26
+  |
+4 | # `Any?` is `Any | None`, so it is as dynamic as `Any | None` is
+5 | def optional(a: Any?) -> Any?: ...  # ANN401 x2
+  |                          ^^^^

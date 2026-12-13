@@ -400,7 +400,8 @@ fn is_valid_default_value_with_annotation(
     false
 }
 
-/// Returns `true` if an [`Expr`] appears to be a valid PEP 604 union. (e.g. `int | None`)
+/// Returns `true` if an [`Expr`] appears to be a valid PEP 604 union (e.g. `int | None`), or a
+/// basedpython optional type (e.g. `int?`).
 fn is_valid_pep_604_union(annotation: &Expr) -> bool {
     /// Returns `true` if an [`Expr`] appears to be a valid PEP 604 union member.
     fn is_valid_pep_604_union_member(value: &Expr) -> bool {
@@ -413,8 +414,16 @@ fn is_valid_pep_604_union(annotation: &Expr) -> bool {
                 node_index: _,
             }) => is_valid_pep_604_union_member(left) && is_valid_pep_604_union_member(right),
             Expr::Name(_) | Expr::Subscript(_) | Expr::Attribute(_) | Expr::NoneLiteral(_) => true,
+            _ if let Some(operand) = value.as_optional_type_operand() => {
+                is_valid_pep_604_union_member(operand)
+            }
             _ => false,
         }
+    }
+
+    // Ex) `int?`
+    if let Some(operand) = annotation.as_optional_type_operand() {
+        return is_valid_pep_604_union_member(operand);
     }
 
     // The top-level expression must be a bit-or operation.

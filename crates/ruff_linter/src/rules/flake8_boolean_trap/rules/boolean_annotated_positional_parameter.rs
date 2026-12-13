@@ -203,6 +203,10 @@ fn match_annotation_to_complex_bool(annotation: &Expr, semantic: &SemanticModel)
                 false
             }
         }
+        // Ex) `bool?`
+        _ if let Some(operand) = annotation.as_union_optional_operand() => {
+            match_annotation_to_complex_bool(operand, semantic)
+        }
         _ => false,
     }
 }

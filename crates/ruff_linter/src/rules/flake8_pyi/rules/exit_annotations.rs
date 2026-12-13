@@ -440,11 +440,21 @@ fn check_positional_args_for_overloaded_method(
     );
 }
 
-/// Return the non-`None` annotation element of a PEP 604-style union or `Optional` annotation.
+/// Return the non-`None` annotation element of a PEP 604-style union, `Optional` or basedpython
+/// `x?` annotation.
 fn non_none_annotation_element<'a>(
     annotation: &'a Expr,
     semantic: &SemanticModel,
 ) -> Option<&'a Expr> {
+    // E.g., `int?`
+    if let Some(operand) = annotation.as_union_optional_operand() {
+        return if operand.is_none_literal_expr() {
+            None
+        } else {
+            Some(operand)
+        };
+    }
+
     // E.g., `typing.Union` or `typing.Optional`
     if let Expr::Subscript(ExprSubscript { value, slice, .. }) = annotation {
         let qualified_name = semantic.resolve_qualified_name(value)?;

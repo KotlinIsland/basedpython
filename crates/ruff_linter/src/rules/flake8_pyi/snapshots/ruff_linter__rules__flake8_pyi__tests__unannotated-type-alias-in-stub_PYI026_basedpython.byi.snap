@@ -1,0 +1,59 @@
+---
+source: crates/ruff_linter/src/rules/flake8_pyi/mod.rs
+---
+PYI026 [*] Use `typing.TypeAlias` for type alias, e.g., `optional: TypeAlias = int?`
+ --> PYI026_basedpython.byi:5:1
+  |
+3 | from collections.abc import Sequence
+4 |
+5 | optional = int?  # PYI026
+  | ^^^^^^^^
+6 | nested = Sequence[int?]?  # PYI026
+7 | member = int? | str  # PYI026
+  |
+help: Add `TypeAlias` annotation
+  |
+3 | from collections.abc import Sequence
+4 + from typing import TypeAlias
+5 |
+  - optional = int?  # PYI026
+6 + optional: TypeAlias = int?  # PYI026
+7 | nested = Sequence[int?]?  # PYI026
+  |
+
+PYI026 [*] Use `typing.TypeAlias` for type alias, e.g., `nested: TypeAlias = Sequence[int?]?`
+ --> PYI026_basedpython.byi:6:1
+  |
+5 | optional = int?  # PYI026
+6 | nested = Sequence[int?]?  # PYI026
+  | ^^^^^^
+7 | member = int? | str  # PYI026
+  |
+help: Add `TypeAlias` annotation
+  |
+3 | from collections.abc import Sequence
+4 + from typing import TypeAlias
+5 |
+6 | optional = int?  # PYI026
+  - nested = Sequence[int?]?  # PYI026
+7 + nested: TypeAlias = Sequence[int?]?  # PYI026
+8 | member = int? | str  # PYI026
+  |
+
+PYI026 [*] Use `typing.TypeAlias` for type alias, e.g., `member: TypeAlias = (int?) | str`
+ --> PYI026_basedpython.byi:7:1
+  |
+5 | optional = int?  # PYI026
+6 | nested = Sequence[int?]?  # PYI026
+7 | member = int? | str  # PYI026
+  | ^^^^^^
+help: Add `TypeAlias` annotation
+  |
+3 | from collections.abc import Sequence
+4 + from typing import TypeAlias
+5 |
+6 | optional = int?  # PYI026
+7 | nested = Sequence[int?]?  # PYI026
+  - member = int? | str  # PYI026
+8 + member: TypeAlias = int? | str  # PYI026
+  |

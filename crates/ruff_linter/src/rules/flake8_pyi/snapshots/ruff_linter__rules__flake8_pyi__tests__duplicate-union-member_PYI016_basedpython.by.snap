@@ -1,0 +1,499 @@
+---
+source: crates/ruff_linter/src/rules/flake8_pyi/mod.rs
+---
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:11:33
+   |
+11 | def optional_and_none(a: int? | None, b: Union[int?, None]) -> None: ...  # PYI016 x2
+   |                                 ^^^^
+help: Remove duplicate union member `None`
+   |
+10 |
+   - def optional_and_none(a: int? | None, b: Union[int?, None]) -> None: ...  # PYI016 x2
+11 + def optional_and_none(a: None | int, b: Union[int?, None]) -> None: ...  # PYI016 x2
+12 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:11:54
+   |
+11 | def optional_and_none(a: int? | None, b: Union[int?, None]) -> None: ...  # PYI016 x2
+   |                                                      ^^^^
+help: Remove duplicate union member `None`
+   |
+10 |
+   - def optional_and_none(a: int? | None, b: Union[int?, None]) -> None: ...  # PYI016 x2
+11 + def optional_and_none(a: int? | None, b: None | int) -> None: ...  # PYI016 x2
+12 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:14:27
+   |
+14 | def nested_none(a: (int | None)?, c: None?) -> None: ...  # PYI016 x2
+   |                           ^^^^
+help: Remove duplicate union member `None`
+   |
+13 |
+   - def nested_none(a: (int | None)?, c: None?) -> None: ...  # PYI016 x2
+14 + def nested_none(a: (int)?, c: None?) -> None: ...  # PYI016 x2
+15 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:14:38
+   |
+14 | def nested_none(a: (int | None)?, c: None?) -> None: ...  # PYI016 x2
+   |                                      ^^^^
+help: Remove duplicate union member `None`
+   |
+13 |
+   - def nested_none(a: (int | None)?, c: None?) -> None: ...  # PYI016 x2
+14 + def nested_none(a: (int | None)?, c: None) -> None: ...  # PYI016 x2
+15 |
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:17:29
+   |
+17 | def nested_member(a: (int | int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+   |                             ^^^
+help: Remove duplicate union member `int`
+   |
+16 |
+   - def nested_member(a: (int | int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+17 + def nested_member(a: (int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+18 |
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:17:51
+   |
+17 | def nested_member(a: (int | int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+   |                                                   ^^^
+help: Remove duplicate union member `int`
+   |
+16 |
+   - def nested_member(a: (int | int)?, b: Union[int?, int]) -> None: ...  # PYI016 x2
+17 + def nested_member(a: (int | int)?, b: None | int) -> None: ...  # PYI016 x2
+18 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:21:36
+   |
+20 | class Fluent:
+21 |     def chain(self, other: Self? | None) -> None: ...  # PYI016
+   |                                    ^^^^
+help: Remove duplicate union member `None`
+   |
+20 | class Fluent:
+   -     def chain(self, other: Self? | None) -> None: ...  # PYI016
+21 +     def chain(self, other: None | Self) -> None: ...  # PYI016
+22 |
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:50:14
+   |
+48 | # keeps the opaque member as it is
+49 | def imported_repeated(
+50 |     a: int | int | (Path?),  # PYI016
+   |              ^^^
+51 |     b: Path? | None | None,  # PYI016
+52 |     c: Union[Path?, str, str],  # PYI016
+   |
+help: Remove duplicate union member `int`
+   |
+49 | def imported_repeated(
+   -     a: int | int | (Path?),  # PYI016
+50 +     a: int | (Path?),  # PYI016
+51 |     b: Path? | None | None,  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:51:23
+   |
+49 | def imported_repeated(
+50 |     a: int | int | (Path?),  # PYI016
+51 |     b: Path? | None | None,  # PYI016
+   |                       ^^^^
+52 |     c: Union[Path?, str, str],  # PYI016
+53 | ) -> None: ...
+   |
+help: Remove duplicate union member `None`
+   |
+50 |     a: int | int | (Path?),  # PYI016
+   -     b: Path? | None | None,  # PYI016
+51 +     b: (Path?) | None,  # PYI016
+52 |     c: Union[Path?, str, str],  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `str`
+  --> PYI016_basedpython.by:52:26
+   |
+50 |     a: int | int | (Path?),  # PYI016
+51 |     b: Path? | None | None,  # PYI016
+52 |     c: Union[Path?, str, str],  # PYI016
+   |                          ^^^
+53 | ) -> None: ...
+   |
+help: Remove duplicate union member `str`
+   |
+51 |     b: Path? | None | None,  # PYI016
+   -     c: Union[Path?, str, str],  # PYI016
+52 +     c: Union[Path?, str],  # PYI016
+53 | ) -> None: ...
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:56:39
+   |
+56 | def generic_repeated[T](a: T? | int | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+   |                                       ^^^
+help: Remove duplicate union member `int`
+   |
+55 |
+   - def generic_repeated[T](a: T? | int | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+56 + def generic_repeated[T](a: (T?) | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+57 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:56:63
+   |
+56 | def generic_repeated[T](a: T? | int | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+   |                                                               ^^^^
+help: Remove duplicate union member `None`
+   |
+55 |
+   - def generic_repeated[T](a: T? | int | int, b: Union[int?, T?, None]) -> None: ...  # PYI016 x2
+56 + def generic_repeated[T](a: T? | int | int, b: None | int | (T?)) -> None: ...  # PYI016 x2
+57 |
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:61:29
+   |
+59 | # a `?` that ends a union applies to all of it, and an optional union is never
+60 | # wrapped, so its `None` is a member
+61 | def imported_union(a: int | int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+   |                             ^^^
+help: Remove duplicate union member `int`
+   |
+60 | # wrapped, so its `None` is a member
+   - def imported_union(a: int | int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+61 + def imported_union(a: int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+62 |
+   |
+
+PYI016 Duplicate union member `None`
+  --> PYI016_basedpython.by:61:45
+   |
+59 | # a `?` that ends a union applies to all of it, and an optional union is never
+60 | # wrapped, so its `None` is a member
+61 | def imported_union(a: int | int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+   |                                             ^^^^
+help: Remove duplicate union member `None`
+
+PYI016 Duplicate union member `Path`
+  --> PYI016_basedpython.by:61:59
+   |
+59 | # a `?` that ends a union applies to all of it, and an optional union is never
+60 | # wrapped, so its `None` is a member
+61 | def imported_union(a: int | int | Path?, b: None | Path | Path?) -> None: ...  # PYI016 x3
+   |                                                           ^^^^
+help: Remove duplicate union member `Path`
+
+PYI016 [*] Duplicate union member `Path?`
+  --> PYI016_basedpython.by:65:34
+   |
+64 | # an opaque `T?` that is written twice is a repeated member like any other
+65 | def imported_twice(a: (Path?) | (Path?)) -> None: ...  # PYI016
+   |                                  ^^^^^
+help: Remove duplicate union member `Path?`
+   |
+64 | # an opaque `T?` that is written twice is a repeated member like any other
+   - def imported_twice(a: (Path?) | (Path?)) -> None: ...  # PYI016
+65 + def imported_twice(a: Path?) -> None: ...  # PYI016
+66 |
+   |
+
+PYI016 [*] Duplicate union member `T`
+  --> PYI016_basedpython.by:71:13
+   |
+69 | # over it may wrap too. the union it wraps is still checked, wherever the `?` is
+70 | def reduced[T](
+71 |     a: (T | T)?,  # PYI016
+   |             ^
+72 |     b: ((T | Never)?) | None,
+73 |     c: Optional[(T | T)?],  # PYI016
+   |
+help: Remove duplicate union member `T`
+   |
+70 | def reduced[T](
+   -     a: (T | T)?,  # PYI016
+71 +     a: (T)?,  # PYI016
+72 |     b: ((T | Never)?) | None,
+   |
+
+PYI016 [*] Duplicate union member `T`
+  --> PYI016_basedpython.by:73:22
+   |
+71 |     a: (T | T)?,  # PYI016
+72 |     b: ((T | Never)?) | None,
+73 |     c: Optional[(T | T)?],  # PYI016
+   |                      ^
+74 |     d: list[(T | T)?],  # PYI016
+75 |     e: ((T | T)?) | None,  # PYI016
+   |
+help: Remove duplicate union member `T`
+   |
+72 |     b: ((T | Never)?) | None,
+   -     c: Optional[(T | T)?],  # PYI016
+73 +     c: Optional[(T)?],  # PYI016
+74 |     d: list[(T | T)?],  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `T`
+  --> PYI016_basedpython.by:74:18
+   |
+72 |     b: ((T | Never)?) | None,
+73 |     c: Optional[(T | T)?],  # PYI016
+74 |     d: list[(T | T)?],  # PYI016
+   |                  ^
+75 |     e: ((T | T)?) | None,  # PYI016
+76 |     f: (T | T)??,  # PYI016
+   |
+help: Remove duplicate union member `T`
+   |
+73 |     c: Optional[(T | T)?],  # PYI016
+   -     d: list[(T | T)?],  # PYI016
+74 +     d: list[(T)?],  # PYI016
+75 |     e: ((T | T)?) | None,  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `T`
+  --> PYI016_basedpython.by:75:14
+   |
+73 |     c: Optional[(T | T)?],  # PYI016
+74 |     d: list[(T | T)?],  # PYI016
+75 |     e: ((T | T)?) | None,  # PYI016
+   |              ^
+76 |     f: (T | T)??,  # PYI016
+77 | ) -> None: ...
+   |
+help: Remove duplicate union member `T`
+   |
+74 |     d: list[(T | T)?],  # PYI016
+   -     e: ((T | T)?) | None,  # PYI016
+75 +     e: ((T)?) | None,  # PYI016
+76 |     f: (T | T)??,  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `T`
+  --> PYI016_basedpython.by:76:13
+   |
+74 |     d: list[(T | T)?],  # PYI016
+75 |     e: ((T | T)?) | None,  # PYI016
+76 |     f: (T | T)??,  # PYI016
+   |             ^
+77 | ) -> None: ...
+   |
+help: Remove duplicate union member `T`
+   |
+75 |     e: ((T | T)?) | None,  # PYI016
+   -     f: (T | T)??,  # PYI016
+76 +     f: (T)??,  # PYI016
+77 | ) -> None: ...
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:83:16
+   |
+81 | # as is the `None` of the inner one
+82 | def doubled(
+83 |     a: ((int | int)?)?,  # PYI016
+   |                ^^^
+84 |     b: (int | int)??,  # PYI016
+85 |     c: ((int | None)?)?,  # PYI016
+   |
+help: Remove duplicate union member `int`
+   |
+82 | def doubled(
+   -     a: ((int | int)?)?,  # PYI016
+83 +     a: ((int)?)?,  # PYI016
+84 |     b: (int | int)??,  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:84:15
+   |
+82 | def doubled(
+83 |     a: ((int | int)?)?,  # PYI016
+84 |     b: (int | int)??,  # PYI016
+   |               ^^^
+85 |     c: ((int | None)?)?,  # PYI016
+86 |     d: Union[(int | int)??, str],  # PYI016
+   |
+help: Remove duplicate union member `int`
+   |
+83 |     a: ((int | int)?)?,  # PYI016
+   -     b: (int | int)??,  # PYI016
+84 +     b: (int)??,  # PYI016
+85 |     c: ((int | None)?)?,  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:85:16
+   |
+83 |     a: ((int | int)?)?,  # PYI016
+84 |     b: (int | int)??,  # PYI016
+85 |     c: ((int | None)?)?,  # PYI016
+   |                ^^^^
+86 |     d: Union[(int | int)??, str],  # PYI016
+87 |     e: Optional[(int | int)??],  # PYI016
+   |
+help: Remove duplicate union member `None`
+   |
+84 |     b: (int | int)??,  # PYI016
+   -     c: ((int | None)?)?,  # PYI016
+85 +     c: ((int)?)?,  # PYI016
+86 |     d: Union[(int | int)??, str],  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:86:21
+   |
+84 |     b: (int | int)??,  # PYI016
+85 |     c: ((int | None)?)?,  # PYI016
+86 |     d: Union[(int | int)??, str],  # PYI016
+   |                     ^^^
+87 |     e: Optional[(int | int)??],  # PYI016
+88 | ) -> None: ...
+   |
+help: Remove duplicate union member `int`
+   |
+85 |     c: ((int | None)?)?,  # PYI016
+   -     d: Union[(int | int)??, str],  # PYI016
+86 +     d: Union[(int)??, str],  # PYI016
+87 |     e: Optional[(int | int)??],  # PYI016
+   |
+
+PYI016 [*] Duplicate union member `int`
+  --> PYI016_basedpython.by:87:24
+   |
+85 |     c: ((int | None)?)?,  # PYI016
+86 |     d: Union[(int | int)??, str],  # PYI016
+87 |     e: Optional[(int | int)??],  # PYI016
+   |                        ^^^
+88 | ) -> None: ...
+   |
+help: Remove duplicate union member `int`
+   |
+86 |     d: Union[(int | int)??, str],  # PYI016
+   -     e: Optional[(int | int)??],  # PYI016
+87 +     e: Optional[(int)??],  # PYI016
+88 | ) -> None: ...
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:93:32
+   |
+91 | # the fix keeps a `?` that is the union, and does not leave it over another one alone,
+92 | # which would wrap it
+93 | def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+   |                                ^^^^
+help: Remove duplicate union member `None`
+   |
+92 | # which would wrap it
+   - def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+93 + def kept_optional[T](a: (int)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+94 |
+   |
+
+PYI016 [*] Duplicate union member `None`
+  --> PYI016_basedpython.by:93:54
+   |
+91 | # the fix keeps a `?` that is the union, and does not leave it over another one alone,
+92 | # which would wrap it
+93 | def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+   |                                                      ^^^^
+help: Remove duplicate union member `None`
+   |
+92 | # which would wrap it
+   - def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+93 + def kept_optional[T](a: (int | None)?, b: Union[int, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+94 |
+   |
+
+PYI016 Duplicate union member `None`
+  --> PYI016_basedpython.by:93:76
+   |
+91 | # the fix keeps a `?` that is the union, and does not leave it over another one alone,
+92 | # which would wrap it
+93 | def kept_optional[T](a: (int | None)?, b: Union[int, None, str]?, c: (T? | None)?) -> None: ...  # PYI016 x3
+   |                                                                            ^^^^
+help: Remove duplicate union member `None`
+
+PYI016 Duplicate union member `None`
+   --> PYI016_basedpython.by:99:13
+    |
+ 97 | # what is left
+ 98 | def kept_union[T](
+ 99 |     a: (T | None)?,  # PYI016
+    |             ^^^^
+100 |     b: Optional[T]?,  # PYI016
+101 |     c: ((T | None)?)?,  # PYI016
+    |
+help: Remove duplicate union member `None`
+
+PYI016 Duplicate union member `None`
+   --> PYI016_basedpython.by:100:8
+    |
+ 98 | def kept_union[T](
+ 99 |     a: (T | None)?,  # PYI016
+100 |     b: Optional[T]?,  # PYI016
+    |        ^^^^^^^^
+101 |     c: ((T | None)?)?,  # PYI016
+102 |     d: (T | None)??,  # PYI016
+    |
+help: Remove duplicate union member `None`
+
+PYI016 Duplicate union member `None`
+   --> PYI016_basedpython.by:101:14
+    |
+ 99 |     a: (T | None)?,  # PYI016
+100 |     b: Optional[T]?,  # PYI016
+101 |     c: ((T | None)?)?,  # PYI016
+    |              ^^^^
+102 |     d: (T | None)??,  # PYI016
+103 | ) -> None: ...
+    |
+help: Remove duplicate union member `None`
+
+PYI016 Duplicate union member `None`
+   --> PYI016_basedpython.by:102:13
+    |
+100 |     b: Optional[T]?,  # PYI016
+101 |     c: ((T | None)?)?,  # PYI016
+102 |     d: (T | None)??,  # PYI016
+    |             ^^^^
+103 | ) -> None: ...
+    |
+help: Remove duplicate union member `None`
+
+PYI016 [*] Duplicate union member `str`
+   --> PYI016_basedpython.by:146:33
+    |
+144 | # a fix that keeps a `T?` member writes it in parentheses wherever it is followed
+145 | # by more of the union
+146 | def kept(a: Union[str, int??] | str) -> None: ...  # PYI016
+    |                                 ^^^
+help: Remove duplicate union member `str`
+    |
+145 | # by more of the union
+    - def kept(a: Union[str, int??] | str) -> None: ...  # PYI016
+146 + def kept(a: str | ((int?)?)) -> None: ...  # PYI016
+147 |
+    |
