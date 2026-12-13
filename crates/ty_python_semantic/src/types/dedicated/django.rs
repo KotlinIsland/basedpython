@@ -9690,7 +9690,14 @@ pub(in crate::types) fn resolves_added_name<'db>(
 pub(in crate::types) fn adds_queryset_names(method: &str) -> bool {
     matches!(
         method,
-        "annotate" | "alias" | "values" | "values_list" | "dates" | "datetimes" | "extra"
+        "annotate"
+            | "alias"
+            | "values"
+            | "values_list"
+            | "dates"
+            | "datetimes"
+            | "extra"
+            | "prefetch_related"
     )
 }
 
@@ -10385,6 +10392,30 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
         |ty: Option<Type<'db>>| ty.is_some_and(|ty| ty.is_assignable_to(db, env, any_name));
     match method {
         "dates" | "datetimes" => names.annotations = any_name,
+        // `prefetch_related(None)` clears the lookups, and each other lookup is one more
+        "prefetch_related" => {
+            let mut rows = row_attributes(db, names.rows);
+            let arguments: Vec<_> = arguments.into_iter().collect();
+            if let [argument] = arguments.as_slice()
+                && matches!(argument.kind, Argument::Positional)
+                && argument.ty.is_some_and(|ty| ty.is_none(db))
+            {
+                // what an annotation set stays, and every other attribute is a `to_attr`
+                rows.retain(|(name, _)| {
+                    name_set_has(db, names.annotations, name.as_str()) != Some(false)
+                });
+            } else if let Some(model) = queryset_or_manager_model(db, env, receiver) {
+                for argument in &arguments {
+                    if let (Argument::Positional, Some(ty)) = (argument.kind, argument.ty)
+                        && let Some((name, ty)) = prefetched_attribute(db, env, model, ty)
+                    {
+                        rows.retain(|(existing, _)| *existing != name);
+                        rows.push((name, ty));
+                    }
+                }
+            }
+            names.rows = row_attributes_type(db, env, rows);
+        }
         // `extra()` adds the names its `select`, its first parameter, gives, which aren't read
         "extra" => {
             let mut positional = 0;
@@ -10499,6 +10530,67 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
     };
     // a `@final` queryset class has no instance that is also a `DjangoQueryNames`
     (!refined.is_never()).then_some(refined)
+}
+
+/// the attribute a `Prefetch` of type `prefetch`, given to `prefetch_related()` on a queryset of
+/// `model`, has django set on each row, by its `to_attr`: `None` where it sets none, or the
+/// `to_attr` isn't a literal
+///
+/// django sets it on the objects the lookup ends at, so a row has it only for a lookup of a
+/// single attribute. it is the object the attribute's relation leads to, `None` where there is
+/// none, for a forward relation, and a `list` of them for a relation a manager reads. they are
+/// rows of the `Prefetch`'s `queryset`, which the stubs type as a queryset of django's `Model`
+/// where none is given, and otherwise rows of the related model's own
+fn prefetched_attribute<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    prefetch: Type<'db>,
+) -> Option<(Name, Type<'db>)> {
+    let class = nominal_class(db, env, prefetch)?;
+    if !is_class_named(db, class, "django.db.models.query", "Prefetch") {
+        return None;
+    }
+    let ClassType::Generic(alias) = class else {
+        return None;
+    };
+    let [lookup, queryset, to_attr] = alias.specialization(db).types(db) else {
+        return None;
+    };
+    let to_attr = Name::new(to_attr.as_string_literal()?.value(db));
+    let lookup = lookup.as_string_literal()?.value(db);
+    if lookup.contains("__") {
+        return None;
+    }
+    let rows_of =
+        |related: StaticClassLiteral<'db>| match queryset_or_manager_model(db, env, *queryset) {
+            Some(given) if given == related => {
+                queryset.iterate(db, env).homogeneous_element_type(db, env)
+            }
+            Some(given) if given.is_known(db, KnownClass::DjangoModel) => {
+                Type::instance(db, env, related.default_specialization(db))
+            }
+            _ => Type::unknown(),
+        };
+    let accessor = Type::instance(db, env, model.default_specialization(db))
+        .member(db, env, lookup)
+        .place
+        .ignore_possibly_undefined();
+    let ty = match accessor {
+        Some(accessor) if is_manager(db, env, accessor) == Some(true) => {
+            queryset_or_manager_model(db, env, accessor).map_or_else(Type::unknown, |related| {
+                KnownClass::List.to_specialized_instance(db, env, &[rows_of(related)])
+            })
+        }
+        Some(accessor) => {
+            let related = accessor.filter_union(db, env, |element| !element.is_none(db));
+            instance_model(db, env, related).map_or_else(Type::unknown, |related| {
+                UnionType::from_two_elements(db, env, rows_of(related), Type::none(db, env))
+            })
+        }
+        None => Type::unknown(),
+    };
+    Some((to_attr, ty))
 }
 
 /// whether `key` is a keyword the method `method` declares itself, rather than

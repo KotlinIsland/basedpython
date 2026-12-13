@@ -4814,6 +4814,40 @@ counted.get_or_create(title="x")[0].n
 counted.get().m
 ```
 
+A `Prefetch` given to `prefetch_related()` with a `to_attr` gives a row that attribute: a `list` of
+the related rows for a relation a manager reads, and the related row or `None` for a forward one.
+The related rows are the `Prefetch`'s queryset's, with the attributes it gives them. Django sets the
+attribute on the objects a lookup ends at, so a lookup through a relation gives the row none, and
+`prefetch_related(None)` clears the lookups:
+
+`prefetch_to_attr.py`:
+
+```py
+from django.db.models import Count, Prefetch
+from main import Author, Post
+
+posted = Author.objects.prefetch_related(Prefetch("post_set", to_attr="posts"))
+reveal_type(posted.get().posts)  # revealed: list[Post]
+written = Post.objects.prefetch_related(Prefetch("author", to_attr="writer"))
+reveal_type(written.get().writer)  # revealed: Author | None
+labelled = Post.objects.prefetch_related(Prefetch("tags", to_attr="labels"))
+reveal_type(labelled.get().labels)  # revealed: list[Tag]
+
+counted = Post.objects.annotate(n=Count("tags"))
+posted_counted = Author.objects.prefetch_related(Prefetch("post_set", queryset=counted, to_attr="posts"))
+reveal_type(posted_counted.get().posts[0].n)  # revealed: int
+posted.filter(name="a").get().posts  # ok
+
+# error: [missing-attribute] "Object of type `Author` has no attribute `tagged`"
+Author.objects.prefetch_related(Prefetch("post_set__tags", to_attr="tagged")).get().tagged
+# error: [missing-attribute] "Object of type `Author` has no attribute `posts`"
+posted.prefetch_related(None).get().posts
+# error: [missing-attribute] "Object of type `Author` has no attribute `posts`"
+Author.objects.prefetch_related("post_set").get().posts
+# error: [missing-attribute] "Object of type `Author` has no attribute `posts`"
+posted.create(name="a").posts
+```
+
 `alias()` and the keywords of `values()` add names as `annotate()` does, and `annotate()` adds them
 to a queryset of `values()` rows:
 
