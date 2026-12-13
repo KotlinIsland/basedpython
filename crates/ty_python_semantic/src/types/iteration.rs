@@ -419,7 +419,17 @@ impl<'db> Type<'db> {
                             };
                             builder = intersected;
                         }
-                        return Some(Cow::Owned(builder.build()));
+                        let spec = builder.build();
+                        // basedpython: a truthiness guard bounds the length of a value whose
+                        // truthiness is its length, so `x: tuple[str, ...]` under `if x:`
+                        // yields at least one element
+                        if let Some(truthy) = intersection.guarded_truthiness(db)
+                            && let Some(narrowed) = spec.narrowed_to_truthiness(db, truthy)
+                            && ty.truthiness_follows_length(db, env)
+                        {
+                            return Some(Cow::Owned(narrowed));
+                        }
+                        return Some(Cow::Owned(spec));
                     }
 
                     // Flattening changed the type; recursively iterate the flattened result.

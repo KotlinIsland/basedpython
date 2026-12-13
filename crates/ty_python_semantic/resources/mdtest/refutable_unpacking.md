@@ -93,6 +93,208 @@ def f(values: tuple[int, ...]):
         reveal_type(b)  # revealed: int
 ```
 
+## A truthy tuple
+
+The only falsy tuple is the empty one, so a tuple that tested truthy has at least one element. That
+is enough for one target next to a starred one, whether the test is the tuple itself, its `len()`, a
+walrus, or the `else` of a falsy test:
+
+```py
+def f(parts: tuple[str, ...], other: tuple[str, ...], flag: bool):
+    if parts:
+        *parent, leaf = parts
+        reveal_type(leaf)  # revealed: str
+        reveal_type((*parts,))  # revealed: tuple[str, *tuple[str, ...]]
+
+    if len(parts):
+        *parent, leaf = parts
+
+    if not other:
+        pass
+    elif flag:
+        *parent, leaf = other
+    else:
+        first, *rest = other
+
+    if found := parts:
+        *parent, leaf = found
+
+def g(parts: tuple[str, ...]):
+    if not parts:
+        return
+    *parent, leaf = parts  # ok
+```
+
+A splatted argument gets the same guarantee:
+
+```py
+def takes_one_then_any(a: str, *args: str): ...
+def f(parts: tuple[str, ...]):
+    if parts:
+        takes_one_then_any(*parts)  # ok
+```
+
+A comparison of the length with a number is not a truthiness test, and narrows nothing here:
+
+```py
+def f(parts: tuple[str, ...]):
+    if len(parts) > 0:
+        *parent, leaf = parts  # error: [refutable-unpacking]
+```
+
+Truthiness only rules out the empty tuple, so anything more than one element is still a guess:
+
+```py
+def f(parts: tuple[str, ...]):
+    if parts:
+        # error: [refutable-unpacking] "`tuple[str, ...] & ~AlwaysFalsy` may not have exactly 1 element, which would raise `ValueError` when unpacked"
+        (only,) = parts
+        # error: [refutable-unpacking] "`tuple[str, ...] & ~AlwaysFalsy` may not have at least 2 elements, which would raise `ValueError` when unpacked"
+        *parent, a, b = parts
+```
+
+## A falsy tuple
+
+A tuple that tested falsy is empty, so an unpacking that needs an element from it is certain to
+fail, and is reported as such:
+
+```py
+def f(parts: tuple[str, ...]):
+    if not parts:
+        () = parts  # ok
+        *parent, leaf = parts  # error: [invalid-assignment] "Not enough values to unpack: Expected at least 1"
+```
+
+## A truthy tuple subclass
+
+A subclass of `tuple` is truthy when it is non-empty too, unless it defines its own `__bool__`:
+
+```py
+class Path(tuple[str, ...]): ...
+
+class AlwaysTrue(tuple[str, ...]):
+    def __bool__(self) -> bool:
+        return True
+
+def f(path: Path, always: AlwaysTrue):
+    if path:
+        *parent, leaf = path  # ok
+
+    if always:
+        *parent, leaf = always  # error: [refutable-unpacking]
+```
+
+The same goes for a `__bool__` that comes from another class the value is known to be an instance
+of, which the subclass of both inherits:
+
+```py
+class Truthy:
+    def __bool__(self) -> bool:
+        return True
+
+def g(parts: tuple[str, ...]):
+    if isinstance(parts, Truthy) and parts:
+        *parent, leaf = parts  # error: [refutable-unpacking]
+```
+
+A `NewType` of a tuple is a tuple:
+
+```py
+from typing import NewType
+
+Parts = NewType("Parts", tuple[str, ...])
+
+def h(parts: Parts):
+    if parts:
+        *parent, leaf = parts  # ok
+```
+
+## A truthy type variable bounded by a tuple
+
+A type variable bounded by a tuple is truthy exactly when its value is a non-empty tuple. A bound
+that also admits a `list` is not:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+def f[T: tuple[str, ...]](parts: T) -> T:
+    if parts:
+        *parent, leaf = parts  # ok
+    return parts
+
+def g[T: tuple[str, ...] | list[str]](parts: T) -> T:
+    if parts:
+        *parent, leaf = parts  # error: [refutable-unpacking]
+    return parts
+```
+
+The same holds for a type variable declared with `TypeVar`, bounded or constrained:
+
+```py
+from typing import TypeVar
+
+Bounded = TypeVar("Bounded", bound=tuple[str, ...])
+Constrained = TypeVar("Constrained", tuple[int, ...], tuple[str, ...])
+
+def h(parts: Bounded, other: Constrained) -> None:
+    if parts:
+        *parent, leaf = parts  # ok
+    if other:
+        *rest, last = other  # ok
+```
+
+## A truthy `TypeVarTuple`
+
+How many elements a `tuple[*Ts]` has is what `Ts` stands for, so a truthiness test does not cut it
+down, and `(*values,)` is still a `tuple[*Ts]`:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+def f[*Ts](values: tuple[*Ts]) -> tuple[*Ts]:
+    if values:
+        *rest, last = values  # error: [refutable-unpacking]
+        return (*values,)
+    return values
+```
+
+## A truthy repeated tuple
+
+A truthy `(int, str) * int` holds at least one whole `(int, str)`, and keeps the order of its
+elements:
+
+```by
+def f(values: (int, str) * int):
+    if values:
+        first, second, *rest = values
+        reveal_type(first)  # revealed: int
+        reveal_type(second)  # revealed: str
+        copy: (int, str) * int = (*values,)
+```
+
+## A truthy iterable that is not a tuple
+
+A `list` or a `Sequence` is truthy when it is non-empty as well, but its type carries no length for
+its truthiness to be read from, so testing it gives the unpacking nothing to go on:
+
+```py
+from typing import Sequence
+
+def f(names: list[str], values: Sequence[str]):
+    if names:
+        # error: [refutable-unpacking] "`list[str] & ~AlwaysFalsy` may not have at least 1 element, which would raise `ValueError` when unpacked"
+        *rest, last = names
+
+    if values:
+        *rest, last = values  # error: [refutable-unpacking]
+```
+
 ## A mixed tuple
 
 A mixed tuple pins its prefix and suffix and leaves the middle open, so it satisfies a starred

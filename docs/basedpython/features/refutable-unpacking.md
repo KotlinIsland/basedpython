@@ -145,6 +145,21 @@ def f(values: tuple[int, ...]):
         a, b = values  # ok — narrowed to `tuple[int, int]`
 ```
 
+so does truthiness, for a tuple: the checker takes a tuple to be falsy exactly when it is empty, so a
+truthy tuple has at least one element, which is enough for one target besides a starred one. a
+`list` gets nothing from it, as its truthiness is not something its type works out from a length,
+and neither does a tuple with a `__bool__` of its own, or of another class it is known to be an
+instance of, which decides its truthiness there
+
+```python
+def f(parts: tuple[str, ...], names: list[str]):
+    if parts:
+        *parent, leaf = parts  # ok
+        a, b = parts  # error: may not have exactly 2 elements
+    if names:
+        *rest, last = names  # error: may not have at least 1 element
+```
+
 ## turning it off
 
 the check is on by default

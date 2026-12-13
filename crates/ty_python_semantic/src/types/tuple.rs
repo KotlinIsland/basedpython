@@ -3117,6 +3117,39 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
             }))
     }
 
+    /// basedpython: returns this tuple cut down to the lengths whose [`truthiness`] is `truthy`,
+    /// as it is for a value that a truthiness guard has narrowed: a truthy tuple has at least one
+    /// element and a falsy one has none
+    ///
+    /// the cut keeps the segment it cuts from: a truthy `(int, str) * int` starts with one whole
+    /// `(int, str)`. a `tuple[*Ts]` is left as it is, as a cut would lose `Ts`
+    ///
+    /// returns `None` when there is nothing to cut, because every length already has that
+    /// truthiness or none does
+    ///
+    /// [`truthiness`]: Tuple::truthiness
+    pub(crate) fn narrowed_to_truthiness(&self, db: &'db dyn Db, truthy: bool) -> Option<Self> {
+        let Tuple::Variable(tuple) = self else {
+            return None;
+        };
+        if tuple.len() != TupleLength::Variable(0, 0) {
+            return None;
+        }
+        let segment = tuple.variable();
+        match (truthy, segment) {
+            (_, VariableSegment::TypeVarTuple(_)) => None,
+            (false, _) => Some(Tuple::Fixed(FixedLengthTuple::empty())),
+            (true, VariableSegment::Homogeneous(element)) => {
+                Some(VariableLengthTuple::mixed([element], segment, []))
+            }
+            (true, VariableSegment::Repeated(unit)) => Some(VariableLengthTuple::mixed(
+                unit.elements(db).iter().copied(),
+                segment,
+                [],
+            )),
+        }
+    }
+
     fn apply_type_mapping_impl<'a>(
         &self,
         db: &'db dyn Db,

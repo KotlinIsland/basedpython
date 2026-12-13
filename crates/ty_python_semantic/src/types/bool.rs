@@ -51,6 +51,77 @@ impl<'db> Type<'db> {
         )
     }
 
+    /// basedpython: returns whether [`try_bool`](Self::try_bool) reads every value's truthiness
+    /// off the length of its tuple spec, so that a truthy value of this type is non-empty and a
+    /// falsy one is empty
+    ///
+    /// this holds for a tuple whose class defines no `__bool__`, and for what stands for one: a
+    /// type variable whose bound or every constraint does, a `NewType` of one, an intersection
+    /// with one that no other element gives a `__bool__`. a tuple subclass with its own `__bool__`
+    /// decides its truthiness there instead. like `try_bool`, this does not consult `__len__`,
+    /// which a tuple subclass could also override
+    pub(crate) fn truthiness_follows_length(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        let has_no_bool_method = |ty: Type<'db>| {
+            matches!(
+                ty.try_call_dunder(
+                    db,
+                    env,
+                    "__bool__",
+                    CallArguments::none(),
+                    TypeContext::default(),
+                ),
+                Err(CallDunderError::MethodNotAvailable)
+            )
+        };
+        match self {
+            Type::NominalInstance(instance) => {
+                instance
+                    .known_class(db)
+                    .and_then(KnownClass::bool)
+                    .is_none()
+                    && instance.tuple_spec(db, env).is_some()
+                    && has_no_bool_method(self)
+            }
+            // a value of an intersection is an instance of every positive element at once, so
+            // a `__bool__` any of them gives it decides its truthiness
+            Type::Intersection(intersection) => {
+                intersection
+                    .positive(db)
+                    .iter()
+                    .any(|element| element.truthiness_follows_length(db, env))
+                    && has_no_bool_method(self)
+            }
+            Type::TypeVar(bound_typevar) => {
+                match bound_typevar.typevar(db).bound_or_constraints(db, env) {
+                    None => false,
+                    Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                        bound.truthiness_follows_length(db, env)
+                    }
+                    Some(TypeVarBoundOrConstraints::Constraints(constraints)) => constraints
+                        .elements(db)
+                        .iter()
+                        .all(|constraint| constraint.truthiness_follows_length(db, env)),
+                }
+            }
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .all(|element| element.truthiness_follows_length(db, env)),
+            Type::Restricted(restricted) => {
+                restricted.value_type(db).truthiness_follows_length(db, env)
+            }
+            Type::NewTypeInstance(newtype) => newtype
+                .concrete_base_type(db)
+                .truthiness_follows_length(db, env),
+            Type::TypeAlias(alias) => alias.value_type(db).truthiness_follows_length(db, env),
+            _ => false,
+        }
+    }
+
     /// Resolves the boolean value of a type.
     ///
     /// Setting `allow_short_circuit` to `true` allows the implementation to

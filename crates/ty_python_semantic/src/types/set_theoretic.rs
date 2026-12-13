@@ -1766,6 +1766,22 @@ impl<'db> IntersectionType<'db> {
         Some(InstanceProjection::new(builder.build(), is_exact))
     }
 
+    /// basedpython: returns the truthiness a guard in this intersection gives every one of its
+    /// values: `true` for `A & ~AlwaysFalsy` or `A & AlwaysTruthy`, `false` for
+    /// `A & ~AlwaysTruthy` or `A & AlwaysFalsy`, and `None` when it holds no guard
+    pub(crate) fn guarded_truthiness(self, db: &'db dyn Db) -> Option<bool> {
+        let positive = self.positive(db);
+        let negative = self.negative(db);
+        let truthy =
+            positive.contains(&Type::AlwaysTruthy) || negative.contains(&Type::AlwaysFalsy);
+        let falsy = positive.contains(&Type::AlwaysFalsy) || negative.contains(&Type::AlwaysTruthy);
+        match (truthy, falsy) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_one_element(self, db: &'db dyn Db) -> bool {
         (self.positive(db).len() + self.negative(db).len()) == 1
     }
