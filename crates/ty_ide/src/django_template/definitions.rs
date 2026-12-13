@@ -14,10 +14,12 @@
 use compact_str::{CompactString, ToCompactString};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
+use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_project::Db;
+use ty_python_core::definition::Definition;
 use ty_python_core::{DefinitionState, global_scope, place_table, use_def_map};
 
 use super::project::{defined_as, definitions_of, docstring_summary, module_name};
@@ -230,43 +232,119 @@ pub(super) fn reading(db: &dyn Db, file: File) -> Option<Reading> {
     let parsed = parsed_module(db, program_file.python_file(db)).load(db);
 
     let global = global_scope(db, program_file);
-    let symbol = place_table(db, global).symbol_id(REGISTER)?;
-    let DefinitionState::Defined(definition) = use_def_map(db, global)
+    let table = place_table(db, global);
+    let use_def = use_def_map(db, global);
+    let suite = parsed.suite();
+    // the statement at the top of the module that `definition` binds a name in, as
+    // `name = value`, with its index
+    let assignment = |definition: Definition| {
+        let target = definition.focus_range(db, &parsed).range();
+        suite.iter().enumerate().find_map(|(index, statement)| {
+            let Stmt::Assign(assign) = statement else {
+                return None;
+            };
+            let [Expr::Name(name)] = &*assign.targets else {
+                return None;
+            };
+            (name.range() == target).then_some((index, assign))
+        })
+    };
+
+    // the only binding of `name` anywhere in the module
+    let sole_binding = |name: &str| {
+        let symbol = table.symbol_id(name)?;
+        let mut bindings = use_def
+            .reachable_symbol_bindings(symbol)
+            .filter_map(|binding| match binding.binding {
+                DefinitionState::Defined(definition) => Some(definition),
+                DefinitionState::Undefined | DefinitionState::Deleted => None,
+            });
+        match (bindings.next(), bindings.next()) {
+            (Some(definition), None) => Some(definition),
+            _ => None,
+        }
+    };
+
+    let symbol = table.symbol_id(REGISTER)?;
+    let DefinitionState::Defined(definition) = use_def
         .end_of_scope_symbol_bindings(symbol)
         .as_single()?
         .binding
     else {
         return None;
     };
-    let target = definition.focus_range(db, &parsed).range();
-
-    let suite = parsed.suite();
-    let (index, call) = suite.iter().enumerate().find_map(|(index, statement)| {
-        let Stmt::Assign(assign) = statement else {
+    let (mut index, mut made) = assignment(definition)?;
+    // `register = lib`: the library is the one the name is bound to before, where that is
+    // the only binding of the name in the module, and so is `register`'s
+    if made.value.is_name_expr() {
+        sole_binding(REGISTER)?;
+    }
+    while let Expr::Name(name) = &*made.value {
+        let (earlier, assign) = assignment(sole_binding(name.id.as_str())?)?;
+        if earlier >= index {
             return None;
-        };
-        let ([Expr::Name(name)], Expr::Call(call)) = (&*assign.targets, &*assign.value) else {
-            return None;
-        };
-        (name.range() == target).then_some((index, call))
-    })?;
+        }
+        (index, made) = (earlier, assign);
+    }
+    let Expr::Call(call) = &*made.value else {
+        return None;
+    };
     let (defining, name) = defined_as(db, file, &call.func)?;
     if (defining.as_str(), name.as_str()) != LIBRARY {
+        return None;
+    }
+
+    // the names the library is bound to: the one it is made as, and each a statement at the
+    // top of the module binds to one of them, as `lib = register`, where that is the only
+    // binding of the name in the module
+    let mut aliases: Vec<TextRange> = Vec::new();
+    let mut names: Vec<Name> = made
+        .targets
+        .iter()
+        .filter_map(|target| Some(target.as_name_expr()?.id.clone()))
+        .collect();
+    for (offset, statement) in suite[index + 1..].iter().enumerate() {
+        if let Stmt::Assign(assign) = statement
+            && let ([Expr::Name(target)], Expr::Name(value)) = (&*assign.targets, &*assign.value)
+            && names.contains(&value.id)
+            && sole_binding(target.id.as_str())
+                .and_then(assignment)
+                .is_some_and(|(bound, _)| bound == index + 1 + offset)
+        {
+            aliases.push(assign.range());
+            names.push(target.id.clone());
+        }
+    }
+    if !names.iter().any(|name| name.as_str() == REGISTER) {
         return None;
     }
 
     let mut reader = Reader {
         db,
         file,
+        names: &names,
+        aliases: &aliases,
+        active: 1,
+        deferred: 0,
         conditional: 0,
         unread: false,
         registered: Vec::new(),
     };
-    // what runs before the library is made uses an object django never takes, but a
-    // function defined there may be called once it is made
+    // what runs before the library is made uses an object django never takes, but the body of
+    // a function or lambda defined there runs when it is called, if it ever is, and that may be
+    // once the library is made
     let mut earlier = Deferred::default();
     earlier.visit_body(&suite[..index]);
-    reader.unread = earlier.uses;
+    reader.deferred += 1;
+    reader.conditional += 1;
+    for body in earlier.bodies {
+        match body {
+            Body::Function(body) => reader.visit_body(body),
+            Body::Lambda(body) => reader.visit_expr(body),
+        }
+    }
+    reader.deferred -= 1;
+    reader.conditional -= 1;
     reader.visit_body(&suite[index + 1..]);
 
     Some(Reading {
@@ -276,21 +354,21 @@ pub(super) fn reading(db: &dyn Db, file: File) -> Option<Reading> {
     })
 }
 
-/// whether code that may run later than where it is written, a function's or a
-/// lambda's body, names the library, or a function declares it global
+/// the outermost bodies of functions and lambdas, code that may run later than where it is
+/// written
 #[derive(Default)]
-struct Deferred {
-    /// how many function or lambda bodies the node being visited is inside
-    depth: usize,
-    uses: bool,
+struct Deferred<'a> {
+    bodies: Vec<Body<'a>>,
 }
 
-impl<'a> Visitor<'a> for Deferred {
+enum Body<'a> {
+    Function(&'a [Stmt]),
+    Lambda(&'a Expr),
+}
+
+impl<'a> Visitor<'a> for Deferred<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
-            Stmt::Global(global) if global.names.iter().any(|name| name.as_str() == REGISTER) => {
-                self.uses = true;
-            }
             Stmt::FunctionDef(function) => {
                 for decorator in &function.decorator_list {
                     self.visit_decorator(decorator);
@@ -302,9 +380,7 @@ impl<'a> Visitor<'a> for Deferred {
                 if let Some(returns) = &function.returns {
                     self.visit_expr(returns);
                 }
-                self.depth += 1;
-                self.visit_body(&function.body);
-                self.depth -= 1;
+                self.bodies.push(Body::Function(&function.body));
             }
             _ => walk_stmt(self, stmt),
         }
@@ -312,16 +388,11 @@ impl<'a> Visitor<'a> for Deferred {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::Name(name) if self.depth > 0 && name.id.as_str() == REGISTER => {
-                self.uses = true;
-            }
             Expr::Lambda(lambda) => {
                 if let Some(parameters) = &lambda.parameters {
                     self.visit_parameters(parameters);
                 }
-                self.depth += 1;
-                self.visit_expr(&lambda.body);
-                self.depth -= 1;
+                self.bodies.push(Body::Lambda(&lambda.body));
             }
             _ => walk_expr(self, expr),
         }
@@ -411,6 +482,16 @@ fn last_registered<T>(
 struct Reader<'a> {
     db: &'a dyn Db,
     file: File,
+    /// the names the library is bound to
+    names: &'a [Name],
+    /// the statements at the top of the module that bind one of `names` to another
+    aliases: &'a [TextRange],
+    /// how many of `names` are bound where the statement being read runs, at the top of
+    /// the module: a name an alias binds is unbound until the alias runs
+    active: usize,
+    /// how many function or lambda bodies the node being read is inside, which run once
+    /// every name is bound, if they ever do
+    deferred: usize,
     /// how many statements that may not run, or not once, the one being read is inside
     conditional: usize,
     /// whether the library was used in a way that isn't a registration read here
@@ -549,28 +630,38 @@ fn bind(method: Method, call: &ast::ExprCall) -> Option<Vec<Option<&Expr>>> {
     Some(bound)
 }
 
-/// the method of the library `expr` names, as `register.filter` does
-fn library_method(expr: &Expr) -> Option<Method> {
-    let Expr::Attribute(attribute) = expr else {
-        return None;
-    };
-    let Expr::Name(object) = &*attribute.value else {
-        return None;
-    };
-    (object.id.as_str() == REGISTER)
-        .then(|| Method::of(attribute.attr.as_str()))
-        .flatten()
-}
-
-/// whether `expr` uses one of the library's methods, as a decorator or a call
-fn registers_with(expr: &Expr) -> bool {
-    match expr {
-        Expr::Call(call) => library_method(&call.func).is_some(),
-        expr => library_method(expr).is_some(),
-    }
-}
-
 impl<'a> Reader<'a> {
+    /// the names bound to the library where the node being read runs
+    fn bound(&self) -> &'a [Name] {
+        if self.deferred > 0 {
+            self.names
+        } else {
+            &self.names[..self.active]
+        }
+    }
+
+    /// the method of the library `expr` names, as `register.filter` does
+    fn library_method(&self, expr: &Expr) -> Option<Method> {
+        let Expr::Attribute(attribute) = expr else {
+            return None;
+        };
+        let Expr::Name(object) = &*attribute.value else {
+            return None;
+        };
+        self.bound()
+            .contains(&object.id)
+            .then(|| Method::of(attribute.attr.as_str()))
+            .flatten()
+    }
+
+    /// whether `expr` uses one of the library's methods, as a decorator or a call
+    fn registers_with(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call(call) => self.library_method(&call.func).is_some(),
+            expr => self.library_method(expr).is_some(),
+        }
+    }
+
     /// what `expr`, `register.filter` or a call of it, does: `Library`'s methods
     /// tell a decorator use from a registration by which of their arguments are
     /// given, and by whether the first of them is callable
@@ -578,7 +669,7 @@ impl<'a> Reader<'a> {
         let Expr::Call(call) = expr else {
             // `@register.filter`: the method is handed the function itself, which
             // `inclusion_tag` takes for its template's name
-            return match library_method(expr) {
+            return match self.library_method(expr) {
                 Some(Method::InclusionTag) | None => Use::Unread,
                 Some(method) => Use::Decorator(Pending {
                     method,
@@ -588,7 +679,7 @@ impl<'a> Reader<'a> {
                 }),
             };
         };
-        let Some(method) = library_method(&call.func) else {
+        let Some(method) = self.library_method(&call.func) else {
             return Use::Unread;
         };
         let Some(bound) = bind(method, call) else {
@@ -716,7 +807,7 @@ impl<'a> Reader<'a> {
                 // through `__wrapped__`, and each of `Library`'s methods hands back
                 // the function it registers
                 let transparent = function.decorator_list.iter().all(|decorator| {
-                    (defining == self.file && registers_with(&decorator.expression))
+                    (defining == self.file && self.registers_with(&decorator.expression))
                         || defined_as(self.db, defining, &decorator.expression).is_some_and(
                             |(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER,
                         )
@@ -806,7 +897,7 @@ impl<'a> Reader<'a> {
 
         // innermost first, the order python applies them in
         for decorator in function.decorator_list.iter().rev() {
-            if !registers_with(&decorator.expression) {
+            if !self.registers_with(&decorator.expression) {
                 transparent &= defined_as(self.db, self.file, &decorator.expression)
                     .is_some_and(|(module, name)| (module.as_str(), name.as_str()) == STRINGFILTER);
                 self.visit_decorator(decorator);
@@ -846,14 +937,14 @@ impl<'a> Reader<'a> {
         let Expr::Call(call) = expr else {
             return false;
         };
-        let (pending, function, arguments) = if library_method(&call.func).is_some() {
+        let (pending, function, arguments) = if self.library_method(&call.func).is_some() {
             let Use::Registers(pending, function) = self.use_of(expr) else {
                 self.unread = true;
                 return true;
             };
             (pending, function, &call.arguments)
         } else if let Expr::Call(inner) = &*call.func
-            && library_method(&inner.func).is_some()
+            && self.library_method(&inner.func).is_some()
         {
             let Use::Decorator(pending) = self.use_of(&call.func) else {
                 self.unread = true;
@@ -883,14 +974,24 @@ impl<'a> Reader<'a> {
 impl<'a> Visitor<'a> for Reader<'a> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         match stmt {
-            Stmt::Global(global) if global.names.iter().any(|name| name.as_str() == REGISTER) => {
+            Stmt::Global(global)
+                if global
+                    .names
+                    .iter()
+                    .any(|name| self.names.contains(&name.id)) =>
+            {
                 self.unread = true;
+            }
+            Stmt::Assign(assign) if self.aliases.contains(&assign.range()) => {
+                if self.deferred == 0 {
+                    self.active += 1;
+                }
             }
             // a decorator one of the library's methods returns and nothing keeps
             // registers nothing
             Stmt::Expr(statement)
                 if let Expr::Call(call) = &*statement.value
-                    && library_method(&call.func).is_some()
+                    && self.library_method(&call.func).is_some()
                     && matches!(self.use_of(&statement.value), Use::Decorator(_)) =>
             {
                 self.visit_arguments(&call.arguments);
@@ -902,9 +1003,11 @@ impl<'a> Visitor<'a> for Reader<'a> {
                     self.visit_expr(returns);
                 }
                 // a body runs when the function is called, if it ever is
+                self.deferred += 1;
                 self.conditional += 1;
                 self.visit_body(&function.body);
                 self.conditional -= 1;
+                self.deferred -= 1;
             }
             Stmt::ClassDef(_)
             | Stmt::If(_)
@@ -926,15 +1029,17 @@ impl<'a> Visitor<'a> for Reader<'a> {
             return;
         }
         match expr {
-            Expr::Name(name) if name.id.as_str() == REGISTER => self.unread = true,
+            Expr::Name(name) if self.names.contains(&name.id) => self.unread = true,
             // a body runs when the lambda is called, if it ever is
             Expr::Lambda(lambda) => {
                 if let Some(parameters) = &lambda.parameters {
                     self.visit_parameters(parameters);
                 }
+                self.deferred += 1;
                 self.conditional += 1;
                 self.visit_expr(&lambda.body);
                 self.conditional -= 1;
+                self.deferred -= 1;
                 return;
             }
             // the operands after the first, the branches of a conditional expression and the

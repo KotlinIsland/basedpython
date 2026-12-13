@@ -3247,6 +3247,74 @@ mod tests {
                     ",
                 ),
                 (
+                    "shop/templatetags/aliased.py",
+                    "
+                    from django import template
+
+                    def pair(value, arg): ...
+
+                    register = template.Library()
+                    lib = register
+
+                    @lib.filter
+                    def shout(value): ...
+
+                    lib.filter('pair', pair)
+                    ",
+                ),
+                (
+                    "shop/templatetags/made_as.py",
+                    "
+                    from django import template
+
+                    def loud(value): ...
+
+                    lib = template.Library()
+                    register = lib
+                    register.filter('loud', loud)
+                    lib.filter('louder', loud)
+                    ",
+                ),
+                (
+                    "shop/templatetags/rebound.py",
+                    "
+                    from django import template
+
+                    def shout(value): ...
+
+                    register = template.Library()
+                    lib = register
+                    lib.filter('shout', shout)
+                    lib = template.Library()
+                    ",
+                ),
+                (
+                    "shop/templatetags/too_soon.py",
+                    "
+                    from django import template
+
+                    def shout(value): ...
+
+                    lib = template.Library()
+                    register.filter('shout', shout)
+                    register = lib
+                    ",
+                ),
+                (
+                    "shop/templatetags/set_up.py",
+                    "
+                    from django import template
+
+                    def shout(value): ...
+
+                    def set_up():
+                        register.filter('later', shout)
+
+                    register = template.Library()
+                    set_up()
+                    ",
+                ),
+                (
                     "shop/templatetags/named.py",
                     "
                     from django import template
@@ -3705,6 +3773,36 @@ mod tests {
                 "unknown-template-filter Error: no template filter named `first` [first]",
                 "unknown-template-filter Error: no template filter named `elsewhere` [elsewhere]",
             ]
+        );
+    }
+
+    #[test]
+    fn a_library_bound_to_another_name_is_read_through_either() {
+        assert_eq!(
+            compiled(
+                "{% load aliased %}{{ x|shout }}{{ x|pair:1 }}{{ x|nope }}\
+                 {% load made_as %}{{ x|loud }}{{ x|louder }}{{ x|nada }}"
+            )
+            .diagnostics(),
+            [
+                "unknown-template-filter Error: no template filter named `nope` [nope]",
+                "unknown-template-filter Error: no template filter named `nada` [nada]",
+            ]
+        );
+        // a name bound to the library and to something else may be either where it is used,
+        // and one used before it is bound raises `NameError` when the library is imported
+        assert_eq!(
+            compiled("{% load rebound %}{{ x|nope }}{% load too_soon %}{{ x|nope }}").diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_function_defined_before_its_library_is_made_may_register() {
+        // its body runs when it is called, which may be once the library is made
+        assert_eq!(
+            compiled("{% load set_up %}{{ x|later }}{{ x|later:1 }}{{ x|nope }}").diagnostics(),
+            ["unknown-template-filter Error: no template filter named `nope` [nope]"]
         );
     }
 
