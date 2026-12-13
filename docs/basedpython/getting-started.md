@@ -119,6 +119,26 @@ see [native compilation](features/compilation.md)
   run: uv run pytest build/
 ```
 
+## git hooks
+
+[basedpython-prek](https://github.com/KotlinIsland/basedpython-prek) runs `buff check`,
+`buff format` and `by check` as [prek](https://github.com/j178/prek) hooks:
+
+```toml
+# prek.toml
+[[repos]]
+repo = "https://github.com/KotlinIsland/basedpython-prek"
+rev = "v0.0.8"
+hooks = [
+  { id = "buff-check", args = ["--fix"] },
+  { id = "buff-format" },
+  { id = "by-check" },
+]
+```
+
+`rev` picks the basedpython version the hooks run. `by-check` checks the whole project against
+the project's own environment, so its dependencies resolve as they do for `uv run by check`
+
 ## converting python to basedpython
 
 you don't have to start from an empty file. `by transpile --reverse` runs the
