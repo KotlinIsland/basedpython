@@ -1,4 +1,5 @@
 use ruff_python_ast as ast;
+use ruff_python_ast::name::Name;
 
 use crate::types::call::Argument;
 use crate::types::class::{ClassLiteral, DynamicClassAnchor, DynamicClassLiteral};
@@ -72,6 +73,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         };
         let function = bound_method.function(db)?;
         let method = function.name(db).as_str();
+        if method == "extra" {
+            let keys = Self::extra_select_names(call_expression)?;
+            if !django::runs_django_queryset_method(db, env, bound_method) {
+                return None;
+            }
+            let receiver = bound_method.self_instance(db);
+            return django::with_extra_select_names(db, env, receiver, &keys, return_type);
+        }
         let reads_expressions = match method {
             "annotate" => !call_expression.arguments.is_empty(),
             "alias" => call_expression
@@ -132,5 +141,22 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     },
                 });
         django::with_added_names(db, env, method, receiver, arguments, return_type)
+    }
+
+    /// the names the `select` of an `extra()` call adds, where it is a dict display of string
+    /// keys alone
+    fn extra_select_names(call_expression: &ast::ExprCall) -> Option<Vec<Name>> {
+        let ast::Expr::Dict(select) = call_expression.arguments.find_argument_value("select", 0)?
+        else {
+            return None;
+        };
+        select
+            .items
+            .iter()
+            .map(|item| {
+                let key = item.key.as_ref()?.as_string_literal_expr()?;
+                Some(Name::new(key.value.to_str()))
+            })
+            .collect()
     }
 }

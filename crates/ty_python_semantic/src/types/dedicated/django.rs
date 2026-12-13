@@ -9089,28 +9089,33 @@ fn declared_managers<'db>(
 //
 // `annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, and
 // the methods called on it afterwards resolve them as they do a field's. a queryset the chain
-// gave names is the intersection of its own type with `DjangoQueryNames[A, R, P]`, a class of
+// gave names is the intersection of its own type with `DjangoQueryNames[A, R, S, P]`, a class of
 // `ty_extensions._internal` that is covariant in each argument: `A` holds the names of the
 // expressions added and `R` those of the `FilteredRelation`s, a relation alias a path continues
 // through. each is `Never` for none, the literal names where every call wrote them out, and
 // `str` where a call added one it doesn't write (`annotate(Count("tags"))`, whose name comes
 // from the expression, and `annotate(**names)`). a queryset typed without the class has none
 //
+// `S` holds, as `A` does, the names the `select` of `extra()` adds, which only the methods that
+// read the query's `extra_select` resolve (`order_by()`, `values()`)
+//
 // `P` is what a row of the model has beside its fields: django's `ModelIterable` sets an
 // attribute on each row for every name in the query's `annotation_select`, which `annotate()`
-// adds to and `alias()` takes from. it is a protocol of those attributes, `object` for none, and
-// a row the queryset gives is the intersection of its model with it
+// adds to and `alias()` takes from, and in its `extra_select`, and `prefetch_related()` one for
+// each `to_attr`. it is a protocol of those attributes, `object` for none, and a row the
+// queryset gives is the intersection of its model with it
 // ---------------------------------------------------------------------------
 
 const QUERY_NAMES_MODULE: &str = "ty_extensions._internal";
 const QUERY_NAMES_CLASS: &str = "DjangoQueryNames";
 const QUERY_UTILS_MODULE: &str = "django.db.models.query_utils";
 
-/// the names a queryset's chain added, as the two arguments of its `DjangoQueryNames`
+/// the names a queryset's chain added, as the arguments of its `DjangoQueryNames`
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::types) struct AddedNames<'db> {
     annotations: Type<'db>,
     relations: Type<'db>,
+    selects: Type<'db>,
     rows: Type<'db>,
 }
 
@@ -9123,22 +9128,25 @@ pub(in crate::types) enum AddedNamesRead {
     Relations,
     /// the expressions and the filtered relations
     All,
+    /// the expressions, the filtered relations and the names the `select` of `extra()` adds
+    Selected,
 }
 
 impl<'db> AddedNames<'db> {
     const NONE: Self = Self {
         annotations: Type::Never,
         relations: Type::Never,
+        selects: Type::Never,
         rows: Type::object(),
     };
 
-    /// whether `name` is one of the names `read`, `None` where those aren't all known and it
-    /// isn't among the ones that are
+    /// whether `name`, the first segment of a path, is one of the names `read`, `None` where
+    /// those aren't all known and it isn't among the ones that are
     fn has(self, db: &'db dyn Db, read: AddedNamesRead, name: &str) -> Option<bool> {
         let sets: &[Type<'db>] = match read {
             AddedNamesRead::None => &[],
             AddedNamesRead::Relations => &[self.relations],
-            AddedNamesRead::All => &[self.annotations, self.relations],
+            AddedNamesRead::All | AddedNamesRead::Selected => &[self.annotations, self.relations],
         };
         let mut all_known = true;
         for set in sets {
@@ -9155,6 +9163,7 @@ impl<'db> AddedNames<'db> {
         Self {
             annotations: UnionType::from_two_elements(db, env, self.annotations, other.annotations),
             relations: UnionType::from_two_elements(db, env, self.relations, other.relations),
+            selects: UnionType::from_two_elements(db, env, self.selects, other.selects),
             rows: IntersectionType::from_two_elements(db, env, self.rows, other.rows),
         }
     }
@@ -9220,7 +9229,7 @@ fn name_set_has<'db>(db: &'db dyn Db, set: Type<'db>, name: &str) -> Option<bool
     }
 }
 
-/// the names a `DjangoQueryNames[A, R, P]` instance holds, `None` for any other type
+/// the names a `DjangoQueryNames[A, R, S, P]` instance holds, `None` for any other type
 fn query_names<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9233,17 +9242,18 @@ fn query_names<'db>(
     if !is_class_named(db, class, QUERY_NAMES_MODULE, QUERY_NAMES_CLASS) {
         return None;
     }
-    let [annotations, relations, rows] = alias.specialization(db).types(db) else {
+    let [annotations, relations, selects, rows] = alias.specialization(db).types(db) else {
         return None;
     };
     Some(AddedNames {
         annotations: *annotations,
         relations: *relations,
+        selects: *selects,
         rows: *rows,
     })
 }
 
-/// the `DjangoQueryNames[A, R, P]` instance that holds `names`
+/// the `DjangoQueryNames[A, R, S, P]` instance that holds `names`
 fn query_names_instance<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9260,13 +9270,18 @@ fn query_names_instance<'db>(
     .as_class_literal()?
     .as_static()?;
     let generic_context = class.generic_context(db)?;
-    if generic_context.len(db) != 3 {
+    if generic_context.len(db) != 4 {
         return None;
     }
     let class_type = class.apply_specialization(db, |generic_context| {
         generic_context.specialize(
             db,
-            Cow::Owned(vec![names.annotations, names.relations, names.rows]),
+            Cow::Owned(vec![
+                names.annotations,
+                names.relations,
+                names.selects,
+                names.rows,
+            ]),
         )
     });
     Some(Type::instance(db, env, class_type))
@@ -9572,6 +9587,9 @@ pub(in crate::types) fn added_names_read(kind: QuerysetMethodKind, method: &str)
         QuerysetMethodKind::FieldNames => match method {
             "only" => AddedNamesRead::None,
             "defer" => AddedNamesRead::Relations,
+            // `add_ordering()` and `set_values()` take a name of the query's `extra_select`
+            "order_by" | "values" | "values_list" | "earliest" | "latest" | "aearliest"
+            | "alatest" => AddedNamesRead::Selected,
             _ => AddedNamesRead::All,
         },
         QuerysetMethodKind::SelectRelated => AddedNamesRead::Relations,
@@ -9669,12 +9687,22 @@ pub(in crate::types) fn resolves_added_name<'db>(
         .map(|(end, _)| &path[..end])
         .chain(std::iter::once(path))
         .skip(1);
-    if read == AddedNamesRead::All
+    if matches!(read, AddedNamesRead::All | AddedNamesRead::Selected)
         && longer_prefixes.any(|prefix| name_set_has(db, names.annotations, prefix) != Some(false))
     {
         return true;
     }
-    names.has(db, read, root).unwrap_or_else(|| {
+    // a name of the `extra_select` is taken whole, never as the start of a path
+    let select = || match read {
+        AddedNamesRead::Selected => name_set_has(db, names.selects, path),
+        _ => Some(false),
+    };
+    let has = match (names.has(db, read, root), select()) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    has.unwrap_or_else(|| {
         models.iter().all(|model| {
             matches!(
                 resolve_lookup(db, env, *model, root),
@@ -10400,9 +10428,12 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                 && matches!(argument.kind, Argument::Positional)
                 && argument.ty.is_some_and(|ty| ty.is_none(db))
             {
-                // what an annotation set stays, and every other attribute is a `to_attr`
+                // what an annotation or a `select` set stays, and every other attribute is a
+                // `to_attr`
                 rows.retain(|(name, _)| {
-                    name_set_has(db, names.annotations, name.as_str()) != Some(false)
+                    [names.annotations, names.selects]
+                        .iter()
+                        .any(|set| name_set_has(db, *set, name.as_str()) != Some(false))
                 });
             } else if let Some(model) = queryset_or_manager_model(db, env, receiver) {
                 for argument in &arguments {
@@ -10416,7 +10447,8 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
             }
             names.rows = row_attributes_type(db, env, rows);
         }
-        // `extra()` adds the names its `select`, its first parameter, gives, which aren't read
+        // `extra()` adds the names its `select`, its first parameter, gives, which are read where
+        // the call's expressions are (`extra_select_names`), so here they aren't known
         "extra" => {
             let mut positional = 0;
             for argument in arguments {
@@ -10430,7 +10462,7 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                     Argument::Synthetic => false,
                 };
                 if select && !argument.ty.is_some_and(|ty| ty.is_none(db)) {
-                    names.annotations = any_name;
+                    names.selects = any_name;
                 }
             }
         }
@@ -10499,6 +10531,39 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
         }
     }
 
+    with_names(db, env, names, return_ty)
+}
+
+/// the queryset `extra(select=...)` returns, `return_ty`, on the queryset `receiver`, where the
+/// `select` is a dict display with the names `keys`: each a name the query's `extra_select`
+/// has, and an attribute of the rows, which the expression's SQL leaves `Unknown`
+pub(in crate::types) fn with_extra_select_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    receiver: Type<'db>,
+    keys: &[Name],
+    return_ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let mut names = added_names(db, env, receiver);
+    let mut rows = row_attributes(db, names.rows);
+    for key in keys {
+        names.selects =
+            UnionType::from_two_elements(db, env, names.selects, Type::string_literal(db, key));
+        rows.retain(|(existing, _)| existing != key);
+        rows.push((key.clone(), Type::unknown()));
+    }
+    names.rows = row_attributes_type(db, env, rows);
+    with_names(db, env, names, return_ty)
+}
+
+/// `return_ty`, a queryset type, with the names `names` in place of those it has, `None` where
+/// it has them already or isn't a queryset
+fn with_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    names: AddedNames<'db>,
+    return_ty: Type<'db>,
+) -> Option<Type<'db>> {
     let (returned, returned_names) = split_added_names(db, env, return_ty);
     if names == returned_names {
         return None;

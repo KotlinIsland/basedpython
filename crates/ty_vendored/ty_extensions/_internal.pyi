@@ -282,13 +282,14 @@ class _by_static_property[T]:
     def __init__(self, fget: Callable[..., T], /) -> None: ...
     def __get__(self, instance: object, owner: type | None = None, /) -> T: ...
 
-_AnnotationNames_co = TypeVar("_AnnotationNames_co", bound=str, covariant=True)
-_RelationNames_co = TypeVar("_RelationNames_co", bound=str, covariant=True)
+_Annotations_co = TypeVar("_Annotations_co", bound=str, covariant=True)
+_Relations_co = TypeVar("_Relations_co", bound=str, covariant=True)
+_Selects_co = TypeVar("_Selects_co", bound=str, covariant=True)
 _Rows_co = TypeVar("_Rows_co", covariant=True)
 
 # Declared with legacy type variables to state the variance: no member reads any parameter, so
 # inferred variance would make each bivariant.
-class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co, _Rows_co]):  # ruff: ignore[non-pep695-generic-class]
+class DjangoQueryNames(Generic[_Annotations_co, _Relations_co, _Selects_co, _Rows_co]):  # ruff: ignore[non-pep695-generic-class]
     """The names the chain of a django queryset added beside its model's fields.
 
     A queryset that `annotate()`, `alias()` or `values()` gave a name is the intersection of its
@@ -297,8 +298,13 @@ class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co, _Rows_co]
     names where each call wrote them out, and `str` where a call added one that isn't written
     there, as `annotate(Count("tags"))` and `annotate(**names)` do.
 
-    The third is what a row of the model has beside its fields: a protocol of the attributes
-    django sets on it, one for each name `annotate()` selects, and `object` where it has none.
+    The third holds the names the `select` of `extra()` adds, as the first does, which
+    `order_by()`, `values()`, `values_list()`, `earliest()` and `latest()` read and no other
+    method does.
+
+    The fourth is what a row of the model has beside its fields: a protocol of the attributes
+    django sets on it, one for each name `annotate()` or the `select` of `extra()` selects and
+    each `to_attr` of a `Prefetch` given to `prefetch_related()`, and `object` where it has none.
     A row the queryset gives is the intersection of the model with it.
     """
 

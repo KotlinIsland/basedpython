@@ -4680,7 +4680,7 @@ from django.db.models import Count
 from main import Post
 
 counted = Post.objects.annotate(n=Count("tags"))
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, Never, <Protocol with members 'n'>]
 reveal_type(counted)
 
 counted.order_by("n", "-n", "title")  # ok
@@ -4712,7 +4712,7 @@ from main import Post
 
 counted = Post.objects.annotate(n=Count("tags"))
 twice = counted.filter(title="x").annotate(m=F("title"))
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never, <Protocol with members 'm', 'n'>]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never, Never, <Protocol with members 'm', 'n'>]
 reveal_type(twice)
 twice.filter(n=1, m="x")  # ok
 
@@ -4724,7 +4724,7 @@ Post.objects.annotate(tags__n=Count("tags")).order_by("tags__m")
 for post in counted:
     reveal_type(post.title)  # revealed: str
 
-# revealed: QuerySet[Post, dict[str, str]] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+# revealed: QuerySet[Post, dict[str, str]] & DjangoQueryNames[Literal["n"], Never, Never, <Protocol with members 'n'>]
 reveal_type(counted.values("title"))
 
 (counted | Post.objects.all()).order_by("n")  # ok
@@ -4877,7 +4877,7 @@ from django.db.models import Count, FilteredRelation, Q
 from main import Post
 
 by_a = Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a")))
-reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"], object]
+reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"], Never, object]
 
 by_a.filter(fa__name="x")  # ok
 by_a.order_by("fa__name")  # ok
@@ -4900,7 +4900,7 @@ from django.db.models import Count, F, Sum
 from main import Post
 
 named_by_expression = Post.objects.annotate(Count("tags"))
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["tags__count"], Never, <Protocol with members 'tags__count'>]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["tags__count"], Never, Never, <Protocol with members 'tags__count'>]
 reveal_type(named_by_expression)
 named_by_expression.order_by("tags__count")  # ok
 Post.objects.annotate(Sum(F("pages"))).order_by("pages__sum")  # ok
@@ -5045,7 +5045,7 @@ class Reparsed(Count):
 
 Post.objects.annotate(Loud("tags")).order_by("tags__loud")  # ok
 Post.objects.annotate(Renamed("tags")).order_by("renamed")  # ok
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never, object]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never, Never, object]
 reveal_type(Post.objects.annotate(Reparsed("tags")))
 
 # error: [invalid-field-lookup] "Model `Tag` has no field `count`"
@@ -5053,7 +5053,7 @@ Post.objects.annotate(Loud("tags")).order_by("tags__count")
 
 def f(names: dict[str, Any]):
     named_by_mapping = Post.objects.annotate(**names)
-    # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str, object]
+    # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str, Never, object]
     reveal_type(named_by_mapping)
     named_by_mapping.filter(n=1)  # ok
     named_by_mapping.select_related("n")  # ok
@@ -5072,7 +5072,7 @@ from django.db.models import Count
 from main import Author, Post
 
 counted = Post.posts.annotate(n=Count("tags")).titled()
-# revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+# revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never, Never, <Protocol with members 'n'>]
 reveal_type(counted)
 counted.order_by("n")  # ok
 
@@ -5086,8 +5086,7 @@ Author().post_set.annotate(n=Count("tags")).order_by("nn")
 ```
 
 `extra()` returns a queryset of its receiver's class, model and rows, as `all()` does, with the
-names the chain added. The names its `select` adds aren't read, so a queryset given a `select` has
-names that aren't known:
+names the chain added:
 
 `extra.py`:
 
@@ -5099,19 +5098,54 @@ reveal_type(Post.objects.extra(where=["pages > 1"]))  # revealed: QuerySet[Post,
 reveal_type(Post.posts.extra(where=["pages > 1"]))  # revealed: PostQuerySet
 reveal_type(Post.objects.values("title").extra(where=["pages > 1"]))  # revealed: QuerySet[Post, dict[str, str]]
 counted = Post.objects.annotate(n=Count("tags"))
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, Never, <Protocol with members 'n'>]
 reveal_type(counted.extra(where=["pages > 1"]))
 counted.extra(where=["pages > 1"]).order_by("n")  # ok
 
-selected = Post.objects.extra(select={"long": "pages > 100"})
-reveal_type(selected)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never, object]
-selected.order_by("long")  # ok
-Post.objects.extra({"long": "pages > 100"}).order_by("long")  # ok
-
 # error: [invalid-field-lookup] "Model `Post` has no field `titel`"
 Post.objects.extra(where=["pages > 1"]).order_by("titel")
+```
+
+Each key of its `select` is a name of the query's `extra_select`, which `order_by()`, `values()`,
+`values_list()`, `earliest()` and `latest()` take whole, and every other method refuses with a
+`FieldError`, as `filter()` does. A row has an attribute for each, which the SQL leaves `Unknown`:
+
+`extra_select.py`:
+
+```py
+from main import Post
+
+selected = Post.objects.extra(select={"long": "pages > 100"})
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Never, Literal["long"], <Protocol with members 'long'>]
+reveal_type(selected)
+selected.order_by("-long")  # ok
+selected.values("long")  # ok
+selected.latest("long")  # ok
+Post.objects.extra({"long": "pages > 100"}).order_by("long")  # ok
+reveal_type(selected.get().long)  # revealed: Unknown
+
+# error: [invalid-field-lookup] "Model `Post` has no field `long`"
+selected.filter(long=True)
+# error: [invalid-field-lookup] "Model `Post` has no field `long`"
+selected.order_by("long__isnull")
 # error: [invalid-field-lookup] "Model `Post` has no field `long`"
 Post.objects.extra(select=None, where=["pages > 1"]).order_by("long")
+# error: [missing-attribute] "Object of type `Post` has no attribute `long`"
+Post.objects.get().long
+```
+
+A `select` that isn't a dict display has names that aren't known, which only the methods that take
+one read:
+
+`extra_select_unknown.py`:
+
+```py
+from main import Post
+
+def select_from(select: dict[str, str]) -> None:
+    Post.objects.extra(select=select).order_by("long")  # ok
+    # error: [invalid-field-lookup] "Model `Post` has no field `long`"
+    Post.objects.extra(select=select).filter(long=True)
 ```
 
 ## Annotation names a model's fields have
