@@ -5220,8 +5220,8 @@ class ShownAdmin(admin.ModelAdmin[Bin]):
 
 django's admin checks refuse a many-to-many field given a through model of its own in `fields`, on
 its own or in a tuple of names shown on one line (`admin.E013`): django makes a through model only
-for a field given none. They check `fields` only where `fieldsets` is unset and no name is given
-twice, which they refuse otherwise, and leave out an entry of `readonly_fields`.
+for a field given none. They check `fields` only where `fieldsets` is unset or empty and no name is
+given twice, which they refuse otherwise, and leave out an entry of `readonly_fields`.
 
 `manage.py`:
 
@@ -5506,6 +5506,97 @@ class BinAdmin(admin.ModelAdmin[Bin]):
         # error: [missing-typed-dict-key]
         ("More", {"classes": ["collapse"]}),
     ]
+```
+
+## `fields` beside an empty `fieldsets`
+
+`get_fieldsets()` gives `fieldsets` only where it is truthy, and otherwise one pair holding
+`fields`, so the change form reads `fields` beside an empty `fieldsets` as it reads it where
+`fieldsets` is unset. The admin checks read it so too: they check `fields` (`admin.E013` among them)
+wherever `fieldsets` is falsy.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    name = models.CharField(max_length=10)
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+    tags = models.ManyToManyField(Tag, through="Tagging", related_name="+")
+
+class Tagging(models.Model):
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+
+class Bin(models.Model):
+    name = models.CharField(max_length=10)
+
+class Crate(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Bin, Box, Crate, Shelf
+
+@admin.register(Shelf)
+class ShelfAdmin(admin.ModelAdmin[Shelf]):
+    # error: [invalid-field-lookup] "Model `Shelf` has no field `nme` (in `fields`)"
+    # error: [invalid-field-lookup] "`fields` can't name the many-to-many field `tags` of model `Shelf`, which has a through model of its own"
+    fields = ["name", "nme", "tags"]
+    fieldsets = []
+
+@admin.register(Box)
+class BoxAdmin(admin.ModelAdmin[Box]):
+    # error: [invalid-field-lookup] "Model `Box` has no field `nme` (in `fields`)"
+    fields = ["name", "nme"]
+    fieldsets = ()
+
+class NoFieldsetsAdmin(admin.ModelAdmin[Bin]):
+    fieldsets = []
+
+@admin.register(Bin)
+class BinAdmin(NoFieldsetsAdmin):
+    # error: [invalid-field-lookup] "Model `Bin` has no field `nme` (in `fields`)"
+    fields = ["name", "nme"]
+
+@admin.register(Crate)
+class CrateAdmin(admin.ModelAdmin[Crate]):
+    fields = ["name", "nme"]  # ok
+    fieldsets = [(None, {"fields": ["name"]})]
 ```
 
 ## The `*_or_create` family's own keywords

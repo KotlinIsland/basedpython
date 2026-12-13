@@ -13,6 +13,7 @@
 
 use std::ops::Range;
 
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast};
@@ -46,7 +47,8 @@ use crate::types::{
     Type,
 };
 use ty_module_resolver::file_to_module;
-use ty_python_core::place_table;
+use ty_python_core::definition::{DefinitionKind, DefinitionState};
+use ty_python_core::{Truthiness, place_table, use_def_map};
 
 /// the code that reads a string naming fields
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,7 +950,7 @@ fn fields_checked_entrywise(value: &ast::Expr) -> bool {
 
 /// why `ModelAdminChecks._check_field_spec_item` refuses `name`, an entry of the `fields` of
 /// `admin` it reads (see [`fields_checked_entrywise`]), as [`admin_field_spec_failure`] says. it
-/// reads `fields` only where `fieldsets` is unset
+/// reads `fields` only where `fieldsets` is falsy
 fn admin_fields_through_failure<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -956,7 +958,7 @@ fn admin_fields_through_failure<'db>(
     model: StaticClassLiteral<'db>,
     name: &str,
 ) -> Option<FieldFailure> {
-    if !configured_none(db, env, admin, "fieldsets", "django.") {
+    if !configured_falsy(db, env, admin, "fieldsets", "django.") {
         return None;
     }
     admin_field_spec_failure(db, env, admin, model, name)
@@ -995,7 +997,7 @@ const ADMIN_OPTIONS: &str = "django.contrib.admin.options.";
 /// `modelform_factory` less those `readonly_fields` and `exclude` give, and the form raises a
 /// `FieldError` for a name that is neither a field of the model nor one the admin's `form`
 /// declares, and for a field that isn't editable. read only where the admin's methods making the
-/// form are django's. `get_fieldsets` gives `fieldsets` where it is set, and `fields` where it
+/// form are django's. `get_fieldsets` gives `fieldsets` where it is truthy, and `fields` where it
 /// isn't
 fn admin_form_field_failure<'db>(
     db: &'db dyn Db,
@@ -1019,7 +1021,7 @@ fn admin_form_field_failure<'db>(
     }
     if option == AdminOption::Fields
         && (!member_definer_is_djangos(db, admin, "get_fields")
-            || !configured_none(db, env, admin, "fieldsets", "django."))
+            || !configured_falsy(db, env, admin, "fieldsets", "django."))
     {
         return None;
     }
@@ -1449,6 +1451,17 @@ fn configured<'db>(
     name: &str,
     library: &str,
 ) -> Result<Option<Type<'db>>, Unreadable> {
+    Ok(configured_binding(db, env, class, name, library)?.map(|(_, bound)| bound))
+}
+
+/// what [`configured`] reads, with the class along the mro whose body binds it
+fn configured_binding<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+    library: &str,
+) -> Result<Option<(StaticClassLiteral<'db>, Type<'db>)>, Unreadable> {
     for ancestor in class.iter_mro(db, None) {
         let ancestor = match ancestor {
             ClassBase::Class(ancestor) => ancestor,
@@ -1468,7 +1481,7 @@ fn configured<'db>(
             return Ok(None);
         }
         if let Some(bound) = own_binding(db, env, literal, name)? {
-            return Ok(Some(bound));
+            return Ok(Some((literal, bound)));
         }
     }
     Ok(None)
@@ -1484,6 +1497,54 @@ fn configured_none<'db>(
 ) -> bool {
     matches!(configured(db, env, class, name, library), Ok(None))
         || matches!(configured(db, env, class, name, library), Ok(Some(ty)) if ty.is_none(db))
+}
+
+/// whether `getattr(class, name)` is certainly falsy, as read by [`configured`]: unset, bound to
+/// a value whose type is always falsy, as `None` and `()` are, or bound to an empty list or
+/// dictionary display, whose type doesn't say that it is empty
+fn configured_falsy<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+    name: &str,
+    library: &str,
+) -> bool {
+    match configured_binding(db, env, class, name, library) {
+        Ok(None) => true,
+        Ok(Some((binder, bound))) => {
+            bound.bool(db, env) == Truthiness::AlwaysFalse || binds_empty_display(db, binder, name)
+        }
+        Err(Unreadable) => false,
+    }
+}
+
+/// whether the one binding of `name` that `class`'s body makes is an empty list or dictionary
+/// display
+fn binds_empty_display(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> bool {
+    let body_scope = class.body_scope(db);
+    let Some(symbol) = place_table(db, body_scope).symbol_id(name) else {
+        return false;
+    };
+    let mut bindings = use_def_map(db, body_scope).end_of_scope_symbol_bindings(symbol);
+    let (Some(binding), None) = (bindings.next(), bindings.next()) else {
+        return false;
+    };
+    let DefinitionState::Defined(definition) = binding.binding else {
+        return false;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) if assignment.unpack().is_none() => {
+            Some(assignment.value(&module))
+        }
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+        _ => None,
+    };
+    match value {
+        Some(ast::Expr::List(list)) => list.elts.is_empty(),
+        Some(ast::Expr::Dict(dict)) => dict.items.is_empty(),
+        _ => false,
+    }
 }
 
 /// the model `getattr(class, "model")` names, as read by [`configured`]
