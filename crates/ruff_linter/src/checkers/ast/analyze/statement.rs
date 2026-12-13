@@ -878,6 +878,11 @@ pub(crate) fn statement(stmt: &Stmt, checker: &mut Checker) {
                     checker.report_diagnostic_if_enabled(
                         pyflakes::rules::StarImport {
                             name: helpers::format_import_from(level, module).to_string(),
+                            keyword: if import_from.is_export {
+                                "export"
+                            } else {
+                                "import"
+                            },
                         },
                         stmt.range(),
                     );

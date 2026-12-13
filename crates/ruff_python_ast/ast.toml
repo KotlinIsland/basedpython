@@ -155,6 +155,9 @@ match subject rather than the alias's value, and each case body is a single type
 A type alias has no decorator list, so unlike `def`/`class` the visibility
 modifier can't ride along as a synthetic decorator and is recorded here
 instead. The name binds unmangled; the `_`-prefix is applied by lowering""" },
+  { name = "is_public", type = "bool", doc = """basedpython: when true, this alias was written `public type X = V`,
+the explicit spelling of the default visibility. Recorded here for the same reason as `is_private`, so that
+the keyword survives a format round-trip""" },
 ]
 
 [Stmt.nodes.StmtAssign]

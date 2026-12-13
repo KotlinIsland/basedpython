@@ -131,13 +131,15 @@ pub(crate) fn import_shadowed_by_loop_var(checker: &Checker, scope_id: ScopeId, 
 #[violation_metadata(stable_since = "v0.0.18", category = Category::Restriction)]
 pub(crate) struct StarImport {
     pub(crate) name: String,
+    /// the keyword the import is written with: `import`, or basedpython's `export`
+    pub(crate) keyword: &'static str,
 }
 
 impl Violation for StarImport {
     #[derive_message_formats]
     fn message(&self) -> String {
-        let StarImport { name } = self;
-        format!("`from {name} import *` used; unable to detect undefined names")
+        let StarImport { name, keyword } = self;
+        format!("`from {name} {keyword} *` used; unable to detect undefined names")
     }
 }
 

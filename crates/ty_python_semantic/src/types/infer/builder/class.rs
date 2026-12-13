@@ -257,13 +257,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // `sealed` flag) or in `explicit_bases` (the injected `Enum` /
             // `Protocol` base); the marker itself is not a runtime decorator, so
             // applying it would resolve to `Unknown` and poison the whole class type.
-            // the visibility markers (`private`/`export`/`open`) are transpile-time
-            // only — a rename or `__all__` entry, with no type-level effect — so they
+            // the visibility markers (`private`/`public`/`open`) are transpile-time
+            // only — a rename, or nothing at all, with no type-level effect — so they
             // are skipped here for the same reason. (`final`/`abstract`/`data` carry
             // real type semantics and are recognized further down instead.)
             if let ast::Expr::Name(name) = &decorator.expression
                 && (synthetic_class_marker_keyword(name.id.as_str()).is_some()
-                    || matches!(name.id.as_str(), "sealed" | "private" | "export" | "open"))
+                    || matches!(name.id.as_str(), "sealed" | "private" | "public" | "open"))
                 && source
                     .as_bytes()
                     .get(usize::from(decorator.range.start()))

@@ -30,6 +30,7 @@ use ruff_python_ast::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{ImportingFile, resolve_module_for_import_from};
 
+use crate::generated_dunder_all::{generated_dunder_all, has_private_modifier, star_export_target};
 use crate::static_dunder_all::static_dunder_all;
 use crate::{Db, ProgramFile};
 
@@ -41,6 +42,28 @@ use crate::{Db, ProgramFile};
 pub(super) fn exported_names(db: &dyn Db, file: ProgramFile<'_>) -> Box<[Name]> {
     if let Some(names) = static_dunder_all(db, file) {
         return names.into();
+    }
+
+    // basedpython: a module that does not bind `__all__` itself is given one, which lists
+    // exactly what its star import binds
+    if let Some(generated) = generated_dunder_all(db, file) {
+        let is_stub = file.file(db).is_stub(db);
+        let mut exports: Vec<Name> = generated
+            .names
+            .iter()
+            .filter(|generated| is_stub || !generated.declared_only)
+            .map(|generated| generated.name.clone())
+            .chain(
+                generated
+                    .star_exports
+                    .iter()
+                    .filter_map(|star| star_export_target(db, file, star))
+                    .flat_map(|target| target.names.iter().cloned()),
+            )
+            .collect();
+        exports.sort_unstable();
+        exports.dedup();
+        return exports.into();
     }
 
     let module = parsed_module(db, file.python_file(db)).load(db);
@@ -275,6 +298,7 @@ impl<'db> Visitor<'db> for ExportFinder<'db> {
                 range: _,
                 node_index: _,
                 is_private,
+                is_public: _,
             }) => {
                 if *is_private && let ast::Expr::Name(alias_name) = name.as_ref() {
                     self.private.insert(&alias_name.id);
@@ -486,16 +510,4 @@ enum PossibleExportKind {
 enum DunderAll {
     NotPresent,
     Present,
-}
-
-/// basedpython: whether a `def` or `class` carries the synthetic decorator the
-/// `private` keyword parses to. a real `@private` decorator is an ordinary name
-fn has_private_modifier(decorators: &[ast::Decorator]) -> bool {
-    decorators.iter().any(|decorator| {
-        matches!(
-            &decorator.expression,
-            ast::Expr::Name(name)
-                if name.ctx == ast::ExprContext::Invalid && name.id.as_str() == "private"
-        )
-    })
 }

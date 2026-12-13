@@ -416,6 +416,102 @@ run:
 reveal_type(top)  # revealed: 2
 ```
 
+## a block that deletes a name it writes may leave it unbound
+
+the block writes the enclosing name, so a `del` of it, or an `except` clause that binds it, which
+python deletes at the end of the clause, deletes the enclosing name.
+
+```by
+def run(fn: () -> None):
+    fn()
+
+cache = 1
+run:
+    cache = 2
+    del cache
+
+# error: [possibly-unresolved-reference]
+reveal_type(cache)  # revealed: 1 | 2
+
+after = 1
+reveal_type(after)  # revealed: 1
+
+def main():
+    error = 1
+    run:
+        error = 2
+        try:
+            pass
+        except ValueError as error:
+            pass
+    # error: [possibly-unresolved-reference]
+    reveal_type(error)  # revealed: 1 | 2
+```
+
+The block's statements are followed in order, so a name it deletes and then binds again is bound
+once the block has run, at module level and through a `nonlocal` alike. One it deletes on only some
+paths may still be gone.
+
+```by
+def cond() -> bool:
+    return True
+
+x = 1
+run:
+    x = 2
+    del x
+    x = 3
+
+reveal_type(x)  # revealed: 1 | 2 | 3
+
+def each(xs: list[int], fn: (int) -> None):
+    for x in xs:
+        fn(x)
+
+def total() -> int:
+    acc = 0
+    each([1, 2]):
+        acc = it
+        del acc
+        acc = it * 2
+    return acc  # ok
+
+maybe = 1
+run:
+    maybe = 2
+    if cond():
+        del maybe
+
+# error: [possibly-unresolved-reference]
+reveal_type(maybe)  # revealed: 1 | 2
+```
+
+## a name the block binds only by `except ... as` or deletes only stays its own
+
+The lowering writes back only the names the block assigns, so a name it binds only as the name of an
+`except` clause is the block's own, as is one it only deletes, which python reports inside the
+block.
+
+```by
+def run(fn: () -> None):
+    fn()
+
+err = "none"
+run:
+    try:
+        int("x")
+    except ValueError as err:
+        print(err)
+
+reveal_type(err)  # revealed: "none"
+
+cache = 1
+run:
+    del cache  # error: [unresolved-reference]
+
+reveal_type(cache)  # revealed: 1
+```
+
 ## a `once` block's new binding survives the boundary
 
 A `once` block runs exactly once, like a `with` body, so a name it unconditionally binds — one bound

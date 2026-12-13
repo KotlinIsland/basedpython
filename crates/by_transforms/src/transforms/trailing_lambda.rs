@@ -40,8 +40,9 @@
 //! and lowerings nested inside them (a `??` argument, a `cast` callee, a
 //! nested trailing lambda in the body) still compose.
 
+use ruff_python_ast::helpers::{trailing_block_assignments, trailing_block_definitely_assigns};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{ArgOrKeyword, Expr, ExprContext, Stmt, StmtFunctionDef, StmtReturn};
+use ruff_python_ast::{ArgOrKeyword, Expr, Stmt, StmtFunctionDef, StmtReturn};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -72,49 +73,6 @@ struct TrailingLambdaLower<'a, 'src> {
     ///
     /// [`ExprStatement`]: ruff_python_ast::ExprStatement
     wrapper: Option<TextRange>,
-}
-
-/// Collects the `Name` targets *assigned* directly in a block — every rebinding,
-/// via `=`, `for`, `with as`, `:=`, or augmented assignment (ruff marks them all
-/// [`ExprContext::Store`]). Attribute / subscript targets (`a.b = …`) don't
-/// rebind a name, so their `Load`-context root is skipped. An *annotated*
-/// assignment — a `let` / `var` declaration, `x: T = …` — is not collected
-/// either: python gives an annotated name to the function that annotates it and
-/// rejects `nonlocal` on it, so such a name is the block's own local, as it is
-/// for the checker. Nested functions, classes, lambdas, and comprehensions are
-/// their own scope and are not descended into.
-struct BlockAssignments<'ast> {
-    names: Vec<&'ast Expr>,
-}
-
-impl<'ast> Visitor<'ast> for BlockAssignments<'ast> {
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        match stmt {
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => return,
-            // the declaration's value may still assign (a walrus), so it is
-            // walked; only the declared target is left out
-            Stmt::AnnAssign(declaration) => {
-                if let Some(value) = &declaration.value {
-                    self.visit_expr(value);
-                }
-                return;
-            }
-            _ => {}
-        }
-        walk_stmt(self, stmt);
-    }
-
-    fn visit_expr(&mut self, expr: &'ast Expr) {
-        match expr {
-            Expr::Name(name) if matches!(name.ctx, ExprContext::Store) => self.names.push(expr),
-            Expr::Lambda(_)
-            | Expr::ListComp(_)
-            | Expr::SetComp(_)
-            | Expr::DictComp(_)
-            | Expr::Generator(_) => {}
-            _ => walk_expr(self, expr),
-        }
-    }
 }
 
 /// Collects the `return` statements a `once` block propagates to the enclosing
@@ -159,31 +117,17 @@ impl TrailingLambdaLower<'_, '_> {
     /// names to pre-init before the `def`)`. This is what lets `f:\n    a = 2`
     /// update an enclosing `a` without a manual `nonlocal a`.
     fn capture_declarations(&self, function: &StmtFunctionDef) -> (Option<String>, Vec<String>) {
-        let mut collector = BlockAssignments { names: Vec::new() };
-        for stmt in &function.body {
-            collector.visit_stmt(stmt);
-        }
-
         // a fresh binding survives only from a `once` block that unconditionally
         // binds it, matching the type checker's write-back
         let is_once = function
             .trailing_lambda_callee()
             .is_some_and(|callee| self.types.trailing_lambda_callee_is_once(callee));
 
-        let mut seen: Vec<&str> = Vec::new();
         let mut globals: Vec<&str> = Vec::new();
         let mut nonlocals: Vec<&str> = Vec::new();
         let mut preinits: Vec<String> = Vec::new();
-        for name_expr in &collector.names {
-            let Expr::Name(name) = name_expr else {
-                continue;
-            };
+        for name in trailing_block_assignments(&function.body) {
             let id = name.id.as_str();
-            // `it` is the block's own parameter, never a capture
-            if id == "it" || seen.contains(&id) {
-                continue;
-            }
-            seen.push(id);
             // a bare assignment to one of the receiver's members is an attribute
             // write, not a name binding, so there is nothing for the closure to
             // capture and nothing to pre-initialize
@@ -193,13 +137,13 @@ impl TrailingLambdaLower<'_, '_> {
             ) {
                 continue;
             }
-            match self.types.trailing_block_capture(id, name_expr) {
+            match self.types.trailing_block_capture(id, name) {
                 Some(CaptureKind::Global) => globals.push(id),
                 Some(CaptureKind::Nonlocal) => nonlocals.push(id),
                 // a name bound in no enclosing scope is a fresh binding; it
                 // survives a `once` block that unconditionally binds it
-                None if is_once && definitely_assigns(&function.body, id) => {
-                    match self.types.trailing_block_fresh_capture(name_expr) {
+                None if is_once && trailing_block_definitely_assigns(&function.body, id) => {
+                    match self.types.trailing_block_fresh_capture(name) {
                         Some(CaptureKind::Global) => globals.push(id),
                         Some(CaptureKind::Nonlocal) => {
                             nonlocals.push(id);
@@ -467,34 +411,6 @@ impl TrailingLambdaLower<'_, '_> {
 /// `<cell>.append(<expr>); return` (and a bare `return` to `.append(None)`) so
 /// the value lands in the enclosing function's cell while the block still exits
 /// at that point. `returns` is in source order, so the cursor only moves forward.
-/// Whether `body` binds `name` on every path — a top-level `name = …` (annotated
-/// or augmented), a `with` body, or an `if` chain whose main body and every
-/// branch (including a final `else`) bind it. Mirrors the type checker's
-/// write-back so a fresh binding is captured exactly when it survives definitely.
-fn definitely_assigns(body: &[Stmt], name: &str) -> bool {
-    fn is_target(expr: &Expr, name: &str) -> bool {
-        matches!(expr, Expr::Name(n) if n.id.as_str() == name)
-    }
-    body.iter().any(|stmt| match stmt {
-        Stmt::Assign(assign) => assign.targets.iter().any(|t| is_target(t, name)),
-        Stmt::AnnAssign(ann) => ann.value.is_some() && is_target(&ann.target, name),
-        Stmt::AugAssign(aug) => is_target(&aug.target, name),
-        Stmt::With(with) => definitely_assigns(&with.body, name),
-        Stmt::If(if_stmt) => {
-            if_stmt
-                .elif_else_clauses
-                .iter()
-                .any(|clause| clause.test.is_none())
-                && definitely_assigns(&if_stmt.body, name)
-                && if_stmt
-                    .elif_else_clauses
-                    .iter()
-                    .all(|clause| definitely_assigns(&clause.body, name))
-        }
-        _ => false,
-    })
-}
-
 /// The replacement for a `return` inside a `once` block: the value goes to the
 /// cell the enclosing function reads it back from.
 fn capture_return(ret: &StmtReturn, cell: &str) -> Vec<Fragment> {

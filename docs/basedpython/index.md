@@ -122,6 +122,7 @@ files any python tool can read
         summary: Final = stats(shapes)
         print(f"{summary.count} shapes, {summary.total} total")
         print(__by_t_0__ if (__by_t_0__ := (None if (__by_t_0__ := _soundness_check(_by_ext__list__first_circle(shapes), (_Shape_Circle, type(None)))) is None else __by_t_0__.radius)) is not None else 0)
+    __all__ = ["Shape", "stats", "main"]
     if __name__ == "__main__":
         main()
     ```

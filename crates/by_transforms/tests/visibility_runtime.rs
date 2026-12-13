@@ -1,44 +1,55 @@
-//! Runtime test for the `__all__` the visibility modifiers synthesize.
+//! Runtime tests for the visibility modifiers, and for the `__all__` a module that does not
+//! bind one itself is given.
 //!
 //! `__all__` is the one visibility artefact with teeth at runtime: `from m
 //! import *` reads it and looks every entry up, so a name in it that the module
 //! does not have raises `AttributeError` at import. That makes it the place
 //! where a disagreement between the list and the emitted names is fatal rather
-//! than cosmetic — `private` renames its symbol, so a symbol marked both
-//! `export` and `private` listed a name nothing answers to.
+//! than cosmetic — `private` renames its symbol, and a name bound under a
+//! condition may not be bound at all where the module runs.
 //!
-//! The transform unit tests pin the text of the emitted `__all__`. This test
-//! closes the loop by importing the module the way `__all__` is for.
+//! The transform unit tests pin the text of the emitted `__all__`. These tests
+//! close the loop by importing the module the way `__all__` is for.
 //!
 //! Each program is transpiled for whichever interpreter runs it, and one that needs
 //! `typing_extensions` there runs on an interpreter that has it; if none is found the test
 //! skips, and says so, rather than fails.
 
+use std::path::Path;
 use std::process::Command;
 
-use by_transforms::{Config, PythonVersion, transpile};
+use by_transforms::{Config, PythonVersion, transpile, transpile_typed};
+use ruff_db::files::system_path_to_file;
+use ruff_db::system::{DbWithWritableSystem, SystemPathBuf};
+use ty_project::{ProjectMetadata, TestDb};
 
 use common::{python, python_with_typing_extensions_below};
 
 mod common;
 mod interpreters;
 
-/// Every visibility shape that reaches `__all__`, in both keyword orders.
+/// Every visibility shape `__all__` reads, in both keyword orders.
 const PROGRAM: &str = r#"
-export private def helper() -> int:
+import json
+from json import dumps
+from json export loads
+
+private def helper() -> int:
     return 1
 
-private export class Hidden:
+private class Hidden:
     pass
 
-export def api() -> int:
+def api() -> int:
     return helper()
 
 public class Shown:
     pass
 
-def unmarked() -> int:
+def _internal() -> int:
     return 2
+
+let limit = 3
 "#;
 
 /// Import the transpiled module the way `import *` does, and report what the
@@ -49,10 +60,10 @@ m = importlib.import_module("emitted")
 missing = [n for n in m.__all__ if not hasattr(m, n)]
 assert not missing, f"__all__ names {missing}, which the module does not have"
 from emitted import *
-assert sorted(m.__all__) == ["Shown", "api"], f"unexpected __all__: {m.__all__}"
+assert m.__all__ == ["loads", "api", "Shown", "limit"], f"unexpected __all__: {m.__all__}"
 assert not hasattr(m, "helper") and hasattr(m, "_helper"), "`private` still renames"
-assert not hasattr(m, "Hidden") and hasattr(m, "_Hidden"), "in either keyword order"
-assert hasattr(m, "unmarked"), "an unmarked symbol is emitted, just not exported"
+assert not hasattr(m, "Hidden") and hasattr(m, "_Hidden")
+assert loads("[1]") == [1] and api() == 1 and limit == 3
 print("ok")
 "#;
 
@@ -86,6 +97,379 @@ fn every_exported_name_exists_at_runtime() {
         String::from_utf8_lossy(&output.stderr),
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
+
+/// Names a module binds only on some platforms or python versions, only if a `try`
+/// completes, only until a `del`, and only once a function that deletes one runs — with
+/// a deferred `from` import under a condition among them, which the lazy-import polyfill
+/// binds nothing for in the module's namespace until it is read.
+const CONDITIONAL: &str = r#"
+import sys
+
+if sys.platform == "win32":
+    SEP = "\\"
+    def windows_only() -> str:
+        return "win"
+else:
+    SEP = "/"
+
+if sys.version_info >= (3, 14):
+    NEWEST = 314
+    from json export loads
+
+if sys.version_info < (3, 0):
+    NEVER = 0
+
+try:
+    from tomllib import loads as toml_loads
+    from tomllib export TOMLDecodeError
+except ImportError:
+    pass
+
+gone = 1
+del gone
+
+cache = {}
+
+def reset() -> None:
+    global cache
+    del cache
+
+def always() -> int:
+    return 1
+"#;
+
+/// Read the module's `__all__` under the platform the importer patches `sys.platform` to
+/// before the import, and check that `import *` binds every name in it.
+const CONDITIONAL_IMPORTER: &str = r#"
+import sys
+platform = sys.argv[1]
+sys.platform = platform
+from emitted import *
+import emitted
+expected = ["reset", "always", "SEP"]
+if platform == "win32":
+    expected.append("windows_only")
+if sys.version_info >= (3, 14):
+    expected += ["NEWEST", "loads"]
+if sys.version_info >= (3, 11):
+    expected.append("TOMLDecodeError")
+expected.append("cache")
+assert emitted.__all__ == expected, f"{emitted.__all__} != {expected}"
+assert SEP == ("\\" if platform == "win32" else "/")
+if sys.version_info >= (3, 14):
+    assert loads("[1]") == [1]
+print("ok")
+"#;
+
+#[test]
+fn a_name_the_module_may_not_bind_is_listed_where_it_does() {
+    let found: Vec<_> = interpreters::interpreters()
+        .into_iter()
+        .filter(|interpreter| interpreter.version >= PythonVersion::PY39)
+        .collect();
+    assert!(
+        !found.is_empty() || std::env::var_os("PYTHON").is_none(),
+        "no interpreter of python 3.9 or later found"
+    );
+    for interpreter in &found {
+        for lazy_imports in [true, false] {
+            let config = Config {
+                min_version: interpreter.version,
+                lazy_imports,
+                ..Config::default()
+            };
+            let transpiled = transpile(CONDITIONAL, &config).expect("transpile should succeed");
+            let dir = tempfile::tempdir().expect("failed to create a temp dir");
+            std::fs::write(dir.path().join("emitted.py"), &transpiled)
+                .expect("failed to write the module");
+            for platform in ["linux", "win32", "darwin"] {
+                let output = Command::new(&interpreter.command)
+                    .args(["-c", CONDITIONAL_IMPORTER, platform])
+                    .current_dir(dir.path())
+                    .output()
+                    .expect("failed to spawn python");
+                assert!(
+                    output.status.success(),
+                    "importing the transpiled module on {platform} failed on {interpreter}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- transpiled ---\n{transpiled}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        }
+        interpreters::ran(interpreter, interpreter.version);
+    }
+}
+
+/// a package whose `__init__` re-exports everything two of its modules export, one with
+/// a hand-written `__all__` and one that is given one, beside a plain star import, whose
+/// names the package does not export
+const STAR_PACKAGE: [(&str, &str); 4] = [
+    (
+        "pkg/__init__.py",
+        r#"
+from .shapes export *
+from .colors export *
+from json import *
+
+def area() -> int:
+    return 1
+"#,
+    ),
+    (
+        "pkg/shapes.py",
+        r#"
+import sys
+
+class Circle:
+    pass
+
+if sys.platform == "win32":
+    class Window:
+        pass
+
+def _private() -> None:
+    pass
+"#,
+    ),
+    (
+        "pkg/colors.py",
+        r#"
+RED = "red"
+BLUE = "blue"
+__all__ = ["RED"]
+"#,
+    ),
+    (
+        "main.py",
+        r#"
+import sys
+sys.platform = sys.argv[1]
+from pkg import *
+import pkg
+expected = ["area", "Circle"]
+if sys.argv[1] == "win32":
+    expected.append("Window")
+expected.append("RED")
+assert pkg.__all__ == expected, f"{pkg.__all__} != {expected}"
+assert Circle and RED == "red"
+assert "loads" not in pkg.__all__, "a plain star import exports nothing"
+print("ok")
+"#,
+    ),
+];
+
+#[test]
+fn a_star_export_re_exports_what_its_module_exports() {
+    let found: Vec<_> = interpreters::interpreters()
+        .into_iter()
+        .filter(|interpreter| interpreter.version >= PythonVersion::PY39)
+        .collect();
+    for interpreter in &found {
+        for lazy_imports in [true, false] {
+            let config = Config {
+                min_version: interpreter.version,
+                lazy_imports,
+                ..Config::default()
+            };
+            let dir = tempfile::tempdir().expect("failed to create a temp dir");
+            write_program(dir.path(), &STAR_PACKAGE, &config);
+            for platform in ["linux", "win32"] {
+                let output = Command::new(&interpreter.command)
+                    .args(["main.py", platform])
+                    .current_dir(dir.path())
+                    .output()
+                    .expect("failed to spawn python");
+                assert!(
+                    output.status.success(),
+                    "running the transpiled package on {platform} failed on {interpreter}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- __init__ ---\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                    std::fs::read_to_string(dir.path().join("pkg/__init__.py")).unwrap_or_default(),
+                );
+            }
+        }
+        interpreters::ran(interpreter, interpreter.version);
+    }
+}
+
+/// a package whose star exports run, or not, as the package runs: one in a `try` that raises,
+/// whose module is missing, the one its handler runs instead, one under an `if` that never
+/// runs, and a module that binds the builtins the generated `__all__` is worked out with, and
+/// the names python's star import of a module with no `__all__` binds, as a star import
+/// rebinds them in the package. the package's modules re-export each other's names in a cycle,
+/// so each is star imported while it runs, before it has an `__all__`, its namespace holding
+/// what its lowering binds: `annotations`, the `Final` a `let` reads, and the module an `import`
+/// binds without exporting, in a module the checker reads through a stub
+const STAR_PACKAGE_AS_IT_RUNS: [(&str, &str); 8] = [
+    (
+        "pkg/__init__.by",
+        r#"
+try:
+    from .fast_impl_missing export *
+except ImportError:
+    from .slow export *
+if False:
+    from .never export *
+from .shadows export *
+from .cycle_a export *
+from .stubbed_a export *
+"#,
+    ),
+    (
+        "pkg/slow.by",
+        r#"
+def run() -> int:
+    return 1
+"#,
+    ),
+    (
+        "pkg/shadows.by",
+        r#"
+globals = 0
+getattr = 0
+vars = 0
+dict = 0
+isinstance = 0
+globals2 = 0
+getattr2 = 0
+"#,
+    ),
+    (
+        "pkg/cycle_a.by",
+        r#"
+from .cycle_b export *
+
+let limit = 3
+
+def fa() -> int:
+    return 1
+"#,
+    ),
+    (
+        "pkg/cycle_b.by",
+        r#"
+from .cycle_a export *
+
+def fb() -> int:
+    return 2
+"#,
+    ),
+    (
+        "pkg/stubbed_a.by",
+        r#"
+import os
+from .stubbed_b export *
+
+def sa() -> int:
+    return 3
+"#,
+    ),
+    (
+        "pkg/stubbed_a.byi",
+        r#"
+from .stubbed_b export *
+
+def sa() -> int: ...
+"#,
+    ),
+    (
+        "pkg/stubbed_b.by",
+        r#"
+from .stubbed_a export *
+
+def sb() -> int:
+    return 4
+"#,
+    ),
+];
+
+const STAR_PACKAGE_AS_IT_RUNS_MAIN: &str = r#"
+import pkg
+from pkg import *
+from pkg import cycle_a, cycle_b, stubbed_a, stubbed_b
+expected = ["run", "globals", "getattr", "vars", "dict", "isinstance", "globals2", "getattr2", "limit", "fa", "fb", "sa", "sb"]
+assert pkg.__all__ == expected, f"{pkg.__all__} != {expected}"
+assert cycle_a.__all__ == ["limit", "fa", "fb"], cycle_a.__all__
+assert cycle_b.__all__ == ["fb"], cycle_b.__all__
+assert stubbed_a.__all__ == ["sa", "sb"], stubbed_a.__all__
+assert stubbed_b.__all__ == ["sb"], stubbed_b.__all__
+assert run() == 1 and fa() == 1 and fb() == 2 and sa() == 3 and sb() == 4
+print("ok")
+"#;
+
+#[test]
+fn a_star_export_re_exports_what_it_bound_as_it_ran() {
+    let found: Vec<_> = interpreters::interpreters()
+        .into_iter()
+        .filter(|interpreter| interpreter.version >= PythonVersion::PY39)
+        .collect();
+    for interpreter in &found {
+        for lazy_imports in [true, false] {
+            let config = Config {
+                min_version: interpreter.version,
+                lazy_imports,
+                ..Config::default()
+            };
+            let dir = tempfile::tempdir().expect("failed to create a temp dir");
+            write_typed_program(dir.path(), &STAR_PACKAGE_AS_IT_RUNS, &config);
+            std::fs::write(dir.path().join("main.py"), STAR_PACKAGE_AS_IT_RUNS_MAIN)
+                .expect("failed to write the entry");
+            let output = Command::new(&interpreter.command)
+                .arg("main.py")
+                .current_dir(dir.path())
+                .output()
+                .expect("failed to spawn python");
+            assert!(
+                output.status.success(),
+                "running the transpiled package failed on {interpreter}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- __init__ ---\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                std::fs::read_to_string(dir.path().join("pkg/__init__.py")).unwrap_or_default(),
+            );
+        }
+        interpreters::ran(interpreter, interpreter.version);
+    }
+}
+
+/// transpile each of `files`, the path of a `.by` file of one project and its source, into the
+/// `.py` beside it under `dir`, with what the checker reads of the project's other modules. a
+/// `.byi` among them is one the checker reads alone
+fn write_typed_program(dir: &Path, files: &[(&str, &str)], config: &Config) {
+    let mut db = TestDb::new(ProjectMetadata::new(
+        ruff_python_ast::name::Name::new_static(""),
+        SystemPathBuf::from("/"),
+    ));
+    db.init_program().expect("program init failed");
+    for (path, source) in files {
+        db.write_file(format!("/{path}"), source)
+            .expect("write file failed");
+    }
+    for (path, _) in files
+        .iter()
+        .filter(|(path, _)| Path::new(path).extension().is_none_or(|ext| ext != "byi"))
+    {
+        let file = system_path_to_file(&db, format!("/{path}")).expect("file not in db");
+        let transpiled = transpile_typed(&db, file, config, None)
+            .unwrap_or_else(|error| panic!("transpile of {path} should succeed: {error}"));
+        let target = dir.join(path.replace(".by", ".py"));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("failed to create a package dir");
+        }
+        std::fs::write(target, transpiled).expect("failed to write a module");
+    }
+}
+
+/// transpile each of `files`, a path and its basedpython source, into `dir`
+fn write_program(dir: &Path, files: &[(&str, &str)], config: &Config) {
+    for (path, source) in files {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("failed to create a package dir");
+        }
+        let transpiled = transpile(source, config).expect("transpile should succeed");
+        std::fs::write(target, transpiled).expect("failed to write a module");
+    }
 }
 
 /// Every class-member shape a visibility keyword renames, read back from the
@@ -452,6 +836,47 @@ fn a_renamed_symbol_never_takes_a_name_the_module_already_has() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     interpreters::ran(&interpreter, target);
+}
+
+/// a class member `protected` renames to the name the lowerings of the same class body would
+/// read a builtin under: `staticmethod`, which a `static def` is decorated with
+const MEMBERS_NAMED_AS_BUILTINS: &str = r#"
+class A:
+    protected staticmethod: int = 3
+
+    static def helper() -> int:
+        return 1
+
+    def read(self) -> int:
+        return self.staticmethod
+
+assert A.helper() == 1 and A().read() == 3
+print("ok")
+"#;
+
+#[test]
+fn a_renamed_member_never_takes_the_name_a_builtin_is_read_under() {
+    for interpreter in interpreters::interpreters() {
+        let config = Config {
+            min_version: interpreter.version,
+            ..Config::default()
+        };
+        let transpiled =
+            transpile(MEMBERS_NAMED_AS_BUILTINS, &config).expect("transpile should succeed");
+        let output = Command::new(&interpreter.command)
+            .arg("-c")
+            .arg(&transpiled)
+            .output()
+            .expect("failed to spawn python");
+        assert!(
+            output.status.success(),
+            "the transpiled program failed on {interpreter}:\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- transpiled ---\n{transpiled}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        interpreters::ran(&interpreter, interpreter.version);
+    }
 }
 
 /// a module-level `private` class named by the checks a lowering writes from a type rather

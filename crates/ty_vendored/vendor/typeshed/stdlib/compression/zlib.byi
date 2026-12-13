@@ -15,4 +15,4 @@ Compressor objects support compress() and flush() methods; decompressor
 objects support decompress() and flush().
 """
 
-from zlib import *
+from zlib export *

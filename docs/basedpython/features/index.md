@@ -221,7 +221,8 @@ syntax inside a function body
 - [strings and characters](character.md) — grapheme-aware `str` api
 - [repeated `_` parameters](repeated-underscore.md)
 - [lazy imports](lazy-imports.md)
-- [export imports](export-imports.md) — `from x export y`
+- [module exports](export-imports.md) — the generated `__all__`, `from x export y` and
+    `from x export *`
 - [static resources](static-resources.md) — `import "data/config.yaml" as config`
 - [extensions](extensions.md) — add members to an existing type, and declare that
     it conforms to an existing protocol

@@ -201,6 +201,7 @@ pub fn walk_stmt<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, stmt: &'a Stmt) {
             value,
             cases,
             is_private: _,
+            is_public: _,
         }) => {
             visitor.visit_expr(value);
             if let Some(type_params) = type_params {

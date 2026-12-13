@@ -5942,11 +5942,11 @@ def build_quiet(n: int) -> int:
 
 #[test]
 fn a_class_modifier_is_not_a_decorator() {
-    // `sealed`, `abstract`, `open` and `export` reach the ast as decorators with no
+    // `sealed`, `abstract`, `open` and `public` reach the ast as decorators with no
     // `@`, and the transpiler erases them — so the interpreted twin has no such name
     // and looking one up at module init raised `NameError` and took the whole
     // extension down with it
-    for modifier in ["sealed", "abstract", "open", "export"] {
+    for modifier in ["sealed", "abstract", "open", "public"] {
         let source = format!(
             "\
 {modifier} data class Shape:
@@ -6208,7 +6208,7 @@ fn a_modifier_is_translated_rather_than_looked_up() {
     // twin wears
     for (modifier, expected) in [
         ("override", vec!["override".to_string()]),
-        ("export", Vec::new()),
+        ("public", Vec::new()),
     ] {
         let source = format!(
             "\

@@ -1279,6 +1279,13 @@ impl PolyfilledTypeParams {
         self.source_names.contains(name)
     }
 
+    /// every name a parameter of a lowered list is declared under
+    pub(crate) fn declared_names(&self) -> impl Iterator<Item = &str> {
+        self.lists
+            .values()
+            .flat_map(|declared| declared.names.iter().map(String::as_str))
+    }
+
     /// what each parameter of each lowered list is declared as, by the list's range
     pub(crate) fn lists(&self) -> impl Iterator<Item = (TextRange, HashMap<String, String>)> + '_ {
         self.lists
@@ -2684,10 +2691,10 @@ mod tests {
                 class A[T = int]: ...
             "},
             indoc! {"
-                from typing_extensions import TypeVar as TypeVar2
+                from typing_extensions import TypeVar as _TypeVar
                 from typing import TypeVar, Generic
                 U = TypeVar(\"U\")
-                _T = TypeVar2(\"_T\", default=int)
+                _T = _TypeVar(\"_T\", default=int)
                 class A(Generic[_T]): ...
             "},
             PythonVersion::PY312,
@@ -2704,12 +2711,12 @@ mod tests {
                 class A[T, *Ts, **P]: ...
             "},
             indoc! {"
-                from typing import TypeVar, TypeVarTuple, Unpack, ParamSpec, Generic as Generic2
+                from typing import TypeVar, TypeVarTuple, Unpack, ParamSpec, Generic as _Generic
                 class Generic: ...
                 _T = TypeVar(\"_T\")
                 _Ts = TypeVarTuple(\"_Ts\")
                 _P = ParamSpec(\"_P\")
-                class A(Generic2[_T, *_Ts, _P]): ...
+                class A(_Generic[_T, *_Ts, _P]): ...
             "},
             PythonVersion::PY311,
         );

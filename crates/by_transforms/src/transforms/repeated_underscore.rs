@@ -207,6 +207,8 @@ pub struct WrittenNames<'src> {
     values_without_quotes: bool,
     /// what each name a lowering renames is written as
     rewrites: Option<&'src NameRewrites>,
+    /// the names the module's lowerings bind, which every name one picks stays clear of
+    lowered: Option<&'src LoweredNames<'src>>,
 }
 
 /// the name of each class a lowering synthesizes for a shape — an anonymous named tuple, a
@@ -271,7 +273,43 @@ impl SynthesizedClasses {
             bucket.iter().any(|(_, name)| name == candidate)
         });
         bucket.push((Box::new(shape.clone()), name.clone()));
+        written.bind(&name);
         name
+    }
+}
+
+/// every name the lowerings of a module bind that the module as written does not, as the
+/// lowering of the module decides them, which every name a lowering picks for itself is kept
+/// clear of
+///
+/// a name a lowering picks is read wherever the lowering wrote it, and one that another
+/// lowering binds, in any scope, may be what such a read finds: `class A[TypeVar]` declares
+/// its parameter as `_TypeVar`, so the import of `typing.TypeVar` that declaration calls
+/// can't be `from typing import TypeVar as _TypeVar`, and a class member `protected
+/// staticmethod` is renamed `_staticmethod`, so a `@staticmethod` of the same class body
+/// can't read the builtin under that name either
+#[derive(Debug)]
+pub(crate) struct LoweredNames<'src> {
+    /// the text the lowering reads, which the lowerings that run ahead of it wrote names into
+    input: decision::WrittenNames<'src>,
+    /// each name decided so far that a lowering binds
+    bound: RefCell<std::collections::HashSet<String>>,
+    /// the name each import a lowering writes binds, by the name it imports and from where,
+    /// decided once for the module so that every lowering reads it under that one name
+    imported: RefCell<HashMap<(String, Binding), String>>,
+    /// the name each runtime helper the module spells the name of is read by, decided once
+    helpers: RefCell<HashMap<&'static str, String>>,
+}
+
+impl<'src> LoweredNames<'src> {
+    /// the names the lowering of `input` binds, none decided yet
+    pub(crate) fn new(input: &'src str) -> Self {
+        Self {
+            input: decision::WrittenNames::new(input),
+            bound: RefCell::default(),
+            imported: RefCell::default(),
+            helpers: RefCell::default(),
+        }
     }
 }
 
@@ -347,7 +385,7 @@ pub(crate) struct CodeNames {
     /// whether the module imports `*` from somewhere, which binds names it never spells
     star_import: bool,
     /// each builtin the module's top level imports under a name of its own, with the names
-    /// it is imported under — `from builtins import str as str2`
+    /// it is imported under — `from builtins import str as _str`
     builtin_aliases: std::collections::HashMap<String, Vec<String>>,
     /// the names of those imported by the imports a preamble is spliced after, which
     /// whatever is spliced there can read as it is defined
@@ -356,7 +394,7 @@ pub(crate) struct CodeNames {
 }
 
 /// one way a module binds a name
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Binding {
     /// `from <module> import <name>`, which binds the name to what `module` exports as it
     From(String),
@@ -565,6 +603,7 @@ impl<'src> WrittenNames<'src> {
             spelling_modules: None,
             values_without_quotes: false,
             rewrites: None,
+            lowered: None,
         }
     }
 
@@ -581,6 +620,33 @@ impl<'src> WrittenNames<'src> {
             synthesized: Some(synthesized),
             ..self
         }
+    }
+
+    /// these names, with `lowered` the names the module's lowerings bind, which every name a
+    /// lowering picks from here on stays clear of, and records itself in
+    pub(crate) fn with_lowered<'a>(self, lowered: &'a LoweredNames<'a>) -> WrittenNames<'a>
+    where
+        'src: 'a,
+    {
+        WrittenNames {
+            lowered: Some(lowered),
+            ..self
+        }
+    }
+
+    /// that a lowering binds each of `names`, which no name a lowering picks may then be
+    pub(crate) fn bind_all<'n>(self, names: impl IntoIterator<Item = &'n str>) {
+        if let Some(lowered) = self.lowered {
+            lowered
+                .bound
+                .borrow_mut()
+                .extend(names.into_iter().map(ToOwned::to_owned));
+        }
+    }
+
+    /// that a lowering binds `name` ([`Self::bind_all`])
+    fn bind(self, name: &str) {
+        self.bind_all([name]);
     }
 
     /// these names, with `rewrites` what each name a lowering renames is written as
@@ -636,6 +702,7 @@ impl<'src> WrittenNames<'src> {
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
             rewrites: self.rewrites,
+            lowered: self.lowered,
         }
     }
 
@@ -676,6 +743,7 @@ impl<'src> WrittenNames<'src> {
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
             rewrites: self.rewrites,
+            lowered: self.lowered,
         }
     }
 
@@ -696,6 +764,7 @@ impl<'src> WrittenNames<'src> {
             spelling_modules: self.spelling_modules,
             values_without_quotes: self.values_without_quotes,
             rewrites: self.rewrites,
+            lowered: self.lowered,
         }
     }
 
@@ -709,14 +778,13 @@ impl<'src> WrittenNames<'src> {
     /// nor is it a runtime helper's, or one a `private` symbol is emitted under: those are
     /// bound at module scope too, and the source never spells them
     pub(crate) fn fresh(self, stem: &str) -> String {
-        self.names
-            .fresh_outside(stem, |name| self.lowering_binds(name))
+        self.names.fresh_outside(stem, |name| self.generated(name))
     }
 
     /// [`Self::fresh`], also passing over every name `taken` answers for
     pub(crate) fn fresh_outside(self, stem: &str, taken: impl Fn(&str) -> bool) -> String {
         self.names
-            .fresh_outside(stem, |name| self.lowering_binds(name) || taken(name))
+            .fresh_outside(stem, |name| self.generated(name) || taken(name))
     }
 
     /// the name of the class a lowering synthesizes for `shape`, named after its hash
@@ -734,19 +802,33 @@ impl<'src> WrittenNames<'src> {
         }
     }
 
-    /// whether `name` is one a lowering cannot bind: the module spells it, a runtime
-    /// helper is bound under it, or a `private` symbol is emitted under it
+    /// whether `name` is one a lowering cannot bind: the module spells it, or its lowering
+    /// binds it already ([`Self::generated`])
     pub(crate) fn taken(self, name: &str) -> bool {
-        self.names.spells(name) || self.lowering_binds(name)
+        self.names.spells(name) || self.generated(name)
     }
 
-    /// whether the module has `name` bound without spelling it: a runtime helper is bound
-    /// under it, or a `private` symbol is emitted under it
+    /// whether the lowering of the module has `name` bound without the module spelling it: a
+    /// lowering that runs ahead of the one deciding the name wrote it, or it is a name
+    /// [`Self::lowering_binds`]
+    fn generated(self, name: &str) -> bool {
+        self.lowering_binds(name)
+            || self
+                .lowered
+                .is_some_and(|lowered| lowered.input.spells(name))
+    }
+
+    /// whether a lowering binds `name`, which the module doesn't spell: a runtime helper is
+    /// bound under it, a `private` symbol is emitted under it, or a lowering decided it
+    /// ([`LoweredNames`])
     fn lowering_binds(self, name: &str) -> bool {
         crate::runtime::defines(name)
             || self
                 .private
                 .is_some_and(|private| private.claimed.contains(name))
+            || self
+                .lowered
+                .is_some_and(|lowered| lowered.bound.borrow().contains(name))
     }
 
     /// the name `symbol`, a module-level name the module declares `private`, is emitted
@@ -809,11 +891,24 @@ impl<'src> WrittenNames<'src> {
     /// module that takes one of those over is refused
     pub(crate) fn helper(self, helper: crate::runtime::Helper) -> String {
         let name = helper.name();
-        if crate::runtime::READ_THROUGH_WRITTEN_NAMES.contains(&helper) && self.names.spells(name) {
-            self.names.fresh_outside(name, crate::runtime::defines)
-        } else {
-            name.to_owned()
+        if !(crate::runtime::READ_THROUGH_WRITTEN_NAMES.contains(&helper)
+            && self.names.spells(name))
+        {
+            return name.to_owned();
         }
+        if let Some(lowered) = self.lowered
+            && let Some(local) = lowered.helpers.borrow().get(name)
+        {
+            return local.clone();
+        }
+        let local = self
+            .names
+            .fresh_outside(name, |candidate| self.generated(candidate));
+        if let Some(lowered) = self.lowered {
+            self.bind(&local);
+            lowered.helpers.borrow_mut().insert(name, local.clone());
+        }
+        local
     }
 
     /// the name a lowering writes `name`, which `module` exports, under — `typing`,
@@ -911,19 +1006,41 @@ impl<'src> WrittenNames<'src> {
     }
 
     fn name_for(self, name: &str, binding: &Binding) -> String {
+        let key = (name.to_owned(), binding.clone());
+        if let Some(lowered) = self.lowered
+            && let Some(local) = lowered.imported.borrow().get(&key)
+        {
+            return local.clone();
+        }
         let free = self.code.map_or_else(
             || !self.names.spells(name),
             |code| code.only_binds(name, binding),
         );
-        if free && !self.lowering_binds(name) {
+        let local = if free && !self.lowering_binds(name) {
             name.to_owned()
         } else {
-            // the name itself is taken even when the module never spells it: a star import
-            // binds it unseen
-            self.names.fresh_outside(name, |candidate| {
-                candidate == name || self.lowering_binds(candidate)
-            })
+            // a name of the lowering's own starts with `_`. a star import binds any name that
+            // does not unseen, which would take this one over for every read the lowering
+            // wrote, and a name the module binds that does not start with `_` is one another
+            // module's star import of it binds too. a name that starts with one `_` keeps it,
+            // and one that starts with two has one instead: python mangles a name read in a
+            // class body that starts with two and doesn't end with two, as a numbered one
+            // doesn't
+            let stem = if name.starts_with('_') {
+                format!("_{}", name.trim_start_matches('_'))
+            } else {
+                format!("_{name}")
+            };
+            let local = self.names.fresh_outside(&stem, |candidate| {
+                candidate == name || self.generated(candidate)
+            });
+            self.bind(&local);
+            local
+        };
+        if let Some(lowered) = self.lowered {
+            lowered.imported.borrow_mut().insert(key, local.clone());
         }
+        local
     }
 
     /// whether the python the module targets has the `/` a repeated `_` needs. without ty's
@@ -1308,9 +1425,9 @@ mod tests {
             "},
             indoc! {"
                 from __future__ import annotations
-                from typing import Union as Union2
+                from typing import Union as _Union
                 Union = 1
-                x = list[Union2[int, None]]
+                x = list[_Union[int, None]]
             "},
             crate::PythonVersion::PY39,
         );
@@ -1341,9 +1458,9 @@ mod tests {
                 x: 1 | 2 = 1
             "},
             indoc! {"
-                from typing import Literal as Literal2
+                from typing import Literal as _Literal
                 from typing_extensions import Literal
-                x: Literal2[1, 2] = 1
+                x: _Literal[1, 2] = 1
             "},
         );
     }
@@ -1357,9 +1474,9 @@ mod tests {
                 x: 1 | 2 = 1
             "},
             indoc! {"
-                from typing import Literal as Literal2
+                from typing import Literal as _Literal
                 from os.path import *
-                x: Literal2[1, 2] = 1
+                x: _Literal[1, 2] = 1
             "},
         );
     }
@@ -1375,11 +1492,11 @@ mod tests {
                 x: 1 | 2 = 1
             "},
             indoc! {"
-                from typing import Literal as Literal2, final
+                from typing import Literal as _Literal, final
                 @final
                 class A: ...
                 def f(Literal: int) -> None: ...
-                x: Literal2[1, 2] = 1
+                x: _Literal[1, 2] = 1
             "},
         );
     }

@@ -3239,6 +3239,57 @@ def _by_character_class():
 Character = _by_character_class()
 
 
+# --- the generated `__all__` -----------------------------------------------
+# a module that does not bind `__all__` itself is given one, listing every name it
+# binds itself. a name it may not have bound once it has run, one bound under an
+# `if` or deleted somewhere, is listed only once the module is found to hold it,
+# and so is each name a `from x export *` that ran re-exports: `from m import *`
+# raises for a name `__all__` lists that `m` lacks
+
+
+# records under `record`, in the module that calls it, the names `from <name> import *`,
+# written `level` dots deep there, has just bound: what that module's `__all__` lists,
+# or else every name in its namespace that does not start with `_`. a basedpython module
+# with no `__all__` bound yet is one still running, which imported this one, and its
+# namespace holds the names its lowering binds alongside its own: it is read through
+# `exports`, every name the module exports, of which it holds the ones it has bound so far
+#
+# the calling module's namespace is read off its frame rather than handed in, since a
+# name it reads it under could be one the star import just bound
+def _by_star_export(record, name, level, exports=None):
+    import sys
+
+    namespace = sys._getframe(1).f_globals
+    module = __import__(name, namespace, None, ("*",), level)
+    exported = getattr(module, "__all__", None)
+    if exported is None:
+        held = vars(module)
+        if exports is None:
+            exported = [n for n in held if not n.startswith("_")]
+        else:
+            exported = [n for n in exports if n in held]
+    namespace.setdefault(record, []).extend(exported)
+
+
+# each of `names`, then of the names the star exports that ran recorded under `record`,
+# that the module calling it has bound and `listed` does not list yet: one it holds, or
+# one a `from` import the lazy-import polyfill deferred has bound, which the module
+# serves through its `_LazyFrom` until something reads it
+def _by_exported_names(listed, names, record=None):
+    import sys
+
+    namespace = sys._getframe(1).f_globals
+    deferred = getattr(getattr(namespace.get("__getattr__"), "__self__", None), "__by_from__", None)
+    deferred = deferred if isinstance(deferred, dict) else {}
+    seen = set(listed)
+    found = []
+    for name in (*names, *namespace.pop(record, ())):
+        if name not in seen and (name in namespace or deferred.get(name) is not None):
+            seen.add(name)
+            found.append(name)
+    return found
+
+
 # --- discarded returns -----------------------------------------------------
 # the adapter a callable is wrapped in where the site declared one returning
 # `None` and the callable returns something else — basedpython's coercion to

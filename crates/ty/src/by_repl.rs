@@ -385,6 +385,8 @@ impl Repl {
                 // bound through a holder that each later input's transpile writes afresh
                 defer_from_imports: false,
                 runtime_module: None,
+                // the session's module is never imported, so nothing reads an `__all__`
+                generate_dunder_all: false,
                 ..config
             },
             session: Session::default(),

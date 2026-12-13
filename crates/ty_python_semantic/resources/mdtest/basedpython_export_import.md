@@ -122,9 +122,81 @@ renaming contradicts the keyword: `export` binds each name under itself.
 from typing export Any as A
 ```
 
-## `export` cannot star
+## a star export re-exports what its module exports
+
+`from x export *` binds what `from x import *` binds, and each of those names is one the module
+exports.
+
+`b.by`:
 
 ```by
-# error: [invalid-syntax] "`export` cannot be used with a star import"
-from typing export *
+from c export *
+```
+
+`c.by`:
+
+```by
+def first() -> int:
+    return 1
+
+second: str = "s"
+```
+
+`main.by`:
+
+```by
+from b import *
+
+reveal_type(first)  # revealed: def first() -> int
+reveal_type(second)  # revealed: str
+```
+
+## a plain star import exports nothing
+
+the names a star import binds are imported, and a module exports only the names it binds itself.
+
+`b.by`:
+
+```by
+from c import *
+
+reveal_type(first)  # revealed: def first() -> int
+```
+
+`c.by`:
+
+```by
+def first() -> int:
+    return 1
+```
+
+`main.by`:
+
+```by
+from b import *
+
+# error: [unresolved-reference]
+reveal_type(first)  # revealed: Unknown
+```
+
+## a star export in a stub
+
+`b.byi`:
+
+```byi
+from c export *
+```
+
+`c.byi`:
+
+```byi
+def first() -> int: ...
+```
+
+`main.by`:
+
+```by
+from b import first
+
+reveal_type(first)  # revealed: def first() -> int
 ```

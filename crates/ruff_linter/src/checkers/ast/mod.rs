@@ -1692,6 +1692,7 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 // `Dim` and `*Rest` from reading as undefined references
                 cases: _,
                 is_private: _,
+                is_public: _,
             }) => {
                 self.semantic.push_scope(ScopeKind::Type);
                 if let Some(type_params) = type_params {

@@ -2405,7 +2405,11 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
     let mut unique_loop_bindings_rev =
         reverse_transforms::unique_loop_bindings::UniqueLoopBindingsReverse::new(src);
     let mut typing_redirect_rev = reverse_transforms::typing_redirect::TypingRedirectReverse::new();
-    let mut export_import_rev = reverse_transforms::export_import::ExportImportReverse::new(src);
+    let mut export_import_rev = reverse_transforms::export_import::ExportImportReverse::new(
+        src,
+        config.is_stub,
+        ty_python_core::generated_dunder_all::binds_dunder_all(module.suite(), src),
+    );
 
     for stmt in module.suite() {
         super_kw_rev.visit_stmt(stmt);

@@ -66,7 +66,7 @@ class G:
 override x: int = 1
 abstract y: str
 private z: int = 2
-export e: str = "e"
+public e: str = "e"
 private override chained: bytes = b""
 
 
@@ -109,6 +109,9 @@ class J:
 private type Alias = int | str
 private type Pair[T] = tuple[T, T]
 type Public = list[int]
+public type Explicit = list[str]
+public   private type Both = int
+private public type Either = int
 
 # `type` and `private` remain ordinary identifiers when not in an alias shape
 type = 5
@@ -179,7 +182,7 @@ class G:
 override x: int = 1
 abstract y: str
 private z: int                  = 2
-export e: str                   = "e"
+public e: str                   = "e"
 private override chained: bytes = b""
 
 
@@ -224,6 +227,9 @@ class J:
 private type Alias = int | str
 private type Pair[T] = tuple[T, T]
 type Public = list[int]
+public type Explicit = list[str]
+public private type Both = int
+private public type Either = int
 
 # `type` and `private` remain ordinary identifiers when not in an alias shape
 type    = 5

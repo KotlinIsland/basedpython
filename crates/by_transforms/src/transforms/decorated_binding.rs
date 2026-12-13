@@ -255,13 +255,11 @@ mod tests {
     #[test]
     fn a_visibility_modifier_composes_with_a_decorator() {
         // a modifier chain can prefix a binding as well as a definition, and the
-        // decorator above it annotates the type either way. (`export` on a
-        // declaration contributes no `__all__` entry, with or without a decorator
-        // — that is the modifier lowering's own behaviour, unchanged here)
+        // decorator above it annotates the type either way
         check(
             indoc! {"
                 @foo
-                export let a: int = 1
+                public let a: int = 1
             "},
             indoc! {"
                 from typing import Annotated, Final

@@ -1,10 +1,13 @@
-//! lowers basedpython `from X export Y` to `from X import Y as Y`.
+//! lowers basedpython `from X export Y` to `from X import Y as Y`, and `from X export *`
+//! to `from X import *`
 //!
 //! `Y as Y` is python's explicit re-export spelling — the convention type
 //! checkers read as "this name is deliberately part of my public API". `export`
 //! says the same thing without the repetition. the parser records the spelling
 //! as [`StmtImportFrom::is_export`], so lowering is two source edits: the
-//! keyword becomes `import`, and every alias gains its `as` clause
+//! keyword becomes `import`, and every alias gains its `as` clause. a star has no
+//! spelling of its own for a re-export: what makes the names it binds the
+//! module's exports is the generated `__all__`, which lists them
 
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{ModModule, Stmt, StmtImportFrom};
@@ -60,8 +63,8 @@ impl State<'_> {
         self.edits.push((keyword, "import".to_owned()));
 
         for alias in &import.names {
-            // the parser rejects `export *` and `export a as b`, so an alias
-            // that already carries a name is a recovered parse — leave it be
+            // the parser rejects `export a as b`, so an alias that already
+            // carries a name is a recovered parse — leave it be
             if alias.asname.is_none() && alias.name.id != "*" {
                 self.edits.push((
                     TextRange::empty(alias.end()),
@@ -183,19 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn export_modifier_on_class_unaffected() {
-        // the `export` visibility modifier is a different construct; make sure
-        // the two spellings don't interfere in one file
-        check(
-            indoc! {"
-                from x export y
-                export class C: ...
-            "},
-            indoc! {r#"
-                from x import y as y
-                class C: ...
-                __all__ = ["C"]
-            "#},
-        );
+    fn star_export() {
+        check("from x export *\n", "from x import *\n");
+    }
+
+    #[test]
+    fn relative_star_export() {
+        check("from . export *\n", "from . import *\n");
     }
 }

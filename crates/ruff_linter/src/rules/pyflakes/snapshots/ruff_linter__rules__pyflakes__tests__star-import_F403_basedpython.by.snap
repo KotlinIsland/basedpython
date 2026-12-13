@@ -1,0 +1,28 @@
+---
+source: crates/ruff_linter/src/rules/pyflakes/mod.rs
+---
+F403 `from json export *` used; unable to detect undefined names
+ --> F403_basedpython.by:1:1
+  |
+1 | from json export *
+  | ^^^^^^^^^^^^^^^^^^
+2 | from os.path import *
+3 | from . export *
+  |
+
+F403 `from os.path import *` used; unable to detect undefined names
+ --> F403_basedpython.by:2:1
+  |
+1 | from json export *
+2 | from os.path import *
+  | ^^^^^^^^^^^^^^^^^^^^^
+3 | from . export *
+  |
+
+F403 `from . export *` used; unable to detect undefined names
+ --> F403_basedpython.by:3:1
+  |
+1 | from json export *
+2 | from os.path import *
+3 | from . export *
+  | ^^^^^^^^^^^^^^^

@@ -399,12 +399,12 @@ mod tests {
                     return x + isinstance + _prop0
             "},
             indoc! {"
-                from builtins import isinstance as isinstance2
+                from builtins import isinstance as _isinstance
                 def f() -> int | TypeError: ...
 
                 def m(isinstance: int, _prop0: int) -> int | TypeError:
                     __by_prop_0__ = f()
-                    if isinstance2(__by_prop_0__, BaseException): return __by_prop_0__
+                    if _isinstance(__by_prop_0__, BaseException): return __by_prop_0__
                     x = __by_prop_0__
                     return x + isinstance + _prop0
             "},

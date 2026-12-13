@@ -10,7 +10,7 @@ the package, and perhaps a particular module inside it.
 
 """
 
-from _curses import *
+from _curses export *
 from _curses export window
 from _typeshed import structseq
 from collections.abc import Callable

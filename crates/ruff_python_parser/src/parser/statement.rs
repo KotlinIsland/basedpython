@@ -163,7 +163,7 @@ fn definition_modifier_marker(kw: &str) -> Option<&'static str> {
         "open" => "open",
         "sealed" => "sealed",
         "static" => "static",
-        "export" | "public" => "export",
+        "public" => "public",
         "private" => "private",
         "protected" => "protected",
         _ => return None,
@@ -788,7 +788,64 @@ impl<'src> Parser<'src> {
     /// This walks forward via [`Parser::peek_nth`] over consecutive modifier-keyword
     /// `Name` tokens — there is no fixed bound on chain length.
     fn try_parse_modifier_or_introducer(&mut self, start: TextSize) -> Option<Stmt> {
+        let mut removed_exports = Vec::new();
+        let stmt = self.try_parse_modifier_chain(start, &mut removed_exports)?;
+        // a `def` or a `class` reports an `export` as it reads its modifiers, which it does
+        // below decorators too
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            for range in removed_exports {
+                self.report_removed_export(range);
+            }
+        }
+        Some(stmt)
+    }
+
+    /// basedpython: whether the `export` at the current token stands ahead of a declaration
+    /// its own keyword introduces, which no modifier chain reads
+    fn at_export_of_an_introducer(&mut self) -> bool {
+        let (next, next_range) = self.peek_nth(0);
+        if next == TokenKind::Type {
+            return self.peek_nth(1).0 == TokenKind::Def;
+        }
+        next == TokenKind::Identifier
+            && matches!(
+                self.src_text(next_range),
+                "sentinel" | "newtype" | "protocol" | "extension" | "implements" | "decorator"
+            )
+    }
+
+    /// basedpython: reports `export` written as a declaration modifier at `range`. a module
+    /// exports every name it binds that is not `private` and does not start with `_`, so the
+    /// keyword survives only in an import, `from x export y`
+    fn report_removed_export(&mut self, range: TextRange) {
+        let message = if self.class_body_depth > 0 {
+            "`export` is not a declaration modifier: a class member is public unless it is \
+             `private` or `protected`. drop it, or write `public`"
+        } else {
+            "`export` is not a declaration modifier: a module exports every name it binds \
+             that is not `private` or `_`-prefixed. drop it, or write `public`"
+        };
+        self.add_error(ParseErrorType::OtherError(message.to_string()), range);
+    }
+
+    /// [`Parser::try_parse_modifier_or_introducer`], recording in `removed_exports` the range
+    /// of each `export` its modifier chain is written with
+    fn try_parse_modifier_chain(
+        &mut self,
+        start: TextSize,
+        removed_exports: &mut Vec<TextRange>,
+    ) -> Option<Stmt> {
         let kw = self.src_text(self.current_token_range());
+
+        // `export` ahead of a declaration a modifier chain does not read, `sentinel S`,
+        // `newtype N = T`, `type def F[X]: X` and the like, is reported as it is ahead of any
+        // other, and what follows it is read as though it were not written
+        if kw == "export" && self.at_export_of_an_introducer() {
+            let export = self.current_token_range();
+            self.bump(TokenKind::Identifier);
+            self.report_removed_export(export);
+            return Some(self.parse_statement());
+        }
 
         // single-keyword introducers without modifier-chain support
         if kw == "newtype" && declares_a_name(self.peek()) && self.peek_nth(1).0 == TokenKind::Equal
@@ -902,31 +959,45 @@ impl<'src> Parser<'src> {
                     ));
                     return Some(self.parse_with_modifier(start, DecoratorList::new()));
                 }
-                // `private type X = V`. only `private` is accepted: a type alias
-                // is public by default, so the remaining modifiers would be
-                // inert, and accepting-then-dropping them would lose data on a
-                // format round-trip.
+                // `private type X = V`, and `public type X = V`, the explicit spelling
+                // of an alias's default visibility, in any combination, as a `def` takes
+                // them. only the visibility keywords are accepted: the remaining
+                // modifiers would be inert on an alias, and accepting-then-dropping them
+                // would lose data on a format round-trip. an `export`, which marks no
+                // declaration, is read too, so that what is reported is the keyword
                 //
                 // `type` is a soft keyword, so the alias shape (`NAME [` or
                 // `NAME =`) is what tells this apart from `type` used as an
                 // ordinary name — which is why a `type` that fails the guard
                 // falls through to the name arm below rather than bailing out
                 TokenKind::Type
-                    if idx == 1
-                        && kw == "private"
+                    if idx >= 1
+                        && (0..idx).all(|at| self.is_type_alias_modifier_at(at))
                         && declares_a_name(self.peek_nth(idx).0)
                         && matches!(
                             self.peek_nth(idx + 1).0,
                             TokenKind::Lsqb | TokenKind::Equal
                         ) =>
                 {
-                    self.error_if_not_basedpython(
-                        "`private` type aliases are not valid in .py files".to_string(),
-                    );
-                    self.bump(TokenKind::Identifier);
+                    self.error_if_not_basedpython(format!(
+                        "`{kw}` type aliases are not valid in .py files"
+                    ));
+                    let mut is_private = false;
+                    let mut is_public = false;
+                    for _ in 0..idx {
+                        match self.src_text(self.current_token_range()) {
+                            "private" => is_private = true,
+                            "public" => is_public = true,
+                            _ => {}
+                        }
+                        self.bump(TokenKind::Identifier);
+                    }
                     let mut alias = self.parse_type_alias_statement();
-                    self.check_visibility_placement(MemberVisibility::Private, alias.range);
-                    alias.is_private = true;
+                    if is_private {
+                        self.check_visibility_placement(MemberVisibility::Private, alias.range);
+                    }
+                    alias.is_private = is_private;
+                    alias.is_public = is_public;
                     alias.range = self.node_range(start);
                     // a type alias is a *simple* statement, so unlike the
                     // compound `parse_with_modifier` path it must consume its
@@ -1027,6 +1098,9 @@ impl<'src> Parser<'src> {
                         matches!(self.peek_nth(idx).0, TokenKind::Equal | TokenKind::Colon);
                     if is_modifier_kw(text) && !names_this_declaration {
                         has_context |= text == "context";
+                        if text == "export" {
+                            removed_exports.push(range);
+                        }
                         idx += 1;
                         continue;
                     }
@@ -1038,7 +1112,7 @@ impl<'src> Parser<'src> {
                         self.peek_nth(idx).0
                     };
                     // an introducer keyword (`enum class`, `protocol`) after a
-                    // modifier chain — `private enum class E:`, `export protocol P:`.
+                    // modifier chain — `private enum class E:`, `public protocol P:`.
                     // dispatch through the modifier path so the chain is carried
                     // as decorators on the introduced class
                     if (text == "protocol" && self.peek_is_name(idx))
@@ -1075,7 +1149,7 @@ impl<'src> Parser<'src> {
                             Some(mark_context(decl, has_context))
                         }
                         TokenKind::Colon if idx == 1 && self.is_visibility_modifier_at(0) => {
-                            // bare `private a: T`, `public a: T`, or `export a: T`
+                            // bare `private a: T` or `public a: T`, or the `export a: T` it is an error to write
                             self.error_if_not_basedpython(format!(
                                 "`{kw}` annotations are not valid in .py files"
                             ));
@@ -1161,8 +1235,20 @@ impl<'src> Parser<'src> {
         self.src_text(range) == "abstract"
     }
 
+    /// whether the token `idx` ahead is a keyword a type alias is read with: `private`,
+    /// `public`, or the `export` it is an error to write there
+    fn is_type_alias_modifier_at(&mut self, idx: usize) -> bool {
+        let range = if idx == 0 {
+            self.current_token_range()
+        } else {
+            self.peek_nth(idx - 1).1
+        };
+        matches!(self.src_text(range), "private" | "public" | "export")
+    }
+
     /// Returns whether the modifier-keyword token at chain position `idx` is a
-    /// visibility keyword (`private`, `protected`, `public`, or `export`).
+    /// visibility keyword (`private`, `protected` or `public`), or the `export` it is
+    /// an error to write as one.
     fn is_visibility_modifier_at(&mut self, idx: usize) -> bool {
         let range = if idx == 0 {
             self.current_token_range()
@@ -1232,6 +1318,12 @@ impl<'src> Parser<'src> {
                     }
                 } else if let Some(marker) = definition_modifier_marker(&kw) {
                     marker
+                } else if kw == "export" {
+                    self.report_removed_export(TextRange::new(
+                        modifier_start,
+                        self.current_token_range().start(),
+                    ));
+                    ruff_python_ast::helpers::INVALID_MODIFIER_MARKER
                 } else {
                     self.add_error(
                         ParseErrorType::OtherError(format!(
@@ -2448,7 +2540,7 @@ impl<'src> Parser<'src> {
         // the synthetic `enum_def` marker follows any modifier decorators
         // (`private enum class E:`); the enum lowering re-emits the enum from
         // scratch and reads the visibility markers to prefix the synthesized
-        // `class` line, so the standard `private`/`export` class path applies
+        // `class` line, so the standard `private`/`public` class path applies
         decorators.push(ast::Decorator {
             expression: Expr::Name(ast::ExprName {
                 id: Name::new_static(ruff_python_ast::helpers::ENUM_DEF_MARKER),
@@ -3617,17 +3709,9 @@ impl<'src> Parser<'src> {
         }
 
         if is_export {
-            // `export` means "bind under this exact name", so neither a star
-            // (which binds no single name) nor a rename can be expressed
-            if seen_star_import {
-                self.add_error(
-                    ParseErrorType::OtherError(
-                        "`export` cannot be used with a star import".to_string(),
-                    ),
-                    self.node_range(names_start),
-                );
-            }
-
+            // `export` means "bind under this exact name", so a rename can't be
+            // expressed. a star binds each name under itself, which is what it
+            // re-exports
             for alias in &names {
                 if let Some(asname) = &alias.asname {
                     self.add_error(
@@ -4137,6 +4221,7 @@ impl<'src> Parser<'src> {
                 range: self.node_range(start),
                 node_index: AtomicNodeIndex::NONE,
                 is_private: false,
+                is_public: false,
             };
         }
 
@@ -4157,6 +4242,7 @@ impl<'src> Parser<'src> {
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
             is_private: false,
+            is_public: false,
         }
     }
 
@@ -7825,7 +7911,7 @@ impl<'src> Parser<'src> {
         let at_modifier = (self.at(TokenKind::Class) && self.peek() == TokenKind::Def)
             || (self.at(TokenKind::Identifier)
                 && is_modifier_kw(self.src_text(self.current_token_range())));
-        // basedpython: a modifier chain also prefixes a *binding* — `export let
+        // basedpython: a modifier chain also prefixes a *binding* — `private let
         // a = 1` — which is not what `parse_with_modifier` reads. When the chain
         // does not end at a definition the statement is parsed as the decorated
         // binding it is instead, or in a `.py` file gets python's own recovery

@@ -9,7 +9,7 @@ Written by Marc-Andre Lemburg (mal@lemburg.com).
 
 import sys
 import types
-from _codecs import *
+from _codecs export *
 from _typeshed import ReadableBuffer
 from collections.abc import Callable, Generator, Iterable
 from typing import ClassVar, Final, Literal, Protocol, TypeAlias, type_check_only

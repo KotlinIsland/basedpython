@@ -40,6 +40,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -73,6 +74,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -104,6 +106,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -129,6 +132,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             Expr(

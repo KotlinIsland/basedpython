@@ -9973,6 +9973,10 @@ pub struct StmtTypeAlias {
     /// modifier can't ride along as a synthetic decorator and is recorded here
     /// instead. The name binds unmangled; the `_`-prefix is applied by lowering
     pub is_private: bool,
+    /// basedpython: when true, this alias was written `public type X = V`,
+    /// the explicit spelling of the default visibility. Recorded here for the same reason as `is_private`, so that
+    /// the keyword survives a format round-trip
+    pub is_public: bool,
 }
 
 /// See also [Assign](https://docs.python.org/3/library/ast.html#ast.Assign)
@@ -11118,6 +11122,7 @@ impl StmtTypeAlias {
             value,
             cases,
             is_private: _,
+            is_public: _,
             range: _,
             node_index: _,
         } = self;

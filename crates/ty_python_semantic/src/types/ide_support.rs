@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use crate::FxIndexSet;
 use crate::dunder_all::dunder_all_names;
 use std::ops::ControlFlow;
+use ty_python_core::generated_dunder_all::generated_dunder_all;
 
 use crate::lint::LintId;
 use crate::place::{
@@ -5196,9 +5197,12 @@ pub fn annotates_bool(model: &SemanticModel<'_>, annotation: &ast::Expr) -> bool
         .is_some_and(|ty| ty == KnownClass::Bool.to_instance(db, &env))
 }
 
-/// basedpython: whether the `__all__` of `file` lists `name`, however it builds the list
+/// basedpython: whether the `__all__` `file` binds itself lists `name`, however it builds the
+/// list. the `__all__` a basedpython module is given instead lists each name under whatever
+/// name the module binds it, so it lists no name a rename could leave behind
 pub fn dunder_all_lists(db: &dyn Db, file: ProgramFile<'_>, name: &str) -> bool {
-    dunder_all_names(db, file).is_some_and(|names| names.contains(name))
+    generated_dunder_all(db, file).is_none()
+        && dunder_all_names(db, file).is_some_and(|names| names.contains(name))
 }
 
 /// basedpython: the class a value bound by `definition` is named after, when there is one worth

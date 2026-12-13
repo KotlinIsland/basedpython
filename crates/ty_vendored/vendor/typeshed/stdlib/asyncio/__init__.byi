@@ -7,32 +7,32 @@ from collections.abc import Awaitable, Coroutine, Generator
 from typing import TypeAlias, TypeVar
 
 # As at runtime, this depends on all submodules defining __all__ accurately.
-from .base_events import *
-from .coroutines import *
-from .events import *
-from .exceptions import *
-from .futures import *
-from .locks import *
-from .protocols import *
-from .queues import *
-from .runners import *
-from .streams import *
-from .subprocess import *
-from .tasks import *
-from .threads import *
-from .transports import *
+from .base_events export *
+from .coroutines export *
+from .events export *
+from .exceptions export *
+from .futures export *
+from .locks export *
+from .protocols export *
+from .queues export *
+from .runners export *
+from .streams export *
+from .subprocess export *
+from .tasks export *
+from .threads export *
+from .transports export *
 
 if sys.version_info >= (3, 14):
-    from .graph import *
+    from .graph export *
 
 if sys.version_info >= (3, 11):
-    from .taskgroups import *
-    from .timeouts import *
+    from .taskgroups export *
+    from .timeouts export *
 
 if sys.platform == "win32":
-    from .windows_events import *
+    from .windows_events export *
 else:
-    from .unix_events import *
+    from .unix_events export *
 
 if sys.version_info >= (3, 14):
     from .events import _AbstractEventLoopPolicy

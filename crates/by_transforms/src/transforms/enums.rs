@@ -223,14 +223,13 @@ fn has_marker(class: &StmtClassDef, source: &str, marker: &str) -> bool {
     })
 }
 
-/// The visibility keyword prefix (`"private "` / `"export "`) to emit ahead of
-/// the enum's synthesized `class` line, or `""` for the default. `public` is
-/// normalized to the `export` marker by the parser.
+/// The visibility keyword prefix (`"private "` / `"public "`) to emit ahead of
+/// the enum's synthesized `class` line, or `""` for the default.
 fn enum_visibility_prefix(class: &StmtClassDef, source: &str) -> &'static str {
     if has_marker(class, source, "private") {
         "private "
-    } else if has_marker(class, source, "export") {
-        "export "
+    } else if has_marker(class, source, "public") {
+        "public "
     } else {
         ""
     }
@@ -779,12 +778,12 @@ mod tests {
     }
 
     #[test]
-    fn export_enum_registers_in_all() {
-        // `export enum class` rides through as an `export class` prefix on the
-        // synthesized enum, so phase-1's modifiers pass registers it in `__all__`
+    fn public_enum() {
+        // `public enum class` rides through as a `public class` prefix on the
+        // synthesized enum, which the modifiers pass erases
         check(
             indoc! {"
-                export enum class Color:
+                public enum class Color:
                     case Red, Green
             "},
             indoc! {"
@@ -793,7 +792,6 @@ mod tests {
                 class Color(Enum):
                     Red = auto()
                     Green = auto()
-                __all__ = [\"Color\"]
             "},
         );
     }

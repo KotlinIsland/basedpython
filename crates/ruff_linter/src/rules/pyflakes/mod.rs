@@ -35,6 +35,7 @@ mod tests {
     };
 
     #[test_case(Rule::UnusedImport, Path::new("F401_basedpython.by"))]
+    #[test_case(Rule::StarImport, Path::new("F403_basedpython.by"))]
     #[test_case(Rule::UnusedImport, Path::new("F401_0.py"))]
     #[test_case(Rule::UnusedImport, Path::new("F401_15.py"))]
     #[test_case(Rule::PercentFormatInvalidSyntax, Path::new("F50x.py"))]

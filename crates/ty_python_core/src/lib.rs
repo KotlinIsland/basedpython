@@ -59,6 +59,7 @@ pub mod evaluation_order;
 pub mod expression;
 pub mod fluid;
 pub mod frozen;
+pub mod generated_dunder_all;
 mod interned_nodes;
 pub(crate) mod member;
 pub mod narrowing_constraints;

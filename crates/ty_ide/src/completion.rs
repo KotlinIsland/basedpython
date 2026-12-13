@@ -3928,22 +3928,12 @@ const STATEMENT_KEYWORDS: &[StatementKeyword] = &[
         basedpython: true,
     },
     StatementKeyword {
-        text: "export class",
-        position: KeywordPosition::Anywhere,
-        basedpython: true,
-    },
-    StatementKeyword {
         text: "public class",
         position: KeywordPosition::Anywhere,
         basedpython: true,
     },
     StatementKeyword {
         text: "private def",
-        position: KeywordPosition::Anywhere,
-        basedpython: true,
-    },
-    StatementKeyword {
-        text: "export def",
         position: KeywordPosition::Anywhere,
         basedpython: true,
     },
@@ -3994,6 +3984,11 @@ const STATEMENT_KEYWORDS: &[StatementKeyword] = &[
     },
     StatementKeyword {
         text: "private type",
+        position: KeywordPosition::Anywhere,
+        basedpython: true,
+    },
+    StatementKeyword {
+        text: "public type",
         position: KeywordPosition::Anywhere,
         basedpython: true,
     },
@@ -15312,12 +15307,11 @@ if foo:
             "frozen data class",
             "enum class",
             "private class",
-            "export class",
             "public class",
             "private def",
-            "export def",
             "public def",
             "private type",
+            "public type",
             "async def",
         ] {
             assert!(

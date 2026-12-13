@@ -81,6 +81,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             FunctionDef(
@@ -521,6 +522,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
         ],

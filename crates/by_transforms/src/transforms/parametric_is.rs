@@ -1517,8 +1517,8 @@ mod tests {
                 return a is \"x\"
         "});
         assert!(
-            out.contains("from builtins import str as str2")
-                && out.contains("return (type(a) is str2 and a == \"x\")"),
+            out.contains("from builtins import str as _str")
+                && out.contains("return (type(a) is _str and a == \"x\")"),
             "{out}"
         );
     }

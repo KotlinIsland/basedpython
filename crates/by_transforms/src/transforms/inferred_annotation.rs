@@ -485,12 +485,12 @@ mod tests {
                     n = boom()
             "},
             indoc! {"
-                from typing_extensions import Never as Never2
+                from typing_extensions import Never as _Never
                 Never = 4
                 def boom():
                     raise ValueError
                 class A:
-                    n: Never2 = boom()
+                    n: _Never = boom()
             "},
         );
     }

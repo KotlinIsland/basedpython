@@ -33,6 +33,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -73,6 +74,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -126,6 +128,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -231,6 +234,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -287,6 +291,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -392,6 +397,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -506,6 +512,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -629,6 +636,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -774,6 +782,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -854,6 +863,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -973,6 +983,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1134,6 +1145,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1251,6 +1263,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1276,6 +1289,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1301,6 +1315,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1326,6 +1341,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1351,6 +1367,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1376,6 +1393,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1401,6 +1419,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1426,6 +1445,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1451,6 +1471,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1476,6 +1497,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1501,6 +1523,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1557,6 +1580,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1613,6 +1637,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1669,6 +1694,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1694,6 +1720,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1719,6 +1746,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1744,6 +1772,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             ClassDef(
@@ -1782,6 +1811,7 @@ Module(
                                 ),
                                 cases: [],
                                 is_private: false,
+                                is_public: false,
                             },
                         ),
                     ],
@@ -1849,6 +1879,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -1944,6 +1975,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -2035,6 +2067,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -2133,6 +2166,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -2215,6 +2249,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             TypeAlias(
@@ -2319,6 +2354,7 @@ Module(
                     ),
                     cases: [],
                     is_private: false,
+                    is_public: false,
                 },
             ),
             Expr(

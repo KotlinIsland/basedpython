@@ -1021,6 +1021,23 @@ mod tests {
         ), @"refused: Invert boolean `flag` (`__all__` lists `flag` by name, which a rename would leave behind)");
     }
 
+    /// the `__all__` a basedpython module is given lists each name under whatever it is bound
+    /// as, so a rename leaves nothing behind
+    #[test]
+    fn a_name_the_generated_dunder_all_lists_is_inverted() {
+        let test = RefactorTest::basedpython(
+            r#"
+            fl<CURSOR>ag = True
+            "#,
+        );
+        assert_snapshot!(test.apply(RefactorKind::InvertBoolean), @"
+        Invert boolean `flag` as `not_flag`
+        ---
+
+        not_flag = False
+        ");
+    }
+
     /// a local of the same name is not what `__all__` lists
     #[test]
     fn a_local_is_not_what_dunder_all_lists() {

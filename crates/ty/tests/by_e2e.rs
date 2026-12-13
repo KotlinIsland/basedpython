@@ -21754,7 +21754,7 @@ fn build_skips_a_source_it_cannot_read() {
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("build/good.py")).unwrap(),
-        "x = 1\n"
+        "x = 1\n__all__ = [\"x\"]\n"
     );
     assert!(
         !dir.path().join("build/bad.py").exists(),
@@ -21765,48 +21765,69 @@ fn build_skips_a_source_it_cannot_read() {
 #[test]
 fn parenthesized_tuple_subscript_unchanged() {
     // Subscript normalization is shelved: tuple keys pass through verbatim.
-    assert_eq!(transpile("x = {}\nx[(a, b)]\n"), "x = {}\nx[(a, b)]\n");
+    assert_eq!(
+        transpile("x = {}\nx[(a, b)]\n"),
+        "x = {}\nx[(a, b)]\n__all__ = [\"x\"]\n"
+    );
 }
 
 #[test]
 fn bare_tuple_subscript_unchanged() {
-    assert_eq!(transpile("x = {}\nx[a, b]\n"), "x = {}\nx[a, b]\n");
+    assert_eq!(
+        transpile("x = {}\nx[a, b]\n"),
+        "x = {}\nx[a, b]\n__all__ = [\"x\"]\n"
+    );
 }
 
 #[test]
 fn empty_tuple_subscript_unchanged() {
     // Critical edge: `x[()]` must keep its empty-tuple key intact.
-    assert_eq!(transpile("x = {}\nx[()]\n"), "x = {}\nx[()]\n");
+    assert_eq!(
+        transpile("x = {}\nx[()]\n"),
+        "x = {}\nx[()]\n__all__ = [\"x\"]\n"
+    );
 }
 
 #[test]
 fn single_element_tuple_subscript_unchanged() {
     // `x[(a,)]` and `x[a,]` are author-explicit 1-tuple keys; never re-wrap.
-    assert_eq!(transpile("x = {}\nx[(a,)]\n"), "x = {}\nx[(a,)]\n");
-    assert_eq!(transpile("x = {}\nx[a,]\n"), "x = {}\nx[a,]\n");
+    assert_eq!(
+        transpile("x = {}\nx[(a,)]\n"),
+        "x = {}\nx[(a,)]\n__all__ = [\"x\"]\n"
+    );
+    assert_eq!(
+        transpile("x = {}\nx[a,]\n"),
+        "x = {}\nx[a,]\n__all__ = [\"x\"]\n"
+    );
 }
 
 #[test]
 fn scalar_subscript_unchanged() {
-    assert_eq!(transpile("x = {}\nx[a]\n"), "x = {}\nx[a]\n");
+    assert_eq!(
+        transpile("x = {}\nx[a]\n"),
+        "x = {}\nx[a]\n__all__ = [\"x\"]\n"
+    );
 }
 
 #[test]
 fn subscript_in_function_unchanged() {
     let src = "d = {}\ndef foo():\n    return d[(x, y)]\n";
-    assert_eq!(transpile(src), src);
+    assert_eq!(transpile(src), format!("{src}__all__ = [\"d\", \"foo\"]\n"));
 }
 
 #[test]
 fn multiple_subscripts_unchanged() {
     let src = "a = {}\nb = {}\nc = {}\na[(1, 2)]\nb[(3, 4)]\nc[x]\n";
-    assert_eq!(transpile(src), src);
+    assert_eq!(
+        transpile(src),
+        format!("{src}__all__ = [\"a\", \"b\", \"c\"]\n")
+    );
 }
 
 #[test]
 fn comments_and_unrelated_code_preserved() {
     let src = "# a comment\nx = 1\ny = {}\ny[(a, b)]\n";
-    assert_eq!(transpile(src), src);
+    assert_eq!(transpile(src), format!("{src}__all__ = [\"x\", \"y\"]\n"));
 }
 
 #[test]
@@ -21815,9 +21836,9 @@ fn reverse_empty_class() {
 }
 
 #[test]
-fn export_generates_dunder_all() {
-    let src = "export def api(): ...\nprivate def helper(): ...\ndef internal(): ...\n";
-    let out = "def api(): ...\ndef _helper(): ...\ndef internal(): ...\n__all__ = [\"api\"]\n";
+fn a_module_is_given_its_dunder_all() {
+    let src = "def api(): ...\nprivate def helper(): ...\ndef _internal(): ...\n";
+    let out = "def api(): ...\ndef _helper(): ...\ndef _internal(): ...\n__all__ = [\"api\"]\n";
     assert_eq!(transpile(src), out);
 }
 
@@ -24296,7 +24317,7 @@ fn transpile_proceeds_past_non_syntax_errors() {
     let body = stdout
         .strip_prefix("from __future__ import annotations\n")
         .unwrap_or(&stdout);
-    assert_eq!(body.trim(), "x: int = \"string\"");
+    assert_eq!(body.trim(), "x: int = \"string\"\n__all__ = [\"x\"]");
 }
 
 #[test]
@@ -26177,8 +26198,8 @@ fn build_writes_a_stub_as_a_stub() {
 
 /// a stub is read by a checker and never run, so a built one holds what its
 /// source declares and none of what a module gets for running: its imports stay
-/// imports, and `main` gets no entry point. a build hands every source the same
-/// config, so it is the file that says it is a stub
+/// imports, which its `__all__` leaves out, and `main` gets no entry point. a build
+/// hands every source the same config, so it is the file that says it is a stub
 #[test]
 fn build_writes_a_stub_as_declarations() {
     let dir = tempdir().expect("tempdir");
@@ -26198,7 +26219,7 @@ fn build_writes_a_stub_as_declarations() {
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build/shapes.pyi")).unwrap(),
-        stub
+        format!("{stub}__all__ = [\"main\"]\n")
     );
 }
 

@@ -38,6 +38,7 @@ use ruff_python_ast::helpers::{MemberVisibility, declaration_marker_visibility};
 use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_pattern, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, ExprContext, Stmt};
+use ruff_python_stdlib::basedpython::visibility_rename;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{PassContext, TextFunction, TypeAwarePass};
@@ -101,6 +102,80 @@ impl TypeAwarePass for VisibilityRenamePass {
         ctx.text_functions
             .extend(self.rewrites.functions.iter().cloned());
     }
+}
+
+/// every name a visibility keyword gives a member a class body binds, `_step` for `protected
+/// step: int = 2` and `__bump` for `private def bump(self)`, at any depth, which no name a
+/// lowering picks may be: the class body reads such a name as its member
+pub(crate) fn member_names(stmts: &[Stmt], source: &str) -> Vec<String> {
+    struct Members<'src> {
+        source: &'src str,
+        class_body: bool,
+        names: Vec<String>,
+    }
+
+    impl Members<'_> {
+        fn keyword(&self, decorators: &[ast::Decorator]) -> MemberVisibility {
+            decorators
+                .iter()
+                .find_map(|decorator| match &decorator.expression {
+                    Expr::Name(name)
+                        if super::source_util::is_synthetic_decorator(self.source, decorator) =>
+                    {
+                        match name.id.as_str() {
+                            "private" => Some(MemberVisibility::Private),
+                            "protected" => Some(MemberVisibility::Protected),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .unwrap_or(MemberVisibility::Public)
+        }
+
+        fn member(&mut self, name: &str, visibility: MemberVisibility) {
+            if self.class_body
+                && let Some(renamed) = visibility_rename(name, visibility.name_prefix())
+            {
+                self.names.push(renamed);
+            }
+        }
+
+        fn scope(&mut self, body: &[Stmt], class_body: bool) {
+            let enclosing = std::mem::replace(&mut self.class_body, class_body);
+            self.visit_body(body);
+            self.class_body = enclosing;
+        }
+    }
+
+    impl<'a> StatementVisitor<'a> for Members<'_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::ClassDef(class) => {
+                    self.member(&class.name, self.keyword(&class.decorator_list));
+                    self.scope(&class.body, true);
+                }
+                Stmt::FunctionDef(function) => {
+                    self.member(&function.name, self.keyword(&function.decorator_list));
+                    self.scope(&function.body, false);
+                }
+                Stmt::AnnAssign(assign) => {
+                    if let Expr::Name(name) = assign.target.as_ref() {
+                        self.member(&name.id, declaration_marker_visibility(&assign.annotation));
+                    }
+                }
+                _ => statement_visitor::walk_stmt(self, stmt),
+            }
+        }
+    }
+
+    let mut members = Members {
+        source,
+        class_body: false,
+        names: Vec::new(),
+    };
+    members.visit_body(stmts);
+    members.names
 }
 
 /// the names a declaration's own lowering renames — every annotated target whose

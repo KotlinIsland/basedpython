@@ -1029,10 +1029,11 @@ del os
 ## a name declared `global` binds in the module
 
 an import in a function that declares the name `global` binds the module's name, and is not reported
-there. the module's own import is reported when nothing reads the name
+there. a name the module binds through a `global` is one it exports, so its own import of the name
+is not reported either
 
 ```by
-import json  # error: [unused-import]
+import json
 
 def reload() -> None:
     global json

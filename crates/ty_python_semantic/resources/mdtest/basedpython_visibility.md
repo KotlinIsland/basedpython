@@ -1,9 +1,10 @@
 # basedpython: visibility modifiers
 
-`export`/`public` add a module-level symbol to the generated `__all__`. `private` and `protected`
-say who may reach a member: `private` only the declaring class's own body, `protected` a subclass's
-body as well. neither carries a type-level effect — the declaration keeps its ordinary type rather
-than being erased to `Unknown`.
+a module exports every module-level name it binds itself, other than a `private` one or one that
+starts with `_`, and `public` spells that default. `private` and `protected` say who may reach a
+member: `private` only the declaring class's own body, `protected` a subclass's body as well.
+neither carries a type-level effect — the declaration keeps its ordinary type rather than being
+erased to `Unknown`.
 
 the lowering spells the answer in the member's name, because that is the only enforcement the
 runtime offers: `private` renames to `__name`, which python name-mangles per class, and `protected`
@@ -27,10 +28,10 @@ reveal_type(b)  # revealed: final Box
 reveal_type(b.value)  # revealed: int
 ```
 
-## an exported function keeps its signature
+## a public function keeps its signature
 
 ```by
-export def make(n: int) -> int:
+public def make(n: int) -> int:
     return n * 2
 
 reveal_type(make)  # revealed: def make(n: int) -> int
@@ -1274,4 +1275,198 @@ __all__ = ["helper"]  # error: [private-export]
 private os = 1
 
 import os.path  # error: [invalid-visibility]
+```
+
+## what a module exports
+
+a star import of a module binds the names it exports: each name it binds itself that is not
+`private` and does not start with `_`. a name it only imports is not one, but a name it re-exports
+is.
+
+`lib.by`:
+
+```by
+import os
+from pathlib import Path
+from collections export OrderedDict
+
+def api() -> int:
+    return 1
+
+private def helper() -> int:
+    return 2
+
+def _internal() -> int:
+    return 3
+
+limit: int = 3
+type Pair = tuple[int, int]
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+reveal_type(api)  # revealed: def api() -> int
+reveal_type(limit)  # revealed: int
+reveal_type(Pair)  # revealed: TypeAliasType
+reveal_type(OrderedDict)  # revealed: <class 'OrderedDict'>
+
+# error: [unresolved-reference]
+reveal_type(os)  # revealed: Unknown
+# error: [unresolved-reference]
+reveal_type(Path)  # revealed: Unknown
+# error: [unresolved-reference]
+reveal_type(helper)  # revealed: Unknown
+# error: [unresolved-reference]
+reveal_type(_internal)  # revealed: Unknown
+```
+
+## a name bound under a condition is exported
+
+the module exports it wherever it binds it, and a star import of the module binds it where the
+module may have.
+
+`lib.by`:
+
+```by
+def ready() -> bool:
+    return True
+
+if ready():
+    level = 1
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+# error: [possibly-unresolved-reference]
+reveal_type(level)  # revealed: 1
+```
+
+## a name bound through `global` is exported
+
+a function or class that declares a name `global` binds the module's name once it runs, so the
+module exports it, and so it does a name it only declares at module level.
+
+`lib.by`:
+
+```by
+limit: int
+
+def init():
+    # error: [unresolved-global]
+    global level, limit
+    level = 1
+    limit = 2
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+# error: [possibly-unresolved-reference]
+reveal_type(level)  # revealed: 1
+reveal_type(limit)  # revealed: int
+```
+
+## a sentinel is exported
+
+`lib.by`:
+
+```by
+sentinel MISSING
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+reveal_type(MISSING)  # revealed: Unknown
+```
+
+## a block-scoped declaration is no name of the module
+
+a `let` or `var` inside a compound statement is scoped to its block, so the module binds no such
+name and does not export it.
+
+`lib.by`:
+
+```by
+def ready() -> bool:
+    return True
+
+if ready():
+    let blocked = 1
+    plain = 2
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+# error: [unresolved-reference]
+reveal_type(blocked)  # revealed: Unknown
+# error: [possibly-unresolved-reference]
+reveal_type(plain)  # revealed: 2
+```
+
+## a hand-written `__all__` decides what the module exports
+
+`lib.by`:
+
+```by
+def api() -> int:
+    return 1
+
+def other() -> int:
+    return 2
+
+__all__ = ["api"]
+```
+
+`main.by`:
+
+```by
+from lib import *
+
+reveal_type(api)  # revealed: def api() -> int
+# error: [unresolved-reference]
+reveal_type(other)  # revealed: Unknown
+```
+
+an `__all__` the module only declares binds no list, so the module's exports are generated as though
+it were not written.
+
+`declared.by`:
+
+```by
+__all__: list[str]
+
+def api() -> int:
+    return 1
+```
+
+`uses_declared.by`:
+
+```by
+from declared import *
+
+reveal_type(api)  # revealed: def api() -> int
+```
+
+## `export` is not a declaration modifier
+
+every name a module binds is exported unless it is `private`, so the keyword marks nothing.
+
+```by
+# error: [invalid-syntax] "`export` is not a declaration modifier: a module exports every name it binds that is not `private` or `_`-prefixed. drop it, or write `public`"
+export def make() -> int:
+    return 1
 ```

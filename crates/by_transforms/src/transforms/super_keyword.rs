@@ -366,13 +366,13 @@ mod tests {
                         super[B].y
             "},
             indoc! {"
-                from builtins import super as super2
+                from builtins import super as _super
                 super = 5
 
                 class C(A, B):
                     def f(this):
-                        super2(__class__, this).x
-                        super2(C.__mro__[C.__mro__.index(B) - 1], this).y
+                        _super(__class__, this).x
+                        _super(C.__mro__[C.__mro__.index(B) - 1], this).y
             "},
         );
     }
@@ -390,10 +390,10 @@ mod tests {
                         return super
             "},
             indoc! {"
-                from builtins import super as super2
+                from builtins import super as _super
                 class A(B):
                     def f(self, super: B):
-                        return super2(__class__, self).g(super)
+                        return _super(__class__, self).g(super)
                     def h(self):
                         return super
             "},
@@ -426,12 +426,12 @@ mod tests {
                         return lambda other: super.x + super[B].y
             "},
             indoc! {"
-                from builtins import super as super2
+                from builtins import super as _super
                 super = 5
 
                 class C(A, B):
                     def f(this):
-                        return lambda other: super2(__class__, other).x + super2(C.__mro__[C.__mro__.index(B) - 1], other).y
+                        return lambda other: _super(__class__, other).x + _super(C.__mro__[C.__mro__.index(B) - 1], other).y
             "},
         );
     }

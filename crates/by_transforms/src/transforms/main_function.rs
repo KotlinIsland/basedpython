@@ -767,10 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn export_main_keeps_all_then_guard() {
-        // `__all__` (from the export modifier) precedes the entry-point guard
-        check(
-            "export def main():\n    pass\n",
+    fn the_generated_all_precedes_the_guard() {
+        let config = Config {
+            generate_dunder_all: true,
+            ..Config::test_default()
+        };
+        assert_eq!(
+            transpile("def main():\n    pass\n", &config).unwrap(),
             indoc! {"
                 def main():
                     pass
@@ -968,8 +971,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.starts_with("from builtins import str as str2\n")
-                && out.contains("(\"mode\", str2, \"any\", False, (\"fast\", \"slow\",)),"),
+            out.starts_with("from builtins import str as _str\n")
+                && out.contains("(\"mode\", _str, \"any\", False, (\"fast\", \"slow\",)),"),
             "got:\n{out}"
         );
     }

@@ -1,5 +1,5 @@
 import sys
-from _tracemalloc import *
+from _tracemalloc export *
 from collections.abc import Sequence
 from typing import TypeAlias
 

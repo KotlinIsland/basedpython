@@ -11,6 +11,9 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::parse_expression;
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_core::generated_dunder_all::{
+    self, GeneratedDunderAll, StarExport, StarExportTarget,
+};
 use ty_python_core::scope::ScopeKind;
 use ty_python_core::{global_scope, place_table, semantic_index, use_def_map};
 use ty_python_semantic::RuntimeSpelling;
@@ -748,16 +751,23 @@ pub(crate) trait TypeInfo {
     /// whether `name` is bound at module level (used to avoid duplicate imports)
     fn is_bound_globally(&self, name: &str) -> bool;
 
+    /// the `__all__` the module is given, `None` for one that binds `__all__` itself
+    fn generated_dunder_all(&self) -> Option<GeneratedDunderAll>;
+
+    /// the module `star`, a `from x export *` of this module, imports, `None` for one that
+    /// can't be resolved
+    fn star_export_target(&self, star: &StarExport) -> Option<StarExportTarget<'_>>;
+
     /// For a name assigned inside a trailing-lambda block anchored at `anchor`
     /// (an expression in the block), the declaration needed for the write to
     /// reach an enclosing binding — `global` (module scope) or `nonlocal` (an
     /// enclosing function) — or `None` for a genuinely new local.
-    fn trailing_block_capture(&self, name: &str, anchor: &Expr) -> Option<CaptureKind>;
+    fn trailing_block_capture(&self, name: &str, anchor: &ExprName) -> Option<CaptureKind>;
 
     /// the capture kind a *fresh* block binding (one bound in no enclosing scope)
     /// takes to survive the boundary: `Global` at module scope, `Nonlocal` inside
     /// a function — the nearest such enclosing scope of the block at `anchor`
-    fn trailing_block_fresh_capture(&self, anchor: &Expr) -> Option<CaptureKind>;
+    fn trailing_block_fresh_capture(&self, anchor: &ExprName) -> Option<CaptureKind>;
 
     /// how `reference` reaches the binding `anchor`'s scope holds, when it
     /// reaches it at all: the name has to resolve outward, past every scope the
@@ -1516,6 +1526,14 @@ impl TypeInfo for LoweringModel<'_> {
         true
     }
 
+    fn generated_dunder_all(&self) -> Option<GeneratedDunderAll> {
+        generated_dunder_all::generated_dunder_all(self.db(), self.program_file()).cloned()
+    }
+
+    fn star_export_target(&self, star: &StarExport) -> Option<StarExportTarget<'_>> {
+        generated_dunder_all::star_export_target(self.db(), self.program_file(), star)
+    }
+
     fn is_bound_globally(&self, name: &str) -> bool {
         let global = global_scope(self.db(), self.program_file());
         let table = place_table(self.db(), global);
@@ -1524,11 +1542,11 @@ impl TypeInfo for LoweringModel<'_> {
             .is_some_and(ty_python_core::symbol::Symbol::is_bound)
     }
 
-    fn trailing_block_capture(&self, name: &str, anchor: &Expr) -> Option<CaptureKind> {
+    fn trailing_block_capture(&self, name: &str, anchor: &ExprName) -> Option<CaptureKind> {
         let db = self.db();
         let file = self.program_file();
         let index = semantic_index(db, file);
-        let block_scope = index.try_expression_scope_id(anchor)?;
+        let block_scope = index.try_expression_scope_id(&ExprRef::Name(anchor))?;
         // walk outward from the block's own scope (skipped) to the nearest scope
         // that already binds the name — it decides the declaration
         for (ancestor_id, scope) in index.ancestor_scopes(block_scope).skip(1) {
@@ -1550,11 +1568,11 @@ impl TypeInfo for LoweringModel<'_> {
         None
     }
 
-    fn trailing_block_fresh_capture(&self, anchor: &Expr) -> Option<CaptureKind> {
+    fn trailing_block_fresh_capture(&self, anchor: &ExprName) -> Option<CaptureKind> {
         let db = self.db();
         let file = self.program_file();
         let index = semantic_index(db, file);
-        let block_scope = index.try_expression_scope_id(anchor)?;
+        let block_scope = index.try_expression_scope_id(&ExprRef::Name(anchor))?;
         // the nearest function / module ancestor — where a fresh binding becomes
         // a local (a `nonlocal` target in a function, `global` at module scope)
         for (_, scope) in index.ancestor_scopes(block_scope).skip(1) {

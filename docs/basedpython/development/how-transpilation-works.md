@@ -171,7 +171,9 @@ cannot collide with the module's own:
     when it does. a module that binds it only by importing the very same thing —
     `from typing import Literal` beside a lowered `1 | 2` — reads the lowering's
     already. a star import binds names unseen, so a module with one gets a fresh
-    name for every typing name. a runtime helper keeps its name, so a star import
+    name for every typing name. a fresh name starts with `_`, which a star import binds
+    only from a module whose own `__all__` lists it, and which no generated `__all__`
+    lists. a runtime helper keeps its name, so a star import
     of one the output is given is reported as `transpile-refused`, as any other
     binding of it is
 - a builtin (`builtin`) is the same: `isinstance`, `staticmethod`, `type` keep
@@ -190,9 +192,9 @@ x = list[int?]
 
 ```python
 # generated python, for 3.9
-from typing import Union as Union2
+from typing import Union as _Union
 Union = "mine"
-x = list[Union2[int, None]]
+x = list[_Union[int, None]]
 ```
 
 a keyword the parser stands up as a name — the `final` of `final class` — binds
@@ -337,7 +339,8 @@ after the passes run, the driver assembles the output in one pass:
     an alias value, bound or default it writes as a `TypeAliasType` or `TypeVar`
     call
 1. `required_imports` prepended (deduped, `from`-imports merged)
-1. `__all__` epilogue appended for `export`/`public` modifiers
+1. `__all__` epilogue appended for a module that binds none itself (see
+    [module exports](../features/export-imports.md))
 
 ## source maps
 
@@ -346,8 +349,7 @@ after the passes run, the driver assembles the output in one pass:
 generated preamble lines. a line appended after the body is charged to the source
 it runs for, when one place in the source asks for it: each line of the
 [`__main__` guard](../features/main-function.md#the-guards-line) is charged to the
-line `main` is defined on, and the `__all__` an `export` adds a name to is
-generated. it powers `by run`'s traceback rewriting and the
+line `main` is defined on, and the generated `__all__` is charged to no line. it powers `by run`'s traceback rewriting and the
 `.by` source span on transpiler-error diagnostics. the table is line-level only;
 the byte-accurate, bidirectional design is in
 [sourcemaps](sourcemaps.md)

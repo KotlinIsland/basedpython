@@ -116,6 +116,10 @@ pub struct Config {
     /// whether the module tells the runtime about the classes it reads itself, whatever holds its
     /// helpers: it is being reloaded into a program whose file of helpers has already run
     pub told_in_module: bool,
+    /// whether a module that does not bind `__all__` itself is given one, listing the names it
+    /// exports. on by default. a `by repl` session turns it off, since its module is never
+    /// imported
+    pub generate_dunder_all: bool,
 }
 
 /// What a float or complex literal type becomes in the emitted python.
@@ -163,6 +167,7 @@ impl Default for Config {
             session: false,
             class_variance: true,
             told_in_module: false,
+            generate_dunder_all: true,
         }
     }
 }
@@ -172,8 +177,8 @@ impl Config {
     /// [`Config::default`] but with `lazy_imports`, `bind_ty_extensions` and
     /// `prune_unused_imports_after_reverse` disabled so test expected
     /// strings don't need to include the lazy preamble or worry about pruning,
-    /// and all soundness checks and class variance off so plain output isn't peppered
-    /// with them. `compatibility` is on, so a `protocol` lowers onto `typing.Protocol`
+    /// and all soundness checks, class variance and the generated `__all__` off so plain
+    /// output isn't peppered with them. `compatibility` is on, so a `protocol` lowers onto `typing.Protocol`
     /// rather than pasting the runtime's base into every expected string
     #[cfg(test)]
     pub(crate) fn test_default() -> Self {
@@ -185,6 +190,7 @@ impl Config {
             soundness: SoundnessPositions::none(),
             class_variance: false,
             told_in_module: false,
+            generate_dunder_all: false,
             ..Self::default()
         }
     }

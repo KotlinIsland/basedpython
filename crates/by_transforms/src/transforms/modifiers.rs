@@ -22,9 +22,10 @@
 //! `let x = 5`             → `x: Final = 5` (from `typing`)
 //! `class a = 1`           → `a: ClassVar = 1` (from `typing`)
 //! `newtype Foo = int`     → `Foo = NewType("Foo", int)` (from `typing`)
-//! `export`/`public`       → modifier deleted; symbol name added to auto-generated `__all__`
-//! `private`               → modifier deleted; symbol renamed with `_` prefix and excluded from `__all__`
+//! `public`                → modifier deleted
+//! `private`               → modifier deleted; symbol renamed with `_` prefix
 //! `private type X = V`    → `type _X = V` (the modifier is a node flag, not a synthetic decorator)
+//! `public type X = V`     → `type X = V`
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
@@ -42,7 +43,7 @@ use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use std::collections::HashMap;
 use ty_python_semantic::types::ide_support::SealedListing;
 
-use super::ast_driver::{AstPass, EpilogueLine, Fragment, PassContext, TextFunction};
+use super::ast_driver::{AstPass, Fragment, PassContext, TextFunction};
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
@@ -159,10 +160,6 @@ pub(crate) struct Modifiers<'src> {
     needs_abstract_helper: bool,
     /// what a `protocol` lowers onto
     protocol_base: super::protocol_base::ProtocolBase,
-    /// Names marked `export`/`public` at module level. Used to generate `__all__`.
-    exports: Vec<String>,
-    /// Module-level names renamed by `private` (original → `_original`).
-    private_renames: Vec<String>,
     /// for each class statement that is a member of a `sealed` class, keyed by its range,
     /// the sealed classes it is a member of
     sealed_listings: &'src HashMap<TextRange, SealedListing>,
@@ -210,8 +207,6 @@ impl<'src> Modifiers<'src> {
             abstract_by_helper: false,
             needs_abstract_helper: false,
             protocol_base,
-            exports: Vec::new(),
-            private_renames: Vec::new(),
             sealed_listings,
             sealed_classes: Vec::new(),
             sealed_members: Vec::new(),
@@ -415,18 +410,14 @@ impl<'src> Modifiers<'src> {
                         self.insert_protocol_base(class);
                     }
                 }
-                "export" => {
+                "public" => {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
-                    if self.class_depth == 0 {
-                        self.exports.push(class.name.as_str().to_owned());
-                    }
                 }
                 "private" | "protected" => {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
                     if self.at_module_level() {
-                        self.private_renames.push(class.name.as_str().to_owned());
                         if let Some(renamed) =
                             renamed_class(self.source, self.written, class, ClassPlace::Module)
                         {
@@ -545,18 +536,14 @@ impl<'src> Modifiers<'src> {
                         dec.range(),
                     )));
                 }
-                "export" => {
+                "public" => {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
-                    if self.class_depth == 0 {
-                        self.exports.push(func.name.as_str().to_owned());
-                    }
                 }
                 "private" | "protected" => {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
                     if self.at_module_level() {
-                        self.private_renames.push(func.name.as_str().to_owned());
                         if let Some(renamed) = self.rename_with_underscore(func.name.range()) {
                             self.record_renamed(func.name.range(), renamed);
                         }
@@ -630,33 +617,30 @@ impl<'src> Modifiers<'src> {
         &self.source[usize::from(range.start())..usize::from(range.end())]
     }
 
-    /// `private type X = V` → `type _X = V`. the modifier keyword is not a
-    /// synthetic decorator here (a type alias has no decorator list), it is a
-    /// flag on the node, so the prefix is erased from the source directly. a
-    /// module's alias is renamed, at the definition site and every reference,
-    /// by the visibility rename, which reads the module's private symbols
+    /// `private type X = V` → `type _X = V`, and `public type X = V` → `type X = V`. the
+    /// modifier keywords are not synthetic decorators here (a type alias has no decorator
+    /// list), they are flags on the node, so the prefix is erased from the source directly. a
+    /// module's private alias is renamed, at the definition site and every reference, by the
+    /// visibility rename, which reads the module's private symbols
     ///
     /// an alias in a class body is not among them, so it keeps its name
     fn process_type_alias(&mut self, alias: &StmtTypeAlias) {
-        if !alias.is_private {
+        if !alias.is_private && !alias.is_public {
             return;
         }
+        // the keywords are the alias's first tokens, up to `type`
         let start = alias.range().start();
-        let Some(after_kw) = self.source[usize::from(start)..].strip_prefix("private") else {
-            return;
-        };
-        let gap = after_kw.len() - after_kw.trim_start().len();
-        let Ok(prefix_len) = TextSize::try_from("private".len() + gap) else {
+        let Some(type_keyword) = SimpleTokenizer::starts_at(start, self.source)
+            .skip_trivia()
+            .find(|token| token.kind() == SimpleTokenKind::Type)
+        else {
             return;
         };
         self.edits
             .push(Fix::safe_edit(Edit::range_deletion(TextRange::new(
                 start,
-                start + prefix_len,
+                type_keyword.start(),
             ))));
-
-        self.private_renames
-            .push(self.src(alias.name.range()).to_owned());
     }
 
     fn process_ann_assign(&mut self, node: &StmtAnnAssign) {
@@ -679,7 +663,6 @@ impl<'src> Modifiers<'src> {
             // a module-level `private` variable is renamed the way a module-level
             // `private def` is, and for the same reason. its references are
             // renamed by `visibility_rename`, which asks ty where each one resolves
-            self.private_renames.push(written.clone());
             self.written.module_private(&written)
         } else {
             written
@@ -1060,8 +1043,6 @@ impl AstPass for ModifiersPass<'_> {
         for stmt in &module.body {
             inner.visit_stmt(stmt);
         }
-        let exports = std::mem::take(&mut inner.exports);
-        let private_renames = std::mem::take(&mut inner.private_renames);
         let sealed_classes = std::mem::take(&mut inner.sealed_classes);
         let sealed_members = std::mem::take(&mut inner.sealed_members);
 
@@ -1110,23 +1091,6 @@ impl AstPass for ModifiersPass<'_> {
         // the references to a renamed module-level symbol are rewritten by
         // `visibility_rename`, which asks ty which binding each one resolves to —
         // a parameter or class attribute that shares the name is not the symbol
-
-        // `private` renames the symbol, so a name it claims is not the name the
-        // module ends up with — exporting it would put a name in `__all__` that
-        // the module has no attribute for, and `import *` would raise. `private`
-        // takes a symbol off the public surface, which is what `__all__` lists,
-        // so it wins over an `export` written alongside it
-        let entries = exports
-            .iter()
-            .filter(|name| !private_renames.contains(name))
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>();
-        if !entries.is_empty() {
-            ctx.epilogue.push(EpilogueLine::unattributed(format!(
-                "__all__ = [{}]",
-                entries.join(", ")
-            )));
-        }
 
         // the members tuple is built as the module runs, and a stub never runs. it
         // declares the classes, which is all a checker reads of them
@@ -1476,10 +1440,10 @@ mod tests {
                     static def helper(): ...
             "},
             indoc! {"
-                from builtins import staticmethod as staticmethod2
+                from builtins import staticmethod as _staticmethod
                 class A:
                     staticmethod: int = 3
-                    @staticmethod2
+                    @_staticmethod
                     def helper(): ...
             "},
         );
@@ -1739,13 +1703,12 @@ mod tests {
     }
 
     #[test]
-    fn export_protocol() {
+    fn public_protocol() {
         check(
-            "export protocol Foo: ...\n",
+            "public protocol Foo: ...\n",
             indoc! {"
                 from typing import Protocol
                 class Foo(Protocol): ...
-                __all__ = [\"Foo\"]
             "},
         );
     }
@@ -2127,80 +2090,13 @@ mod tests {
     }
 
     #[test]
-    fn export_def() {
-        check(
-            "export def foo(): ...\n",
-            indoc! {"
-                def foo(): ...
-                __all__ = [\"foo\"]
-            "},
-        );
+    fn public_def() {
+        check("public def foo(): ...\n", "def foo(): ...\n");
     }
 
     #[test]
-    fn private_beats_export_in_all() {
-        // `private` renames the symbol, so exporting it too listed a name the
-        // module has no attribute for and `import *` raised `AttributeError`
-        check(
-            indoc! {"
-                export private def helper(): ...
-                export def api(): ...
-            "},
-            indoc! {"
-                def _helper(): ...
-                def api(): ...
-                __all__ = [\"api\"]
-            "},
-        );
-        // nothing left to export means no `__all__` at all, as when nothing was
-        // ever marked
-        check("export private def helper(): ...\n", "def _helper(): ...\n");
-        check("private export class Foo: ...\n", "class _Foo: ...\n");
-    }
-
-    #[test]
-    fn export_class() {
-        check(
-            "export class Foo: ...\n",
-            indoc! {"
-                class Foo: ...
-                __all__ = [\"Foo\"]
-            "},
-        );
-    }
-
-    #[test]
-    fn public_alias_for_export() {
-        check(
-            "public def helper(): ...\n",
-            indoc! {"
-                def helper(): ...
-                __all__ = [\"helper\"]
-            "},
-        );
-    }
-
-    #[test]
-    fn export_multiple_collected_into_all() {
-        check(
-            indoc! {"
-                export def first(): ...
-                def internal(): ...
-                export class Second: ...
-            "},
-            indoc! {"
-                def first(): ...
-                def internal(): ...
-                class Second: ...
-                __all__ = [\"first\", \"Second\"]
-            "},
-        );
-    }
-
-    #[test]
-    fn no_all_emitted_when_no_exports() {
-        // A file with no export markers should not produce an `__all__` block.
-        check("def foo(): ...\n", "def foo(): ...\n");
+    fn public_class() {
+        check("public class Foo: ...\n", "class Foo: ...\n");
     }
 
     #[test]
@@ -2720,12 +2616,11 @@ mod tests {
     }
 
     #[test]
-    fn export_skipped_inside_class() {
-        // `export` on a class member must not pollute the module-level `__all__`.
+    fn public_method() {
         check(
             indoc! {"
                 class Outer:
-                    export def helper(self): ...
+                    public def helper(self): ...
             "},
             indoc! {"
                 class Outer:
@@ -3015,21 +2910,6 @@ mod tests {
                     __X.__sealed_members__ = ()
                     class __Y(_Outer__X): ...
                     __X.__sealed_members__ += (__Y,)
-            "},
-        );
-    }
-
-    #[test]
-    fn export_and_private_together_in_module() {
-        check(
-            indoc! {"
-                export def api(): ...
-                private def helper(): ...
-            "},
-            indoc! {"
-                def api(): ...
-                def _helper(): ...
-                __all__ = [\"api\"]
             "},
         );
     }

@@ -560,9 +560,9 @@ const TYPE_PARAM_MODIFIERS: &[&str] = &["reified", "in", "out"];
 /// and the mapping it ranges over.
 const TYPE_MAPPING: &[&str] = &["in"];
 
-/// The visibility keyword a private type alias carries. `type` itself is python's
-/// own soft keyword, highlighted lexically like every other one.
-const PRIVATE_TYPE_ALIAS: &[&str] = &["private"];
+/// The visibility keywords a type alias carries, `private` and `public`. `type` itself is
+/// python's own soft keyword, highlighted lexically like every other one.
+const TYPE_ALIAS_VISIBILITY: &[&str] = &["private", "public"];
 
 /// The keyword introducing an inline protocol type, written ahead of its members.
 const INLINE_PROTOCOL: &[&str] = &["protocol"];
@@ -2130,13 +2130,14 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
                 self.in_class_scope = prev_in_class;
             }
             ast::Stmt::TypeAlias(type_alias) => {
-                // basedpython `private type X = int` — the modifier is recorded by
-                // `is_private` alone, ahead of the name
-                if type_alias.is_private {
+                // basedpython `private type X = int` and `public type X = int`, in either
+                // order — the modifiers are recorded by `is_private` and `is_public` alone,
+                // ahead of the name
+                if type_alias.is_private || type_alias.is_public {
                     self.add_consumed_keywords(
                         type_alias.range().start(),
                         type_alias.name.range().start(),
-                        PRIVATE_TYPE_ALIAS,
+                        TYPE_ALIAS_VISIBILITY,
                     );
                 }
 
@@ -8424,6 +8425,20 @@ def both[reified in out T]() -> None: ...
         "private" @ 0..7: Keyword
         "Alias" @ 13..18: Class [definition]
         "int" @ 21..24: Class
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_public_type_alias() {
+        let test = SemanticTokenTest::new_by("public private type Alias = int\n");
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "public" @ 0..6: Keyword
+        "private" @ 7..14: Keyword
+        "Alias" @ 20..25: Class [definition]
+        "int" @ 28..31: Class
         "#);
     }
 

@@ -1968,6 +1968,607 @@ pub fn last_bound_parameter(parameters: &ast::Parameters) -> Option<&ast::Parame
     parameters.posonlyargs.last().map(|param| &param.parameter)
 }
 
+/// basedpython: whether `stmt` is the declaration `sentinel NAME` parses to, an annotated
+/// target with no value whose annotation is the parser's `__sentinel__` marker. it binds
+/// `NAME`, to the sentinel the lowering makes
+pub fn is_sentinel_declaration(stmt: &ast::StmtAnnAssign) -> bool {
+    stmt.value.is_none()
+        && matches!(
+            stmt.annotation.as_ref(),
+            Expr::Name(marker)
+                if marker.ctx == ast::ExprContext::Invalid && marker.id.as_str() == "__sentinel__"
+        )
+}
+
+/// basedpython: whether `body`, a trailing lambda block's, binds `name` on every path
+/// through it: a top-level `name = …` (annotated or augmented), a `with` body, or an `if`
+/// chain whose main body and every branch, a final `else` included, bind it
+///
+/// a `once` block runs exactly once, so a name it binds this way is bound once the call it
+/// hangs off returns, which is when the block's write to an enclosing scope's name survives
+/// the block
+pub fn trailing_block_definitely_assigns(body: &[Stmt], name: &str) -> bool {
+    fn is_target(expr: &Expr, name: &str) -> bool {
+        matches!(expr, Expr::Name(target) if target.id.as_str() == name)
+    }
+    body.iter().any(|stmt| match stmt {
+        Stmt::Assign(assign) => assign.targets.iter().any(|target| is_target(target, name)),
+        Stmt::AnnAssign(ann) => ann.value.is_some() && is_target(&ann.target, name),
+        Stmt::AugAssign(aug) => is_target(&aug.target, name),
+        Stmt::With(with) => trailing_block_definitely_assigns(&with.body, name),
+        Stmt::If(if_stmt) => {
+            if_stmt
+                .elif_else_clauses
+                .iter()
+                .any(|clause| clause.test.is_none())
+                && trailing_block_definitely_assigns(&if_stmt.body, name)
+                && if_stmt
+                    .elif_else_clauses
+                    .iter()
+                    .all(|clause| trailing_block_definitely_assigns(&clause.body, name))
+        }
+        _ => false,
+    })
+}
+
+/// basedpython: each name a trailing lambda block writes to the scope around it when that
+/// scope binds the name, the first target that assigns it in source order: a target of the
+/// block's own scope it binds by `=`, an augmented assignment, `for`, `with ... as`, a walrus
+/// or a `type` statement
+///
+/// the block's statements are lowered into a function, with a `global` or `nonlocal` for each
+/// of these that a scope around binds. every other name the block binds is the function's own:
+/// one it declares (`let`, `var`, `x: T = …`), which python gives the function that annotates
+/// it, the block's own `it`, and one it binds only by a `def`, `class`, `import`, an `except
+/// ... as` or a `match` capture. a target of a nested function, class, lambda or
+/// comprehension is that scope's
+pub fn trailing_block_assignments(body: &[Stmt]) -> Vec<&ast::ExprName> {
+    struct Assignments<'a> {
+        names: Vec<&'a ast::ExprName>,
+    }
+
+    impl<'a> Visitor<'a> for Assignments<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                // the declaration's value may still assign, by a walrus
+                Stmt::AnnAssign(declaration) => {
+                    if let Some(value) = &declaration.value {
+                        self.visit_expr(value);
+                    }
+                }
+                _ => crate::visitor::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(name) if name.ctx == ExprContext::Store => {
+                    if name.id != "it" && !self.names.iter().any(|seen| seen.id == name.id) {
+                        self.names.push(name);
+                    }
+                }
+                Expr::Lambda(_)
+                | Expr::ListComp(_)
+                | Expr::SetComp(_)
+                | Expr::DictComp(_)
+                | Expr::Generator(_) => {}
+                _ => crate::visitor::walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut assignments = Assignments { names: Vec::new() };
+    assignments.visit_body(body);
+    assignments.names
+}
+
+/// basedpython: whether a call of a trailing lambda block whose statements are `body` may
+/// complete with `name` deleted, one of the names the block writes to the scope around it
+/// ([`trailing_block_assignments`]), so that the scope's own binding of it is gone
+///
+/// the statements are followed in the order they run: a `del name`, and an `except ... as
+/// name` clause, at the end of which python deletes the name, leave it deleted, and any binding
+/// of it after that binds it again. a call completes when the block runs off its end or
+/// returns, except that a `once` block's `return` returns from the function around the call.
+/// an exception the block raises completes no call of it, though one a `try` catches, or a
+/// `with` statement's context manager may suppress, leaves the name as it was where it was
+/// raised
+pub fn trailing_block_may_end_deleted(body: &[Stmt], name: &str, once: bool) -> bool {
+    let mut flow = DeletionFlow {
+        name,
+        once,
+        returned: NameStates::UNREACHED,
+        loops: Vec::new(),
+        observed: NameStates::UNREACHED,
+    };
+    let end = flow.body(body, NameStates::BOUND);
+    (end | flow.returned).may_be_deleted()
+}
+
+/// the states one name may be in at a point of a block, as [`DeletionFlow`] follows it
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NameStates(u8);
+
+impl NameStates {
+    /// no path reaches the point
+    const UNREACHED: Self = Self(0);
+    /// the name is bound, by the block or as it was before it
+    const BOUND: Self = Self(1);
+    const DELETED: Self = Self(2);
+
+    fn is_reached(self) -> bool {
+        self != Self::UNREACHED
+    }
+
+    fn may_be_deleted(self) -> bool {
+        self.0 & Self::DELETED.0 != 0
+    }
+
+    /// these states, or `Self::BOUND` where a statement binding the name reached them
+    fn bound_if(self, binds: bool) -> Self {
+        if binds && self.is_reached() {
+            Self::BOUND
+        } else {
+            self
+        }
+    }
+}
+
+impl std::ops::BitOr for NameStates {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOrAssign for NameStates {
+    fn bitor_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+}
+
+/// the states the name leaves the loop being followed in, other than by its condition
+#[derive(Clone, Copy)]
+struct LoopExits {
+    broken: NameStates,
+    continued: NameStates,
+}
+
+/// follows what the statements of a trailing lambda block do to one name
+/// ([`trailing_block_may_end_deleted`])
+struct DeletionFlow<'a> {
+    name: &'a str,
+    once: bool,
+    /// the states the block returns in
+    returned: NameStates,
+    /// the exits of each loop around the statement being followed, innermost last
+    loops: Vec<LoopExits>,
+    /// every state reached so far, which an exception raised anywhere may leave the name in
+    observed: NameStates,
+}
+
+impl DeletionFlow<'_> {
+    fn body(&mut self, body: &[Stmt], mut states: NameStates) -> NameStates {
+        self.observed |= states;
+        for stmt in body {
+            if !states.is_reached() {
+                break;
+            }
+            states = self.stmt(stmt, states);
+            self.observed |= states;
+        }
+        states
+    }
+
+    fn is_name(&self, identifier: &str) -> bool {
+        identifier == self.name
+    }
+
+    /// whether the assignment target `target` binds the name
+    fn target_binds(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Name(name) => self.is_name(&name.id),
+            Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }) => {
+                elts.iter().any(|element| self.target_binds(element))
+            }
+            Expr::Starred(starred) => self.target_binds(&starred.value),
+            _ => false,
+        }
+    }
+
+    /// whether matching `pattern` may bind the name
+    fn pattern_binds(&self, pattern: &Pattern) -> bool {
+        struct Captures<'n> {
+            name: &'n str,
+            found: bool,
+        }
+        impl<'a> Visitor<'a> for Captures<'_> {
+            fn visit_pattern(&mut self, pattern: &'a Pattern) {
+                let captured = match pattern {
+                    Pattern::MatchAs(ast::PatternMatchAs { name, .. })
+                    | Pattern::MatchStar(ast::PatternMatchStar { name, .. }) => name.as_ref(),
+                    Pattern::MatchMapping(ast::PatternMatchMapping { rest, .. }) => rest.as_ref(),
+                    _ => None,
+                };
+                self.found |= captured.is_some_and(|captured| captured.as_str() == self.name);
+                crate::visitor::walk_pattern(self, pattern);
+            }
+        }
+        let mut captures = Captures {
+            name: self.name,
+            found: false,
+        };
+        captures.visit_pattern(pattern);
+        captures.found
+    }
+
+    /// the states the name may be in once `exprs`, evaluated in turn from `states`, are: a
+    /// walrus may bind it, and a statement written as an expression may do anything a
+    /// statement does
+    fn exprs<'e>(
+        &mut self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+        states: NameStates,
+    ) -> NameStates {
+        struct Effects<'e, 'n> {
+            name: &'n str,
+            walrus: bool,
+            statements: Vec<&'e Stmt>,
+        }
+        impl<'e> Visitor<'e> for Effects<'e, '_> {
+            fn visit_expr(&mut self, expr: &'e Expr) {
+                match expr {
+                    Expr::Named(named) => {
+                        if let Expr::Name(target) = named.target.as_ref() {
+                            self.walrus |= target.id == self.name;
+                        }
+                        self.visit_expr(&named.value);
+                    }
+                    Expr::Statement(statement) => self.statements.push(&statement.stmt),
+                    Expr::Lambda(_) => {}
+                    _ => crate::visitor::walk_expr(self, expr),
+                }
+            }
+        }
+        let mut effects = Effects {
+            name: self.name,
+            walrus: false,
+            statements: Vec::new(),
+        };
+        for expr in exprs {
+            effects.visit_expr(expr);
+        }
+        // whether either runs, and in what order, is left open: the states only gain ones
+        let mut after = states;
+        if effects.walrus && states.is_reached() {
+            after |= NameStates::BOUND;
+        }
+        for statement in effects.statements {
+            after |= self.stmt(statement, states);
+        }
+        self.observed |= after;
+        after
+    }
+
+    /// `body` as the body of a loop entered in `entry`, whose condition `condition` is
+    /// evaluated ahead of each run and whose target `binds` the name or not as each run
+    /// starts. returns the states it may leave the loop in once its condition fails, and those
+    /// it may break out of it in
+    fn loop_body(
+        &mut self,
+        body: &[Stmt],
+        entry: NameStates,
+        condition: Option<&Expr>,
+        binds: bool,
+    ) -> (NameStates, NameStates) {
+        let mut exits = LoopExits {
+            broken: NameStates::UNREACHED,
+            continued: NameStates::UNREACHED,
+        };
+        let mut start = entry;
+        loop {
+            let tested = self.exprs(condition, start);
+            self.loops.push(exits);
+            let end = self.body(body, tested.bound_if(binds));
+            exits = self.loops.pop().unwrap_or(exits);
+            let next = entry | end | exits.continued;
+            if next == start {
+                return (self.exprs(condition, start), exits.broken);
+            }
+            start = next;
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, states: NameStates) -> NameStates {
+        match stmt {
+            Stmt::FunctionDef(function) => {
+                let evaluated = function
+                    .decorator_list
+                    .iter()
+                    .map(|decorator| &decorator.expression)
+                    .chain(
+                        function
+                            .parameters
+                            .iter_non_variadic_params()
+                            .filter_map(|parameter| parameter.default.as_deref()),
+                    );
+                let states = self.exprs(evaluated, states);
+                if function.is_trailing_lambda {
+                    // a block nested in this one writes the name back to this block, which
+                    // binds it, any number of times
+                    if trailing_block_assignments(&function.body)
+                        .iter()
+                        .any(|assigned| self.is_name(&assigned.id))
+                    {
+                        let mut after = states | NameStates::BOUND;
+                        if trailing_block_may_end_deleted(&function.body, self.name, false) {
+                            after |= NameStates::DELETED;
+                        }
+                        return after;
+                    }
+                    states
+                } else {
+                    states.bound_if(!function.is_anonymous && self.is_name(&function.name))
+                }
+            }
+            Stmt::ClassDef(class) => {
+                let evaluated = class
+                    .decorator_list
+                    .iter()
+                    .map(|decorator| &decorator.expression)
+                    .chain(class.arguments.iter().flat_map(|arguments| {
+                        arguments
+                            .args
+                            .iter()
+                            .chain(arguments.keywords.iter().map(|keyword| &keyword.value))
+                    }));
+                self.exprs(evaluated, states)
+                    .bound_if(self.is_name(&class.name))
+            }
+            Stmt::Return(ret) => {
+                let states = self.exprs(ret.value.as_deref(), states);
+                if !self.once {
+                    self.returned |= states;
+                }
+                NameStates::UNREACHED
+            }
+            Stmt::Delete(delete) => {
+                let states = self.exprs(&delete.targets, states);
+                if delete
+                    .targets
+                    .iter()
+                    .any(|target| self.target_deletes(target))
+                    && states.is_reached()
+                {
+                    NameStates::DELETED
+                } else {
+                    states
+                }
+            }
+            Stmt::TypeAlias(alias) => states.bound_if(
+                matches!(alias.name.as_ref(), Expr::Name(target) if self.is_name(&target.id)),
+            ),
+            Stmt::Assign(assign) => self.exprs([assign.value.as_ref()], states).bound_if(
+                assign
+                    .targets
+                    .iter()
+                    .any(|target| self.target_binds(target)),
+            ),
+            Stmt::AugAssign(assign) => self
+                .exprs([assign.value.as_ref()], states)
+                .bound_if(self.target_binds(&assign.target)),
+            Stmt::AnnAssign(assign) => self
+                .exprs(assign.value.as_deref(), states)
+                .bound_if(assign.value.is_some() && self.target_binds(&assign.target)),
+            Stmt::For(for_) => {
+                let entry = self.exprs([for_.iter.as_ref()], states);
+                let binds = self.target_binds(&for_.target)
+                    || for_
+                        .pattern
+                        .as_deref()
+                        .is_some_and(|pattern| self.pattern_binds(pattern));
+                let (exhausted, broken) = self.loop_body(&for_.body, entry, None, binds);
+                self.body(&for_.orelse, exhausted) | broken
+            }
+            Stmt::While(while_) => {
+                let (failed, broken) =
+                    self.loop_body(&while_.body, states, Some(&while_.test), false);
+                self.body(&while_.orelse, failed) | broken
+            }
+            Stmt::If(if_) => {
+                let mut tested = self.exprs([if_.test.as_ref()], states);
+                let mut after = self.body(&if_.body, tested);
+                let mut exhaustive = false;
+                for clause in &if_.elif_else_clauses {
+                    match &clause.test {
+                        Some(test) => tested = self.exprs([test], tested),
+                        None => exhaustive = true,
+                    }
+                    after |= self.body(&clause.body, tested);
+                }
+                if !exhaustive {
+                    after |= tested;
+                }
+                after
+            }
+            Stmt::Let(let_) => {
+                let evaluated = self.exprs([let_.value.as_ref()], states);
+                let matched = evaluated.bound_if(self.pattern_binds(&let_.pattern));
+                if let_.orelse.is_empty() {
+                    matched
+                } else {
+                    matched | self.body(&let_.orelse, evaluated)
+                }
+            }
+            Stmt::With(with) => {
+                let mut entered = states;
+                for item in &with.items {
+                    entered = self.exprs([&item.context_expr], entered).bound_if(
+                        item.optional_vars
+                            .as_deref()
+                            .is_some_and(|target| self.target_binds(target))
+                            || item
+                                .pattern
+                                .as_deref()
+                                .is_some_and(|pattern| self.pattern_binds(pattern)),
+                    );
+                }
+                let outside = std::mem::replace(&mut self.observed, NameStates::UNREACHED);
+                let end = self.body(&with.body, entered);
+                let inside = std::mem::replace(&mut self.observed, outside);
+                self.observed |= inside;
+                // the context manager may suppress an exception raised anywhere in the body
+                end | inside
+            }
+            Stmt::Match(match_) => {
+                let subject = self.exprs([match_.subject.as_ref()], states);
+                // no case may match, and a case that fails may have bound a capture
+                let mut after = subject;
+                for case in &match_.cases {
+                    let binds = self.pattern_binds(&case.pattern);
+                    if binds && subject.is_reached() {
+                        after |= NameStates::BOUND;
+                    }
+                    let matched = self.exprs(case.guard.as_deref(), subject.bound_if(binds));
+                    after |= self.body(&case.body, matched);
+                }
+                after
+            }
+            Stmt::Raise(raise) => {
+                self.exprs(
+                    raise.exc.iter().chain(&raise.cause).map(Box::as_ref),
+                    states,
+                );
+                NameStates::UNREACHED
+            }
+            Stmt::Try(try_) => self.try_(try_, states),
+            Stmt::Assert(assert) => self.exprs(
+                std::iter::once(assert.test.as_ref()).chain(assert.msg.as_deref()),
+                states,
+            ),
+            Stmt::Import(import) => states.bound_if(import.names.iter().any(|alias| {
+                let bound = alias.asname.as_ref().map_or_else(
+                    || alias.name.split('.').next().unwrap_or_default(),
+                    |asname| asname.as_str(),
+                );
+                self.is_name(bound)
+            })),
+            Stmt::ImportFrom(import) => states.bound_if(
+                import
+                    .names
+                    .iter()
+                    .any(|alias| self.is_name(alias.asname.as_ref().unwrap_or(&alias.name))),
+            ),
+            Stmt::Expr(expr) => self.exprs([expr.value.as_ref()], states),
+            Stmt::Break(_) => {
+                if let Some(exits) = self.loops.last_mut() {
+                    exits.broken |= states;
+                }
+                NameStates::UNREACHED
+            }
+            Stmt::Continue(_) => {
+                if let Some(exits) = self.loops.last_mut() {
+                    exits.continued |= states;
+                }
+                NameStates::UNREACHED
+            }
+            Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) | Stmt::IpyEscapeCommand(_) => {
+                states
+            }
+        }
+    }
+
+    /// whether the `del` target `target` deletes the name
+    fn target_deletes(&self, target: &Expr) -> bool {
+        match target {
+            Expr::Name(name) => self.is_name(&name.id),
+            Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }) => {
+                elts.iter().any(|element| self.target_deletes(element))
+            }
+            _ => false,
+        }
+    }
+
+    fn try_(&mut self, try_: &ast::StmtTry, states: NameStates) -> NameStates {
+        // the exits through `return`, `break` and `continue` the statement takes run its
+        // `finally` too, so they are followed apart from the ones taken before it
+        let returned = std::mem::replace(&mut self.returned, NameStates::UNREACHED);
+        let loops = self.loops.clone();
+        self.loops.fill(LoopExits {
+            broken: NameStates::UNREACHED,
+            continued: NameStates::UNREACHED,
+        });
+
+        let outside = std::mem::replace(&mut self.observed, NameStates::UNREACHED);
+        let ran = self.body(&try_.body, states);
+        let raised = std::mem::replace(&mut self.observed, NameStates::UNREACHED) | states;
+        let mut completed = self.body(&try_.orelse, ran);
+        let mut escaped = self.observed;
+        for handler in &try_.handlers {
+            let ExceptHandler::ExceptHandler(handler) = handler;
+            let named = handler.name.as_ref().is_some_and(|name| self.is_name(name));
+            let caught = self.exprs(handler.type_.as_deref(), raised).bound_if(named);
+            let exits_before = (self.returned, self.loops.clone());
+            self.observed = NameStates::UNREACHED;
+            let mut handled = self.body(&handler.body, caught);
+            escaped |= self.observed;
+            if named {
+                // python deletes the name however the clause is left
+                if handled.is_reached() {
+                    handled = NameStates::DELETED;
+                }
+                if self.returned != exits_before.0 {
+                    self.returned |= NameStates::DELETED;
+                }
+                for (exits, before) in self.loops.iter_mut().zip(&exits_before.1) {
+                    if exits.broken != before.broken {
+                        exits.broken |= NameStates::DELETED;
+                    }
+                    if exits.continued != before.continued {
+                        exits.continued |= NameStates::DELETED;
+                    }
+                }
+                escaped |= NameStates::DELETED;
+            }
+            completed |= handled;
+        }
+        self.observed = outside | raised | escaped | completed;
+
+        if !try_.finalbody.is_empty() {
+            completed = self.body(&try_.finalbody, completed);
+            let left = std::mem::replace(&mut self.returned, NameStates::UNREACHED);
+            if left.is_reached() {
+                let finished = self.body(&try_.finalbody, left);
+                self.returned |= finished;
+            }
+            let mut through_loops = std::mem::take(&mut self.loops);
+            for exits in &mut through_loops {
+                for state in [&mut exits.broken, &mut exits.continued] {
+                    if state.is_reached() {
+                        self.loops.clear();
+                        *state = self.body(&try_.finalbody, *state);
+                    }
+                }
+            }
+            self.loops = through_loops;
+            // an exception that propagates runs the `finally` too, which may return
+            let propagating = raised | escaped;
+            let left = std::mem::replace(&mut self.returned, NameStates::UNREACHED);
+            self.body(&try_.finalbody, propagating);
+            self.returned |= left;
+        }
+
+        self.returned |= returned;
+        for (exits, before) in self.loops.iter_mut().zip(loops) {
+            exits.broken |= before.broken;
+            exits.continued |= before.continued;
+        }
+        completed
+    }
+}
+
 /// basedpython: returns `true` if `expr` is a single parser-synthesized
 /// `[*]` marker — `Starred(Name(id="", ctx=Invalid))`. An empty-id `Name`
 /// with `Invalid` context is unique to this synthesis and cannot appear from
@@ -3496,6 +4097,7 @@ mod tests {
             range: TextRange::default(),
             node_index: AtomicNodeIndex::NONE,
             is_private: false,
+            is_public: false,
         });
         assert!(!any_over_stmt(&type_alias, |expr| {
             seen.borrow_mut().push(expr.clone());

@@ -35,6 +35,12 @@ from x import y
 from x import y as y
 
 from . export import y
+
+from x export *
+
+from . export *
+
+from ..pkg export *
 ```
 
 ## Output
@@ -70,4 +76,10 @@ from x import y
 from x import y as y
 
 from .export import y
+
+from x export *
+
+from . export *
+
+from ..pkg export *
 ```

@@ -539,14 +539,14 @@ mod tests {
                 c: 1 + 1
             "},
             indoc! {"
-                from typing import Literal as Literal2, TypeVar
+                from typing import Literal as _Literal, TypeVar
                 class Literal: ...
                 class Box:
                     a: Literal
                 _T = TypeVar(\"_T\", bound=Box)
                 def f(y: Literal) -> Literal:
                     return y
-                c: Literal2[2]
+                c: _Literal[2]
             "},
         );
     }

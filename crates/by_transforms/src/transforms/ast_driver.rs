@@ -42,8 +42,8 @@ use super::{
     annotation, anon_named_tuple, auto_quote, build_stamps, callable, character_type, checked_cast,
     class_pattern_star, class_subscript, coalesce, compat, conformance, context_params, conversion,
     debug_field, decl_site_variance, decorated_binding, decorator_keyword, dedent_string,
-    destructure, django_lookup, dynamic_keyword, empty_declarations, export_import, extension,
-    flexible_keyword, float_const, force_unwrap, frameworks, generic_call, generics,
+    destructure, django_lookup, dunder_all, dynamic_keyword, empty_declarations, export_import,
+    extension, flexible_keyword, float_const, force_unwrap, frameworks, generic_call, generics,
     grapheme_string, identity_swap, if_let, implicit_receiver, implicit_typing,
     inferred_annotation, inferred_base_arguments, init_method, just_float, kw_subscript,
     literal_string, literal_types, local_once, main_function, match_type, modifiers, module_api,
@@ -1676,12 +1676,15 @@ pub(crate) fn run_against_source<'a>(
     let spelling_helpers = RefCell::new(BTreeSet::new());
     let told_classes = RefCell::new(BTreeMap::new());
     let spelling_modules = RefCell::new(BTreeSet::new());
-    let written = written.writing_spellings(
-        &spelling_helpers,
-        &told_classes,
-        &spelling_modules,
-        config.min_version,
-    );
+    let lowered_names = repeated_underscore::LoweredNames::new(source);
+    let written = written
+        .writing_spellings(
+            &spelling_helpers,
+            &told_classes,
+            &spelling_modules,
+            config.min_version,
+        )
+        .with_lowered(&lowered_names);
     // blank the keyword-prefix type markers — use-site variance and the
     // `literal`/`final` type modifiers — out up front; downstream passes
     // (callable, intersection) copy operand source verbatim and would leak the
@@ -1793,6 +1796,17 @@ pub(crate) fn run_against_source<'a>(
     // renames is written as, which every lowering printing a type whole asks
     let visibility_rewrites =
         visibility_rename::collect(parsed_handle.suite(), &semantic_model, written);
+    written.bind_all(
+        visibility_rewrites
+            .names
+            .iter()
+            .map(|(_, name)| name.as_str()),
+    );
+    written.bind_all(
+        visibility_rename::member_names(parsed_handle.suite(), source_ref)
+            .iter()
+            .map(String::as_str),
+    );
     let polyfilled = std::rc::Rc::new(generics::PolyfilledTypeParams::decide(
         source_ref,
         written,
@@ -1801,6 +1815,7 @@ pub(crate) fn run_against_source<'a>(
         config,
         &visibility_rewrites.names,
     ));
+    written.bind_all(polyfilled.declared_names());
     let name_rewrites = name_rewrites::NameRewrites::collect(
         parsed_handle.suite(),
         &semantic_model,
@@ -1996,6 +2011,22 @@ pub(crate) fn run_against_source<'a>(
         modifiers::collect_sealed_listings(parsed_handle.suite(), &semantic_model),
         config,
     );
+    let dunder_all_pass = dunder_all::DunderAllPass::new(
+        written,
+        config
+            .generate_dunder_all
+            .then(|| semantic_model.generated_dunder_all())
+            .flatten()
+            .map(|generated| dunder_all::ModuleExports {
+                targets: generated
+                    .star_exports
+                    .iter()
+                    .map(|star| semantic_model.star_export_target(star))
+                    .collect(),
+                generated,
+            }),
+        config.is_stub,
+    );
     let main_function_pass = main_function::MainFunction::new(source_ref, written, config.session);
     let build_stamps_pass = build_stamps::BuildStampsPass::new(
         source_ref,
@@ -2159,7 +2190,8 @@ pub(crate) fn run_against_source<'a>(
         // is materialized inside the wrap rather than dropped against it
         &decorated_binding_pass,
         &modifiers_pass,
-        // after modifiers so the entry-point guard follows any `__all__` it
+        &dunder_all_pass,
+        // after `dunder_all` so the entry-point guard follows the `__all__` it
         // emits, and before the AST-mutation passes so `main`'s decorator
         // ranges are still valid for the `private` check
         &main_function_pass,
@@ -2955,7 +2987,11 @@ pub(crate) fn run_against_source<'a>(
     table.extend(std::iter::repeat_n(None, prefix_lines));
     table.extend(body_table[kept..].iter().copied());
     if !ctx.epilogue.is_empty() {
-        if !out.ends_with('\n') {
+        // an empty module has no lines for the epilogue to follow
+        if out.is_empty() {
+            columns.clear();
+            table.clear();
+        } else if !out.ends_with('\n') {
             out.push('\n');
         }
         for line in &ctx.epilogue {

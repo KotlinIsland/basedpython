@@ -5889,7 +5889,7 @@ fn class_modifier(
         // erased by the transpiler, so the interpreted twin carries nothing either.
         // `sealed` grows a `__sealed_members__` tuple, but the module body the
         // fallback runs is what writes it
-        "abstract" | "open" | "sealed" | "export" => Ok(Modifier::Erased),
+        "abstract" | "open" | "sealed" | "public" => Ok(Modifier::Erased),
         // `final` becomes `@final` from `typing`, which returns its argument — the
         // one class decorator whose result is provably the class it was handed
         "final" => Ok(Modifier::Apply(Decorator::name("final"))),
@@ -6010,7 +6010,7 @@ fn function_modifier(
         // `@property` under the same keyword is
         "__property__" => Ok(Modifier::Apply(Decorator::name("property"))),
         // neither reaches the interpreted twin as a decorator
-        "open" | "export" => Ok(Modifier::Erased),
+        "open" | "public" => Ok(Modifier::Erased),
         // `private` mangles the name the definition is bound under, which is a
         // rename rather than a decorator
         _ => Err(Decline::new(

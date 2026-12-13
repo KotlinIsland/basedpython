@@ -14,7 +14,7 @@ private protocol Readable:
     # Optional: def close(self) -> object: ...
 
 if sys.version_info >= (3, 11):
-    from wsgiref.types import *
+    from wsgiref.types export *
 else:
     # stable
     protocol StartResponse:

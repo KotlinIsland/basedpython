@@ -19,7 +19,7 @@ keyword argument) or with the bind() method.
 
 Example (Hello, World):
 import tkinter
-from tkinter.constants import *
+from tkinter.constants export *
 tk = tkinter.Tk()
 frame = tkinter.Frame(tk, relief=RIDGE, borderwidth=2)
 frame.pack(fill=BOTH, expand=1)
@@ -34,7 +34,7 @@ import _tkinter
 import sys
 from _typeshed import FileDescriptorLike, FloatInt, Incomplete, MaybeNone, StrOrBytesPath
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from tkinter.constants import *
+from tkinter.constants export *
 from tkinter.font import _FontDescription
 from types import GenericAlias, TracebackType
 from typing import ClassVar, Final, Generic, Literal, NamedTuple, ParamSpec, Protocol, TypeAlias, TypedDict, TypeVar, type_check_only

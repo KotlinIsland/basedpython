@@ -13,8 +13,8 @@ for manipulation of the pathname component of URLs.
 import sys
 
 if sys.platform == "win32":
-    from ntpath import *
+    from ntpath export *
     from ntpath export __all__
 else:
-    from posixpath import *
+    from posixpath export *
     from posixpath export __all__

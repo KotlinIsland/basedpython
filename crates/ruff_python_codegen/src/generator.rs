@@ -79,7 +79,8 @@ pub enum Mode {
     /// `typeof X` for `ExprSubscript` with `is_typeof`, `out X` / `in X` /
     /// `in out X` for a use-site variance marker subscript, `<value> cast
     /// <type>` for `ExprCall` with a `cast_kind`, `private type X = V` for
-    /// `StmtTypeAlias` with `is_private`. Modifier-keyword
+    /// `StmtTypeAlias` with `is_private`, `public type X = V` for one with
+    /// `is_public`. Modifier-keyword
     /// decorators (whose source range does not start with `@`) are
     /// preserved as-is when this mode is active. Use when re-rendering an
     /// AST that may carry basedpython-only nodes / flags
@@ -732,10 +733,14 @@ impl<'a> Generator<'a> {
                 value,
                 cases,
                 is_private,
+                is_public,
             }) => {
                 statement!({
                     if self.mode == Mode::BasedPython && *is_private {
                         self.p("private ");
+                    }
+                    if self.mode == Mode::BasedPython && *is_public {
+                        self.p("public ");
                     }
                     self.p("type ");
                     self.unparse_expr(name, precedence::MAX);

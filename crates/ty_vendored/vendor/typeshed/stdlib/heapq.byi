@@ -31,7 +31,7 @@ maintains the heap invariant!
 """
 
 import sys
-from _heapq import *
+from _heapq export *
 from _typeshed import SupportsRichComparison, SupportsRichComparisonT as _T
 from collections.abc import Callable, Generator, Iterable
 from typing import Final, TypeVar

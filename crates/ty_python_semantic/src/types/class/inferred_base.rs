@@ -380,7 +380,7 @@ fn written_attribute_type<'db>(
 
 /// the modifiers that leave a `def` an ordinary instance method under its own name. the others
 /// either make it something else (`static`) or rename it (`private`, `protected`)
-const PLAIN_METHOD_MODIFIERS: &[&str] = &["final", "abstract", "override", "open", "export"];
+const PLAIN_METHOD_MODIFIERS: &[&str] = &["final", "abstract", "override", "open", "public"];
 
 /// a `def` in the class body with its receiver bound away, typed from what it writes itself
 ///

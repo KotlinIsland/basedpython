@@ -126,6 +126,8 @@ helpers! {
     MAIN_ARGS = "_by_main_args",
     DEFAULT = "_by_default",
     RAISES = "_by_raises",
+    EXPORTED_NAMES = "_by_exported_names",
+    STAR_EXPORT = "_by_star_export",
     LAZY_MODULE = "_lazy_module",
     LAZY_FROM_HOLDER = "_LazyFrom",
     LAZY_FROM = "_lazy_from",
@@ -1502,7 +1504,7 @@ print(" ".join(sorted(found)))
             crate::transforms::repeated_underscore::WrittenNames::new(module).with_code(&code);
         let pasted = inline([LAZY_FROM_HOLDER], parsed.suite(), written, written).concat();
         assert!(
-            pasted.contains("return getattr2(m, attr)") && !pasted.contains("getattr(m,"),
+            pasted.contains("return _getattr(m, attr)") && !pasted.contains("return getattr(m,"),
             "{pasted}"
         );
         assert!(pasted.contains("return sorted(names)"), "{pasted}");
@@ -1531,7 +1533,7 @@ print(" ".join(sorted(found)))
             crate::transforms::repeated_underscore::WrittenNames::new(module).with_code(&code);
         let pasted = inline([LAZY_FROM_HOLDER], parsed.suite(), written, written).concat();
         assert!(
-            pasted.contains("return getattr2(m, attr)") && !pasted.contains("getattr(m,"),
+            pasted.contains("return _getattr(m, attr)") && !pasted.contains("return getattr(m,"),
             "{pasted}"
         );
         // a local binding leaves the module's alone

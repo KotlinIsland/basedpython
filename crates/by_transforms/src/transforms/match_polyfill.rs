@@ -848,7 +848,7 @@ mod tests {
 
     /// a builtin the module binds is read under one name of the lowering's own, whichever
     /// lowering reads it: the type test before this phase, and the tests and the runtime
-    /// definitions this one writes, all read the one `isinstance2`, imported once, ahead of
+    /// definitions this one writes, all read the one `_isinstance`, imported once, ahead of
     /// the definitions that read it
     #[test]
     fn a_builtin_is_read_under_one_name_by_every_lowering() {
@@ -868,12 +868,12 @@ mod tests {
                         print("int")
         "#});
         assert!(
-            !out.contains("isinstance3") && !out.contains("len3"),
+            !out.contains("_isinstance2") && !out.contains("_len2"),
             "got:\n{out}"
         );
         for import in [
-            "from builtins import isinstance as isinstance2\n",
-            "from builtins import len as len2\n",
+            "from builtins import isinstance as _isinstance\n",
+            "from builtins import len as _len\n",
         ] {
             assert_eq!(out.matches(import).count(), 1, "`{import}` once in:\n{out}");
             let definitions = out.find("def _by_match_seq").expect("the sequence test");

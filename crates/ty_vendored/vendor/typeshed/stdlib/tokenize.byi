@@ -24,7 +24,7 @@ import sys
 from _typeshed import FileDescriptorOrPath
 from collections.abc import Callable, Generator, Iterable, Sequence
 from re import Pattern
-from token import *
+from token export *
 from typing import Final, NamedTuple, TypeAlias, type_check_only
 from typing_extensions import disjoint_base
 

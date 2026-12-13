@@ -1098,8 +1098,8 @@ mod tests {
     fn ty_ext_just_float_binds_to_the_builtin_the_module_rebinds() {
         let out = transpile_polyfill("float = int\nfrom ty_extensions import JustFloat\n");
         assert!(
-            out.contains("from builtins import float as float2\n")
-                && out.contains("JustFloat = float2\n"),
+            out.contains("from builtins import float as _float\n")
+                && out.contains("JustFloat = _float\n"),
             "got:\n{out}"
         );
     }
@@ -1212,8 +1212,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.starts_with("from builtins import str as str2\n")
-                && out.contains("return (type(a) is str2 and a == \"x\")"),
+            out.starts_with("from builtins import str as _str\n")
+                && out.contains("return (type(a) is _str and a == \"x\")"),
             "{out}"
         );
     }
@@ -1685,8 +1685,8 @@ mod tests {
             "from json import dumps\n\ndef globals() -> int:\n    return 1\n\nprint(dumps)\n",
         );
         assert!(
-            out.contains("from builtins import globals as globals2\n")
-                && out.contains("_by_lazy = _LazyFrom(globals2(), (\"dumps\",))"),
+            out.contains("from builtins import globals as _globals\n")
+                && out.contains("_by_lazy = _LazyFrom(_globals(), (\"dumps\",))"),
             "got:\n{out}"
         );
     }

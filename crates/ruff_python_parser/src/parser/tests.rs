@@ -2122,7 +2122,9 @@ fn basedpython_a_modifier_on_its_own_definition_kind_parses() {
         "class A:\n    abstract def m(self): ...\n",
         "private class A: ...\n",
         "private def f(): ...\n",
-        "export def f(): ...\n",
+        "public def f(): ...\n",
+        "public private type X = int\n",
+        "private public type X = int\n",
         "private protocol P: ...\n",
         "private enum class E:\n    case A\n",
     ] {
@@ -3863,14 +3865,90 @@ fn basedpython_from_export_module_less_relative() {
 }
 
 #[test]
-fn basedpython_from_export_rejects_star_and_asname() {
-    // `export` binds each name under itself, so a star (no single name) and a
-    // rename (a different name) are both contradictions
-    for source in ["from x export *", "from x export a as b"] {
+fn basedpython_from_export_rejects_asname() {
+    // `export` binds each name under itself, so a rename (a different name) is a
+    // contradiction
+    let parsed = parse_basedpython_module_with_errors("from x export a as b");
+    assert!(!parsed.errors().is_empty());
+}
+
+#[test]
+fn basedpython_from_export_star() {
+    for source in [
+        "from x export *\n",
+        "from . export *\n",
+        "from ..a export *\n",
+    ] {
         let parsed = parse_basedpython_module_with_errors(source);
         assert!(
-            !parsed.errors().is_empty(),
-            "expected a parse error for `{source}`"
+            parsed.errors().is_empty(),
+            "unexpected parse errors for `{source}`: {:?}",
+            parsed.errors()
+        );
+        let Some(Stmt::ImportFrom(import)) = parsed.syntax().body.first() else {
+            panic!("expected a `from` import for `{source}`");
+        };
+        assert!(import.is_export);
+        assert_eq!(import.names[0].name.as_str(), "*");
+    }
+}
+
+#[test]
+fn basedpython_export_is_not_a_declaration_modifier() {
+    // a module exports every name it binds that is not `private`, so `export`
+    // marks nothing. each place a declaration modifier goes reports it, once
+    for source in [
+        "export def f(): ...\n",
+        "export class A: ...\n",
+        "export private def f(): ...\n",
+        "private export class A: ...\n",
+        "export enum class E:\n    case A\n",
+        "export protocol P: ...\n",
+        "export let a = 1\n",
+        "export a: int = 1\n",
+        "export type X = int\n",
+        "export private type X = int\n",
+        "@foo\nexport def f(): ...\n",
+        "export sentinel S\n",
+        "export newtype N = int\n",
+        "export type def F[X]:\n    return X\n",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        let messages: Vec<String> = parsed
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "`export` is not a declaration modifier: a module exports every name it binds \
+              that is not `private` or `_`-prefixed. drop it, or write `public`"
+            ],
+            "for `{source}`"
+        );
+    }
+}
+
+#[test]
+fn basedpython_export_on_a_class_member_names_the_class_rule() {
+    for source in [
+        "class A:\n    export def f(self): ...\n",
+        "class A:\n    export x: int = 1\n",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        let messages: Vec<String> = parsed
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "`export` is not a declaration modifier: a class member is public unless it is \
+                 `private` or `protected`. drop it, or write `public`"
+            ],
+            "for `{source}`"
         );
     }
 }

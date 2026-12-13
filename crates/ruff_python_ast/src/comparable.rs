@@ -1872,6 +1872,7 @@ fn stmt_type_alias_fields(node: &ast::StmtTypeAlias) -> StmtTypeAliasFields<'_> 
         value,
         cases,
         is_private: _,
+        is_public: _,
     } = node;
     StmtTypeAliasFields {
         name: name.into(),

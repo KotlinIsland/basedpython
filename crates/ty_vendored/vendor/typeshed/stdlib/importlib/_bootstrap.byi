@@ -7,5 +7,5 @@ work. One should use importlib as the public-facing version of this module.
 
 """
 
-from _frozen_importlib import *
+from _frozen_importlib export *
 from _frozen_importlib export __import__, _init_module_attrs

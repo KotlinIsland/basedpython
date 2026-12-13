@@ -3,7 +3,7 @@
 import sys
 import types
 from collections.abc import Iterator
-from opcode import *  # `dis` re-exports it as a part of public API
+from opcode export *  # `dis` re-exports it as a part of public API
 from typing import Final, NamedTuple, TypeAlias
 from typing_extensions import Self, deprecated, disjoint_base
 

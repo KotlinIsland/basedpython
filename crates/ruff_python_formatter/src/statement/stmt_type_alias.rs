@@ -1,5 +1,7 @@
 use ruff_formatter::{format_args, write};
 use ruff_python_ast::{Expr, MatchCase, StmtTypeAlias, TypeParams};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
+use ruff_text_size::Ranged;
 
 use crate::comments::leading_alternate_branch_comments;
 use crate::context::{NodeLevel, WithNodeLevel};
@@ -26,10 +28,18 @@ impl FormatNodeRule<StmtTypeAlias> for FormatStmtTypeAlias {
             range: _,
             node_index: _,
             is_private,
+            is_public,
         } = item;
 
-        if *is_private {
-            write!(f, [token("private"), space()])?;
+        // the flags record only that a keyword was written, and either may come before the
+        // other, so the keywords are written as the alias's tokens ahead of `type` spell them
+        if *is_private || *is_public {
+            for keyword in SimpleTokenizer::starts_at(item.start(), f.context().source())
+                .skip_trivia()
+                .take_while(|keyword| keyword.kind() != SimpleTokenKind::Type)
+            {
+                write!(f, [source_text_slice(keyword.range()), space()])?;
+            }
         }
 
         // basedpython: a match type's value is decided by `case` blocks, so the statement is

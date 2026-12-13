@@ -7,14 +7,23 @@ use ty_module_resolver::{ImportingFile, resolve_module_for_import_from};
 
 use crate::types::{Type, TypeContext, infer_expression_types};
 use crate::{Db, ProgramEnvironment};
+use ty_python_core::generated_dunder_all::generated_dunder_all_names;
 use ty_python_core::static_dunder_all::static_dunder_all;
 use ty_python_core::{ProgramFile, Truthiness, semantic_index};
 
 /// Returns a set of names in the `__all__` variable for `file`, [`None`] if it is not defined or
 /// if it contains invalid elements.
+///
+/// basedpython: a module that does not bind `__all__` itself is given one, so it has a set of
+/// names: those the generated `__all__` lists (see
+/// [`ty_python_core::generated_dunder_all`]).
 #[salsa::tracked(returns(as_ref), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn dunder_all_names(db: &dyn Db, file: ProgramFile<'_>) -> Option<FxHashSet<Name>> {
     if let Some(names) = static_dunder_all(db, file) {
+        return Some(names.iter().cloned().collect());
+    }
+
+    if let Some(names) = generated_dunder_all_names(db, file) {
         return Some(names.iter().cloned().collect());
     }
 

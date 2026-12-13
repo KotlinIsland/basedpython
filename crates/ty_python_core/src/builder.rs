@@ -9,6 +9,7 @@ use ruff_python_ast::helpers::{
     BindingKeyword, Truthiness, any_over_expr, binding_keyword, callable_parameter_label,
     is_not_type_checking_condition, is_type_checking_condition, last_bound_parameter,
     parameter_modifiers, predicate_guard, return_guards, statement_expression_values,
+    trailing_block_assignments, trailing_block_definitely_assigns, trailing_block_may_end_deleted,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -2895,59 +2896,27 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         body: &[ast::Stmt],
         is_once: bool,
     ) {
-        // whether the block unconditionally rebinds `name` on every path — a
-        // top-level `name = …` (annotated or augmented too). a definite rebind
-        // shadows the enclosing value (`a = 2` → `2`); a conditional one lets the
-        // enclosing value survive on the un-taken path (`if c(): a = 2` → `1 | 2`)
-        fn definitely_assigns(body: &[ast::Stmt], name: &str) -> bool {
-            fn is_target(expr: &ast::Expr, name: &str) -> bool {
-                matches!(expr, ast::Expr::Name(name_expr) if name_expr.id.as_str() == name)
-            }
-            body.iter().any(|stmt| match stmt {
-                ast::Stmt::Assign(assign) => {
-                    assign.targets.iter().any(|target| is_target(target, name))
-                }
-                ast::Stmt::AnnAssign(ann) => ann.value.is_some() && is_target(&ann.target, name),
-                ast::Stmt::AugAssign(aug) => is_target(&aug.target, name),
-                // a `with` body runs unconditionally
-                ast::Stmt::With(with) => definitely_assigns(&with.body, name),
-                // an `if` chain assigns definitely only when every branch does —
-                // the main body, every `elif`, and a final `else` (without one the
-                // fall-through path skips the assignment)
-                ast::Stmt::If(if_stmt) => {
-                    let has_else = if_stmt
-                        .elif_else_clauses
-                        .iter()
-                        .any(|clause| clause.test.is_none());
-                    has_else
-                        && definitely_assigns(&if_stmt.body, name)
-                        && if_stmt
-                            .elif_else_clauses
-                            .iter()
-                            .all(|clause| definitely_assigns(&clause.body, name))
-                }
-                _ => false,
-            })
-        }
-
         let enclosing = self.current_scope();
 
-        // names the block binds locally, excluding any it already declares
-        // `global` / `nonlocal` (those flow through the general nested path).
-        // a name the block *declares* — a `let` / `var`, an annotated
-        // assignment, a nested `def`, its own `it` — is the block's own local
-        // rather than a write to an enclosing binding: python gives an annotated
-        // name to the function that annotates it (and rejects `nonlocal` on it),
-        // and the lowering keeps such a declaration a local of the block
-        let candidates: Vec<Name> = self.place_tables[block_scope]
-            .symbols()
-            .filter(|symbol| {
-                symbol.is_bound()
-                    && !symbol.is_declared()
-                    && !symbol.is_global()
-                    && !symbol.is_nonlocal()
+        // the names the lowering writes through to an enclosing binding, other than any the
+        // block already declares `global` / `nonlocal` (those flow through the general
+        // nested path) or declares at all: python gives an annotated name to the function
+        // that annotates it (and rejects `nonlocal` on it), so the lowering keeps such a
+        // declaration a local of the block. a name the block binds only some other way, an
+        // `except ... as`, an import, a `match` capture, stays the block's own too
+        let table = &self.place_tables[block_scope];
+        let candidates: Vec<Name> = trailing_block_assignments(body)
+            .into_iter()
+            .map(|assigned| assigned.id.clone())
+            .filter(|name| {
+                table.symbol_id(name).is_some_and(|id| {
+                    let symbol = table.symbol(id);
+                    symbol.is_bound()
+                        && !symbol.is_declared()
+                        && !symbol.is_global()
+                        && !symbol.is_nonlocal()
+                })
             })
-            .map(|symbol| symbol.name().clone())
             .collect();
 
         for name in candidates {
@@ -2969,7 +2938,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             // only a `once` block runs exactly once; a non-`once` block may run
             // any number of times (including zero), so even an unconditional write
             // unions with the prior value rather than shadowing it
-            let definite = is_once && definitely_assigns(body, name.as_str());
+            let definite = is_once && trailing_block_definitely_assigns(body, name.as_str());
 
             // a name bound nowhere outside the block is a genuinely new binding.
             // it survives the boundary only from a `once` block that
@@ -2989,6 +2958,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 GlobalOrNonlocal::Nonlocal
             };
 
+            // the block may complete with the enclosing scope's binding deleted
+            let may_delete = trailing_block_may_end_deleted(body, name.as_str(), is_once);
             let place: ScopedPlaceId = self.add_symbol(name.clone()).into();
 
             // a fresh binding is only in the block's scope so far; mark it
@@ -3048,6 +3019,16 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 ImportedQualifierAction::Preserve,
                 BindingKind::NestedBindings,
             );
+            // whether the call completes with the name deleted is not known here, so both
+            // paths are ambiguous: an unconstrained deletion would be definitely visible
+            if may_delete {
+                let kept = self.flow_snapshot();
+                self.record_ambiguous_reachability();
+                self.delete_binding(place);
+                let deleted = self.flow_restore(kept);
+                self.record_ambiguous_reachability();
+                self.flow_merge(deleted);
+            }
         }
     }
 

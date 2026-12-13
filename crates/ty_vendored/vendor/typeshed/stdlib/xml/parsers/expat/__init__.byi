@@ -1,6 +1,6 @@
 """Interface to the Expat non-validating XML parser."""
 
-from pyexpat import *
+from pyexpat export *
 
 # This is actually implemented in the C module pyexpat, but considers itself to live here.
 class ExpatError(Exception):

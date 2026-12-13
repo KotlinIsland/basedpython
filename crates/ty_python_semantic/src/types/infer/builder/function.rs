@@ -1049,8 +1049,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // the transpile expands the function into overloads + a runtime
             // dispatcher; ty doesn't model that rewrite, so we skip the synthetic
             // decorator entirely to avoid polluting the function's type. the
-            // visibility markers (`private`/`export`/`open`) are likewise
-            // transpile-only — a rename or `__all__` entry with no type-level
+            // visibility markers (`private`/`public`/`open`) are likewise
+            // transpile-only — a rename, or nothing at all, with no type-level
             // effect — and would otherwise resolve to `Unknown` and poison the
             // function type. (`final`/`abstract`/`static`/… map to real stdlib
             // decorators via `synthetic_decorator_target_type` and are kept.)
@@ -1066,7 +1066,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     "decorator_keyword"
                         | "private"
                         | "protected"
-                        | "export"
+                        | "public"
                         | "open"
                         | "__init_method__"
                 )

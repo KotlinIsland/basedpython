@@ -45,7 +45,7 @@ SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 """
 
 import sys
-from unittest.async_case import *
+from unittest.async_case export *
 
 from .case export (
     FunctionTestCase,

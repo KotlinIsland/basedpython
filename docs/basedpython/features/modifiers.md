@@ -245,12 +245,13 @@ rejects it with `final-on-variable` and points you to `let`, which lowers to
 `Final`. inside a class body it is a plain attribute, matching `let` there, and
 is not flagged
 
-## export / public
+## public and module exports
 
-basedpython infers `__all__` from explicit visibility keywords:
+a module exports every module-level name it binds itself, other than a `private` one or one
+that starts with `_`, and `public` spells that default:
 
 ```by
-export def public_api(): ...
+def api(): ...
 public def also_exported(): ...
 private def helper(): ...
 ```
@@ -258,16 +259,18 @@ private def helper(): ...
 transpiles to:
 
 ```python
-__all__ = ["public_api", "also_exported"]
-
-def public_api(): ...
+def api(): ...
 def also_exported(): ...
 def _helper(): ...
+__all__ = ["api", "also_exported"]
 ```
 
-`export` and `public` are aliases. each marked symbol is added to a synthesized
-`__all__` list at module level. inside a class body they are stripped: a class
-member is not a module export
+the generated `__all__`, and what else a module exports, is described in
+[module exports](export-imports.md). inside a class body `public` is stripped too: a class
+member is public unless it is `private` or `protected`
+
+`export` is not a declaration modifier, since every name is exported unless it is `private`.
+`export def f()` is a syntax error, and `export` is kept only for imports, `from x export y`
 
 a module-level `private` strips the keyword and gives the symbol a leading
 underscore at the definition site *and* every same-module call site. a name that
@@ -275,8 +278,8 @@ already has one keeps it — a second would make it a `__name`, which python
 name-mangles wherever a class body reads it. when the module already has the
 underscored name — its own `_helper`, or one the lowering binds — the symbol is
 emitted as `_helper2` instead, so it never takes over a name the module has. it
-is excluded from `__all__` even when no `export`/`public` declarations exist, and
-another module that imports it is reported by `private-import`
+is left out of the module's exports, and another module that imports it is reported
+by `private-import`
 
 a module-level `private` works on a variable exactly as it does on a function,
 class or type alias — `private count: int = 0` is emitted as `_count`, and so is

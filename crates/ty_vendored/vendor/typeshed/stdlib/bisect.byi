@@ -1,6 +1,6 @@
 """Bisection algorithms."""
 
-from _bisect import *
+from _bisect export *
 
 bisect = bisect_right
 insort = insort_right

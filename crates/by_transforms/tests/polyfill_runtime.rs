@@ -619,6 +619,31 @@ assert typing.get_type_hints(named)["x"] === parameter, "and so does an anonymou
 print("ok")
 "#;
 
+/// type parameters named as the typing names and builtins the polyfill and the other lowerings
+/// read. each parameter is declared as a type variable whose name starts with `_`, which is the
+/// kind of name a lowering reads such a name under too, so the two are kept apart
+const TYPE_PARAMETERS_NAMED_AS_WHAT_LOWERINGS_READ: &str = r#"
+import typing
+
+class A[TypeVar]:
+    def get(self, v: TypeVar) -> TypeVar:
+        return v
+
+class Box[Generic]:
+    def get(self, v: Generic) -> Generic:
+        return v
+
+def same[str](a: str, b: object) -> bool:
+    return b is "x"
+
+assert A[int]().get(1) == 1 and Box[int]().get(2) == 2
+assert same(1, "x"), "the `is` reads the builtin `str`, not the type parameter"
+assert not same(1, "y")
+hints = typing.get_type_hints(A.get)
+assert hints["v"] === hints["return"] and type(hints["v"]) === typing.TypeVar
+print("ok")
+"#;
+
 /// a module that binds, as values of its own, the names of the typing constructs the lowerings
 /// write. each lowering reads the construct it means under a name the module does not spell,
 /// and the module keeps its own
@@ -889,6 +914,15 @@ fn defaulted_parameter_specifications_and_variadics_run() {
 fn a_hoisted_type_names_its_generics_type_variable() {
     run_on_oldest(HOISTED_TYPES, PythonVersion::PY39, false);
     run_at_its_own_version(HOISTED_TYPES);
+}
+
+#[test]
+fn type_parameters_named_as_what_the_lowerings_read_run() {
+    run_on_oldest(
+        TYPE_PARAMETERS_NAMED_AS_WHAT_LOWERINGS_READ,
+        PythonVersion::PY39,
+        false,
+    );
 }
 
 #[test]

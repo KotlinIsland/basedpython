@@ -5,7 +5,7 @@ from types import ModuleType
 from typing import Final
 
 if sys.platform == "win32":
-    from _msi import *
+    from _msi export *
     from _msi import _Database
 
     from .sequence import _SequenceType

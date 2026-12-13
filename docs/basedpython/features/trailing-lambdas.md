@@ -207,7 +207,14 @@ keyword names the callback slot, not anything the block assigns)
 a module-level binding is captured with `global`, an enclosing function's local
 with `nonlocal`. a name bound in no enclosing scope stays a plain block local,
 and an attribute or item target (`obj.x = …`) rebinds no name, so neither is
-declared
+declared. only an assignment writes through: a name the block binds only as an
+`except` clause's, by an `import`, a `def` or a `match` case, or only deletes,
+is the block's own too
+
+a block that deletes a name it writes deletes the enclosing binding, so where a
+call of the block may complete with the name deleted, ty reports a read of it
+after the block as possibly unbound. a name deleted and then assigned again is
+bound once the block has run
 
 a name the block's [receiver](implicit-receivers.md) has a member for is the one
 exception: writing it sets the member, so it is an attribute write and captures

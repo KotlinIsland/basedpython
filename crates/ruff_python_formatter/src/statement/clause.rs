@@ -227,6 +227,7 @@ impl<'a> ClauseHeader<'a> {
                 type_params: _,
                 cases: _,
                 is_private: _,
+                is_public: _,
             }) => {
                 visit(value.as_ref(), visitor);
             }
