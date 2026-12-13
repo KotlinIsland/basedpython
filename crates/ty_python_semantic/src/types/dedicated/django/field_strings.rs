@@ -33,9 +33,9 @@ use super::{
 };
 use super::{
     KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
-    added_names, added_names_read, django_queryset_method, fieldsets_checked_entries,
-    fieldsets_form_entries, is_method_own_keyword, list_or_tuple_elements,
-    manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
+    added_names, added_names_read, django_queryset_method, fields_checked_entries,
+    fieldsets_checked_entries, fieldsets_form_entries, is_method_own_keyword,
+    list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
     queryset_or_manager_lookup_models, resolve_prefetch_related, resolve_select_related,
     resolve_update_kwarg, resolves_added_name,
 };
@@ -208,7 +208,7 @@ pub(in crate::types) enum FieldReading<'db> {
         admin: StaticClassLiteral<'db>,
         /// for `fields` and `fieldsets`, whether `ModelAdminChecks._check_field_spec` reads the
         /// entry: for `fields`, as it does where the option holds field names alone, none twice
-        /// (see [`fields_checked_entrywise`])
+        /// (see [`fields_checked_entries`])
         entrywise: bool,
         /// for `fields` and `fieldsets`, whether `ModelAdmin.get_form` certainly hands the entry
         /// to `modelform_factory`
@@ -923,33 +923,8 @@ fn form_field<'db>(
     }
 }
 
-/// whether `ModelAdminChecks._check_fields` checks each entry of `value`, the admin's `fields`:
-/// it does where they are names or tuples of names, as `_check_field_spec` reads them, and no
-/// name is given twice, which it refuses on its own (`admin.E006`)
-fn fields_checked_entrywise(value: &ast::Expr) -> bool {
-    let Some(elements) = list_or_tuple_elements(value) else {
-        return false;
-    };
-    let mut names = FxHashSet::default();
-    for element in elements {
-        let group = match element {
-            ast::Expr::Tuple(tuple) => tuple.elts.as_slice(),
-            element => std::slice::from_ref(element),
-        };
-        for name in group {
-            let Some(name) = name.as_string_literal_expr() else {
-                return false;
-            };
-            if !names.insert(name.value.to_str()) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// why `ModelAdminChecks._check_field_spec_item` refuses `name`, an entry of the `fields` of
-/// `admin` it reads (see [`fields_checked_entrywise`]), as [`admin_field_spec_failure`] says. it
+/// `admin` it reads (see [`fields_checked_entries`]), as [`admin_field_spec_failure`] says. it
 /// reads `fields` only where `fieldsets` is falsy
 fn admin_fields_through_failure<'db>(
     db: &'db dyn Db,
@@ -987,6 +962,41 @@ fn admin_field_spec_failure<'db>(
             name: name.into(),
         })
     })
+}
+
+/// the lists of field names in `value`, what the body of `admin` binds its option `name` to,
+/// that make django's admin checks raise `TypeError`: the entries of `fields` where `fieldsets`
+/// is falsy, and of `fieldsets`, the checks read (see [`fields_checked_entries`] and
+/// [`fieldsets_checked_entries`]). `_check_field_spec_item` looks a list up with
+/// `Options.get_field`, in a dictionary, unless `readonly_fields` holds it, as a sequence of
+/// strings never does
+pub(in crate::types) fn admin_unhashable_field_lists<'a>(
+    db: &dyn Db,
+    env: &ProgramEnvironment<'_>,
+    admin: StaticClassLiteral<'_>,
+    name: &str,
+    value: &'a ast::Expr,
+) -> Vec<&'a ast::ExprList> {
+    if !matches!(name, "fields" | "fieldsets")
+        || !is_checked_model_admin(db, admin)
+        || admin_registered_models(db, admin).is_empty()
+    {
+        return Vec::new();
+    }
+    match class_strings(db, admin, Name::new_static("readonly_fields")) {
+        ClassStrings::Strings(_) => {}
+        // `BaseModelAdmin.readonly_fields` is `()`
+        ClassStrings::Djangos(declarer) if declarer.starts_with(ADMIN_OPTIONS) => {}
+        _ => return Vec::new(),
+    }
+    let checked = match name {
+        "fields" if configured_falsy(db, env, admin, "fieldsets", "django.") => {
+            fields_checked_entries(value)
+        }
+        "fieldsets" => fieldsets_checked_entries(value),
+        _ => None,
+    };
+    checked.map(|checked| checked.lists).unwrap_or_default()
 }
 
 /// the module of django's `ModelAdmin`, whose classes give an admin's defaults
@@ -1233,7 +1243,11 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
         };
         return match option {
             AdminOption::Fieldsets => {
-                let checked = fieldsets_checked_entries(value).unwrap_or_default();
+                // an entry the checks raise `TypeError` for ends every check
+                let checked = fieldsets_checked_entries(value)
+                    .filter(|checked| checked.lists.is_empty())
+                    .map(|checked| checked.names)
+                    .unwrap_or_default();
                 let form = fieldsets_form_entries(value).is_some();
                 option
                     .entries(value)
@@ -1256,7 +1270,9 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
                 FieldSite::Admin(option),
                 models,
                 reading(
-                    option == AdminOption::Fields && fields_checked_entrywise(value),
+                    option == AdminOption::Fields
+                        && fields_checked_entries(value)
+                            .is_some_and(|checked| checked.lists.is_empty()),
                     option == AdminOption::Fields,
                 ),
                 true,

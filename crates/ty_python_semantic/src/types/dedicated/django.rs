@@ -81,8 +81,8 @@ use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinitio
 mod field_strings;
 
 pub(in crate::types) use field_strings::{
-    FieldString, class_attribute_field_strings, field_candidates, field_declaration, field_is_null,
-    queryset_call_field_keywords, queryset_call_field_strings,
+    FieldString, admin_unhashable_field_lists, class_attribute_field_strings, field_candidates,
+    field_declaration, field_is_null, queryset_call_field_keywords, queryset_call_field_strings,
 };
 
 pub(in crate::types) fn is_model(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
@@ -12395,13 +12395,73 @@ fn list_or_tuple_elements(value: &ast::Expr) -> Option<&[ast::Expr]> {
     }
 }
 
-/// the names `ModelAdminChecks._check_fieldsets` reads on their own in `value`, an admin's
-/// `fieldsets`, as `_check_field_spec` reads the `fields` of each: a name or a tuple of names in a
-/// pair of a title and a dictionary display holding `fields`, given none twice there nor in a
-/// pair before it. a pair it refuses on its own (`admin.E008` to `admin.E012`) is passed over.
-/// `None` where a pair or its `fields` can't be read, as an entry `_check_field_spec` can't read
-/// fails every check, and a name before it may be given again
-fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiteral>> {
+/// the entries of an admin's `fields`, or of the `fields` of the pairs of its `fieldsets`, that
+/// django's admin checks read, as `_check_field_spec` reads them
+#[derive(Default)]
+struct CheckedFieldSpecs<'a> {
+    /// the names, on their own or in a tuple of names
+    names: Vec<&'a ast::ExprStringLiteral>,
+    /// the lists of names, which `_check_field_spec` reads as one name and looks up with
+    /// `Options.get_field`, which raises `TypeError` for it, as a list can't be a dictionary key
+    lists: Vec<&'a ast::ExprList>,
+}
+
+impl<'a> CheckedFieldSpecs<'a> {
+    /// read `entry` into the names or the lists, `None` where it isn't a name, a tuple of names
+    /// or a list of names
+    fn push(&mut self, entry: &'a ast::Expr) -> Option<()> {
+        match entry {
+            ast::Expr::StringLiteral(name) => self.names.push(name),
+            ast::Expr::Tuple(group) => {
+                for name in &group.elts {
+                    self.names.push(name.as_string_literal_expr()?);
+                }
+            }
+            ast::Expr::List(group) => {
+                if !group.elts.iter().all(ast::Expr::is_string_literal_expr) {
+                    return None;
+                }
+                self.lists.push(group);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// the names the entries give once flattened, as `flatten` flattens them for the checks
+    /// counting names given twice
+    fn flattened(&self) -> impl Iterator<Item = &'a str> {
+        self.names
+            .iter()
+            .map(|name| name.value.to_str())
+            .chain(self.lists.iter().flat_map(|list| {
+                list.elts
+                    .iter()
+                    .filter_map(|name| Some(name.as_string_literal_expr()?.value.to_str()))
+            }))
+    }
+}
+
+/// the entries `ModelAdminChecks._check_fields` reads in `value`, an admin's `fields`, as
+/// `_check_field_spec` reads them. `None` where they can't be read, and where a name is given
+/// twice, which it refuses on its own (`admin.E006`)
+fn fields_checked_entries(value: &ast::Expr) -> Option<CheckedFieldSpecs<'_>> {
+    let mut checked = CheckedFieldSpecs::default();
+    for entry in list_or_tuple_elements(value)? {
+        checked.push(entry)?;
+    }
+    let mut names = FxHashSet::default();
+    let given_once = checked.flattened().all(|name| names.insert(name));
+    given_once.then_some(checked)
+}
+
+/// the entries `ModelAdminChecks._check_fieldsets` reads in `value`, an admin's `fieldsets`, as
+/// `_check_field_spec` reads the `fields` of each: those of a pair of a title and a dictionary
+/// display holding `fields`, given no name twice there nor in a pair before it. a pair it refuses
+/// on its own (`admin.E008` to `admin.E012`) is passed over. `None` where a pair or its `fields`
+/// can't be read, as an entry `_check_field_spec` can't read fails every check, and a name before
+/// it may be given again
+fn fieldsets_checked_entries(value: &ast::Expr) -> Option<CheckedFieldSpecs<'_>> {
     // a value django certainly finds is not a list, a tuple or a dictionary
     let is_other_literal = |value: &ast::Expr| {
         matches!(
@@ -12415,7 +12475,7 @@ fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLi
         )
     };
     let mut seen: Vec<&str> = Vec::new();
-    let mut checked = Vec::new();
+    let mut checked = CheckedFieldSpecs::default();
     for fieldset in list_or_tuple_elements(value)? {
         let pair = match fieldset {
             ast::Expr::List(_) | ast::Expr::Tuple(_) => list_or_tuple_elements(fieldset)?,
@@ -12458,27 +12518,18 @@ fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLi
             fields if is_other_literal(fields) => continue,
             _ => return None,
         };
-        let mut names = Vec::new();
+        let mut specs = CheckedFieldSpecs::default();
         for entry in entries {
-            match entry {
-                ast::Expr::StringLiteral(name) => names.push(name),
-                ast::Expr::Tuple(group) => {
-                    for name in &group.elts {
-                        names.push(name.as_string_literal_expr()?);
-                    }
-                }
-                _ => return None,
-            }
+            specs.push(entry)?;
         }
-        seen.extend(names.iter().map(|name| name.value.to_str()));
-        let given_twice = names.iter().any(|name| {
-            seen.iter()
-                .filter(|seen| **seen == name.value.to_str())
-                .nth(1)
-                .is_some()
-        });
+        let names: Vec<&str> = specs.flattened().collect();
+        seen.extend(&names);
+        let given_twice = names
+            .iter()
+            .any(|name| seen.iter().filter(|seen| *seen == name).nth(1).is_some());
         if !given_twice {
-            checked.extend(names);
+            checked.names.extend(specs.names);
+            checked.lists.extend(specs.lists);
         }
     }
     Some(checked)
@@ -12486,7 +12537,7 @@ fn fieldsets_checked_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLi
 
 /// the names `flatten_fieldsets` gives `ModelAdmin.get_form` from `value`, an admin's
 /// `fieldsets`, for it to hand to `modelform_factory`: the names of the `fields` of every pair, a
-/// tuple of names among them read as its names. `None` where `flatten_fieldsets` may raise before
+/// list or tuple of names among them read as its names. `None` where `flatten_fieldsets` may raise before
 /// the form is made, as it does for a pair that isn't two items or has no `fields`, or where a
 /// pair, its `fields` or an entry of them can't be read
 fn fieldsets_form_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiteral>> {
@@ -12516,8 +12567,8 @@ fn fieldsets_form_entries(value: &ast::Expr) -> Option<Vec<&ast::ExprStringLiter
         for entry in list_or_tuple_elements(fields)? {
             match entry {
                 ast::Expr::StringLiteral(name) => names.push(name),
-                ast::Expr::Tuple(group) => {
-                    for name in &group.elts {
+                ast::Expr::List(_) | ast::Expr::Tuple(_) => {
+                    for name in list_or_tuple_elements(entry)? {
                         names.push(name.as_string_literal_expr()?);
                     }
                 }
@@ -12670,19 +12721,19 @@ impl AdminOption {
                     .collect(),
                 _ => Vec::new(),
             },
-            // `ModelAdmin.get_form` flattens `fields`, whose entry may be a tuple of names shown
-            // on one line
+            // `ModelAdmin.get_form` flattens `fields`, whose entry may be a list or tuple of
+            // names shown on one line
             Self::Fields => list_or_tuple_elements(value)
                 .unwrap_or_default()
                 .iter()
-                .flat_map(|element| match element {
-                    ast::Expr::Tuple(tuple) => literal_strings(&tuple.elts).collect(),
-                    element => literal_strings(std::slice::from_ref(element)).collect::<Vec<_>>(),
+                .flat_map(|element| match list_or_tuple_elements(element) {
+                    Some(group) => literal_strings(group).collect(),
+                    None => literal_strings(std::slice::from_ref(element)).collect::<Vec<_>>(),
                 })
                 .collect(),
             // the names `get_form` reads hold every name the admin checks read
             Self::Fieldsets => fieldsets_form_entries(value)
-                .or_else(|| fieldsets_checked_entries(value))
+                .or_else(|| fieldsets_checked_entries(value).map(|checked| checked.names))
                 .unwrap_or_default(),
             _ => list_or_tuple_elements(value)
                 .map(|elements| literal_strings(elements).collect())

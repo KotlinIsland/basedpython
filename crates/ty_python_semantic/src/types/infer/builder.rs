@@ -4885,6 +4885,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             None,
         );
         self.report_django_field_strings(&strings);
+        for list in django::admin_unhashable_field_lists(db, env, class, name.id.as_str(), value) {
+            let Some(builder) = self.context.report_lint(&INVALID_FIELD_LOOKUP, list) else {
+                continue;
+            };
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "A list of field names in `{}` crashes django's admin checks",
+                name.id
+            ));
+            diagnostic.info(
+                "they read a tuple as a group of names, and look a list up as one name, \
+                 raising `TypeError: unhashable type: 'list'`",
+            );
+            diagnostic.help("write the group as a tuple");
+        }
     }
 
     /// Report a relation field of a model's body that django's system checks refuse: one whose

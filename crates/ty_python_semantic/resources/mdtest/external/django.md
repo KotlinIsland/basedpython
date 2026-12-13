@@ -5599,6 +5599,102 @@ class CrateAdmin(admin.ModelAdmin[Crate]):
     fieldsets = [(None, {"fields": ["name"]})]
 ```
 
+## A list of names in a `ModelAdmin`'s `fields` or `fieldsets`
+
+The change form's `get_form()` flattens a list of names in `fields`, or in the `fields` of a pair of
+`fieldsets`, as it flattens a tuple of names. The admin checks take only a tuple as a group of
+names: they look a list up with `Options.get_field` as one name, which raises `TypeError`, so
+`manage.py check`, `runserver` and the test runner all fail. They don't reach a list in a pair they
+refuse on its own (`admin.E012` here), nor in `fields` beside a `fieldsets` (`admin.E005`).
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+    code = models.CharField(max_length=10)
+
+class Box(models.Model):
+    name = models.CharField(max_length=10)
+    code = models.CharField(max_length=10)
+
+class Bin(models.Model):
+    name = models.CharField(max_length=10)
+
+class Crate(models.Model):
+    name = models.CharField(max_length=10)
+
+class Tray(models.Model):
+    name = models.CharField(max_length=10)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Bin, Box, Crate, Shelf, Tray
+
+@admin.register(Shelf)
+class ShelfAdmin(admin.ModelAdmin[Shelf]):
+    fieldsets = [(None, {"fields": [("name", "code")]})]  # ok
+
+@admin.register(Box)
+class BoxAdmin(admin.ModelAdmin[Box]):
+    fieldsets = [(None, {"fields": [["name", "code"]]})]  # snapshot: invalid-field-lookup
+
+@admin.register(Bin)
+class BinAdmin(admin.ModelAdmin[Bin]):
+    # error: [invalid-field-lookup] "A list of field names in `fields` crashes django's admin checks"
+    # error: [invalid-field-lookup] "Model `Bin` has no field `nme` (in `fields`)"
+    fields = (["name", "nme"],)
+
+@admin.register(Crate)
+class CrateAdmin(admin.ModelAdmin[Crate]):
+    fieldsets = [(None, {"fields": ["name", ["name"]]})]  # ok
+
+@admin.register(Tray)
+class TrayAdmin(admin.ModelAdmin[Tray]):
+    fields = (["name"],)  # ok
+    fieldsets = [(None, {"fields": ["name"]})]
+```
+
+```snapshot
+error[invalid-field-lookup]: A list of field names in `fieldsets` crashes django's admin checks
+  --> src/main/admin.py:11:37
+   |
+11 |     fieldsets = [(None, {"fields": [["name", "code"]]})]  # snapshot: invalid-field-lookup
+   |                                     ^^^^^^^^^^^^^^^^
+info: they read a tuple as a group of names, and look a list up as one name, raising `TypeError: unhashable type: 'list'`
+help: write the group as a tuple
+```
+
 ## The `*_or_create` family's own keywords
 
 `defaults` and `create_defaults` carry the values to apply on create; they are django's own
