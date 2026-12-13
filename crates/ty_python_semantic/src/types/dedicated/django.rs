@@ -9484,8 +9484,10 @@ pub(in crate::types) fn added_names<'db>(
 /// receiver's `QuerySet[_Model, _Row]` alone, as `filter() -> Self` isn't
 ///
 /// what `get()`, `first()`, iteration and the like give is the stubs' `_Row`, and what
-/// `create()`, `get_or_create()` and `in_bulk()` give is `_Model`, a row django makes or reads
-/// otherwise, so only `_Row` is given the attributes
+/// `create()` and `get_or_create()` give is `_Model`, a row django makes or reads otherwise, so
+/// only `_Row` is given the attributes. `in_bulk()` is the exception: it maps each key to a row
+/// it reads from the queryset itself (`for obj in qs`), which the stubs spell `_Model` and is a
+/// `_Row` where the rows are models
 pub(in crate::types) fn rows_with_added_attributes<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9512,25 +9514,29 @@ pub(in crate::types) fn rows_with_added_attributes<'db>(
         return None;
     };
     let generic_context = alias.origin(db).generic_context(db)?;
-    let declared = bound_method
-        .function(db)?
+    let function = bound_method.function(db)?;
+    let declared = function
         .without_updated_signatures(db)
         .signature(db)
         .overloads
         .get(overload)?
         .return_ty;
-    let returns = |row: Type<'db>| {
+    let returns = |model: Type<'db>, row: Type<'db>| {
         declared.apply_specialization(
             db,
-            generic_context.specialize(db, Cow::Owned(vec![*model, row])),
+            generic_context.specialize(db, Cow::Owned(vec![model, row])),
         )
     };
-    if returns(*row) != return_ty {
+    if returns(*model, *row) != return_ty {
         return None;
     }
-    let refined = returns(IntersectionType::from_two_elements(
-        db, env, *row, names.rows,
-    ));
+    let row_with_attributes = IntersectionType::from_two_elements(db, env, *row, names.rows);
+    let model = if matches!(function.name(db).as_str(), "in_bulk" | "ain_bulk") {
+        row_with_attributes
+    } else {
+        *model
+    };
+    let refined = returns(model, row_with_attributes);
     (refined != return_ty).then_some(refined)
 }
 

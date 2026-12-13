@@ -4732,7 +4732,8 @@ counted.bulk_create([Post(title="x")])  # ok
 ```
 
 A row has an attribute for each name `annotate()` added, which django sets on it as it reads the
-row, whether a method gives the row or the queryset is iterated or indexed:
+row, whether a method gives the row, the queryset is iterated or indexed, or `in_bulk()` maps keys
+to its rows:
 
 `row_attributes.py`:
 
@@ -4750,11 +4751,14 @@ counted[0].n  # ok
 [post.n for post in counted]  # ok
 Post.objects.annotate(Count("tags")).get().tags__count  # ok
 Post.posts.counted().get().n  # ok
+counted.in_bulk()[1].n  # ok
+counted.in_bulk([1], field_name="id")[1].n  # ok
 
 async def rows() -> None:
     async for post in counted:
         post.n  # ok
     (await counted.aget()).n  # ok
+    (await counted.ain_bulk())[1].n  # ok
 ```
 
 The attribute is what django's resolution of the expression's `output_field` gives, where the code
@@ -4812,6 +4816,8 @@ counted.create(title="x").n
 counted.get_or_create(title="x")[0].n
 # error: [missing-attribute] "has no attribute `m`"
 counted.get().m
+# error: [missing-attribute] "has no attribute `m`"
+counted.in_bulk()[1].m
 ```
 
 A `Prefetch` given to `prefetch_related()` with a `to_attr` gives a row that attribute: a `list` of

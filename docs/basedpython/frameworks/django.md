@@ -368,7 +368,7 @@ for post in counted:
 list(counted)[0].n  # error: `Post` has no attribute `n`
 ```
 
-a row knows the names `annotate()` added where the queryset's own method gives it, or the queryset is iterated or indexed. a function that takes any iterable, as `list()`, `iter()` and `sorted()` do, reads its rows as the queryset's class declares them, which is the model alone. a name `annotate()` adds that the call doesn't write, `annotate(**names)`, isn't on a row, and nor is a name on a row `in_bulk()` gives. read such a name with `getattr(post, "n")`, or select it with `values("n")`
+a row knows the names `annotate()` added where the queryset's own method gives it, `in_bulk()` among them, or the queryset is iterated or indexed. a function that takes any iterable, as `list()`, `iter()` and `sorted()` do, reads its rows as the queryset's class declares them, which is the model alone. a name `annotate()` adds that the call doesn't write, `annotate(**names)`, isn't on a row. read such a name with `getattr(post, "n")`, or select it with `values("n")`
 
 the names are part of the type the call returns, so an annotation that names the queryset without them loses them:
 
