@@ -134,7 +134,7 @@ use crate::types::enums::{enum_ignored_names, is_enum_class_by_inheritance};
 use crate::types::exceptions::CallSolution;
 use crate::types::extensions;
 use crate::types::format;
-use crate::types::fresh_generator::{self, ItemCount};
+use crate::types::fresh_generator::ItemCount;
 use crate::types::function::{
     FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral,
     is_overload_or_abstractmethod, report_revealed_type, same_module_uncached_raw_signature,
@@ -11836,9 +11836,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         generator: &ast::ExprGenerator,
         inference: &ScopeInference<'db>,
     ) -> Option<ItemCount> {
-        if fresh_generator::rebinds_what_it_reads(generator) {
-            return None;
-        }
         let db = self.db();
         let env = self.program_environment();
         let mut count = ItemCount::one();

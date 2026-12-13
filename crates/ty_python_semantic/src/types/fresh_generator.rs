@@ -28,9 +28,6 @@
 //! tuple(g)  # (*: str), two items at runtime
 //! ```
 
-use ruff_python_ast::{self as ast, helpers::any_over_expr};
-use rustc_hash::FxHashSet;
-
 use crate::Db;
 use crate::types::instance::NominalInstanceType;
 use crate::types::tuple::{TupleLength, TupleType};
@@ -63,52 +60,6 @@ impl<'db> Type<'db> {
             TypeContext::default(),
         )
     }
-}
-
-/// whether a generator rebinds, with `:=`, a variable it reads once it has
-/// started: in a later clause's iterable or a starred element. `:=` binds in the
-/// scope around the generator, so the next pass of an outer clause reads the new
-/// value, where inference read the one from before the generator
-///
-/// ```py
-/// t = (1, 2, 3)
-/// ((t := ()) for x in (1, 2) for y in t)  # 3 items, not 6
-/// ```
-pub(crate) fn rebinds_what_it_reads(generator: &ast::ExprGenerator) -> bool {
-    let mut rebound = FxHashSet::default();
-    let mut collect = |expr: &ast::Expr| {
-        if let ast::Expr::Named(named) = expr
-            && let ast::Expr::Name(name) = &*named.target
-        {
-            rebound.insert(name.id.clone());
-        }
-        false
-    };
-    // python forbids `:=` in a clause's iterable, so only the element and the
-    // conditions can rebind
-    any_over_expr(&generator.elt, &mut collect);
-    for condition in generator
-        .generators
-        .iter()
-        .flat_map(|comprehension| &comprehension.ifs)
-    {
-        any_over_expr(condition, &mut collect);
-    }
-    if rebound.is_empty() {
-        return false;
-    }
-    let reads_rebound = |expr: &ast::Expr| {
-        any_over_expr(
-            expr,
-            |expr| matches!(expr, ast::Expr::Name(name) if rebound.contains(&name.id)),
-        )
-    };
-    generator
-        .generators
-        .iter()
-        .skip(1)
-        .any(|comprehension| reads_rebound(&comprehension.iter))
-        || (generator.elt.is_starred_expr() && reads_rebound(&generator.elt))
 }
 
 /// how many items a generator expression yields, given how many each of its

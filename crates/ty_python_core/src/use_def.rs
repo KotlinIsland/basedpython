@@ -3166,6 +3166,9 @@ pub(super) struct UseDefMapBuilder<'db> {
     /// Loop headers reserved before walking a loop and populated afterward.
     loop_headers: IndexVec<LoopHeaderId, LoopHeader>,
 
+    /// the loop header each loop header definition stands for
+    loop_header_definitions: FxHashMap<ScopedDefinitionId, LoopHeaderId>,
+
     /// Whether this scope has a predicate distinguishing normal and terminal paths through `finally`.
     has_finally_terminal_predicate: bool,
 
@@ -3208,6 +3211,7 @@ impl<'db> UseDefMapBuilder<'db> {
             reachable_symbol_definitions: IndexVec::new(),
             enclosing_snapshots: EnclosingSnapshots::default(),
             loop_headers: IndexVec::new(),
+            loop_header_definitions: FxHashMap::default(),
             has_finally_terminal_predicate: false,
             is_class_scope: scope_kind.is_class(),
             reachability_narrowing_enabled: matches!(
@@ -3298,7 +3302,7 @@ impl<'db> UseDefMapBuilder<'db> {
         can_be_shadowed: FutureDefinitions,
         imported_qualifier_action: ImportedQualifierAction,
         kind: BindingKind,
-    ) {
+    ) -> ScopedDefinitionId {
         let pending = self.pending_reachability.current;
         let def_id = self.push_definition(DefinitionEntry::Unused(binding, kind));
         let place_state =
@@ -3361,6 +3365,25 @@ impl<'db> UseDefMapBuilder<'db> {
                 PreviousDefinitions::AreKept,
             );
         }
+        def_id
+    }
+
+    /// records a loop header definition, which keeps the bindings before it
+    pub(super) fn record_loop_header_binding(
+        &mut self,
+        place: ScopedPlaceId,
+        binding: Definition<'db>,
+        loop_header: LoopHeaderId,
+    ) {
+        let def_id = self.record_binding(
+            place,
+            binding,
+            PreviousDefinitions::AreKept,
+            FutureDefinitions::ShadowThisOne,
+            ImportedQualifierAction::Preserve,
+            BindingKind::LoopHeader,
+        );
+        self.loop_header_definitions.insert(def_id, loop_header);
     }
 
     pub(crate) fn bindings_at_use(
@@ -4112,14 +4135,16 @@ impl<'db> UseDefMapBuilder<'db> {
         let mut has_binding = false;
         let mut has_unbound = false;
 
-        for binding in self.current_bindings(symbol.into()) {
+        let place = ScopedPlaceId::from(symbol);
+        let bindings: SmallVec<[LiveBinding; 2]> = self.current_bindings(place).collect();
+        for binding in bindings {
             if binding.reachability_constraint() == ScopedReachabilityConstraintId::ALWAYS_FALSE {
                 continue;
             }
 
             if binding.binding().is_unbound() {
                 has_unbound = true;
-            } else {
+            } else if self.loop_header_binds(place, binding.binding()) {
                 has_binding = true;
             }
         }
@@ -4129,6 +4154,40 @@ impl<'db> UseDefMapBuilder<'db> {
             (true, false) => LiveBindingStatus::Bound,
             (false, _) => LiveBindingStatus::Unbound,
         }
+    }
+
+    /// whether `binding` can bind `place`. a loop header definition binds only what a previous
+    /// iteration can reach it with:
+    ///
+    /// ```python
+    /// [(value := 1) if False else 0 for _ in [0, 1]]
+    /// value  # unbound: no iteration binds it
+    /// ```
+    ///
+    /// each clause of a comprehension holds the headers of the clauses after it, so one header
+    /// is reached through every header around it: `visited` keeps the walk linear
+    fn loop_header_binds(&self, place: ScopedPlaceId, binding: ScopedDefinitionId) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut pending = vec![binding];
+        while let Some(binding) = pending.pop() {
+            let Some(&loop_header) = self.loop_header_definitions.get(&binding) else {
+                return true;
+            };
+            if !visited.insert(loop_header) {
+                continue;
+            }
+            pending.extend(
+                self.loop_headers[loop_header]
+                    .bindings_for_place(place)
+                    .filter(|live_binding| {
+                        live_binding.reachability_constraint()
+                            != ScopedReachabilityConstraintId::ALWAYS_FALSE
+                            && !live_binding.binding().is_unbound()
+                    })
+                    .map(|live_binding| live_binding.binding()),
+            );
+        }
+        false
     }
 
     pub(super) fn mark_binding_definitions_used(
@@ -4193,10 +4252,15 @@ impl<'db> UseDefMapBuilder<'db> {
         let is_forwarding_symbol = enclosing_place_expr
             .as_symbol()
             .is_some_and(|symbol| symbol.is_global() || symbol.is_nonlocal());
-        let stores_visible_bindings = enclosing_place_expr.is_bound()
-            && bindings
-                .iter()
-                .any(|binding| !binding.binding().is_unbound());
+        // a loop header binds a place without marking it bound, so before the loop's first
+        // binding of a name a nested scope still sees what an earlier iteration bound:
+        //
+        // ```python
+        // [[t for y in [0]] + [(t := "s")] for x in [0, 1]]  # the inner `t` is `"s"` on the second pass
+        // ```
+        let has_live_binding = bindings
+            .iter()
+            .any(|binding| !binding.binding().is_unbound());
         // Member bindings can be visible even when the enclosing scope's names are hidden
         // (e.g. a comprehension in a class body). Likewise, unbound `global` and
         // `nonlocal` symbols in the enclosing scope are forwarding declarations, so nested scopes
@@ -4204,8 +4268,8 @@ impl<'db> UseDefMapBuilder<'db> {
         // scope. However, if the enclosing scope actually rebound the forwarded name, that visible
         // state needs to be snapshotted so nested scopes can see the rebound type.
         if (enclosing_place.is_symbol() && !snapshot_symbol_bindings)
-            || !enclosing_place_expr.is_bound()
-            || (is_forwarding_symbol && !stores_visible_bindings)
+            || !(enclosing_place_expr.is_bound() || has_live_binding)
+            || (is_forwarding_symbol && !has_live_binding)
         {
             self.enclosing_snapshots.push(EnclosingSnapshot::Constraint(
                 bindings.unbound_narrowing_constraint(),

@@ -207,15 +207,15 @@ def partial_sum():
     reveal_type(total)  # revealed: int
 ```
 
-ty does not yet account for a type that changes between iterations. The second iteration below
-assigns `int`, so the final type should be `str | int` and `value.upper()` should report an error:
+A type can also change between iterations. The second iteration below assigns `int`, so the final
+type is `str | int`:
 
 ```py
 def type_changes_across_iterations():
     value = 0
     [value := "" if isinstance(value, int) else 0 for _ in [0, 1]]
-    reveal_type(value)  # revealed: str
-    value.upper()
+    reveal_type(value)  # revealed: str | int
+    value.upper()  # error: [missing-union-attribute]
 ```
 
 The same applies when two targets depend on values from earlier iterations:
@@ -235,11 +235,65 @@ iteration below sets `flag`, so the second iteration assigns `value`:
 ```py
 def loop_carried_guard():
     flag = False
-    # basedpython reports the guard as redundant on the first iteration, where `flag`
-    # is still the `False` it was just assigned
     [((value := 1) if flag else 0, (flag := True)) for _ in [0, 1]]
     # error: [possibly-unresolved-reference]
     reveal_type(value)  # revealed: int
+```
+
+Each `for` clause is a loop of its own, whose body is its filters, every later clause and the
+element. A later clause's iterable is evaluated again on each pass of the clause before it, so it
+reads what the element bound on an earlier pass:
+
+```py
+def later_clause_reads_the_element():
+    t = (1, 2)
+    # revealed: Literal["ab"] | tuple[Literal[1], Literal[2]]
+    [(t := "ab") for x in [0, 1] for y in reveal_type(t)]
+```
+
+A filter of that later clause binds for its next evaluation in the same way:
+
+```py
+def later_clause_reads_its_own_filter():
+    t = (1, 2)
+    # revealed: Literal["ab"] | tuple[Literal[1], Literal[2]]
+    [y for x in [0, 1] for y in reveal_type(t) if (t := "ab")]
+```
+
+and for a filter that runs before the assignment in the element:
+
+```py
+def filter_reads_the_element():
+    t = 1
+    [(t := "ab") for x in [0, 1] if reveal_type(t) != x]  # revealed: Literal["ab", 1]
+```
+
+A comprehension nested in the element reads the same values:
+
+```py
+def nested_comprehension_reads_the_element():
+    t = 1
+    # error: [unsupported-operator]
+    [[t + 1 for y in [0]] + [(t := "s")] for x in [0, 1]]
+```
+
+A later clause over a literal known to have items runs on every pass of the clause before it, so
+that pass always reaches its filters. Here `v` is `"mid"` only between the two filters:
+
+```py
+def later_clause_over_known_items() -> list[int]:
+    v = 0
+    return [y for x in [0, 1] if v.bit_length() >= 0 if (v := "mid") for y in [0] if (v := 1)]
+```
+
+The clause's own variable is assigned at the start of every pass, but a later clause's variable can
+be read before its clause assigns it. Python raises `NameError` for such a read on the first pass,
+so it's possibly unresolved:
+
+```py
+def filter_reads_a_later_variable():
+    # error: [possibly-unresolved-reference]
+    [x for x in [0, 1] if x == 0 or reveal_type(y) for y in [2]]  # revealed: Literal[2]
 ```
 
 ### Function-local targets
@@ -256,14 +310,14 @@ def read_local_target():
 ```
 
 A walrus also makes its target local before the first iteration. Its first assignment must not read
-a global with the same name. Explicit `global` and `nonlocal` declarations still refer to the
-existing outer variable:
+a global with the same name, and the read is possibly unresolved, as the same read in a `for` loop
+is. Explicit `global` and `nonlocal` declarations still refer to the existing outer variable:
 
 ```py
 total = 0
 
 def sums(values: list[int]) -> list[int]:
-    return [total := total + value for value in values]  # error: [unresolved-reference]
+    return [total := total + value for value in values]  # error: [possibly-unresolved-reference]
 
 def sums_global(values: list[int]) -> list[int]:
     global total

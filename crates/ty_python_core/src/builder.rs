@@ -112,6 +112,20 @@ struct Loop {
     finally_suites_at_entry: usize,
 }
 
+/// a reserved loop header, the places it covers, and the first definition made inside its loop
+type LoopHeaderInfo = (LoopHeaderId, FxHashSet<ScopedPlaceId>, ScopedDefinitionId);
+
+/// the flow states of one `for` clause of a comprehension, kept until the clause's loop header
+/// can be populated
+struct ComprehensionClauseFlow {
+    /// the flow where a later clause's iterable has no items, so the clause before it loops back
+    /// without running this one's body. `None` for the first clause, and for an iterable known
+    /// to have items
+    zero_iterations: Option<FlowSnapshot>,
+    loop_header_info: Option<LoopHeaderInfo>,
+    filtered_out_paths: Vec<FlowSnapshot>,
+}
+
 /// A narrowing alias: a variable whose RHS is a narrowing expression
 /// (e.g., `is_none = x is None`).
 #[derive(Clone, Debug)]
@@ -2418,17 +2432,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     }
                     _ => ImportedQualifierAction::Preserve,
                 };
+                if let DefinitionKind::LoopHeader(header) = kind {
+                    let loop_header = header.loop_header_id();
+                    self.record_binding_with(definition, |use_def, place| {
+                        use_def.record_loop_header_binding(place, definition, loop_header);
+                    });
+                    return;
+                }
                 let binding_kind = match kind {
-                    DefinitionKind::LoopHeader(_) => BindingKind::LoopHeader,
                     DefinitionKind::NestedBindings(_) => BindingKind::NestedBindings,
                     DefinitionKind::DictKeyAssignment(_) => BindingKind::DictKeyAssignment,
                     _ => BindingKind::Default,
                 };
-                let previous = previous_definitions.unwrap_or(if kind.is_loop_header() {
-                    PreviousDefinitions::AreKept
-                } else {
-                    PreviousDefinitions::AreShadowed
-                });
+                let previous = previous_definitions.unwrap_or(PreviousDefinitions::AreShadowed);
                 self.record_binding_with(definition, |use_def, place| {
                     use_def.record_binding(
                         place,
@@ -2645,7 +2661,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         &mut self,
         loop_stmt: LoopStmtRef<'ast>,
         bound_places: Vec<PlaceExpr>,
-    ) -> (LoopHeaderId, FxHashSet<ScopedPlaceId>, ScopedDefinitionId) {
+    ) -> LoopHeaderInfo {
         let loop_header_id = self.current_use_def_map_mut().reserve_loop_header();
         let bound_places: Vec<_> = bound_places
             .into_iter()
@@ -4959,31 +4975,34 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     /// - Inside that scope, it visits a list of [`Comprehension`] nodes,
     ///   assumed to be the "generators" that compose a comprehension
     ///   (that is, the `for x in y` and `for y in z` parts of `x for x in y for y in z`).
-    /// - Inside that scope, it also calls a closure for visiting the outer `elt`
-    ///   of a list/dict/set comprehension or generator expression
+    /// - Inside that scope, it also visits the `elements` of the comprehension: the `elt` of a
+    ///   list/set comprehension or generator expression, or the key and value of a dict
+    ///   comprehension
     /// - It then pops the new scope off the stack
+    ///
+    /// each `for` clause is a loop whose body is its own filters, every later clause and the
+    /// elements, so it gets a loop header as a `for` statement does
     ///
     /// [`Comprehension`]: ast::Comprehension
     fn with_generators_scope(
         &mut self,
         scope: NodeWithScopeRef,
         generators: &'ast [ast::Comprehension],
-        visit_outer_elt: impl FnOnce(&mut Self),
+        elements: &[&'ast ast::Expr],
     ) -> FileScopeId {
-        let mut generators_iter = generators.iter();
-
-        let Some(generator) = generators_iter.next() else {
+        let Some(first_generator) = generators.first() else {
             unreachable!("Expression must contain at least one generator");
         };
 
         // The `iter` of the first generator is evaluated in the outer scope, while all subsequent
         // nodes are evaluated in the inner scope.
-        let value = self.add_standalone_expression(&generator.iter);
-        self.visit_expr(&generator.iter);
+        let first_value = self.add_standalone_expression(&first_generator.iter);
+        self.visit_expr(&first_generator.iter);
         let first_iteration_can_raise =
-            generator.is_async || !Self::iteration_is_known_safe(&generator.iter);
+            first_generator.is_async || !Self::iteration_is_known_safe(&first_generator.iter);
         self.record_exception_checkpoint_if(first_iteration_can_raise);
-        let mut loopback_can_raise = first_iteration_can_raise || !generator.target.is_name_expr();
+        let mut loopback_can_raise =
+            first_iteration_can_raise || !first_generator.target.is_name_expr();
 
         // Clear the assignment stack before entering the comprehension scope.
         // If the comprehension appears inside an assignment target (e.g., error-recovered
@@ -4998,45 +5017,84 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             self.async_comprehensions.insert(comprehension_scope);
         }
 
-        self.add_unpackable_assignment(
-            &Unpackable::Comprehension {
-                node: generator,
-                first: true,
-            },
-            &generator.target,
-            value,
-        );
+        let mut clauses = Vec::with_capacity(generators.len());
+        for (index, generator) in generators.iter().enumerate() {
+            let value = if index == 0 {
+                first_value
+            } else {
+                let value = self.add_standalone_expression(&generator.iter);
+                self.visit_expr(&generator.iter);
+                let iteration_can_raise =
+                    generator.is_async || !Self::iteration_is_known_safe(&generator.iter);
+                self.record_exception_checkpoint_if(iteration_can_raise);
+                loopback_can_raise |= iteration_can_raise || !generator.target.is_name_expr();
+                value
+            };
 
-        let mut filtered_out_paths = Vec::new();
-        for if_expr in &generator.ifs {
-            filtered_out_paths.push(self.visit_comprehension_filter(if_expr));
-        }
-
-        for generator in generators_iter {
-            let value = self.add_standalone_expression(&generator.iter);
-            self.visit_expr(&generator.iter);
-            let iteration_can_raise =
-                generator.is_async || !Self::iteration_is_known_safe(&generator.iter);
-            self.record_exception_checkpoint_if(iteration_can_raise);
-            loopback_can_raise |= iteration_can_raise || !generator.target.is_name_expr();
+            let iterable_has_items = !generator.is_async
+                && literal_iterable_truthiness(&generator.iter).into_bool() == Some(true);
+            let zero_iterations = (index != 0 && !iterable_has_items).then(|| self.flow_snapshot());
+            let bound_places = loop_bindings_visitor::collect_comprehension_clause_bindings(
+                generators, index, elements,
+            );
+            let loop_header_info = (!bound_places.is_empty()).then(|| {
+                self.synthesize_loop_header_definitions(
+                    LoopStmtRef::Comprehension(generator),
+                    bound_places,
+                )
+            });
 
             self.add_unpackable_assignment(
                 &Unpackable::Comprehension {
                     node: generator,
-                    first: false,
+                    first: index == 0,
                 },
                 &generator.target,
                 value,
             );
 
-            for if_expr in &generator.ifs {
-                filtered_out_paths.push(self.visit_comprehension_filter(if_expr));
+            let filtered_out_paths: Vec<_> = generator
+                .ifs
+                .iter()
+                .map(|if_expr| self.visit_comprehension_filter(if_expr))
+                .collect();
+
+            clauses.push(ComprehensionClauseFlow {
+                zero_iterations,
+                loop_header_info,
+                filtered_out_paths,
+            });
+        }
+
+        for element in elements {
+            self.visit_expr(element);
+        }
+        let after_elements = self.flow_snapshot();
+
+        // unwind the clauses from the innermost out. a clause loops back with whatever reaches
+        // the end of its body or one of its filtered-out paths, and its body ends once the next
+        // clause runs out of items, possibly before that clause's first item
+        for clause in clauses.iter().rev() {
+            for filtered_out_path in &clause.filtered_out_paths {
+                self.flow_merge(filtered_out_path.clone());
+            }
+            if let Some((header_id, bound_place_ids, loop_min_definition_id)) =
+                &clause.loop_header_info
+            {
+                self.populate_loop_header(bound_place_ids, *header_id, *loop_min_definition_id);
+            }
+            if let Some(zero_iterations) = &clause.zero_iterations {
+                self.flow_merge(zero_iterations.clone());
             }
         }
 
-        visit_outer_elt(self);
-        for filtered_out_path in filtered_out_paths {
-            self.flow_merge(filtered_out_path);
+        // the binding status a walrus leaves in the containing scope is read from the elements and
+        // the filtered-out paths
+        self.flow_restore(after_elements);
+        for clause in clauses {
+            for filtered_out_path in clause.filtered_out_paths {
+                self.flow_merge(filtered_out_path);
+            }
         }
         self.record_exception_checkpoint_if(loopback_can_raise);
         let nested_bindings = self.pop_scope();
@@ -5713,7 +5771,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 let scope = self.with_generators_scope(
                     NodeWithScopeRef::ListComprehension(list_comprehension),
                     generators,
-                    |builder| builder.visit_expr(elt),
+                    &[&**elt],
                 );
                 if self.async_comprehensions.contains(&scope) {
                     self.mark_current_comprehension_async();
@@ -5727,7 +5785,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 let scope = self.with_generators_scope(
                     NodeWithScopeRef::SetComprehension(set_comprehension),
                     generators,
-                    |builder| builder.visit_expr(elt),
+                    &[&**elt],
                 );
                 if self.async_comprehensions.contains(&scope) {
                     self.mark_current_comprehension_async();
@@ -5741,7 +5799,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 self.with_generators_scope(
                     NodeWithScopeRef::GeneratorExpression(generator),
                     generators,
-                    |builder| builder.visit_expr(elt),
+                    &[&**elt],
                 );
             }
             ast::Expr::DictComp(
@@ -5755,12 +5813,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 let scope = self.with_generators_scope(
                     NodeWithScopeRef::DictComprehension(dict_comprehension),
                     generators,
-                    |builder| {
-                        if let Some(key) = key {
-                            builder.visit_expr(key);
-                        }
-                        builder.visit_expr(value);
-                    },
+                    &[key.as_deref(), Some(&**value)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>(),
                 );
                 if self.async_comprehensions.contains(&scope) {
                     self.mark_current_comprehension_async();

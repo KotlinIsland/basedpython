@@ -133,6 +133,38 @@ def outer(flag: bool) -> None:
             y: int = x
 ```
 
+## Comprehension after conditional nonlocal rebinding
+
+Where the `nonlocal` scope hasn't rebound the name, a comprehension in it reads the value from the
+scope that owns it:
+
+```py
+def outer(flag: bool) -> None:
+    x = 1
+
+    def middle() -> None:
+        nonlocal x
+        if flag:
+            x = "a"
+        [reveal_type(x) for _ in [0]]  # revealed: Literal["a", 1]
+```
+
+A name deleted in the `nonlocal` scope is read in the same way as a name that scope never rebound:
+
+```py
+def deleted(flag: bool) -> None:
+    x = 1
+
+    def middle() -> None:
+        nonlocal x
+        x = "a"
+        if flag:
+            del x
+        # TODO: `Literal["a"]`, possibly unresolved: python raises `NameError` for a deleted name
+        reveal_type(x)  # revealed: Literal["a", 1]
+        [reveal_type(x) for _ in [0]]  # revealed: Literal["a", 1]
+```
+
 ## Generator expression after nonlocal rebinding
 
 A nested eager scope such as a generator expression should see the rebound type of a `nonlocal`

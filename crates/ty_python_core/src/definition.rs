@@ -597,6 +597,7 @@ pub(crate) struct LoopHeaderDefinitionNodeRef<'ast> {
 pub(crate) enum LoopStmtRef<'ast> {
     While(&'ast ast::StmtWhile),
     For(&'ast ast::StmtFor),
+    Comprehension(&'ast ast::Comprehension),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -854,6 +855,9 @@ impl<'db> DefinitionNodeRef<'_, 'db> {
                 loop_stmt: match loop_stmt {
                     LoopStmtRef::While(stmt) => LoopStmtKind::While(AstNodeRef::new(parsed, stmt)),
                     LoopStmtRef::For(stmt) => LoopStmtKind::For(AstNodeRef::new(parsed, stmt)),
+                    LoopStmtRef::Comprehension(clause) => {
+                        LoopStmtKind::Comprehension(AstNodeRef::new(parsed, clause))
+                    }
                 },
                 place,
             }),
@@ -934,6 +938,7 @@ impl<'db> DefinitionNodeRef<'_, 'db> {
             Self::LoopHeader(LoopHeaderDefinitionNodeRef { loop_stmt, .. }) => match loop_stmt {
                 LoopStmtRef::While(stmt) => stmt.into(),
                 LoopStmtRef::For(stmt) => stmt.into(),
+                LoopStmtRef::Comprehension(clause) => clause.into(),
             },
         }
     }
@@ -1829,6 +1834,7 @@ pub struct LoopHeaderDefinitionKind {
 pub(crate) enum LoopStmtKind {
     While(AstNodeRef<ast::StmtWhile>),
     For(AstNodeRef<ast::StmtFor>),
+    Comprehension(AstNodeRef<ast::Comprehension>),
 }
 
 impl LoopHeaderDefinitionKind {
@@ -1844,6 +1850,7 @@ impl LoopHeaderDefinitionKind {
         match &self.loop_stmt {
             LoopStmtKind::While(stmt) => stmt.node(module).range(),
             LoopStmtKind::For(stmt) => stmt.node(module).range(),
+            LoopStmtKind::Comprehension(clause) => clause.node(module).range(),
         }
     }
 }
@@ -2035,6 +2042,12 @@ impl From<&ast::StmtAugAssign> for DefinitionNodeKey {
 
 impl From<&ast::StmtWhile> for DefinitionNodeKey {
     fn from(node: &ast::StmtWhile) -> Self {
+        Self(NodeKey::from_node(node))
+    }
+}
+
+impl From<&ast::Comprehension> for DefinitionNodeKey {
+    fn from(node: &ast::Comprehension) -> Self {
         Self(NodeKey::from_node(node))
     }
 }

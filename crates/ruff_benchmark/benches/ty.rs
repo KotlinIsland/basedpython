@@ -1110,6 +1110,20 @@ fn benchmark_nested_tuple_comparison(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[nested_tuple_comparison_eq_12]", &code);
 }
 
+/// Each `for` clause of a comprehension is a loop holding the loop headers of the clauses after
+/// it, so a header is reached through every header around it. A walrus that can never run leaves
+/// all of them standing for nothing, and deciding that must not walk every path through them.
+fn benchmark_many_comprehension_clauses(criterion: &mut Criterion) {
+    const CLAUSES: usize = 30;
+    let mut code = String::from("def f():\n    [(v := 1) if False else 0");
+    for clause in 0..CLAUSES {
+        write!(&mut code, " for a{clause} in [0]").ok();
+    }
+    code.push_str("]\n");
+
+    benchmark_micro_case(criterion, "ty_micro[many_comprehension_clauses_30]", &code);
+}
+
 fn benchmark_many_enum_members_2(criterion: &mut Criterion) {
     const NUM_ENUM_MEMBERS: usize = 48;
 
@@ -4322,6 +4336,7 @@ criterion_group!(
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,
+    benchmark_many_comprehension_clauses,
     benchmark_union_construction,
     benchmark_dict_merge_chain,
     benchmark_literal_union_aliases,

@@ -1,5 +1,8 @@
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_pattern, walk_stmt};
+use rustc_hash::FxHashSet;
 
 use crate::place::PlaceExpr;
 use crate::symbol::Symbol;
@@ -25,7 +28,55 @@ pub(crate) fn collect_for_loop_bindings(for_stmt: &ast::StmtFor) -> Vec<PlaceExp
     collector.bound_places
 }
 
-/// The visitor that powers `collect_while_loop_bindings` and `collect_for_loop_bindings`.
+/// like `collect_for_loop_bindings` above, but for the `for` clause of a comprehension at index
+/// `clause`. A clause's loop body is its own filters, every later clause and the elements, so
+/// in `[(t := y) for x in a for y in t]` the second pass of `for x` reads the `t` the element
+/// bound.
+///
+/// every pass rebinds the clause's own target and a later clause's target before reading them,
+/// so a target only needs a header where something reads it earlier in the pass, as the filter
+/// reads `y` here:
+///
+/// ```python
+/// [x for x in [0, 1] if x == 0 or y for y in [2]]
+/// ```
+pub(crate) fn collect_comprehension_clause_bindings(
+    generators: &[ast::Comprehension],
+    clause: usize,
+    elements: &[&ast::Expr],
+) -> Vec<PlaceExpr> {
+    let mut collector = LoopBindingsVisitor::default();
+    let mut read = FxHashSet::default();
+    for (index, generator) in generators.iter().enumerate().skip(clause) {
+        if index != clause {
+            collector.visit_expr(&generator.iter);
+            collect_reads(&generator.iter, &mut read);
+            collector.add_places_read_before(&generator.target, &read);
+        }
+        for condition in &generator.ifs {
+            collector.visit_expr(condition);
+            collect_reads(condition, &mut read);
+        }
+    }
+    for element in elements {
+        collector.visit_expr(element);
+    }
+    collector.bound_places
+}
+
+/// adds every name `expr` reads to `read`
+fn collect_reads(expr: &ast::Expr, read: &mut FxHashSet<Name>) {
+    any_over_expr(expr, &mut |expr: &ast::Expr| {
+        if let ast::Expr::Name(name) = expr
+            && name.ctx.is_load()
+        {
+            read.insert(name.id.clone());
+        }
+        false
+    });
+}
+
+/// the visitor that powers the loop binding collectors above
 ///
 /// This visitor doesn't walk nested function/class definitions since those are different scopes.
 #[derive(Debug, Default)]
@@ -34,6 +85,32 @@ pub(crate) struct LoopBindingsVisitor {
 }
 
 impl LoopBindingsVisitor {
+    /// adds the places `target` binds whose name is in `read`
+    fn add_places_read_before(&mut self, target: &ast::Expr, read: &FxHashSet<Name>) {
+        match target {
+            ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+            | ast::Expr::List(ast::ExprList { elts, .. }) => {
+                for elt in elts {
+                    self.add_places_read_before(elt, read);
+                }
+            }
+            ast::Expr::Starred(starred) => self.add_places_read_before(&starred.value, read),
+            _ => {
+                let mut root = target;
+                while let ast::Expr::Attribute(ast::ExprAttribute { value, .. })
+                | ast::Expr::Subscript(ast::ExprSubscript { value, .. }) = root
+                {
+                    root = value;
+                }
+                if let ast::Expr::Name(name) = root
+                    && read.contains(&name.id)
+                {
+                    self.add_place_from_target(target);
+                }
+            }
+        }
+    }
+
     fn add_place_from_target(&mut self, target: &ast::Expr) {
         match target {
             ast::Expr::Name(name) => {

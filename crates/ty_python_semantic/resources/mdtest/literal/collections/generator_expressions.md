@@ -238,12 +238,17 @@ reveal_type(tuple(Base().numbers()))  # revealed: tuple[str, ...]
 ### A variable the generator rebinds
 
 A `:=` in a generator expression binds in the enclosing scope, so a later clause iterates the new
-value on each pass of the clause before it. Its number of items is unknown:
+value on every pass of the clause before it but the first. Its number of items is known only when
+both values have the same length:
 
 ```py
 t = (1, 2, 3)
 # revealed: tuple[tuple[()], ...]
 reveal_type(tuple((t := ()) for x in (1, 2) for y in t))
+
+u = (1, 2)
+# revealed: tuple[tuple[Literal[0], Literal[0]], tuple[Literal[0], Literal[0]], tuple[Literal[0], Literal[0]], tuple[Literal[0], Literal[0]]]
+reveal_type(tuple((u := (0, 0)) for x in (1, 2) for y in u))
 ```
 
 ### `typeof`
