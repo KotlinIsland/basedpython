@@ -4620,8 +4620,8 @@ Post().comment_set.order_by("newest")
 
 `annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, which the
 methods called on it afterwards resolve as django does. Such a queryset is the intersection of its
-own type with `DjangoQueryNames`, which holds the names of the expressions the chain added and the
-names of its filtered relations.
+own type with `DjangoQueryNames`, which holds the names of the expressions the chain added, the
+names of its filtered relations, and the attributes its rows have beside the model's fields.
 
 `manage.py`:
 
@@ -4680,7 +4680,8 @@ from django.db.models import Count
 from main import Post
 
 counted = Post.objects.annotate(n=Count("tags"))
-reveal_type(counted)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+reveal_type(counted)
 
 counted.order_by("n", "-n", "title")  # ok
 counted.filter(n__gt=1)  # ok
@@ -4711,7 +4712,8 @@ from main import Post
 
 counted = Post.objects.annotate(n=Count("tags"))
 twice = counted.filter(title="x").annotate(m=F("title"))
-reveal_type(twice)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never, <Protocol with members 'm', 'n'>]
+reveal_type(twice)
 twice.filter(n=1, m="x")  # ok
 
 # a name may hold `__`, which a lookup resolves before the relation it starts with
@@ -4722,11 +4724,66 @@ Post.objects.annotate(tags__n=Count("tags")).order_by("tags__m")
 for post in counted:
     reveal_type(post.title)  # revealed: str
 
-# revealed: QuerySet[Post, dict[str, str]] & DjangoQueryNames[Literal["n"], Never]
+# revealed: QuerySet[Post, dict[str, str]] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
 reveal_type(counted.values("title"))
 
 (counted | Post.objects.all()).order_by("n")  # ok
 counted.bulk_create([Post(title="x")])  # ok
+```
+
+A row has an attribute for each name `annotate()` added, which django sets on it as it reads the
+row, whether a method gives the row or the queryset is iterated or indexed:
+
+`row_attributes.py`:
+
+```py
+from django.db.models import Count
+from main import Post
+
+counted = Post.objects.annotate(n=Count("tags"))
+reveal_type(counted.get())  # revealed: Post & <Protocol with members 'n'>
+reveal_type(counted.get().title)  # revealed: str
+
+counted.get().n  # ok
+counted.filter(title="x").order_by("n").latest("n").n  # ok
+counted[0].n  # ok
+[post.n for post in counted]  # ok
+Post.objects.annotate(Count("tags")).get().tags__count  # ok
+Post.posts.counted().get().n  # ok
+
+async def rows() -> None:
+    async for post in counted:
+        post.n  # ok
+    (await counted.aget()).n  # ok
+```
+
+A name `alias()` adds isn't selected, so a row has no attribute for it, nor for a name `annotate()`
+added that `alias()` adds again. Nor does a `FilteredRelation` give a row an attribute, and a row
+`create()` or `get_or_create()` makes is made rather than read, so it has its model's attributes
+alone:
+
+`row_attributes_absent.py`:
+
+```py
+from django.db.models import Count, FilteredRelation, Q
+from main import Post
+
+counted = Post.objects.annotate(n=Count("tags"))
+
+# error: [missing-attribute] "Object of type `Post` has no attribute `n`"
+Post.objects.get().n
+# error: [missing-attribute] "Object of type `Post` has no attribute `n`"
+Post.objects.alias(n=Count("tags")).get().n
+# error: [missing-attribute] "Object of type `Post` has no attribute `n`"
+counted.alias(n=Count("tags")).get().n
+# error: [missing-attribute] "Object of type `Post` has no attribute `fa`"
+Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a"))).get().fa
+# error: [missing-attribute] "Object of type `Post` has no attribute `n`"
+counted.create(title="x").n
+# error: [missing-attribute] "Object of type `Post` has no attribute `n`"
+counted.get_or_create(title="x")[0].n
+# error: [missing-attribute] "has no attribute `m`"
+counted.get().m
 ```
 
 `alias()` and the keywords of `values()` add names as `annotate()` does, and `annotate()` adds them
@@ -4758,7 +4815,7 @@ from django.db.models import Count, FilteredRelation, Q
 from main import Post
 
 by_a = Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a")))
-reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"]]
+reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"], object]
 
 by_a.filter(fa__name="x")  # ok
 by_a.order_by("fa__name")  # ok
@@ -4781,7 +4838,8 @@ from django.db.models import Count, F, Sum
 from main import Post
 
 named_by_expression = Post.objects.annotate(Count("tags"))
-reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["tags__count"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["tags__count"], Never, <Protocol with members 'tags__count'>]
+reveal_type(named_by_expression)
 named_by_expression.order_by("tags__count")  # ok
 Post.objects.annotate(Sum(F("pages"))).order_by("pages__sum")  # ok
 Post.objects.alias(Count("author")).filter(author__count=1)  # ok
@@ -4925,7 +4983,7 @@ class Reparsed(Count):
 
 Post.objects.annotate(Loud("tags")).order_by("tags__loud")  # ok
 Post.objects.annotate(Renamed("tags")).order_by("renamed")  # ok
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never, object]
 reveal_type(Post.objects.annotate(Reparsed("tags")))
 
 # error: [invalid-field-lookup] "Model `Tag` has no field `count`"
@@ -4933,7 +4991,8 @@ Post.objects.annotate(Loud("tags")).order_by("tags__count")
 
 def f(names: dict[str, Any]):
     named_by_mapping = Post.objects.annotate(**names)
-    reveal_type(named_by_mapping)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str]
+    # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str, object]
+    reveal_type(named_by_mapping)
     named_by_mapping.filter(n=1)  # ok
     named_by_mapping.select_related("n")  # ok
 
@@ -4951,7 +5010,8 @@ from django.db.models import Count
 from main import Author, Post
 
 counted = Post.posts.annotate(n=Count("tags")).titled()
-reveal_type(counted)  # revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never]
+# revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+reveal_type(counted)
 counted.order_by("n")  # ok
 
 Post.posts.counted().order_by("n")  # ok
@@ -4977,12 +5037,12 @@ reveal_type(Post.objects.extra(where=["pages > 1"]))  # revealed: QuerySet[Post,
 reveal_type(Post.posts.extra(where=["pages > 1"]))  # revealed: PostQuerySet
 reveal_type(Post.objects.values("title").extra(where=["pages > 1"]))  # revealed: QuerySet[Post, dict[str, str]]
 counted = Post.objects.annotate(n=Count("tags"))
-# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
 reveal_type(counted.extra(where=["pages > 1"]))
 counted.extra(where=["pages > 1"]).order_by("n")  # ok
 
 selected = Post.objects.extra(select={"long": "pages > 100"})
-reveal_type(selected)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never]
+reveal_type(selected)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, Never, object]
 selected.order_by("long")  # ok
 Post.objects.extra({"long": "pages > 100"}).order_by("long")  # ok
 

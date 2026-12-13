@@ -1,5 +1,6 @@
 use crate::Db;
 use crate::ProgramEnvironment;
+use crate::types::dedicated::django;
 use crate::types::{
     AwaitError, Bindings, CallArguments, CallDunderError, KnownClass, KnownInstanceType,
     LintDiagnosticGuard, LintDiagnosticGuardBuilder, LiteralValueTypeKind, Type, TypeContext,
@@ -550,7 +551,9 @@ impl<'db> Type<'db> {
             };
         }
 
-        if let Some(special_case) = non_async_special_case(db, env, self) {
+        if !django::rows_have_added_attributes(db, env, self)
+            && let Some(special_case) = non_async_special_case(db, env, self)
+        {
             return Ok(special_case);
         }
 

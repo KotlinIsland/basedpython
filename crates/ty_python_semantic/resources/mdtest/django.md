@@ -5265,7 +5265,8 @@ from django.db.models import Count
 from main import Post
 
 counted = Post.objects.annotate(n=Count("id"))
-reveal_type(counted)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+reveal_type(counted)
 
 counted.order_by("n", "-n", "title")  # ok
 counted.filter(n__gt=1)  # ok
@@ -5291,7 +5292,8 @@ from main import Post
 
 counted = Post.objects.annotate(n=Count("id"))
 twice = counted.filter(title="x").annotate(m=Count("id"))
-reveal_type(twice)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["n", "m"], Never, <Protocol with members 'm', 'n'>]
+reveal_type(twice)
 twice.filter(n=1, m=2)  # ok
 
 for post in counted:
@@ -5326,7 +5328,7 @@ from django.db.models import Count, FilteredRelation, Q
 from main import Post
 
 by_a = Post.objects.annotate(fa=FilteredRelation("author", condition=Q(author__name="a")))
-reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"]]
+reveal_type(by_a)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Never, Literal["fa"], object]
 
 by_a.filter(fa__name="x")  # ok
 by_a.order_by("fa__name")  # ok
@@ -5350,12 +5352,14 @@ from django.db.models import Count
 from main import Post
 
 named_by_expression = Post.objects.annotate(Count("id"))
-reveal_type(named_by_expression)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["id__count"], Never]
+# revealed: QuerySet[Post, Post] & DjangoQueryNames[Literal["id__count"], Never, <Protocol with members 'id__count'>]
+reveal_type(named_by_expression)
 named_by_expression.order_by("id__count")  # ok
 
 def f(names: dict[str, Count]):
     named_by_mapping = Post.objects.annotate(**names)
-    reveal_type(named_by_mapping)  # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str]
+    # revealed: QuerySet[Post, Post] & DjangoQueryNames[str, str, object]
+    reveal_type(named_by_mapping)
     named_by_mapping.filter(n=1)  # ok
     named_by_mapping.select_related("n")  # ok
 
@@ -5375,7 +5379,8 @@ from django.db.models import Count
 from main import Post, PostQuerySet
 
 counted = PostQuerySet().annotate(n=Count("id")).titled()
-reveal_type(counted)  # revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never]
+# revealed: PostQuerySet & DjangoQueryNames[Literal["n"], Never, <Protocol with members 'n'>]
+reveal_type(counted)
 counted.order_by("n")  # ok
 
 PostQuerySet().counted().order_by("n")  # ok

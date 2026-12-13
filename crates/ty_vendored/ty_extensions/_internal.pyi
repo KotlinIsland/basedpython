@@ -284,10 +284,11 @@ class _by_static_property[T]:
 
 _AnnotationNames_co = TypeVar("_AnnotationNames_co", bound=str, covariant=True)
 _RelationNames_co = TypeVar("_RelationNames_co", bound=str, covariant=True)
+_Rows_co = TypeVar("_Rows_co", covariant=True)
 
-# Declared with legacy type variables to state the variance: no member reads either parameter, so
-# inferred variance would make both bivariant.
-class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co]):  # ruff: ignore[non-pep695-generic-class]
+# Declared with legacy type variables to state the variance: no member reads any parameter, so
+# inferred variance would make each bivariant.
+class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co, _Rows_co]):  # ruff: ignore[non-pep695-generic-class]
     """The names the chain of a django queryset added beside its model's fields.
 
     A queryset that `annotate()`, `alias()` or `values()` gave a name is the intersection of its
@@ -295,6 +296,10 @@ class DjangoQueryNames(Generic[_AnnotationNames_co, _RelationNames_co]):  # ruff
     added, and the second the names of its `FilteredRelation`s: `Never` where it added none, the
     names where each call wrote them out, and `str` where a call added one that isn't written
     there, as `annotate(Count("tags"))` and `annotate(**names)` do.
+
+    The third is what a row of the model has beside its fields: a protocol of the attributes
+    django sets on it, one for each name `annotate()` selects, and `object` where it has none.
+    A row the queryset gives is the intersection of the model with it.
     """
 
 class DjangoSlicedQuery:

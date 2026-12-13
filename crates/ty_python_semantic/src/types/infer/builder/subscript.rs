@@ -549,6 +549,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         self.check_django_negative_index(subscript, value_ty);
         let ty = self.django_sliced_queryset(subscript, value_ty, ty);
+        let ty = self
+            .try_expression_type(&subscript.slice)
+            .and_then(|index| {
+                django::subscripted_row(self.db(), self.program_environment(), value_ty, index)
+            })
+            .unwrap_or(ty);
 
         // `m[1]` goes through `Match.__getitem__`, whose stub can only say
         // `AnyStr | None`; the pattern says which of the two it is

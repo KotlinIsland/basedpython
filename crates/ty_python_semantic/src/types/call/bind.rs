@@ -2665,6 +2665,19 @@ impl<'db> BindingsElement<'db> {
                         overload.set_return_type(refined);
                     }
 
+                    // django's rows have the attributes the queryset's chain added
+                    Type::BoundMethod(bound_method)
+                        if let Some(refined) = django::rows_with_added_attributes(
+                            db,
+                            env,
+                            bound_method,
+                            overload_index,
+                            overload.return_ty,
+                        ) =>
+                    {
+                        overload.set_return_type(refined);
+                    }
+
                     // drf's view / serializer methods: substitute the model or
                     // serializer the receiver's own class body names for the
                     // `Unknown` an unparameterized drf base left behind

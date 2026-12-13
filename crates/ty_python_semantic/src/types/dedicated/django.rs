@@ -67,14 +67,15 @@ use crate::types::infer::{
 use crate::types::list_members::all_end_of_scope_members;
 use crate::types::member::class_member;
 use crate::types::name_fallback::claimed_by_name_resolution;
+use crate::types::protocol_class::{InlineProtocolMember, InlineProtocolMemberForm};
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::visitor::any_over_type;
 use crate::types::{
     BindingContext, BoundMethodType, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType,
     GenericAlias, GenericContext, IntersectionBuilder, IntersectionType, KnownClass,
     KnownInstanceType, PropertyInstanceType, SelfTypeVarOrigin, StaticClassLiteral, SubclassOfType,
-    Type, TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, UnionType, binding_type,
-    definition_expression_type,
+    Type, TypeContext, TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance, UnionType,
+    binding_type, definition_expression_type,
 };
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
@@ -9081,12 +9082,17 @@ fn declared_managers<'db>(
 //
 // `annotate()`, `alias()` and `values()` give a queryset names beside its model's fields, and
 // the methods called on it afterwards resolve them as they do a field's. a queryset the chain
-// gave names is the intersection of its own type with `DjangoQueryNames[A, R]`, a class of
-// `ty_extensions._internal` that is covariant in both arguments: `A` holds the names of the
+// gave names is the intersection of its own type with `DjangoQueryNames[A, R, P]`, a class of
+// `ty_extensions._internal` that is covariant in each argument: `A` holds the names of the
 // expressions added and `R` those of the `FilteredRelation`s, a relation alias a path continues
 // through. each is `Never` for none, the literal names where every call wrote them out, and
 // `str` where a call added one it doesn't write (`annotate(Count("tags"))`, whose name comes
 // from the expression, and `annotate(**names)`). a queryset typed without the class has none
+//
+// `P` is what a row of the model has beside its fields: django's `ModelIterable` sets an
+// attribute on each row for every name in the query's `annotation_select`, which `annotate()`
+// adds to and `alias()` takes from. it is a protocol of those attributes, `object` for none, and
+// a row the queryset gives is the intersection of its model with it
 // ---------------------------------------------------------------------------
 
 const QUERY_NAMES_MODULE: &str = "ty_extensions._internal";
@@ -9098,6 +9104,7 @@ const QUERY_UTILS_MODULE: &str = "django.db.models.query_utils";
 pub(in crate::types) struct AddedNames<'db> {
     annotations: Type<'db>,
     relations: Type<'db>,
+    rows: Type<'db>,
 }
 
 /// which of the names a chain added a queryset method resolves
@@ -9115,6 +9122,7 @@ impl<'db> AddedNames<'db> {
     const NONE: Self = Self {
         annotations: Type::Never,
         relations: Type::Never,
+        rows: Type::object(),
     };
 
     /// whether `name` is one of the names `read`, `None` where those aren't all known and it
@@ -9140,8 +9148,44 @@ impl<'db> AddedNames<'db> {
         Self {
             annotations: UnionType::from_two_elements(db, env, self.annotations, other.annotations),
             relations: UnionType::from_two_elements(db, env, self.relations, other.relations),
+            rows: IntersectionType::from_two_elements(db, env, self.rows, other.rows),
         }
     }
+}
+
+/// the attributes the protocol `rows` of a [`AddedNames`] gives a row, by name
+fn row_attributes<'db>(db: &'db dyn Db, rows: Type<'db>) -> Vec<(Name, Type<'db>)> {
+    let Type::ProtocolInstance(protocol) = rows else {
+        return Vec::new();
+    };
+    protocol
+        .interface(db)
+        .members(db)
+        .filter_map(|member| match member.inline_form()? {
+            InlineProtocolMemberForm::Attribute(ty) => Some((Name::new(member.name()), ty)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// the protocol of the attributes `attributes` a row has beside its model's fields, `object`
+/// for none
+fn row_attributes_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    attributes: Vec<(Name, Type<'db>)>,
+) -> Type<'db> {
+    if attributes.is_empty() {
+        return Type::object();
+    }
+    Type::inline_protocol(
+        db,
+        env,
+        attributes
+            .into_iter()
+            .map(|(name, ty)| (name, InlineProtocolMember::Attribute(ty))),
+        Box::default(),
+    )
 }
 
 /// whether the set of names `set` holds `name`, `None` where it may hold a name it doesn't
@@ -9169,7 +9213,7 @@ fn name_set_has<'db>(db: &'db dyn Db, set: Type<'db>, name: &str) -> Option<bool
     }
 }
 
-/// the names a `DjangoQueryNames[A, R]` instance holds, `None` for any other type
+/// the names a `DjangoQueryNames[A, R, P]` instance holds, `None` for any other type
 fn query_names<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9182,16 +9226,17 @@ fn query_names<'db>(
     if !is_class_named(db, class, QUERY_NAMES_MODULE, QUERY_NAMES_CLASS) {
         return None;
     }
-    let [annotations, relations] = alias.specialization(db).types(db) else {
+    let [annotations, relations, rows] = alias.specialization(db).types(db) else {
         return None;
     };
     Some(AddedNames {
         annotations: *annotations,
         relations: *relations,
+        rows: *rows,
     })
 }
 
-/// the `DjangoQueryNames[A, R]` instance that holds `names`
+/// the `DjangoQueryNames[A, R, P]` instance that holds `names`
 fn query_names_instance<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -9208,11 +9253,14 @@ fn query_names_instance<'db>(
     .as_class_literal()?
     .as_static()?;
     let generic_context = class.generic_context(db)?;
-    if generic_context.len(db) != 2 {
+    if generic_context.len(db) != 3 {
         return None;
     }
     let class_type = class.apply_specialization(db, |generic_context| {
-        generic_context.specialize(db, Cow::Owned(vec![names.annotations, names.relations]))
+        generic_context.specialize(
+            db,
+            Cow::Owned(vec![names.annotations, names.relations, names.rows]),
+        )
     });
     Some(Type::instance(db, env, class_type))
 }
@@ -9405,6 +9453,102 @@ pub(in crate::types) fn added_names<'db>(
     receiver: Type<'db>,
 ) -> AddedNames<'db> {
     split_added_names(db, env, receiver).1
+}
+
+/// what a call of django's queryset method on `bound_method`'s receiver returns where the rows it
+/// gives have the attributes its chain added (see [`AddedNames`]): `return_ty`, the type the
+/// matched overload `overload` returns, with its rows intersected with them. `None` where the
+/// rows have none, or where the overload's return isn't the declared one specialized by the
+/// receiver's `QuerySet[_Model, _Row]` alone, as `filter() -> Self` isn't
+///
+/// what `get()`, `first()`, iteration and the like give is the stubs' `_Row`, and what
+/// `create()`, `get_or_create()` and `in_bulk()` give is `_Model`, a row django makes or reads
+/// otherwise, so only `_Row` is given the attributes
+pub(in crate::types) fn rows_with_added_attributes<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+    overload: usize,
+    return_ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let receiver = bound_method.self_instance(db);
+    let (own, names) = split_added_names(db, env, receiver);
+    if names.rows.is_object()
+        || !rows_are_models(db, env, receiver)
+        || !runs_django_queryset_method(db, env, bound_method)
+    {
+        return None;
+    }
+    let ClassType::Generic(alias) = nominal_class(db, env, own)?
+        .iter_mro(db)
+        .filter_map(ClassBase::into_class)
+        .find(|base| base.is_known(db, KnownClass::DjangoQuerySet))?
+    else {
+        return None;
+    };
+    let [model, row] = alias.specialization(db).types(db) else {
+        return None;
+    };
+    let generic_context = alias.origin(db).generic_context(db)?;
+    let declared = bound_method
+        .function(db)?
+        .without_updated_signatures(db)
+        .signature(db)
+        .overloads
+        .get(overload)?
+        .return_ty;
+    let returns = |row: Type<'db>| {
+        declared.apply_specialization(
+            db,
+            generic_context.specialize(db, Cow::Owned(vec![*model, row])),
+        )
+    };
+    if returns(*row) != return_ty {
+        return None;
+    }
+    let refined = returns(IntersectionType::from_two_elements(
+        db, env, *row, names.rows,
+    ));
+    (refined != return_ty).then_some(refined)
+}
+
+/// whether the rows of the queryset type `queryset` have attributes its chain added. ty iterates
+/// and subscripts an intersection one element at a time, and the element that gives the rows
+/// knows nothing of them, so such a queryset is iterated and subscripted through its own
+/// `__iter__` and `__getitem__`, bound to the whole of it
+pub(in crate::types) fn rows_have_added_attributes<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    queryset: Type<'db>,
+) -> bool {
+    !split_added_names(db, env, queryset).1.rows.is_object()
+}
+
+/// what `queryset[index]` gives where the rows of the queryset have attributes its chain added
+/// and `index` is an `int`: what its `__getitem__` gives, bound to the whole queryset (see
+/// [`rows_have_added_attributes`])
+pub(in crate::types) fn subscripted_row<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    queryset: Type<'db>,
+    index: Type<'db>,
+) -> Option<Type<'db>> {
+    if !rows_have_added_attributes(db, env, queryset)
+        || index.is_dynamic()
+        || !index.is_assignable_to(db, env, KnownClass::Int.to_instance(db, env))
+    {
+        return None;
+    }
+    queryset
+        .try_call_dunder(
+            db,
+            env,
+            "__getitem__",
+            CallArguments::positional([index]),
+            TypeContext::default(),
+        )
+        .ok()
+        .map(|bindings| bindings.return_type(db, env))
 }
 
 /// which of the names a chain added django's queryset method `method` resolves
@@ -10035,6 +10179,9 @@ pub(in crate::types) struct AddedNamesArgument<'a, 'db> {
 /// expression has where its argument gives it, and otherwise one that isn't known, as do the
 /// names of a `**` argument, which come from a mapping. `dates()` and `datetimes()` annotate with
 /// names of django's own
+///
+/// each name `annotate()` adds but a `FilteredRelation`'s is an attribute of the rows, and a name
+/// `alias()` adds is none, even one an earlier `annotate()` added
 pub(in crate::types) fn with_added_names<'a, 'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -10073,14 +10220,22 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
             }
         }
         _ => {
+            let mut rows = row_attributes(db, names.rows);
+            // the attribute a row has for the name `name` a call adds: `None` for none
+            let mut set_row_attribute = |name: &str, attribute: Option<Type<'db>>| {
+                rows.retain(|(existing, _)| existing != name);
+                if method == "annotate" {
+                    rows.extend(attribute.map(|ty| (Name::new(name), ty)));
+                }
+            };
             for argument in arguments {
                 let ty = argument.ty;
                 match argument.kind {
                     Argument::Synthetic => {}
                     // `flat` and `named`, its only keywords
                     Argument::Keyword(_) | Argument::Keywords if method == "values_list" => {}
-                    Argument::Keyword(name) => {
-                        let name = Type::string_literal(db, name);
+                    Argument::Keyword(keyword) => {
+                        let name = Type::string_literal(db, keyword);
                         let relation = ty.and_then(|ty| is_filtered_relation(db, env, ty));
                         if relation != Some(true) {
                             add(&mut names.annotations, name);
@@ -10088,6 +10243,7 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                         if relation != Some(false) {
                             add(&mut names.relations, name);
                         }
+                        set_row_attribute(keyword, (relation != Some(true)).then(Type::unknown));
                     }
                     Argument::Keywords => {
                         names.annotations = any_name;
@@ -10110,9 +10266,13 @@ pub(in crate::types) fn with_added_names<'a, 'db>(
                             && let Some(name) = &argument.name =>
                     {
                         add(&mut names.annotations, Type::string_literal(db, name));
+                        set_row_attribute(name, Some(Type::unknown()));
                     }
                     Argument::Positional | Argument::Variadic => names.annotations = any_name,
                 }
+            }
+            if matches!(method, "annotate" | "alias") {
+                names.rows = row_attributes_type(db, env, rows);
             }
         }
     }
