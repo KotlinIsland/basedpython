@@ -579,9 +579,11 @@ starts imports every module under the dotted name it was compiled as
 **`by compile` writes everything `by build` writes, and the extensions as well.**
 a compiled module is not a program on its own: it reads its templates and
 fixtures relative to itself, and imports the modules beside it. so the tree holds
-the whole project as importable python — every `.by` transpiled, every
-hand-written `.py`, `py.typed`, the data files, the sourcemap — with a native
-extension beside each module that was compiled. python's finder prefers an
+the whole project as importable python — every `.by` transpiled, every `.byi` as
+the `.pyi` it lowers to, every hand-written `.py` and `.pyi`, `py.typed`, the data
+files, the sourcemap — with a native extension beside each module that was
+compiled. a stub is never compiled itself: `m.byi` beside `m.by` is the stub of
+the module `m` compiled from `m.by`, as `m.pyi` beside `m.py` is. python's finder prefers an
 extension to source, so those modules load natively and the rest are interpreted,
 which is what makes naming files a speed decision rather than a correctness one:
 

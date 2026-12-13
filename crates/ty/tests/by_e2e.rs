@@ -2575,6 +2575,155 @@ fn compile_refuses_two_sources_that_would_write_the_same_artifact() {
     assert!(!out.join("m.c").exists(), "{stderr}");
 }
 
+/// a `.byi` is the stub of the `.by` beside it, as a `.pyi` is of a `.py`: the `.by` is compiled
+/// and the stub is written as the `.pyi` beside its extension. a stub with no implementation is
+/// written the same way and compiled to nothing, as a lone `.pyi` is carried over
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn compile_writes_a_stub_beside_the_module_it_describes() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = Scratch::new("by_cli_compile_stub_pair");
+    write_project(
+        &dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            ("module.by", "def tag() -> int:\n    return 1\n"),
+            ("module.byi", "def tag() -> int: ...\n"),
+            ("alone.byi", "def other() -> int: ...\n"),
+        ],
+    );
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env(EnvVars::PYTHON, &python)
+        .arg("compile")
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    let stderr = output_text(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert!(output.status.success(), "by compile failed:\n{stderr}");
+    assert!(stderr.contains("compiled 1 module(s)"), "{stderr}");
+
+    let imported = Command::new(&python)
+        .args([
+            "-c",
+            "import importlib.machinery, importlib.util, os, module
+assert module.__file__.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)), module.__file__
+stub = os.path.join(os.path.dirname(module.__file__), 'module.pyi')
+print(module.tag(), open(stub).read().strip(), importlib.util.find_spec('alone'))",
+        ])
+        .current_dir(dir.join("build"))
+        .output()
+        .expect("failed to spawn python");
+    assert_eq!(
+        output_text(&imported.stdout).trim(),
+        "1 def tag() -> int: ...\n__all__ = [\"tag\"] None",
+        "stderr:\n{}",
+        output_text(&imported.stderr)
+    );
+    assert!(dir.join("build/alone.pyi").is_file());
+}
+
+/// naming a stub names no module to compile, and the tree is written either way, its stub among
+/// it: a stub the parser cannot read stops the command before anything is written, as a `.by`
+/// does, and one it can read is written as its `.pyi` with nothing compiled
+#[test]
+fn compile_checks_and_writes_a_stub_it_compiles_nothing_of() {
+    let dir = Scratch::new("by_cli_compile_named_stub");
+    write_project(
+        &dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            ("module.by", "def tag() -> int:\n    return 1\n"),
+            ("module.byi", "def tag( -> int: ...\n"),
+        ],
+    );
+    let compile = |named: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["compile", "--emit-c-only"])
+            .args(named)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    for named in [&[][..], &["module.byi"]] {
+        let result = compile(named);
+        if refused_for_python_version(&result) {
+            return;
+        }
+        let stderr = output_text(&result.stderr);
+        assert!(!result.status.success(), "{named:?}: {stderr}");
+        assert!(stderr.contains("--> module.byi:1:"), "{named:?}: {stderr}");
+        assert!(!dir.join("build").exists(), "{named:?}: {stderr}");
+    }
+
+    fs::write(dir.join("module.byi"), "def tag() -> int: ...\n").unwrap();
+    let result = compile(&["module.byi"]);
+    let stderr = output_text(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(stderr.contains("compiled 0 module(s)"), "{stderr}");
+    assert!(dir.join("build/module.pyi").is_file(), "{stderr}");
+    assert!(!dir.join("build/module.c").exists(), "{stderr}");
+}
+
+/// a stub claims no module of its own, so the clash between the two implementations of `m` is
+/// still refused, and named for them rather than for the stub beside them
+#[test]
+fn compile_refuses_two_implementations_of_a_module_with_a_stub() {
+    let dir = Scratch::new("by_cli_compile_stub_clash");
+    write_project(
+        &dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            ("m.by", "def tag() -> int:\n    return 1\n"),
+            ("m.byi", "def tag() -> int: ...\n"),
+            ("m.py", "def tag() -> int:\n    return 2\n"),
+        ],
+    );
+
+    let result = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["compile", "--emit-c-only"])
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    if refused_for_python_version(&result) {
+        return;
+    }
+    assert!(!result.status.success(), "the clash is refused");
+    let stderr = output_text(&result.stderr);
+    let clash = stderr
+        .lines()
+        .find(|line| line.contains("would both be compiled as the module `m`"));
+    assert!(
+        clash.is_some_and(|clash| clash.contains("m.by` and `")
+            && clash.contains("m.py` would both")
+            && !clash.contains("m.byi`")),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn compile_declines_a_package_body_whose_package_has_no_importable_name() {
     // an `__init__.py` is the body of the package its directory names, and `a-one`

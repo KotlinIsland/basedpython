@@ -384,7 +384,9 @@ pub const BY_SOURCES: &[&str] = &["by", "byi"];
 
 /// what `compile` claims. it lowers the `.by` *and* the `.py` ast — one
 /// lowering, told apart by [`by_irbuild::Language`] — and emits into an
-/// output directory rather than beside the source, so a `.py` is an input
+/// output directory rather than beside the source, so a `.py` is an input. a
+/// `.byi` is claimed for the tree, which writes it as a `.pyi`, and is never
+/// compiled itself
 ///
 /// [`by_irbuild::Language`]: https://docs.rs/by_irbuild
 pub const COMPILABLE_SOURCES: &[&str] = &["by", "byi", "py"];

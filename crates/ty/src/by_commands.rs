@@ -1277,6 +1277,17 @@ fn compiled_module_name(
     })
 }
 
+/// the sources of `handles` `by compile` builds an extension of: every one but a stub
+///
+/// a stub is no module python imports, so it never is one. the tree still writes a `.byi`, as the
+/// `.pyi` beside the module it describes, and checks it as it checks any other source
+fn compile_targets<'a>(
+    db: &'a ProjectDatabase,
+    handles: &'a [(PathBuf, ruff_db::files::File)],
+) -> impl Iterator<Item = &'a (PathBuf, ruff_db::files::File)> {
+    handles.iter().filter(|(_, file)| !file.is_stub(db))
+}
+
 /// The python version a brand new project should target.
 ///
 /// The environment it will be developed in is the right answer when there is
@@ -2040,7 +2051,7 @@ pub(crate) fn cmd_compile(
     let mut planned: Vec<(&(PathBuf, ruff_db::files::File), by_ir::ModuleName)> =
         Vec::with_capacity(handles.len());
     let mut claimed: HashMap<PathBuf, &Path> = HashMap::new();
-    for handle in &handles {
+    for handle in compile_targets(&db, &handles) {
         let (path, file) = handle;
         let Some(name) = compiled_module_name(&db, path, *file)? else {
             eprintln!(
@@ -13061,7 +13072,8 @@ mod tests {
     use super::{
         BY_BOOT_PATH, BY_COLLECT_FILENAME, BY_COVERAGE_PLUGIN_FILENAME, BY_DJANGO_FILENAME,
         BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME, BY_REPL_FILENAME, BY_RUNNER_FILENAME,
-        BY_TEAMCITY_FILENAME, dotted_module_name, in_place_module_name, reverse_dir,
+        BY_TEAMCITY_FILENAME, COMPILABLE_SOURCES, DiscoveredProject, build_project_db,
+        compile_targets, dotted_module_name, in_place_module_name, reverse_dir,
         reverse_dir_converting,
     };
     // the staging half of what these used to exercise lives in `by_stage` now,
@@ -13145,6 +13157,38 @@ mod tests {
             None,
             "a module no directory of the search path holds has no name"
         );
+    }
+
+    /// `by compile` claims a `.byi` with the sources of the tree it writes, and compiles none:
+    /// neither the stub beside the `.by` it describes nor one with no implementation
+    #[test]
+    fn compile_targets_leave_out_every_stub() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        for (name, source) in [
+            ("module.by", "def tag() -> int:\n    return 1\n"),
+            ("module.byi", "def tag() -> int: ...\n"),
+            ("alone.byi", "def tag() -> int: ...\n"),
+            ("script.py", "x = 1\n"),
+        ] {
+            std::fs::write(dir.path().join(name), source)?;
+        }
+        let project = DiscoveredProject::discover(dir.path())?;
+        let (db, claimed, _, _) = build_project_db(&project, COMPILABLE_SOURCES, None)?;
+        let named = |sources: Vec<&(PathBuf, ruff_db::files::File)>| -> Vec<String> {
+            sources
+                .iter()
+                .filter_map(|(path, _)| Some(path.file_name()?.to_str()?.to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            named(claimed.iter().collect()),
+            ["alone.byi", "module.by", "module.byi", "script.py"]
+        );
+        assert_eq!(
+            named(compile_targets(&db, &claimed).collect()),
+            ["module.by", "script.py"]
+        );
+        Ok(())
     }
 
     /// a source that declares its own encoding converts like any other, and the
