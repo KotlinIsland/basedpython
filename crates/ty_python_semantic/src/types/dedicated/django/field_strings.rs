@@ -33,11 +33,11 @@ use super::{
 };
 use super::{
     KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
-    added_names, added_names_read, django_queryset_method, fields_checked_entries,
-    fieldsets_checked_entries, fieldsets_form_entries, is_method_own_keyword,
-    list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
-    queryset_or_manager_lookup_models, resolve_prefetch_related, resolve_select_related,
-    resolve_update_kwarg, resolves_added_name,
+    added_names, added_names_read, aggregate_string_sources, django_queryset_method,
+    fields_checked_entries, fieldsets_checked_entries, fieldsets_form_entries,
+    is_method_own_keyword, list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup,
+    queryset_call_keywords, queryset_or_manager_lookup_models, resolve_prefetch_related,
+    resolve_select_related, resolve_update_kwarg, resolves_added_name,
 };
 use crate::Db;
 use crate::place::Place;
@@ -2127,8 +2127,9 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
     .collect()
 }
 
-/// the names of the `F()` expressions among the arguments of a queryset method call, a call of
-/// another queryset method among them left to that call
+/// the names of the `F()` expressions among the arguments of a queryset method call, and the
+/// sources of its aggregates given as strings, a call of another queryset method among them left
+/// to that call
 struct Expressions<'a, 'b, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
@@ -2158,6 +2159,17 @@ impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
                         if django_queryset_method(self.db, self.env, method).is_some() =>
                     {
                         return;
+                    }
+                    // an aggregate's source given as a string is an `F()` of it
+                    Some(Type::ClassLiteral(ClassLiteral::Static(class))) => {
+                        self.found
+                            .extend(aggregate_string_sources(self.db, class, call));
+                    }
+                    Some(Type::GenericAlias(alias))
+                        if let Some(class) = alias.origin(self.db).as_static() =>
+                    {
+                        self.found
+                            .extend(aggregate_string_sources(self.db, class, call));
                     }
                     _ => {}
                 }

@@ -4647,6 +4647,56 @@ class Doc(models.Model):
     }
 
     #[test]
+    fn goto_definition_django_string_source_of_an_aggregate() {
+        // `Func` makes an `F()` of an aggregate's source given as a string
+        let test = django_lookup_builder(
+            r#"
+from django.db.models.aggregates import Max
+
+from blog.models import Book
+
+def q():
+    return Book.objects.aggregate(Max("ti<CURSOR>tle"))
+"#,
+        )
+        .site_packages(
+            "django/db/models/manager.pyi",
+            "from typing import Any, Generic, TypeVar\n\
+             \n\
+             _M = TypeVar(\"_M\")\n\
+             \n\
+             class Manager(Generic[_M]):\n\
+             \x20   def aggregate(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...",
+        )
+        .site_packages(
+            "django/db/models/aggregates.py",
+            "class Aggregate:\n\
+             \x20   name = None\n\
+             \x20   def __init__(self, *expressions, **extra): ...\n\
+             \x20   def get_source_expressions(self): ...\n\
+             \x20   @property\n\
+             \x20   def default_alias(self): ...\n\
+             \n\
+             class Max(Aggregate):\n\
+             \x20   name = \"Max\"",
+        )
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @r#"
+        info[goto-definition]: Go to definition
+         --> src/blog/queries.by:7:40
+          |
+        7 |     return Book.objects.aggregate(Max("title"))
+          |                                        ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/blog/models.py:8:5
+          |
+        8 |     title = models.CharField(max_length=200)
+          |     -----
+        "#);
+    }
+
+    #[test]
     fn django_field_string_answers_at_every_position_of_its_literal() {
         // a string's prefix and quotes are no part of its value, and answer nothing
         let test = django_lookup_test(

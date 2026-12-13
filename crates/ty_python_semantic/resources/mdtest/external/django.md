@@ -4240,6 +4240,34 @@ def annotate(added: dict[str, F]):
     return Book.objects.annotate(**added, echo=F("shout"))  # ok
 ```
 
+an aggregate given its source as a string reads it as an `F()`, which `Func` makes of it, in
+`aggregate()` as in `annotate()`. `Count("*")` counts every row, and names no field:
+
+`aggregate_sources.py`:
+
+```py
+from django.db.models import Count, Max, Sum
+
+from mdtest_snippet import Author, Book
+
+Author.objects.aggregate(Max("name"), total=Count("book"))  # ok
+Author.objects.aggregate(rows=Count("*"), ids=Sum("book__author__id"))  # ok
+Book.objects.annotate(n=Count("id")).aggregate(Max("n"))  # ok
+Book.objects.annotate(longest=Max("author__name"))  # ok
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+Author.objects.aggregate(Max("nme"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `pagez` (in lookup `book__pagez`)"
+Author.objects.aggregate(total=Sum("book__pagez"))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+Author.objects.aggregate(n=Count(expression="nme"))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.annotate(longest=Max("author__nme"))
+```
+
 ## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
 
 `bulk_update()` reads each of its field names with `Options.get_field` and raises for one that isn't

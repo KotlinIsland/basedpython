@@ -9919,6 +9919,41 @@ fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
     })
 }
 
+/// the source expressions `call`, a call of `class`, gives its aggregate as strings, which
+/// `Func._parse_expressions` makes an `F()` of: each positional argument where its constructor
+/// is `Aggregate.__init__`, and the one `expression` where it hands on that alone (see
+/// [`AggregateSources`]), but the `"*"` `Count()` counts as `Star()`. none where `class` doesn't
+/// inherit django's `Aggregate`, or makes the aggregate in a way [`aggregate_alias`] doesn't read
+pub(in crate::types) fn aggregate_string_sources<'a>(
+    db: &dyn Db,
+    class: StaticClassLiteral<'_>,
+    call: &'a ast::ExprCall,
+) -> Vec<&'a ast::ExprStringLiteral> {
+    if !has_base_named(db, class, AGGREGATES_MODULE, "Aggregate") {
+        return Vec::new();
+    }
+    let Some(alias) = aggregate_alias(db, class).as_ref() else {
+        return Vec::new();
+    };
+    let arguments = &call.arguments;
+    let sources: Vec<&ast::Expr> = match alias.sources {
+        AggregateSources::Positional => arguments
+            .args
+            .iter()
+            .filter(|argument| !argument.is_starred_expr())
+            .collect(),
+        AggregateSources::Expression | AggregateSources::Count => arguments
+            .find_argument_value("expression", 0)
+            .into_iter()
+            .collect(),
+    };
+    sources
+        .into_iter()
+        .filter_map(ast::Expr::as_string_literal_expr)
+        .filter(|literal| alias.sources != AggregateSources::Count || literal.value.to_str() != "*")
+        .collect()
+}
+
 /// the name `annotate()` and `alias()` give `argument`, one of their positional arguments: its
 /// `default_alias`, where that is known (see [`positional_aggregate_alias`])
 pub(in crate::types) fn positional_annotation_name<'db>(
