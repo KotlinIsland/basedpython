@@ -1608,6 +1608,92 @@ class PotAdmin(Plain, admin.ModelAdmin):
 admin.site.register(Pot, PotAdmin)
 ```
 
+## A model admin read while the statement making a class runs
+
+the values a class statement evaluates as it runs, such as a metaclass of the project's, are read as
+python sees them then, before any registration django makes as it is set up has run, so no admin is
+read at a model there. once the modules have run, each is read at the models registered for it:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main.apps.MainConfig",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+```
+
+`main/apps.py`:
+
+```py
+from django.apps import AppConfig
+
+class MainConfig(AppConfig):
+    name = "main"
+
+    def ready(self) -> None:
+        from django.contrib import admin
+
+        from main.models import Mug
+        from main.shared import MugAdmin
+
+        admin.site.register(Mug, MugAdmin)
+```
+
+`main/shared.py`:
+
+```py
+from django.contrib import admin
+from django.forms.widgets import MediaDefiningClass
+from django.http import HttpRequest
+
+class Meta(MediaDefiningClass): ...
+class CupAdmin(admin.ModelAdmin, metaclass=Meta): ...  # error: [missing-type-argument]
+
+class MugAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        reveal_type(self.model)  # revealed: type[Mug]
+        return True
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Cup
+from main.shared import CupAdmin
+
+admin.site.register(Cup, CupAdmin)
+```
+
 ## A generic view that doesn't name its model in a `.by` file
 
 the model a `.by` file's view is read at is the type checker's alone: the transpiled class keeps its

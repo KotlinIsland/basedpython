@@ -4558,6 +4558,11 @@ impl<'db> Reading<'_, 'db> {
     /// told, and where none is
     fn registered_models(&self) -> Option<Type<'db>> {
         let (db, env) = (self.db, self.env);
+        // the registrations are read from what the modules django imports mean, which a creation
+        // reading never reaches
+        if env.program(db).creation(db).is_some() {
+            return None;
+        }
         let settings = db.django_settings_file()?;
         let program_file = self.class.program_file(db);
         let file = program_file.file(db);
