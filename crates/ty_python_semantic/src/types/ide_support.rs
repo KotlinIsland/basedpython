@@ -107,8 +107,8 @@ pub use django_structure::{
     module_global_definition,
 };
 pub(crate) use django_structure::{
-    django_module_models, may_be_anything, module_global_classes, module_global_is_unbound,
-    runtime_truthiness,
+    django_module_models, instance_class_definition, may_be_anything, module_global_classes,
+    module_global_is_unbound, runtime_truthiness,
 };
 pub use unreachable_code::{UnreachableKind, UnreachableRange, unreachable_ranges};
 pub use unused_binding_support::{UnusedBinding, unused_bindings};

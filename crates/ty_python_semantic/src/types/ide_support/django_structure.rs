@@ -250,6 +250,22 @@ pub fn class_attribute_function<'db>(
     Some(function.definition(db))
 }
 
+/// the `class` statement of the class what `expr` is an instance of, where the checker knows it
+pub(crate) fn instance_class_definition<'db>(
+    model: &SemanticModel<'db>,
+    expr: &ast::Expr,
+) -> Option<Definition<'db>> {
+    let db = model.db();
+    let env = &ProgramEnvironment::from_file(model.program_file());
+    let class = expr
+        .inferred_type(model)?
+        .as_nominal_instance()?
+        .class(db, env)
+        .class_literal(db)
+        .as_static()?;
+    Some(class.definition(db))
+}
+
 /// what `bool(expr)` gives as python runs the code, where the checker knows: `None` where it
 /// may be either
 ///

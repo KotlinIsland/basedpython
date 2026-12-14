@@ -2353,6 +2353,39 @@ mod tests {
             lines(&unknown, "  admin"),
             ["  admin OrderAdmin @ shop/admin.py:6 []"]
         );
+
+        // a site class of the project's gives `register` a body of its own, which isn't read,
+        // whether it is called or `@admin.register` calls it
+        let own_register = "
+            from django.contrib.admin.sites import AdminSite
+
+            class Site(AdminSite):
+                def register(self, model_or_iterable, admin_class=None, **options): ...
+
+            site = Site()
+            ";
+        let called = installed(&format!(
+            "{admin}{own_register}
+            site.register(Order)
+            "
+        ));
+        assert_eq!(
+            lines(&called, "  admin"),
+            ["  admin OrderAdmin @ shop/admin.py:6 []"]
+        );
+        let decorated = installed(&format!(
+            "{admin}{own_register}
+            @admin.register(Order, site=site)
+            class SiteOrderAdmin(admin.ModelAdmin): ...
+            "
+        ));
+        assert_eq!(
+            lines(&decorated, "  admin"),
+            [
+                "  admin OrderAdmin @ shop/admin.py:6 []",
+                "  admin SiteOrderAdmin @ shop/admin.py:16 []"
+            ]
+        );
     }
 
     #[test]

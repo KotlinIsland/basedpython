@@ -35,8 +35,8 @@ use super::{
 };
 use crate::declaration::{declaration, expression_definitions, single_definition};
 use crate::types::ide_support::{
-    ImportAliasResolution, ResolvedDefinition, may_be_anything, runtime_truthiness,
-    string_literal_value,
+    ImportAliasResolution, ResolvedDefinition, class_attribute_function, instance_class_definition,
+    may_be_anything, runtime_truthiness, string_literal_value,
 };
 use crate::{Db, HasDefinition, SemanticModel};
 
@@ -59,6 +59,8 @@ const SIGNAL_CONNECTS: [&str; 2] = [
 ];
 /// the admin site `admin.site` is, which `@admin.register` registers with unless told another
 const DEFAULT_SITE: &str = "django.contrib.admin.sites.site";
+/// the class of django's admin sites
+const ADMIN_SITE: &str = "django.contrib.admin.sites.AdminSite";
 
 /// the calls that import modules
 const AUTODISCOVER: &str = "django.contrib.admin.autodiscover";
@@ -522,7 +524,15 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
             let site = match call.arguments.find_keyword("site") {
                 None => Site::Default,
                 Some(keyword) if keyword.value.is_none_literal_expr() => Site::Default,
-                Some(keyword) => site_of(self.db, self.model, &keyword.value, 0),
+                Some(keyword) => {
+                    let site = site_of(self.db, self.model, &keyword.value, 0);
+                    // the decorator calls the `register` of the site it is given, which a site
+                    // class of the project's may replace with its own
+                    if site != Site::Default && !self.registers_as_djangos(&keyword.value) {
+                        self.push(Event::MayRegister);
+                    }
+                    site
+                }
             };
             let models = if call.arguments.args.iter().any(Expr::is_starred_expr) {
                 None
@@ -543,6 +553,24 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
                 range: call.range(),
             }));
         }
+    }
+
+    /// whether the `register` of the admin site `site` is django's own
+    fn registers_as_djangos(&self, site: &Expr) -> bool {
+        instance_class_definition(self.model, site)
+            .and_then(|class| class_attribute_function(self.db, class, SITE_REGISTER_METHOD))
+            .and_then(|register| qualified_name(self.db, register))
+            .is_some_and(|register| register == SITE_REGISTER)
+    }
+
+    /// whether `func` is a method of an admin site class of the project's, whose body isn't read
+    fn is_project_site_method(&self, func: &Expr, function: &str) -> bool {
+        let Expr::Attribute(attribute) = func else {
+            return false;
+        };
+        function.split('.').next() != Some("django")
+            && instance_class_definition(self.model, &attribute.value)
+                .is_some_and(|class| is_class_of(self.db, class, ADMIN_SITE))
     }
 
     /// the models a registration's arguments name: each a model class, or a list or tuple of
@@ -632,6 +660,10 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
                 }
             }
             Some(callee) if SIGNAL_CONNECTS.contains(&callee) => self.connect(call),
+            // a method of a site of the project's may register anything
+            Some(callee) if self.is_project_site_method(&call.func, callee) => {
+                self.push(Event::MayRegister);
+            }
             // `admin.site` is a `LazyObject`, whose attributes the checker can't follow without
             // django-stubs: a call of an attribute of it is read as a call of that attribute of
             // the site class the admin app's config names, once that is known. any other call
