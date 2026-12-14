@@ -18,27 +18,48 @@ use crate::{FxIndexMap, MarkupKind};
 ///
 /// Used to ensure handlers of docstrings select a rendering mode.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Docstring(String);
+pub struct Docstring(DocstringSource);
+
+/// what a [`Docstring`] was written as
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DocstringSource {
+    /// the contents of a python docstring, in whichever of its formats
+    Raw(String),
+    /// documentation already written in markdown, as a lint's is, which is shown as it is
+    Markdown(String),
+}
 
 impl Docstring {
     /// Create a new docstring from the raw string literal contents
     pub fn new(raw: String) -> Self {
-        Docstring(raw)
+        Docstring(DocstringSource::Raw(raw))
+    }
+
+    /// documentation written in markdown, rendered as it is written whichever the markup
+    pub fn markdown(markdown: String) -> Self {
+        Docstring(DocstringSource::Markdown(markdown))
     }
 
     /// Render the docstring to the given markup format
     pub fn render(&self, kind: MarkupKind) -> String {
-        match kind {
-            MarkupKind::PlainText => documentation_trim(&self.0),
-            MarkupKind::Markdown => markdown::render(&documentation_trim(&self.0)),
+        match (&self.0, kind) {
+            (DocstringSource::Raw(raw), MarkupKind::PlainText) => documentation_trim(raw),
+            (DocstringSource::Raw(raw), MarkupKind::Markdown) => {
+                markdown::render(&documentation_trim(raw))
+            }
+            (DocstringSource::Markdown(markdown), _) => markdown.clone(),
         }
     }
 
     /// Extract parameter documentation from popular docstring formats.
     /// Returns a map of parameter names to their documentation.
     pub fn parameter_documentation(&self) -> FxIndexMap<String, String> {
-        let normalized_source = documentation_trim(&self.0);
-        document::parameter_documentation(&normalized_source)
+        match &self.0 {
+            DocstringSource::Raw(raw) => {
+                document::parameter_documentation(&documentation_trim(raw))
+            }
+            DocstringSource::Markdown(_) => FxIndexMap::default(),
+        }
     }
 }
 

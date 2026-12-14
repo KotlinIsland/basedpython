@@ -31,8 +31,12 @@ use ty_python_semantic::{
     DisplaySettings, ProgramEnvironment, ResolvedDefinition, django_settings,
 };
 
+use ty_python_semantic::lint::LintId;
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
-use ty_python_semantic::{HasType, SemanticModel, TypeQualifiers, with_display_for_file};
+use ty_python_semantic::{
+    HasType, SemanticModel, TypeQualifiers, default_lint_registry, suppression_code_at,
+    with_display_for_file,
+};
 
 pub fn hover<'db>(
     db: &'db dyn Db,
@@ -50,6 +54,21 @@ fn hover_inner<'db>(
     offset: TextSize,
 ) -> Option<RangedValue<Hover<'db>>> {
     let parsed = parsed_module(db, file.python_file(db)).load(db);
+
+    // a lint a suppression comment names shows the lint's documentation
+    if let Some((range, lint)) = suppression_code_lint_at(db, file, &parsed, offset) {
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), range),
+            value: Hover {
+                program_file: file,
+                type_params_in_scope: Vec::new(),
+                contents: vec![HoverContent::Docstring(Docstring::markdown(
+                    lint.documentation_markdown(),
+                ))],
+            },
+        });
+    }
+
     let model = SemanticModel::new(db, file);
 
     // a string naming a pytest fixture shows the fixture pytest finds for it
@@ -870,6 +889,25 @@ impl<'db> DisplayHoverContent<'_, 'db> {
             self.type_params_in_scope.iter().cloned(),
         )
     }
+}
+
+/// the lint, and where it is named, a `# ty: ignore[...]` or a `# type: ignore[...]` names at
+/// `offset`. a name no lint has, or a removed lint's, is nothing to show
+fn suppression_code_lint_at(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    parsed: &ParsedModuleRef,
+    offset: TextSize,
+) -> Option<(TextRange, LintId)> {
+    let comment = parsed
+        .tokens(db)
+        .at_offset(offset)
+        .find(|token| token.kind().is_comment())?;
+    let (code, name) = suppression_code_at(db, file.file(db), comment.range(), offset)?;
+    let lint = default_lint_registry()
+        .get(&source_text(db, file.file(db))[name])
+        .ok()?;
+    Some((code, lint))
 }
 
 /// `ty` written for a reader to read rather than to fit on a line — a function's parameters one

@@ -40,8 +40,9 @@ use ty_python_semantic::types::type_arguments::parameters_given_by_name;
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
     Completion as SemanticCompletion, FixtureCompletion, HasDefinition, NameKind, ParameterSlot,
-    ResolvedDefinition, SemanticModel, SubscriptTypeArguments, fixture_parameter_completions,
-    fixture_string_completions, implicit_names,
+    ResolvedDefinition, SemanticModel, SubscriptTypeArguments, default_lint_registry,
+    fixture_parameter_completions, fixture_string_completions, implicit_names,
+    suppression_code_written_at,
     types::{CycleDetector, KnownClass, Type},
 };
 
@@ -72,6 +73,13 @@ pub fn completion<'db>(
     let file = file.file(db);
     let source = source_text(db, file);
     let source_type = file.source_type(db);
+
+    // a code being written in a suppression comment is the one thing a comment completes
+    if let Some(completions) =
+        suppression_code_completions(db, program_file, &parsed, &source, offset)
+    {
+        return completions;
+    }
 
     let Some(context) = Context::new(db, program_file, &parsed, &source, offset) else {
         return vec![];
@@ -442,6 +450,56 @@ pub fn smart_completion<'db>(
             })
             .collect(),
     )
+}
+
+/// the lints a `# ty: ignore[...]` or a `# type: ignore[...]` can name, when `offset` is where one of
+/// its codes is being written: each lint whose name starts with what is written of the code, with
+/// its default level and its documentation as `by explain rule` gives it
+///
+/// a `# type: ignore[...]` is read for the codes prefixed `ty:`, the others being another
+/// checker's, so there each is offered with the prefix, whether or not it is written yet, and
+/// nothing is where the project does not respect `type: ignore` comments
+fn suppression_code_completions<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    parsed: &ParsedModuleRef,
+    source: &str,
+    offset: TextSize,
+) -> Option<Vec<Completion<'db>>> {
+    let comment = parsed
+        .tokens(db)
+        .at_offset(offset)
+        .find(|token| token.kind().is_comment() && token.start() < offset)?;
+    let (typed, prefix) = suppression_code_written_at(db, file.file(db), comment.range(), offset)?;
+    let written = &source[typed];
+
+    let mut completions = Completions::new(
+        db,
+        file,
+        CollectionContext::none(),
+        UserQuery::fuzzy(Some(written).filter(|written| !written.is_empty())),
+    );
+    // the registry's lints are those not removed
+    for lint in default_lint_registry().lints() {
+        let name = lint.name().as_str();
+        let code = format!("{prefix}{name}");
+        let builder = if code.starts_with(written) {
+            Completion::builder(code)
+        } else if name.starts_with(written) {
+            // `unres` in a `# type: ignore[...]`: the client matches it against the name
+            Completion::builder(code).filter_text(name)
+        } else {
+            continue;
+        };
+        completions.add_skip_query(
+            builder
+                .kind(CompletionKind::EnumMember)
+                .detail(lint.default_level().to_string())
+                .docstring(Docstring::markdown(lint.documentation_markdown()))
+                .context_specific(true),
+        );
+    }
+    Some(replacing(completions.into_completions(), typed))
 }
 
 /// `completions`, each saying what it replaces: `typed` for one that does not say already

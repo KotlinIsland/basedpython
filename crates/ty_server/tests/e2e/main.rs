@@ -84,6 +84,7 @@ mod semantic_tokens;
 mod signature_help;
 mod stub_counterparts;
 mod super_members;
+mod suppression_codes;
 mod syntax_outline;
 mod test_cases;
 mod test_collection;

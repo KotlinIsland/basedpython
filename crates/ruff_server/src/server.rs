@@ -235,6 +235,8 @@ impl Server {
                     work_done_progress: Some(false),
                 },
             }),
+            // the rule codes of a `noqa` comment, and nothing anywhere else
+            completion_provider: Some(types::CompletionOptions::default()),
             hover_provider: Some(true.into()),
             notebook_document_sync: Some(
                 NotebookDocumentSyncOptions {

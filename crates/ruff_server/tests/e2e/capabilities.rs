@@ -23,6 +23,24 @@ fn server_is_named_buff() -> Result<()> {
     Ok(())
 }
 
+/// completion is offered for the codes of a `noqa` comment, without a character of its own to
+/// trigger it
+#[test]
+fn offers_completion() -> Result<()> {
+    let server = TestServerBuilder::new()?.build();
+    let capabilities = &server
+        .initialization_result()
+        .expect("Server should return initialization capabilities")
+        .capabilities;
+
+    assert_eq!(
+        capabilities.completion_provider,
+        Some(lsp_types::CompletionOptions::default())
+    );
+
+    Ok(())
+}
+
 #[test]
 fn statically_registers_formatting_when_dynamic_registration_is_unsupported() -> Result<()> {
     let server = TestServerBuilder::new()?.build();

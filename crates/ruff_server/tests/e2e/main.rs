@@ -27,6 +27,7 @@
 
 mod capabilities;
 mod code_action;
+mod completion;
 mod custom_extension;
 mod diagnostics;
 mod execute_command;

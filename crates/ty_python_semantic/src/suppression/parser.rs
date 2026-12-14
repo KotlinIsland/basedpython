@@ -136,9 +136,7 @@ impl<'src> SuppressionParser<'src> {
 
     fn eat_word(&mut self) -> bool {
         if self.cursor.eat_if(char::is_alphabetic) {
-            // Allow `:` for better error recovery when someone uses `lint:code` instead of just `code`.
-            self.cursor
-                .eat_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':'));
+            self.cursor.eat_while(is_code_character);
             true
         } else {
             false
@@ -158,6 +156,12 @@ impl<'src> SuppressionParser<'src> {
     fn offset(&self) -> TextSize {
         self.range.start() + self.range.len() - self.cursor.text_len()
     }
+}
+
+/// whether `c` can be part of a code after its first character, which is a letter
+pub(super) fn is_code_character(c: char) -> bool {
+    // `:` is allowed for better error recovery when someone uses `lint:code` instead of just `code`
+    c.is_alphanumeric() || matches!(c, '_' | '-' | ':')
 }
 
 impl Iterator for SuppressionParser<'_> {

@@ -214,3 +214,41 @@ fn unavailable_document_returns_empty_response() -> Result<()> {
 
     Ok(())
 }
+
+/// a basedpython document's `noqa` comment shows its rules as a python document's does
+#[test]
+fn hover_for_basedpython_noqa() -> Result<()> {
+    let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
+
+    server.open_text_document_with_language_id(
+        "test.by",
+        "basedpython",
+        "x = a ?? b  # noqa: BY001\n",
+        1,
+    );
+
+    let result = server
+        .hover_request(
+            "test.by",
+            Position {
+                line: 0,
+                character: 22,
+            },
+        )
+        .expect("a hover for the code");
+
+    let value = serde_json::to_value(&result)?;
+    assert!(
+        value["contents"]["value"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("# manual-none-coalesce (BY001)"))
+    );
+    assert_eq!(
+        value["range"],
+        serde_json::json!({
+            "start": { "line": 0, "character": 20 },
+            "end": { "line": 0, "character": 25 },
+        })
+    );
+    Ok(())
+}

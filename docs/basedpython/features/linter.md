@@ -203,6 +203,22 @@ used:
 ]
 ```
 
+writing the codes of a `# noqa:`, or of a file-level `# ruff: noqa:` on a line
+of its own, completion offers each code that starts with what is written of it,
+right after the `:`, a `,` or the space after a code every code, each with the
+rule's name and the documentation `buff rule` prints for it, in a `.by` file as
+in a python one. a code is written in capitals, as it is read: a lowercase word
+starts the reason. hovering a code shows what its rule is. nothing completes
+anywhere else, the reason after the codes and a `# ruff: ignore[...]`,
+`# ruff: disable[...]` or `# ruff: enable[...]` included, so `buff server`
+answers an empty list there, leaving completion to `by server`:
+
+```python
+import os  # noqa: F40‸
+```
+
+offers `F401` to `F407`
+
 the type checker's rules are `by`'s, under
 [`by/rules`](editor.md#rules)
 

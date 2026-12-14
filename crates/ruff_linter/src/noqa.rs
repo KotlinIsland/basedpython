@@ -385,6 +385,60 @@ pub(crate) fn rule_identifier_range_at_offset(
         .find(|range| range.contains(offset))
 }
 
+/// the range of the rule code being written at `offset` in the codes of an inline `# noqa:` or a
+/// file-level `# ruff: noqa:` comment in `comment_range`, from where the code starts to `offset`
+///
+/// empty where the next code is yet to start, right after the `:`, a `,` or the whitespace
+/// between two codes. `None` where `offset` is not among the codes, where what is written there
+/// could not start a code, which is uppercase letters and then digits, and where what comes before
+/// it is not codes but a comment written after them: `# noqa: F401 we need it`. a file-level
+/// exemption counts only on a line of its own, as it is only read there
+pub fn rule_code_written_at_offset(
+    source: &str,
+    comment_range: TextRange,
+    offset: TextSize,
+) -> Option<TextRange> {
+    if !comment_range.contains_inclusive(offset) {
+        return None;
+    }
+    let written = TextRange::new(comment_range.start(), offset);
+    let mut inline = NoqaLexer::in_range(written, source);
+    let codes_start = if inline.seek_inline_noqa() {
+        inline.codes_start()
+    } else {
+        let mut file = NoqaLexer::in_range(written, source);
+        (file.seek_file_exemption()
+            && indentation_at_offset(comment_range.start(), source).is_some())
+        .then(|| file.codes_start())
+        .flatten()
+    }?;
+
+    let codes = &source[TextRange::new(codes_start, offset)];
+    let typed = codes
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_alphanumeric)
+        .map(TextLen::text_len)
+        .sum::<TextSize>();
+    let (before, typed_text) = codes.split_at(codes.len() - typed.to_usize());
+    // nothing yet, or capitals and then digits, the digits only after a capital
+    let is_code_start = |token: &str| {
+        let digits = token.trim_start_matches(|c: char| c.is_ascii_uppercase());
+        (token.is_empty() || digits.len() < token.len())
+            && digits.chars().all(|c| c.is_ascii_digit())
+    };
+    let is_code = |token: &str| {
+        let digits = token.trim_start_matches(|c: char| c.is_ascii_uppercase());
+        !digits.is_empty() && is_code_start(token)
+    };
+    (is_code_start(typed_text)
+        && before
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|token| !token.is_empty())
+            .all(is_code))
+    .then(|| TextRange::new(offset - typed, offset))
+}
+
 /// Lexes file-level exemption comment, e.g. `# ruff: noqa: F401`
 fn lex_file_exemption(
     comment_range: TextRange,
@@ -440,6 +494,16 @@ impl<'a> NoqaLexer<'a> {
     }
 
     fn lex_inline_noqa(mut self) -> Result<Option<NoqaLexerOutput<'a>>, LexicalError> {
+        if self.seek_inline_noqa() {
+            Ok(Some(self.lex_directive()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// moves the lexer past the `noqa` of the first inline `# noqa` in its range, returning
+    /// whether there is one
+    fn seek_inline_noqa(&mut self) -> bool {
         while !self.cursor.is_eof() {
             // Skip over any leading content.
             self.cursor.eat_while(|c| c != '#');
@@ -463,13 +527,23 @@ impl<'a> NoqaLexer<'a> {
 
             self.cursor.skip_bytes("noqa".len());
 
-            return Ok(Some(self.lex_directive()?));
+            return true;
         }
 
-        Ok(None)
+        false
     }
 
     fn lex_file_exemption(mut self) -> Result<Option<NoqaLexerOutput<'a>>, LexicalError> {
+        if self.seek_file_exemption() {
+            Ok(Some(self.lex_directive()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// moves the lexer past the `noqa` of the first file-level `# ruff: noqa` or
+    /// `# flake8: noqa` in its range, returning whether there is one
+    fn seek_file_exemption(&mut self) -> bool {
         while !self.cursor.is_eof() {
             // Skip over any leading content
             self.cursor.eat_while(|c| c != '#');
@@ -524,9 +598,18 @@ impl<'a> NoqaLexer<'a> {
             }
             self.cursor.skip_bytes("noqa".len());
 
-            return Ok(Some(self.lex_directive()?));
+            return true;
         }
-        Ok(None)
+        false
+    }
+
+    /// where the codes of the directive the lexer has just moved past the `noqa` of start: right
+    /// after its `:`. `None` for a directive without codes, `# noqa` alone
+    fn codes_start(mut self) -> Option<TextSize> {
+        self.eat_whitespace();
+        self.cursor
+            .eat_char(':')
+            .then(|| self.offset + self.position())
     }
 
     /// Collect codes in `noqa` comment.
@@ -1408,6 +1491,7 @@ mod tests {
     use crate::noqa::{
         Directive, LexicalError, NoqaLexerOutput, NoqaMapping, SuppressionKind,
         add_suppression_inner, lex_codes, lex_file_exemption, lex_inline_noqa,
+        rule_code_written_at_offset,
     };
     use crate::rules::pycodestyle::rules::{AmbiguousVariableName, UselessSemicolon};
     use crate::rules::pyflakes::rules::UnusedVariable;
@@ -1419,6 +1503,92 @@ mod tests {
     use crate::test::{print_messages, test_contents};
     use crate::{Edit, Violation, directives};
     use crate::{Locator, generate_suppression_edits};
+
+    /// what is written of the code at the end of `comment`, whose whole text is the comment, as
+    /// `rule_code_written_at_offset` reads it with the cursor at its end
+    fn code_written(comment: &str) -> Option<&str> {
+        let range = TextRange::up_to(comment.text_len());
+        rule_code_written_at_offset(comment, range, range.end()).map(|typed| &comment[typed])
+    }
+
+    #[test]
+    fn the_code_being_written_in_a_noqa_comment() {
+        assert_eq!(code_written("# noqa: F4"), Some("F4"));
+        assert_eq!(code_written("# noqa:F4"), Some("F4"));
+        assert_eq!(code_written("# NOQA : F4"), Some("F4"));
+        assert_eq!(code_written("# noqa: F401, E5"), Some("E5"));
+        assert_eq!(code_written("# noqa: F401 E5"), Some("E5"));
+        assert_eq!(code_written("x = 1  # comment # noqa: E5"), Some("E5"));
+    }
+
+    #[test]
+    fn the_code_being_written_in_a_file_level_noqa_comment() {
+        assert_eq!(code_written("# ruff: noqa: F4"), Some("F4"));
+        assert_eq!(code_written("# flake8: noqa: F401,E"), Some("E"));
+    }
+
+    /// right after the `:`, a `,` or the whitespace after a code, the next code is yet to start
+    #[test]
+    fn a_code_yet_to_start_is_written_as_nothing() {
+        assert_eq!(code_written("# noqa:"), Some(""));
+        assert_eq!(code_written("# noqa: "), Some(""));
+        assert_eq!(code_written("# noqa: F401,"), Some(""));
+        assert_eq!(code_written("# noqa: F401 "), Some(""));
+        assert_eq!(code_written("# ruff: noqa: "), Some(""));
+    }
+
+    /// a `noqa` without codes, a comment that is not one, and the text written after the codes
+    /// are not codes
+    #[test]
+    fn no_code_is_written_outside_the_codes() {
+        assert_eq!(code_written("# noqa"), None);
+        assert_eq!(code_written("# noqa "), None);
+        assert_eq!(code_written("# a comment"), None);
+        assert_eq!(code_written("# noqa: F401 because it is"), None);
+        assert_eq!(code_written("# noqa: F401 # and a comment"), None);
+        assert_eq!(code_written("# ruff: disable[F4"), None);
+    }
+
+    /// a lowercase word is the start of a reason, not of a code, as the lexer reads it
+    #[test]
+    fn a_lowercase_word_is_not_a_code() {
+        assert_eq!(code_written("# noqa: F401 a"), None);
+        assert_eq!(code_written("# noqa: E501 long"), None);
+        assert_eq!(code_written("# noqa: f40"), None);
+        assert_eq!(code_written("# noqa: Fa"), None);
+        assert_eq!(code_written("# noqa: F401 A"), Some("A"));
+        assert_eq!(code_written("# noqa: 40"), None);
+        assert_eq!(code_written("# noqa: F40 1"), None);
+    }
+
+    /// a file-level exemption after code is not read, so neither is a code being written in it
+    #[test]
+    fn a_file_level_noqa_after_code_holds_no_code() {
+        let source = "import os  # ruff: noqa: F4";
+        let comment = TextRange::new(TextSize::new(11), source.text_len());
+        assert_eq!(
+            rule_code_written_at_offset(source, comment, source.text_len()),
+            None
+        );
+        let source = "    # ruff: noqa: F4";
+        let comment = TextRange::new(TextSize::new(4), source.text_len());
+        assert_eq!(
+            rule_code_written_at_offset(source, comment, source.text_len())
+                .map(|typed| &source[typed]),
+            Some("F4")
+        );
+    }
+
+    /// a cursor in the middle of a comment reads what is written before it
+    #[test]
+    fn the_code_being_written_ends_at_the_cursor() {
+        let comment = "# noqa: F401, E501";
+        let cursor = TextSize::new(11);
+        let typed =
+            rule_code_written_at_offset(comment, TextRange::up_to(comment.text_len()), cursor)
+                .map(|typed| &comment[typed]);
+        assert_eq!(typed, Some("F40"));
+    }
 
     fn add_suppressions(
         path: &Path,

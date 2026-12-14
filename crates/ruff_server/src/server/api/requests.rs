@@ -1,5 +1,6 @@
 mod code_action;
 mod code_action_resolve;
+mod completion;
 mod config_options;
 mod diagnostic;
 mod execute_command;
@@ -22,6 +23,7 @@ use super::{
 };
 pub(super) use code_action::CodeActions;
 pub(super) use code_action_resolve::CodeActionResolve;
+pub(super) use completion::Completion;
 pub(super) use config_options::ConfigOptionsHandler;
 pub(super) use diagnostic::DocumentDiagnostic;
 pub(super) use execute_command::ExecuteCommand;

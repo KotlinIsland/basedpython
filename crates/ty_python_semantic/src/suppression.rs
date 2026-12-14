@@ -86,6 +86,102 @@ pub(crate) fn is_unused_ignore_comment_lint(name: LintName) -> bool {
     name == UNUSED_IGNORE_COMMENT.name() || name == UNUSED_TYPE_IGNORE_COMMENT.name()
 }
 
+/// the range of the code a `# ty: ignore[...]` or `# type: ignore[...]` in `comment`, the range of
+/// a comment token of `file`, names at `offset`, touching either end of it, and the range of the
+/// lint name in it
+///
+/// in a `# type: ignore[...]` only a code prefixed `ty:` is ty's, and its name is after the
+/// prefix. a code without it is another checker's, which names no lint, and so is every code of
+/// one where the project does not respect `type: ignore` comments
+pub fn suppression_code_at(
+    db: &dyn Db,
+    file: File,
+    comment: TextRange,
+    offset: TextSize,
+) -> Option<(TextRange, TextRange)> {
+    let respect_type_ignore = db.analysis_settings(file).respect_type_ignore_comments;
+    code_at(&source_text(db, file), comment, offset, respect_type_ignore)
+}
+
+fn code_at(
+    source: &str,
+    comment: TextRange,
+    offset: TextSize,
+    respect_type_ignore: bool,
+) -> Option<(TextRange, TextRange)> {
+    SuppressionParser::new(source, comment)
+        .filter_map(Result::ok)
+        .filter(|suppression| respect_type_ignore || !suppression.kind().is_type_ignore())
+        .find_map(|suppression| {
+            let prefix = suppression.kind().code_prefix();
+            suppression
+                .codes()?
+                .iter()
+                .find(|code| code.contains_inclusive(offset))
+                .filter(|code| source[**code].starts_with(prefix))
+                .map(|code| (*code, code.add_start(prefix.text_len())))
+        })
+}
+
+/// what is written, up to `offset`, of the code being written in the `[...]` a `# ty: ignore` or
+/// `# type: ignore` in `comment`, the range of a comment token of `file`, has opened and not yet
+/// closed before `offset`, with the prefix a code there takes to be ty's: `ty:` in a
+/// `# type: ignore[...]`, nothing in a `# ty: ignore[...]`
+///
+/// empty where the next code is yet to start, right after the `[` or a `,`. `None` where `offset`
+/// is not in such a `[...]`, where the code being written could not be one: after the space
+/// that ends a code, `# ty: ignore[a ‸`, a `,` is wanted first, and in a `# type: ignore[...]`
+/// where the project does not respect them
+pub fn suppression_code_written_at(
+    db: &dyn Db,
+    file: File,
+    comment: TextRange,
+    offset: TextSize,
+) -> Option<(TextRange, &'static str)> {
+    let respect_type_ignore = db.analysis_settings(file).respect_type_ignore_comments;
+    code_written_at(&source_text(db, file), comment, offset)
+        .filter(|(_, kind)| respect_type_ignore || !kind.is_type_ignore())
+        .map(|(code, kind)| (code, kind.code_prefix()))
+}
+
+fn code_written_at(
+    source: &str,
+    comment: TextRange,
+    offset: TextSize,
+) -> Option<(TextRange, SuppressionKind)> {
+    if !comment.contains_inclusive(offset) {
+        return None;
+    }
+    let written = TextRange::new(comment.start(), offset);
+    // parsed up to the offset, the `[...]` is unfinished exactly where the parser runs out of
+    // text, so the error it reports is at the offset
+    let Some(Err(ParseError { kind, range })) = SuppressionParser::new(source, written).last()
+    else {
+        return None;
+    };
+    if range.start() != offset {
+        return None;
+    }
+    let typed = source[written]
+        .chars()
+        .rev()
+        .take_while(|c| parser::is_code_character(*c))
+        .map(TextLen::text_len)
+        .sum::<TextSize>();
+    let code = TextRange::new(offset - typed, offset);
+    match kind {
+        // `[` or `,` written last, or the whitespace after either
+        ParseErrorKind::CodesMissingClosingBracket(kind) | ParseErrorKind::InvalidCode(kind)
+            if code.is_empty() =>
+        {
+            Some((code, kind))
+        }
+        // a code written last, with nothing after it
+        ParseErrorKind::CodesMissingComma(kind) if !code.is_empty() => Some((code, kind)),
+        _ => None,
+    }
+}
+
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 pub(crate) fn suppressions(db: &dyn Db, file: PythonFile<'_>) -> Suppressions {
     let source_file = file.file(db);
@@ -974,11 +1070,101 @@ impl IntervalIndex {
 #[cfg(test)]
 mod tests {
     use ruff_db::{PythonFile, files::system_path_to_file};
-    use ruff_text_size::{TextLen as _, TextRange};
+    use ruff_text_size::{TextLen as _, TextRange, TextSize};
 
-    use super::suppressions;
+    use super::{code_at, code_written_at, suppressions};
     use crate::Db as _;
     use crate::db::tests::TestDbBuilder;
+
+    /// what is written of the code at the end of `comment`, whose whole text is the comment
+    fn code_written(comment: &str) -> Option<&str> {
+        let range = TextRange::up_to(comment.text_len());
+        code_written_at(comment, range, range.end()).map(|(typed, _)| &comment[typed])
+    }
+
+    /// the prefix a code being written at the end of `comment` takes to be ty's
+    fn code_prefix(comment: &str) -> Option<&'static str> {
+        let range = TextRange::up_to(comment.text_len());
+        code_written_at(comment, range, range.end()).map(|(_, kind)| kind.code_prefix())
+    }
+
+    /// a `# type: ignore[...]` is read for the codes prefixed `ty:`, a `# ty: ignore[...]` for all
+    #[test]
+    fn a_type_ignore_code_is_prefixed() {
+        assert_eq!(code_prefix("# type: ignore["), Some("ty:"));
+        assert_eq!(code_prefix("# type: ignore[ty:unres"), Some("ty:"));
+        assert_eq!(code_written("# type: ignore[ty:unres"), Some("ty:unres"));
+        assert_eq!(code_prefix("# ty: ignore[unres"), Some(""));
+    }
+
+    #[test]
+    fn the_code_being_written_in_an_unfinished_ignore() {
+        assert_eq!(code_written("# ty: ignore[unres"), Some("unres"));
+        assert_eq!(code_written("# type: ignore[unres"), Some("unres"));
+        assert_eq!(
+            code_written("# ty: ignore[invalid-assignment, unres"),
+            Some("unres")
+        );
+        assert_eq!(code_written("# ty:ignore[a,b"), Some("b"));
+        assert_eq!(code_written("# fmt: off # ty: ignore[unres"), Some("unres"));
+    }
+
+    /// right after the `[`, a `,` or the whitespace after either, the next code is yet to start
+    #[test]
+    fn a_code_yet_to_start_is_written_as_nothing() {
+        assert_eq!(code_written("# ty: ignore["), Some(""));
+        assert_eq!(code_written("# ty: ignore[ "), Some(""));
+        assert_eq!(code_written("# ty: ignore[a,"), Some(""));
+        assert_eq!(code_written("# ty: ignore[a, "), Some(""));
+    }
+
+    /// a code needs a `,` after the space that ends the one before it, and a finished `[...]`, an
+    /// ignore without one and another comment hold no code being written
+    #[test]
+    fn no_code_is_written_outside_an_unfinished_ignore() {
+        assert_eq!(code_written("# ty: ignore[a "), None);
+        assert_eq!(code_written("# ty: ignore[a b"), None);
+        assert_eq!(code_written("# ty: ignore[a]"), None);
+        assert_eq!(code_written("# ty: ignore"), None);
+        assert_eq!(code_written("# ty: ignore "), None);
+        assert_eq!(code_written("# a comment"), None);
+        assert_eq!(code_written("# noqa: F4"), None);
+        assert_eq!(code_written("# ty: ignore[1"), None);
+    }
+
+    #[test]
+    fn the_code_at_an_offset_of_a_finished_ignore() {
+        let comment = "# ty: ignore[invalid-assignment, unresolved-reference]";
+        let range = TextRange::up_to(comment.text_len());
+        let at = |offset: u32| {
+            code_at(comment, range, TextSize::new(offset), true).map(|(_, name)| &comment[name])
+        };
+        assert_eq!(at(13), Some("invalid-assignment"));
+        assert_eq!(at(31), Some("invalid-assignment"));
+        assert_eq!(at(40), Some("unresolved-reference"));
+        assert_eq!(at(5), None);
+    }
+
+    /// in a `# type: ignore[...]`, a `ty:` code names its lint after the prefix, and a code
+    /// without it is another checker's
+    #[test]
+    fn the_code_at_an_offset_of_a_type_ignore() {
+        let comment = "# type: ignore[ty:invalid-assignment, unresolved-reference]";
+        let range = TextRange::up_to(comment.text_len());
+        let at = |offset: u32| {
+            code_at(comment, range, TextSize::new(offset), true).map(|(_, name)| &comment[name])
+        };
+        assert_eq!(at(16), Some("invalid-assignment"));
+        assert_eq!(at(20), Some("invalid-assignment"));
+        assert_eq!(at(45), None);
+        // the code is the whole of `ty:invalid-assignment`, which the cursor on its prefix is in
+        assert_eq!(
+            code_at(comment, range, TextSize::new(15), true).map(|(code, _)| &comment[code]),
+            Some("ty:invalid-assignment")
+        );
+        // a project that does not respect `type: ignore` comments reads none of their codes
+        assert_eq!(code_at(comment, range, TextSize::new(20), false), None);
+    }
 
     #[test]
     fn nested_suppressions_for_other_lints_do_not_match() {

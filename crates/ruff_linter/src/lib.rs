@@ -6,7 +6,7 @@
 //! [Ruff]: https://github.com/astral-sh/ruff
 
 pub use locator::Locator;
-pub use noqa::{SuppressionKind, generate_suppression_edits};
+pub use noqa::{SuppressionKind, generate_suppression_edits, rule_code_written_at_offset};
 #[cfg(feature = "clap")]
 pub use registry::clap_completion::RuleParser;
 pub use rule_documentation::rule_documentation;

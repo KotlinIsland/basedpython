@@ -54,6 +54,9 @@ pub(super) fn request(req: server::Request) -> Task {
         request::CodeActionResolve::METHOD => {
             background_request_task::<request::CodeActionResolve>(req, BackgroundSchedule::Worker)
         }
+        request::Completion::METHOD => {
+            background_request_task::<request::Completion>(req, BackgroundSchedule::Worker)
+        }
         request::ConfigOptionsHandler::METHOD => background_request_task::<
             request::ConfigOptionsHandler,
         >(req, BackgroundSchedule::Worker),

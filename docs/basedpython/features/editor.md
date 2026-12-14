@@ -1435,6 +1435,23 @@ suppression already there takes the rule instead of a second comment being
 written, and a `#!` line stays first. ty has no suppression that covers one
 function or one class, so neither does the editor
 
+writing the rules of a `# ty: ignore[...]` or a `# type: ignore[...]` by hand,
+completion offers each rule whose name starts with what is written of it, right
+after the `[` or a `,` every rule, each with its default level and its
+documentation, the markdown `by explain rule` prints for it. a
+`# type: ignore[...]` is read only for the codes prefixed `ty:`, the others
+being another checker's, so there each rule is offered as `ty:` and its name,
+and none is where `respect-type-ignore-comments` is off.
+hovering a rule the comment names shows that documentation. nothing else in a
+comment completes, and the codes of a `# noqa:` are
+[`buff`'s](linter.md#rules-and-options-in-an-editor):
+
+```python
+x = y  # ty: ignore[unresolved-ref‸
+```
+
+completes to `unresolved-reference`
+
 ## hover
 
 a hover opens with what the name is: its kind and the dotted name it is
