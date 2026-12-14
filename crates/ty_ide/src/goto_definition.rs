@@ -5187,6 +5187,133 @@ def q():
         assert_snapshot!(test.goto_definition(), @"No goto target found");
     }
 
+    /// basedpython: the name of a keyword field of a subscript is the type parameter it gives a
+    /// type argument
+    #[test]
+    fn goto_definition_type_argument_keyword() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                class A[Foo, Bar]
+
+                x: A[int, Ba<CURSOR>r=str]
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> main.by:4:11
+          |
+        4 | x: A[int, Bar=str]
+          |           ^^^ Clicking here
+        info: Found 1 definition
+         --> main.by:2:14
+          |
+        2 | class A[Foo, Bar]
+          |              ---
+        ");
+    }
+
+    #[test]
+    fn goto_definition_type_argument_keyword_of_a_type_alias() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                type Pair[First, Second] = tuple[First, Second]
+
+                x: Pair[<CURSOR>Second=int, First=str]
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> main.by:4:9
+          |
+        4 | x: Pair[Second=int, First=str]
+          |         ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> main.by:2:18
+          |
+        2 | type Pair[First, Second] = tuple[First, Second]
+          |                  ------
+        ");
+    }
+
+    #[test]
+    fn goto_definition_type_argument_keyword_of_a_reified_function() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                def f[T]() -> object:
+                    return T
+
+                f[<CURSOR>T=int]()
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> main.by:5:3
+          |
+        5 | f[T=int]()
+          |   ^ Clicking here
+        info: Found 1 definition
+         --> main.by:2:7
+          |
+        2 | def f[T]() -> object:
+          |       -
+        ");
+    }
+
+    /// a keyword naming no type parameter has nothing to go to
+    #[test]
+    fn goto_definition_type_argument_keyword_naming_no_type_parameter() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                class A[Foo]
+
+                x: A[Nop<CURSOR>e=int]
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
+    #[test]
+    fn goto_definition_type_parameter_use_in_a_by_generic() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                class A[Foo]:
+                    x: <CURSOR>Foo
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> main.by:3:8
+          |
+        3 |     x: Foo
+          |        ^^^ Clicking here
+        info: Found 1 definition
+         --> main.by:2:9
+          |
+        2 | class A[Foo]:
+          |         ---
+        ");
+    }
+
     impl CursorTest {
         fn goto_definition(&self) -> String {
             let Some(targets) = salsa::attach(&self.db, || {

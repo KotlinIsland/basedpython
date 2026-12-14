@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::LazyLock;
 
 use crate::FxIndexSet;
@@ -15,6 +16,7 @@ use crate::place_load::{
     PlaceLoadSourceKind,
 };
 use crate::reachability::is_range_reachable;
+use crate::semantic_model::SubscriptedGeneric;
 use crate::types::EnumLiteralType;
 use crate::types::abstract_methods::type_as_abstract_method;
 use crate::types::call::bind::CheckTypesMode;
@@ -49,6 +51,7 @@ use crate::types::signatures::{
     Signature, is_placeholder_default,
 };
 use crate::types::tuple::TupleType;
+use crate::types::type_arguments::next_positional_parameter;
 use crate::types::{
     BoundTypeVarInstance, CallDunderError, ClassBase, ClassLiteral, ClassType, KnownClass,
     KnownFunction, KnownInstanceType, KnownUnion, PropertyAccessorRole, SpecialFormType,
@@ -56,7 +59,7 @@ use crate::types::{
     TypeVarVariance, UnionType, binding_type,
 };
 use crate::{Db, HasDefinition, HasType, ProgramEnvironment, SemanticModel};
-use itertools::Either;
+use itertools::{Either, Itertools};
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
@@ -1482,6 +1485,184 @@ pub fn definitions_for_keyword_argument<'db>(
     }
 
     resolved_definitions
+}
+
+/// basedpython: the type parameter a keyword field of a subscript binds to, `Foo` in
+/// `A[Foo=int]`. `named` is the field, an element of `subscript`'s slice. `None` when the subscript
+/// specializes no generic, when the name binds no type parameter, and in a `.py` file, which has no
+/// keyword fields
+pub fn type_argument_keyword_parameter<'db>(
+    model: &SemanticModel<'db>,
+    subscript: &ast::ExprSubscript,
+    named: &ast::ExprNamed,
+) -> Option<BoundTypeVarInstance<'db>> {
+    let db = model.db();
+    if !model.file().source_type(db).is_basedpython() {
+        return None;
+    }
+    let type_arguments = model.subscript_type_arguments(subscript)?;
+    let index = type_arguments.arguments.iter().position(
+        |argument| matches!(argument, ast::Expr::Named(field) if std::ptr::eq(field, named)),
+    )?;
+    let parameter = type_arguments
+        .binding
+        .argument_parameters
+        .get(index)
+        .copied()
+        .flatten()?;
+    // the fields of a keyword-variadic pack are its own, rather than names of type parameters
+    let typevar = type_arguments.context.variables(db).nth(parameter)?;
+    (!typevar.is_keyword_variadic(db)).then_some(typevar)
+}
+
+/// basedpython: the declaration of the type parameter a keyword field of a subscript binds to,
+/// see [`type_argument_keyword_parameter`]
+pub fn definitions_for_type_argument_keyword<'db>(
+    model: &SemanticModel<'db>,
+    subscript: &ast::ExprSubscript,
+    named: &ast::ExprNamed,
+) -> Vec<ResolvedDefinition<'db>> {
+    type_argument_keyword_parameter(model, subscript, named)
+        .and_then(|typevar| typevar.typevar(model.db()).definition(model.db()))
+        .map(ResolvedDefinition::Definition)
+        .into_iter()
+        .collect()
+}
+
+/// basedpython: the type parameter list of the generic a subscript specializes, as signature help
+/// shows it, `A[Foo: int, /, Bar = str]`
+#[derive(Debug, Clone)]
+pub struct SubscriptSignatureDetails<'db> {
+    /// the generic's name followed by its type parameter list
+    pub label: String,
+    /// the type parameters, in declaration order. a parameter's `ty` is the type parameter itself
+    pub parameters: Vec<CallSignatureParameter<'db>>,
+    /// the declaration of the generic, which documents it
+    pub definition: Option<Definition<'db>>,
+    /// the index of the type parameter each type argument binds to, in source order
+    pub argument_to_parameter_mapping: Vec<Option<usize>>,
+    /// the type parameter a positional type argument written after the last one would bind to
+    pub next_positional_parameter: Option<usize>,
+}
+
+/// basedpython: the type parameter list `subscript` binds its type arguments to, with the
+/// parameter each binds to. `None` when `subscript` specializes no generic
+pub fn subscript_signature_details<'db>(
+    model: &SemanticModel<'db>,
+    subscript: &ast::ExprSubscript,
+) -> Option<SubscriptSignatureDetails<'db>> {
+    let db = model.db();
+    let env = model.program_environment();
+    let type_arguments = model.subscript_type_arguments(subscript)?;
+    let (name, definition) = match type_arguments.generic {
+        SubscriptedGeneric::Class(class) => (class.name(db).as_str(), class.definition(db)),
+        SubscriptedGeneric::TypeAlias(alias) => (alias.name(db), Some(alias.definition(db))),
+        SubscriptedGeneric::Function(function) => {
+            (function.name(db).as_str(), Some(function.definition(db)))
+        }
+        SubscriptedGeneric::Method(method) => {
+            let function = method.function(db)?;
+            (function.name(db).as_str(), Some(function.definition(db)))
+        }
+    };
+
+    let context = type_arguments.context;
+    let mut label = format!("{name}[");
+    let mut parameters = Vec::new();
+    for (index, typevar) in context.variables(db).enumerate() {
+        let given = context.type_param_kind(db, index);
+        if index > 0 {
+            label.push_str(", ");
+        }
+        // the `*` opens the keyword-only parameters, and the `/` closes the positional-only ones
+        if given == ast::TypeParamKind::KeywordOnly
+            && (index == 0 || context.type_param_kind(db, index - 1) != given)
+        {
+            label.push_str("*, ");
+        }
+        let parameter_label = type_parameter_label(db, &env, typevar);
+        label.push_str(&parameter_label);
+        if given == ast::TypeParamKind::PositionalOnly
+            && context.type_param_kind(db, index + 1) != given
+        {
+            label.push_str(", /");
+        }
+        parameters.push(CallSignatureParameter {
+            definition: typevar.typevar(db).definition(db),
+            label: parameter_label,
+            name: typevar.name(db).to_string(),
+            ty: Type::TypeVar(typevar),
+            is_positional_only: given == ast::TypeParamKind::PositionalOnly,
+            is_variadic: typevar.is_typevartuple(db),
+            is_keyword_variadic: typevar.is_keyword_variadic(db),
+        });
+    }
+    label.push(']');
+
+    let next_positional_parameter =
+        next_positional_parameter(&type_arguments.parameters, type_arguments.arguments);
+
+    Some(SubscriptSignatureDetails {
+        label,
+        parameters,
+        definition,
+        argument_to_parameter_mapping: type_arguments.binding.argument_parameters,
+        next_positional_parameter,
+    })
+}
+
+/// basedpython: a type parameter as its declaration writes it: `*` or `**` for a pack, its bound,
+/// bound range or constraints, and its default
+fn type_parameter_label<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    typevar: BoundTypeVarInstance<'db>,
+) -> String {
+    let instance = typevar.typevar(db);
+    let stars = if typevar.is_typevartuple(db) {
+        "*"
+    } else if typevar.is_paramspec(db) || typevar.is_keyword_variadic(db) {
+        "**"
+    } else {
+        ""
+    };
+    let mut label = format!("{stars}{}", typevar.name(db));
+    // writing to a `String` cannot fail
+    let _ = match instance.bound_or_constraints(db, env) {
+        Some(TypeVarBoundOrConstraints::UpperBound(upper)) => match instance.lower_bound(db) {
+            Some(lower) => write!(
+                label,
+                ": {}..{}",
+                lower.display(db, env),
+                upper.display(db, env)
+            ),
+            None => write!(label, ": {}", upper.display(db, env)),
+        },
+        Some(TypeVarBoundOrConstraints::Constraints(constraints)) => write!(
+            label,
+            ": ({})",
+            constraints
+                .elements(db)
+                .iter()
+                .map(|constraint| constraint.display(db, env))
+                .format(", ")
+        ),
+        None => match instance.pack_bound(db, env) {
+            // a bound written starred bounds the pack as a whole, `*Ts: *(int, str)`, and one
+            // written plain each of its members, `*Ts: int`
+            Some(bound) if instance.has_whole_pack_bound(db) => {
+                write!(label, ": {stars}{}", bound.display(db, env))
+            }
+            Some(bound) => write!(label, ": {}", bound.display(db, env)),
+            None => Ok(()),
+        },
+    };
+    if let Some(default) = typevar.default_type(db) {
+        // a `*Ts` defaults to the members of a tuple, `*Ts = *(int, str)`
+        let unpack = if typevar.is_typevartuple(db) { "*" } else { "" };
+        let _ = write!(label, " = {unpack}{}", default.display(db, env));
+    }
+    label
 }
 
 /// Find the definitions for a symbol imported via `from x import y as z` statement.

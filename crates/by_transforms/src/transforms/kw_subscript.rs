@@ -15,11 +15,14 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprSubscript, PythonVersion, Stmt, TypeParamKind};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_semantic::types::type_arguments::{
+    TypeArgumentParameter, TypeArgumentSlot, TypeParameterShape, bind_type_arguments,
+};
 
 use crate::runtime::{self, Helper};
 use crate::transforms::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
 use crate::transforms::operand::Operand;
-use crate::type_info::{SubscriptTypeParam, SubscriptTypeParamKind, TypeInfo};
+use crate::type_info::{SubscriptTypeParam, TypeInfo};
 
 /// one part of what a keyword subscript is written as
 pub(crate) enum Piece<'a> {
@@ -142,68 +145,44 @@ enum Slot<'a> {
     Default,
 }
 
-/// the type argument each of `params` takes from `elements`, in declaration order, bound the way
-/// the checker binds a keyword subscript: a keyword names the parameter it binds, the positional
-/// arguments fill the parameters no keyword named in order, a `*Ts` takes the run of them the
-/// parameters after it leave, and a parameter given nothing takes its default. a parameter after
-/// a bare `*` is only ever given by name, and one before a `/` only by position
+/// the type argument each of `params` takes from `elements`, in declaration order, bound as the
+/// checker binds a keyword subscript ([`bind_type_arguments`])
 ///
 /// `None` for a subscript the checker reports: a keyword naming no parameter, a `*Ts` or a
-/// positional-only one, an argument left over, or a parameter without a default given nothing
-/// `None` too when `params` has a keyword-variadic pack, whose fields every keyword is
+/// positional-only one, a positional argument reaching a keyword-only one, an argument left over,
+/// or a parameter without a default given nothing. `None` too when `params` has a
+/// keyword-variadic pack, whose fields every keyword is
 fn by_position<'a, 'p>(
     params: &'p [SubscriptTypeParam],
     elements: &[&'a Expr],
 ) -> Option<Vec<(&'p SubscriptTypeParam, Slot<'a>)>> {
-    let mut by_name: Vec<(&str, &'a Expr)> = Vec::new();
-    let mut positional: Vec<&'a Expr> = Vec::new();
-    for element in elements {
-        if let Expr::Named(n) = element
-            && let Some(target) = n.label()
-        {
-            by_name.push((target.id.as_str(), &n.value));
-        } else {
-            positional.push(element);
-        }
+    let parameters: Vec<_> = params
+        .iter()
+        .map(|param| TypeArgumentParameter {
+            name: &param.name,
+            shape: param.kind,
+            given: param.given,
+        })
+        .collect();
+    let binding = bind_type_arguments(&parameters, elements.iter().copied());
+    if !binding.errors.is_empty() {
+        return None;
     }
-    let named = |by_name: &[(&str, &Expr)], param: &SubscriptTypeParam| {
-        by_name.iter().position(|(name, _)| *name == param.name)
-    };
-    let mut positional = positional.into_iter();
-    let mut slots = Vec::with_capacity(params.len());
-    for (index, param) in params.iter().enumerate() {
-        if let Some(at) = named(&by_name, param) {
-            if param.kind != SubscriptTypeParamKind::Single
-                || param.given == TypeParamKind::PositionalOnly
-            {
-                return None;
-            }
-            slots.push((param, Slot::Given(by_name.remove(at).1)));
-            continue;
-        }
-        let slot = match param.kind {
-            SubscriptTypeParamKind::KeywordVariadic => return None,
-            SubscriptTypeParamKind::Variadic => {
-                let claimed_after = params[index + 1..]
-                    .iter()
-                    .filter(|later| {
-                        later.given != TypeParamKind::KeywordOnly
-                            && named(&by_name, later).is_none()
-                    })
-                    .count();
-                let run = positional.len().saturating_sub(claimed_after);
-                Slot::Run(positional.by_ref().take(run).collect())
-            }
-            SubscriptTypeParamKind::Single => match positional.next() {
-                Some(value) if param.given != TypeParamKind::KeywordOnly => Slot::Given(value),
-                Some(_) => return None,
-                None if param.has_default => Slot::Default,
-                None => return None,
-            },
-        };
-        slots.push((param, slot));
-    }
-    (by_name.is_empty() && positional.next().is_none()).then_some(slots)
+    params
+        .iter()
+        .zip(binding.slots)
+        .map(|(param, slot)| {
+            let slot = match slot {
+                TypeArgumentSlot::Given(given) => Slot::Given(given),
+                TypeArgumentSlot::Run(run) => Slot::Run(run),
+                TypeArgumentSlot::Default if param.has_default => Slot::Default,
+                TypeArgumentSlot::Default
+                | TypeArgumentSlot::Pack(_)
+                | TypeArgumentSlot::NamedVariadic(_) => return None,
+            };
+            Some((param, slot))
+        })
+        .collect()
 }
 
 /// the positional arguments `slot` is written as, one given nothing written as `default` makes
@@ -282,7 +261,7 @@ pub(crate) fn lowered<'a>(
         if !has_keyword || !types.subscript_takes_type_arguments(&sub.value, min_version) {
             return None;
         }
-        let params = types.subscript_type_params(&sub.value);
+        let params = types.subscript_type_params(sub);
         return Some(
             match params
                 .as_deref()
@@ -293,11 +272,11 @@ pub(crate) fn lowered<'a>(
             },
         );
     }
-    let params = types.subscript_type_params(&sub.value);
+    let params = types.subscript_type_params(sub);
     if let Some(pack_index) = params.as_deref().and_then(|params| {
         params
             .iter()
-            .position(|param| param.kind == SubscriptTypeParamKind::KeywordVariadic)
+            .position(|param| param.kind == TypeParameterShape::KeywordVariadic)
     }) && let Some(pieces) = keyword_pack_subscript(sub, pack_index)
     {
         return Some(pieces);
@@ -892,6 +871,36 @@ mod tests {
                 output.contains("x: C[int, str, bytes]"),
                 "unexpected output:\n{output}"
             );
+        }
+
+        /// a type alias binds its type arguments by name as a class does
+        #[test]
+        fn a_type_alias_is_given_its_keywords_by_position() {
+            let output = transpiled(
+                "type Pair[First, Second = str] = tuple[First, Second]\n\nx: Pair[Second=int, First=bytes]\ny: Pair[First=bytes]\n",
+            );
+            assert!(
+                output.contains("x: Pair[bytes, int]"),
+                "unexpected output:\n{output}"
+            );
+            assert!(
+                output.contains("y: Pair[bytes, str]"),
+                "unexpected output:\n{output}"
+            );
+        }
+
+        /// a default that names an earlier type parameter is left to the runtime, which reads it
+        /// against what that parameter is given, rather than written out
+        #[test]
+        fn a_default_naming_another_type_parameter_is_not_spelled() {
+            let output = transpiled(
+                "type Pair[First, Second = First] = tuple[First, Second]\n\nclass A[T, U = T]: ...\n\nx: Pair[First=bytes]\ny: A[T=int]\n",
+            );
+            assert!(
+                output.contains("x: Pair[bytes]"),
+                "unexpected output:\n{output}"
+            );
+            assert!(output.contains("y: A[int]"), "unexpected output:\n{output}");
         }
 
         #[test]

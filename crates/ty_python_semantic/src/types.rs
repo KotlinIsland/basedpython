@@ -294,6 +294,7 @@ pub(crate) mod told_classes;
 pub(crate) mod trailing_lambda;
 mod tuple;
 pub(crate) mod type_alias;
+pub mod type_arguments;
 mod type_expansion;
 pub(crate) mod type_fn;
 mod type_form;

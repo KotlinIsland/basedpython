@@ -18,9 +18,9 @@ and keyword args are forwarded in source order
 
 ## type subscripts
 
-when the value is a known generic class, kw subscripts lower to a positional
-type subscript instead of a `__getitem__` call. unbound typevars fall back to
-their declared defaults:
+when the value is a known generic class or type alias, kw subscripts lower to a
+positional type subscript instead of a `__getitem__` call. unbound typevars fall
+back to their declared defaults:
 
 ```by
 class A[T = int, R = str]: ...
@@ -105,3 +105,27 @@ a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, �
 
 this is `.by` only — python's subscript grammar has no keyword form, so a hint
 there would spell something the file cannot be written as
+
+## editor support
+
+inside the brackets of a generic class, type alias or function, the editor
+treats its type parameters the way it treats a function's parameters in a call:
+
+```by
+class Cache[Key, /, Value = int]: ...
+
+c: Cache[str, Val]  # completes to `Value=`, signature help shows `Cache[Key, /, Value = int]`
+```
+
+- completion offers each type parameter that may be given by name and isn't yet
+    as a keyword field (`Value=`)
+- signature help shows the type parameter list, with its bounds, defaults and
+    separators, and highlights the parameter the type argument at the cursor
+    binds to, whether it is given by position or by name
+- go-to-definition and hover on the name of a keyword field (`Value` in
+    `Cache[str, Value=int]`) reach the type parameter it names
+- find-references and rename on a type parameter include the keyword fields
+    that name it, in every file
+
+the keyword fields are `.by` only, so a `.py` file gets signature help but no
+keyword completions

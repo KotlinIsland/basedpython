@@ -34,7 +34,8 @@ pub use semantic_model::{
     Completion, DjangoLookupArgument, ExpectedStringLiteralCompletion, ExtensionOperatorRewrite,
     HasDefinition, HasType, ImplicitReceiverReference, LoweringModel, MemberDefinition,
     MethodReceiver, NameKind, PreludeDunderReceiver, ReferencePaths, SemanticModel,
-    basedpython_augmented_assignment_type, basedpython_class_type, star_imported_names,
+    SubscriptTypeArguments, basedpython_augmented_assignment_type, basedpython_class_type,
+    star_imported_names,
 };
 use std::hash::BuildHasherDefault;
 pub use suppression::UNUSED_IGNORE_COMMENT;

@@ -77,6 +77,21 @@ def f(c: C[int, str, bytes, bool]):
     reveal_type(c)  # revealed: C[int, str, bytes, bool]
 ```
 
+## a variadic takes the type arguments a keyword-only parameter after it leaves
+
+a keyword-only type parameter after a `*Ts` takes no positional type argument, so the variadic takes
+the whole run, as `*args` does before a keyword-only parameter
+
+```by
+class C[*Ts, *, K]: ...
+
+def f(c: C[int, str, K=bool]):
+    reveal_type(c)  # revealed: C[int, str, bool]
+
+# error: [invalid-type-arguments] "No type argument provided for required type variable `K` of class `C`"
+def g(c: C[int, str]): ...
+```
+
 ## a variadic cannot be given by name
 
 a `*Ts` variadic binds an unknown-length run of positions, so it cannot be given by name — the same

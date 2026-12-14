@@ -21,6 +21,7 @@ use ty_python_semantic::types::ide_support::SealedListing;
 use ty_python_semantic::types::repeated_underscore::{
     RepeatedUnderscoreRead, UnderscoreLowering, UnderscoreRefusal,
 };
+use ty_python_semantic::types::type_arguments::{TypeParameterShape, fixed_default};
 use ty_python_semantic::types::{
     DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution, SpecialFormType,
     Type, UnpackedKwargs, character,
@@ -83,23 +84,14 @@ pub(crate) enum UnpackedKwargsLowering {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubscriptTypeParam {
     pub(crate) name: String,
-    pub(crate) kind: SubscriptTypeParamKind,
+    pub(crate) kind: TypeParameterShape,
     /// whether a `/` or bare `*` restricts it to position or to name
     pub(crate) given: ruff_python_ast::TypeParamKind,
     pub(crate) has_default: bool,
     /// the declared default, spelled for the emitted file, for a class, whose specialization
-    /// writes it out
+    /// writes it out. `None` too for a default that names another type parameter, which has no
+    /// spelling of its own
     pub(crate) spelled_default: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SubscriptTypeParamKind {
-    /// takes one type argument
-    Single,
-    /// a `*Ts`, which takes a run of positional type arguments
-    Variadic,
-    /// a `**Kwargs`, which takes every keyword type argument as one of its fields
-    KeywordVariadic,
 }
 
 /// basedpython: one inferred argument of a base's subscript, spelled for the emitted file
@@ -844,10 +836,13 @@ pub(crate) trait TypeInfo {
     /// at all; either way the annotation widens to `str`
     fn template_literal_strings(&self, expr: &Expr) -> Option<Vec<String>>;
 
-    /// the type parameters a subscript of `value` binds its type arguments to, in declaration
-    /// order, as the checker reads them: a generic class's, a function's, or a bound method's.
-    /// `None` when `value` is none of those, or is not generic
-    fn subscript_type_params(&self, value: &Expr) -> Option<Vec<SubscriptTypeParam>>;
+    /// the type parameters `subscript` binds its type arguments to, in declaration order, as the
+    /// checker reads them: a generic class's, a type alias's, a function's, or a bound method's.
+    /// `None` when `subscript` specializes none of those
+    fn subscript_type_params(
+        &self,
+        subscript: &ruff_python_ast::ExprSubscript,
+    ) -> Option<Vec<SubscriptTypeParam>>;
 
     /// whether subscripting `expr` is a runtime `__getitem__` call rather than
     /// a type specialization, which decides what a keyword subscript on it
@@ -1761,10 +1756,14 @@ impl TypeInfo for LoweringModel<'_> {
         )
     }
 
-    fn subscript_type_params(&self, value: &Expr) -> Option<Vec<SubscriptTypeParam>> {
+    fn subscript_type_params(
+        &self,
+        subscript: &ruff_python_ast::ExprSubscript,
+    ) -> Option<Vec<SubscriptTypeParam>> {
         let db = self.db();
-        let context = self.subscript_generic_context(value)?;
-        let spells_defaults = !self.subscripts_a_function(value);
+        let context = self.subscript_generic_context(subscript)?;
+        let env = self.program_environment();
+        let spells_defaults = !self.subscripts_a_function(&subscript.value);
         Some(
             context
                 .variables(db)
@@ -1772,17 +1771,11 @@ impl TypeInfo for LoweringModel<'_> {
                 .map(|(index, typevar)| SubscriptTypeParam {
                     name: typevar.name(db).to_string(),
                     given: context.type_param_kind(db, index),
-                    kind: if typevar.is_typevartuple(db) {
-                        SubscriptTypeParamKind::Variadic
-                    } else if typevar.is_keyword_variadic(db) {
-                        SubscriptTypeParamKind::KeywordVariadic
-                    } else {
-                        SubscriptTypeParamKind::Single
-                    },
+                    kind: TypeParameterShape::of(db, typevar),
                     has_default: typevar.default_type(db).is_some(),
-                    spelled_default: typevar.default_type(db).filter(|_| spells_defaults).map(
-                        |default| display_for_python(db, &self.program_environment(), default),
-                    ),
+                    spelled_default: fixed_default(db, &env, typevar)
+                        .filter(|_| spells_defaults)
+                        .map(|default| display_for_python(db, &env, default)),
                 })
                 .collect(),
         )

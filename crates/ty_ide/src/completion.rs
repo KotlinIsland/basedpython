@@ -36,11 +36,12 @@ use ty_python_semantic::types::ide_support::{
     extension_members, is_awaitable, is_known_assignable_to, overridable_members,
     takes_no_arguments, value_supports,
 };
+use ty_python_semantic::types::type_arguments::parameters_given_by_name;
 use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
     Completion as SemanticCompletion, FixtureCompletion, HasDefinition, NameKind, ParameterSlot,
-    ResolvedDefinition, SemanticModel, fixture_parameter_completions, fixture_string_completions,
-    implicit_names,
+    ResolvedDefinition, SemanticModel, SubscriptTypeArguments, fixture_parameter_completions,
+    fixture_string_completions, implicit_names,
     types::{CycleDetector, KnownClass, Type},
 };
 
@@ -53,6 +54,7 @@ use crate::goto::Definitions;
 use crate::import_order;
 use crate::override_members;
 use crate::pytest_markers::offered_markers;
+use crate::signature_help::{is_within_subscript_brackets, subscript_signature_help};
 use crate::symbols::QueryPattern;
 use crate::{Db, all_symbols, signature_help};
 use ruff_db::files::File;
@@ -3200,6 +3202,29 @@ fn add_argument_completions<'db>(
                 }
                 return;
             }
+            // basedpython: nor in the value of a keyword field of a subscript
+            ast::AnyNodeRef::ExprNamed(named)
+                if named.label().is_some() && named.value.range().contains_range(cursor.range) =>
+            {
+                return;
+            }
+            ast::AnyNodeRef::ExprSubscript(subscript)
+                if is_within_subscript_brackets(subscript, cursor.offset)
+                    && let Some(type_arguments) = model.subscript_type_arguments(subscript) =>
+            {
+                // a `.py` file has no keyword fields to complete
+                if model.file().source_type(db).is_basedpython() {
+                    add_type_argument_keyword_completions(
+                        db,
+                        model,
+                        cursor,
+                        subscript,
+                        &type_arguments,
+                        completions,
+                    );
+                }
+                return;
+            }
             ast::AnyNodeRef::StmtClassDef(class_def) => {
                 if let Some(arguments) = class_def.arguments.as_deref()
                     && arguments.range().contains_range(cursor.range)
@@ -3290,6 +3315,51 @@ fn add_function_arg_completions<'db>(
                 || p.is_keyword_variadic
                 || !set_function_args.insert(p.name.as_str())
             {
+                continue;
+            }
+            let mut builder = CompletionBuilder::argument(&p.name).ty(p.ty);
+            if let Some(ref docs) = p.documentation {
+                builder = builder.documentation(docs);
+            }
+            completions.add(builder);
+        }
+    }
+}
+
+/// basedpython: adds a keyword field (`Foo=`) for each type parameter of the generic `subscript`
+/// specializes that a keyword can name and no keyword names yet, when the cursor is where a type
+/// argument of the subscript is written rather than inside one (`A[list[<CURSOR>]]`)
+fn add_type_argument_keyword_completions<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    cursor: &ContextCursor<'_>,
+    subscript: &ast::ExprSubscript,
+    type_arguments: &SubscriptTypeArguments<'_, 'db>,
+    completions: &mut Completions<'db>,
+) {
+    let index = type_arguments.argument_at(cursor.offset);
+    if type_arguments
+        .arguments
+        .get(index)
+        .is_some_and(|argument| !argument.is_name_expr())
+    {
+        return;
+    }
+    let Some(sig_help) = subscript_signature_help(db, model, subscript, index) else {
+        return;
+    };
+    let nameable: FxHashSet<usize> = parameters_given_by_name(&type_arguments.parameters).collect();
+    let named: FxHashSet<&str> = type_arguments
+        .arguments
+        .iter()
+        .filter_map(|argument| match argument {
+            ast::Expr::Named(named) => named.label().map(|label| label.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    for sig in &sig_help.signatures {
+        for (index, p) in sig.parameters.iter().enumerate() {
+            if !nameable.contains(&index) || named.contains(p.name.as_str()) {
                 continue;
             }
             let mut builder = CompletionBuilder::argument(&p.name).ty(p.ty);
@@ -9012,6 +9082,181 @@ foo(bar=1, b<CURSOR>
         assert_snapshot!(
             builder.skip_keywords().skip_builtins().skip_auto_import().build().snapshot(),
             @"baz="
+        );
+    }
+
+    /// basedpython: inside the brackets of a generic, its type parameters complete as keyword
+    /// fields
+    #[test]
+    fn subscript_type_parameter_keyword_fields() {
+        let snapshot = CursorTest::builder()
+            .source(
+                "main.by",
+                "\
+class A[Foo]
+
+A[F<CURSOR>]
+",
+            )
+            .completion_test_builder()
+            .skip_keywords()
+            .skip_builtins()
+            .skip_auto_import()
+            .build()
+            .snapshot();
+
+        assert_snapshot!(snapshot, @"Foo=");
+    }
+
+    /// a positional-only type parameter, a variadic one and one already named take no keyword
+    #[test]
+    fn subscript_type_parameter_keyword_fields_some_set() {
+        let snapshot = CursorTest::builder()
+            .source(
+                "main.by",
+                "\
+class A[First, /, Second, Third, *Rest]
+
+x: A[int, Third=str, <CURSOR>]
+",
+            )
+            .completion_test_builder()
+            .filter(|completion| {
+                completion
+                    .insert
+                    .as_deref()
+                    .is_some_and(|insert| insert.ends_with('='))
+            })
+            .build()
+            .snapshot();
+
+        assert_snapshot!(snapshot, @"Second=");
+    }
+
+    #[test]
+    fn subscript_type_parameter_keyword_fields_of_a_type_alias_and_a_function() {
+        let fields = |source: &str| {
+            CursorTest::builder()
+                .source("main.by", source)
+                .completion_test_builder()
+                .filter(|completion| {
+                    completion
+                        .insert
+                        .as_deref()
+                        .is_some_and(|insert| insert.ends_with('='))
+                })
+                .build()
+                .snapshot()
+        };
+
+        assert_snapshot!(fields("type Pair[First, Second] = tuple[First, Second]\nx: Pair[<CURSOR>]\n"), @"
+        First=
+        Second=
+        ");
+        assert_snapshot!(fields("def f[T]() -> object:\n    return T\nf[<CURSOR>]()\n"), @"T=");
+    }
+
+    /// the value of a keyword field is a type, not another field
+    #[test]
+    fn subscript_type_parameter_keyword_field_value() {
+        let snapshot = CursorTest::builder()
+            .source(
+                "main.by",
+                "\
+class A[Foo, Bar]
+
+x: A[Foo=<CURSOR>]
+",
+            )
+            .completion_test_builder()
+            .filter(|completion| {
+                completion
+                    .insert
+                    .as_deref()
+                    .is_some_and(|insert| insert.ends_with('='))
+            })
+            .build()
+            .snapshot();
+
+        assert_snapshot!(snapshot, @"<No completions found after filtering out completions>");
+    }
+
+    /// a `.py` subscript has no keyword fields
+    #[test]
+    fn subscript_type_parameter_keyword_fields_in_python() {
+        let snapshot = completion_test_builder(
+            "\
+class A[Foo]: ...
+
+A[F<CURSOR>]
+",
+        )
+        .filter(|completion| {
+            completion
+                .insert
+                .as_deref()
+                .is_some_and(|insert| insert.ends_with('='))
+        })
+        .build()
+        .snapshot();
+
+        assert_snapshot!(snapshot, @"<No completions found after filtering out completions>");
+    }
+
+    /// basedpython: the keyword fields completion offers at `<CURSOR>` in a `.by` file
+    fn keyword_field_completions(source: &str) -> String {
+        CursorTest::builder()
+            .source("main.by", source)
+            .completion_test_builder()
+            .filter(|completion| {
+                completion
+                    .insert
+                    .as_deref()
+                    .is_some_and(|insert| insert.ends_with('='))
+            })
+            .build()
+            .snapshot()
+    }
+
+    /// with a keyword-variadic pack every keyword is one of its fields, so none names a type
+    /// parameter
+    #[test]
+    fn subscript_type_parameter_keyword_fields_with_a_keyword_pack() {
+        assert_snapshot!(
+            keyword_field_completions("class A[T, **Kw]\n\nx: A[<CURSOR>]\n"),
+            @"<No completions found after filtering out completions>",
+        );
+    }
+
+    /// inside a type argument the cursor is where that type's own parts are written
+    #[test]
+    fn subscript_type_parameter_keyword_fields_inside_a_type_argument() {
+        assert_snapshot!(
+            keyword_field_completions("class A[Foo]\n\nx: A[int | <CURSOR>]\n"),
+            @"<No completions found after filtering out completions>",
+        );
+        assert_snapshot!(
+            keyword_field_completions(
+                "from typing import Literal\n\nclass A[Foo]\n\nx: A[Literal[\"a\", <CURSOR>]]\n",
+            ),
+            @"<No completions found after filtering out completions>",
+        );
+        assert_snapshot!(
+            keyword_field_completions("class A[**Foo]\n\nx: A[[int, <CURSOR>]]\n"),
+            @"<No completions found after filtering out completions>",
+        );
+    }
+
+    /// `tuple[...]` is a special form, and a type decoration's decorator is metadata
+    #[test]
+    fn subscript_type_parameter_keyword_fields_of_special_subscripts() {
+        assert_snapshot!(
+            keyword_field_completions("x: tuple[<CURSOR>]\n"),
+            @"<No completions found after filtering out completions>",
+        );
+        assert_snapshot!(
+            keyword_field_completions("class Gen[T]\n\nx: @Gen in<CURSOR>\n"),
+            @"<No completions found after filtering out completions>",
         );
     }
 

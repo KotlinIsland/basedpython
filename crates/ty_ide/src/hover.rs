@@ -6048,6 +6048,78 @@ def function():
         ");
     }
 
+    /// basedpython: the name of a keyword field of a subscript shows the type parameter it gives a
+    /// type argument
+    #[test]
+    fn hover_type_argument_keyword() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                class A[Foo: int]:
+                    def get(self) -> Foo: ...
+
+                x: A[F<CURSOR>oo=bool]
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @"
+        type parameter Foo
+        ---------------------------------------------
+        Foo (covariant)
+        ---------------------------------------------
+        type parameter `Foo`
+        ---
+        ```python
+        Foo (covariant)
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> main.by:5:6
+          |
+        5 | x: A[Foo=bool]
+          |      ^-^
+          |      ||
+          |      |Cursor offset
+          |      source
+        ");
+    }
+
+    #[test]
+    fn hover_type_parameter_use_in_a_by_generic() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                class A[Foo]:
+                    def get(self) -> F<CURSOR>oo: ...
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @"
+        type parameter Foo
+        ---------------------------------------------
+        Foo (covariant)
+        ---------------------------------------------
+        type parameter `Foo`
+        ---
+        ```python
+        Foo (covariant)
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> main.by:3:22
+          |
+        3 |     def get(self) -> Foo: ...
+          |                      ^-^
+          |                      ||
+          |                      |Cursor offset
+          |                      source
+        ");
+    }
+
     #[test]
     fn hover_typevar_spec_stmt() {
         let test = hover_test(

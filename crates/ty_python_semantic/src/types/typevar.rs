@@ -530,7 +530,11 @@ impl<'db> TypeVarInstance<'db> {
     ///
     /// [`bound_or_constraints`](Self::bound_or_constraints) therefore hides it, and this is the
     /// only way to reach it.
-    fn pack_bound(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Option<Type<'db>> {
+    pub(crate) fn pack_bound(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
         if !self.is_pack(db) {
             return None;
         }
@@ -1784,7 +1788,7 @@ impl<'db> BoundTypeVarInstance<'db> {
         self.kind(db).is_paramspec()
     }
 
-    pub fn is_keyword_variadic(self, db: &'db dyn Db) -> bool {
+    pub(crate) fn is_keyword_variadic(self, db: &'db dyn Db) -> bool {
         self.kind(db).is_keyword_variadic()
     }
 

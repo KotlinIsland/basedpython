@@ -40,6 +40,10 @@ use crate::types::subscript::{
 };
 use crate::types::template::{Written, WrittenType};
 use crate::types::tuple::{Tuple, TupleSpecBuilder, TupleType, VariableSegment};
+use crate::types::type_arguments::{
+    TypeArgumentError, TypeArgumentParameter, TypeArgumentSlot, bind_type_arguments,
+    type_argument_nodes,
+};
 use crate::types::typed_dict::{
     TypedDictAssignmentKind, TypedDictExtraItems, TypedDictField, TypedDictKeyAssignment,
 };
@@ -1231,22 +1235,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             source_index: usize,
         }
 
-        /// What a basedpython keyword-form type subscript binds to one typevar slot.
-        enum KeywordSlot<'ast> {
-            /// A single type argument, given either by keyword or positionally.
-            Bound(&'ast ast::Expr),
-            /// The `name=type` fields collected for a keyword-variadic pack, in source order.
-            Pack(Vec<(&'ast ast::name::Name, &'ast ast::Expr)>),
-            /// The run of positional arguments a `*Ts` variadic absorbs, in source order.
-            Variadic(Vec<&'ast ast::Expr>),
-            /// A keyword argument named a type variable that cannot be given by name (a `*Ts`
-            /// variadic). The expression is still type-checked, and the slot is filled with the
-            /// gradual form so no cascading missing-argument error is reported.
-            Invalid(&'ast ast::Expr),
-            /// Nothing was provided; fall back to the typevar's declared default.
-            Default,
-        }
-
         let env = self.program_environment();
         let db = self.db();
         let slice_node = subscript.slice.as_ref();
@@ -1258,54 +1246,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // a keyword argument means: with a pack, `A[foo=int]` names a *field*; without one,
         // `A[T=int]` names a *typevar*. the two spellings can't be mixed, so any other typevar
         // in a pack's context is specialized positionally
-        let keyword_pack_index = generic_context.and_then(|context| {
+        let has_keyword_pack = generic_context.is_some_and(|context| {
             context
                 .variables(db)
-                .position(|typevar| typevar.is_keyword_variadic(db))
+                .any(|typevar| typevar.is_keyword_variadic(db))
         });
-        let (type_arguments, store_inferred_type_arguments) = match slice_node {
-            // basedpython: an anonymous named tuple `(name: T, ...)` is a
-            // single type expression, not a list of generic arguments.
-            ast::Expr::Tuple(tuple) if tuple.is_anon_named_tuple => {
-                (std::slice::from_ref(slice_node), false)
-            }
-            // basedpython: a Parameters spec `(int, str, /, name: T)` is a
-            // single subscript argument bound to a `ParamSpec`-shaped type
-            // variable. inference treats it as one type expression.
-            //
-            // only the parenthesized spec form qualifies. a `name=T` label on its own means the
-            // keyword-subscript form instead — `A[R=str, T=int]` binds typevars by name, and
-            // `A[bytes, foo=int]` on a keyword-pack context binds the pack's fields
-            ast::Expr::Tuple(tuple)
-                if (tuple.is_parameter_shape
-                    || tuple.parameter_slash().is_some()
-                    || tuple.parameter_star().is_some())
-                    && keyword_pack_index.is_none() =>
-            {
-                (std::slice::from_ref(slice_node), false)
-            }
-            // basedpython: a parenthesized tuple slice like `Iterable[(K, V)]`
-            // is the tuple-literal type sugar (equivalent to
-            // `Iterable[tuple[K, V]]`), a single type argument. unparenthesized
-            // tuples remain the standard multi-arg subscript form
-            // (`dict[K, V]`).
-            // `A[()]` on a keyword-pack context is the empty pack, not the empty tuple type
-            ast::Expr::Tuple(tuple)
-                if tuple.parenthesized
-                    && self.is_basedpython_file()
-                    && !(tuple.elts.is_empty() && keyword_pack_index.is_some()) =>
-            {
-                (std::slice::from_ref(slice_node), false)
-            }
-            ast::Expr::Tuple(tuple) => {
-                if exactly_one_paramspec && !tuple.elts.is_empty() {
-                    (std::slice::from_ref(slice_node), false)
-                } else {
-                    (tuple.elts.as_slice(), true)
-                }
-            }
-            _ => (std::slice::from_ref(slice_node), false),
-        };
+        let (type_arguments, store_inferred_type_arguments) =
+            type_argument_nodes(db, slice_node, generic_context, self.is_basedpython_file());
 
         let typevars: Vec<_> =
             generic_context.map_or_default(|context| context.variables(db).collect());
@@ -1320,114 +1267,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // fall through to their declared default (or error if none).
         // `bp_kw_slots[i] = Some(expr)` if typevar i has a bound expr,
         // `None` if it should fall back to the declared default
-        let has_keyword_argument = type_arguments.iter().any(|e| {
-            matches!(
-                e,
-                ast::Expr::Named(n) if matches!(
-                    n.target.as_ref(),
-                    ast::Expr::Name(name) if matches!(name.ctx, ast::ExprContext::Invalid)
-                )
-            )
-        });
+        let has_keyword_argument = type_arguments
+            .iter()
+            .any(|e| matches!(e, ast::Expr::Named(n) if n.label().is_some()));
         // a separated list also takes this path when every argument is positional, so that a
         // keyword-only type variable filled by position is still caught
         // a context to bind names against is what this path needs: without one there is no
         // type parameter a keyword could name, and the positional path reports the arguments
-        let bp_kw_slots: Option<Vec<KeywordSlot<'_>>> = if self.is_basedpython_file()
+        let bp_kw_slots: Option<Vec<TypeArgumentSlot<'_>>> = if self.is_basedpython_file()
             && let Some(generic_context) = generic_context
             && (has_keyword_argument
-                || keyword_pack_index.is_some()
+                || has_keyword_pack
                 || generic_context.has_type_param_separators(db))
         {
-            // source order, so leftover-argument diagnostics are reported deterministically
-            let mut keywords: Vec<(&ast::name::Name, &ast::Expr)> = Vec::new();
-            let mut pack_fields: Vec<(&ast::name::Name, &ast::Expr)> = Vec::new();
-            let mut positional: Vec<&ast::Expr> = Vec::new();
-            for expr in type_arguments {
-                if let ast::Expr::Named(n) = expr
-                    && let ast::Expr::Name(name) = n.target.as_ref()
-                    && matches!(name.ctx, ast::ExprContext::Invalid)
-                {
-                    if keyword_pack_index.is_some() {
-                        pack_fields.push((&name.id, n.value.as_ref()));
-                    } else {
-                        keywords.push((&name.id, n.value.as_ref()));
-                    }
-                } else {
-                    positional.push(expr);
-                }
-            }
-            let mut by_name: rustc_hash::FxHashMap<&str, &ast::Expr> = keywords
-                .iter()
-                .map(|(name, expr)| (name.as_str(), *expr))
-                .collect();
-            let mut slots: Vec<KeywordSlot<'_>> = Vec::with_capacity(typevars_len);
-            let mut positional_iter = positional.into_iter();
-            for (index, tv) in typevars.iter().enumerate() {
-                let kind = generic_context.type_param_kind(db, index);
-                if keyword_pack_index == Some(index) {
-                    slots.push(KeywordSlot::Pack(std::mem::take(&mut pack_fields)));
-                } else if let Some(expr) = by_name.remove(tv.name(db).as_str()) {
-                    // basedpython: a `*Ts` variadic cannot be given by name, the same way `*args`
-                    // rejects a keyword argument — it binds an unknown-length run of positions, so
-                    // a single `Ts=int` is meaningless
-                    if tv.is_typevartuple(db) {
-                        if let Some(builder) =
-                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, expr)
-                        {
-                            builder.into_diagnostic(format_args!(
-                                "Type variable `{}` is variadic and cannot be given by name",
-                                tv.name(db),
-                            ));
-                        }
-                        slots.push(KeywordSlot::Invalid(expr));
-                    } else {
-                        // basedpython: `/` and a bare `*` restrict how a type argument may be
-                        // given, exactly as they do for a value parameter
-                        if kind == ast::TypeParamKind::PositionalOnly
-                            && let Some(builder) =
-                                self.context.report_lint(&INVALID_TYPE_ARGUMENTS, expr)
-                        {
-                            builder.into_diagnostic(format_args!(
-                                "Type variable `{}` is positional-only",
-                                tv.name(db),
-                            ));
-                        }
-                        slots.push(KeywordSlot::Bound(expr));
-                    }
-                } else if tv.is_typevartuple(db) {
-                    // basedpython: a variadic absorbs every positional argument the parameters
-                    // after it don't need — those claim theirs from the back, and a slot given
-                    // by name or a keyword pack claims none at all. this is the same rule the
-                    // positional path applies, restated here because a keyword-variadic pack
-                    // (or any keyword argument) routes the whole subscript through these slots
-                    let claimed_after = typevars[index + 1..]
-                        .iter()
-                        .enumerate()
-                        .filter(|(offset, later)| {
-                            keyword_pack_index != Some(index + 1 + offset)
-                                && !by_name.contains_key(later.name(db).as_str())
-                        })
-                        .count();
-                    let run = positional_iter.len().saturating_sub(claimed_after);
-                    slots.push(KeywordSlot::Variadic(
-                        positional_iter.by_ref().take(run).collect(),
-                    ));
-                } else if let Some(expr) = positional_iter.next() {
-                    if kind == ast::TypeParamKind::KeywordOnly
-                        && let Some(builder) =
-                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, expr)
-                    {
-                        builder.into_diagnostic(format_args!(
-                            "Type variable `{}` is keyword-only",
-                            tv.name(db),
-                        ));
-                    }
-                    slots.push(KeywordSlot::Bound(expr));
-                } else {
-                    slots.push(KeywordSlot::Default);
-                }
-            }
+            let parameters = TypeArgumentParameter::of_context(db, generic_context);
+            let binding = bind_type_arguments(&parameters, type_arguments);
             // arguments that reached no slot would otherwise be dropped, silently specializing
             // the class to something the source never asked for
             let described = || {
@@ -1435,28 +1289,78 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .map(|description| format!(" for {description}"))
                     .unwrap_or_default()
             };
-            for extra in positional_iter {
-                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, extra) {
-                    builder.into_diagnostic(format_args!(
-                        "Too many type arguments{}: expected {typevars_len}",
-                        described(),
-                    ));
+            for error in &binding.errors {
+                match *error {
+                    // basedpython: a `*Ts` variadic cannot be given by name, the same way `*args`
+                    // rejects a keyword argument — it binds an unknown-length run of positions, so
+                    // a single `Ts=int` is meaningless
+                    TypeArgumentError::VariadicByName {
+                        parameter,
+                        argument,
+                    } => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, argument)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "Type variable `{}` is variadic and cannot be given by name",
+                                parameters[parameter].name,
+                            ));
+                        }
+                    }
+                    // basedpython: `/` and a bare `*` restrict how a type argument may be
+                    // given, exactly as they do for a value parameter
+                    TypeArgumentError::PositionalOnlyByName {
+                        parameter,
+                        argument,
+                    } => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, argument)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "Type variable `{}` is positional-only",
+                                parameters[parameter].name,
+                            ));
+                        }
+                    }
+                    TypeArgumentError::KeywordOnlyByPosition {
+                        parameter,
+                        argument,
+                    } => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, argument)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "Type variable `{}` is keyword-only",
+                                parameters[parameter].name,
+                            ));
+                        }
+                    }
+                    TypeArgumentError::Unmatched(argument) => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, argument)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "Too many type arguments{}: expected {typevars_len}",
+                                described(),
+                            ));
+                        }
+                        self.infer_type_expression(argument);
+                    }
+                    // the parser reports a keyword given twice
+                    TypeArgumentError::DuplicateName { .. } => {}
+                    TypeArgumentError::UnknownName { name, .. } => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, subscript)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "No type variable named `{name}`{}",
+                                described(),
+                            ));
+                        }
+                    }
                 }
-                self.infer_type_expression(extra);
             }
-            for (name, _) in keywords
-                .iter()
-                .filter(|(name, _)| by_name.contains_key(name.as_str()))
-            {
-                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, subscript)
-                {
-                    builder.into_diagnostic(format_args!(
-                        "No type variable named `{name}`{}",
-                        described(),
-                    ));
-                }
-            }
-            Some(slots)
+            Some(binding.slots)
         } else {
             None
         };
@@ -1469,7 +1373,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let defaults: Vec<String> = typevars
                     .iter()
                     .zip(slots.iter())
-                    .filter(|(_, slot)| matches!(slot, KeywordSlot::Default))
+                    .filter(|(_, slot)| matches!(slot, TypeArgumentSlot::Default))
                     .filter_map(|(typevar, _)| typevar.default_type(db))
                     .map(|default| {
                         default
@@ -1492,7 +1396,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let mut missing_typevars: Vec<_> = Vec::new();
             for (typevar, slot) in typevars.iter().zip(slots.iter()) {
                 match slot {
-                    KeywordSlot::Bound(expr) => {
+                    TypeArgumentSlot::Given(expr) => {
                         let provided_type = self.infer_type_expression(expr);
                         if self
                             .check_type_argument_bounds(
@@ -1511,7 +1415,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             specialization_types.push(Some(provided_type));
                         }
                     }
-                    KeywordSlot::Pack(fields) => {
+                    TypeArgumentSlot::Pack(fields) => {
                         let parameters = Parameters::standard(fields.iter().map(|(name, expr)| {
                             let field_type = self.infer_type_expression(expr);
                             Parameter::keyword_only((*name).clone()).with_annotated_type(field_type)
@@ -1520,7 +1424,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.check_pack_bound(*typevar, provided_type, subscript);
                         specialization_types.push(Some(provided_type));
                     }
-                    KeywordSlot::Variadic(exprs) => {
+                    TypeArgumentSlot::Run(exprs) => {
                         let mut tuple_builder = TupleSpecBuilder::with_capacity(exprs.len());
                         for expr in exprs.iter().copied() {
                             let previously_in_valid_unpack_context = self
@@ -1548,13 +1452,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.check_pack_bound(*typevar, provided_type, subscript);
                         specialization_types.push(Some(provided_type));
                     }
-                    KeywordSlot::Invalid(expr) => {
+                    TypeArgumentSlot::NamedVariadic(expr) => {
                         // still type-check the expression so its own diagnostics fire, then fill
                         // the slot gradually — the variadic error was already reported
                         let _ = self.infer_type_expression(expr);
                         specialization_types.push(Some(Type::unknown()));
                     }
-                    KeywordSlot::Default => {
+                    TypeArgumentSlot::Default => {
                         if typevar.default_type(db).is_some() {
                             specialization_types.push(None);
                         } else {

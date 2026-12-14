@@ -600,10 +600,17 @@ pub(crate) fn has_any_external_visible_definitions(
                                 )
                         })
                 }
-                ScopeKind::TypeParams
-                | ScopeKind::Function
-                | ScopeKind::Lambda
-                | ScopeKind::TypeAlias => false,
+                // basedpython: a keyword field (`A[Foo=int]`) names a type parameter wherever its
+                // generic is used, so one of a generic that other files can reach is theirs too
+                ScopeKind::TypeParams => {
+                    let index = ty_python_core::semantic_index(db, definition.program_file(db));
+                    index
+                        .parent_scope(definition.file_scope(db))
+                        .is_some_and(|parent| {
+                            matches!(parent.kind(), ScopeKind::Module | ScopeKind::Class)
+                        })
+                }
+                ScopeKind::Function | ScopeKind::Lambda | ScopeKind::TypeAlias => false,
             }
         }
         ResolvedDefinition::Module(_) | ResolvedDefinition::FileWithRange(_) => true,
@@ -1805,10 +1812,38 @@ def outer():
     return x
 ",
             ),
-            ("type parameters", "type Alias[T<CURSOR>] = list[T]"),
+            // basedpython: a type parameter of a generic other files can reach is theirs too,
+            // see `type_parameters_of_a_reachable_generic_leave_the_file`
+            (
+                "type parameters",
+                "
+def f():
+    type Alias[T<CURSOR>] = list[T]
+",
+            ),
         ] {
             let test = cursor_test(source);
             assert!(!cursor_target_is_externally_visible(&test), "{case}");
+        }
+    }
+
+    /// basedpython: a keyword field (`Alias[T=int]`) names a type parameter in any file that uses
+    /// its generic
+    #[test]
+    fn type_parameters_of_a_reachable_generic_leave_the_file() {
+        for (case, source) in [
+            ("type alias", "type Alias[T<CURSOR>] = list[T]"),
+            ("class", "class A[T<CURSOR>]: ..."),
+            (
+                "method",
+                "
+class A:
+    def m[T<CURSOR>](self, x: T) -> T: ...
+",
+            ),
+        ] {
+            let test = cursor_test(source);
+            assert!(cursor_target_is_externally_visible(&test), "{case}");
         }
     }
 }

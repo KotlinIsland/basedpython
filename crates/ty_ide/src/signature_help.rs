@@ -21,7 +21,7 @@ use ty_python_core::ProgramFile;
 use ty_python_semantic::types::Type;
 use ty_python_semantic::types::ide_support::{
     CallSignatureDetails, CallSignatureParameter, call_signature_details,
-    find_active_signature_from_details,
+    find_active_signature_from_details, subscript_signature_details,
 };
 use ty_python_semantic::{SemanticModel, with_display_for_file};
 
@@ -95,10 +95,15 @@ fn signature_help_inner<'db>(
     let parsed = parsed_module(db, python_file).load(db);
     let source = source_text(db, python_file.file(db));
 
-    // Get the call expression at the given position.
-    let (call_expr, current_arg_index) = get_call_expr(db, &parsed, &source, offset)?;
-
     let model = SemanticModel::new(db, file);
+
+    // Get the call expression at the given position.
+    let (call_expr, current_arg_index) = match get_callee(db, &model, &parsed, &source, offset)? {
+        Callee::Call(call_expr, current_arg_index) => (call_expr, current_arg_index),
+        Callee::Subscript(subscript, current_arg_index) => {
+            return subscript_signature_help(db, &model, subscript, current_arg_index);
+        }
+    };
 
     // Get signature details from the semantic analyzer.
     let signature_details: Vec<CallSignatureDetails<'_>> =
@@ -125,14 +130,22 @@ fn signature_help_inner<'db>(
     })
 }
 
-/// Returns the innermost call expression that contains the specified offset
-/// and the index of the argument that the offset maps to.
-fn get_call_expr<'ast>(
+/// what signature help shows the parameters of, with the index of the argument the cursor is in
+enum Callee<'ast> {
+    Call(&'ast ast::ExprCall, usize),
+    /// basedpython: a subscript of a generic, whose type parameters its type arguments bind to
+    Subscript(&'ast ast::ExprSubscript, usize),
+}
+
+/// the innermost call, or basedpython subscript of a generic, that contains `offset`, with the
+/// index of the argument `offset` maps to
+fn get_callee<'ast>(
     db: &dyn Db,
+    model: &SemanticModel<'_>,
     parsed: &'ast ruff_db::parsed::ParsedModuleRef,
     source: &str,
     offset: TextSize,
-) -> Option<(&'ast ast::ExprCall, usize)> {
+) -> Option<Callee<'ast>> {
     let root_node: AnyNodeRef = parsed.syntax().into();
     let line_range = source.line_range(offset);
     let line = &source[line_range];
@@ -165,6 +178,12 @@ fn get_call_expr<'ast>(
     // within the call site, even at the function name.
     let call = covering_node(root_node, token.range())
         .find_first(|node| {
+            // a subscript shows the type parameters of the generic it specializes while the
+            // cursor is between its brackets
+            if let AnyNodeRef::ExprSubscript(subscript) = node {
+                return is_within_subscript_brackets(subscript, offset)
+                    && model.subscript_generic_context(subscript).is_some();
+            }
             if !node.is_expr_call() {
                 return false;
             }
@@ -185,15 +204,57 @@ fn get_call_expr<'ast>(
         })
         .ok()?;
 
-    // Get the function call expression.
-    let AnyNodeRef::ExprCall(call_expr) = call.node() else {
-        return None;
+    match call.node() {
+        AnyNodeRef::ExprCall(call_expr) => Some(Callee::Call(
+            call_expr,
+            get_argument_index(call_expr, offset),
+        )),
+        AnyNodeRef::ExprSubscript(subscript) => {
+            let index = model
+                .subscript_type_arguments(subscript)?
+                .argument_at(offset);
+            Some(Callee::Subscript(subscript, index))
+        }
+        _ => None,
+    }
+}
+
+/// whether `offset` is between the brackets of `subscript`, which may not be closed yet
+pub(crate) fn is_within_subscript_brackets(
+    subscript: &ast::ExprSubscript,
+    offset: TextSize,
+) -> bool {
+    // a closed subscript ends at the `]` after its slice, and an unclosed one where its slice does
+    let closed = subscript.slice.end() < subscript.end();
+    offset > subscript.value.end() && (!closed || offset < subscript.end())
+}
+
+/// basedpython: the type parameter list of the generic `subscript` specializes, with the one the
+/// type argument at `current_arg_index` binds to active
+pub(crate) fn subscript_signature_help<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    subscript: &ast::ExprSubscript,
+    current_arg_index: usize,
+) -> Option<SignatureHelpInfo<'db>> {
+    let details = subscript_signature_details(model, subscript)?;
+    let documentation = details
+        .definition
+        .and_then(|definition| docstring_for_call_definition(db, definition));
+    let active_parameter = match details.argument_to_parameter_mapping.get(current_arg_index) {
+        Some(parameter) => *parameter,
+        None => details.next_positional_parameter,
     };
-
-    // Determine which argument corresponds to the current cursor location.
-    let current_arg_index = get_argument_index(call_expr, offset);
-
-    Some((call_expr, current_arg_index))
+    let parameters = create_parameters(db, details.parameters, documentation.as_ref());
+    Some(SignatureHelpInfo {
+        signatures: vec![SignatureDetails {
+            label: details.label,
+            documentation,
+            parameters,
+            active_parameter,
+        }],
+        active_signature: Some(0),
+    })
 }
 
 /// Determine which argument is associated with the specified offset.
@@ -1113,6 +1174,28 @@ def ab(a: int, *, c: int):
         assert_snapshot!(test.signature_help_render(), @"
 
         ============== active signature =============
+        A[**P]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        **P
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_paramspec_generic_class_constructor() {
+        let test = cursor_test(
+            r#"
+        class A[**P]: ...
+
+        A[int,](<CURSOR>)
+        "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
         [**P]() -> A[(int, /)]
         ---------------------------------------------
 
@@ -1888,6 +1971,363 @@ def ab(a: int, *, c: int):
             .collect();
         assert_eq!(labels, ["int", "**K"]);
         assert_eq!(active_signature.active_parameter, Some(1));
+    }
+
+    /// basedpython: inside the brackets of a generic, signature help shows its type parameters
+    #[test]
+    fn signature_help_subscript_type_parameters() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[Foo]:
+            """A box of one `Foo`"""
+
+        A[F<CURSOR>]
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[Foo]
+        ---------------------------------------------
+        A box of one `Foo`
+
+        -------------- active parameter -------------
+        Foo
+        ---------------------------------------------
+        ");
+    }
+
+    /// the label writes each type parameter as declared, with the separators of the list
+    #[test]
+    fn signature_help_subscript_type_parameters_with_separators() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[Foo: int = int, /, Bar = str, *, Baz = bytes]
+
+        x: A[int, <CURSOR>]
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[Foo: int = int, /, Bar = str, *, Baz = bytes]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        Bar = str
+        ---------------------------------------------
+        ");
+    }
+
+    /// a keyword makes the type parameter it names active, and a positional argument after it
+    /// the next one no keyword names
+    #[test]
+    fn signature_help_subscript_active_type_parameter_by_name() {
+        let by_name = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[Foo, Bar, *, Baz = bytes]
+
+        x: A[int, Baz=<CURSOR>]
+        "#,
+            )
+            .build();
+        let after_name = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[Foo, Bar]
+
+        x: A[Foo=int, <CURSOR>]
+        "#,
+            )
+            .build();
+
+        let active = |test: &CursorTest| {
+            let help = test.signature_help().expect("Should have signature help");
+            let signature = &help.signatures[help.active_signature.unwrap_or(0)];
+            signature
+                .active_parameter
+                .map(|index| signature.parameters[index].name.clone())
+        };
+        assert_eq!(active(&by_name).as_deref(), Some("Baz"));
+        assert_eq!(active(&after_name).as_deref(), Some("Bar"));
+    }
+
+    #[test]
+    fn signature_help_subscript_type_alias() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        type Pair[First: (int, str), *Rest] = tuple[First, *Rest]
+
+        x: Pair[int, <CURSOR>]
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        Pair[First: (int, str), *Rest]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        *Rest
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_subscript_reified_function() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        def f[T, U = int]() -> object:
+            return T
+
+        f[<CURSOR>]()
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        f[T, U = int]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        T
+        ---------------------------------------------
+        ");
+    }
+
+    #[test]
+    fn signature_help_subscript_type_parameters_in_python() {
+        let test = cursor_test(
+            r#"
+        class A[Foo, Bar]: ...
+
+        x: A[int, <CURSOR>]
+        "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[Foo, Bar]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        Bar
+        ---------------------------------------------
+        ");
+    }
+
+    /// a subscript inside a call's arguments is the innermost, and the brackets of one that
+    /// specializes nothing leave the call's signature showing
+    #[test]
+    fn signature_help_subscript_inside_a_call() {
+        let generic = cursor_test(
+            r#"
+        class A[Foo]: ...
+
+        def f(x: object) -> None: ...
+
+        f(A[<CURSOR>])
+        "#,
+        );
+        let not_generic = cursor_test(
+            r#"
+        def f(x: object) -> None: ...
+
+        values = [1]
+        f(values[<CURSOR>])
+        "#,
+        );
+
+        assert_snapshot!(generic.signature_help_render(), @"
+
+        ============== active signature =============
+        A[Foo]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        Foo
+        ---------------------------------------------
+        ");
+        assert_snapshot!(not_generic.signature_help_render(), @"
+
+        ============== active signature =============
+        (x: object) -> None
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        x: object
+        ---------------------------------------------
+        ");
+    }
+
+    /// the cursor after the closing bracket has left the subscript
+    #[test]
+    fn signature_help_subscript_closed() {
+        let test = cursor_test(
+            r#"
+        class A[Foo]: ...
+
+        x: A[int]<CURSOR>
+        "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"Signature help found no signatures");
+    }
+
+    /// an unclosed subscript still holds the cursor after a closed one inside it
+    #[test]
+    fn signature_help_subscript_unclosed_after_a_nested_subscript() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[Foo, Bar]
+
+        x: A[list[int]<CURSOR>
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[Foo, Bar]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        Foo
+        ---------------------------------------------
+        ");
+    }
+
+    /// a slice read as one type argument is that argument after a trailing comma too
+    #[test]
+    fn signature_help_subscript_whole_slice_after_a_trailing_comma() {
+        let test = cursor_test(
+            r#"
+        class A[**P]: ...
+
+        x: A[int, <CURSOR>]
+        "#,
+        );
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[**P]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        **P
+        ---------------------------------------------
+        ");
+    }
+
+    /// a bound range, constraints and a bound on a pack as a whole are written as declared
+    #[test]
+    fn signature_help_subscript_type_parameter_bounds() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[L: bool..int, C: (int, str), *Ts: *(int, str)]
+
+        x: A[<CURSOR>]
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[L: bool..int, C: (int, str), *Ts: *(int, str)]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        L: bool..int
+        ---------------------------------------------
+        ");
+    }
+
+    /// a bound on each member of a pack, and a pack's default
+    #[test]
+    fn signature_help_subscript_type_parameter_pack_bound_and_default() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[*Ts: int = *tuple[int, bool]]
+
+        x: A[<CURSOR>]
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        A[*Ts: int = *(int, bool)]
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        *Ts: int = *(int, bool)
+        ---------------------------------------------
+        ");
+    }
+
+    /// `tuple[...]` and `type[...]` are special forms, which take no type parameters
+    #[test]
+    fn signature_help_subscript_special_forms() {
+        let tuple = cursor_test(
+            r#"
+        x: tuple[int, <CURSOR>]
+        "#,
+        );
+        let type_ = cursor_test(
+            r#"
+        x: type[<CURSOR>]
+        "#,
+        );
+
+        assert_snapshot!(tuple.signature_help_render(), @"Signature help found no signatures");
+        assert_snapshot!(type_.signature_help_render(), @"Signature help found no signatures");
+    }
+
+    /// the decorator of a type decoration is metadata, which takes no type arguments
+    #[test]
+    fn signature_help_subscript_type_decoration() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class Gen[T]
+
+        x: @Gen in<CURSOR>
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"Signature help found no signatures");
     }
 
     impl CursorTest {

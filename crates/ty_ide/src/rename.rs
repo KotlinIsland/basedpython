@@ -1913,6 +1913,32 @@ print(a)
         ");
     }
 
+    /// basedpython: a type parameter's keyword fields name it in its own file and in every file
+    /// its generic is used in
+    #[test]
+    fn rename_type_parameter_edits_its_keyword_fields_across_files() {
+        let test = CursorTest::builder()
+            .source("lib.by", "class A[<CURSOR>Foo]\n\nx: A[Foo=int]\n")
+            .source("main.by", "from lib import A\n\ny: A[Foo=str]\n")
+            .build();
+
+        assert_snapshot!(test.rename("Bar"), @"
+        info[rename]: Rename symbol (found 3 locations)
+         --> lib.by:1:9
+          |
+        1 | class A[Foo]
+          |         ^^^
+        2 |
+        3 | x: A[Foo=int]
+          |      ---
+          |
+         ::: main.by:3:6
+          |
+        3 | y: A[Foo=str]
+          |      ---
+        ");
+    }
+
     #[test]
     fn rename_does_not_mix_global_and_nonlocal_comprehension_walruses() {
         let test = cursor_test(

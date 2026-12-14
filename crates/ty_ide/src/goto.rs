@@ -18,7 +18,8 @@ use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::ide_support::{
     call_signature_details, call_type_simplified_by_overloads, constructor_signature,
-    definitions_for_keyword_argument, function_definitions_rev, typed_dict_key_definition,
+    definitions_for_keyword_argument, definitions_for_type_argument_keyword,
+    function_definitions_rev, type_argument_keyword_parameter, typed_dict_key_definition,
 };
 use ty_python_semantic::types::{KnownClass, Type, TypeDefinition};
 use ty_python_semantic::{Db as SemanticDb, ResolvedDefinition};
@@ -240,6 +241,19 @@ pub(crate) enum GotoTarget<'a> {
     SubscriptStringLiteralKey {
         subscript: &'a ast::ExprSubscript,
         literal_key: &'a str,
+    },
+
+    /// basedpython: go to on the name of a keyword field of a subscript, the type parameter it
+    /// gives a type argument
+    ///
+    /// ```by
+    /// A[Foo=int]
+    ///   ^^^
+    /// ```
+    TypeArgumentKeyword {
+        field: &'a ast::ExprNamed,
+        label: &'a ast::ExprName,
+        subscript: &'a ast::ExprSubscript,
     },
 }
 
@@ -656,6 +670,9 @@ impl GotoTarget<'_> {
             GotoTarget::SubscriptStringLiteralKey { subscript, .. } => {
                 subscript.inferred_type(model)
             }
+            GotoTarget::TypeArgumentKeyword {
+                field, subscript, ..
+            } => type_argument_keyword_parameter(model, subscript, field).map(Type::TypeVar),
             // TODO: Support identifier targets
             GotoTarget::PatternMatchRest(_)
             | GotoTarget::PatternKeywordArgument(_)
@@ -997,6 +1014,12 @@ impl GotoTarget<'_> {
                 literal_key,
             } => typed_dict_key_definition(model, subscript, literal_key)
                 .map(|definition| vec![definition]),
+
+            GotoTarget::TypeArgumentKeyword {
+                field, subscript, ..
+            } => Some(definitions_for_type_argument_keyword(
+                model, subscript, field,
+            )),
         };
         definitions.map(Definitions::new)
     }
@@ -1062,6 +1085,7 @@ impl GotoTarget<'_> {
             }
             GotoTarget::NonLocal { identifier, .. } => Some(Cow::Borrowed(identifier.as_str())),
             GotoTarget::Globals { identifier, .. } => Some(Cow::Borrowed(identifier.as_str())),
+            GotoTarget::TypeArgumentKeyword { label, .. } => Some(Cow::Borrowed(label.id.as_str())),
             GotoTarget::BinOp { .. }
             | GotoTarget::UnaryOp { .. }
             | GotoTarget::SubscriptStringLiteralKey { .. } => None,
@@ -1325,6 +1349,12 @@ impl GotoTarget<'_> {
                 }
             },
 
+            AnyNodeRef::ExprName(label)
+                if let Some(target) = Self::type_argument_keyword(covering_node, label) =>
+            {
+                Some(target)
+            }
+
             node => {
                 // Check if this is seemingly a callable being invoked (the `x` in `x(...)`).
                 //
@@ -1349,6 +1379,33 @@ impl GotoTarget<'_> {
                 node.as_expr_ref().map(GotoTarget::Expression)
             }
         }
+    }
+
+    /// basedpython: the target of `label` when it is the name of a keyword field of a subscript,
+    /// `Foo` in `A[Foo=int]` or in `A[int, Foo=str]`
+    fn type_argument_keyword<'a>(
+        covering_node: &CoveringNode<'a>,
+        label: &'a ast::ExprName,
+    ) -> Option<GotoTarget<'a>> {
+        let mut ancestors = covering_node.ancestors().skip(1);
+        let AnyNodeRef::ExprNamed(field) = ancestors.next()? else {
+            return None;
+        };
+        if !field.label().is_some_and(|name| std::ptr::eq(name, label)) {
+            return None;
+        }
+        let slice = match ancestors.next()? {
+            AnyNodeRef::ExprTuple(tuple) if !tuple.parenthesized => ancestors.next()?,
+            slice => slice,
+        };
+        let AnyNodeRef::ExprSubscript(subscript) = slice else {
+            return None;
+        };
+        Some(GotoTarget::TypeArgumentKeyword {
+            field,
+            label,
+            subscript,
+        })
     }
 
     fn from_covering_node<'a>(
@@ -1499,6 +1556,7 @@ impl Ranged for GotoTarget<'_> {
             GotoTarget::BinOp { operator_range, .. }
             | GotoTarget::UnaryOp { operator_range, .. } => *operator_range,
             GotoTarget::SubscriptStringLiteralKey { subscript, .. } => subscript.slice.range(),
+            GotoTarget::TypeArgumentKeyword { label, .. } => label.range,
         }
     }
 }

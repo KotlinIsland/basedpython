@@ -10,7 +10,7 @@ use ruff_python_ast::{self as ast, ExprStringLiteral, ModExpression, PythonVersi
 use ruff_python_ast::{Expr, ExprRef, name::Name};
 use ruff_python_parser::Parsed;
 use ruff_source_file::LineIndex;
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
     ImportingFile, KnownModule, Module, ModuleName, list_modules, resolve_module,
@@ -39,9 +39,13 @@ use crate::types::reified_infer::{
 };
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::CastCheck;
+use crate::types::type_arguments::{
+    TypeArgumentBinding, TypeArgumentParameter, bind_type_arguments, type_argument_nodes,
+};
 use crate::types::{
-    BoundTypeVarInstance, ClassPatternPositionalResult, ClassPatternPositionalSource, ClassType,
-    CycleDetector, ProgramEnvironment, SpecialFormType, Type, TypeQualifiers, binding_type,
+    BoundMethodType, BoundTypeVarInstance, ClassLiteral, ClassPatternPositionalResult,
+    ClassPatternPositionalSource, ClassType, CycleDetector, KnownClass, KnownInstanceType,
+    ProgramEnvironment, SpecialFormType, Type, TypeAliasType, TypeQualifiers, binding_type,
     class_pattern_positional_result, class_pattern_positional_sources, infer_complete_scope_types,
     infer_definition_types, inferred_declaration, is_discarded_dict_key_assignment,
 };
@@ -326,6 +330,103 @@ impl<'db> SemanticModel<'db> {
 
     pub fn db(&self) -> &'db dyn Db {
         self.db
+    }
+
+    /// basedpython: the type a subscript of `value` is looked up against: `value`'s own, less
+    /// the `None` an optional chain it is a link of short-circuits with, since the chain never
+    /// reaches the subscript then (`d?.m` in `d?.m[int]`)
+    fn subscripted_type(&self, value: &ast::Expr) -> Option<Type<'db>> {
+        let ty = value.inferred_type(self)?;
+        Some(if crate::types::receivers::spine_has_optional(value) {
+            crate::types::receivers::strip_none(self.db, &self.program_environment(), ty)
+        } else {
+            ty
+        })
+    }
+
+    /// basedpython: the generic `subscript` specializes, with the type parameters
+    /// [`Self::subscript_generic_context`] gives
+    fn subscript_generic(
+        &self,
+        subscript: &ast::ExprSubscript,
+    ) -> Option<(SubscriptedGeneric<'db>, GenericContext<'db>)> {
+        if subscript.is_type_decoration || subscript.is_typeof {
+            return None;
+        }
+        self.subscripted_generic(&subscript.value)
+    }
+
+    /// basedpython: the generic a specializing subscript of `value` specializes
+    fn subscripted_generic(
+        &self,
+        value: &ast::Expr,
+    ) -> Option<(SubscriptedGeneric<'db>, GenericContext<'db>)> {
+        let db = self.db;
+        match self.subscripted_type(value)? {
+            Type::ClassLiteral(class)
+                if !class.is_tuple(db)
+                    && !class.is_known(db, KnownClass::Type)
+                    && class.as_static().is_some() =>
+            {
+                Some((SubscriptedGeneric::Class(class), class.generic_context(db)?))
+            }
+            Type::KnownInstance(KnownInstanceType::TypeAliasType(alias))
+                if alias.specialization(db).is_none() =>
+            {
+                Some((
+                    SubscriptedGeneric::TypeAlias(alias),
+                    alias.generic_context(db)?,
+                ))
+            }
+            Type::FunctionLiteral(function) => Some((
+                SubscriptedGeneric::Function(function),
+                function.explicit_specialization_context(db)?,
+            )),
+            Type::BoundMethod(method) => Some((
+                SubscriptedGeneric::Method(method),
+                method.explicit_specialization_context(db)?,
+            )),
+            _ => None,
+        }
+    }
+
+    /// basedpython: the type parameters the checker binds the type arguments of `subscript` to:
+    /// a generic class's, a type alias's that has not been specialized yet, a function's, or the
+    /// ones a bound method has left once its receiver gave `Self` its argument. `None` for every
+    /// other subscript, among them those the checker reads as a special form rather than a
+    /// specialization: `tuple[int, str]`, `type[int]`, a type decoration `@meta int` and a
+    /// `typeof x`
+    pub fn subscript_generic_context(
+        &self,
+        subscript: &ast::ExprSubscript,
+    ) -> Option<GenericContext<'db>> {
+        self.subscript_generic(subscript)
+            .map(|(_, context)| context)
+    }
+
+    /// basedpython: the type arguments of `subscript`, bound to the type parameters it
+    /// specializes the way the checker binds them, with the elements of the slice they are read
+    /// from. `None` when `subscript` specializes no generic
+    pub fn subscript_type_arguments<'a>(
+        &self,
+        subscript: &'a ast::ExprSubscript,
+    ) -> Option<SubscriptTypeArguments<'a, 'db>> {
+        let (generic, context) = self.subscript_generic(subscript)?;
+        let (arguments, is_list) = type_argument_nodes(
+            self.db,
+            &subscript.slice,
+            Some(context),
+            self.file().source_type(self.db).is_basedpython(),
+        );
+        let parameters = TypeArgumentParameter::of_context(self.db, context);
+        Some(SubscriptTypeArguments {
+            generic,
+            context,
+            binding: bind_type_arguments(&parameters, arguments),
+            parameters,
+            arguments,
+            is_list,
+        })
     }
 
     pub fn file(&self) -> File {
@@ -2672,6 +2773,47 @@ impl<'db> SemanticModel<'db> {
     }
 }
 
+/// basedpython: what a subscript specializes the type parameters of, see
+/// [`SemanticModel::subscript_generic`]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SubscriptedGeneric<'db> {
+    Class(ClassLiteral<'db>),
+    TypeAlias(TypeAliasType<'db>),
+    Function(crate::types::function::FunctionType<'db>),
+    Method(BoundMethodType<'db>),
+}
+
+/// basedpython: the type arguments of a subscript, bound to the type parameters of the generic it
+/// specializes, see [`SemanticModel::subscript_type_arguments`]
+pub struct SubscriptTypeArguments<'a, 'db> {
+    pub(crate) generic: SubscriptedGeneric<'db>,
+    /// the type parameters the subscript specializes
+    pub(crate) context: GenericContext<'db>,
+    /// the type parameters, as the type arguments bind to them
+    pub parameters: Vec<TypeArgumentParameter<'db>>,
+    /// the type arguments, in source order
+    pub arguments: &'a [ast::Expr],
+    /// whether the type arguments are the elements of the slice, rather than the whole slice read
+    /// as one
+    is_list: bool,
+    pub(crate) binding: TypeArgumentBinding<'a>,
+}
+
+impl SubscriptTypeArguments<'_, '_> {
+    /// the index of the type argument `offset` is in, or of the one written there next: the
+    /// first that doesn't end before it. a slice read as one type argument is that argument
+    /// wherever `offset` is in it, a trailing comma's place included
+    pub fn argument_at(&self, offset: TextSize) -> usize {
+        if !self.is_list {
+            return 0;
+        }
+        self.arguments
+            .iter()
+            .position(|argument| offset <= argument.end())
+            .unwrap_or(self.arguments.len())
+    }
+}
+
 /// basedpython: a [`SemanticModel`] for code that writes the checked program out — the
 /// transpiler, the native backend, and what the checker reads once a file is checked. it can
 /// also ask what a name holds when the program runs, which reads the inference of every scope
@@ -2781,18 +2923,6 @@ impl<'db> LoweringModel<'db> {
                 && function.can_forward_at(self.db, min_version))
     }
 
-    /// basedpython: the type a subscript of `value` is looked up against: `value`'s own, less
-    /// the `None` an optional chain it is a link of short-circuits with, since the chain never
-    /// reaches the subscript then (`d?.m` in `d?.m[int]`)
-    fn subscripted_type(&self, value: &ast::Expr) -> Option<Type<'db>> {
-        let ty = value.inferred_type(self)?;
-        Some(if crate::types::receivers::spine_has_optional(value) {
-            crate::types::receivers::strip_none(self.db, &self.program_environment(), ty)
-        } else {
-            ty
-        })
-    }
-
     /// basedpython: the function a subscript of `value` specializes: a function, or a method
     /// bound to its receiver
     pub fn subscripted_function(
@@ -2802,18 +2932,6 @@ impl<'db> LoweringModel<'db> {
         match self.subscripted_type(value)? {
             Type::FunctionLiteral(function) => Some(function),
             Type::BoundMethod(method) => method.function(self.db),
-            _ => None,
-        }
-    }
-
-    /// basedpython: the type parameters a subscript of `value` specializes, as the checker binds
-    /// its type arguments against them: a generic class's, a function's, or the ones a bound
-    /// method has left once its receiver gave `Self` its argument
-    pub fn subscript_generic_context(&self, value: &ast::Expr) -> Option<GenericContext<'db>> {
-        match self.subscripted_type(value)? {
-            Type::ClassLiteral(class) => class.generic_context(self.db),
-            Type::FunctionLiteral(function) => function.explicit_specialization_context(self.db),
-            Type::BoundMethod(method) => method.explicit_specialization_context(self.db),
             _ => None,
         }
     }
@@ -2838,7 +2956,7 @@ impl<'db> LoweringModel<'db> {
         min_version: PythonVersion,
     ) -> bool {
         self.subscripted_function(value).is_some_and(|function| {
-            self.subscript_generic_context(value).is_some()
+            self.subscripted_generic(value).is_some()
                 && !self.takes_type_arguments_at(function, min_version)
         })
     }
