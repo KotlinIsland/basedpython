@@ -45,7 +45,7 @@ use crate::types::exceptions::CallSolution;
 use crate::types::function::FunctionType;
 use crate::types::generics::{Specialization, combine_use_site_projections};
 use crate::types::instance::Protocol;
-use crate::types::known_instance::KnownInstanceType;
+use crate::types::known_instance::{KnownInstanceType, SentinelInstance};
 use crate::types::literal::{LiteralValueType, LiteralValueTypeKind};
 use crate::types::newtype::NewType;
 use crate::types::protocol_class::ReifiedMember;
@@ -983,6 +983,9 @@ fn spell_type<'db>(
             spell_new_type_name(db, env, file, newtype, cells)?
                 .telling(told_classes_of_type(db, env, ty)),
         ),
+        Type::KnownInstance(KnownInstanceType::Sentinel(sentinel)) => {
+            spell_sentinel_name(db, env, file, sentinel, cells)
+        }
         _ => None,
     }
 }
@@ -996,14 +999,43 @@ fn spell_new_type_name<'db>(
     newtype: NewType<'db>,
     cells: TypeParamCells<'_, 'db>,
 ) -> Option<RuntimeSpelling> {
-    let name = newtype.name(db);
-    let holds_it = |ty: Type<'db>| {
+    spell_name_holding(db, env, file, newtype.name(db), cells, |ty| {
         matches!(
             ty,
             Type::KnownInstance(KnownInstanceType::NewType(held))
                 if held.definition(db) == newtype.definition(db)
         )
-    };
+    })
+}
+
+/// the name that holds the sentinel where `cells` says the spelling is written, a sentinel, like
+/// a `NewType`, being an object its module binds to a name rather than a class
+fn spell_sentinel_name<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    sentinel: SentinelInstance<'db>,
+    cells: TypeParamCells<'_, 'db>,
+) -> Option<RuntimeSpelling> {
+    spell_name_holding(db, env, file, sentinel.name(db), cells, |ty| {
+        matches!(
+            ty,
+            Type::KnownInstance(KnownInstanceType::Sentinel(held))
+                if held.is_same_sentinel(db, sentinel)
+        )
+    })
+}
+
+/// `name`, provided that where `cells` says the spelling is written it is bound to an object
+/// `holds_it` accepts: the module global of that name where no scope is given
+fn spell_name_holding<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    name: &Name,
+    cells: TypeParamCells<'_, 'db>,
+    holds_it: impl Fn(Type<'db>) -> bool,
+) -> Option<RuntimeSpelling> {
     if let TypeParamCells::WrittenIn {
         file: written_in,
         scope,
@@ -2812,6 +2844,16 @@ fn runtime_test_plan<'db>(
         // the runtime compares. an enum member is a literal too, and its
         // equality is identity
         Type::LiteralValue(literal) => literal_target_plan(db, env, file, literal, written),
+
+        // a sentinel is the one value of its type, so identity is exact, as for an enum member
+        Type::KnownInstance(KnownInstanceType::Sentinel(sentinel)) => {
+            match written_or_spelled(db, env, written, false, || {
+                spell_sentinel_name(db, env, file, sentinel, TypeParamCells::Written)
+            }) {
+                Ok(spelling) => ParametricIsPlan::Identity(spelling),
+                Err(reason) => ParametricIsPlan::ErasedTarget(reason),
+            }
+        }
 
         // `type[C]`: the runtime can check this one in full — the value must be
         // a class, and a subclass of `C`

@@ -233,6 +233,41 @@ mod tests {
         );
     }
 
+    /// the sentinel as a default, which is re-evaluated per call as every default that is not
+    /// a literal is, and tested with `is`, which is identity
+    #[test]
+    fn a_sentinel_default_and_its_test() {
+        let config = Config {
+            min_version: PythonVersion::PY315,
+            ..Config::test_default()
+        };
+        let out = transpile(
+            indoc! {"
+                sentinel MISSING
+
+                def f(x: int | MISSING = MISSING) -> int:
+                    if x is MISSING:
+                        return 0
+                    return x
+            "},
+            &config,
+        )
+        .unwrap();
+        assert!(
+            out.contains(indoc! {"
+                MISSING = sentinel(\"MISSING\")
+
+                def f(x: int | MISSING = _MISSING) -> int:
+                    if x is _MISSING:
+                        x = MISSING
+                    if x is MISSING:
+                        return 0
+                    return x
+            "}),
+            "the default is re-evaluated and the test is identity: {out}"
+        );
+    }
+
     #[test]
     fn sentinel_identifier_is_passthrough_in_python() {
         unchanged("sentinel = 5\n");

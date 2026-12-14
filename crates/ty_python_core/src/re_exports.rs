@@ -265,23 +265,29 @@ impl<'db> Visitor<'db> for ExportFinder<'db> {
                 }
             }
 
-            ast::Stmt::AnnAssign(ast::StmtAnnAssign {
-                target,
-                value,
-                annotation,
-                simple: _,
-                is_context: _,
-                range: _,
-                node_index: _,
-                decorator_list: _,
-            }) => {
+            ast::Stmt::AnnAssign(
+                assign @ ast::StmtAnnAssign {
+                    target,
+                    value,
+                    annotation,
+                    simple: _,
+                    is_context: _,
+                    range: _,
+                    node_index: _,
+                    decorator_list: _,
+                },
+            ) => {
                 if ruff_python_ast::helpers::declaration_marker_visibility(annotation)
                     == ruff_python_ast::helpers::MemberVisibility::Private
                     && let ast::Expr::Name(target_name) = target.as_ref()
                 {
                     self.private.insert(&target_name.id);
                 }
-                if value.is_some() || self.visiting_stub_file {
+                // `sentinel NAME` has no value written, and binds `NAME` to the sentinel
+                if value.is_some()
+                    || ruff_python_ast::helpers::is_sentinel_declaration(assign)
+                    || self.visiting_stub_file
+                {
                     self.visit_expr(target);
                 }
                 self.visit_expr(annotation);

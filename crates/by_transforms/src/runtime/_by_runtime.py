@@ -1515,6 +1515,8 @@ def _by_cell_is(value, cell):
     cell = _by_type_normal(cell)
     if cell is type(None):
         return value is None
+    if _by_is_sentinel(cell):
+        return value is cell
     if cell is typing.Any:
         return True
     if _by_is_never(cell):
@@ -2013,6 +2015,21 @@ def _by_union_args(t):
     if isinstance(t, getattr(types, "UnionType", ())) or typing.get_origin(t) is typing.Union:
         return t.__args__
     return None
+
+def _by_is_sentinel(t):
+    # a PEP 661 sentinel, the builtin's or the `typing_extensions` one, is the one value of the
+    # type it names. a module that made the latter has loaded `typing_extensions`
+    import builtins
+    import sys
+    classes = tuple(
+        c
+        for c in (
+            getattr(builtins, "sentinel", None),
+            getattr(sys.modules.get("typing_extensions"), "Sentinel", None),
+        )
+        if isinstance(c, type)
+    )
+    return isinstance(t, classes)
 
 def _by_is_never(t):
     import typing

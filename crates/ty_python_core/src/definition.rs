@@ -2,7 +2,7 @@ use ruff_db::PythonFile;
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::find_node::covering_node;
-use ruff_python_ast::helpers::is_untyped_declaration_marker;
+use ruff_python_ast::helpers::{is_sentinel_declaration, is_untyped_declaration_marker};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::stmt_if::if_elif_branches;
 use ruff_python_ast::traversal::suite;
@@ -1231,8 +1231,12 @@ impl<'db> DefinitionKind<'db> {
                 // assignments only in shape — the annotation is a marker for the
                 // keyword prefix and states no type, so they bind without
                 // declaring, exactly like the `a = 1` they lower to
-                if ann_assign.has_value()
-                    && is_untyped_declaration_marker(ann_assign.annotation(module))
+                //
+                // `sentinel A` writes no value, and binds `A` to the sentinel without declaring
+                // it, as the `A = sentinel("A")` it lowers to does
+                if (ann_assign.has_value()
+                    && is_untyped_declaration_marker(ann_assign.annotation(module)))
+                    || ann_assign.is_sentinel_declaration(module)
                 {
                     DefinitionCategory::Binding
                 } else if in_stub || ann_assign.has_value() {
@@ -1707,6 +1711,12 @@ impl AnnotatedAssignmentDefinitionKind {
 
     pub fn annotation<'ast>(&self, module: &'ast ParsedModuleRef) -> &'ast ast::Expr {
         &self.node(module).annotation
+    }
+
+    /// basedpython: whether this is the declaration `sentinel A` parses to, which binds `A`
+    /// to the sentinel named `"A"`
+    pub fn is_sentinel_declaration(&self, module: &ParsedModuleRef) -> bool {
+        is_sentinel_declaration(self.node(module))
     }
 
     pub fn target<'ast>(&self, module: &'ast ParsedModuleRef) -> &'ast ast::Expr {

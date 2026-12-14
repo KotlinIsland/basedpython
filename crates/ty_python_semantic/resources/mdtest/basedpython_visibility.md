@@ -1387,7 +1387,7 @@ sentinel MISSING
 ```by
 from lib import *
 
-reveal_type(MISSING)  # revealed: Unknown
+reveal_type(MISSING)  # revealed: MISSING
 ```
 
 ## a block-scoped declaration is no name of the module

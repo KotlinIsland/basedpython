@@ -482,8 +482,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         match annotation {
             ast::Expr::Name(name) => {
-                if name.id.as_str() == "__sentinel__" {
-                    return Some(DeclaredType::from_type(Type::unknown()));
+                // `sentinel A` binds the sentinel it names, and declares no type
+                if name.ctx == ast::ExprContext::Invalid && name.id.as_str() == "__sentinel__" {
+                    return Some(DeclaredType::new(
+                        None,
+                        TypeOrigin::Declared,
+                        TypeQualifiers::empty(),
+                    ));
                 }
                 let marker = DeclarationMarker::from_id(name.id.as_str())?;
                 let visibility = visibility_qualifiers(marker.visibility);

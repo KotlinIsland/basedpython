@@ -1844,6 +1844,41 @@ mod tests {
     }
 
     #[test]
+    fn a_sentinel_rhs_keeps_identity() {
+        // `MISSING` names the type holding exactly the sentinel, which is not a class, so
+        // `isinstance(x, MISSING)` would be a runtime `TypeError`
+        let out = out(indoc! {"
+            sentinel MISSING
+
+            def f(x: int | MISSING) -> None:
+                print(x is MISSING)
+                print(x is not MISSING)
+        "});
+        assert!(
+            out.contains("print(x is MISSING)"),
+            "sentinel rhs is an identity check: {out}"
+        );
+        assert!(
+            out.contains("print(x is not MISSING)"),
+            "sentinel rhs is an identity check under `is not`: {out}"
+        );
+    }
+
+    #[test]
+    fn union_sentinel_arm_is_an_identity_check() {
+        let out = out(indoc! {"
+            sentinel MISSING
+
+            def f(x: object) -> bool:
+                return x is int | MISSING
+        "});
+        assert!(
+            out.contains("return (isinstance(x, int) or x is MISSING)"),
+            "sentinel arm is an identity check: {out}"
+        );
+    }
+
+    #[test]
     fn an_alias_to_the_enum_still_reaches_the_variant() {
         // the target is decided from the *type* it names, so a binding standing
         // in for the enum reaches the same variant. a match on the written name

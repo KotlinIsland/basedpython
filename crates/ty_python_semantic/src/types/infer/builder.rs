@@ -5476,11 +5476,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
 
-        let sentinel = Type::KnownInstance(KnownInstanceType::Sentinel(SentinelInstance::new(
-            self.db(),
-            target_name,
-            definition,
-        )));
+        let sentinel = self.sentinel_type(target_name, definition);
         if !self.context.is_lint_enabled(&MISMATCHED_SENTINEL_NAME) {
             return Some(sentinel);
         }
@@ -5510,6 +5506,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         Some(sentinel)
+    }
+
+    /// the sentinel `definition` binds to `target_name`
+    fn sentinel_type(&self, target_name: &Name, definition: Definition<'db>) -> Type<'db> {
+        Type::KnownInstance(KnownInstanceType::Sentinel(SentinelInstance::new(
+            self.db(),
+            target_name,
+            definition,
+        )))
     }
 
     /// Returns the expected name for a sentinel assigned to `target_name`. If the supplied name
@@ -6391,6 +6396,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 definition,
                 &DeclaredAndInferredType::are_the_same_type(inferred_ty),
             );
+            return;
+        }
+
+        // basedpython: `sentinel A` binds `A` to the sentinel `A = sentinel("A")` makes, which
+        // is what it lowers to. a function makes another sentinel each time it runs, so there
+        // the name is bound to an instance of the class, as the call is inferred there
+        if assignment.is_sentinel_declaration(self.module())
+            && let ast::Expr::Name(target_name) = target
+        {
+            let target_ty = if self.sentinel_definition_scope_is_supported() {
+                self.sentinel_type(&target_name.id, definition)
+            } else {
+                KnownClass::Sentinel.to_instance(db, env)
+            };
+            self.store_expression_type(annotation, Type::unknown());
+            self.store_qualifiers(annotation, TypeQualifiers::empty());
+            self.store_expression_type(target, target_ty);
+            self.add_binding(target.into(), definition)
+                .insert(self, target_ty);
             return;
         }
 

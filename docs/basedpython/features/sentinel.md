@@ -15,17 +15,43 @@ MISSING = sentinel("MISSING")
 for a target of python 3.15 or later, where `sentinel` is a builtin. an older
 target gets [a polyfill](#polyfill)
 
+## using a sentinel
+
+the name is both the sentinel and the type only it has, so it can stand in an
+annotation, and `is` narrows it:
+
+```by
+sentinel MISSING
+
+def f(x: int | MISSING = MISSING) -> int:
+    if x is MISSING:
+        return 0
+    return x  # `x` is `int` here
+```
+
+`is` with a sentinel tests identity, as [with `None`](differences-from-python.md#is-is-an-instance-check),
+since the only value of its type is the sentinel itself. it is written
+`x is MISSING` in python, and `x is int | MISSING` as
+`isinstance(x, int) or x is MISSING`
+
+a sentinel imported from another module is used the same way, and a module's
+[generated `__all__`](export-imports.md) lists its sentinels
+
 ## syntax
 
-`sentinel NAME` declares a module-level sentinel. the form is a soft keyword
-followed by a single identifier and a newline. the identifier becomes the
-sentinel name (used both as the python variable and as the string passed to
-`sentinel(...)`)
+`sentinel NAME` declares a sentinel. the form is a soft keyword followed by a
+single identifier and a newline. the identifier becomes the sentinel name (used
+both as the python variable and as the string passed to `sentinel(...)`)
 
 ```by
 sentinel MISSING
 sentinel UNSET
 ```
+
+a sentinel declared at module level or in a class body is a type of its own. one
+declared in a function is a new sentinel each time the function runs, so there
+the name is only known to hold an instance of `sentinel`, and names no type to
+annotate with or to test against with `is`
 
 ## scope
 
