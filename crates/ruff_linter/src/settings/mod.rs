@@ -13,7 +13,7 @@ use ruff_macros::CacheKey;
 use ruff_python_ast::{PythonVersion, is_destructure_binder};
 
 use crate::line_width::LineLength;
-use crate::registry::Rule;
+use crate::registry::{Rule, RuleSet};
 use crate::rules::{
     flake8_annotations, flake8_bandit, flake8_boolean_trap, flake8_bugbear, flake8_builtins,
     flake8_comprehensions, flake8_copyright, flake8_errmsg, flake8_gettext,
@@ -764,6 +764,15 @@ pub const DEFAULT_SELECTORS: &[RuleSelector] = &[
     RuleSelector::rule(Rule::SysVersionSlice1), // YTT303
 ];
 
+/// the rules selected when no configuration selects any: what [`DEFAULT_SELECTORS`] select
+/// outside of preview
+pub fn default_rules() -> RuleSet {
+    DEFAULT_SELECTORS
+        .iter()
+        .flat_map(|selector| selector.rules(&PreviewOptions::default()))
+        .collect()
+}
+
 pub const TASK_TAGS: &[&str] = &["TODO", "FIXME", "XXX"];
 
 pub static DUMMY_VARIABLE_RGX: LazyLock<Regex> =
@@ -805,10 +814,7 @@ impl LinterSettings {
             unresolved_target_version: TargetVersion(None),
             per_file_target_version: CompiledPerFileTargetVersionList::default(),
             project_root: project_root.to_path_buf(),
-            rules: DEFAULT_SELECTORS
-                .iter()
-                .flat_map(|selector| selector.rules(&PreviewOptions::default()))
-                .collect(),
+            rules: default_rules().iter().collect(),
             allowed_confusables: FxHashSet::from_iter([]),
 
             // Needs duplicating
@@ -955,14 +961,11 @@ mod tests {
     use crate::rule_selector::PreviewOptions;
     use crate::settings::types::PreviewMode;
 
-    use super::DEFAULT_SELECTORS;
+    use super::default_rules;
 
     #[test]
     fn preview_default_rules() {
-        let stable_defaults = DEFAULT_SELECTORS
-            .iter()
-            .flat_map(|selector| selector.rules(&PreviewOptions::default()))
-            .collect::<RuleSet>();
+        let stable_defaults = default_rules();
 
         let preview_options = PreviewOptions {
             mode: PreviewMode::Enabled,

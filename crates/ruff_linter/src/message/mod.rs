@@ -23,9 +23,8 @@ use ruff_source_file::{SourceFile, SourceFileBuilder};
 use ruff_text_size::{TextRange, TextSize};
 
 use crate::Fix;
-use crate::registry::{Linter, Rule, RuleNamespace, RuleSet};
-use crate::rule_selector::PreviewOptions;
-use crate::settings::DEFAULT_SELECTORS;
+use crate::registry::{Linter, Rule, RuleNamespace};
+use crate::settings::default_rules;
 use crate::settings::types::OutputFormat;
 
 /// Create a `Diagnostic` from a panic.
@@ -172,10 +171,7 @@ impl FileResolver for RenderContext<'_> {
 
 fn rule_metadata() -> FxHashMap<LintName, RuleMetadata> {
     // Describe the defaults before configuration overrides such as preview.
-    let default_rules = DEFAULT_SELECTORS
-        .iter()
-        .flat_map(|selector| selector.rules(&PreviewOptions::default()))
-        .collect::<RuleSet>();
+    let default_rules = default_rules();
 
     Rule::iter()
         .map(|rule| {
@@ -188,7 +184,7 @@ fn rule_metadata() -> FxHashMap<LintName, RuleMetadata> {
                 name,
                 RuleMetadata {
                     name,
-                    summary: rule.message_formats()[0],
+                    summary: rule.summary(),
                     description: rule.explanation().into(),
                     help_url: rule.url(),
                     linter,

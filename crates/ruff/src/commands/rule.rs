@@ -41,7 +41,7 @@ impl<'a> Explanation<'a> {
             name: rule.name().as_str(),
             code,
             linter,
-            summary: rule.message_formats()[0],
+            summary: rule.summary(),
             message_formats: rule.message_formats(),
             fix,
             fix_availability: rule.fixable(),

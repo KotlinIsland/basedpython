@@ -145,14 +145,6 @@ reason = "public union construction documentation recommends this optimized cons
 # Keep the public code-component accessor API symmetric.
 
 [[override]]
-lint = "hawk::dead_public"
-crate = "ruff_linter"
-item = "codes::NoqaCode::prefix"
-kind = "inherent_method"
-level = "expect"
-reason = "preserves the intentional symmetric prefix and suffix accessor API"
-
-[[override]]
 lint = "hawk::unnecessary_public"
 crate = "ruff_linter"
 item = "codes::NoqaCode::suffix"

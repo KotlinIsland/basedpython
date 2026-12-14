@@ -34,6 +34,7 @@ mod format_sample;
 mod format_settings;
 mod hover;
 mod notebook;
+mod rules;
 mod workspace;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -388,7 +389,6 @@ impl TestServer {
             .unwrap_or_else(|err| panic!("Failed to receive response for request {id}: {err}"))
     }
 
-    #[expect(dead_code)]
     #[track_caller]
     pub(crate) fn send_request_await<R>(&mut self, params: R::Params) -> R::Result
     where

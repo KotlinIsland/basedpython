@@ -124,6 +124,88 @@ blocks are formatted. line endings are the ones `line-ending` names, and with
 opened, that the configuration excludes from formatting or whose script
 metadata is invalid, and for a sample that does not parse
 
+## rules and options in an editor
+
+an editor that gives every rule an inspection of its own asks `buff server`
+for the rules before any diagnostic arrives, and one that completes and
+documents `[tool.ruff]` asks for the options. `buff/explainRule` takes a rule's
+`code`, `F401`, or its name, and the others take no parameters:
+
+| request              | answers                                                        |
+| -------------------- | -------------------------------------------------------------- |
+| `buff/rules`         | every rule `buff` reports under                                |
+| `buff/linters`       | the linters the rules come from, as `buff linter` lists them   |
+| `buff/configOptions` | every option and section of the configuration, `buff config`'s |
+| `buff/explainRule`   | one rule's documentation, by its `code`, `F401`, or its name   |
+
+`buff/rules` answers each rule with the `code` a diagnostic carries, its `name`,
+the `prefix` of its `linter` in `buff/linters`, its one-line `summary`, whether a
+`fix` is offered `always`, `sometimes` or `none`, its `status` (`stable`,
+`preview` or `deprecated`), whether the default selection, the one with no
+`select` in any configuration and preview off, reports it as `defaultSelected`,
+and the `documentation` `buff rule` prints for it. the `summary` is the first
+of the messages the rule reports, with placeholders such as `{name}` left in:
+
+```json
+[
+  {
+    "code": "F401",
+    "name": "unused-import",
+    "linter": "F",
+    "summary": "`{name}` imported but unused; consider using `importlib.util.find_spec` to test for availability",
+    "fix": "sometimes",
+    "status": "stable",
+    "defaultSelected": true,
+    "documentation": "# unused-import (F401)\n\nDerived from the **Pyflakes** linter.\n\n..."
+  }
+]
+```
+
+a removed rule is left out. a rule that has only a name, as the preview rule
+`pytest-fixture-autouse`, has no `code` and no `linter`, and its diagnostics carry
+its name, as every diagnostic does with preview's human-readable names on and
+`output-prefer-rule-codes` off.
+pycodestyle's codes start with `E` or `W` and pylint's with `PLC`, `PLE`, `PLR`
+or `PLW`, so `buff/linters` gives those two their `categories`, and pycodestyle's
+own `prefix` is empty:
+
+```json
+[
+  { "prefix": "F", "name": "Pyflakes", "url": "https://pypi.org/project/pyflakes/" },
+  {
+    "prefix": "",
+    "name": "pycodestyle",
+    "url": "https://pypi.org/project/pycodestyle/",
+    "categories": [{ "prefix": "E", "name": "Error" }, { "prefix": "W", "name": "Warning" }]
+  }
+]
+```
+
+`buff/configOptions` answers a list, each section right before what it holds,
+each entry by its `name` dotted from the top of `[tool.ruff]`, or of a
+`ruff.toml`, and of `kind` `section` or `field`. a section has its `doc`, and a
+field its `doc`, `default`, `valueType` and the `example` TOML written in the
+section's table, with its `scope` where the example is written in a table of its
+own, and `deprecated`, with `since` and `message`, for an option no longer to be
+used:
+
+```json
+[
+  { "name": "lint", "kind": "section", "doc": "Configures how Ruff checks your code.\n\n..." },
+  {
+    "name": "lint.select",
+    "kind": "field",
+    "doc": "A list of rule codes or prefixes to enable. ...",
+    "default": "See https://docs.astral.sh/ruff/default-rules/ or run `ruff check --show-settings --isolated`",
+    "valueType": "list[RuleSelector]",
+    "example": "# On top of the defaults, enable flake8-bugbear (`B`) and flake8-quotes (`Q`).\nextend-select = [\"B\", \"Q\"]"
+  }
+]
+```
+
+the type checker's rules are `by`'s, under
+[`by/rules`](editor.md#rules)
+
 ## what the linter does not check
 
 the linter reads one file at a time and has no types. anything that takes a type

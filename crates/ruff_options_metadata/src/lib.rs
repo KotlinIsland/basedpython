@@ -335,6 +335,88 @@ impl OptionSet {
         self.record(&mut visitor);
         visitor.0
     }
+
+    /// returns every option and option set nested in this set, at any depth, each by its name
+    /// dotted from this set, `lint.isort.known-first-party`
+    ///
+    /// the entries are depth first in the order the sets declare them, so a set comes right before
+    /// the entries it holds
+    ///
+    /// ```rust
+    /// # use ruff_options_metadata::{OptionField, OptionsMetadata, Visit};
+    ///
+    /// const FIELD: OptionField = OptionField {
+    ///     doc: "",
+    ///     default: "false",
+    ///     value_type: "bool",
+    ///     example: "",
+    ///     scope: None,
+    ///     deprecated: None,
+    /// };
+    ///
+    /// struct Root;
+    ///
+    /// impl OptionsMetadata for Root {
+    ///     fn record(visit: &mut dyn Visit) {
+    ///         visit.record_field("fix", FIELD);
+    ///         visit.record_set("format", Nested::metadata());
+    ///         visit.record_field("preview", FIELD);
+    ///     }
+    /// }
+    ///
+    /// struct Nested;
+    ///
+    /// impl OptionsMetadata for Nested {
+    ///     fn record(visit: &mut dyn Visit) {
+    ///         visit.record_field("hard-tabs", FIELD);
+    ///     }
+    /// }
+    ///
+    /// let names: Vec<String> = Root::metadata()
+    ///     .collect_entries()
+    ///     .into_iter()
+    ///     .map(|(name, _)| name)
+    ///     .collect();
+    /// assert_eq!(names, ["fix", "format", "format.hard-tabs", "preview"]);
+    /// ```
+    pub fn collect_entries(&self) -> Vec<(String, OptionEntry)> {
+        struct EntriesCollector<'a> {
+            parent: Option<&'a str>,
+            entries: &'a mut Vec<(String, OptionEntry)>,
+        }
+
+        impl EntriesCollector<'_> {
+            fn dotted(&self, name: &str) -> String {
+                match self.parent {
+                    Some(parent) => format!("{parent}.{name}"),
+                    None => name.to_string(),
+                }
+            }
+        }
+
+        impl Visit for EntriesCollector<'_> {
+            fn record_field(&mut self, name: &str, field: OptionField) {
+                let name = self.dotted(name);
+                self.entries.push((name, OptionEntry::Field(field)));
+            }
+
+            fn record_set(&mut self, name: &str, set: OptionSet) {
+                let name = self.dotted(name);
+                self.entries.push((name.clone(), OptionEntry::Set(set)));
+                set.record(&mut EntriesCollector {
+                    parent: Some(&name),
+                    entries: self.entries,
+                });
+            }
+        }
+
+        let mut entries = vec![];
+        self.record(&mut EntriesCollector {
+            parent: None,
+            entries: &mut entries,
+        });
+        entries
+    }
 }
 
 /// Visitor that writes out the names of all fields and sets.
@@ -433,7 +515,7 @@ impl Display for OptionField {
 
 #[cfg(feature = "serde")]
 mod serde {
-    use super::{OptionField, OptionSet, Visit};
+    use super::OptionSet;
     use serde::{Serialize, Serializer};
     use std::collections::BTreeMap;
 
@@ -442,36 +524,11 @@ mod serde {
         where
             S: Serializer,
         {
-            let mut entries = BTreeMap::new();
-            let mut visitor = SerializeVisitor {
-                entries: &mut entries,
-            };
-            self.record(&mut visitor);
-            entries.serialize(serializer)
-        }
-    }
-
-    struct SerializeVisitor<'a> {
-        entries: &'a mut BTreeMap<String, OptionField>,
-    }
-
-    impl Visit for SerializeVisitor<'_> {
-        fn record_set(&mut self, name: &str, set: OptionSet) {
-            // Collect the entries of the set.
-            let mut entries = BTreeMap::new();
-            let mut visitor = SerializeVisitor {
-                entries: &mut entries,
-            };
-            set.record(&mut visitor);
-
-            // Insert the set into the entries.
-            for (key, value) in entries {
-                self.entries.insert(format!("{name}.{key}"), value);
-            }
-        }
-
-        fn record_field(&mut self, name: &str, field: OptionField) {
-            self.entries.insert(name.to_string(), field);
+            self.collect_entries()
+                .into_iter()
+                .filter_map(|(name, entry)| Some((name, entry.into_field()?)))
+                .collect::<BTreeMap<_, _>>()
+                .serialize(serializer)
         }
     }
 }

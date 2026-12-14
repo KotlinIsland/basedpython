@@ -78,6 +78,7 @@ mod publish_diagnostics;
 mod pull_diagnostics;
 mod refactors;
 mod rename;
+mod rules;
 mod script_preparation;
 mod semantic_tokens;
 mod signature_help;

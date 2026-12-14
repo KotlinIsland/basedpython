@@ -2,8 +2,8 @@
 //!
 //! an editor that gives each rule an entry of its own, an inspection with a severity its user can
 //! change, needs the rules before any diagnostic arrives: each diagnostic names the rule it is
-//! reported under as its `code`, and this is the list those codes come from. what a rule means is
-//! `by/explainRule`'s, and the linter's rules are `buff`'s, as they are for `buff/explainRule`
+//! reported under as its `code`, and this is the list those codes come from, each with what it
+//! means as `by/explainRule` answers it. the linter's rules are `buff`'s, under `buff/rules`
 
 use lsp_types::{LspRequestMethod, MessageDirection, Request};
 use ty_python_semantic::default_lint_registry;
@@ -25,9 +25,10 @@ impl Request for RulesRequest {
 }
 
 /// nothing, an empty object or no `params` at all: the rules are the server's, whatever the
-/// project
+/// project. a field this server does not know is ignored, so a client written for a later `by`
+/// that sends one is still answered
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 #[expect(
     clippy::empty_structs_with_brackets,
     reason = "the brackets make it the empty object a client sends, which a unit struct is not"
@@ -46,6 +47,8 @@ pub(crate) struct Rule {
     default_level: RuleLevel,
     /// whether the rule is stable, in preview or deprecated
     status: RuleStatus,
+    /// the rule's documentation, in markdown, as `by/explainRule` and `by explain rule` give it
+    documentation: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -107,6 +110,7 @@ fn rules() -> Vec<Rule> {
                     Level::Error => RuleLevel::Error,
                 },
                 status,
+                documentation: lint.documentation_markdown(),
             })
         })
         .collect();
@@ -120,11 +124,15 @@ impl RetriableRequestHandler for RulesHandler {}
 mod tests {
     use super::*;
 
-    /// the wire form, exactly as a client sends it: no parameters at all, or an empty object
+    /// the wire form, exactly as a client sends it: no parameters at all, an empty object, or one
+    /// with a field a later `by` may know
     #[test]
     fn the_params_a_client_sends_parse() {
         let empty: Option<RulesParams> = serde_json::from_str("{}").expect("an empty object");
         assert!(empty.is_some());
+        let later: Option<RulesParams> =
+            serde_json::from_str(r#"{"later":true}"#).expect("a field a later by may know");
+        assert!(later.is_some());
         let absent: Option<RulesParams> =
             serde_json::from_value(serde_json::Value::Null).expect("no params");
         assert!(absent.is_none());
@@ -158,5 +166,10 @@ mod tests {
         assert_eq!(json["name"], "unresolved-reference");
         assert_eq!(json["defaultLevel"], "error");
         assert_eq!(json["status"], "stable");
+        assert!(
+            json["documentation"]
+                .as_str()
+                .is_some_and(|documentation| documentation.starts_with("# unresolved-reference"))
+        );
     }
 }

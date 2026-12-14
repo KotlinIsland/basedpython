@@ -24,6 +24,12 @@ impl Rule {
             })
             .ok_or(FromCodeError::Unknown)
     }
+
+    /// the rule's one-line summary: the first of the formats its violations are reported with,
+    /// placeholders and markdown kept
+    pub fn summary(&self) -> &'static str {
+        self.message_formats().first().copied().unwrap_or_default()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

@@ -1267,18 +1267,26 @@ each diagnostic names the rule it is reported under as its `code`,
 inspection whose severity its user can change, asks `by/rules`, with no
 parameters, for the rules before any diagnostic arrives. the answer is every
 rule, by name, each with its one-line `summary`, its `defaultLevel` (`ignore`,
-`warn` or `error`), the level it has when the configuration names no other, and
-its `status` (`stable`, `preview` or `deprecated`):
+`warn` or `error`), the level it has when the configuration names no other, its
+`status` (`stable`, `preview` or `deprecated`) and its `documentation`, the
+markdown `by explain rule` prints for it:
 
 ```json
 [
-  { "name": "unresolved-reference", "summary": "detects references to names that are not defined", "defaultLevel": "error", "status": "stable" }
+  {
+    "name": "unresolved-reference",
+    "summary": "detects references to names that are not defined",
+    "defaultLevel": "error",
+    "status": "stable",
+    "documentation": "# unresolved-reference\n\nDefault level: error | Stable (since 0.0.1-alpha.1)\n\n## What it does\n..."
+  }
 ]
 ```
 
-a removed rule is left out. `by/explainRule` gives a rule's whole
-documentation, and the linter's rules, `F401` among them, are `buff`'s. rules
-have no categories
+a removed rule is left out. `by/explainRule`, with a rule's `name`, answers the
+same `documentation` for one rule, and the linter's rules, `F401` among them,
+are `buff`'s, under [`buff/rules`](linter.md#rules-and-options-in-an-editor).
+rules have no categories
 
 ## options
 

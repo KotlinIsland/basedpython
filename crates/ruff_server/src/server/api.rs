@@ -54,6 +54,9 @@ pub(super) fn request(req: server::Request) -> Task {
         request::CodeActionResolve::METHOD => {
             background_request_task::<request::CodeActionResolve>(req, BackgroundSchedule::Worker)
         }
+        request::ConfigOptionsHandler::METHOD => background_request_task::<
+            request::ConfigOptionsHandler,
+        >(req, BackgroundSchedule::Worker),
         request::DocumentDiagnostic::METHOD => {
             background_request_task::<request::DocumentDiagnostic>(req, BackgroundSchedule::Worker)
         }
@@ -75,6 +78,12 @@ pub(super) fn request(req: server::Request) -> Task {
         }
         request::Hover::METHOD => {
             background_request_task::<request::Hover>(req, BackgroundSchedule::Worker)
+        }
+        request::LintersHandler::METHOD => {
+            background_request_task::<request::LintersHandler>(req, BackgroundSchedule::Worker)
+        }
+        request::RulesHandler::METHOD => {
+            background_request_task::<request::RulesHandler>(req, BackgroundSchedule::Worker)
         }
         lsp_types::ShutdownRequest::METHOD => sync_request_task::<requests::ShutdownHandler>(req),
         method => {

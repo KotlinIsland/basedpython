@@ -34,6 +34,7 @@ pub mod fs;
 mod importer;
 pub mod line_width;
 pub mod linter;
+pub mod linter_info;
 mod locator;
 pub mod logging;
 pub mod message;
