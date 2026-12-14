@@ -1400,6 +1400,9 @@ class Mug(models.Model):
 class Pot(models.Model):
     size = models.IntegerField()
 
+class Jar(models.Model):
+    size = models.IntegerField()
+
 class Bin(models.Model):
     size = models.IntegerField()
 
@@ -1415,7 +1418,7 @@ class Tag(models.Model):
 ```py
 from django.contrib import admin
 
-from main import bins, chosen, lids, tested
+from main import bins, chosen, lids, listed, startup, tested
 from main.models import Cup, Mug
 
 class CupAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
@@ -1425,6 +1428,44 @@ def setup() -> None:
 
 setup()
 admin.site.register(Mug, CupAdmin)
+```
+
+so does an admin class put in a list:
+
+`main/listed.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Pot
+
+class PotAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin_classes = [PotAdmin]
+admin.site.register(Pot, PotAdmin)
+```
+
+a call of what may be anything may register any model, but an admin class only where it is handed
+one, as `startup` is handed `JarAdmin`:
+
+`main/startup.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+
+from main.models import Jar
+
+def load() -> Any: ...
+
+startup = load()
+startup()
+
+class JarAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+startup(JarAdmin)
+admin.site.register(Jar, JarAdmin)
 ```
 
 a name that may be bound to either of two admin classes hands over both:

@@ -353,8 +353,11 @@ pub struct Setup {
     pub modules: Vec<(File, Runs)>,
     /// each registration with an admin site, in the order they run
     pub registrations: Vec<(Registration, Runs)>,
-    /// whether a call that may register with `admin.site` runs
+    /// whether a call that may register with `admin.site` with any admin class runs
     pub may_register: bool,
+    /// whether a call of what may be anything runs, which may register with `admin.site`, but
+    /// with an admin class of the project's only one it is handed
+    pub calls_unknown: bool,
     pub receivers: Vec<(ReceiverFact, Runs)>,
 }
 
@@ -429,6 +432,7 @@ impl<'db> InstalledApps<'_, 'db> {
                 modules: Vec::new(),
                 registrations: Vec::new(),
                 may_register: false,
+                calls_unknown: false,
                 receivers: Vec::new(),
             },
         };
@@ -579,6 +583,7 @@ impl Walk<'_, '_, '_> {
                     }
                 }
                 Event::MayRegister => self.setup.may_register = true,
+                Event::CallsUnknown => self.setup.calls_unknown = true,
                 Event::Receiver(receiver) => {
                     if !self
                         .setup
@@ -918,8 +923,8 @@ pub(crate) fn admin_setup(db: &dyn Db, settings: File) -> AdminSetup {
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct AdminInstances {
     /// whether every registration that may run is read. one whose admin class can't be told, a
-    /// call that may register, or a site whose `register` isn't django's may make an instance of
-    /// any admin class for any model
+    /// call that may register with any admin class, or a site whose `register` isn't django's may
+    /// make an instance of any admin class for any model
     complete: bool,
     /// each admin class a registration names
     admins: Box<[RegisteredAdmin]>,

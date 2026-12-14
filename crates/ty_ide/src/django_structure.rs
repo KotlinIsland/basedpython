@@ -677,7 +677,7 @@ impl<'db> Structure<'_, 'db> {
         let db = self.db;
         let mut registry = Registry {
             models: FxHashMap::default(),
-            complete: !setup.may_register,
+            complete: !setup.may_register && !setup.calls_unknown,
         };
         let default_site = std::cell::OnceCell::new();
         for (registration, runs) in &setup.registrations {

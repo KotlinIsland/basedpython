@@ -172,8 +172,11 @@ pub enum Event {
     Autodiscover(CompactString),
     Registration(Registration),
     /// a call that can't be told apart from one registering models with `admin.site`, or
-    /// unregistering them
+    /// unregistering them, with any admin class
     MayRegister,
+    /// a call of what may be anything, which may register any model, or unregister it, but with
+    /// an admin class of the project's only one it is handed
+    CallsUnknown,
     Receiver(ReceiverFact),
 }
 
@@ -673,7 +676,7 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
                     self.registration(call, Method::OfDefaultSite(attribute), Site::Default);
                 }
                 _ if !called.declared && may_be_anything(self.model, &call.func) => {
-                    self.push(Event::MayRegister);
+                    self.push(Event::CallsUnknown);
                 }
                 _ => {}
             },
