@@ -17,11 +17,13 @@
 //! model whose app label cannot be read. a setting whose value can't be told in full is named
 //! `undecided`, so a list read from it is not taken for the whole of it
 
+mod admin_uses;
 pub mod facts;
 pub mod settings;
 
 use compact_str::CompactString;
 use ruff_db::files::File;
+use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{ImportingFile, Module, ModuleName, file_to_module, resolve_real_module};
@@ -32,10 +34,11 @@ use crate::ResolvedDefinition;
 use crate::declaration::declaration;
 use crate::types::ide_support::{
     ClassAttributeValue, DjangoMetaString, class_attribute_function, class_attribute_value,
-    class_definition_mro, django_model_structure, django_module_models, module_global_classes,
-    module_global_definition,
+    class_creation_hands_over, class_definition_mro, django_model_structure, django_module_models,
+    module_global_classes, module_global_definition,
 };
 
+use admin_uses::{AdminKey, AdminUse};
 use facts::{
     ADMIN_MODULE, AdminArgument, Event, Method, ReceiverFact, Registration, Runs, Site, file_facts,
     function_facts,
@@ -987,6 +990,8 @@ pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
             .and_then(|method| qualified_name(db, method))
     };
     let mut admins: Vec<(AdminRef, Option<Vec<ModelRef>>)> = Vec::new();
+    // the registrations read in full, by their calls
+    let mut settled = FxHashSet::default();
     for (registration, runs) in &setup.registrations {
         let registers = match (&registration.method, registration.site) {
             (Method::Unregister, _) => continue,
@@ -1016,7 +1021,10 @@ pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
             }
         };
         let models = match (runs, &registration.models) {
-            (Runs::Certainly, Some(models)) => Some(models),
+            (Runs::Certainly, Some(models)) => {
+                settled.insert((registration.file, registration.range));
+                Some(models)
+            }
             _ => None,
         };
         let index = match admins
@@ -1041,6 +1049,7 @@ pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
             _ => *known = None,
         }
     }
+    unsolve_handed_over(db, &setup, &settled, &mut admins);
     AdminInstances {
         complete,
         admins: admins
@@ -1050,5 +1059,91 @@ pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
                 models: models.map(Vec::into_boxed_slice),
             })
             .collect(),
+    }
+}
+
+/// leaves unsolved each admin class of `admins` that code python may run as django is set up
+/// hands to something other than a registration read in full: that may register it for any
+/// model. so may making the class, where that runs code of the project's or a library's, and an
+/// admin class a library declares is handed to whatever its own code hands it to, which isn't read
+fn unsolve_handed_over(
+    db: &dyn Db,
+    setup: &Setup,
+    settled: &FxHashSet<(File, TextRange)>,
+    admins: &mut [(AdminRef, Option<Vec<ModelRef>>)],
+) {
+    let is_project_file = |file: File| {
+        !is_stub(db, file)
+            && file_to_module(db, db.program_file(file).resolver_file(db))
+                .and_then(|module| module.search_path(db))
+                .is_some_and(ty_module_resolver::SearchPath::is_first_party)
+    };
+    for (admin, models) in admins.iter_mut() {
+        if !is_project_file(admin.file) {
+            *models = None;
+        }
+    }
+    let solved: FxHashSet<AdminKey> = admins
+        .iter()
+        .filter(|(_, models)| models.as_ref().is_some_and(|models| !models.is_empty()))
+        .map(|(admin, _)| (admin.file, admin.name_range))
+        .collect();
+    if solved.is_empty() {
+        return;
+    }
+    // the modules of the project's own python runs as django is set up. a library's can't name
+    // a class of the project's but through what the project hands it
+    let files: Vec<File> = setup
+        .modules
+        .iter()
+        .map(|(file, _)| *file)
+        .filter(|file| is_project_file(*file))
+        .collect();
+    // every name a class may be bound to in them: its own, and each alias an import gives it
+    let mut names: FxHashSet<Name> = admins
+        .iter()
+        .filter(|(admin, _)| solved.contains(&(admin.file, admin.name_range)))
+        .map(|(admin, _)| Name::new(&admin.name))
+        .collect();
+    let aliases: Vec<(Name, Name)> = files
+        .iter()
+        .flat_map(|file| admin_uses::import_aliases(db, *file))
+        .collect();
+    loop {
+        let before = names.len();
+        for (name, alias) in &aliases {
+            if names.contains(name) {
+                names.insert(alias.clone());
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    let mut handed_over = FxHashSet::default();
+    let mut declared = FxHashMap::default();
+    for file in files {
+        let uses = admin_uses::admin_uses(db, file, &solved, &names);
+        for (admin, used) in uses.uses {
+            match used {
+                AdminUse::Registration(range) if settled.contains(&(file, range)) => {}
+                _ => {
+                    handed_over.insert(admin);
+                }
+            }
+        }
+        declared.extend(uses.classes);
+    }
+    for (admin, models) in admins.iter_mut() {
+        let key = (admin.file, admin.name_range);
+        if !solved.contains(&key) {
+            continue;
+        }
+        let made_alone = declared
+            .get(&key)
+            .is_some_and(|class| !class_creation_hands_over(db, *class));
+        if handed_over.contains(&key) || !made_alone {
+            *models = None;
+        }
     }
 }

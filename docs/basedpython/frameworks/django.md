@@ -203,7 +203,7 @@ class PostDetail(DetailView):
         self.object              # Post, was Unknown
 ```
 
-where django's answer can't be read off the class, the base stays as it is written: a `get_queryset()` or `get_form_class()` of the class's own, a `queryset` and a `model` naming different models, a form with no `Meta.model`, and an admin registered nowhere, only in a module django doesn't import, or by a registration that may not run. where a registration whose admin class can't be read may run, or a call that may register one, as a method of a site class of the project's does, no admin of the project is read. in a `.by` file the model is the type checker's alone: the transpiled class keeps its base as written
+where django's answer can't be read off the class, the base stays as it is written: a `get_queryset()` or `get_form_class()` of the class's own, a `queryset` and a `model` naming different models, a form with no `Meta.model`, and an admin registered nowhere, only in a module django doesn't import, or by a registration that may not run. so is an admin the project's code hands to anything else, which may register it for any model: a function, even one that registers it, a list, another name, a decorator, or a metaclass or a base's `__init_subclass__` of the project's, which python hands each class it makes. testing against the class, reading its attributes, inheriting from it or naming it in an annotation hand it to nothing. where a registration whose admin class can't be read may run, or a call that may register one, as a method of a site class of the project's does, no admin of the project is read. in a `.by` file the model is the type checker's alone: the transpiled class keeps its base as written
 
 ### settings
 

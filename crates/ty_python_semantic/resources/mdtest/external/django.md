@@ -1354,6 +1354,260 @@ site = Site()
 class BookAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
 ```
 
+## A model admin handed to code other than a registration
+
+a registration is made by code that holds the admin class, so an admin class the project hands to
+anything but a registration that runs as django is set up may be registered by it for any model.
+such an admin stays as it is written, wherever the code handing it over is: here a function the
+module calls registers `CupAdmin` for `Cup`, which the module doesn't read, as well as the
+registration for `Mug` it does:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+
+class Pot(models.Model):
+    size = models.IntegerField()
+
+class Bin(models.Model):
+    size = models.IntegerField()
+
+class Lid(models.Model):
+    size = models.IntegerField()
+
+class Tag(models.Model):
+    label = models.CharField(max_length=100)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+
+from main import bins, chosen, lids, tested
+from main.models import Cup, Mug
+
+class CupAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+def setup() -> None:
+    admin.site.register(Cup, CupAdmin)
+
+setup()
+admin.site.register(Mug, CupAdmin)
+```
+
+a name that may be bound to either of two admin classes hands over both:
+
+`main/bins.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Bin
+
+class BinAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin.site.register(Bin, BinAdmin)
+```
+
+`main/lids.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Lid
+
+class LidAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin.site.register(Lid, LidAdmin)
+```
+
+`main/chosen.py`:
+
+```py
+import os
+
+if os.environ.get("ROUND") is not None:
+    from main.bins import BinAdmin as Chosen
+else:
+    from main.lids import LidAdmin as Chosen
+
+def install(admin_class: object) -> None: ...
+
+install(Chosen)
+```
+
+testing against an admin class, reading its attributes, naming it in an annotation or in `super()`,
+and inheriting from it hand it to nothing:
+
+`main/tested.py`:
+
+```py
+from django.contrib import admin
+from django.http import HttpRequest
+
+from main.models import Tag
+
+class TagAdmin(admin.ModelAdmin):
+    def get_queryset(self, request: HttpRequest):
+        reveal_type(self.model)  # revealed: type[Tag]
+        return super(TagAdmin, self).get_queryset(request)
+
+admin.site.register(Tag, TagAdmin)
+
+def is_tag_admin(model_admin: object) -> bool:
+    return isinstance(model_admin, TagAdmin) or model_admin is TagAdmin
+
+TagAdmin.list_display
+
+class TagChildAdmin(TagAdmin): ...
+```
+
+## A model admin whose base is handed each class made from it
+
+python hands a class it makes to its metaclass and to the `__init_subclass__` of the classes it
+inherits from, which may register it for any model, so an admin class one of whose bases gives
+`__init_subclass__` a body of the project's stays as it is written:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+
+class Pot(models.Model):
+    size = models.IntegerField()
+
+class Jug(models.Model):
+    size = models.IntegerField()
+
+class Pan(models.Model):
+    size = models.IntegerField()
+```
+
+`main/admin.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+
+from main import meta, plain
+from main.models import Cup, Mug
+
+class Registering:
+    def __init_subclass__(cls: Any, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        admin.site.register(Cup, cls)
+
+class MugAdmin(Registering, admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin.site.register(Mug, MugAdmin)
+```
+
+so does a metaclass of the project's:
+
+`main/meta.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+from django.forms.widgets import MediaDefiningClass
+
+from main.models import Jug, Pan
+
+class RegisteringMeta(MediaDefiningClass):
+    def __init__(cls, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> None:
+        super().__init__(name, bases, namespace)
+        admin.site.register(Jug, cls)  # type: ignore
+
+class PanAdmin(admin.ModelAdmin, metaclass=RegisteringMeta): ...  # error: [missing-type-argument]
+
+admin.site.register(Pan, PanAdmin)
+```
+
+a base of django's, or one that leaves `__init_subclass__` alone, is handed nothing that registers:
+
+`main/plain.py`:
+
+```py
+from django.contrib import admin
+from django.http import HttpRequest
+
+from main.models import Pot
+
+class Plain:
+    label = "plain"
+
+class PotAdmin(Plain, admin.ModelAdmin):
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        reveal_type(self.model)  # revealed: type[Pot]
+        return True
+
+admin.site.register(Pot, PotAdmin)
+```
+
 ## A generic view that doesn't name its model in a `.by` file
 
 the model a `.by` file's view is read at is the type checker's alone: the transpiled class keeps its

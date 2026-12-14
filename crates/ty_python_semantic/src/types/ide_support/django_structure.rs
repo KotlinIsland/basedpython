@@ -22,7 +22,7 @@ use crate::types::ide_support::{
     ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_name,
 };
 use crate::types::infer::original_class_type;
-use crate::types::{ClassLiteral, ProgramEnvironment, StaticClassLiteral, Type};
+use crate::types::{ClassBase, ClassLiteral, ProgramEnvironment, StaticClassLiteral, Type};
 use crate::{Db, SemanticModel};
 
 /// how a relation field relates its model to the one it points at
@@ -438,6 +438,66 @@ fn global_definition<'db>(
         &imported,
         visiting,
     )
+}
+
+/// whether python making the class a `class` statement makes hands the class to code that is
+/// neither django's nor the standard library's: its metaclass is, and so is the
+/// `__init_subclass__` of each class it inherits from, any of which may keep it or register it.
+/// `true` where a base can't be told
+pub(crate) fn class_creation_hands_over(db: &dyn Db, class: Definition<'_>) -> bool {
+    let Some(literal) = original_class_type(db, class) else {
+        return true;
+    };
+    let is_trusted = |class: ClassLiteral<'_>| {
+        class.as_static().is_some_and(|class| {
+            let definition = class.definition(db);
+            crate::django_registry::is_djangos_own(db, definition)
+                || file_to_module(db, definition.program_file(db).resolver_file(db))
+                    .and_then(|module| module.search_path(db))
+                    .is_some_and(ty_module_resolver::SearchPath::is_standard_library)
+        })
+    };
+    let metaclass_trusted = match literal.metaclass(db) {
+        Type::ClassLiteral(metaclass) => is_trusted(metaclass),
+        _ => false,
+    };
+    if !metaclass_trusted {
+        return true;
+    }
+    literal
+        .default_specialization(db)
+        .iter_mro(db)
+        .skip(1)
+        .any(|base| match base {
+            ClassBase::Class(base) => {
+                let base = base.class_literal(db);
+                !is_trusted(base)
+                    && base
+                        .as_static()
+                        .is_none_or(|base| defines_init_subclass(db, base))
+            }
+            ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => false,
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => true,
+        })
+}
+
+/// whether the body of the class statement of `class` binds `__init_subclass__`
+fn defines_init_subclass(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
+    let definition = class.definition(db);
+    let DefinitionKind::Class(node) = definition.kind(db) else {
+        return true;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let binds = |target: &ast::Expr| matches!(target, ast::Expr::Name(name) if name.id.as_str() == "__init_subclass__");
+    node.node(&module)
+        .body
+        .iter()
+        .any(|statement| match statement {
+            ast::Stmt::FunctionDef(function) => function.name.id.as_str() == "__init_subclass__",
+            ast::Stmt::Assign(assign) => assign.targets.iter().any(binds),
+            ast::Stmt::AnnAssign(assign) => binds(&assign.target),
+            _ => false,
+        })
 }
 
 fn static_class<'db>(db: &'db dyn Db, class: Definition<'db>) -> Option<StaticClassLiteral<'db>> {
