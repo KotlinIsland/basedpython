@@ -1164,6 +1164,196 @@ from django import forms
 class NoMeta(forms.ModelForm): ...
 ```
 
+## A model admin that doesn't name its model
+
+an admin site makes an instance of a `ModelAdmin` for each model it is registered for, and hands it
+that model, so an admin whose base is written without its type argument is read at the models the
+registrations that run as django is set up name it for. those are the registrations of the modules
+django imports: each installed app's `admin` module, which the admin's autodiscovery imports, and
+the modules those import:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+class Tag(models.Model):
+    label = models.CharField(max_length=100)
+
+class Note(models.Model):
+    label = models.CharField(max_length=100)
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+from django.http import HttpRequest
+
+from main import notes
+from main.models import Author, Book, Tag
+from main.shared import SharedAdmin
+
+@admin.register(Book)
+class BookAdmin(admin.ModelAdmin):
+    def save_model(self, request: HttpRequest, obj, form, change: bool) -> None:
+        reveal_type(obj)  # revealed: Book
+        obj.title  # ok
+        # error: [missing-attribute] "Object of type `Book` has no attribute `titel`"
+        obj.titel
+
+class AuthorAdmin(admin.ModelAdmin): ...
+
+admin.site.register(Author, AuthorAdmin)
+
+def _(author_admin: AuthorAdmin):
+    reveal_type(author_admin.model)  # revealed: type[Author]
+
+admin.site.register(Tag, SharedAdmin)
+```
+
+an admin registered for more than one model has an instance for each, so its methods see each model.
+`notes` registers `SharedAdmin` for a second model as `admin` imports it:
+
+`main/notes.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Note
+from main.shared import SharedAdmin
+
+admin.site.register(Note, SharedAdmin)
+```
+
+`main/shared.py`:
+
+```py
+from django.contrib import admin
+from django.http import HttpRequest
+
+class SharedAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        reveal_type(self.model)  # revealed: type[Note | Tag]
+        return True
+```
+
+a registration in a module nothing imports never runs, and one that may not run can't be told, so an
+admin registered only so, or nowhere, stays as it is written:
+
+`main/unused.py`:
+
+```py
+import os
+
+from django.contrib import admin
+
+from main.models import Note
+
+# error: [missing-type-argument]
+class NeverAdmin(admin.ModelAdmin): ...
+
+admin.site.register(Note, NeverAdmin)
+
+# error: [missing-type-argument]
+class MaybeAdmin(admin.ModelAdmin): ...
+
+if os.environ.get("MAYBE") is not None:
+    admin.site.register(Note, MaybeAdmin)
+```
+
+## A model admin of a project whose site class registers with a body of its own
+
+a site class of the project's that gives `register` a body of its own may make an instance of any
+admin for any model, and its body isn't read, so where `@admin.register(..., site=...)` or a call
+may run it, no admin of the project is read at a model:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+```
+
+`main/admin.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+
+from main.models import Author, Book
+
+class Site(admin.AdminSite):
+    def register(self, model_or_iterable: Any, admin_class: Any = None, **options: Any) -> None:
+        super().register(model_or_iterable, admin_class, **options)
+        super().register(Author, admin_class, **options)
+
+site = Site()
+
+@admin.register(Book, site=site)
+class BookAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+```
+
 ## A generic view that doesn't name its model in a `.by` file
 
 the model a `.by` file's view is read at is the type checker's alone: the transpiled class keeps its

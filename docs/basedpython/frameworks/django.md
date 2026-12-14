@@ -187,12 +187,13 @@ a view or serializer that *does* write its type argument keeps it — the substi
 
 `.data` and `.validated_data` stay `Any` on purpose — see below
 
-### generic views and model forms
+### generic views, model forms and model admins
 
-`django-stubs` declares django's generic views and `ModelForm` generic over the model, but writing `DetailView[Post]` raises on plain django, which gives its classes no `__class_getitem__`. a base written without its type argument is read at the model django reads off the class:
+`django-stubs` declares django's generic views, `ModelForm` and `ModelAdmin` generic over the model, but writing `DetailView[Post]` raises on plain django, which gives its classes no `__class_getitem__`. a base written without its type argument is read at the model django reads off the class:
 
 - a `DetailView`, `ListView`, `UpdateView`, `CreateView` or `DeleteView`, at the `queryset` its `get_queryset()` reads, or else the `model`. an edit view's form is its `form_class`, or else the `ModelForm` of the model that `modelform_factory()` makes
 - a `ModelForm`, at the `model` of its `Meta`, which may be inherited, as `ModelFormMetaclass` reads it
+- a `ModelAdmin`, at the models the registrations that run as django is set up name it for: `@admin.register(Post)`, `admin.site.register(Post, PostAdmin)` or the `register` of an `AdminSite` of the project's, in the modules django imports, which are each installed app's `admin` module, what an app config's `ready()` runs, the urlconf, and the modules those import. the site makes an instance of the admin for each model, so an admin registered for `Post` and `Page` is read as `ModelAdmin[Post | Page]`
 
 ```python
 class PostDetail(DetailView):
@@ -202,7 +203,7 @@ class PostDetail(DetailView):
         self.object              # Post, was Unknown
 ```
 
-where django's answer can't be read off the class, the base stays as it is written: a `get_queryset()` or `get_form_class()` of the class's own, a `queryset` and a `model` naming different models, and a form with no `Meta.model`. a `ModelAdmin` is left as written too, since the model it serves is whichever model any module registers it for. in a `.by` file the model is the type checker's alone: the transpiled class keeps its base as written
+where django's answer can't be read off the class, the base stays as it is written: a `get_queryset()` or `get_form_class()` of the class's own, a `queryset` and a `model` naming different models, a form with no `Meta.model`, and an admin registered nowhere, only in a module django doesn't import, or by a registration that may not run. where a registration whose admin class can't be read may run, or a call that may register one, as a method of a site class of the project's does, no admin of the project is read. in a `.by` file the model is the type checker's alone: the transpiled class keeps its base as written
 
 ### settings
 

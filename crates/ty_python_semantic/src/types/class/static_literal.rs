@@ -927,7 +927,7 @@ impl<'db> StaticClassLiteral<'db> {
             if let Some((index, base)) = django::implicitly_generic_base(db, class, &bases) {
                 bases[index] = base;
             }
-            // a generic view or model form written without its model is read at
+            // a generic view, model form or model admin written without its model is read at
             // the one django reads off the class
             for (index, base) in django::bases_of_read_model(db, class, &bases) {
                 bases[index] = base;

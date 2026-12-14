@@ -1125,6 +1125,15 @@ def q():
     /// a project whose models, settings and a module reading them `sources` gives, over
     /// django's fields, settings object and default settings
     fn django_options_test(sources: &[(&str, &str)]) -> CursorTest {
+        django_options_test_with(sources, &[])
+    }
+
+    /// [`django_options_test`] with the more of django `installed` gives, each a path in
+    /// site-packages and its source
+    fn django_options_test_with(
+        sources: &[(&str, &str)],
+        installed: &[(&str, &str)],
+    ) -> CursorTest {
         let mut builder = CursorTest::builder().with_site_packages();
         builder
             .with_django_settings()
@@ -1193,6 +1202,9 @@ def q():
             )
             .source("project/__init__.py", "")
             .source("shop/__init__.py", "");
+        for (path, source) in installed {
+            builder.site_packages(*path, *source);
+        }
         for (path, source) in sources {
             builder.source(*path, *source);
         }
@@ -1284,6 +1296,109 @@ def read(tag: Tag):
           |                ^^^-^^
           |                |  |
           |                |  Cursor offset
+          |                source
+        ");
+    }
+
+    /// a model admin written without its model shows the model a registration that runs as
+    /// django is set up names it for
+    #[test]
+    fn hover_django_model_admin_shows_the_model_it_is_registered_for() {
+        let admin = [
+            ("django/apps/__init__.py", "from .config import AppConfig\n"),
+            ("django/apps/config.py", "class AppConfig: ...\n"),
+            ("django/contrib/__init__.py", ""),
+            (
+                "django/contrib/admin/__init__.py",
+                "from django.contrib.admin.decorators import register\n\
+                 from django.contrib.admin.options import ModelAdmin\n\
+                 from django.contrib.admin.sites import AdminSite, site\n",
+            ),
+            (
+                "django/contrib/admin/options.py",
+                "from typing import Generic, TypeVar\n\
+                 from django.db.models import Model\n\
+                 \n\
+                 _ModelT = TypeVar('_ModelT', bound=Model)\n\
+                 \n\
+                 class BaseModelAdmin(Generic[_ModelT]):\n\
+                 \x20   model: type[_ModelT]\n\
+                 \x20   def has_change_permission(self, request: object, obj: _ModelT | None = None) -> bool: ...\n\
+                 \n\
+                 class ModelAdmin(BaseModelAdmin[_ModelT]): ...\n",
+            ),
+            (
+                "django/contrib/admin/sites.py",
+                "class AdminSite:\n\
+                 \x20   def register(self, model_or_iterable, admin_class=None, **options): ...\n\
+                 \n\
+                 site = AdminSite()\n",
+            ),
+            (
+                "django/contrib/admin/decorators.py",
+                "def register(*models, site=None):\n\
+                 \x20   def _model_admin_wrapper(admin_class):\n\
+                 \x20       return admin_class\n\
+                 \x20   return _model_admin_wrapper\n",
+            ),
+            (
+                "django/contrib/admin/apps.py",
+                "from django.apps import AppConfig\n\
+                 \n\
+                 class SimpleAdminConfig(AppConfig):\n\
+                 \x20   default = False\n\
+                 \x20   default_site = 'django.contrib.admin.sites.AdminSite'\n\
+                 \x20   name = 'django.contrib.admin'\n\
+                 \n\
+                 class AdminConfig(SimpleAdminConfig):\n\
+                 \x20   default = True\n",
+            ),
+        ];
+        let test = django_options_test_with(
+            &[
+                (
+                    "project/settings.py",
+                    "INSTALLED_APPS = ['django.contrib.admin', 'shop']\n",
+                ),
+                (
+                    "shop/models.py",
+                    "from django.db import models\n\nclass Tag(models.Model): ...\n",
+                ),
+                (
+                    "shop/admin.py",
+                    r#"
+from django.contrib import admin
+
+from shop.models import Tag
+
+@admin.register(Tag)
+class TagAdmin(admin.ModelAdmin):
+    def has_change_permission(self, request, obj=None):
+        return o<CURSOR>bj is not None
+"#,
+                ),
+            ],
+            &admin,
+        );
+
+        assert_snapshot!(test.hover(), @"
+        parameter obj
+        ---------------------------------------------
+        Tag | None
+        ---------------------------------------------
+        parameter `obj`
+        ---
+        ```python
+        Tag | None
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/shop/admin.py:9:16
+          |
+        9 |         return obj is not None
+          |                ^-^
+          |                ||
+          |                |Cursor offset
           |                source
         ");
     }

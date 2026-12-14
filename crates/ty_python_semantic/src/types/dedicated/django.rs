@@ -36,8 +36,8 @@ use crate::django_registry::facts::{
 };
 use crate::django_registry::settings::Value as SettingValue;
 use crate::django_registry::{
-    InstalledAppLabels, MODELS_MODULE, Settings, admin_setup, installed_app_labels,
-    project_registry,
+    InstalledAppLabels, MODELS_MODULE, Settings, admin_instances, admin_setup,
+    installed_app_labels, project_registry,
 };
 use crate::place::{
     ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
@@ -4390,15 +4390,16 @@ pub(in crate::types) fn implicitly_generic_base<'db>(
 }
 
 // ---------------------------------------------------------------------------
-// generic views and model forms over the model django reads off the class
+// generic views, model forms and model admins over the model django reads off the class
 //
-// django-stubs declare django's generic views and model forms generic over the model they serve,
-// and django code writes them without the argument, since django's classes take no subscript as
-// the class is made. django itself reads the model off the class: a view's `get_queryset` returns
-// its `queryset`, or else a queryset of its `model`, an edit view's `get_form_class` its
-// `form_class`, or else the model form `modelform_factory` makes, and `ModelFormMetaclass` reads
-// `Meta.model`. a `ModelAdmin` is left alone: the model it serves is whichever model any module
-// registers it for
+// django-stubs declare django's generic views, model forms and model admins generic over the
+// model they serve, and django code writes them without the argument, since django's classes take
+// no subscript as the class is made. django itself reads the model off the class: a view's
+// `get_queryset` returns its `queryset`, or else a queryset of its `model`, an edit view's
+// `get_form_class` its `form_class`, or else the model form `modelform_factory` makes, and
+// `ModelFormMetaclass` reads `Meta.model`. an admin site hands a `ModelAdmin` the model it is
+// registered for as it makes an instance of it, one for each model, so its model is the models
+// the registrations that run as django is set up name it for
 //
 //     class PostDetail(DetailView):
 //         model = Post
@@ -4408,7 +4409,8 @@ pub(in crate::types) fn implicitly_generic_base<'db>(
 // written
 // ---------------------------------------------------------------------------
 
-/// how django reads the type argument of one of the classes a view or a form derives from
+/// how django reads the type argument of one of the classes a view, a form or an admin derives
+/// from
 #[derive(Clone, Copy)]
 enum ModelReading {
     /// `SingleObjectMixin.get_queryset` and `MultipleObjectMixin.get_queryset`: `queryset` where
@@ -4416,6 +4418,9 @@ enum ModelReading {
     Queryset,
     /// `ModelFormMetaclass`: `model` of the class's `Meta`
     FormMeta,
+    /// `AdminSite.register`: the models instances of a `ModelAdmin` are made for, each instance
+    /// for one of them
+    Registration,
     /// `FormMixin.get_form_class`: `form_class`, and where that is unset in a `ModelFormMixin`,
     /// the form `modelform_factory` makes of the model the view reads
     FormClass,
@@ -4423,7 +4428,7 @@ enum ModelReading {
 
 /// the classes django reads a type argument of through, by where they are declared, each generic
 /// over that one argument
-const MODEL_READERS: [(&str, &str, ModelReading); 4] = [
+const MODEL_READERS: [(&str, &str, ModelReading); 5] = [
     (
         "django.views.generic.detail",
         "SingleObjectMixin",
@@ -4443,6 +4448,11 @@ const MODEL_READERS: [(&str, &str, ModelReading); 4] = [
         "django.views.generic.edit",
         "FormMixin",
         ModelReading::FormClass,
+    ),
+    (
+        "django.contrib.admin.options",
+        "ModelAdmin",
+        ModelReading::Registration,
     ),
 ];
 
@@ -4535,11 +4545,37 @@ impl<'db> Reading<'_, 'db> {
         let (db, env) = (self.db, self.env);
         let class = match how {
             ModelReading::FormClass => self.form_class()?,
+            ModelReading::Registration => return self.registered_models(),
             ModelReading::Queryset | ModelReading::FormMeta => {
                 self.model(how)?.default_specialization(db)
             }
         };
         Some(Type::instance(db, env, class))
+    }
+
+    /// the models the registrations that run make instances of the class for, as the union of
+    /// their instance types, each instance serving one of them. `None` where they can't all be
+    /// told, and where none is
+    fn registered_models(&self) -> Option<Type<'db>> {
+        let (db, env) = (self.db, self.env);
+        let settings = db.django_settings_file()?;
+        let program_file = self.class.program_file(db);
+        let file = program_file.file(db);
+        let models = admin_instances(db, settings).models_of(file, self.class.focus_range(db))?;
+        if models.is_empty() {
+            return None;
+        }
+        let importing = ImportingFile::File(file, program_file.resolver_environment(db));
+        let models = models
+            .iter()
+            .map(|model| {
+                let class =
+                    original_class_type(db, model.definition(db, importing)?)?.as_static()?;
+                is_model(db, class)
+                    .then(|| Type::instance(db, env, class.default_specialization(db)))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(UnionType::from_elements(db, env, models))
     }
 
     /// the model django reads the way `how` says, where it reads one model class
@@ -4579,7 +4615,7 @@ impl<'db> Reading<'_, 'db> {
                     .ignore_possibly_undefined()?;
                 model_class(db, model)
             }
-            ModelReading::FormClass => None,
+            ModelReading::FormClass | ModelReading::Registration => None,
         }
     }
 

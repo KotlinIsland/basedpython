@@ -36,7 +36,10 @@ use crate::types::ide_support::{
     module_global_definition,
 };
 
-use facts::{ADMIN_MODULE, Event, ReceiverFact, Registration, Runs, file_facts, function_facts};
+use facts::{
+    ADMIN_MODULE, AdminArgument, Event, Method, ReceiverFact, Registration, Runs, Site, file_facts,
+    function_facts,
+};
 use settings::{SettingRead, Value, module_settings};
 
 /// the setting that lists the installed apps
@@ -903,5 +906,149 @@ pub(crate) fn admin_setup(db: &dyn Db, settings: File) -> AdminSetup {
             .and_then(|class| class_attribute_function(db, class, facts::SITE_REGISTER_METHOD))
             .and_then(|register| qualified_name(db, register))
             .is_some_and(|register| register == facts::SITE_REGISTER),
+    }
+}
+
+/// the models an instance of each admin class is made for, as the registrations that run as
+/// django is set up and its url tree imported make them: `AdminSite.register` makes one instance
+/// of the admin class it is given for each model it is given, on whichever site
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) struct AdminInstances {
+    /// whether every registration that may run is read. one whose admin class can't be told, a
+    /// call that may register, or a site whose `register` isn't django's may make an instance of
+    /// any admin class for any model
+    complete: bool,
+    /// each admin class a registration names
+    admins: Box<[RegisteredAdmin]>,
+}
+
+/// an admin class a registration names, with the models it is registered for: `None` where a
+/// registration of it may not run, or names models that can't be read
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+struct RegisteredAdmin {
+    admin: AdminRef,
+    models: Option<Box<[ModelRef]>>,
+}
+
+impl AdminInstances {
+    fn unknown() -> Self {
+        Self {
+            complete: false,
+            admins: Box::default(),
+        }
+    }
+
+    /// the models instances of the admin class declared at `name_range` of `file` are made for:
+    /// `None` where they can't all be told, and empty where no registration names it
+    pub(crate) fn models_of(&self, file: File, name_range: TextRange) -> Option<&[ModelRef]> {
+        if !self.complete {
+            return None;
+        }
+        match self.admins.iter().find(|registered| {
+            registered.admin.file == file && registered.admin.name_range == name_range
+        }) {
+            Some(registered) => registered.models.as_deref(),
+            None => Some(&[]),
+        }
+    }
+}
+
+/// [`AdminInstances`] of the project whose settings module is `settings`
+///
+/// which class a registration names is read through what the code means, which may read the
+/// bases of an admin class, and those are read from this: that fixpoint starts from knowing
+/// nothing
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = |_, _, _, _| AdminInstances::unknown(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
+    let importing =
+        ImportingFile::File(settings, db.program_file(settings).resolver_environment(db));
+    let values = Settings::new(db, importing, settings);
+    let apps = values.apps();
+    let urlconf = values
+        .string(ROOT_URLCONF)
+        .and_then(|name| resolve_real(db, importing, &name));
+    let installed = InstalledApps {
+        db,
+        settings,
+        importing,
+        apps: &apps,
+    };
+    let setup = installed.setup(urlconf);
+    let mut complete = !setup.may_register;
+    let default_site = std::cell::OnceCell::new();
+    let default_site_method = |attribute: &str| {
+        default_site
+            .get_or_init(|| installed.default_site_class())
+            .and_then(|class| class_attribute_function(db, class, attribute))
+            .and_then(|method| qualified_name(db, method))
+    };
+    let mut admins: Vec<(AdminRef, Option<Vec<ModelRef>>)> = Vec::new();
+    for (registration, runs) in &setup.registrations {
+        let registers = match (&registration.method, registration.site) {
+            (Method::Unregister, _) => continue,
+            (Method::Register, Site::Default) => {
+                default_site_method(facts::SITE_REGISTER_METHOD).as_deref()
+                    == Some(facts::SITE_REGISTER)
+            }
+            (Method::Register, Site::Other | Site::Unknown) => true,
+            (Method::OfDefaultSite(attribute), _) => match default_site_method(attribute) {
+                Some(method) if method == facts::SITE_REGISTER => true,
+                // another method of django's own site makes no instance
+                Some(method) if method.split('.').next() == Some(DJANGO_PACKAGE) => continue,
+                _ => false,
+            },
+        };
+        // a method of a site of the project's own may make any instance
+        if !registers {
+            complete = false;
+            continue;
+        }
+        let admin = match &registration.admin {
+            AdminArgument::Default => continue,
+            AdminArgument::Class(admin) => admin,
+            AdminArgument::Unreadable => {
+                complete = false;
+                continue;
+            }
+        };
+        let models = match (runs, &registration.models) {
+            (Runs::Certainly, Some(models)) => Some(models),
+            _ => None,
+        };
+        let index = match admins
+            .iter()
+            .position(|(known, _)| known.file == admin.file && known.name_range == admin.name_range)
+        {
+            Some(index) => index,
+            None => {
+                admins.push((admin.clone(), Some(Vec::new())));
+                admins.len() - 1
+            }
+        };
+        let known = &mut admins[index].1;
+        match (known.as_mut(), models) {
+            (Some(known), Some(models)) => {
+                for model in models {
+                    if !known.contains(model) {
+                        known.push(model.clone());
+                    }
+                }
+            }
+            _ => *known = None,
+        }
+    }
+    AdminInstances {
+        complete,
+        admins: admins
+            .into_iter()
+            .map(|(admin, models)| RegisteredAdmin {
+                admin,
+                models: models.map(Vec::into_boxed_slice),
+            })
+            .collect(),
     }
 }
