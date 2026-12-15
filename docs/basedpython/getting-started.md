@@ -128,7 +128,7 @@ see [native compilation](features/compilation.md)
 # prek.toml
 [[repos]]
 repo = "https://github.com/KotlinIsland/basedpython-prek"
-rev = "v0.0.8"
+rev = "v0.0.9"
 hooks = [
   { id = "buff-check", args = ["--fix"] },
   { id = "buff-format" },

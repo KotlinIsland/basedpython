@@ -2,6 +2,103 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.9
+
+```sh
+uv add --dev "basedpython>=0.0.9"
+```
+
+basedpython is now beta
+
+### language
+
+- [a basedpython module exports what it binds](https://kotlinisland.github.io/basedpython/features/export-imports/#what-a-module-exports):
+    a module that binds no `__all__` of its own is given one, listing every module-level name it
+    binds itself that isn't `private` and doesn't start with `_`. a name it only imports is no
+    export, one it re-exports is, and a name it may not bind, under an `if` or a `try`, is added as
+    the module binds it, so `from m import *` never meets a name the module lacks. a module that
+    binds `__all__` itself keeps it
+- [`from x export *`](https://kotlinisland.github.io/basedpython/features/export-imports/#star-exports)
+    re-exports each name its star import binds, where `from x import *` exports none
+- `export` is no longer a declaration modifier: writing one is a syntax error naming `public`, and
+    `public` now also spells `public type X = V`
+- a [`sentinel A`](https://kotlinisland.github.io/basedpython/features/sentinel/) binds `A` to the
+    sentinel, where it was reported as `unresolved-reference`: at module level and in a class body
+    `A` is the sentinel's own type, usable as a value, a default and in an annotation (`int | A`),
+    and `x is A` narrows both ways. it is lowered to the builtin `sentinel("A")` of PEP 661 when
+    the target is python 3.15 or later
+
+### type checking
+
+- a discarded call whose result is a type variable solved from its arguments is
+    [judged by those arguments](https://kotlinisland.github.io/basedpython/features/unused-return-value/#a-call-that-hands-back-what-it-was-given),
+    so `fixed(x)` is silent and `fixed(f())` is `unused-return-value` where `f()` alone would be
+- the new [`ignorable-return-value` and `must-use-return-value`](https://kotlinisland.github.io/basedpython/features/unused-return-value/#declarations-you-cant-decorate)
+    lists in `[tool.ty.analysis]` mark a function, method, class, module or package of another
+    project, and `@ignorable_return_value` and `@must_use_return_value` can be imported at runtime
+    from the new `basedpython.markers`
+- `unused-return-value` has
+    [a quick fix](https://kotlinisland.github.io/basedpython/features/unused-return-value/#the-quick-fix)
+    that marks the declaration ignorable, with the decorator or in the configuration file
+- the [standard library](https://kotlinisland.github.io/basedpython/features/unused-return-value/#the-standard-library)
+    marks the fresh copies it makes must-use, as `copy.copy`, `dataclasses.replace`, `pathlib`'s
+    path derivations, `min` and `max`
+- iterating a value narrowed by truthiness yields the lengths that truthiness allows, so
+    `*parent, leaf = parts` under `if parts:` is no longer
+    [`refutable-unpacking`](https://kotlinisland.github.io/basedpython/features/refutable-unpacking/)
+- each `for` clause of a comprehension is a loop of its own, so a later clause, a filter or the
+    element reads what a `:=` bound on an earlier pass
+- [fluid specializations](https://kotlinisland.github.io/basedpython/features/fluid-specializations/#uses-in-nested-scopes)
+    count uses in nested scopes and, for an instance attribute, in the other methods of its class,
+    so `fut = Future()` widens to `Future[int]` from a lambda that gives it its result
+
+### django
+
+- a [`ModelAdmin` written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#generic-views-model-forms-and-model-admins)
+    is read at the models the registrations that run as django is set up name it for, an admin
+    registered for two models at their union, where it was `missing-type-argument` with `Unknown`
+    members
+- a row of an annotated queryset has an attribute for each name `annotate()` added, typed as
+    django resolves the expression's `output_field` where that is certain, as `int` for `Count()`,
+    and `in_bulk()` gives rows with them
+- a row has the attribute a `Prefetch(..., to_attr=...)` given to `prefetch_related()` sets
+- a row of `values_list(*fields, named=True)` is the named tuple django makes of the fields
+- the keys of `extra(select={...})` are names `order_by()`, `values()` and the rest take, and
+    attributes of every row, and `extra()` returns a queryset of its receiver's model, so what is
+    called after it is checked
+- the source of an aggregate given as a string, as `Sum("pages")`, is checked as an `F()` of it is
+- a list in a `ModelAdmin`'s `fields`, or in a `fieldsets` entry, is read as django reads it, and
+    `fields` is read beside an empty `fieldsets`
+- a tag library bound to more than one name is read through each
+
+### editor
+
+- [`buff/rules`, `buff/linters` and `buff/configOptions`](https://kotlinisland.github.io/basedpython/features/linter/#rules-and-options-in-an-editor)
+    answer every rule with its documentation, every linter and every `[tool.ruff]` option, and
+    `by/rules` answers each rule's documentation
+- the rules of a [`# ty: ignore[...]` or a `# type: ignore[...]`](https://kotlinisland.github.io/basedpython/features/editor/#suppressing-a-diagnostic)
+    complete and show their documentation on hover, and the codes of a `# noqa:` complete in
+    `buff server`
+- inside the subscript of a generic,
+    [its type parameters](https://kotlinisland.github.io/basedpython/features/kw-subscript/#editor-support)
+    complete as keywords and get signature help, go to definition, hover, find references and
+    rename
+
+### linting
+
+- a basedpython optional type `T?` is read as `T | None` by the rules that read unions and
+    optionals, as PYI016, PYI036, FBT001, ANN401, RUF012 and RUF013
+
+### compiling
+
+- `by compile` builds a `.by` that has a `.byi` beside it, writing the `.byi` as the extension's
+    `.pyi`, where it refused the pair as two modules
+
+### other changes
+
+- [getting started](https://kotlinisland.github.io/basedpython/getting-started/#git-hooks)
+    documents the basedpython-prek hooks
+
 ## 0.0.8
 
 ```sh
