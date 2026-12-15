@@ -337,6 +337,10 @@ pub(crate) struct Analysis {
 
     pub(crate) implicit_object_repr_report_types: Option<Vec<String>>,
 
+    pub(crate) ignorable_return_value: Option<Vec<String>>,
+
+    pub(crate) must_use_return_value: Option<Vec<String>>,
+
     pub(crate) dependency_groups: Option<Vec<String>>,
 
     pub(crate) shipped_modules: Option<Vec<String>>,

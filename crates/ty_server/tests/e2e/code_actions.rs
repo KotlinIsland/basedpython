@@ -702,3 +702,94 @@ reveal_type(overload, runtime_checkable)
     ");
     Ok(())
 }
+
+/// the quick fix for a discarded result marks the declaration it is reported against, in the file
+/// that declares it rather than the file of the call, and a declaration of the standard library
+/// in the project's configuration
+#[test]
+fn a_discarded_result_is_fixed_where_its_declaration_is() -> Result<()> {
+    let main = SystemPath::new("main.py");
+    let main_content = "\
+import subprocess
+
+from jobs import queue
+
+queue(\"a\")
+subprocess.check_output([\"ls\"])
+";
+
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new(""), None)?
+        .with_file(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\n\n[tool.ty.rules]\nunused-return-value = \"warn\"\n",
+        )?
+        .with_file("jobs.by", "def queue(name: str) -> int:\n    return 1\n")?
+        .with_file(main, main_content)?
+        .enable_pull_diagnostics(true)
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(main, main_content, 1);
+    let diagnostics = server.document_diagnostic_request(main, None);
+    let code_action_params = code_actions_at(&server, diagnostics, main, full_range(main_content));
+    let code_action_id = server.send_request::<CodeActionRequest>(code_action_params);
+    let code_actions = server.await_response::<CodeActionRequest>(&code_action_id);
+
+    let edited = |title: &str| {
+        let action = code_actions
+            .iter()
+            .flatten()
+            .find_map(|action| match action {
+                lsp_types::CodeActionResponse::CodeAction(action) if action.title == title => {
+                    Some(action)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no code action `{title}`"));
+        let changes = action
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.changes.as_ref())
+            .expect("the action to carry its edits");
+        changes
+            .iter()
+            .map(|(uri, edits)| {
+                let file = uri
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let texts: Vec<_> = edits.iter().map(|edit| edit.new_text.clone()).collect();
+                (file, texts)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    insta::assert_debug_snapshot!(edited("Mark `queue` with `@ignorable_return_value`"), @r#"
+    [
+        (
+            "jobs.by",
+            [
+                "@ignorable_return_value\n",
+            ],
+        ),
+    ]
+    "#);
+    insta::assert_debug_snapshot!(
+        edited("List `subprocess.check_output` in `ignorable-return-value` in `pyproject.toml`"),
+        @r#"
+    [
+        (
+            "pyproject.toml",
+            [
+                "\n[tool.ty.analysis]\nignorable-return-value = [\"subprocess.check_output\"]\n",
+            ],
+        ),
+    ]
+    "#
+    );
+
+    Ok(())
+}

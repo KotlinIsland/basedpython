@@ -235,6 +235,16 @@
             "null"
           ]
         },
+        "ignorable-return-value": {
+          "description": "A list of declarations whose result may be thrown away without an\n[`unused-return-value`](rules.md#unused-return-value) report, as if each were decorated\nwith `@ignorable_return_value`.\n\nThis is for declarations that can't be decorated, such as those of a third-party package.\nAn entry is a dotted name, written the way it is imported: a function or method\n(`requests.post`, `requests.Session.get`), a class, standing for its constructor and the\nmethods its body defines, or a module or package, standing for everything declared in it.\nA name a package re-exports is found where the package exports it, so `requests.post`\nnames the function `requests.api` defines. An entry that names nothing is reported as an\n`unresolved-declaration-name` warning.\n\nThe most specific marking of a declaration decides: one of the function itself, then of\nthe class that defines it, then of its module, innermost package first. A decorator and an\nentry naming the same declaration, or the same class or module, are read together, and\n`must-use-return-value` wins over this list there, as `@must_use_return_value` does over\n`@ignorable_return_value` on one declaration.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/string"
+          }
+        },
         "implicit-object-repr-exempt-types": {
           "description": "A list of classes never reported as an\n[`implicit-object-repr`](rules.md#implicit-object-repr).\n\nA class deriving from one of these is exempt too, so listing a base opts out a whole\nhierarchy.\n\nEntries are qualified class names (`decimal.Decimal`). A class in `builtins` may also be\nspelled bare (`int`).",
           "type": [
@@ -275,6 +285,16 @@
             "boolean",
             "null"
           ]
+        },
+        "must-use-return-value": {
+          "description": "A list of declarations whose result must be used, as if each were decorated with\n`@must_use_return_value`: a call that throws it away is reported as an\n[`unused-return-value`](rules.md#unused-return-value) even when the declaration's class\nor module is marked ignorable, or when it hands back what it was given.\n\nEntries are named as for [`ignorable-return-value`](#ignorable-return-value).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/string"
+          }
         },
         "overlapping-condition-assume-truthy-instances": {
           "description": "Whether an instance with no `__bool__` and no `__len__` counts as always truthy when\nlooking for an [`overlapping-condition`](rules.md#overlapping-condition).\n\nSuch an instance is only *ambiguously* truthy — a subclass may define `__bool__` — so by\ndefault it is a falsy member of `if not x` just as `False` is. Enabling this assumes the\nclass means what it looks like it means, which drops the reports for `if not x` over an\ninstance or a `False` sentinel. (`truthiness-test-of-none-union`, which reports a `None`\nsentinel, always makes this assumption.)\n\nDefaults to `false`.",

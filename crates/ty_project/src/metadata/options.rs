@@ -49,6 +49,8 @@ use ty_module_resolver::{
 use ty_python_core::platform::PythonPlatform;
 use ty_python_core::program::{MisconfigurationStrategy, ProgramSettings, PythonEnvironmentError};
 use ty_python_semantic::lint::{Level, LintRegistry, LintSource, RuleSelection};
+use ty_python_semantic::types::ProgramEnvironment;
+use ty_python_semantic::types::return_value_markers::names_a_marked_declaration;
 use ty_python_semantic::{
     AnalysisSettings, ExperimentalSettings, PythonEnvironment, PythonVersionFileSource,
     PythonVersionSource, PythonVersionWithSource, ReturnTypeInference, SitePackagesDiscoveryError,
@@ -3433,6 +3435,52 @@ pub struct AnalysisOptions {
     )]
     pub implicit_object_repr_report_types: Option<Vec<RangedValue<String>>>,
 
+    /// A list of declarations whose result may be thrown away without an
+    /// [`unused-return-value`](rules.md#unused-return-value) report, as if each were decorated
+    /// with `@ignorable_return_value`.
+    ///
+    /// This is for declarations that can't be decorated, such as those of a third-party package.
+    /// An entry is a dotted name, written the way it is imported: a function or method
+    /// (`requests.post`, `requests.Session.get`), a class, standing for its constructor and the
+    /// methods its body defines, or a module or package, standing for everything declared in it.
+    /// A name a package re-exports is found where the package exports it, so `requests.post`
+    /// names the function `requests.api` defines. An entry that names nothing is reported as an
+    /// `unresolved-declaration-name` warning.
+    ///
+    /// The most specific marking of a declaration decides: one of the function itself, then of
+    /// the class that defines it, then of its module, innermost package first. A decorator and an
+    /// entry naming the same declaration, or the same class or module, are read together, and
+    /// `must-use-return-value` wins over this list there, as `@must_use_return_value` does over
+    /// `@ignorable_return_value` on one declaration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"[]"#,
+        value_type = "list[str]",
+        example = r#"
+            # Calling `requests.post` for its side effect is expected
+            ignorable-return-value = ["requests.post"]
+        "#
+    )]
+    pub ignorable_return_value: Option<Vec<RangedValue<String>>>,
+
+    /// A list of declarations whose result must be used, as if each were decorated with
+    /// `@must_use_return_value`: a call that throws it away is reported as an
+    /// [`unused-return-value`](rules.md#unused-return-value) even when the declaration's class
+    /// or module is marked ignorable, or when it hands back what it was given.
+    ///
+    /// Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"[]"#,
+        value_type = "list[str]",
+        example = r#"
+            # Everything `fluent` declares may be discarded, except what `build` returns
+            ignorable-return-value = ["fluent"]
+            must-use-return-value = ["fluent.Builder.build"]
+        "#
+    )]
+    pub must_use_return_value: Option<Vec<RangedValue<String>>>,
+
     /// Whether an instance with no `__bool__` and no `__len__` counts as always truthy when
     /// looking for an [`overlapping-condition`](rules.md#overlapping-condition).
     ///
@@ -3595,6 +3643,8 @@ impl Combine for AnalysisOptions {
             overlapping_condition_assume_truthy_instances,
             implicit_object_repr_exempt_types,
             implicit_object_repr_report_types,
+            ignorable_return_value,
+            must_use_return_value,
             dependency_groups,
             shipped_modules,
             exported_dependencies,
@@ -3640,6 +3690,10 @@ impl Combine for AnalysisOptions {
             .combine_with(implicit_object_repr_exempt_types);
         self.implicit_object_repr_report_types
             .combine_with(implicit_object_repr_report_types);
+        self.ignorable_return_value
+            .combine_with(ignorable_return_value);
+        self.must_use_return_value
+            .combine_with(must_use_return_value);
         self.dependency_groups.combine_with(dependency_groups);
         self.shipped_modules.combine_with(shipped_modules);
         self.exported_dependencies
@@ -3716,6 +3770,8 @@ impl AnalysisOptions {
             overlapping_condition_assume_truthy_instances,
             implicit_object_repr_exempt_types,
             implicit_object_repr_report_types,
+            ignorable_return_value,
+            must_use_return_value,
             dependency_groups,
             shipped_modules,
             exported_dependencies,
@@ -3755,6 +3811,8 @@ impl AnalysisOptions {
                 overlapping_condition_assume_truthy_instances_default,
             implicit_object_repr_exempt_types: implicit_object_repr_exempt_types_default,
             implicit_object_repr_report_types: implicit_object_repr_report_types_default,
+            ignorable_return_value: ignorable_return_value_default,
+            must_use_return_value: must_use_return_value_default,
             dependency_groups: dependency_groups_default,
             shipped_modules: shipped_modules_default,
             exported_dependencies: exported_dependencies_default,
@@ -3861,6 +3919,18 @@ impl AnalysisOptions {
                     )
                 })
                 .unwrap_or(implicit_object_repr_report_types_default),
+            ignorable_return_value: ignorable_return_value
+                .as_ref()
+                .map(|names| {
+                    build_declaration_name_list(db, names, "ignorable-return-value", diagnostics)
+                })
+                .unwrap_or(ignorable_return_value_default),
+            must_use_return_value: must_use_return_value
+                .as_ref()
+                .map(|names| {
+                    build_declaration_name_list(db, names, "must-use-return-value", diagnostics)
+                })
+                .unwrap_or(must_use_return_value_default),
             dependency_groups: dependency_groups
                 .as_ref()
                 .map(|groups| groups.iter().map(|group| Box::from(&***group)).collect())
@@ -3888,6 +3958,17 @@ impl AnalysisOptions {
     }
 }
 
+/// Whether `name` is spelled like a dotted python name, `decimal.Decimal` or `int`.
+fn is_dotted_name(name: &str) -> bool {
+    name.split('.').all(|segment| {
+        let mut chars = segment.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|char| char.is_alphanumeric() || char == '_')
+    })
+}
+
 /// Collect a list of configured class names, rejecting entries that are not spelled like one.
 ///
 /// Only the spelling is checked. Whether a well-formed name resolves to a class that exists is
@@ -3899,17 +3980,9 @@ fn build_class_name_list(
     option_name: &'static str,
     diagnostics: &mut Vec<OptionDiagnostic>,
 ) -> Box<[Box<str>]> {
-    let is_identifier = |segment: &str| {
-        let mut chars = segment.chars();
-        chars
-            .next()
-            .is_some_and(|first| first.is_alphabetic() || first == '_')
-            && chars.all(|char| char.is_alphanumeric() || char == '_')
-    };
-
     let mut collected = Vec::with_capacity(names.len());
     for name in names {
-        if name.split('.').all(is_identifier) {
+        if is_dotted_name(name) {
             collected.push(Box::from(&***name));
         } else {
             // Fatal, like every other diagnostic in this vec — `Options::to_settings` turns the
@@ -3932,6 +4005,82 @@ fn build_class_name_list(
         }
     }
     collected.into_boxed_slice()
+}
+
+/// Collect a list of configured declaration names, rejecting entries that are not spelled like
+/// one.
+///
+/// Whether a well-formed name names a declaration is a question for the type checker, which asks
+/// it once the environment is known, see [`return_value_marker_diagnostics`].
+fn build_declaration_name_list(
+    db: &dyn Db,
+    names: &[RangedValue<String>],
+    option_name: &'static str,
+    diagnostics: &mut Vec<OptionDiagnostic>,
+) -> Box<[Box<str>]> {
+    let mut collected = Vec::with_capacity(names.len());
+    for name in names {
+        if is_dotted_name(name) {
+            collected.push(Box::from(&***name));
+        } else {
+            diagnostics.push(
+                OptionDiagnostic::new(
+                    DiagnosticId::InvalidDeclarationName,
+                    format!("`{}` is not a declaration name", &***name),
+                    Severity::Error,
+                )
+                .with_source_sub(
+                    db,
+                    name,
+                    "declaration name",
+                    option_name,
+                    "Expected the dotted name of a module, class or function, such as `requests.post`",
+                ),
+            );
+        }
+    }
+    collected.into_boxed_slice()
+}
+
+/// The entries of `ignorable-return-value` and `must-use-return-value`, top level and in
+/// overrides, that name no module, class or function in the project's environment.
+///
+/// These are warnings rather than errors: an entry names a declaration of an installed package,
+/// and an environment that lacks the package, or a version of it that lacks the declaration,
+/// still checks.
+pub(crate) fn return_value_marker_diagnostics(
+    db: &dyn Db,
+    options: &Options,
+    env: &ProgramEnvironment<'_>,
+) -> Vec<OptionDiagnostic> {
+    let mut tables: Vec<&AnalysisOptions> = options.analysis.iter().collect();
+    if let Some(overrides) = &options.overrides {
+        tables.extend(
+            overrides
+                .0
+                .iter()
+                .filter_map(|r#override| r#override.analysis.as_ref()),
+        );
+    }
+    let mut diagnostics = Vec::new();
+    for table in tables {
+        for names in [&table.ignorable_return_value, &table.must_use_return_value] {
+            for name in names.iter().flatten() {
+                if !is_dotted_name(name) || names_a_marked_declaration(db, env, name) {
+                    continue;
+                }
+                diagnostics.push(
+                    OptionDiagnostic::new(
+                        DiagnosticId::UnresolvedDeclarationName,
+                        format!("`{}` names no module, class or function", &***name),
+                        Severity::Warning,
+                    )
+                    .at(db, name, None),
+                );
+            }
+        }
+    }
+    diagnostics
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -96,50 +96,70 @@ defpath: literal str
 devnull: literal str
 
 # Overloads are necessary to work around python/mypy#17952 & python/mypy#11880
+@must_use_return_value
 def abspath(path: PathLike[AnyStr]) -> AnyStr:
     """Return an absolute path."""
+@must_use_return_value
 def abspath(path: AnyStr) -> AnyStr
 
 if sys.version_info >= (3, 15):
+    @must_use_return_value
     def basename(p: PathLike[AnyStr], /) -> AnyStr:
         """Returns the final component of a pathname"""
+    @must_use_return_value
     def basename(p: AnyOrLiteralStr, /) -> AnyOrLiteralStr
 
+    @must_use_return_value
     def dirname(p: PathLike[AnyStr], /) -> AnyStr:
         """Returns the directory component of a pathname"""
+    @must_use_return_value
     def dirname(p: AnyOrLiteralStr, /) -> AnyOrLiteralStr
 else:
+    @must_use_return_value
     def basename(p: PathLike[AnyStr]) -> AnyStr:
         """Returns the final component of a pathname"""
+    @must_use_return_value
     def basename(p: AnyOrLiteralStr) -> AnyOrLiteralStr
 
+    @must_use_return_value
     def dirname(p: PathLike[AnyStr]) -> AnyStr:
         """Returns the directory component of a pathname"""
+    @must_use_return_value
     def dirname(p: AnyOrLiteralStr) -> AnyOrLiteralStr
 
+@must_use_return_value
 def expanduser(path: PathLike[AnyStr]) -> AnyStr:
     """Expand ~ and ~user constructions.  If user or $HOME is unknown,
     do nothing.
     """
+@must_use_return_value
 def expanduser(path: AnyStr) -> AnyStr
 
+@must_use_return_value
 def expandvars(path: PathLike[AnyStr]) -> AnyStr:
     """Expand shell variables of form $var and ${var}.  Unknown variables
     are left unchanged.
     """
+@must_use_return_value
 def expandvars(path: AnyStr) -> AnyStr
 
 if sys.version_info >= (3, 15):
+    @must_use_return_value
     def normcase(s: PathLike[AnyStr], /) -> AnyStr:
         """Normalize case of pathname.  Has no effect under Posix"""
+    @must_use_return_value
     def normcase(s: AnyOrLiteralStr, /) -> AnyOrLiteralStr
 else:
+    @must_use_return_value
     def normcase(s: PathLike[AnyStr]) -> AnyStr:
         """Normalize case of pathname.  Has no effect under Posix"""
+    @must_use_return_value
     def normcase(s: AnyOrLiteralStr) -> AnyOrLiteralStr
 
+@must_use_return_value
 def normpath(path: PathLike[AnyStr]) -> AnyStr:
     """Normalize path, eliminating double slashes, etc."""
+@must_use_return_value
 def normpath(path: AnyOrLiteralStr) -> AnyOrLiteralStr
 
 def commonpath(paths: Iterable[literal str]) -> literal str:
@@ -160,16 +180,20 @@ def join(a: StrPath, /, *paths: StrPath) -> str
 def join(a: BytesPath, /, *paths: BytesPath) -> bytes
 
 if sys.version_info >= (3, 15):
+    @must_use_return_value
     def realpath(filename: PathLike[AnyStr], /, *, strict: bool | _AllowMissingType = False) -> AnyStr:
         """Return the canonical path of the specified filename, eliminating any
         symbolic links encountered in the path.
         """
+    @must_use_return_value
     def realpath(filename: AnyStr, /, *, strict: bool | _AllowMissingType = False) -> AnyStr
 else:
+    @must_use_return_value
     def realpath(filename: PathLike[AnyStr], *, strict: bool | _AllowMissingType = False) -> AnyStr:
         """Return the canonical path of the specified filename, eliminating any
         symbolic links encountered in the path.
         """
+    @must_use_return_value
     def realpath(filename: AnyStr, *, strict: bool | _AllowMissingType = False) -> AnyStr
 
 def relpath(path: literal str, start: literal str? = None) -> literal str:

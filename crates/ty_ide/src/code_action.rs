@@ -15,7 +15,7 @@ use ty_python_core::ProgramFile;
 use ty_python_semantic::lint::LintId;
 use ty_python_semantic::types::{
     IMPORT_NOT_FOUND, MISPLACED_DEPENDENCY, MISSING_RUNTIME_MEMBER, UNDECLARED_DEPENDENCY,
-    UNRESOLVED_REFERENCE,
+    UNRESOLVED_REFERENCE, UNUSED_RETURN_VALUE,
 };
 use ty_python_semantic::{suppress_in_file, suppress_single};
 
@@ -115,6 +115,16 @@ pub fn code_actions(
                 .into_iter()
                 .map(|(title, edits)| QuickFix::new(title, file.file(db), edits, true)),
         );
+    }
+
+    // a discarded result is fixed by marking the declaration it is reported against, which is
+    // usually in a different file than the diagnostic's
+    if lint_id == LintId::of(&UNUSED_RETURN_VALUE) {
+        actions.extend(crate::ignorable_return_value::code_actions(
+            db,
+            file,
+            diagnostic_range,
+        ));
     }
 
     // Suggest just suppressing the lint (always a valid option, but never ideal)

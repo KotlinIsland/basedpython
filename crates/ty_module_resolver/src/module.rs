@@ -381,6 +381,10 @@ pub enum KnownModule {
     PytestOutcomes,
     #[strum(serialize = "sqlmodel.main")]
     SqlModelMain,
+    /// the markers the `basedpython` distribution ships for a python module to import, the
+    /// same markers `ty_extensions` declares
+    #[strum(serialize = "basedpython.markers")]
+    BasedpythonMarkers,
     // basedpython-ui framework modules. unlike the third-party modules above
     // these are recognised on *any* search path: the framework is developed in
     // place as a first-party package, and installed as a third-party one
@@ -467,6 +471,7 @@ impl KnownModule {
             Self::SqlModelMain => "sqlmodel.main",
             Self::BasedpythonUi => "basedpython_ui",
             Self::BasedpythonUiRuntime => "basedpython_ui.runtime",
+            Self::BasedpythonMarkers => "basedpython.markers",
             Self::BasedpythonUiWidgets => "basedpython_ui.widgets",
             Self::BasedpythonUiApp => "basedpython_ui.app",
         }
@@ -542,6 +547,7 @@ impl KnownModule {
             | Self::SqlalchemyOrmDeclApi
             | Self::PytestOutcomes
             | Self::SqlModelMain
+            | Self::BasedpythonMarkers
             | Self::BasedpythonUi
             | Self::BasedpythonUiRuntime
             | Self::BasedpythonUiWidgets

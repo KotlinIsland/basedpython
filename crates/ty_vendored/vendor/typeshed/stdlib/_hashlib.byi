@@ -18,6 +18,7 @@ protocol _HashObject:
     let digest_size: int
     let block_size: int
     let name: str
+    @must_use_return_value
     def copy(self) -> Self
     def digest(self) -> bytes
     def hexdigest(self) -> str
@@ -28,6 +29,7 @@ protocol _HashObjectWithOptionalLength:
     let digest_size: int
     let block_size: int
     let name: str
+    @must_use_return_value
     def copy(self) -> Self
     # Depending on the algorithm, length is either required or not accepted.
     def digest(self, length: int = ...) -> bytes
@@ -54,6 +56,7 @@ class HASH(_HashObjectWithOptionalLength):
     let digest_size: int
     let block_size: int
     let name: str
+    @must_use_return_value
     override def copy(self) -> Self:
         """Return a copy of the hash object."""
 
@@ -109,6 +112,7 @@ final class HMAC:
     let digest_size: int
     let block_size: int
     let name: str
+    @must_use_return_value
     def copy(self) -> Self:
         """Return a copy ("clone") of the HMAC object."""
 

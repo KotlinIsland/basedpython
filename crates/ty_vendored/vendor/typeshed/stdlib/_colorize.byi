@@ -95,6 +95,7 @@ if sys.version_info >= (3, 14):
         """
 
         def __post_init__(self)
+        @must_use_return_value
         def copy_with(self, **kwargs: str) -> Self
         class def no_colors(cls) -> Self
         override def __getitem__(self, key: str) -> str
@@ -356,6 +357,7 @@ if sys.version_info >= (3, 15):
         tokenize: Tokenize = ...
         traceback: Traceback = ...
         unittest: Unittest = ...
+        @must_use_return_value
         def copy_with(
             self,
             *,
@@ -458,6 +460,7 @@ elif sys.version_info >= (3, 14):
         syntax: Syntax = ...
         traceback: Traceback = ...
         unittest: Unittest = ...
+        @must_use_return_value
         def copy_with(
             self,
             *,

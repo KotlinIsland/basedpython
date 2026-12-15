@@ -53,7 +53,7 @@ pub(crate) use self::diagnostic::TypeCheckDiagnostics;
 pub(crate) use self::diagnostic::register_lints;
 pub use self::diagnostic::{
     IMPORT_NOT_FOUND, MISPLACED_DEPENDENCY, MISSING_RUNTIME_MEMBER, UNDECLARED_DEPENDENCY,
-    UNDEFINED_REVEAL, UNRESOLVED_REFERENCE,
+    UNDEFINED_REVEAL, UNRESOLVED_REFERENCE, UNUSED_RETURN_VALUE,
 };
 pub(crate) use self::infer::{
     ArgumentContextOrigin, InferredDeclaration, TruthinessAnalyzer, TypeContext,
@@ -263,6 +263,7 @@ mod protocol_class;
 pub(crate) mod range_object;
 pub(crate) mod receivers;
 mod recursive;
+pub mod return_value_markers;
 pub(crate) use recursive::RecursiveMapping;
 pub use recursive::{RecursiveType, RecursiveVar, UnfoldResult};
 mod regex;

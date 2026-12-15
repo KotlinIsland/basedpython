@@ -2121,6 +2121,50 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
+    /// basedpython: where the value this call returns comes from, when the callee hands back
+    /// something it was given rather than something it made
+    ///
+    /// that is a callee whose declared return type is one of its own type variables, every
+    /// parameter that can supply a value of which is either annotated as that type variable or
+    /// is a callable returning it: `def fixed[T](arg: T) -> T` hands back `arg`,
+    /// `def run[R](f: () -> R) -> R` hands back what calling `f` returns, and a method
+    /// returning `Self` hands back its receiver. a parameter that can supply a value of the type
+    /// variable any other way (`items: list[T]`, `cls: type[T]`) may be where a fresh one comes
+    /// from, and one left to its default hands back what the callee made, so such a call
+    /// forwards nothing
+    ///
+    /// `None` when the call is not one such call: a union callee, or an overload the call
+    /// matched that does not forward. the sources of every matched overload are listed together
+    /// basedpython: whether some overload of the callee declares a type variable as its return
+    /// type, which [`Self::forwarded_result_sources`] needs of one before it can forward
+    pub(crate) fn may_forward_result(&self) -> bool {
+        self.single_element().is_some_and(|binding| {
+            binding
+                .overloads
+                .iter()
+                .any(|overload| matches!(overload.signature.return_ty, Type::TypeVar(_)))
+        })
+    }
+
+    pub(crate) fn forwarded_result_sources(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Vec<ForwardedSource>> {
+        let binding = self.single_element()?;
+        let mut sources = Vec::new();
+        let mut matched_any = false;
+        for (_, overload) in binding.matching_overloads() {
+            matched_any = true;
+            for source in overload_forwarded_sources(db, env, binding, overload)? {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+        }
+        matched_any.then_some(sources)
+    }
+
     /// basedpython: the parameter each of the call's source-order arguments was matched to, for
     /// a callee whose parameters matched. an overloaded callee binds an argument to a parameter
     /// only where every overload the arguments' shapes match binds it to the same one, as the
@@ -15098,6 +15142,138 @@ fn overload_parameter_names<'db>(
             }
         })
         .collect()
+}
+
+/// basedpython: one place the value a call returns may come from, see
+/// [`Bindings::forwarded_result_sources`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForwardedSource {
+    pub(crate) argument: ForwardedArgument,
+    /// the argument is a callable, and what is handed back is what calling it returns
+    pub(crate) called: bool,
+}
+
+/// basedpython: the argument a [`ForwardedSource`] is
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForwardedArgument {
+    /// the receiver a bound method was reached through, which no argument of the call spells
+    Receiver,
+    /// the call's argument at this source-order index
+    Argument(usize),
+}
+
+/// basedpython: the sources `overload` hands its result back from, see
+/// [`Bindings::forwarded_result_sources`]
+fn overload_forwarded_sources<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    binding: &CallableBinding<'db>,
+    overload: &Binding<'db>,
+) -> Option<Vec<ForwardedSource>> {
+    let signature = &overload.signature;
+    let Type::TypeVar(returned) = signature.return_ty else {
+        return None;
+    };
+    // a type variable the callee does not bind is already decided by where the call is made,
+    // as a class's type parameter is by the receiver's specialization
+    if !signature
+        .generic_context
+        .is_some_and(|context| context.contains(db, returned.identity(db)))
+    {
+        return None;
+    }
+    // a value of another of the callee's type variables bounded by this one (`R: T` in
+    // basedpython) is a value of this one too, and a parameter of that type supplies one
+    let mut holding = vec![returned];
+    let context_variables: Vec<_> = signature
+        .generic_context
+        .map(|context| context.variables(db).collect())
+        .unwrap_or_default();
+    while let Some(bounded) = context_variables.iter().copied().find(|variable| {
+        !holding.contains(variable)
+            && variable
+                .typevar(db)
+                .upper_bound(db, env)
+                .is_some_and(|bound| {
+                    holding.iter().any(|held| {
+                        bound.references_typevar(db, env, held.typevar(db).identity(db))
+                    })
+                })
+    }) {
+        holding.push(bounded);
+    }
+    let supplies_returned = |annotated: Type<'db>| {
+        holding.iter().any(|held| {
+            annotated.references_typevar(db, env, held.typevar(db).identity(db))
+                && !matches!(
+                    annotated
+                        .variance_of(db, env, held.identity(db))
+                        .evaluate(db),
+                    TypeVarVariance::Contravariant | TypeVarVariance::Bivariant
+                )
+        })
+    };
+
+    let mut forwarding = Vec::new();
+    for (index, parameter) in signature.parameters().iter().enumerate() {
+        let annotated = parameter.annotated_type();
+        if annotated == signature.return_ty {
+            forwarding.push((index, false));
+        } else if let Type::Callable(callable) = annotated
+            && callable
+                .signatures(db)
+                .overloads
+                .iter()
+                .all(|callable| callable.return_ty == signature.return_ty)
+        {
+            forwarding.push((index, true));
+        } else if supplies_returned(annotated) {
+            // a parameter that can hand the callee a value of the type variable — an element
+            // of `items: list[T]`, an instance `cls: type[T]` constructs — is somewhere the
+            // result may come from other than the arguments forwarded. one that only takes
+            // such values, as `key: (T) -> int` does, is not
+            return None;
+        }
+    }
+    if forwarding.is_empty() {
+        return None;
+    }
+
+    // a forwarding parameter no argument was matched to hands back its default, which is
+    // nothing the caller gave
+    let parameters = signature.parameters();
+    if forwarding.iter().any(|&(index, _)| {
+        let parameter = &parameters[index];
+        !parameter.is_variadic()
+            && !parameter.is_keyword_variadic()
+            && !overload.argument_matches.iter().any(|matched| {
+                matched
+                    .parameters
+                    .iter()
+                    .any(|matched| matched.index == index)
+            })
+    }) {
+        return None;
+    }
+
+    let bound = usize::from(binding.bound_type.is_some());
+    let mut sources = Vec::new();
+    for (argument_index, matched) in overload.argument_matches.iter().enumerate() {
+        for parameter in &matched.parameters {
+            let Some(&(_, called)) = forwarding
+                .iter()
+                .find(|(index, _)| *index == parameter.index)
+            else {
+                continue;
+            };
+            let argument = match argument_index.checked_sub(bound) {
+                Some(index) => ForwardedArgument::Argument(index),
+                None => ForwardedArgument::Receiver,
+            };
+            sources.push(ForwardedSource { argument, called });
+        }
+    }
+    (!sources.is_empty()).then_some(sources)
 }
 
 /// basedpython: the parameter of a callee one of a call's arguments was matched to

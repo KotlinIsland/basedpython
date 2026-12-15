@@ -75,6 +75,7 @@ def Array(
     ctx: BaseContext? = None,
 ) -> dynamic
 
+@must_use_return_value
 def copy[CT: _CData](obj: CT) -> CT
 
 def synchronized[Element](obj: _SimpleCData[Element], lock: _LockLike? = None, ctx: dynamic? = None) -> Synchronized[Element]

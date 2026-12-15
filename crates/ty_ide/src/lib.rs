@@ -36,6 +36,7 @@ mod goto_implementation;
 mod goto_type_definition;
 mod hints;
 mod hover;
+mod ignorable_return_value;
 mod import_order;
 #[cfg(test)]
 mod importer;

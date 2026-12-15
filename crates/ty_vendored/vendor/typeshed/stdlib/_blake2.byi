@@ -63,6 +63,7 @@ final class blake2b:
             usedforsecurity: bool = True,
         ) -> Self
 
+    @must_use_return_value
     def copy(self) -> Self:
         """Return a copy of the hash object."""
 
@@ -124,6 +125,7 @@ final class blake2s:
             usedforsecurity: bool = True,
         ) -> Self
 
+    @must_use_return_value
     def copy(self) -> Self:
         """Return a copy of the hash object."""
 

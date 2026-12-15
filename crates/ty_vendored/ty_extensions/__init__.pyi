@@ -54,9 +54,12 @@ def ignorable_return_value[T](declaration: T, /) -> T:
 def must_use_return_value[T](declaration: T, /) -> T:
     """the result of a call to this function must be used.
 
-    this is already the default, so it says something new only inside a class
-    marked `ignorable_return_value`: the terminal operation of a fluent builder
-    is the result the whole chain was for.
+    this is already the default, so it says something new only where a call
+    would otherwise go unreported: inside a class marked
+    `ignorable_return_value`, where the terminal operation of a fluent builder
+    is the result the whole chain was for, and on a function that hands back
+    what it was given, such as `copy.copy`, which is otherwise judged by what
+    it was given.
     """
 
 # -------------

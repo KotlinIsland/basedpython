@@ -497,10 +497,12 @@ def subn(
     flags: FlagsType = 0,
 ) -> (bytes, int)
 
+@must_use_return_value
 def escape(pattern: AnyStr) -> AnyStr:
     """
     Escape special characters in a string.
     """
+@must_use_return_value
 def escape(pattern: ReadableBuffer) -> bytes
 
 def purge():

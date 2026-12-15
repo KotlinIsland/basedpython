@@ -497,6 +497,8 @@ fn mdtest_analysis_settings(
             overlapping_condition_assume_truthy_instances_default,
         implicit_object_repr_exempt_types: implicit_object_repr_exempt_types_default,
         implicit_object_repr_report_types: implicit_object_repr_report_types_default,
+        ignorable_return_value: ignorable_return_value_default,
+        must_use_return_value: must_use_return_value_default,
         dependency_groups: dependency_groups_default,
         shipped_modules: shipped_modules_default,
         exported_dependencies: exported_dependencies_default,
@@ -600,6 +602,16 @@ fn mdtest_analysis_settings(
             .as_deref()
             .map(|types| types.iter().map(|name| Box::from(&**name)).collect())
             .unwrap_or(implicit_object_repr_report_types_default),
+        ignorable_return_value: options
+            .ignorable_return_value
+            .as_deref()
+            .map(|names| names.iter().map(|name| Box::from(&**name)).collect())
+            .unwrap_or(ignorable_return_value_default),
+        must_use_return_value: options
+            .must_use_return_value
+            .as_deref()
+            .map(|names| names.iter().map(|name| Box::from(&**name)).collect())
+            .unwrap_or(must_use_return_value_default),
         dependency_groups: options
             .dependency_groups
             .as_deref()

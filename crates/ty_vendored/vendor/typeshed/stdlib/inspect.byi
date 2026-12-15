@@ -649,6 +649,7 @@ class Signature:
         Raises `TypeError` if the passed arguments can not be bound.
         """
 
+    @must_use_return_value
     def replace(self, *, parameters: Sequence[Parameter] | type[_void] | None = ..., return_annotation: dynamic = ...) -> Self:
         """Creates a customized copy of the Signature.
         Pass 'parameters' and/or 'return_annotation' arguments
@@ -838,6 +839,7 @@ class Parameter:
     let default: dynamic
     let kind: _ParameterKind
     let annotation: dynamic
+    @must_use_return_value
     def replace(
         self,
         *,

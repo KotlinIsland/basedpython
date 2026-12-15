@@ -4159,7 +4159,7 @@ declare_lint! {
     ///
     /// prime_cache("k")  # ok — the call was for the caching
     /// ```
-    pub(crate) static UNUSED_RETURN_VALUE = {
+    pub static UNUSED_RETURN_VALUE = {
         summary: "detects a call whose result is thrown away",
         status: LintStatus::stable("0.0.71"),
         default_level: Level::Warn,

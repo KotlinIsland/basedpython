@@ -1515,6 +1515,7 @@ class socket(_socket.socket):
     )
     def __enter__(self) -> Self
     def __exit__(self, *args: Unused)
+    @must_use_return_value
     def dup(self) -> Self:
         """dup() -> socket object
 

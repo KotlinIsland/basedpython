@@ -284,6 +284,341 @@ Query().where("id = 1")
 parse("1")  # error: [unused-return-value]
 ```
 
+## a call handing back its argument is judged by the argument
+
+a callee whose result is a type variable solved from one of its parameters hands back what it was
+given, so throwing its result away loses only what the argument was. the discard is judged by the
+argument instead: a value read from a name or an attribute is still held there, a call is judged by
+that call's own declaration, and a value made for this one argument is lost with the call.
+
+```by
+abstract class Base:
+    abstract def fixed(self)
+
+class Thing(Base):
+    override def fixed(self):
+        pass
+
+def fixed[T: Base](arg: T) -> T:
+    arg.fixed()
+    return arg
+
+def f() -> Thing:
+    return Thing()
+
+@ignorable_return_value
+def g() -> Thing:
+    return Thing()
+
+def use(x: Thing):
+    fixed(x)  # ok
+    fixed(g())  # ok
+    y = fixed(f())
+    fixed(f())  # error: [unused-return-value]
+    fixed(Thing())  # error: [unused-return-value]
+```
+
+a lambda passed as the value is itself what the callee hands back, made for this one call:
+
+```by
+def keep[T](value: T) -> T:
+    return value
+
+def use_lambda(x: int):
+    keep(lambda: x)  # error: [unused-return-value]
+```
+
+the diagnostic names the call whose result was lost:
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+def same[T](value: T) -> T:
+    return value
+
+same(parse("1"))  # snapshot: unused-return-value
+```
+
+```snapshot
+warning[unused-return-value]: The result of this call is unused
+  --> src/mdtest_snippet.by:36:1
+   |
+36 | same(parse("1"))  # snapshot: unused-return-value
+   | ^^^^^^^^^^^^^^^^
+info: `same` returns `int`
+info: `same` returns what it is passed, here the result of `parse`
+help: Decorate `parse` with `@ignorable_return_value` if discarding its result is expected
+```
+
+## an argument a walrus binds is held by its target
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+def same[T](value: T) -> T:
+    return value
+
+same(n := parse("1"))  # ok
+print(n)
+```
+
+## a fluent method is judged by its receiver
+
+a method returning `Self` hands back the receiver it was called on, so a chain of them on a builder
+held by a name loses nothing. a chain on a builder made for the statement loses the builder.
+
+```by
+class Query:
+    def where(self, clause: str) -> Self:
+        return self
+
+def query() -> Query:
+    return Query()
+
+def use(q: Query):
+    q.where("a")  # ok
+    q.where("a").where("b")  # ok
+    Query().where("a")  # error: [unused-return-value]
+    query().where("a")  # error: [unused-return-value]
+```
+
+a class method returning `Self` makes the instance it returns, so it is judged as itself:
+
+```by
+class Record:
+    @classmethod
+    def blank(cls) -> Self:
+        return cls()
+
+Record.blank()  # error: [unused-return-value]
+```
+
+## a call handing back what a callable returns is judged by the callable
+
+a lambda is judged by its result expression, and any other callable by its own declaration.
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+@ignorable_return_value
+def prime() -> int:
+    return 1
+
+def run[R](f: () -> R) -> R:
+    return f()
+
+def use(x: int):
+    run(lambda: x)  # ok
+    run(prime)  # ok
+    run(lambda: parse("1"))  # error: [unused-return-value]
+    run(lambda: 1)  # error: [unused-return-value]
+```
+
+## a trailing block hands back nothing
+
+a trailing block returns `None`, so the call it is passed to has no result to discard. a call in the
+block is a statement of the block, reported as its own discard.
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+def run[R](f: () -> R) -> R:
+    return f()
+
+run():
+    parse("1")  # error: [unused-return-value]
+```
+
+## a call with several sources is reported when any of them would be
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+def pick[T](a: T, b: T) -> T:
+    return a
+
+def use(x: int, y: int):
+    pick(x, y)  # ok
+    pick(x, parse("1"))  # error: [unused-return-value]
+```
+
+a call whose own result would not be reported loses nothing as a source either:
+
+```by
+def use_print(x: int):
+    pick(x, print("a"))  # ok
+```
+
+## a parameter that can supply a value of its own is not forwarded
+
+a callee with a parameter that can give it a value of the type variable other than as an argument
+itself, such as an element of a list, may return that value, so it is judged as itself. a parameter
+that only takes such values, as a key function does, changes nothing.
+
+```by
+def first[T](items: list[T], default: T) -> T:
+    return items[0] if items else default
+
+def most[T](a: T, b: T, key: (T) -> int) -> T:
+    return a if key(a) >= key(b) else b
+
+def use(items: list[int], x: int, y: int):
+    first(items, x)  # error: [unused-return-value]
+    most(x, y, lambda v: v)  # ok
+```
+
+a value of a type variable bounded by the one returned is a value of that one too, so a parameter of
+that type is somewhere the result may come from:
+
+```by
+def other[T, R: T](a: T, b: R) -> T:
+    return b
+
+def use_bounded(x: int, y: int):
+    other(x, y)  # error: [unused-return-value]
+```
+
+## a parameter left to its default is not forwarded
+
+a parameter left to its default hands back what the callee chose, so a call that leaves one out is
+judged as itself.
+
+`defaults.pyi`:
+
+```pyi
+def either[T](a: T, b: T = ...) -> T: ...
+```
+
+```by
+from defaults import either
+
+def use(x: int, y: int):
+    either(x, y)  # ok
+    either(x)  # error: [unused-return-value]
+```
+
+## a marker on the callee decides before its arguments do
+
+`@must_use_return_value` says the result of every call must be used, whatever it was given, and
+`@ignorable_return_value` that it may be thrown away.
+
+```by
+def parse(text: str) -> int:
+    return 1
+
+@must_use_return_value
+def checked[T](value: T) -> T:
+    return value
+
+@ignorable_return_value
+def logged[T](value: T) -> T:
+    print(value)
+    return value
+
+def use(x: int):
+    checked(x)  # error: [unused-return-value]
+    logged(parse("1"))  # ok
+```
+
+## a callee with no declaration behind it is not forwarded
+
+a callable a decorator returns has no declaration a marker could be read from, so whether it hands
+back what it was given is unknown, and it is judged as itself.
+
+```py
+from typing import Callable
+
+from ty_extensions import must_use_return_value
+
+def traced[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    return fn
+
+@traced
+@must_use_return_value
+def checked[T](value: T) -> T:
+    return value
+
+def use(x: int):
+    checked(x)  # error: [unused-return-value]
+```
+
+## a legacy type variable is forwarded as a PEP 695 one is
+
+```py
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def parse(text: str) -> int:
+    return 1
+
+def same(value: T) -> T:
+    return value
+
+def use(x: int):
+    same(x)  # ok
+    same(parse("1"))  # error: [unused-return-value]
+```
+
+## a python module imports the markers from `basedpython.markers`
+
+a python module has no markers in scope, so it imports them from the `basedpython` distribution,
+whose decorators hand back what they decorate.
+
+```toml
+[environment]
+python-version = "3.12"
+python = "/.venv"
+
+[rules]
+unused-return-value = "warn"
+```
+
+`/.venv/<path-to-site-packages>/basedpython/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/basedpython/markers.py`:
+
+```py
+from typing import TypeVar
+
+_Declaration = TypeVar("_Declaration")
+
+def ignorable_return_value(declaration: _Declaration, /) -> _Declaration:
+    return declaration
+
+def must_use_return_value(declaration: _Declaration, /) -> _Declaration:
+    return declaration
+```
+
+```py
+from basedpython.markers import ignorable_return_value, must_use_return_value
+
+@ignorable_return_value
+def prime_cache(key: str) -> bytes:
+    return b""
+
+@ignorable_return_value
+class Builder:
+    def step(self) -> "Builder":
+        return self
+
+    @must_use_return_value
+    def build(self) -> int:
+        return 1
+
+prime_cache("k")
+Builder().step()
+Builder().build()  # error: [unused-return-value]
+```
+
 ## a coroutine is `unused-coroutine`'s to report
 
 what went missing is the `await`, not the use of what it would have produced. once awaited, the
@@ -367,4 +702,269 @@ entries.pop()
 subprocess.run(["ls"])
 
 "done".strip()  # error: [unused-return-value]
+```
+
+## the standard library marks the copies it makes
+
+a stdlib function or method that hands back a new value of what it was given, a copy or a variant of
+its receiver, is marked as one whose result must be used, so it is reported whatever it was given.
+
+```toml
+[environment]
+python-version = "3.13"
+
+[rules]
+unused-return-value = "warn"
+```
+
+```py
+import copy
+import dataclasses
+import os.path
+from pathlib import Path
+
+@dataclasses.dataclass
+class Point:
+    x: int
+
+def use(p: Point, items: list[int], path: Path, name: str):
+    copy.copy(items)  # error: [unused-return-value]
+    copy.deepcopy(items)  # error: [unused-return-value]
+    copy.replace(p, x=1)  # error: [unused-return-value]
+    dataclasses.replace(p, x=1)  # error: [unused-return-value]
+    path.with_suffix(".txt")  # error: [unused-return-value]
+    os.path.normpath(name)  # error: [unused-return-value]
+    max(items[0], items[1])  # error: [unused-return-value]
+```
+
+## the settings mark what nobody can decorate
+
+a declaration in a package or the standard library can't be decorated by the project that uses it,
+so `ignorable-return-value` and `must-use-return-value` name it instead, as a dotted name the
+project could import it by.
+
+```toml
+[environment]
+python-version = "3.12"
+python = "/.venv"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["store.save", "store.Session"]
+```
+
+`/.venv/<path-to-site-packages>/store/__init__.pyi`:
+
+```pyi
+def save(record: object) -> int: ...
+def load(key: str) -> object: ...
+
+class Session:
+    def __init__(self) -> None: ...
+    def commit(self) -> int: ...
+```
+
+a function entry marks the function, and a class entry its constructor and every method its body
+defines. a declaration that is not the project's own is one the diagnostic asks to be listed:
+
+```py
+from store import Session, load, save
+
+def use(session: Session):
+    save(1)  # ok
+    Session()  # ok
+    session.commit()  # ok
+
+load("k")  # snapshot: unused-return-value
+```
+
+```snapshot
+warning[unused-return-value]: The result of this call is unused
+ --> src/mdtest_snippet.py:8:1
+  |
+8 | load("k")  # snapshot: unused-return-value
+  | ^^^^^^^^^
+info: `load` returns `object`
+help: List `store.load` in the `ignorable-return-value` setting if discarding its result is expected
+```
+
+## a module entry marks everything declared in it
+
+the entry for a package covers its submodules too.
+
+```toml
+[environment]
+python-version = "3.12"
+python = "/.venv"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["store"]
+```
+
+`/.venv/<path-to-site-packages>/store/__init__.pyi`:
+
+```pyi
+def save(record: object) -> int: ...
+```
+
+`/.venv/<path-to-site-packages>/store/cache.pyi`:
+
+```pyi
+def prime(key: str) -> bytes: ...
+```
+
+`/.venv/<path-to-site-packages>/other.pyi`:
+
+```pyi
+def load(key: str) -> object: ...
+```
+
+```py
+from other import load
+from store import save
+from store.cache import prime
+
+save(1)  # ok
+prime("k")  # ok
+load("k")  # error: [unused-return-value]
+```
+
+## an entry is resolved as an import is
+
+a name a package re-exports names what it re-exports, so the entry is the name a caller imports.
+
+```toml
+[environment]
+python-version = "3.12"
+python = "/.venv"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["webclient.post"]
+```
+
+`/.venv/<path-to-site-packages>/webclient/__init__.pyi`:
+
+```pyi
+from .api import post as post, get as get
+```
+
+`/.venv/<path-to-site-packages>/webclient/api.pyi`:
+
+```pyi
+def post(url: str) -> object: ...
+def get(url: str) -> object: ...
+```
+
+```py
+from webclient.api import get, post
+
+post("u")  # ok
+get("u")  # error: [unused-return-value]
+```
+
+## the more specific entry wins
+
+an entry for a member decides over one for its class or module, so `must-use-return-value` takes
+back one member of an ignorable package. naming one declaration in both lists makes it must-use.
+
+```toml
+[environment]
+python-version = "3.12"
+python = "/.venv"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["fluent", "fluent.Builder.reset"]
+must-use-return-value = ["fluent.Builder.build", "fluent.Builder.reset"]
+```
+
+`/.venv/<path-to-site-packages>/fluent.pyi`:
+
+```pyi
+from typing import Self
+
+class Builder:
+    def step(self) -> Self: ...
+    def build(self) -> int: ...
+    def reset(self) -> int: ...
+```
+
+```py
+from fluent import Builder
+
+def use(b: Builder):
+    Builder().step()  # ok
+    b.build()  # error: [unused-return-value]
+    b.reset()  # error: [unused-return-value]
+```
+
+## a decorator and an entry for one declaration
+
+a decorator is read at the level of what it decorates, together with an entry naming the same
+declaration, so a decorated function is decided by its decorator over an entry for its module, and
+an entry naming it must-use wins over its decorator as a second decorator would.
+
+```toml
+[environment]
+python-version = "3.12"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["jobs"]
+must-use-return-value = ["jobs.cleanup"]
+```
+
+`jobs.by`:
+
+```by
+@must_use_return_value
+def run() -> int:
+    return 1
+
+@ignorable_return_value
+def cleanup() -> int:
+    return 1
+
+def queue() -> int:
+    return 1
+```
+
+```by
+from jobs import cleanup, queue, run
+
+queue()  # ok
+run()  # error: [unused-return-value]
+cleanup()  # error: [unused-return-value]
+```
+
+## an entry that names nothing marks nothing
+
+```toml
+[environment]
+python-version = "3.12"
+
+[rules]
+unused-return-value = "warn"
+
+[analysis]
+ignorable-return-value = ["missing.thing"]
+```
+
+```py
+def parse(text: str) -> int:
+    return 1
+
+parse("1")  # error: [unused-return-value]
 ```

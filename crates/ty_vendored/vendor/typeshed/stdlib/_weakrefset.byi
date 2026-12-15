@@ -12,6 +12,7 @@ class WeakSet[in out Element](MutableSet[Element]):
 
     override def add(self, item: Element)
     override def discard(self, item: Element)
+    @must_use_return_value
     def copy(self) -> Self
     override def remove(self, item: Element)
     def update(self, other: Iterable[Element])
@@ -20,10 +21,12 @@ class WeakSet[in out Element](MutableSet[Element]):
     override def __len__(self) -> int
     override def __iter__(self) -> Iterator[Element]
     override def __ior__(self, other: Iterable[Element]) -> Self
+    @must_use_return_value
     def difference(self, other: Iterable[Element]) -> Self
     override def __sub__(self, other: Iterable[dynamic]) -> Self
     def difference_update(self, other: Iterable[dynamic])
     override def __isub__(self, other: Iterable[dynamic]) -> Self
+    @must_use_return_value
     def intersection(self, other: Iterable[Element]) -> Self
     override def __and__(self, other: Iterable[dynamic]) -> Self
     def intersection_update(self, other: Iterable[dynamic])

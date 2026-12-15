@@ -116,12 +116,16 @@ def join(path: StrPath, /, *paths: StrPath) -> str
 def join(path: BytesPath, /, *paths: BytesPath) -> bytes
 
 if sys.version_info >= (3, 15):
+    @must_use_return_value
     def realpath(path: PathLike[AnyStr], /, *, strict: bool | _AllowMissingType = False) -> AnyStr
+    @must_use_return_value
     def realpath(path: AnyStr, /, *, strict: bool | _AllowMissingType = False) -> AnyStr
 
 else:
     if sys.platform == "win32":
+        @must_use_return_value
         def realpath(path: PathLike[AnyStr], *, strict: bool | _AllowMissingType = False) -> AnyStr
+        @must_use_return_value
         def realpath(path: AnyStr, *, strict: bool | _AllowMissingType = False) -> AnyStr
 
     else:

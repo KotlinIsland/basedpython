@@ -55,10 +55,11 @@ Changelog = "https://github.com/KotlinIsland/basedpython/blob/main/CHANGELOG.md"
 # both. the two tools are exposed purely as those scripts — a single
 # `python -m basedpython` would be ambiguous between them
 #
-# the python package alongside them is not an api: it is `basedpython.build`, the
-# PEP 517 backend a basedpython project names in its own `[build-system]`. it has
-# to be importable from the same distribution as `by`, because building a project
-# means running `by` and a backend that found a different one on `PATH` would be
+# the python package alongside them is `basedpython.build`, the PEP 517 backend a
+# basedpython project names in its own `[build-system]`, and `basedpython.markers`,
+# the return value markers a python module imports. the backend has to be
+# importable from the same distribution as `by`, because building a project means
+# running `by` and a backend that found a different one on `PATH` would be
 # transpiling with a version nobody chose
 [tool.maturin]
 bindings = "bin"

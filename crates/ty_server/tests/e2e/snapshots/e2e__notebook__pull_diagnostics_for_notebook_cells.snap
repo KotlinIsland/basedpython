@@ -62,7 +62,7 @@ expression: diagnostics
         "href": "https://ty.dev/rules#unused-return-value"
       },
       "source": "ty",
-      "message": "The result of this call is unused\n\ninfo: `upper` returns `str`\nhelp: Decorate `upper` with `@ignorable_return_value` if discarding its result is expected"
+      "message": "The result of this call is unused\n\ninfo: `upper` returns `str`\nhelp: List `builtins.str.upper` in the `ignorable-return-value` setting if discarding its result is expected"
     }
   ]
 ]

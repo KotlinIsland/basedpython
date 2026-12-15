@@ -57,7 +57,10 @@ def isupper(c: str | int) -> bool
 def isxdigit(c: str | int) -> bool
 def isctrl(c: str | int) -> bool
 def ismeta(c: str | int) -> bool
+@must_use_return_value
 def ascii[CharT in (str, int)](c: CharT) -> CharT
+@must_use_return_value
 def ctrl[CharT in (str, int)](c: CharT) -> CharT
+@must_use_return_value
 def alt[CharT in (str, int)](c: CharT) -> CharT
 def unctrl(c: str | int) -> str

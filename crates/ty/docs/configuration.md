@@ -467,6 +467,50 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
 
 ---
 
+### `ignorable-return-value`
+
+A list of declarations whose result may be thrown away without an
+[`unused-return-value`](rules.md#unused-return-value) report, as if each were decorated
+with `@ignorable_return_value`.
+
+This is for declarations that can't be decorated, such as those of a third-party package.
+An entry is a dotted name, written the way it is imported: a function or method
+(`requests.post`, `requests.Session.get`), a class, standing for its constructor and the
+methods its body defines, or a module or package, standing for everything declared in it.
+A name a package re-exports is found where the package exports it, so `requests.post`
+names the function `requests.api` defines. An entry that names nothing is reported as an
+`unresolved-declaration-name` warning.
+
+The most specific marking of a declaration decides: one of the function itself, then of
+the class that defines it, then of its module, innermost package first. A decorator and an
+entry naming the same declaration, or the same class or module, are read together, and
+`must-use-return-value` wins over this list there, as `@must_use_return_value` does over
+`@ignorable_return_value` on one declaration.
+
+**Default value**: `[]`
+
+**Type**: `list[str]`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Calling `requests.post` for its side effect is expected
+    ignorable-return-value = ["requests.post"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Calling `requests.post` for its side effect is expected
+    ignorable-return-value = ["requests.post"]
+    ```
+
+---
+
 ### `implicit-object-repr-exempt-types`
 
 A list of classes never reported as an
@@ -688,6 +732,41 @@ Defaults to `false`.
     [analysis]
     # Read typeshed's returned callables lexically too
     lexical-return-callable-typevars-in-typeshed = true
+    ```
+
+---
+
+### `must-use-return-value`
+
+A list of declarations whose result must be used, as if each were decorated with
+`@must_use_return_value`: a call that throws it away is reported as an
+[`unused-return-value`](rules.md#unused-return-value) even when the declaration's class
+or module is marked ignorable, or when it hands back what it was given.
+
+Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
+
+**Default value**: `[]`
+
+**Type**: `list[str]`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Everything `fluent` declares may be discarded, except what `build` returns
+    ignorable-return-value = ["fluent"]
+    must-use-return-value = ["fluent.Builder.build"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Everything `fluent` declares may be discarded, except what `build` returns
+    ignorable-return-value = ["fluent"]
+    must-use-return-value = ["fluent.Builder.build"]
     ```
 
 ---
@@ -2618,6 +2697,56 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
 
 ---
 
+#### `ignorable-return-value`
+
+A list of declarations whose result may be thrown away without an
+[`unused-return-value`](rules.md#unused-return-value) report, as if each were decorated
+with `@ignorable_return_value`.
+
+This is for declarations that can't be decorated, such as those of a third-party package.
+An entry is a dotted name, written the way it is imported: a function or method
+(`requests.post`, `requests.Session.get`), a class, standing for its constructor and the
+methods its body defines, or a module or package, standing for everything declared in it.
+A name a package re-exports is found where the package exports it, so `requests.post`
+names the function `requests.api` defines. An entry that names nothing is reported as an
+`unresolved-declaration-name` warning.
+
+The most specific marking of a declaration decides: one of the function itself, then of
+the class that defines it, then of its module, innermost package first. A decorator and an
+entry naming the same declaration, or the same class or module, are read together, and
+`must-use-return-value` wins over this list there, as `@must_use_return_value` does over
+`@ignorable_return_value` on one declaration.
+
+**Default value**: `[]`
+
+**Type**: `list[str]`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Calling `requests.post` for its side effect is expected
+    ignorable-return-value = ["requests.post"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Calling `requests.post` for its side effect is expected
+    ignorable-return-value = ["requests.post"]
+    ```
+
+---
+
 #### `implicit-object-repr-exempt-types`
 
 A list of classes never reported as an
@@ -2869,6 +2998,47 @@ Defaults to `false`.
     [overrides.analysis]
     # Read typeshed's returned callables lexically too
     lexical-return-callable-typevars-in-typeshed = true
+    ```
+
+---
+
+#### `must-use-return-value`
+
+A list of declarations whose result must be used, as if each were decorated with
+`@must_use_return_value`: a call that throws it away is reported as an
+[`unused-return-value`](rules.md#unused-return-value) even when the declaration's class
+or module is marked ignorable, or when it hands back what it was given.
+
+Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
+
+**Default value**: `[]`
+
+**Type**: `list[str]`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Everything `fluent` declares may be discarded, except what `build` returns
+    ignorable-return-value = ["fluent"]
+    must-use-return-value = ["fluent.Builder.build"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Everything `fluent` declares may be discarded, except what `build` returns
+    ignorable-return-value = ["fluent"]
+    must-use-return-value = ["fluent.Builder.build"]
     ```
 
 ---

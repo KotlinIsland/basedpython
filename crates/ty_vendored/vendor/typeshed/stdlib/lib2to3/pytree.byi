@@ -58,6 +58,7 @@ class Base:
         ignoring the prefix string and other context information.
         """
 
+    @must_use_return_value
     abstract def clone(self) -> Self:
         """
         Return a cloned (deep) copy of self.

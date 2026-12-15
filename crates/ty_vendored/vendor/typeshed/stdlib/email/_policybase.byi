@@ -69,6 +69,7 @@ class _PolicyBase[out MessageT: Message[dynamic, dynamic] = Message[str, str]]:
 
         """
 
+    @must_use_return_value
     def clone(
         self,
         *,

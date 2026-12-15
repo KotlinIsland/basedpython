@@ -78,6 +78,7 @@ class Generator[in out MessageT: Message[dynamic, dynamic] = dynamic]:
 
         """
 
+    @must_use_return_value
     def clone(self, fp: SupportsWrite[str]) -> Self:
         """Clone this generator with the exact same options."""
 

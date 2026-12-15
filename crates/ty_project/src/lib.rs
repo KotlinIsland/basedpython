@@ -3,7 +3,9 @@
     reason = "Prefer System trait methods over std methods in ty crates"
 )]
 use crate::glob::{GlobFilterCheckMode, IncludeResult};
-use crate::metadata::options::{OptionDiagnostic, ToProgramSettingsError};
+use crate::metadata::options::{
+    OptionDiagnostic, ToProgramSettingsError, return_value_marker_diagnostics,
+};
 use crate::parallel::ParallelIteratorExt;
 use crate::script::Script;
 use crate::walk::{ProjectFilesFilter, ProjectFilesWalker};
@@ -38,6 +40,7 @@ use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, Python
 pub use ty_python_semantic::Db as SemanticDb;
 use ty_python_semantic::dependency::{DependencyMetadata, DependencyProjectKind};
 use ty_python_semantic::lint::RuleSelection;
+use ty_python_semantic::types::ProgramEnvironment;
 use uv::DependencyMetadataError;
 pub use uv::{
     ScriptEnvironmentAvailability, UseUv, UvEnvironments, UvSyncChanges, UvWorkspace,
@@ -1109,8 +1112,15 @@ impl Project {
             Some(diagnostic)
         });
 
+        // an entry naming a declaration is resolved against the environment, which the
+        // settings are what decide, so it is checked once they are in place
+        let env = ProgramEnvironment::from_program(self.program(db));
+        let marker_diagnostics =
+            return_value_marker_diagnostics(db, metadata.to_merged_options().options(), &env);
+
         self.settings_diagnostics(db)
             .iter()
+            .chain(&marker_diagnostics)
             .map(OptionDiagnostic::to_diagnostic)
             .chain(uv_diagnostic)
             .chain(baseline::settings_diagnostic(db))

@@ -1094,6 +1094,46 @@ pub enum DiagnosticId {
     /// ```
     InvalidClassName,
 
+    /// A declaration name in the configuration isn't spelled like one.
+    ///
+    /// ## Why is this bad?
+    /// An option that names declarations resolves each entry as a dotted import path, so an
+    /// entry that is not one can never name anything.
+    ///
+    /// ## Example
+    /// ```toml
+    /// [analysis]
+    /// ignorable-return-value = ["requests.post()"]
+    /// ```
+    ///
+    /// Use instead:
+    ///
+    /// ```toml
+    /// [analysis]
+    /// ignorable-return-value = ["requests.post"]
+    /// ```
+    InvalidDeclarationName,
+
+    /// A declaration name in the configuration names nothing.
+    ///
+    /// ## Why is this bad?
+    /// An entry that names no module, class or function marks nothing, which is usually a
+    /// misspelling, or a declaration the installed version of a package no longer has.
+    ///
+    /// ## Example
+    /// ```toml
+    /// [analysis]
+    /// ignorable-return-value = ["requests.post"]
+    /// ```
+    ///
+    /// Use instead:
+    ///
+    /// ```toml
+    /// [analysis]
+    /// ignorable-return-value = ["requests.post"]
+    /// ```
+    UnresolvedDeclarationName,
+
     /// An `environment.package-roots` entry that is not a module root.
     ///
     /// ## Why is this bad?
@@ -1314,6 +1354,8 @@ impl DiagnosticId {
             DiagnosticId::InvalidScriptMetadata => "invalid-script-metadata",
             DiagnosticId::ProjectManager => "project-manager",
             DiagnosticId::InvalidClassName => "invalid-class-name",
+            DiagnosticId::InvalidDeclarationName => "invalid-declaration-name",
+            DiagnosticId::UnresolvedDeclarationName => "unresolved-declaration-name",
             DiagnosticId::InvalidPackageRoot => "invalid-package-root",
             DiagnosticId::InvalidNamespacePackage => "invalid-namespace-package",
             DiagnosticId::EmptyInclude => "empty-include",

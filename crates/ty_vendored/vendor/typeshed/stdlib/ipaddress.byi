@@ -306,6 +306,7 @@ class _BaseNetwork[in out A in (IPv4Address, IPv6Address)](_IPAddressBase):
 
         """
 
+    @must_use_return_value
     def supernet(self, prefixlen_diff: int = 1, new_prefix: int? = None) -> Self:
         """The supernet containing the current network.
 

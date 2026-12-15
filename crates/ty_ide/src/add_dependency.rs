@@ -247,14 +247,7 @@ fn declare(source: &str, target: &DependencyTarget, name: &str) -> Option<String
         return None;
     }
 
-    // an array written over several lines keeps being written that way
-    let indent = multiline_indent(array);
-    array.push(name);
-    if let Some(indent) = indent
-        && let Some(added) = array.iter_mut().last()
-    {
-        added.decor_mut().set_prefix(indent);
-    }
+    push_entry(array, name);
 
     Some(document.to_string())
 }
@@ -309,12 +302,28 @@ fn declares(requirement: &str, name: &str) -> bool {
     !declared.is_empty() && DistributionName::new(declared) == DistributionName::new(name)
 }
 
-/// The whitespace an array's entries are prefixed with, when it is written over
-/// several lines.
-fn multiline_indent(array: &Array) -> Option<String> {
-    let last = array.iter().last()?;
-    let prefix = last.decor().prefix()?.as_str()?;
-    prefix.contains('\n').then(|| prefix.to_string())
+/// Add `entry` to the end of `array`, on a line of its own when the array is written over
+/// several lines, indented as its last entry is.
+///
+/// What is written between the last entry and the closing bracket, a comment on the last entry's
+/// line among it, stays where it is: after the entry it follows, and before the bracket.
+pub(crate) fn push_entry(array: &mut Array, entry: &str) {
+    let indent = array
+        .iter()
+        .last()
+        .and_then(|last| last.decor().prefix()?.as_str())
+        .and_then(|prefix| prefix.rsplit_once('\n'))
+        .map(|(_, indent)| indent.to_string());
+    let trailing = array.trailing().as_str().unwrap_or_default().to_string();
+    array.push(entry);
+    if let Some(indent) = indent
+        && let Some(added) = array.iter_mut().last()
+    {
+        // the text that ended the last entry's line now ends it ahead of the new entry
+        let (ending, closing) = trailing.rsplit_once('\n').unwrap_or(("", &trailing));
+        added.decor_mut().set_prefix(format!("{ending}\n{indent}"));
+        array.set_trailing(format!("\n{closing}"));
+    }
 }
 
 /// The one edit that turns `before` into `after`.
@@ -323,7 +332,15 @@ fn multiline_indent(array: &Array) -> Option<String> {
 /// only where the entry was added. Trimming the shared head and tail turns a
 /// whole rewritten file into an edit an editor shows as the one-line change it
 /// is.
-fn minimal_edit(before: &str, after: &str) -> Option<Edit> {
+pub(crate) fn minimal_edit(before: &str, after: &str) -> Option<Edit> {
+    // a rewrite writes every line ending as `\n`, which a file of `\r\n` ones keeps
+    let crlf;
+    let after = if before.contains("\r\n") {
+        crlf = after.replace("\r\n", "\n").replace('\n', "\r\n");
+        crlf.as_str()
+    } else {
+        after
+    };
     if before == after {
         return None;
     }

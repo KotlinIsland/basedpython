@@ -409,6 +409,15 @@ pub struct AnalysisSettings {
     /// the runtime class has them. For a class listed here the omission counts as real, the same
     /// way it would for a class written in source.
     pub implicit_object_repr_report_types: Box<[Box<str>]>,
+
+    /// Declarations whose result a caller may throw away, as `@ignorable_return_value` marks
+    /// them: dotted names of functions, methods, classes (their constructor and methods) and
+    /// modules or packages (everything declared in them).
+    pub ignorable_return_value: Box<[Box<str>]>,
+
+    /// Declarations whose result a caller must use, as `@must_use_return_value` marks them,
+    /// named as for [`Self::ignorable_return_value`].
+    pub must_use_return_value: Box<[Box<str>]>,
 }
 
 /// the stdlib classes whose default rendering says nothing about the value, and
@@ -500,6 +509,8 @@ impl AnalysisSettings {
                 .iter()
                 .map(|name| Box::from(*name))
                 .collect(),
+            ignorable_return_value: Box::default(),
+            must_use_return_value: Box::default(),
         }
     }
 }

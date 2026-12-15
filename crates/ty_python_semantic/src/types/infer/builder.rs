@@ -270,7 +270,7 @@ mod named_tuple;
 mod new_class;
 mod paramspec_validation;
 mod post_inference;
-mod return_value_use;
+pub(crate) mod return_value_use;
 mod subscript;
 mod suspicious_conditions;
 mod type_call;

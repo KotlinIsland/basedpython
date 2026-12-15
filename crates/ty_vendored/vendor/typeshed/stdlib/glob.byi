@@ -114,6 +114,7 @@ else:
         zero or more directories and subdirectories.
         """
 
+@must_use_return_value
 def escape(pathname: AnyStr) -> AnyStr:
     """Escape all special characters."""
 

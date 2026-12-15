@@ -73,6 +73,7 @@ def classname(object: object, modname: str) -> str:
 def isdata(object: object) -> bool:
     """Check if an object is of a type that probably means it's data."""
 
+@must_use_return_value
 def replace(text: AnyStr, *pairs: AnyStr) -> AnyStr:
     """Do a series of global replacements on a string."""
 

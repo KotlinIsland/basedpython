@@ -86,6 +86,7 @@ class Grammar:
     def load(self, filename: StrPath):
         """Load the grammar tables from a pickle file."""
 
+    @must_use_return_value
     def copy(self) -> Self:
         """
         Copy the grammar.

@@ -246,6 +246,7 @@ class EmailPolicy(Policy[_MessageT]):
 
         """
 
+    @must_use_return_value
     override def clone(
         self,
         *,

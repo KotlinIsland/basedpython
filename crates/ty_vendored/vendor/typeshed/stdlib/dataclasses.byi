@@ -275,6 +275,7 @@ class Field[in out Element]:
 # NOTE: Actual return type is 'Field[_T]', but we want to help type checkers
 # to understand the magic that happens at runtime.
 if sys.version_info >= (3, 14):
+    @must_use_return_value
     def field[Element](
         *,
         default: Element,
@@ -302,6 +303,7 @@ if sys.version_info >= (3, 14):
 
         It is an error to specify both default and default_factory.
         """
+    @must_use_return_value
     def field[Element](
         *,
         default: _MISSING_TYPE.MISSING = ...,
@@ -314,6 +316,7 @@ if sys.version_info >= (3, 14):
         kw_only: bool | _MISSING_TYPE.MISSING = ...,
         doc: str? = None,
     ) -> Element
+    @must_use_return_value
     def field(
         *,
         default: _MISSING_TYPE.MISSING = ...,
@@ -327,6 +330,7 @@ if sys.version_info >= (3, 14):
         doc: str? = None,
     ) -> dynamic
 else:
+    @must_use_return_value
     def field[Element](
         *,
         default: Element,
@@ -353,6 +357,7 @@ else:
 
         It is an error to specify both default and default_factory.
         """
+    @must_use_return_value
     def field[Element](
         *,
         default: _MISSING_TYPE.MISSING = ...,
@@ -364,6 +369,7 @@ else:
         metadata: Mapping[dynamic, dynamic]? = None,
         kw_only: bool | _MISSING_TYPE.MISSING = ...,
     ) -> Element
+    @must_use_return_value
     def field(
         *,
         default: _MISSING_TYPE.MISSING = ...,
@@ -577,6 +583,7 @@ else:
         dataclass().
         """
 
+@must_use_return_value
 def replace[DataclassT: DataclassInstance](obj: DataclassT, /, **changes: dynamic) -> DataclassT:
     """Return a new object replacing specified fields with new values.
 

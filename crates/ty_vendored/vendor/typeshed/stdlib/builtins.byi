@@ -3931,6 +3931,7 @@ class map[in out Other]:
     def __next__(self) -> Other:
         """Implement next(self)."""
 
+@must_use_return_value
 def max(
     arg1: SupportsRichComparisonT, arg2: SupportsRichComparisonT, /, *_args: SupportsRichComparisonT, key: None = None
 ) -> SupportsRichComparisonT:
@@ -3942,12 +3943,18 @@ def max(
     the provided iterable is empty.
     With two or more positional arguments, return the largest argument.
     """
+@must_use_return_value
 def max[Element](arg1: Element, arg2: Element, /, *_args: Element, key: (Element) -> SupportsRichComparison) -> Element
+@must_use_return_value
 def max(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None) -> SupportsRichComparisonT
+@must_use_return_value
 def max[Element](iterable: Iterable[Element], /, *, key: (Element) -> SupportsRichComparison) -> Element
+@must_use_return_value
 def max(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None, default: _T) -> SupportsRichComparisonT | _T
+@must_use_return_value
 def max[T1, T2](iterable: Iterable[T1], /, *, key: (T1) -> SupportsRichComparison, default: T2) -> T1 | T2
 
+@must_use_return_value
 def min(
     arg1: SupportsRichComparisonT, arg2: SupportsRichComparisonT, /, *_args: SupportsRichComparisonT, key: None = None
 ) -> SupportsRichComparisonT:
@@ -3959,10 +3966,15 @@ def min(
     the provided iterable is empty.
     With two or more positional arguments, return the smallest argument.
     """
+@must_use_return_value
 def min[Element](arg1: Element, arg2: Element, /, *_args: Element, key: (Element) -> SupportsRichComparison) -> Element
+@must_use_return_value
 def min(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None) -> SupportsRichComparisonT
+@must_use_return_value
 def min[Element](iterable: Iterable[Element], /, *, key: (Element) -> SupportsRichComparison) -> Element
+@must_use_return_value
 def min(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None, default: _T) -> SupportsRichComparisonT | _T
+@must_use_return_value
 def min[T1, T2](iterable: Iterable[T1], /, *, key: (T1) -> SupportsRichComparison, default: T2) -> T1 | T2
 
 def next[Element](i: SupportsNext[Element], /) -> Element:

@@ -4290,8 +4290,9 @@ impl KnownFunction {
             Self::PytestYieldFixture => matches!(module, KnownModule::PytestFixtures),
             Self::TotalOrdering => module.is_functools(),
             Self::GetattrStatic => module.is_inspect(),
-            Self::StaticAssert | Self::IgnorableReturnValue | Self::MustUseReturnValue => {
-                module.is_ty_extensions()
+            Self::StaticAssert => module.is_ty_extensions(),
+            Self::IgnorableReturnValue | Self::MustUseReturnValue => {
+                module.is_ty_extensions() || matches!(module, KnownModule::BasedpythonMarkers)
             }
             Self::IsAssignableTo
             | Self::IsConstraintSetAssignableTo

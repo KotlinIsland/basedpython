@@ -275,6 +275,8 @@ Settings: Settings {
             "builtins.staticmethod",
             "builtins.classmethod",
         ],
+        ignorable_return_value: [],
+        must_use_return_value: [],
     },
     experimental: ExperimentalSettings {
         module_api: false,

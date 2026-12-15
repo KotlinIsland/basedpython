@@ -1012,3 +1012,86 @@ fn overrides_report_each_invalid_module_glob_once() -> anyhow::Result<()> {
     ");
     Ok(())
 }
+
+/// An entry of `ignorable-return-value` that is not a dotted name is rejected with the
+/// configuration
+#[test]
+fn ignorable_return_value_rejects_a_malformed_name() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "ty.toml",
+            r#"
+            [analysis]
+            ignorable-return-value = ["requests.post", "requests post"]
+            "#,
+        ),
+        ("test.py", "print(1)\n"),
+    ])?;
+
+    assert_cmd_snapshot!(case.command(), @r#"
+    success: false
+    exit_code: 2
+    ----- stdout -----
+
+    ----- stderr -----
+    by failed
+      Cause: error[invalid-declaration-name]: Invalid declaration name
+     --> ty.toml:3:44
+      |
+    2 | [analysis]
+    3 | ignorable-return-value = ["requests.post", "requests post"]
+      |                                            ^^^^^^^^^^^^^^^ Expected the dotted name of a module, class or function, such as `requests.post`
+    "#);
+
+    Ok(())
+}
+
+/// An entry that names no module, class or function is reported, as it marks nothing, and the
+/// check goes on without it
+#[test]
+fn return_value_markers_report_an_unresolvable_name() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "ty.toml",
+            r#"
+            [rules]
+            unused-return-value = "warn"
+
+            [analysis]
+            ignorable-return-value = ["subprocess.check_output", "subprocess.nothing"]
+            must-use-return-value = ["nowhere"]
+            "#,
+        ),
+        (
+            "test.py",
+            r#"
+            import subprocess
+
+            subprocess.check_output(["ls"])
+            "#,
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command(), @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    warning[unresolved-declaration-name]: `subprocess.nothing` names no module, class or function
+     --> ty.toml:6:54
+      |
+    6 | ignorable-return-value = ["subprocess.check_output", "subprocess.nothing"]
+      |                                                      ^^^^^^^^^^^^^^^^^^^^
+
+    warning[unresolved-declaration-name]: `nowhere` names no module, class or function
+     --> ty.toml:7:26
+      |
+    7 | must-use-return-value = ["nowhere"]
+      |                          ^^^^^^^^^
+
+    Found 2 diagnostics
+
+    ----- stderr -----
+    "#);
+
+    Ok(())
+}

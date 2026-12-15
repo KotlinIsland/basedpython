@@ -249,6 +249,7 @@ class AttributesImpl[in out AttrKey = str]:
     def get(self, name: AttrKey, alternative: None = None) -> str?
     def get(self, name: AttrKey, alternative: str) -> str
 
+    @must_use_return_value
     def copy(self) -> Self
     def items(self) -> list[(AttrKey, str)]
     def values(self) -> list[str]

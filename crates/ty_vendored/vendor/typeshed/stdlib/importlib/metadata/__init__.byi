@@ -396,7 +396,9 @@ if sys.version_info < (3, 12):
         let groups: set[str]
         let names: set[str]
 
+        @must_use_return_value
         def select(self) -> Self
+        @must_use_return_value
         def select(
             self,
             *,

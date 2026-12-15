@@ -2147,6 +2147,73 @@ fn run_takes_an_installed_module_ahead_of_an_editable_install_s() {
     assert_eq!(output_text(&ran.stdout), "installed\n", "{ran:?}");
 }
 
+/// the return value markers the `basedpython` distribution installs for a python module are the ones
+/// `by check` reads, and a function they decorate runs as it would undecorated
+#[test]
+fn the_runtime_markers_are_read_by_check_and_leave_a_function_unchanged() {
+    let dir = Scratch::new("by_cli_runtime_return_value_markers");
+    for (path, contents) in [
+        (
+            "pyproject.toml",
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+             [tool.ty.rules]\nunused-return-value = \"error\"\n",
+        ),
+        (
+            "main.py",
+            "from basedpython.markers import ignorable_return_value, must_use_return_value\n\
+             \n\
+             @ignorable_return_value\n\
+             def prime(key: str) -> str:\n    return key.upper()\n\
+             \n\
+             @must_use_return_value\n\
+             def build(key: str) -> str:\n    return key + \"!\"\n\
+             \n\
+             prime(\"k\")\n\
+             print(prime.__name__, prime(\"a\"), build(\"b\"))\n",
+        ),
+    ] {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let Some(installed) = environment_with_pth(&dir.join(".venv"), "") else {
+        return;
+    };
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/basedpython");
+    fs::create_dir_all(installed.join("basedpython")).unwrap();
+    fs::write(installed.join("basedpython/__init__.py"), "").unwrap();
+    fs::copy(
+        package.join("markers.py"),
+        installed.join("basedpython/markers.py"),
+    )
+    .unwrap();
+
+    let checked = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("CONDA_PREFIX")
+        .env_remove("PYTHONPATH")
+        .args(["check", "--output-format", "concise"])
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+
+    let python = dir.join(".venv").join(if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python"
+    });
+    let ran = Command::new(python)
+        .arg("main.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn python");
+    assert!(ran.status.success(), "the module runs\n{ran:?}");
+    assert_eq!(output_text(&ran.stdout), "prime A b!\n", "{ran:?}");
+}
+
 /// an editable install of a directory of the project stays among the installed packages, where
 /// `by check` searches it after the module roots: both take `utils` from `src`, and the package the
 /// editable install brings is read by neither

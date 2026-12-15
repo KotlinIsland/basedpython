@@ -30,6 +30,7 @@ class ModuleInfo(NamedTuple):
     name: str
     ispkg: bool
 
+@must_use_return_value
 def extend_path[PathT: Iterable[str]](path: PathT, name: str) -> PathT:
     """Extend a package's path.
 

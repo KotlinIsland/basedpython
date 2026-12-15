@@ -130,7 +130,9 @@ impl ProjectMetadata {
         root: SystemPathBuf,
     ) -> Result<Self, ResolveRequiresPythonError> {
         let configuration_source = if pyproject.has_options() {
-            ConfigurationSource::Ty
+            ConfigurationSource::Ty {
+                configuration_file: None,
+            }
         } else {
             ConfigurationSource::Pyproject
         };
@@ -202,7 +204,10 @@ impl ProjectMetadata {
                 continue;
             };
 
-            if matches!(metadata.configuration_source, ConfigurationSource::Ty) {
+            if matches!(
+                metadata.configuration_source,
+                ConfigurationSource::Ty { .. }
+            ) {
                 tracing::debug!("Found project at '{}'", project_root);
                 return Ok(metadata);
             }
@@ -239,7 +244,7 @@ impl ProjectMetadata {
     ) -> Result<(), ProjectMetadataError> {
         if !matches!(
             self.configuration_source,
-            ConfigurationSource::Ty | ConfigurationSource::ConfigFile(_)
+            ConfigurationSource::Ty { .. } | ConfigurationSource::ConfigFile(_)
         ) && let Some(uv_metadata) = &workspace.metadata
             && uv_metadata.workspace_root() != self.root()
         {
@@ -347,7 +352,9 @@ impl ProjectMetadata {
                 }
             })?;
 
-            metadata.configuration_source = ConfigurationSource::Ty;
+            metadata.configuration_source = ConfigurationSource::Ty {
+                configuration_file: Some(config_path),
+            };
             metadata.build_backend = pyproject.as_ref().and_then(build_backend_of);
             return Ok(Some(metadata));
         }
@@ -444,7 +451,27 @@ impl ProjectMetadata {
             ConfigurationSource::ConfigFile(path) => Some(path),
             ConfigurationSource::Default
             | ConfigurationSource::Pyproject
-            | ConfigurationSource::Ty => None,
+            | ConfigurationSource::Ty { .. } => None,
+        }
+    }
+
+    /// Where the project's own options are written: the file an edit to them changes.
+    ///
+    /// `None` for a project that has no `pyproject.toml` and no configuration file to write
+    /// them in.
+    pub fn configuration_location(&self) -> Option<ConfigurationLocation<'_>> {
+        match &self.configuration_source {
+            ConfigurationSource::Default => None,
+            ConfigurationSource::Pyproject
+            | ConfigurationSource::Ty {
+                configuration_file: None,
+            } => Some(ConfigurationLocation::Pyproject(
+                self.root.join("pyproject.toml"),
+            )),
+            ConfigurationSource::Ty {
+                configuration_file: Some(path),
+            }
+            | ConfigurationSource::ConfigFile(path) => Some(ConfigurationLocation::File(path)),
         }
     }
 
@@ -621,9 +648,23 @@ enum ConfigurationSource {
     Pyproject,
     /// A `basedpython.toml`, a `ty.toml`, or a `pyproject.toml` with a `[tool.basedpython]` or
     /// `[tool.ty]` section, even if empty.
-    Ty,
+    Ty {
+        /// the `basedpython.toml` or `ty.toml`, or `None` for the `pyproject.toml`
+        configuration_file: Option<SystemPathBuf>,
+    },
     /// A file explicitly selected with `--config-file`.
     ConfigFile(SystemPathBuf),
+}
+
+/// The file a project's own options are written in, as
+/// [`ProjectMetadata::configuration_location`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigurationLocation<'a> {
+    /// a `pyproject.toml`, whose `[tool.basedpython]` or `[tool.ty]` section holds them, or would
+    Pyproject(SystemPathBuf),
+    /// a `basedpython.toml`, a `ty.toml` or a file `--config-file` names, which holds nothing
+    /// else
+    File(&'a SystemPath),
 }
 
 /// The merged options for a project and the metadata needed to resolve them.
@@ -740,6 +781,7 @@ mod tests {
 
     use anyhow::{Context, anyhow};
     use insta::assert_ron_snapshot;
+    use insta::internals::Content;
     use ruff_db::Db as _;
     use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity, SubDiagnosticSeverity};
     use ruff_db::files::File;
@@ -876,7 +918,9 @@ mod tests {
                   r#respect-ignore-files: Some(false),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: None,
+              ),
             )
             "#);
         });
@@ -926,7 +970,9 @@ mod tests {
                   r#respect-ignore-files: Some(false),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: None,
+              ),
             )
             "#);
         });
@@ -1020,7 +1066,9 @@ unclosed table, expected `]`
                   ]),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: None,
+              ),
             )
             "#);
         });
@@ -1074,7 +1122,9 @@ unclosed table, expected `]`
                   ]),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: None,
+              ),
             )
             "#);
         });
@@ -1892,7 +1942,9 @@ unclosed table, expected `]`
                   r#python-version: Some(r#3.10),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: None,
+              ),
             )
             "#);
         });
@@ -1946,7 +1998,9 @@ unclosed table, expected `]`
                   r#python-version: Some(r#3.12),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: Some("/app/ty.toml"),
+              ),
             )
             "#);
         });
@@ -2007,7 +2061,9 @@ unclosed table, expected `]`
                   r#respect-ignore-files: Some(false),
                 )),
               ),
-              configuration_source: Ty,
+              configuration_source: Ty(
+                configuration_file: Some("/app/basedpython.toml"),
+              ),
             )
             "#);
         });
@@ -2578,6 +2634,13 @@ unclosed table, expected `]`
         settings.add_dynamic_redaction(".root", |content, _path| {
             content.as_str().unwrap().replace('\\', "/")
         });
+        settings.add_dynamic_redaction(
+            ".configuration_source.configuration_file",
+            |content, _path| match content.resolve_inner().as_str() {
+                Some(file) => Content::Some(Box::new(Content::from(file.replace('\\', "/")))),
+                None => content,
+            },
+        );
 
         settings.bind(f)
     }

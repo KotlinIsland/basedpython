@@ -49,6 +49,8 @@ final class Interpolation[in out Element]:
     def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
         """Interpolations are generic over the types of their values"""
 
+@must_use_return_value
 def convert[Element](obj: Element, /, conversion: None) -> Element:
     """Convert *obj* using formatted string literal semantics."""
+@must_use_return_value
 def convert(obj: object, /, conversion: "r" | "s" | "a") -> str

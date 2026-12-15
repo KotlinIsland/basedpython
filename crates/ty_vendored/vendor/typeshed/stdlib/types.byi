@@ -222,6 +222,7 @@ final class CodeType:
             /,
         ) -> Self
     if sys.version_info >= (3, 11):
+        @must_use_return_value
         def replace(
             self,
             *,
@@ -247,6 +248,7 @@ final class CodeType:
             """Return a copy of the code object with new values for the specified fields."""
 
     else:
+        @must_use_return_value
         def replace(
             self,
             *,

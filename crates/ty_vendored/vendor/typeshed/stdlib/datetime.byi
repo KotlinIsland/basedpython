@@ -161,6 +161,7 @@ class date:
         def __replace__(self, /, *, year: SupportsIndex = ..., month: SupportsIndex = ..., day: SupportsIndex = ...) -> Self:
             """The same as replace()."""
 
+    @must_use_return_value
     def replace(self, year: SupportsIndex = ..., month: SupportsIndex = ..., day: SupportsIndex = ...) -> Self:
         """Return date with new specified fields."""
 
@@ -301,6 +302,7 @@ class time:
         ) -> Self:
             """The same as replace()."""
 
+    @must_use_return_value
     def replace(
         self,
         hour: SupportsIndex = ...,
@@ -498,6 +500,7 @@ class datetime(date):
         ) -> Self:
             """The same as replace()."""
 
+    @must_use_return_value
     override def replace(
         self,
         year: SupportsIndex = ...,
@@ -513,6 +516,7 @@ class datetime(date):
     ) -> Self:
         """Return datetime with new specified fields."""
 
+    @must_use_return_value
     def astimezone(self, tz: TzInfo? = None) -> Self:
         """Convert to local time in new timezone tz."""
 

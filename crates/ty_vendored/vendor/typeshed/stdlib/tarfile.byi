@@ -1157,6 +1157,7 @@ class TarInfo:
     @linkpath.setter
     def linkpath(self, linkname: str) -> None
 
+    @must_use_return_value
     def replace(
         self,
         *,
