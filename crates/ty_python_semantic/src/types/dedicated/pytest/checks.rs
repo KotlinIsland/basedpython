@@ -1214,7 +1214,7 @@ fn provided_type<'db>(
             // what a fixture provides is recovered from its body, whose own requests are typed the
             // same way, so typing them goes as deep as the fixtures go
             stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
-                fixture_value_type(db, env, node.module, *fixture, *source)
+                fixture_value_type(db, env, node.module, *fixture, *source, None)
             })
         })
         .collect::<Option<_>>()?;

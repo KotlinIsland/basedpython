@@ -39,6 +39,7 @@ use crate::types::diagnostic::{
     CYCLIC_FIXTURE_DEPENDENCY, INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics,
     UNKNOWN_FIXTURE, UNKNOWN_MARK,
 };
+use crate::types::generics::Specialization;
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
     ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
@@ -57,6 +58,60 @@ pub(in crate::types) struct ResolvedFixture<'db> {
     /// at it. `None` for the special `request` fixture, which has no source
     /// definition. of several equally viable plugin fixtures, the first
     definition: Option<Definition<'db>>,
+}
+
+/// the values two fixtures provide where the class attribute `definition` declares one and
+/// overrides the attribute `overridden` declares, of the same `name`, which declares the other
+/// (see [`fixture_value_type`]). a value that cannot be derived is `None`
+#[derive(Clone, Copy, Debug)]
+pub(in crate::types) struct FixtureOverride<'db> {
+    pub(in crate::types) provided: Option<Type<'db>>,
+    pub(in crate::types) overridden: Option<Type<'db>>,
+}
+
+/// how the fixture the class attribute `definition` declares overrides the fixture the
+/// attribute `overridden` of a base class declares, both bound to `name`, or `None` where either
+/// is no fixture. `overridden_specialization` is the base class's specialization as the subclass
+/// inherits it, which solves the base's type variables in what its fixture provides
+///
+/// pytest never calls a fixture through the attribute: it calls the function the fixture of the
+/// name nearest the test wraps, passing each parameter by its name, and a test written against
+/// the fixture overridden is passed what the override provides. so the values provided are all
+/// that is compared, and only where the two have the same fixture name: pytest keeps fixtures of
+/// different names beside each other, whatever attribute holds them
+pub(in crate::types) fn fixture_override<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    overridden: Definition<'db>,
+    overridden_specialization: Option<Specialization<'db>>,
+    name: &Name,
+) -> Option<FixtureOverride<'db>> {
+    let declaration = fixtures::fixture_declaration(db, definition).as_ref()?;
+    let overridden_declaration = fixtures::fixture_declaration(db, overridden).as_ref()?;
+    let request_file = definition.program_file(db);
+    let provided = |definition: Definition<'db>, specialization: Option<Specialization<'db>>| {
+        let source = if is_installed(db, definition.program_file(db)) {
+            FixtureSource::InstalledPlugin
+        } else {
+            FixtureSource::Project
+        };
+        fixture_value_type(db, env, request_file, definition, source, specialization)
+    };
+    let same_name = declaration
+        .certain_name(name)
+        .is_some_and(|fixture| overridden_declaration.certain_name(name) == Some(fixture));
+    Some(if same_name {
+        FixtureOverride {
+            provided: provided(definition, None),
+            overridden: provided(overridden, overridden_specialization),
+        }
+    } else {
+        FixtureOverride {
+            provided: None,
+            overridden: None,
+        }
+    })
 }
 
 /// `true` if `function` is decorated with `@pytest.fixture` (bare or called).
@@ -183,7 +238,7 @@ fn resolution_of<'db>(
                     // what a fixture provides is recovered from its body, whose own requests are
                     // typed the same way, so typing them goes as deep as the fixtures go
                     stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
-                        fixture_value_type(db, env, file, *definition, found.source)
+                        fixture_value_type(db, env, file, *definition, found.source, None)
                     })
                 })
                 .collect();
@@ -1552,7 +1607,8 @@ impl FixtureSource {
 /// cannot be derived: an installed plugin's fixture without a return type, a gradual return, a
 /// decorator between the fixture and its function, an asynchronous fixture no plugin is known to
 /// await, or a fixture that provides `Never`. `request_file` holds the function requesting it,
-/// whose session decides that
+/// whose session decides that. `class_specialization` solves the type variables of the class the
+/// fixture is a method of, as a subclass inheriting `Base[int]` does; without one they are unsolved
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. a coroutine function or an asynchronous generator function provides what
@@ -1575,6 +1631,7 @@ fn fixture_value_type<'db>(
     request_file: ProgramFile<'db>,
     definition: Definition<'db>,
     source: FixtureSource,
+    class_specialization: Option<Specialization<'db>>,
 ) -> Option<Type<'db>> {
     let function = fixtures::fixture_function(db, definition)?;
     let module = parsed_module(db, function.python_file(db)).load(db);
@@ -1621,8 +1678,9 @@ fn fixture_value_type<'db>(
             ],
         ),
     }?;
+    let provided = provided.apply_optional_specialization(db, class_specialization);
     // nothing solves the fixture's own type variables when pytest calls it, nor those of a class
-    // it is a method of
+    // it is a method of that `class_specialization` leaves
     let provided = match signature.generic_context {
         Some(context) => {
             provided.apply_specialization(db, context.unknown_specialization(db, None))

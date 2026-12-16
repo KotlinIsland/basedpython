@@ -3680,6 +3680,7 @@ class TestBase:
 
 class TestStr(TestBase):
     @pytest.fixture
+    # error: [incompatible-method-override] "Invalid override of fixture `impl`: Provides `str`, where `TestBase.impl` provides `int`"
     def impl(self) -> str:
         return ""
 ```
@@ -3695,7 +3696,8 @@ error[inconsistent-fixture-type]: `test_impl` is collected under `test_inherited
 12 | class TestStr(TestBase):
    |       ------- pytest collects the test through this name
 13 |     @pytest.fixture
-14 |     def impl(self) -> str:
+14 |     # error: [incompatible-method-override] "Invalid override of fixture `impl`: Provides `str`, where `TestBase.impl` provides `int`"
+15 |     def impl(self) -> str:
    |         ---- the `impl` pytest finds there
 ```
 
@@ -3962,7 +3964,7 @@ class TestBase:
 
 class TestStr(TestBase):
     @pytest.fixture
-    def y(self) -> str:
+    def y(self) -> str:  # error: [incompatible-method-override]
         return ""
 ```
 
@@ -4395,6 +4397,258 @@ def backend() -> str:
 
 def test_home(backend) -> None:
     reveal_type(backend)  # revealed: str
+```
+
+## A fixture method's override provides what the fixture it overrides provides
+
+pytest never calls a fixture method through the attribute: it calls the fixture of the name nearest
+the test, passing each parameter by its name. A test written against a base class's fixture is
+passed what an override in a test class provides, so the override check compares what the two
+fixtures provide, and only that. A parameter the override adds is passed by pytest. An override
+under another fixture name takes the place of the base's fixture in the class, and its value is not
+compared.
+
+### Where `fixture` returns a fixture definition
+
+From pytest 8.4, `fixture` returns a `FixtureFunctionDefinition`, which every fixture method has as
+its type:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_override.py`:
+
+```py
+import pytest
+
+class Database: ...
+class Replica(Database): ...
+class Other: ...
+
+@pytest.fixture
+def url() -> str:
+    return ""
+
+class Base:
+    @pytest.fixture
+    def db(self) -> Database:
+        return Database()
+
+class TestOther(Base):
+    @pytest.fixture
+    # snapshot: incompatible-method-override
+    def db(self) -> Other:
+        return Other()
+
+class TestReplica(Base):
+    @pytest.fixture
+    def db(self, url) -> Replica:  # ok
+        return Replica()
+
+class TestRenamed(Base):
+    @pytest.fixture(name="other")
+    def db(self) -> Other:  # ok
+        return Other()
+```
+
+```snapshot
+error[incompatible-method-override]: Invalid override of fixture `db`
+  --> src/test_override.py:19:9
+   |
+19 |     def db(self) -> Other:
+   |         ^^ Provides `Other`, where `Base.db` provides `Database`
+   |
+  ::: src/test_override.py:13:9
+   |
+13 |     def db(self) -> Database:
+   |         -- `Base.db` is defined here
+info: pytest passes a test that requests `db` under `TestOther` what `TestOther.db` provides, though the test was written against `Base.db`
+info: This violates the Liskov Substitution Principle
+```
+
+### Where `fixture` returns the function
+
+Before pytest 8.4, `fixture` returns the function it is given, which the override check compares
+with the function it overrides as a method. The values provided are compared in its place, as pytest
+reads them, so a parameter the override adds is not reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+@overload
+def fixture(function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_override.py`:
+
+```py
+import pytest
+
+class Database: ...
+class Replica(Database): ...
+class Other: ...
+
+@pytest.fixture
+def url() -> str:
+    return ""
+
+class Base:
+    @pytest.fixture
+    def db(self) -> Database:
+        return Database()
+
+class TestOther(Base):
+    @pytest.fixture
+    def db(self) -> Other:  # error: [incompatible-method-override] "Invalid override of fixture `db`"
+        return Other()
+
+class TestReplica(Base):
+    @pytest.fixture
+    def db(self, url) -> Replica:  # ok
+        return Replica()
+```
+
+### A generic base class's fixture provides what its subclass specializes it to
+
+What a fixture of a generic base class provides is read with the type arguments the subclass gives
+the base, so an override in `TestInt(Base[int])` is compared with a fixture that provides `int`:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+@overload
+def fixture(function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_generic.py`:
+
+```py
+from typing import Generic, TypeVar
+import pytest
+
+T = TypeVar("T")
+
+class Base(Generic[T]):
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class TestInt(Base[int]):
+    @pytest.fixture
+    # error: [incompatible-method-override] "Provides `str`, where `Base.value` provides `int`"
+    def value(self) -> str:
+        return ""
+
+class TestBool(Base[int]):
+    @pytest.fixture
+    def value(self) -> bool:  # ok
+        return True
+
+class Pep695Base[U]:
+    @pytest.fixture
+    def value(self) -> list[U]:
+        raise NotImplementedError
+
+class TestList(Pep695Base[bool]):
+    @pytest.fixture
+    # error: [incompatible-method-override] "Provides `list[str]`, where `Pep695Base.value` provides `list[bool]`"
+    def value(self) -> list[str]:
+        return []
 ```
 
 ## A binding of a dynamic value is passed beside the fixtures behind it

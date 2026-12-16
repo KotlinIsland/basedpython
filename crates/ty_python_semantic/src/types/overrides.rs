@@ -32,7 +32,7 @@ use crate::{
         class::{CodeGeneratorKind, FieldKind, MethodDecorator},
         constraints::ConstraintSetBuilder,
         context::InferContext,
-        dedicated::django,
+        dedicated::{django, pytest},
         diagnostic::{
             INCOMPATIBLE_ATTRIBUTE_OVERRIDE, INCOMPATIBLE_METHOD_OVERRIDE,
             INCOMPATIBLE_MUTABLE_OVERRIDE, INCOMPATIBLE_PROPERTY_OVERRIDE, INVALID_ASSIGNMENT,
@@ -40,9 +40,9 @@ use crate::{
             INVALID_NAMED_TUPLE_OVERRIDE, LOST_KEYWORD_FOR_REGULAR_PARAMETER,
             MISSING_OVERRIDE_DECORATOR, OVERRIDE_OF_FINAL_METHOD, OVERRIDE_OF_FINAL_VARIABLE,
             UNESTABLISHED_ASSERTION_GUARD, report_incompatible_base_method,
-            report_incompatible_method_override, report_invalid_override_visibility,
-            report_invalid_reified_override, report_overridden_final_method,
-            report_overridden_final_variable,
+            report_incompatible_fixture_override, report_incompatible_method_override,
+            report_invalid_override_visibility, report_invalid_reified_override,
+            report_overridden_final_method, report_overridden_final_variable,
         },
         enums::{EnumMetadata, enum_metadata, is_enum_class_by_inheritance},
         function::{
@@ -1642,6 +1642,38 @@ fn check_class_declaration<'db>(
                     continue;
                 }
             }
+        }
+
+        // basedpython: pytest reads a fixture method only for the value it provides, which a
+        // test written against the fixture it overrides is passed in its place
+        if let Some(superclass_definition) =
+            superclass_symbol.and_then(|(scope, id)| symbol_definition(db, scope, id))
+            && let Some(fixtures) = pytest::fixture_override(
+                db,
+                env,
+                *first_reachable_definition,
+                superclass_definition,
+                superclass.specialization(db),
+                &member.name,
+            )
+        {
+            if configuration.check_method_liskov_violations()
+                && let (Some(provided), Some(overridden)) = (fixtures.provided, fixtures.overridden)
+                && !provided.is_assignable_to(db, env, overridden)
+            {
+                report_incompatible_fixture_override(
+                    context,
+                    &member.name,
+                    class,
+                    *first_reachable_definition,
+                    superclass,
+                    superclass_definition,
+                    provided,
+                    overridden,
+                );
+                liskov_check_complete = context.is_lint_enabled(&INCOMPATIBLE_METHOD_OVERRIDE);
+            }
+            continue;
         }
 
         // Constructors may change their signature. Leave their special receiver

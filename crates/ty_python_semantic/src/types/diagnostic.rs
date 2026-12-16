@@ -10620,6 +10620,55 @@ pub(crate) fn report_invalid_reified_override<'db>(
     }
 }
 
+/// reports the fixture `member` of `subclass`, which `subclass_definition` declares, where it
+/// provides `provided`, which is not a value of `overridden`, what the fixture it overrides in
+/// `superclass`, declared by `superclass_definition`, provides
+#[expect(clippy::too_many_arguments)]
+pub(super) fn report_incompatible_fixture_override<'db>(
+    context: &InferContext<'db, '_>,
+    member: &str,
+    subclass: ClassType<'db>,
+    subclass_definition: Definition<'db>,
+    superclass: ClassType<'db>,
+    superclass_definition: Definition<'db>,
+    provided: Type<'db>,
+    overridden: Type<'db>,
+) {
+    let db = context.db();
+    let env = &context.program_environment();
+    let range = subclass_definition
+        .focus_range(db, context.module())
+        .range();
+    let Some(builder) = context.report_lint(&INCOMPATIBLE_METHOD_OVERRIDE, range) else {
+        return;
+    };
+    let class_name = subclass.name(db);
+    let superclass_name = superclass.name(db);
+    let overridden_fixture = if class_name == superclass_name {
+        format!("{}.{member}", superclass.qualified_name(db))
+    } else {
+        format!("{superclass_name}.{member}")
+    };
+    let mut diagnostic =
+        builder.into_diagnostic(format_args!("Invalid override of fixture `{member}`"));
+    diagnostic.set_primary_annotation_message(format_args!(
+        "Provides `{}`, where `{overridden_fixture}` provides `{}`",
+        provided.display(db, env),
+        overridden.display(db, env),
+    ));
+    let module = parsed_module(db, superclass_definition.python_file(db)).load(db);
+    diagnostic.annotate(
+        Annotation::secondary(Span::from(superclass_definition.focus_range(db, &module)))
+            .message(format_args!("`{overridden_fixture}` is defined here")),
+    );
+    diagnostic.info(format_args!(
+        "pytest passes a test that requests `{member}` under `{class_name}` what \
+         `{class_name}.{member}` provides, though the test was written against \
+         `{overridden_fixture}`"
+    ));
+    diagnostic.info("This violates the Liskov Substitution Principle");
+}
+
 // I tried refactoring this function to placate Clippy,
 // but it did not improve readability! -- AW.
 #[expect(clippy::too_many_arguments)]
