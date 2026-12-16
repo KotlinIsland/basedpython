@@ -2,15 +2,19 @@
 # transpiler) and `buff` (the ruff linter / formatter) into a single maturin
 # wheel published to pypi as `basedpython`
 #
+# the two tools share most of their code, so the `by` executable carries both, and
+# `buff` is a small launcher (`src/buff.rs`) that runs buff inside the `by` beside it. a
+# wheel cannot hold a symlink, which would otherwise give one executable both names
+#
 # it is deliberately **excluded** from the root workspace (see the root
 # `Cargo.toml` `[workspace] exclude`): its `by`/`buff` bin names collide with the
 # same-named bins in `crates/ty` and `crates/ruff`, and cargo only tolerates that
 # under a package-scoped build — which is exactly how maturin builds this crate
 # (`cargo build -p basedpython`). a workspace-wide build never sees these bins
 #
-# the two bin sources mirror `crates/ty/src/main.rs` and `crates/ruff/src/main.rs`
-# verbatim so the published binaries behave identically to the standalone ones;
-# keep them in sync if those entrypoints change
+# `src/by.rs` and `src/buff_main.rs` mirror `crates/ty/src/main.rs` and
+# `crates/ruff/src/main.rs` so the published tools behave as the standalone ones do, apart
+# from `by` taking ruff's allocators; keep them in sync if those entrypoints change
 [package]
 name = "basedpython"
 version = "0.0.9"
@@ -44,12 +48,20 @@ ruff_command_line = { path = "../ruff_command_line" }
 anyhow = "1.0.80"
 clap = { version = "4.5.3", features = ["derive"] }
 colored = "3.0.0"
+dunce = "1.0.5"
 wild = "2"
 
-# jemalloc on the same targets ruff/ty use it (the union of both bins' cfgs:
-# ty omits macos, ruff keeps it, so gate on ruff's broader set)
+# the allocators ruff uses, for both tools, because buff runs inside `by`
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "openbsd"), not(target_os = "aix"), not(target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64", target_arch = "riscv64")))'.dependencies]
 tikv-jemallocator = "0.6.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 mimalloc = { version = "0.1.49", features = ["v2"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

@@ -26,6 +26,9 @@ on:
       # and when the archives change, or the set of targets they are built for
       - scripts/archive_release_binaries.sh
       - dist-workspace.toml
+      # and when the crate the wheel is built from changes, or the test of its launcher
+      - crates/basedpython/**
+      - scripts/test_wheel_launcher.py
 
 concurrency:
   group: build-binaries-${{ github.ref }}
@@ -264,6 +267,15 @@ jobs:
               exit 1
             fi
           done
+      - name: "Test the wheel's launcher"
+        # the runner is x64, so it runs the x64 and x86 builds
+        if: ${{ matrix.platform.target != 'aarch64-pc-windows-msvc' }}
+        shell: bash
+        run: |
+          # `buff` is a launcher that runs buff inside `by`, which only a built wheel has
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/Scripts/python" -m pip install --no-index --find-links dist "$PACKAGE_NAME"
+          python scripts/test_wheel_launcher.py "$RUNNER_TEMP/wheel-venv/Scripts"
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

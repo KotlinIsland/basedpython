@@ -1,11 +1,22 @@
 // mirrors `crates/ty/src/main.rs` — keep in sync. the `by` type-checker /
-// transpiler entrypoint, built into the combined `basedpython` wheel
+// transpiler entrypoint, built into the combined `basedpython` wheel. `by` also runs buff,
+// when the `buff` launcher asks it to
 use colored::Colorize;
+use std::ffi::OsStr;
 use std::io;
+use std::process::{ExitCode, Termination};
 use ty::{ExitStatus, run};
 
+mod buff_main;
+mod launch;
+
+// the allocators of `crates/ruff/src/main.rs` rather than ty's, because buff runs in this
+// executable too
+#[cfg(target_os = "windows")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(all(
-    not(target_os = "macos"),
     not(target_os = "windows"),
     not(target_os = "openbsd"),
     not(target_os = "aix"),
@@ -20,7 +31,16 @@ use ty::{ExitStatus, run};
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-pub fn main() -> ExitStatus {
+pub fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(launch::RUN_BUFF)) {
+        // the launcher passes its command line on as it was given, so buff's wildcards are
+        // expanded here, as buff has always expanded them itself
+        return buff_main::main(wild::args_os().skip(2));
+    }
+    run_by().report()
+}
+
+fn run_by() -> ExitStatus {
     run().unwrap_or_else(|error| {
         use io::Write;
 

@@ -1,80 +1,176 @@
-// mirrors `crates/ruff/src/main.rs` — keep in sync. the `buff` linter /
-// formatter entrypoint, built into the combined `basedpython` wheel
+//! the `buff` command: a launcher that runs buff inside the `by` executable beside it
+//!
+//! `by` carries buff as well as itself, because the two tools share most of their code. the
+//! launcher finds `by` through its own path, with symlinks resolved, so a `buff` linked from
+//! elsewhere (as `uv tool install` does) still finds the `by` it was installed with. a `buff`
+//! copied away from its `by` cannot run
 use std::io::Write;
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
 use anyhow::Context;
-use clap::Parser;
 use colored::Colorize;
 
-use ruff::args::Args;
-use ruff::{ExitStatus, run};
+mod launch;
 
-#[cfg(target_os = "windows")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+/// The exit code buff gives for an error of its own, `ruff::ExitStatus::Error`.
+const ERROR_EXIT_CODE: u8 = 2;
 
-#[cfg(all(
-    not(target_os = "windows"),
-    not(target_os = "openbsd"),
-    not(target_os = "aix"),
-    not(target_os = "android"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "powerpc64",
-        target_arch = "riscv64"
-    )
-))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-pub fn main() -> ExitCode {
-    // Enabled ANSI colors on Windows 10.
-    #[cfg(windows)]
-    assert!(colored::control::set_virtual_terminal(true).is_ok());
-
-    let args = wild::args_os();
-    let args = match ruff_command_line::expand_args(args)
-        .context("Failed to read CLI arguments from files")
-    {
-        Ok(args) => args,
-        Err(err) => return report_error(&err),
+fn main() -> ExitCode {
+    let error = match launch_by() {
+        Ok(never) => match never {},
+        Err(error) => error,
     };
 
-    let args = Args::parse_from(args);
-
-    match run(args) {
-        Ok(code) => code.into(),
-        Err(err) => report_error(&err),
+    // reported as buff reports an error of its own, since to the user it is one
+    #[cfg(windows)]
+    colored::control::set_virtual_terminal(true).ok();
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "{}", "buff failed".red().bold()).ok();
+    for cause in error.chain() {
+        writeln!(stderr, "  {} {cause}", "Cause:".bold()).ok();
     }
+    ExitCode::from(ERROR_EXIT_CODE)
 }
 
-fn report_error(err: &anyhow::Error) -> ExitCode {
-    {
-        // Exit "gracefully" on broken pipe errors.
-        //
-        // See: https://github.com/BurntSushi/ripgrep/blob/bf63fe8f258afc09bae6caa48f0ae35eaf115005/crates/core/main.rs#L47C1-L61C14
-        for cause in err.chain() {
-            if let Some(ioerr) = cause.downcast_ref::<std::io::Error>() {
-                if ioerr.kind() == std::io::ErrorKind::BrokenPipe {
-                    return ExitCode::from(0);
-                }
-            }
-        }
+/// The `by` executable in the directory this launcher is in.
+fn by_executable() -> anyhow::Result<PathBuf> {
+    let launcher = std::env::current_exe().context("Failed to find the `buff` executable")?;
+    // a path that cannot be resolved is not a symlink to follow (some windows drives cannot
+    // resolve any path), so `by` is looked for beside it as it is
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the launcher reads no project, so it has no `System` to go through"
+    )]
+    let launcher = dunce::canonicalize(&launcher).unwrap_or(launcher);
+    Ok(launcher.with_file_name(format!("by{}", std::env::consts::EXE_SUFFIX)))
+}
 
-        // Use `writeln` instead of `eprintln` to avoid panicking when the stderr pipe is broken.
-        let mut stderr = std::io::stderr().lock();
+/// The context of a failure to run `by`.
+fn run_error(by: &std::path::Path) -> String {
+    format!(
+        "Failed to run `{}`: `buff` runs inside the `by` installed beside it",
+        by.display()
+    )
+}
 
-        // This communicates that this isn't a linter error but ruff itself hard-errored for
-        // some reason (e.g. failed to resolve the configuration)
-        writeln!(stderr, "{}", "buff failed".red().bold()).ok();
-        // Currently we generally only see one error, but e.g. with io errors when resolving
-        // the configuration it is help to chain errors ("resolving configuration failed" ->
-        // "failed to read file: subdir/pyproject.toml")
-        for cause in err.chain() {
-            writeln!(stderr, "  {} {cause}", "Cause:".bold()).ok();
+/// Replace this process with `by`, so that signals, the exit code and the terminal are buff's
+/// own. It returns only if `by` could not be run.
+#[cfg(unix)]
+fn launch_by() -> anyhow::Result<std::convert::Infallible> {
+    use std::os::unix::process::CommandExt;
+
+    let by = by_executable()?;
+    let error = Command::new(&by)
+        .arg(launch::RUN_BUFF)
+        .args(std::env::args_os())
+        .exec();
+    Err(error).with_context(|| run_error(&by))
+}
+
+/// Run `by` and exit with its exit code. Windows cannot replace a running process, so the
+/// launcher waits for `by` instead, tied to it so that killing the launcher kills `by` too.
+#[cfg(windows)]
+fn launch_by() -> anyhow::Result<std::convert::Infallible> {
+    use std::os::windows::process::CommandExt;
+
+    let by = by_executable()?;
+    // the command line as `buff` was given it, its own name first. `by` expands its wildcards,
+    // as buff always has, so a wildcard is expanded once and a quoted one is left alone, and
+    // the line `by` gets is this one with only `by`'s path and `--run-buff` added: expanded
+    // here, a wildcard over a large tree would outgrow the longest line windows can pass on
+    let mut command = Command::new(&by);
+    command
+        .arg(launch::RUN_BUFF)
+        .raw_arg(windows::command_line());
+
+    windows::ignore_console_events();
+    let mut child = command.spawn().with_context(|| run_error(&by))?;
+    windows::end_with_launcher(&child);
+
+    let status = child
+        .wait()
+        .with_context(|| format!("Failed to wait for `{}`", by.display()))?;
+    // a windows exit code is 32 bits, so it is passed on through `exit` rather than `ExitCode`
+    std::process::exit(status.code().unwrap_or(ERROR_EXIT_CODE.into()))
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    use windows_sys::Win32::Foundation::TRUE;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Environment::GetCommandLineW;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::core::BOOL;
+
+    /// This process's command line, as the system holds it, before any splitting or unquoting.
+    pub(crate) fn command_line() -> OsString {
+        // SAFETY: `GetCommandLineW` returns the process's command line, a string ended by a
+        // nul that lives as long as the process and that nothing here writes to
+        unsafe {
+            let line = GetCommandLineW();
+            let length = (0..).take_while(|&i| *line.add(i) != 0).count();
+            OsString::from_wide(std::slice::from_raw_parts(line, length))
         }
     }
-    ExitStatus::Error.into()
+
+    /// Keep the launcher running through ctrl-c, ctrl-break and closing the console.
+    ///
+    /// The console sends these to `by` as well, which ends on them as buff always has, and
+    /// the launcher stays to exit with the code `by` exits with.
+    pub(crate) fn ignore_console_events() {
+        unsafe extern "system" fn ignore(_event: u32) -> BOOL {
+            TRUE
+        }
+        // a handler that cannot be added leaves the launcher ending on ctrl-c, which ends `by`
+        // with it (see `end_with_launcher`)
+        // SAFETY: `ignore` has the signature the call requires, and it is never removed
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore), TRUE);
+        }
+    }
+
+    /// Put `by` in a job that the system ends when the launcher exits.
+    ///
+    /// Killing the launcher, as a timeout or an editor stopping `buff server` does, then
+    /// kills `by` with it, as killing the single `buff` process did. The processes `by` starts
+    /// are left out of the job. If the job cannot be made, `by` runs outside one.
+    pub(crate) fn end_with_launcher(child: &Child) {
+        // SAFETY: the information passed is a valid `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of
+        // the size given, and `child`'s handle is open for as long as `child` is. the job's
+        // handle is never closed: the system closes it when the launcher exits, which is what
+        // ends the job
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the limits are a fixed size of a few hundred bytes at most"
+            )]
+            let size = size_of_val(&limits) as u32;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size,
+            ) != 0
+            {
+                AssignProcessToJobObject(job, child.as_raw_handle());
+            }
+        }
+    }
 }

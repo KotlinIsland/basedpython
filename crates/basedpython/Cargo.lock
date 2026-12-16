@@ -136,12 +136,14 @@ dependencies = [
  "anyhow",
  "clap",
  "colored",
+ "dunce",
  "mimalloc",
  "ruff",
  "ruff_command_line",
  "tikv-jemallocator",
  "ty",
  "wild",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
