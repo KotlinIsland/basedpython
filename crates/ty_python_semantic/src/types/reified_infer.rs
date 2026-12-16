@@ -260,15 +260,23 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
         // leaves out a solution that substitutes nothing, so only the arguments can say more
         let specialization = match self.solution {
             Some(CallSolution::Solved(specialization)) => Some(specialization),
-            Some(CallSolution::Unbound) => return Err(ReifiedInferenceError::NoBinding),
-            None => callee
-                .try_call(db, env, arguments)
-                .map_err(|_| ReifiedInferenceError::NoBinding)?
-                .single_element()
-                .and_then(|callable| callable.matching_overloads().exactly_one().ok())
-                .ok_or(ReifiedInferenceError::NoBinding)?
-                .1
-                .merged_specialization(db, env),
+            // a call whose argument is converted is recorded as one that did not bind: the
+            // checker accepts the conversion in place of reporting the argument's error, rather
+            // than making the argument assignable, so `kind(1)` for `def kind[T](t: T?)` binds
+            // with `1` not assignable to `1??`. its solution is read from the one overload either
+            // way, as the conversion's own parameter types are (see
+            // `conversions::call_parameter_types`), and a call the checker rejects is never run
+            Some(CallSolution::Unbound) | None => {
+                let bindings = match callee.try_call(db, env, arguments) {
+                    Ok(bindings) => bindings,
+                    Err(error) => error.into_bindings(),
+                };
+                bindings
+                    .single_element()
+                    .and_then(|callable| callable.overloads().iter().exactly_one().ok())
+                    .ok_or(ReifiedInferenceError::NoBinding)?
+                    .merged_specialization(db, env)
+            }
         };
         // a recursive call handing on a value of the function's own type parameter has `T` on
         // both sides of the constraint, which leaves the solver nothing to record. the answer
@@ -305,7 +313,12 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
                 Some(keyword.value.inferred_type(model)?),
             ))
         });
-        positional.chain(keywords).collect()
+        // the call is written in the source, so it is read as the checker read it: a
+        // conversion at one of its arguments solves the type variables the same way
+        positional
+            .chain(keywords)
+            .collect::<Option<CallArguments<'a, 'db>>>()
+            .map(|arguments| arguments.read_from(model.file()))
     }
 }
 

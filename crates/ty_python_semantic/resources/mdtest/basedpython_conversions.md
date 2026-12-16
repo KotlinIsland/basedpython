@@ -1003,3 +1003,146 @@ def handler() -> int:
 
 on_click(handler)  # error: [invalid-argument-type]
 ```
+
+## a value converts to the present case of a wrapped optional
+
+`T?` over a type variable is a wrapped optional: it keeps the absent case apart from a present
+`None` by wrapping every present value in `Some(…)`. A value reaching a site that declared one is
+its present case, so it is wrapped there, at every conversion site, as swift promotes a `T` to an
+`Optional<T>`.
+
+```by
+class Box[Element]:
+    private value: Element? = None
+
+    def set(self, value: Element) -> None:
+        self.value = value
+
+    def get(self) -> Element?:
+        return self.value
+
+def present[T](t: T) -> T?:
+    return t
+
+def stored[T](t: T) -> T?:
+    x: T? = t
+    return x
+```
+
+A nested optional such as `int??` is a wrapped optional too, and a value of the type it wraps is its
+present case:
+
+```by
+x: int?? = 5
+```
+
+## a generic parameter is solved from the present case
+
+An argument for a `T?` parameter is passed as `Some(argument)`, so that is what `T` is solved from:
+`take(1)` solves `T` as `int`, and its result is an `int??` rather than a `str??`.
+
+```by
+def take[T](t: T?) -> T?:
+    return t
+
+def forward[U](u: U) -> U?:
+    return take(u)
+
+a: int?? = take(1)
+b: str?? = take(1)  # error: [invalid-assignment]
+c: int?? = take(t=1)
+```
+
+## a value that may be `None` is not promoted
+
+A `None` in the value's own type could be the target's absent case or a present `None`, and nothing
+in the type says which: a `dict.get` assigned to an `E?` means absent, an `int?` passed where an
+`int??` is declared means present. So neither is promoted, and `Some(…)` or `None` written out says
+which.
+
+```by
+def from_get[E](d: dict[str, E]) -> E?:
+    return d.get("k")  # error: [invalid-explicit-return]
+
+def nested(v: int?) -> int??:
+    return v  # error: [invalid-explicit-return]
+
+def explicit(v: int?) -> int??:
+    return Some(v)
+```
+
+## promotion does not reach inside a generic
+
+As with every other conversion, a value already stored in a collection has no site to be wrapped at,
+so a `list[T]` stays unrelated to a `list[T?]`. A list display assigned to one is wrapped element by
+element.
+
+```by
+def held[T](ts: list[T]) -> list[T?]:
+    return ts  # error: [invalid-explicit-return]
+
+def written[T](t: T) -> list[T?]:
+    xs: list[T?] = [t, None]
+    return xs
+```
+
+## a wrapped optional is found through a type alias
+
+A target declared through a type alias, generic or not, is the wrapped optional it names.
+
+```by
+type MaybeInt = int??
+type Maybe[T] = T?
+
+x: MaybeInt = 1
+
+def promoted[T](t: T) -> Maybe[T]:
+    return t
+```
+
+## a bounded type variable leaves the present case
+
+A specialization that would take the value as written counts only if it satisfies the type
+variable's bound or constraints. No `T` bounded by `str` takes a `1`, so the `1` is promoted to the
+`int??` arm.
+
+```by
+def bounded[T: str](b: T | (int??)) -> None: ...
+def constrained[T in (str, bytes)](b: T | (int??)) -> None: ...
+
+bounded(1)
+constrained(1)
+bounded("s")
+```
+
+## an assignment through `global` is promoted where the name is declared
+
+```by
+g: int?? = None
+
+def set_global():
+    global g
+    g = 1
+```
+
+## a union of callees is not promoted
+
+Each arm of a union callee could declare a different parameter, and the conversion is written once
+at the argument, so none is accepted, as for every other conversion.
+
+```by
+def flag() -> bool:
+    return True
+
+def one(t: int??) -> int??:
+    return t
+
+def two(t: int??) -> int??:
+    return t
+
+either = one if flag() else two
+# error: [invalid-argument-type]
+# error: [invalid-argument-type]
+either(1)
+either(Some(1))
+```

@@ -1103,8 +1103,9 @@ impl<'db> SemanticModel<'db> {
     /// Binding the call a second time to find out is the expensive part, and
     /// almost no call in almost any file converts anything. This answers off
     /// cached signatures instead: a conversion needs a parameter type that
-    /// declares `__from__` / `__of__`, an argument whose own type declares
-    /// `__into__`, or a conformance in scope. Anything it cannot read
+    /// declares `__from__` / `__of__`, returns only `None` or is a wrapped
+    /// optional, an argument whose own type declares `__into__`, or a
+    /// conformance in scope. Anything it cannot read
     /// falls through to the full check, so the gate can only save work — it can
     /// never change an answer.
     fn call_may_convert(&self, call: &ast::ExprCall, callable_ty: Type<'db>) -> bool {
@@ -1145,6 +1146,9 @@ impl<'db> SemanticModel<'db> {
                     // of the parameter and not of the argument because only the
                     // *declared* side decides whether a return may be dropped
                     || crate::types::conversions::target_discards_return(db, env, parameter_type)
+                    // the same holds for a value promoted to a wrapped optional's
+                    // present case: only the parameter declares the wrapper
+                    || crate::types::conversions::target_wraps_present(db, parameter_type)
             })
         })
     }
@@ -1224,10 +1228,12 @@ impl<'db> SemanticModel<'db> {
                 match assignment.targets.as_slice() {
                     [ast::Expr::Attribute(attribute)] => {
                         let object_ty = attribute.value.inferred_type(self)?;
-                        let declared = object_ty
-                            .member(db, &env, attribute.attr.as_str())
-                            .place
-                            .ignore_possibly_undefined()?;
+                        let declared = crate::types::conversions::attribute_write_type(
+                            db,
+                            &env,
+                            object_ty,
+                            attribute.attr.as_str(),
+                        )?;
                         Some((&assignment.value, declared))
                     }
                     // a plain name's declaration lives in another statement: the one
@@ -1235,14 +1241,33 @@ impl<'db> SemanticModel<'db> {
                     [ast::Expr::Name(name)] => {
                         let index = semantic_index(db, self.file);
                         let binding = index.try_definition(db, name)?;
-                        let declarations = index
-                            .use_def_map(db, binding.file_scope(db))
-                            .declarations_at_binding(binding);
-                        let declared =
-                            crate::place::place_from_declarations(db, &env, declarations)
-                                .ignore_conflicting_declarations()
-                                .place
-                                .ignore_possibly_undefined()?;
+                        let scope = binding.file_scope(db);
+                        // a `global` or `nonlocal` name is declared by the scope that owns
+                        // it, as the checker reads it: `g = 1` after `global g` checks
+                        // against the module's `g: int??`
+                        let owner = binding
+                            .place(db)
+                            .as_symbol()
+                            .and_then(|symbol| index.forwarded_assignment_owner(scope, symbol));
+                        let declared = match owner {
+                            Some((owner_scope, symbol)) => crate::place::place_from_declarations(
+                                db,
+                                &env,
+                                index
+                                    .use_def_map(db, owner_scope)
+                                    .end_of_scope_symbol_declarations(symbol),
+                            ),
+                            None => crate::place::place_from_declarations(
+                                db,
+                                &env,
+                                index
+                                    .use_def_map(db, scope)
+                                    .declarations_at_binding(binding),
+                            ),
+                        }
+                        .ignore_conflicting_declarations()
+                        .place
+                        .ignore_possibly_undefined()?;
                         Some((&assignment.value, declared))
                     }
                     _ => None,

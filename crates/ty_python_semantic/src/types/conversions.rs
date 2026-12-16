@@ -1,5 +1,6 @@
-//! basedpython conversions (`__from__`, `__into__`, `__of__`, and the adapter a
-//! callable gets where the site asked for one returning `None`)
+//! basedpython conversions (`__from__`, `__into__`, `__of__`, the adapter a
+//! callable gets where the site asked for one returning `None`, and the `Some`
+//! a value gets where the site asked for a wrapped optional)
 //!
 //! A conversion is a *call*, not a subtype relation: `Celsius` is never
 //! assignable to `Fahrenheit`, or `list[Celsius]` would be a `list[Fahrenheit]`
@@ -7,7 +8,7 @@
 //! relation stays out of the lattice and lives only at the positions where the
 //! transpiler can materialize the call.
 //!
-//! This module owns that rule for all five routes a value can be repaired by,
+//! This module owns that rule for all six routes a value can be repaired by,
 //! so every site asks one question and gets one answer:
 //!
 //! - `T.__from__(x)` — a classmethod on the target taking the source
@@ -22,6 +23,9 @@
 //! - `_by_discard(f)` — the one route no type declares. a callable reaching a
 //!   site that asked for one returning `None` is wrapped in an adapter that
 //!   calls it and throws the result away. See [`discards_return`]
+//! - `Some(x)` — the other route no type declares. a value reaching a site that
+//!   declared a wrapped optional (`T?` over a type variable, `int??`) is its
+//!   present case. See [`wraps_as_present`]
 //!
 //! More than one applicable route is an error rather than a precedence rule:
 //! `__from__` and `__into__` are hand-written bodies that can disagree, and
@@ -39,12 +43,15 @@ use crate::place::builtins_symbol;
 use crate::types::ProgramEnvironment;
 use crate::types::call::CallArguments;
 use crate::types::class::{ClassLiteral, ClassType, KnownClass, StaticClassLiteral};
+use crate::types::constraints::{ConstraintSetBuilder, ConstructionBudget};
 use crate::types::context::InferContext;
 use crate::types::diagnostic::{AMBIGUOUS_CONVERSION, INVALID_CONVERSION};
 use crate::types::extensions::{self, ExtensionMemberKind, ExtensionMemberResolution};
 use crate::types::function::FunctionType;
+use crate::types::known_instance::{InternedType, KnownInstanceType};
 use crate::types::repeated_underscore::WrittenNames;
 use crate::types::signatures::Parameters;
+use crate::types::typevar::TypeVarSet;
 use crate::types::{MemberLookupPolicy, Type, TypeContext};
 use ty_module_resolver::ImportingFile;
 
@@ -94,6 +101,9 @@ pub(crate) enum Route<'db> {
     /// callable that returns `None`. it is wrapped in an adapter that calls it
     /// and throws the result away
     DiscardReturn,
+    /// the site declared a wrapped optional and the value is its present case.
+    /// it is wrapped in `Some(…)`
+    Present,
 }
 
 impl<'db> Route<'db> {
@@ -106,7 +116,8 @@ impl<'db> Route<'db> {
             Route::From(_, DunderSource::Declared)
             | Route::Of(_, DunderSource::Declared)
             | Route::Into(_)
-            | Route::DiscardReturn => None,
+            | Route::DiscardReturn
+            | Route::Present => None,
         }
     }
 
@@ -130,6 +141,7 @@ impl<'db> Route<'db> {
             Route::Of(class, source) => dunder(class, source, OF),
             Route::Into(source) => format!("{}.{INTO}", source.display(db, env)),
             Route::DiscardReturn => "discarding the return value".to_owned(),
+            Route::Present => "wrapping the value in `Some`".to_owned(),
         }
     }
 }
@@ -185,6 +197,9 @@ pub(crate) fn repair_conversion<'db>(
     dunder_routes(db, env, file, source, target, value, &mut routes);
     if discards_return(db, env, source, target) {
         routes.push(Route::DiscardReturn);
+    }
+    if wraps_as_present(db, env, source, target) {
+        routes.push(Route::Present);
     }
 
     let mut routes = routes.into_iter();
@@ -344,6 +359,132 @@ pub(crate) fn target_discards_return<'db>(
                 .iter()
                 .all(|callable| callable.returns_only_none(db))
         })
+}
+
+/// would `source` fit `target` as the present case of a wrapped optional?
+///
+/// This is swift's promotion of a `T` to an `Optional<T>`, and it is a conversion
+/// rather than a subtype rule because the present case is a different object at
+/// runtime: `T?` over a type variable keeps the absent state apart from a present
+/// `None` by wrapping every present value, so a bare value stored there would be
+/// read as a wrapper it is not. The wrapped value's type is what `Some(source)`
+/// gives, so that is what is checked against the target, and covariance in the
+/// wrapped type comes from the relation rather than from here.
+///
+/// A value whose type admits `None` is not promoted. Its `None` could be the
+/// target's absent case or a present `None`, and nothing in its type says which:
+/// `d.get(k)` assigned to an `E?` means absent, an `int?` passed where an `int??`
+/// is declared means present. Either guess would be wrong for some program, so
+/// the site keeps its error and `Some(…)` or `None` written out says which
+fn wraps_as_present<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    source: Type<'db>,
+    target: Type<'db>,
+) -> bool {
+    present_case(db, env, target, source)
+        .is_some_and(|present| present.is_assignable_to(db, env, target))
+}
+
+/// the type `source` has as the present case of the wrapped optional `target` declares,
+/// `Some(source)`, when it can be promoted to one at all. `None` for a target that declares no
+/// wrapped optional, and for a source whose type admits `None` (see [`wraps_as_present`]).
+///
+/// Whether the present case fits is the caller's question: a call asks it of a parameter whose
+/// type variables are still being solved, which is why this does not answer it
+fn present_case<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    target: Type<'db>,
+    source: Type<'db>,
+) -> Option<Type<'db>> {
+    if !target_wraps_present(db, target) || Type::none(db, env).is_assignable_to(db, env, source) {
+        return None;
+    }
+    Some(Type::KnownInstance(KnownInstanceType::WrappedOptional(
+        InternedType::new(db, source.erase_restriction(db)),
+    )))
+}
+
+/// the type a call solves the type variables of a parameter declared `target` from, for an
+/// argument of type `source`: `Some(source)` when the argument fits the parameter only as its
+/// present case, and `source` otherwise.
+///
+/// A bare value is never assignable to a wrapped optional, so solving `def take[T](t: T?)` from
+/// `take(1)` as written finds nothing for `T`, and the argument then fails against a parameter
+/// that is wrapped optional of nothing. The argument is passed as `Some(1)`, which solves `T` as
+/// `1` does. It is only substituted when no specialization of `inferable` makes the argument fit
+/// as written, so a call that type-checks without the conversion solves exactly as it did.
+///
+/// `file` is the file of the call, `None` for a call ty makes itself, where no conversion is
+/// ever written
+pub(crate) fn solving_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: Option<File>,
+    target: Type<'db>,
+    source: Type<'db>,
+    inferable: TypeVarSet<'db>,
+) -> Type<'db> {
+    if !file.is_some_and(|file| file.source_type(db).is_basedpython()) {
+        return source;
+    }
+    let Some(present) = present_case(db, env, target, source) else {
+        return source;
+    };
+    let constraints = ConstraintSetBuilder::new();
+    let as_written = source.when_constraint_set_assignable_to(
+        db,
+        env,
+        target,
+        constraints.unlimited(),
+        inferable,
+    );
+    // a specialization counts only if it respects the type variables' bounds and constraints:
+    // `def f[T: str](b: T | (int??))` takes `f(1)` as `Some(1)`, since no `T` that `str` bounds
+    // takes the `1` itself. a search that runs out of budget cannot rule one out
+    let fits_as_written = !as_written.is_never_satisfied(db, env, inferable)
+        && !matches!(
+            as_written.try_solution_count_up_to(
+                db,
+                env,
+                inferable,
+                1,
+                &ConstructionBudget::Unlimited
+            ),
+            Ok(Some(0))
+        );
+    if fits_as_written { source } else { present }
+}
+
+/// the one type a value assigned to `object_ty.attribute` is checked against, where there is
+/// one: the declared type, or what a property's setter or a descriptor's `__set__` takes. it is
+/// the type a conversion at the assignment produces, which the checker and the transpiler both
+/// read from here, so `o.p = 1` for a setter taking an `int` is not converted to a getter's
+/// `int??`
+pub(crate) fn attribute_write_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    object_ty: Type<'db>,
+    attribute: &str,
+) -> Option<Type<'db>> {
+    super::attribute_write::attribute_write_requirement(db, env, object_ty, attribute, None)
+        .write_type(db, env)
+}
+
+/// does `target` declare a wrapped optional, alone or as an arm of a union, through a type
+/// alias included?
+pub(crate) fn target_wraps_present<'db>(db: &'db dyn Db, target: Type<'db>) -> bool {
+    let is_wrapped = |ty: &Type<'db>| {
+        matches!(
+            ty.resolve_type_alias(db),
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(_))
+        )
+    };
+    match target.resolve_type_alias(db) {
+        Type::Union(union) => union.elements(db).iter().any(is_wrapped),
+        target => is_wrapped(&target),
+    }
 }
 
 /// does calling `dunder` on `receiver` with `arguments` produce something the
@@ -886,8 +1027,9 @@ fn declared_element_type<'db>(
     (!element.is_unknown() && !element.is_never()).then_some(element)
 }
 
-/// the annotated parameter type each of `call`'s source-order arguments was
-/// matched to, binding the call outside inference.
+/// the parameter type each of `call`'s source-order arguments was matched to,
+/// specialized by the type arguments the call inferred, binding the call outside
+/// inference.
 ///
 /// `None` when the callee is a union or overloaded — where no single parameter
 /// type per argument is well-defined. The checker declines to repair in exactly
@@ -897,7 +1039,6 @@ pub(crate) fn call_parameter_types<'db>(
     callable_ty: Type<'db>,
     call: &ast::ExprCall,
 ) -> Option<Vec<Option<Type<'db>>>> {
-    use crate::types::constraints::ConstraintSetBuilder;
     let env = &model.program_environment();
 
     let db = model.db();
@@ -923,7 +1064,7 @@ pub(crate) fn call_parameter_types<'db>(
         Ok(bindings) => bindings,
         Err(error) => error.into_bindings(),
     };
-    bindings.plain_callee_parameter_types(arguments.len())
+    bindings.plain_callee_specialized_parameter_types(db, arguments.len())
 }
 
 /// accept a conversion site's repair: record the extensions it relies on, and report
@@ -1115,6 +1256,10 @@ impl ConversionImport {
 /// transpiler's other injected helpers, and is built from this
 pub const DISCARD_ADAPTER: &str = "_by_discard";
 
+/// the name of the wrapper [`ConversionRuntime::Optional`] defines, which `Some`
+/// lowers to and the emitted `prefix` spells
+pub const OPTIONAL_WRAPPER: &str = "Optional";
+
 /// a definition a conversion's emitted call needs that no module supplies.
 ///
 /// The python text lives in the transpiler beside the other injected helpers;
@@ -1124,6 +1269,8 @@ pub const DISCARD_ADAPTER: &str = "_by_discard";
 pub enum ConversionRuntime {
     /// the adapter that calls a callable and throws its result away
     DiscardReturn,
+    /// the wrapper a wrapped optional's present case is
+    Optional,
 }
 
 /// how the transpiler materializes one conversion
@@ -1215,6 +1362,16 @@ pub(crate) fn conversion_info<'db>(
             referenced_name: None,
             imports: Vec::new(),
             runtime: Some(ConversionRuntime::DiscardReturn),
+        },
+        // `Some(x)` is spelled by its lowering, the injected wrapper class, which
+        // like the adapter is defined above every statement in the file
+        Route::Present => ConversionInfo::Call {
+            prefix: format!("{OPTIONAL_WRAPPER}("),
+            suffix: ")".to_owned(),
+            replaces_value: false,
+            referenced_name: None,
+            imports: Vec::new(),
+            runtime: Some(ConversionRuntime::Optional),
         },
     }
 }

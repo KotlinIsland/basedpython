@@ -426,7 +426,8 @@ def _try_cast_pred(_v, _pred):
 # --- optional values -------------------------------------------------------
 # `T?` is a type, not a wrapper, so this class exists for the few places the
 # emitted code needs one at run time: `Some(x)`, a force-unwrap, a spelled-out
-# cast target
+# cast target. two present values are equal when what they wrap is, so
+# `xs.remove(1)` on a `list[int??]` finds the `Some(1)` that `xs.append(1)` stored
 
 
 class Optional:
@@ -435,6 +436,14 @@ class Optional:
 
     def __class_getitem__(cls, item):
         return cls
+
+    def __eq__(self, other):
+        if isinstance(other, Optional):
+            return self.value == other.value
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((Optional, self.value))
 
     def __repr__(self):
         return f"Some({self.value!r})"

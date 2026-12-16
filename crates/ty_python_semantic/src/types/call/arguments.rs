@@ -803,6 +803,12 @@ impl<'a, 'db> CallArguments<'a, 'db> {
         self.call_file
     }
 
+    /// basedpython: these arguments, as read from a call written in `file`
+    pub(crate) fn read_from(mut self, file: File) -> Self {
+        self.call_file = Some(file);
+        self
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

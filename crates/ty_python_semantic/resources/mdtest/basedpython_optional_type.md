@@ -155,8 +155,8 @@ reveal_type(h())  # revealed: int???
 
 specializing a plain `T | None` with an optional `T` would flatten the layer, so `T?` denotes
 `WrappedOptional(T | None)`: calling with `T = int | None` yields `int??` — the outer absence and
-the present-inner-`None` stay distinguishable. the function constructs its result with `Some(…)` /
-`None` (the wrapped runtime convention), and a bare `return t` is rejected:
+the present-inner-`None` stay distinguishable. the function's result is `Some(…)` / `None` (the
+wrapped runtime convention):
 
 ```by
 def f[T](t: T) -> T?:
@@ -168,11 +168,25 @@ def g(x: int?) -> None:
 x: int?? = f(1)
 ```
 
-returning the unwrapped value is an error — the wrapper is what preserves the layer:
+a bare `return t` is the present case, and is wrapped in `Some(…)` where it is returned (see
+[conversions](basedpython_conversions.md)):
 
 ```by
-def bad[T](t: T) -> T?:
-    return t  # error: [invalid-explicit-return]
+def promoted[T](t: T) -> T?:
+    return t
+```
+
+## a `T?` parameter is solved from what its argument wraps
+
+a wrapped optional is covariant in what it wraps, so a `Some(1)` passed for a `T?` parameter solves
+`T` from `1`:
+
+```by
+def take[T](t: T?) -> T?:
+    return t
+
+a: int?? = take(Some(1))
+b: str?? = take(Some(1))  # error: [invalid-assignment]
 ```
 
 ## a wrapped optional read as a value is the wrapper class
@@ -221,11 +235,35 @@ def f() -> None:
 ## wrapped optionals are covariant in their inner type
 
 a narrower wrapped optional is assignable to a wider one (`Literal[1]` wrapped, to `int??` — see `x`
-above), and a bare value is *not* assignable to a wrapped type (it carries no wrapper):
+above), and a bare `int?` is *not* assignable to a wrapped type: its `None` could be either layer's
 
 ```by
-# error: [invalid-assignment]
-y: int?? = 5
+def f(v: int?) -> None:
+    # error: [invalid-assignment]
+    y: int?? = v
+```
+
+## a `T?` varies with `T`
+
+A class's type parameter varies through a wrapped optional as it would through the type it wraps: a
+mutable `T?` field makes `T` invariant, and a `T?` only read back leaves it covariant.
+
+```by
+class Box[T]:
+    value: T? = None
+
+def narrow(b: Box[object]) -> Box[int]:
+    return b  # error: [invalid-explicit-return]
+
+def widen(b: Box[int]) -> Box[object]:
+    return b  # error: [invalid-explicit-return]
+
+class Out[T]:
+    def get(self) -> T?:
+        return None
+
+def up(o: Out[int]) -> Out[object]:
+    return o
 ```
 
 ## `?.` on a wrapped optional reaches the present value

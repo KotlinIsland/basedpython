@@ -2,7 +2,7 @@
 //!
 //! A conversion site is a position where the checker accepted a value that is
 //! not assignable to the type declared there, because some conversion repairs
-//! it. There are five, and ty resolves which one applies — this pass only emits
+//! it. There are six, and ty resolves which one applies — this pass only emits
 //! the call it was handed:
 //!
 //! ```text
@@ -10,6 +10,7 @@
 //! v: Vec3 = [1.0, 2.0]    →  v: Vec3 = Vec3.__of__([1.0, 2.0])
 //! report(celsius)         →  report((celsius).__into__())
 //! on_click(handler)       →  on_click(_by_discard(handler))
+//! self.value = value      →  self.value = Optional(value)
 //! ```
 //!
 //! Which one it is never matters here: a conversion arrives as the text to put
@@ -151,6 +152,9 @@ impl TypeAwarePass for ConversionPass<'_> {
                 match runtime {
                     Some(ConversionRuntime::DiscardReturn) => {
                         ctx.runtime.insert(crate::runtime::DISCARD);
+                    }
+                    Some(ConversionRuntime::Optional) => {
+                        ctx.runtime.insert(crate::runtime::OPTIONAL);
                     }
                     None => {}
                 }
@@ -860,6 +864,44 @@ report(Fahrenheit.__from__(Celsius()))
             format!("{err:?}").contains("only reachable through the class itself"),
             "got:\n{err:?}"
         );
+    }
+
+    #[test]
+    fn a_value_is_wrapped_where_a_wrapped_optional_is_declared() {
+        let out = check(indoc! {"
+            def present[T](t: T) -> T?:
+                return t
+
+            def take[T](t: T?) -> T?:
+                return t
+
+            def forward[U](u: U) -> U?:
+                return take(t=u)
+
+            y: int?? = 5
+        "});
+        assert!(out.contains("    return Optional(t)"), "got:\n{out}");
+        assert!(
+            out.contains("    return take(t=Optional(u))"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("y: Optional[int | None] = Optional(5)"),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_or_absent_value_is_not_wrapped_again() {
+        let out = check(indoc! {"
+            def take[T](t: T?) -> T?:
+                return t
+
+            a = take(Some(1))
+            b = take(None)
+        "});
+        assert!(out.contains("a = take(Optional(1))"), "got:\n{out}");
+        assert!(out.contains("b = take(None)"), "got:\n{out}");
     }
 
     #[test]

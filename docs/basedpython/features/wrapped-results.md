@@ -26,8 +26,9 @@ def f() -> int?:
 > (`if x is None: return x` for an optional). the present-case constructor `Some(x)`
 > lowers to the runtime `Optional(x)` wrapper; `Some` is magically resolved in
 > the builtin scope (no import, no stub). the runtime `Optional` machine — the
-> value wrapper and the subscriptable type — is injected as a polyfill class. the
-> `Result` runtime shape, auto-wrap at return sites, a precise `Some` signature,
+> value wrapper and the subscriptable type — is injected as a polyfill class. a
+> value reaching a wrapped optional is wrapped in `Some(…)` at every conversion
+> site. the `Result` runtime shape, auto-wrap for results, a precise `Some` signature,
 > and the type error for `^` in a non-optional-returning function are still being
 > settled. `??` and `?.` against plain `T | None` work today — see
 > [none-coalesce](none-coalesce.md) and [optional-chaining](optional-chaining.md)
@@ -86,12 +87,12 @@ a plain union `T | None` would flatten when `T` binds to an optional — calling
 `f[T](t: T) -> T?` with an `int?` argument must yield `int??`, keeping the
 outer absence distinct from a present-inner-`None`. so `?` applied to a bare
 type variable denotes the *wrapped* optional (`Optional[T | None]` at runtime),
-and the function constructs its result with `Some(…)` / `None` regardless of
-what `T` binds to:
+and the function's result is `Some(…)` / `None` regardless of what `T` binds
+to:
 
 ```by
 def f[T](t: T) -> T?:
-    return Some(t)   # the present case is wrapped
+    return t         # the present case, wrapped as `Some(t)`
     return None      # the absent case
 
 def g(x: int?):
@@ -100,8 +101,11 @@ def g(x: int?):
     print(f(x) ?? -1)   # 1 / None — `??` unwraps the wrapper
 ```
 
-a bare `return t` is a type error: the unwrapped value carries no layer.
-consumers unwrap as with any wrapped optional — `!`, `^`, `??`, and `?.` all
+a value of type `T` reaching a `T?` is its present case, and is wrapped in
+`Some(…)` wherever it meets one — a `return`, an assignment, an argument (see
+[conversions](conversions.md#the-present-case-of-a-wrapped-optional)). a value
+whose type admits `None` is not, since its `None` could be either case: write
+`Some(…)` or `None` for it. consumers unwrap as with any wrapped optional — `!`, `^`, `??`, and `?.` all
 read the wrapper's present value. compound operands are unaffected (`list[T]?`
 stays the plain union — substitution cannot introduce a top-level `None` there)
 
@@ -119,10 +123,11 @@ class Record:
 
 ## auto-wrap
 
-> **not yet implemented** (see the status banner). a bare `return` is currently
-> emitted unchanged; it only type-checks for `T?` because `T?` *is* `T | None`.
-> the `T ? E` result form and `Some`/`Ok`/`Err` auto-wrapping are still being
-> settled.
+> **partly implemented** (see the status banner). a bare `return` of a plain `T?`
+> is emitted unchanged, because `T?` *is* `T | None`. a wrapped optional's present
+> case is wrapped in `Some(…)` at every
+> [conversion site](conversions.md#conversion-sites), a `return` among them. the
+> `T ? E` result form and `Ok`/`Err` auto-wrapping are still being settled.
 
 `return` inside a function whose return annotation is `T?` or `T ? E`
 auto-wraps the bare value into the corresponding constructor:

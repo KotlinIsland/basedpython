@@ -61,7 +61,7 @@ pub use ty_site_packages::{
 pub use types::conformance::declares_conformances;
 pub use types::conformance::{ConformanceRegistration, WitnessDispatch, WitnessKind};
 pub use types::conversions::{
-    ConversionImport, ConversionInfo, ConversionRuntime, DISCARD_ADAPTER,
+    ConversionImport, ConversionInfo, ConversionRuntime, DISCARD_ADAPTER, OPTIONAL_WRAPPER,
 };
 pub use types::deferred_imports::DeferrableImport;
 pub use types::extensions::{

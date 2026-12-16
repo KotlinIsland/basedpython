@@ -1443,6 +1443,12 @@ mod tests {
         assert_eq!(DISCARD.name(), ty_python_semantic::DISCARD_ADAPTER);
     }
 
+    /// the optional wrapper is spelled by the checker as well as emitted here
+    #[test]
+    fn the_optional_wrapper_is_the_one_ty_resolves() {
+        assert_eq!(OPTIONAL.name(), ty_python_semantic::OPTIONAL_WRAPPER);
+    }
+
     /// the reads a pasted definition renames are the names python itself looks up in the
     /// module's globals: its compiler's symbol table answers the same question, so the two
     /// are held to agree over the whole runtime. with no python to ask, there is nothing

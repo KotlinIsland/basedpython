@@ -5521,6 +5521,22 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 );
             }
 
+            // basedpython: a wrapped optional is covariant in the type it wraps, as the relation
+            // has it, so its type variables are solved from what the actual wraps. a value given
+            // for a `T?` parameter, `Some(1)` or a value promoted to one, solves `T` from `1`
+            (
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(formal_wrapped)),
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(actual_wrapped)),
+            ) => {
+                let variance = TypeVarVariance::Covariant.compose(polarity);
+                return self.infer_map_impl(
+                    formal_wrapped.inner(db),
+                    actual_wrapped.inner(db),
+                    variance,
+                    visitor,
+                );
+            }
+
             (
                 Type::TypeForm(formal_typeform),
                 actual @ (Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)),

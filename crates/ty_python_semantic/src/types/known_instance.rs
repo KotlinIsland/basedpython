@@ -411,6 +411,12 @@ impl<'db> VarianceInferable<'db> for KnownInstanceType<'db> {
             KnownInstanceType::MethodWrapper(wrapper) => {
                 wrapper.wrapped(context.db).build_variance_term(context)
             }
+            // basedpython: a wrapped optional is covariant in what it wraps, as assignability
+            // has it, so a `T?` varies with `T`: a `value: T?` field makes `T` invariant, as a
+            // `value: T` field does
+            KnownInstanceType::WrappedOptional(inner) => {
+                inner.inner(context.db).build_variance_term(context)
+            }
             _ => VarianceTerm::BIVARIANT,
         }
     }

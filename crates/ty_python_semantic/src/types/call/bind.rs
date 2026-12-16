@@ -2121,6 +2121,32 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
+    /// Like [`Self::plain_callee_parameter_types`], with each parameter type specialized by the
+    /// type arguments the call inferred. That is the type an argument is checked against, and
+    /// so the type a conversion at the argument has to produce: `take(1)` for
+    /// `def take[T](t: T?)` converts `1` to `1??`, not to `T??`
+    pub(crate) fn plain_callee_specialized_parameter_types(
+        &self,
+        db: &'db dyn Db,
+        argument_count: usize,
+    ) -> Option<Vec<Option<Type<'db>>>> {
+        let binding = self.single_element()?;
+        let overload = binding.overloads.iter().exactly_one().ok()?;
+        let parameter_types = overload_parameter_types(binding, overload, argument_count);
+        let Some(specialization) = overload
+            .inference
+            .map(|inference| inference.merged_specialization(db))
+        else {
+            return Some(parameter_types);
+        };
+        Some(
+            parameter_types
+                .into_iter()
+                .map(|ty| ty.map(|ty| ty.apply_specialization(db, specialization)))
+                .collect(),
+        )
+    }
+
     /// basedpython: where the value this call returns comes from, when the callee hands back
     /// something it was given rather than something it made
     ///
@@ -7252,6 +7278,12 @@ struct ArgumentRelation<'db> {
     matched_parameter: MatchedParameter<'db>,
     declared_type: Type<'db>,
     argument_type: Type<'db>,
+    /// basedpython: the type the declared type's type variables are solved from. it is the
+    /// argument's own type, except for an argument that fits the parameter only as the present
+    /// case of a wrapped optional, which is passed as `Some(argument)`: `take(1)` for
+    /// `def take[T](t: T?)` solves `T` from `1`. the argument is still checked as it is, so the
+    /// conversion is accepted where conversions are
+    solving_type: Type<'db>,
     has_starred_annotation: bool,
 }
 
@@ -7271,6 +7303,7 @@ impl<'db> ArgumentRelation<'db> {
                 .expected_type
                 .unwrap_or_else(|| parameter.annotated_type()),
             argument_type,
+            solving_type: argument_type,
             has_starred_annotation: parameter.has_starred_annotation(),
         }
     }
@@ -8048,6 +8081,10 @@ impl<'a, 'db> CallInference<'a, 'db> {
     fn argument_relations(&self) -> impl Iterator<Item = ArgumentRelation<'db>> + 'a {
         let parameters: &'a Parameters<'db> = self.signature.parameters();
         let argument_matches: &'a [MatchedArgument<'db>] = self.argument_matches;
+        let db = self.db;
+        let env = self.env;
+        let call_file = self.arguments.call_file();
+        let inferable = self.inferable_typevars;
 
         enumerate_argument_types(self.arguments).flat_map(
             move |(argument_index, adjusted_argument_index, _, argument_types)| {
@@ -8070,13 +8107,25 @@ impl<'a, 'db> CallInference<'a, 'db> {
                             matched_parameter.argument_type,
                         )?;
 
-                        Some(ArgumentRelation::new(
+                        let relation = ArgumentRelation::new(
                             argument_index,
                             adjusted_argument_index,
                             parameter,
                             matched_parameter,
                             argument_type,
-                        ))
+                        );
+                        let solving_type = crate::types::conversions::solving_type(
+                            db,
+                            env,
+                            call_file,
+                            relation.declared_type,
+                            relation.argument_type,
+                            inferable,
+                        );
+                        Some(ArgumentRelation {
+                            solving_type,
+                            ..relation
+                        })
                     })
             },
         )
@@ -8589,7 +8638,7 @@ impl<'db> CallInference<'_, 'db> {
             // inference may omit.
             for (relation, contributes_to_inference) in &relations {
                 let actual = relation
-                    .argument_type
+                    .solving_type
                     .apply_specialization(db, specialization);
                 let formal = relation
                     .declared_type
@@ -8696,7 +8745,7 @@ impl<'db> CallInference<'_, 'db> {
         let db = self.db;
         self.argument_relations().all(|relation| {
             let actual = relation
-                .argument_type
+                .solving_type
                 .apply_specialization(db, specialization);
             let formal = relation
                 .declared_type
@@ -8856,7 +8905,7 @@ impl<'db> CallInference<'_, 'db> {
                                 Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)
                             ))
                 })
-                .map(|r| (r.declared_type, r.argument_type))
+                .map(|r| (r.declared_type, r.solving_type))
                 .chain(
                     self.initialising_defaults
                         .iter()
@@ -9454,7 +9503,7 @@ impl<'db> CallInference<'_, 'db> {
 
         builder.build_diagnostic_inference_with(
             self.argument_relations()
-                .map(|relation| (relation.declared_type, relation.argument_type))
+                .map(|relation| (relation.declared_type, relation.solving_type))
                 .chain(
                     self.initialising_defaults
                         .iter()
@@ -9782,7 +9831,7 @@ impl<'db> CallInference<'_, 'db> {
                 continue;
             }
 
-            if let Err(error) = builder.infer(relation.declared_type, relation.argument_type) {
+            if let Err(error) = builder.infer(relation.declared_type, relation.solving_type) {
                 constraint_set_errors[relation.argument_index] = true;
                 specialization_errors.push(BindingError::SpecializationError {
                     error,
@@ -9860,6 +9909,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             declared_type,
             mut argument_type,
             has_starred_annotation,
+            solving_type: _,
         } = relation;
         let db = self.db;
         let parameter_index = matched_parameter.index;
@@ -13853,10 +13903,12 @@ impl<'db> BindingError<'db> {
                 //
                 // accept only what the transpiler can actually wrap: a plain callee
                 // (it reads the parameter type from the single matching overload, and
-                // declines for an overloaded or union callee) and an argument whose
+                // declines for an overloaded callee and for each arm of a union or
+                // element of an intersection, whose `compound_diag` names it) and an argument whose
                 // whole expression is addressable at the call site. accepting more
                 // here would emit python that type-checks and never converts
                 if matching_overload.is_none()
+                    && compound_diag.is_none()
                     && Self::argument_is_wrappable(node, *argument_index)
                     && let Some(repair) = crate::types::conversions::repair_conversion(
                         context.db(),

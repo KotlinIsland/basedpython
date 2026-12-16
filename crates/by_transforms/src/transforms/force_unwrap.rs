@@ -141,6 +141,14 @@ mod tests {
                     def __class_getitem__(cls, item):
                         return cls
 
+                    def __eq__(self, other):
+                        if isinstance(other, Optional):
+                            return self.value == other.value
+                        return NotImplemented
+
+                    def __hash__(self):
+                        return hash((Optional, self.value))
+
                     def __repr__(self):
                         return f\"Some({self.value!r})\"
 
@@ -169,6 +177,14 @@ mod tests {
 
                     def __class_getitem__(cls, item):
                         return cls
+
+                    def __eq__(self, other):
+                        if isinstance(other, Optional):
+                            return self.value == other.value
+                        return NotImplemented
+
+                    def __hash__(self):
+                        return hash((Optional, self.value))
 
                     def __repr__(self):
                         return f\"Some({self.value!r})\"
@@ -199,6 +215,14 @@ mod tests {
                     def __class_getitem__(cls, item):
                         return cls
 
+                    def __eq__(self, other):
+                        if isinstance(other, Optional):
+                            return self.value == other.value
+                        return NotImplemented
+
+                    def __hash__(self):
+                        return hash((Optional, self.value))
+
                     def __repr__(self):
                         return f\"Some({self.value!r})\"
 
@@ -227,6 +251,14 @@ mod tests {
 
                     def __class_getitem__(cls, item):
                         return cls
+
+                    def __eq__(self, other):
+                        if isinstance(other, Optional):
+                            return self.value == other.value
+                        return NotImplemented
+
+                    def __hash__(self):
+                        return hash((Optional, self.value))
 
                     def __repr__(self):
                         return f\"Some({self.value!r})\"

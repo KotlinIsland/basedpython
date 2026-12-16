@@ -2294,7 +2294,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let env = self.program_environment();
         let owner = place_id
             .as_symbol()
-            .and_then(|symbol| self.forwarded_assignment_owner(file_scope_id, symbol));
+            .and_then(|symbol| self.index.forwarded_assignment_owner(file_scope_id, symbol));
         let is_local = owner.is_none();
         let is_import = binding.kind(db).is_import();
         let resolve = |sources| {
@@ -2444,83 +2444,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         }
         TypeContext::default()
-    }
-
-    /// Returns the owner of an assignment redirected by `global` or `nonlocal`.
-    ///
-    /// `global` assignments target the module symbol, while `nonlocal` assignments target the
-    /// closest owning function-like scope. Local assignments and forwarding declarations whose
-    /// owner cannot be resolved return `None`.
-    ///
-    /// ```python
-    /// x = 0
-    ///
-    /// def outer():
-    ///     y = 0
-    ///
-    ///     def inner():
-    ///         global x
-    ///         nonlocal y
-    ///         x = 1  # owned by the module scope
-    ///         y = 1  # owned by `outer`
-    /// ```
-    fn forwarded_assignment_owner(
-        &self,
-        scope: FileScopeId,
-        symbol: ScopedSymbolId,
-    ) -> Option<(FileScopeId, ScopedSymbolId)> {
-        let scoped_symbol = self.index.place_table(scope).symbol(symbol);
-
-        if scope.is_global() || scoped_symbol.is_local() {
-            return None;
-        }
-
-        if scoped_symbol.is_global() {
-            let global_scope = FileScopeId::global();
-            // If this variable appears in a `global` declaration but has no explicit binding in
-            // the global scope, return `None` so the caller can fall back to the local scope.
-            return self
-                .index
-                .place_table(global_scope)
-                .symbol_id(scoped_symbol.name())
-                .map(|symbol| (global_scope, symbol));
-        }
-
-        debug_assert!(scoped_symbol.is_nonlocal());
-
-        // Walk up parent scopes looking for the enclosing scope that defines this name.
-        // `ancestor_scopes` includes the current scope, so skip that one.
-        for (enclosing_scope, enclosing) in self.index.ancestor_scopes(scope).skip(1) {
-            // Ignore class scopes and the global scope.
-            if !enclosing.kind().is_function_like() {
-                continue;
-            }
-            let place_table = self.index.place_table(enclosing_scope);
-            let Some(enclosing_symbol) = place_table.symbol_id(scoped_symbol.name()) else {
-                // This ancestor scope doesn't have a binding. Keep going.
-                continue;
-            };
-            let symbol = place_table.symbol(enclosing_symbol);
-            if symbol.is_global() {
-                // The variable is `global` in this ancestor scope. This breaks the `nonlocal`
-                // chain, and it's a syntax error in `infer_nonlocal_statement`. Ignore that here
-                // and bail out of this loop.
-                break;
-            }
-            if !symbol.is_local() {
-                // The variable is either explicitly `nonlocal` or just a free read in this
-                // ancestor scope. Keep going.
-                continue;
-            }
-
-            // We found the closest definition. Note that (as in `infer_place_load`) this does not
-            // need to be a binding. It could be just a declaration, e.g. `x: int`.
-            return Some((enclosing_scope, enclosing_symbol));
-        }
-
-        // If no ancestor owns the name, return `None` so the caller can fall back to the local
-        // scope. This will also be reported as a syntax error in `infer_nonlocal_statement`.
-        None
     }
 
     /// Returns `true` if `symbol_id` should be looked up in the global scope, skipping intervening

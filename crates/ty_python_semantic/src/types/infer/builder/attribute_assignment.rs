@@ -658,16 +658,17 @@ impl<'db> AssignmentAttributeWriteEvaluator<'_, 'db, '_, '_> {
         // `value_conversions`, so neither can accept what the other cannot
         let file = self.builder.file();
         let model = crate::SemanticModel::new(db, self.builder.program_file());
-        // the transpiler recovers the target type by looking the attribute up on the
-        // object. accept a conversion only when that agrees with the type actually
-        // being enforced here — for a descriptor or property the two can differ, and
-        // a wrap built from the wrong one would be worse than the plain error
-        let conversions = if self
-            .object_ty
-            .member(db, env, self.attribute)
-            .place
-            .ignore_possibly_undefined()
-            == Some(target_ty)
+        // the transpiler recovers the target type from the object's type alone, as the
+        // type a write to the attribute is checked against. accept a conversion only when
+        // that agrees with the type being enforced here — one arm of a union receiver can
+        // enforce another, and a wrap built from the wrong one would be worse than the
+        // plain error
+        let conversions = if crate::types::conversions::attribute_write_type(
+            db,
+            env,
+            self.object_ty,
+            self.attribute,
+        ) == Some(target_ty)
         {
             crate::types::conversions::value_conversions(
                 db,

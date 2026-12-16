@@ -33,9 +33,11 @@ after rust's `From` and `Into`. `__of__` is the third case rust has no name for:
 constructing a type from a written-out value, so that `1`, `None` and
 `[1, 2, foo()]` can stand for something that is not an `int`, `None` or a `list`.
 
-a fourth route needs no dunder at all: a callable reaching a site that asked for
+two more routes need no dunder at all: a callable reaching a site that asked for
 one returning `None` is wrapped in an adapter that
-[throws the result away](#discarding-a-return-value).
+[throws the result away](#discarding-a-return-value), and a value reaching a site
+that asked for a wrapped optional is
+[its present case](#the-present-case-of-a-wrapped-optional).
 
 they are ordinary methods. nothing is registered and nothing is monkeypatched —
 `Fahrenheit.__from__(c)` is a plain classmethod call, and the whole feature is
@@ -257,6 +259,62 @@ callbacks: list[() -> None] = handlers   # error
 there is nowhere inside the list to write an adapter, and an element read back
 out would be a callable nobody wrapped. so the rule lives where the other
 conversions live — at sites the transpiler can write the adapter into.
+
+## the present case of a wrapped optional
+
+a value reaches a site that declared a
+[wrapped optional](wrapped-results.md#over-a-type-variable-is-the-wrapped-form):
+
+```by
+class Box[Element]:
+    value: Element? = None
+
+    def set(self, value: Element):
+        self.value = value
+
+    def get(self) -> Element?:
+        return self.value
+```
+
+→
+
+```python
+        self.value = Optional(value)
+```
+
+a wrapped optional keeps its absent case apart from a present `None` by wrapping
+every present value in `Some(…)`, so a value stored there is wrapped where it is
+stored, as swift promotes a `T` to an `Optional<T>`. a `Box[int?]` then tells
+`set(None)` apart from never being set:
+
+```by
+b = Box[int?]()
+print(b.get())                # None
+b.set(None)
+print(b.get())                # Some(None)
+```
+
+a nested optional is a wrapped optional too, so `x: int?? = 5` stores
+`Some(5)`. a generic parameter is solved from the present case: `take(1)` for
+`def take[T](t: T?)` solves `T` from the `1` it wraps, as `take(Some(1))` does.
+
+a value whose type admits `None` is not promoted. its `None` could be the
+target's absent case or a present `None`, and its type does not say which:
+
+```by
+def first[E](d: dict[str, E]) -> E?:
+    return d.get("k")         # error: absent, or a present `None`?
+
+def nested(v: int?) -> int??:
+    return v                  # error
+    return Some(v)            # fine: `v`, `None` included, is present
+```
+
+writing `Some(…)` or `None` says which. a value wrapped as deep as the site, or
+`None` itself, fits the site as it is and is left alone.
+
+two present values are equal when what they wrap is, so `xs.remove(1)` on a
+`list[int??]` removes the `Some(1)` that `xs.append(1)` stored.
 
 ## conversion sites
 
