@@ -3680,6 +3680,16 @@
             }
           ]
         },
+        "untyped-fixture-request": {
+          "title": "detects an unannotated parameter of a pytest test collected only away from where it is written",
+          "description": "## What it does\nChecks for a parameter without an annotation of a pytest test that is not a test where it\nis written, but that pytest collects elsewhere: a method of a class pytest does not\ncollect, run under a test class that inherits it, or a function of a module pytest does\nnot collect, run in a test module that imports it.\n\nA test's body is typed with what the place it is written in gives it. There the function is\nnot a test, so its parameters are given no fixture's type, and the body takes whatever\npytest passes it. `inconsistent-fixture-type` checks what pytest passes a parameter\nagainst the type its body was typed with, which for such a parameter admits anything.\n\n## Why is this bad?\nThe body is not checked against what pytest passes the parameter, so a misuse of the value\ngoes unnoticed.\n\n## Example\n\n```py\n# shared.py\nclass SharedTests:\n    def test_roundtrip(self, backend):  # warning: `backend` is not typed\n        backend.missing()\n\n# test_memory.py\nimport pytest\n\nfrom shared import SharedTests\n\nclass TestMemory(SharedTests):\n    @pytest.fixture\n    def backend(self) -> str:\n        return \"memory\"\n```\n\nAnnotate the parameter with the type pytest passes it, which is then checked wherever\npytest runs the test.",
+          "default": "ignore",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "unusable-resource-key": {
           "title": "detects a key in a static resource that python cannot name",
           "description": "## What it does\n\nChecks for keys in an imported static resource that python cannot name.\n\n## Why is this bad?\n\nA static resource is read through attributes, so a key that is not a valid python identifier —\n`build-backend`, `class`, `2` — has no attribute to be read through, and is left out of the value\nthe import binds. The document still holds it; nothing in the program can reach it.\n\nNames with two leading underscores are left out for the same reason: python mangles `__x` inside a\nclass body, so the attribute the reader would write is not the one that would exist.\n\n## Examples\n\n`data/project.json`:\n\n```json\n{ \"build-backend\": \"hatchling.build\", \"root\": \".\" }\n```\n\n`main.by`:\n\n```by\n# error: [unusable-resource-key]\nimport \"data/project.json\" as project\n\nreveal_type(project.root)  # revealed: \".\"\n```",

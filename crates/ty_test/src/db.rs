@@ -695,6 +695,10 @@ fn mdtest_rule_selection(
         // tests that are about something else. `basedpython_unused_import.md` turns it
         // back on for the tests that are about it.
         "unused-import",
+        // `untyped-fixture-request` too: it asks every test pytest collects away from where it is
+        // written to annotate its parameters, which the tests of how such a test is collected
+        // leave unannotated. `pytest.md` turns it back on for the tests that are about it.
+        "untyped-fixture-request",
     ];
 
     let registry = mdtest_lint_registry();

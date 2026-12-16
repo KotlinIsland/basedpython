@@ -4293,6 +4293,110 @@ def pytest_pyfunc_call(pyfuncitem):
 def test_db(db: int) -> None: ...  # ok
 ```
 
+## An unannotated parameter of a test collected away from its home can be reported
+
+A function that is a test only where pytest collects it away from where it is written, under a test
+class inheriting it or in a test module importing it, is typed where it is written, where it is no
+test. An unannotated parameter is given no fixture's type there, so its body takes whatever pytest
+passes it, and nothing it does with the value is checked. The `untyped-fixture-request` rule, which
+is off by default, reports such a parameter and names the type pytest passes it:
+
+```toml
+[environment]
+python = "/.venv"
+
+[rules]
+untyped-fixture-request = "warn"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`shared.py`:
+
+```py
+class SharedTests:
+    # snapshot: untyped-fixture-request
+    def test_roundtrip(self, backend) -> None:
+        reveal_type(backend)  # revealed: backend@test_roundtrip
+
+    def test_annotated(self, backend: str) -> None: ...  # ok
+
+# error: [untyped-fixture-request] "`test_helper` is not known to be a test where it is written, so `backend` is not typed with what pytest passes it"
+def test_helper(backend) -> None: ...
+```
+
+```snapshot
+warning[untyped-fixture-request]: `test_roundtrip` is not known to be a test where it is written, so `backend` is not typed with what pytest passes it
+ --> src/shared.py:3:30
+  |
+3 |     def test_roundtrip(self, backend) -> None:
+  |                              ^^^^^^^
+  |
+ ::: src/test_memory.py:9:7
+  |
+9 | class TestMemory(SharedTests):
+  |       ---------- pytest collects the test under `test_memory.py::TestMemory` through this name
+info: annotate `backend` with `str`, what pytest passes it, to check the body against it
+```
+
+`test_memory.py`:
+
+```py
+import pytest
+
+from shared import *
+
+@pytest.fixture
+def backend() -> bytes:
+    return b"memory"
+
+class TestMemory(SharedTests):
+    @pytest.fixture
+    def backend(self) -> str:
+        return "memory"
+```
+
+A test at its home is typed with the fixtures there, so the rule leaves it alone:
+
+`test_home.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def backend() -> str:
+    return "memory"
+
+def test_home(backend) -> None:
+    reveal_type(backend)  # revealed: str
+```
+
 ## A binding of a dynamic value is passed beside the fixtures behind it
 
 A binding whose value has a dynamic type, as one `json.loads` or `pytest.importorskip` gives, may

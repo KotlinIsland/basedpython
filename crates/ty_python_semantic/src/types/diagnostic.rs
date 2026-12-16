@@ -242,6 +242,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_FIXTURE_TYPE);
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
+    registry.register_lint(&UNTYPED_FIXTURE_REQUEST);
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
@@ -2560,6 +2561,51 @@ declare_lint! {
         summary: "detects a pytest parameter whose value where pytest runs it comes from a source the checker cannot read",
         status: LintStatus::stable("0.0.7"),
         default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a parameter without an annotation of a pytest test that is not a test where it
+    /// is written, but that pytest collects elsewhere: a method of a class pytest does not
+    /// collect, run under a test class that inherits it, or a function of a module pytest does
+    /// not collect, run in a test module that imports it.
+    ///
+    /// A test's body is typed with what the place it is written in gives it. There the function is
+    /// not a test, so its parameters are given no fixture's type, and the body takes whatever
+    /// pytest passes it. `inconsistent-fixture-type` checks what pytest passes a parameter
+    /// against the type its body was typed with, which for such a parameter admits anything.
+    ///
+    /// ## Why is this bad?
+    /// The body is not checked against what pytest passes the parameter, so a misuse of the value
+    /// goes unnoticed.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// # shared.py
+    /// class SharedTests:
+    ///     def test_roundtrip(self, backend):  # warning: `backend` is not typed
+    ///         backend.missing()
+    ///
+    /// # test_memory.py
+    /// import pytest
+    ///
+    /// from shared import SharedTests
+    ///
+    /// class TestMemory(SharedTests):
+    ///     @pytest.fixture
+    ///     def backend(self) -> str:
+    ///         return "memory"
+    /// ```
+    ///
+    /// Annotate the parameter with the type pytest passes it, which is then checked wherever
+    /// pytest runs the test.
+    pub(crate) static UNTYPED_FIXTURE_REQUEST = {
+        summary: "detects an unannotated parameter of a pytest test collected only away from where it is written",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Ignore,
         ty_compat: TyCompat::BasedPython,
     }
 }

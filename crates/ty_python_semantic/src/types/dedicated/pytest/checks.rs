@@ -37,11 +37,11 @@ use super::{
 };
 use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
 use crate::types::context::InferContext;
-use crate::types::dedicated::role::FunctionFrameworkRole;
+use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
     ABSTRACT_METHOD_CALL, DIRECT_FIXTURE_CALL, FIXTURE_SCOPE_MISMATCH, INCONSISTENT_FIXTURE_TYPE,
     INVALID_FIXTURE_TYPE, MISSING_REQUEST_PARAM, TypeCheckDiagnostics, UNKNOWN_FIXTURE,
-    UNVERIFIABLE_FIXTURE_TYPE,
+    UNTYPED_FIXTURE_REQUEST, UNVERIFIABLE_FIXTURE_TYPE,
 };
 use crate::types::infer::{
     infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
@@ -350,9 +350,35 @@ impl<'db, 'a> Checks<'db, 'a> {
                 SiteValue::Undetermined(_) => false,
             });
         let typed = binding_type(db, definition);
+        let annotated = parameter.should_annotation_be_displayed()
+            && !parameter.annotated_type().is_inferred_parameter_hole(db);
         // a body typed with a gradual type, or with a type variable such as an anonymous hole,
         // takes whatever it is passed
         if typed.is_dynamic() || typed.has_typevar(db, env) {
+            // a function whose home gives it no role is a test only where pytest collects it
+            // elsewhere, which gave the parameter no fixture's type
+            if !annotated
+                && function_framework_role(db, function).is_none()
+                && let Some((node, test, _, _)) = items.first()
+            {
+                let mut passed = Vec::new();
+                let mut known = true;
+                for (_, _, value, provided) in &items {
+                    match (value, provided) {
+                        (SiteValue::Fixtures { .. }, Some(Some(provided))) => {
+                            passed.push(*provided);
+                        }
+                        (SiteValue::Direct(values), _) => {
+                            passed.extend(values.iter().map(|value| value.ty));
+                        }
+                        _ => known = false,
+                    }
+                }
+                let passed = known
+                    .then(|| UnionType::from_elements(db, env, passed))
+                    .filter(|passed| !passed.is_never() && !passed.is_dynamic());
+                self.report_untyped_request(scope, name, range, node, *test, passed);
+            }
             return home_reached;
         }
         // a union with a dynamic element admits what a source that is not read passes as much as
@@ -362,8 +388,6 @@ impl<'db, 'a> Checks<'db, 'a> {
             _ => false,
         };
         let mut unverified: Vec<Unread<'db>> = Vec::new();
-        let annotated = parameter.should_annotation_be_displayed()
-            && !parameter.annotated_type().is_inferred_parameter_hole(db);
         let mut reported: Vec<Type<'db>> = Vec::new();
         for (node, test, value, provided) in items {
             let (passed, source) = match &value {
@@ -503,6 +527,61 @@ impl<'db, 'a> Checks<'db, 'a> {
             }
         }
         home_reached
+    }
+
+    /// reports the parameter `name` at `range` of the test `test`, which pytest collects only away
+    /// from where it is written, such as under `node`, where it has no annotation, so that its body
+    /// takes whatever it is passed. `passed` is the type to annotate it with, where every value
+    /// pytest passes it is known
+    fn report_untyped_request(
+        &mut self,
+        scope: FileScopeId,
+        name: &Name,
+        range: TextRange,
+        node: &CollectionNode<'db>,
+        test: Definition<'db>,
+        passed: Option<Type<'db>>,
+    ) {
+        let (db, env) = (self.db, self.env);
+        let Some(builder) = self
+            .context(scope)
+            .report_lint(&UNTYPED_FIXTURE_REQUEST, range)
+        else {
+            return;
+        };
+        let test_name = infer_definition_types(db, test)
+            .function_type(test)
+            .map(|test| format!("`{}`", test.name(db)));
+        let test_name = test_name.as_deref().unwrap_or("the test");
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "{test_name} is not known to be a test where it is written, so `{name}` is not \
+             typed with what pytest passes it"
+        ));
+        if let Some((node_id, binding)) = node_id(db, node) {
+            match binding {
+                Some(binding) => {
+                    let module = parsed_module(db, binding.python_file(db)).load(db);
+                    diagnostic.annotate(
+                        Annotation::secondary(Span::from(binding.focus_range(db, &module)))
+                            .message(format_args!(
+                                "pytest collects the test under `{node_id}` through this name"
+                            )),
+                    );
+                }
+                None => diagnostic.info(format_args!("pytest collects the test under `{node_id}`")),
+            }
+        }
+        if let Some(passed) = passed {
+            diagnostic.info(format_args!(
+                "annotate `{name}` with `{}`, what pytest passes it, to check the body against it",
+                passed.display(db, env),
+            ));
+        } else {
+            diagnostic.info(format_args!(
+                "annotate `{name}` with a type every value pytest may pass it has, to check the \
+                 body against it"
+            ));
+        }
     }
 
     /// reports `site`, which pytest passes what `unread` gives where it runs the test `test` under
