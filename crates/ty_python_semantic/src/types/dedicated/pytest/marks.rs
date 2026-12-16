@@ -305,6 +305,7 @@ fn definitions_marks<'db>(db: &'db dyn Db, definitions: &[Definition<'db>]) -> M
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn definition_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Marks<'db> {
+    let _home = super::project::HomeComputation::enter("definition_marks");
     let env = ProgramEnvironment::from_file(definition.program_file(db));
     let module = parsed_module(db, definition.python_file(db)).load(db);
     match definition.kind(db) {
@@ -550,6 +551,7 @@ fn unreachable_runtime_definitions<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[(Name, Definition<'db>)]> {
+    let _home = super::project::HomeComputation::enter("unreachable_runtime_definitions");
     let file = scope.program_file(db);
     // the bundled stubs are indexed against the configured python version and platform, which
     // drops the bindings their guards leave out: those stubs describe the standard library as

@@ -126,7 +126,7 @@ fn end_of_scope_resolution<'db>(
 /// ```
 ///
 /// whether the parameter is a request at all, and what it resolves to, is decided by the same
-/// model the checker types and reports requests by (see [`super::lookup_fixture`]), so navigation
+/// model the checker types and reports requests by (see `lookup_fixture`), so navigation
 /// lands on a fixture exactly where the checker takes the parameter's type from one
 ///
 /// pytest resolves a request at B from the test that uses `consumer`, not from where `consumer` is
@@ -151,11 +151,20 @@ fn end_of_scope_resolution<'db>(
 /// requested at C, `consumer` is given `TestOverride.dependency`, and no other test uses it, so
 /// that is what B resolves to. were it also requested by a test of the module itself, B would
 /// resolve to both fixtures
+pub fn fixture_bindings_for_parameter<'db>(
+    db: &'db dyn Db,
+    parameter: Definition<'db>,
+) -> &'db [FixtureBinding<'db>] {
+    super::project::assert_outside_home("fixture_bindings_for_parameter");
+    fixture_bindings_for_parameter_query(db, parameter)
+}
+
+/// see [`fixture_bindings_for_parameter`]
 #[salsa::tracked(
     returns(deref),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub fn fixture_bindings_for_parameter<'db>(
+fn fixture_bindings_for_parameter_query<'db>(
     db: &'db dyn Db,
     parameter: Definition<'db>,
 ) -> Box<[FixtureBinding<'db>]> {
@@ -508,6 +517,7 @@ fn binds_unread_fixture<'db>(
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn scope_binds_unread_fixture<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: Name) -> bool {
+    let _home = super::project::HomeComputation::enter("scope_binds_unread_fixture");
     if let Some(symbol) = place_table(db, scope).symbol_id(&name) {
         let resolution = end_of_scope_resolution(
             db,
@@ -571,6 +581,7 @@ fn scope_binds_unread_fixture<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: N
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn f_string_named_patterns<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Box<[NamePattern]> {
+    let _home = super::project::HomeComputation::enter("f_string_named_patterns");
     let table = place_table(db, scope);
     let use_def = use_def_map(db, scope);
     let mut patterns = Vec::new();
@@ -776,6 +787,7 @@ pub(super) fn scope_autouse_fixtures<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Option<Box<[Name]>> {
+    let _home = super::project::HomeComputation::enter("scope_autouse_fixtures");
     if unread_fixtures(db, scope).may_be_autouse {
         return None;
     }
@@ -1239,6 +1251,7 @@ fn module_fixture_candidates<'db>(
     scope: ScopeId<'db>,
     name: Name,
 ) -> Box<[FixtureNameCandidate<'db>]> {
+    let _home = super::project::HomeComputation::enter("module_fixture_candidates");
     let file = scope.program_file(db);
     // a stub's binding exposes what its runtime module's does, which its own syntax does not show
     if file.file(db).is_stub(db) {
@@ -1319,6 +1332,7 @@ fn computed_name_candidates<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[(u32, FixtureNameCandidate<'db>)]> {
+    let _home = super::project::HomeComputation::enter("computed_name_candidates");
     let table = place_table(db, scope);
     let use_def = use_def_map(db, scope);
     names::module_fixture_names(db, scope.program_file(db))
@@ -1384,6 +1398,7 @@ fn candidate_named<'db>(
 /// from: it only leaves requests unreported
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| true)]
 fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let _home = super::project::HomeComputation::enter("may_hold_fixture_object");
     let program = definition.program_file(db).program(db);
     let Some(fixture_object) = fixture_object_type(db, program) else {
         return true;
@@ -1411,6 +1426,7 @@ fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
 /// `final FixtureFunctionDefinition`, when it is 8.4.0 or later: see [`may_hold_fixture_object`]
 #[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
 fn fixture_object_type<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<Type<'db>> {
+    let _home = super::project::HomeComputation::enter("fixture_object_type");
     if !installed_pytest_decides_fixtures_by_type(db, program) {
         return None;
     }
@@ -1472,6 +1488,7 @@ pub(super) fn installed_pytest_version<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<PytestVersion> {
+    let _home = super::project::HomeComputation::enter("installed_pytest_version");
     let module = resolve_real_module_confident(
         db,
         program.resolver_environment(db),
@@ -1920,6 +1937,7 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
         }
     }
 
+    let _home = super::project::HomeComputation::enter("unbound_fixtures");
     let table = place_table(db, global_scope(db, file));
     let binds = |name: &str| {
         table
@@ -2125,6 +2143,7 @@ fn is_modules_subscript<'db>(
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn unread_fixtures<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> UnreadFixtures {
+    let _home = super::project::HomeComputation::enter("unread_fixtures");
     let table = place_table(db, scope);
     let mut any_name = false;
     let mut names = Vec::new();
@@ -2303,6 +2322,7 @@ fn runtime_only_definitions<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[(Name, Definition<'db>)]> {
+    let _home = super::project::HomeComputation::enter("runtime_only_definitions");
     let file = scope.program_file(db);
     let index = semantic_index(db, file);
     let table = place_table(db, scope);
@@ -2672,6 +2692,7 @@ fn runtime_only_declaration(
 /// [`class_body_binds_unseen_names`])
 #[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
 fn class_rebinds_unseen_names<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> bool {
+    let _home = super::project::HomeComputation::enter("class_rebinds_unseen_names");
     let module = parsed_module(db, scope.program_file(db).python_file(db)).load(db);
     match scope.node(db) {
         NodeWithScopeKind::Class(class) => {
@@ -3279,6 +3300,7 @@ pub(super) fn fixture_name_candidates<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> Box<[FixtureNameCandidate<'db>]> {
+    let _home = super::project::HomeComputation::enter("fixture_name_candidates");
     let is_class_scope = scope.node(db).scope_kind() == ScopeKind::Class;
     let table = place_table(db, scope);
     let mut name_candidates = Vec::new();
@@ -3494,6 +3516,7 @@ pub(super) fn fixture_declaration<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> Option<FixtureDeclaration<'db>> {
+    let _home = super::project::HomeComputation::enter("fixture_declaration");
     let function_ref = match definition.kind(db) {
         DefinitionKind::Function(function_ref) => function_ref,
         DefinitionKind::Assignment(assignment) => {
@@ -3729,6 +3752,7 @@ pub(super) fn fixture_function<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
 ) -> Option<FunctionType<'db>> {
+    let _home = super::project::HomeComputation::enter("fixture_function");
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let (function, decorators) = match definition.kind(db) {
         // a `staticmethod` above the fixture's decorator gives back what it holds
@@ -4015,6 +4039,7 @@ fn source_scopes_for_lexical_path<'db>(
     source_file: ProgramFile<'db>,
     path: Box<[Name]>,
 ) -> Box<[ScopeId<'db>]> {
+    let _home = super::project::HomeComputation::enter("source_scopes_for_lexical_path");
     let index = semantic_index(db, source_file);
     let parsed = parsed_module(db, source_file.python_file(db)).load(db);
     let mut scopes = vec![global_scope(db, source_file)];
@@ -4056,6 +4081,7 @@ fn fixture_exposures_for_name_in_scope<'db>(
     scope: ScopeId<'db>,
     name: Name,
 ) -> Box<[FixtureExposure<'db>]> {
+    let _home = super::project::HomeComputation::enter("fixture_exposures_for_name_in_scope");
     let Some(symbol) = place_table(db, scope).symbol_id(name.as_str()) else {
         return Box::default();
     };

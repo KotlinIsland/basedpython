@@ -163,6 +163,7 @@ fn searched_conftests<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
 ) -> Box<[(ProgramFile<'db>, bool)]> {
+    let _home = project::HomeComputation::enter("searched_conftests");
     let env = ProgramEnvironment::from_file(request_file);
     let sessions = plugins::session_plugins(db, request_file);
     let mut conftests: Vec<ProgramFile<'db>> = Vec::new();
@@ -596,6 +597,16 @@ struct RequestResolution<'db> {
 ///
 /// looking a fixture's request up may look up what the tests of a node use, which asks what the
 /// fixtures they use request in turn. a request that may be anything starts that fixpoint
+fn fixture_lookup<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    name: Name,
+) -> &'db RequestResolution<'db> {
+    project::assert_outside_home("fixture_lookup");
+    fixture_lookup_query(db, function, name)
+}
+
+/// see [`fixture_lookup`]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
@@ -608,7 +619,7 @@ struct RequestResolution<'db> {
     },
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn fixture_lookup<'db>(
+fn fixture_lookup_query<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     name: Name,
@@ -728,6 +739,7 @@ fn home_fixture_lookup<'db>(
     function: FunctionType<'db>,
     name: Name,
 ) -> FixtureLookup<'db> {
+    let _home = project::HomeComputation::enter("home_fixture_lookup");
     let definition = function.definition(db);
     let file = definition.program_file(db);
     let env = &ProgramEnvironment::from_file(file);
@@ -1330,6 +1342,7 @@ fn module_chain_fixtures<'db>(
     module: ProgramFile<'db>,
     name: Name,
 ) -> FixtureLookup<'db> {
+    let _home = project::HomeComputation::enter("module_chain_fixtures");
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((module, true))
         .chain(searched_conftests(db, module).iter().copied())
         .collect();
@@ -1807,6 +1820,7 @@ fn marked_names<'db>(
     module: ProgramFile<'db>,
     classes: Box<[Definition<'db>]>,
 ) -> Option<Box<[Name]>> {
+    let _home = project::HomeComputation::enter("marked_names");
     let env = &ProgramEnvironment::from_file(module);
     let mut names = pytestmark_direct_names(db, env, global_scope(db, module))?;
     for class in marking_classes_of(db, &classes)? {
@@ -2731,6 +2745,7 @@ fn held_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HeldMarks<'d
         }
     }
 
+    let _home = project::HomeComputation::enter("held_marks");
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let mut elements = Vec::new();
     let mut holders = Vec::new();
@@ -2842,6 +2857,7 @@ fn list_may_be_mutated<'db>(db: &'db dyn Db, file: ProgramFile<'db>, holders: Bo
         }
     }
 
+    let _home = project::HomeComputation::enter("list_may_be_mutated");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let mut forwarding = Forwarding {
         holders: holders.to_vec(),
@@ -3204,6 +3220,7 @@ pub(in crate::types) fn parametrized_names(
     db: &dyn Db,
     function: FunctionType<'_>,
 ) -> ParametrizedNames {
+    let _home = project::HomeComputation::enter("parametrized_names");
     marked_parametrize_names(db, function, parametrize_direct_names)
 }
 
@@ -3319,7 +3336,10 @@ pub(in crate::types) fn injected_parameter_type<'db>(
     // a name a `parametrize` mark passes a test directly is the mark's value, whichever fixture
     // of the name there is
     if role == FunctionFrameworkRole::PytestTest
-        && requested_fixture_names(db, function).contains(&name)
+        && RoleReading::Home
+            .argument_names(db, function)
+            .unwrap_or_default()
+            .contains(&name)
         && let Some(values) = values::home_direct_values(db, function.definition(db), &name)
     {
         return match values {
@@ -3329,7 +3349,7 @@ pub(in crate::types) fn injected_parameter_type<'db>(
             values::DirectValues::Unread => None,
         };
     }
-    if !is_fixture_request(db, function, &name) {
+    if !RoleReading::Home.is_fixture_request(db, function, &name) {
         return None;
     }
     let file = env.program_file_of(db, function.file(db));
@@ -3744,6 +3764,34 @@ impl RoleReading {
         }
     }
 
+    /// the names pytest asks the fixtures for when it calls `function`, a test or a fixture whose
+    /// role this reads, or `None` when they are not known (see
+    /// [`arguments::fixture_argument_names`])
+    fn argument_names<'db>(
+        self,
+        db: &'db dyn Db,
+        function: FunctionType<'db>,
+    ) -> Option<&'db [Name]> {
+        match self {
+            Self::Home => arguments::home_fixture_argument_names(db, function),
+            Self::Collected => arguments::fixture_argument_names(db, function),
+        }
+    }
+
+    /// whether pytest fills the parameter `name` of `function`, a test or a fixture whose role
+    /// this reads, from a fixture (see [`is_fixture_request`])
+    fn is_fixture_request<'db>(
+        self,
+        db: &'db dyn Db,
+        function: FunctionType<'db>,
+        name: &Name,
+    ) -> bool {
+        self.argument_names(db, function)
+            .unwrap_or_default()
+            .contains(name)
+            && !parametrized_names(db, function).may_pass(name)
+    }
+
     /// what the request of `name` that `function` makes resolves to: at its home for inference
     /// ([`home_lookup`]), under every node that may collect it for the check pass and the editor
     /// ([`lookup_fixture`])
@@ -3786,6 +3834,7 @@ mod markers;
 mod marks;
 mod nodes;
 mod plugins;
+mod project;
 mod project_index;
 mod renaming;
 mod requesters;
@@ -3819,6 +3868,7 @@ pub use literal_requests::{
     LiteralFixtureRequest, indirect_fixture_requests, literal_fixture_request_type,
     literal_fixture_requests, literal_fixture_string_at,
 };
+pub(in crate::types) use project::HomeComputation;
 pub use renaming::{
     FixtureRenameConflict, ParameterRequest, fixture_rename_conflict,
     fixture_rename_conflict_in_file, parameter_request, unread_fixture_request_conflict,

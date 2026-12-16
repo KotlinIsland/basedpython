@@ -148,6 +148,7 @@ impl AbstractNames {
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn abstract_names<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> AbstractNames {
+    let _home = super::project::HomeComputation::enter("abstract_names");
     let env = ProgramEnvironment::from_file(class.program_file(db));
     let literal = ClassLiteral::Static(class);
     let metaclass = literal.metaclass(db);

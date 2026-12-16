@@ -193,6 +193,7 @@ pub fn pytest_tests_in_file<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[PytestTest<'db>]> {
+    let _home = super::project::HomeComputation::enter("pytest_tests_in_file");
     if !is_pytest_test_file(db, file) {
         return Box::default();
     }
@@ -205,6 +206,7 @@ pub fn pytest_tests_in_file<'db>(
 /// Returns the tests that unittest's loader collects from `file` once it has imported it.
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 fn unittest_tests_in_file<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Box<[PytestTest<'db>]> {
+    let _home = super::project::HomeComputation::enter("unittest_tests_in_file");
     tests_in_file(db, file, |binding| {
         test_for_binding(
             db,
@@ -332,6 +334,7 @@ pub(crate) fn pytest_test_for_binding<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
 ) -> Option<PytestTest<'db>> {
+    let _home = super::project::HomeComputation::enter("pytest_test_for_binding");
     pytest_test_read(db, binding, CollectionReading::Check)
 }
 
@@ -341,6 +344,7 @@ pub(super) fn home_pytest_test<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
 ) -> Option<PytestTest<'db>> {
+    let _home = super::project::HomeComputation::enter("home_pytest_test");
     pytest_test_read(db, binding, CollectionReading::Home)
 }
 
@@ -518,6 +522,7 @@ pub(super) fn is_excluded_test_function<'db>(db: &'db dyn Db, definition: Defini
 /// unrelated edits to the defining file need not invalidate their collection queries.
 #[salsa::tracked(returns(copy))]
 fn binding_value_type<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Type<'db> {
+    let _home = super::project::HomeComputation::enter("binding_value_type");
     let module = parsed_module(db, binding.python_file(db)).load(db);
     let target = match binding.kind(db) {
         DefinitionKind::Assignment(assignment) => Some(assignment.target(&module)),
@@ -558,6 +563,7 @@ fn place_value_type<'db>(db: &'db dyn Db, place: Place<'db>) -> Option<Type<'db>
 /// queries rerun. Tracking lets Salsa stop that invalidation when the returned definition is unchanged.
 #[salsa::tracked(returns(copy))]
 fn test_function_definition<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Definition<'db> {
+    let _home = super::project::HomeComputation::enter("test_function_definition");
     function.definition(db)
 }
 
@@ -718,6 +724,7 @@ pub(super) fn declared_fixture_test<'db>(db: &'db dyn Db, definition: Definition
 /// type, which would apply decorators to the class's other methods
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
 fn declares_fixture<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
+    let _home = super::project::HomeComputation::enter("declares_fixture");
     let mut classes = Vec::new();
     for base in class.iter_mro(db) {
         match base {
@@ -1102,6 +1109,7 @@ fn directory_conventions<'db>(
     program: Program<'db>,
     directory: Option<SystemPathBuf>,
 ) -> CollectionConventions {
+    let _home = super::project::HomeComputation::enter("directory_conventions");
     let configurations = match &directory {
         Some(directory) => {
             pytest_configurations(db, directory, project_root(db, program, directory))

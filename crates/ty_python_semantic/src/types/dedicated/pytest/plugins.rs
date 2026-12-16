@@ -552,6 +552,7 @@ pub(super) fn session_plugins<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
 ) -> Box<[SessionPlugins<'db>]> {
+    let _home = super::project::HomeComputation::enter("session_plugins");
     // a file with no directory, such as an unsaved one, has neither configuration nor conftests
     let Some(directory) = request_file
         .file(db)
@@ -768,6 +769,7 @@ pub(super) fn installed_plugins<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> SessionPlugins<'db> {
+    let _home = super::project::HomeComputation::enter("installed_plugins");
     let mut session = Session::new(db, program);
     session.register_core_plugins();
     session.load_entry_points();
@@ -1639,6 +1641,7 @@ fn installed_loop_factory_release<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<LoopFactoryRelease> {
+    let _home = super::project::HomeComputation::enter("installed_loop_factory_release");
     let module = resolve_real_module_confident(
         db,
         program.resolver_environment(db),
@@ -1800,6 +1803,7 @@ pub(super) fn core_plugin_names<'db>(
     db: &'db dyn Db,
     config_file: ProgramFile<'db>,
 ) -> Option<Box<[Box<str>]>> {
+    let _home = super::project::HomeComputation::enter("core_plugin_names");
     let module = parsed_module(db, config_file.python_file(db)).load(db);
     let mut names = Vec::new();
     static_string_elements(db, config_file, &module, "default_plugins", &mut names, 0)?;
@@ -1814,6 +1818,7 @@ fn builtin_plugin_names<'db>(
     db: &'db dyn Db,
     config_file: ProgramFile<'db>,
 ) -> Option<Box<[Box<str>]>> {
+    let _home = super::project::HomeComputation::enter("builtin_plugin_names");
     let module = parsed_module(db, config_file.python_file(db)).load(db);
     let definition = end_of_scope_definition(db, config_file, "builtin_plugins")?;
     let mut names = Vec::new();
@@ -1924,6 +1929,7 @@ type PluginNames = Box<[Box<str>]>;
 /// binds nothing
 #[salsa::tracked(returns(as_deref), heap_size=ruff_memory_usage::heap_size)]
 fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<Box<[PluginNames]>> {
+    let _home = super::project::HomeComputation::enter("module_plugin_names");
     let scope = global_scope(db, file);
     let table = place_table(db, scope);
     let Some(symbol) = table
@@ -2130,6 +2136,7 @@ impl<'db> SpecnamedHooks<'db> {
 /// [`SpecnamedHooks`])
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn specnamed_hooks<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SpecnamedHooks<'db> {
+    let _home = super::project::HomeComputation::enter("specnamed_hooks");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let index = ty_python_core::semantic_index(db, file);
     let env = ProgramEnvironment::from_file(file);

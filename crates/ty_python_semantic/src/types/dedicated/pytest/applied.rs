@@ -175,6 +175,7 @@ pub(super) fn decorator_applied<'db>(
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn function_applied<'db>(db: &'db dyn Db, function: Definition<'db>) -> AppliedMarks {
+    let _home = super::project::HomeComputation::enter("function_applied");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return AppliedMarks::any();
     };
@@ -237,6 +238,7 @@ impl ScopeMarks {
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn scope_applied<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> ScopeMarks {
+    let _home = super::project::HomeComputation::enter("scope_applied");
     let file = scope.program_file(db);
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let body = match scope.node(db).as_class() {

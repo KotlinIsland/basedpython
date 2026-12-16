@@ -56,6 +56,7 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// may infer the bodies of the fixtures whose requests are being looked up
 #[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn asked_names<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Option<Box<[Name]>> {
+    let _home = super::project::HomeComputation::enter("asked_names");
     let DefinitionKind::Function(function) = fixture.kind(db) else {
         return None;
     };
@@ -332,12 +333,18 @@ struct RequestGraph<'db> {
 ///
 /// reading a request may infer a fixture's decorators and parameters, which may ask what the tests
 /// of a node use. an empty graph, where no request is a cycle, is the fixpoint's start
+fn request_graph<'db>(db: &'db dyn Db, node: RequestNode<'db>) -> &'db RequestGraph<'db> {
+    super::project::assert_outside_home("request_graph");
+    request_graph_query(db, node)
+}
+
+/// see [`request_graph`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| RequestGraph::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn request_graph<'db>(db: &'db dyn Db, node: RequestNode<'db>) -> RequestGraph<'db> {
+fn request_graph_query<'db>(db: &'db dyn Db, node: RequestNode<'db>) -> RequestGraph<'db> {
     GraphBuilder::new(db, node.node(db), node.direct(db)).build()
 }
 

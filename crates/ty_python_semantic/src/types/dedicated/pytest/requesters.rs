@@ -195,6 +195,7 @@ impl<'db> ModuleSupplies<'db> {
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleSupplies<'db> {
+    let _home = super::project::HomeComputation::enter("module_supplies");
     let env = &ProgramEnvironment::from_file(file);
     let index = semantic_index(db, file);
     let module = parsed_module(db, file.python_file(db)).load(db);
@@ -354,8 +355,14 @@ struct DirectorySupplies<'db> {
 
 /// the modules that may give a test a fixture: the test modules pytest collects, and the
 /// `conftest.py` files that apply to them
+fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [ProgramFile<'db>] {
+    super::project::assert_outside_home("supplying_modules");
+    supplying_modules_query(db, program)
+}
+
+/// see [`supplying_modules`]
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[ProgramFile<'db>]> {
+fn supplying_modules_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[ProgramFile<'db>]> {
     let mut modules: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
     for module in collected_test_modules(db, program) {
         modules.insert(*module);
@@ -374,6 +381,16 @@ fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Progra
 /// under inferred signatures a fixture's body asks what its parameters resolve to, and so what
 /// the modules here may supply, while reading those modules infers their fixtures in turn. the
 /// fixpoint starts from modules that may supply anything, which decides nothing
+fn directory_supplies<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    directory: File,
+) -> &'db DirectorySupplies<'db> {
+    super::project::assert_outside_home("directory_supplies");
+    directory_supplies_query(db, program, directory)
+}
+
+/// see [`directory_supplies`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _, _| DirectorySupplies {
@@ -382,7 +399,7 @@ fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Progra
     },
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn directory_supplies<'db>(
+fn directory_supplies_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: File,

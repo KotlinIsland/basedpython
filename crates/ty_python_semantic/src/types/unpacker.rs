@@ -29,6 +29,7 @@ use ty_python_core::scope::ScopeId;
 use ty_python_core::unpack::{UnpackKind, UnpackValue};
 
 use super::context::{InferContext, InferContextResult};
+use super::dedicated::pytest::HomeComputation;
 use super::diagnostic::{
     INVALID_ASSIGNMENT, REFUTABLE_UNPACKING, display_required_elements, refutable_unpacking_applies,
 };
@@ -37,6 +38,9 @@ use super::diagnostic::{
 pub(crate) struct Unpacker<'db, 'ast> {
     context: InferContext<'db, 'ast>,
     targets: FxHashMap<ExpressionNodeKey, Type<'db>>,
+    /// unpacking is inference, which answers pytest's questions from a definition's home alone
+    /// (see [`HomeComputation`])
+    _home: HomeComputation,
 }
 
 /// Records an `Unknown` type for every expression in a malformed unpack target subtree.
@@ -69,6 +73,7 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
                 module,
             ),
             targets: FxHashMap::default(),
+            _home: HomeComputation::enter("unpacking"),
         }
     }
 

@@ -123,6 +123,7 @@ impl NamesBuilder {
 /// the index of `file` (see the module docs)
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn module_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleIndex {
+    let _home = super::project::HomeComputation::enter("module_index");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut indexer = Indexer {
         db,
@@ -347,8 +348,17 @@ impl<'ast> Visitor<'ast> for Calls<'_, '_> {
 
 /// for each module of the project, the modules of the project its imports resolve to import it,
 /// `None` where the project's files are not known
-#[salsa::tracked(returns(as_ref), heap_size = ruff_memory_usage::heap_size)]
 fn project_importers<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<&'db FxHashMap<File, Box<[File]>>> {
+    super::project::assert_outside_home("project_importers");
+    project_importers_query(db, program)
+}
+
+/// see [`project_importers`]
+#[salsa::tracked(returns(as_ref), heap_size = ruff_memory_usage::heap_size)]
+fn project_importers_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<FxHashMap<File, Box<[File]>>> {

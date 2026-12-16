@@ -81,7 +81,7 @@ use super::values::{
     DeclaredParams, DirectValues, PassedValue, declared_params, item_direct_values,
 };
 use super::{
-    FixtureLookup, FixtureSource, ReplayedLookup, Requester, Unread, collected_role,
+    FixtureLookup, FixtureSource, ReplayedLookup, Requester, RoleReading, Unread, collected_role,
     has_unreadable_parametrize, inherited_class_patch, may_be_supplied_otherwise, replayed_lookup,
     replayed_override, searched_conftests,
 };
@@ -482,12 +482,18 @@ impl<'a, 'db> Levels<'a, 'db> {
 }
 
 /// see [`ItemTree`]
+fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> &'db ItemTree<'db> {
+    super::project::assert_outside_home("item_tree");
+    item_tree_query(db, item)
+}
+
+/// see [`item_tree`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| ItemTree::given_up(Unread::Unsettled),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
+fn item_tree_query<'db>(db: &'db dyn Db, item: Item<'db>) -> ItemTree<'db> {
     let node = item.node(db);
     let test = item.test(db);
     // pytest fails the item's collection, and passes it nothing
@@ -840,7 +846,8 @@ impl<'db> Replay<'_, 'db> {
         };
         indices.insert(name.clone(), index + 1);
         for (fixture, _) in &found {
-            let Some((asked, _)) = fixture_requests(self.db, *fixture) else {
+            let Some((asked, _)) = fixture_requests(self.db, *fixture, RoleReading::Collected)
+            else {
                 self.open = true;
                 continue;
             };
@@ -953,7 +960,9 @@ impl<'db> Replay<'_, 'db> {
                         values.extend(declared.iter().copied());
                     }
                     Some(DeclaredParams::None) => {
-                        let Some((asked, _)) = fixture_requests(self.db, *fixture) else {
+                        let Some((asked, _)) =
+                            fixture_requests(self.db, *fixture, RoleReading::Collected)
+                        else {
                             return Some(SiteValue::Undetermined(Unread::Parametrization(
                                 *fixture,
                             )));
@@ -976,7 +985,8 @@ impl<'db> Replay<'_, 'db> {
         if !self.set_up.insert(fixture) {
             return;
         }
-        let Some((asked, function)) = fixture_requests(self.db, fixture) else {
+        let Some((asked, function)) = fixture_requests(self.db, fixture, RoleReading::Collected)
+        else {
             self.open = true;
             return;
         };

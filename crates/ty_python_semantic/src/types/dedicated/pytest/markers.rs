@@ -395,12 +395,24 @@ fn defining_class<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<C
 /// specification `spec` says, and every parameter of a `hook` no specification is found for may
 /// be the configuration. what a caller hands it is `held`: the parameters it hands the
 /// configuration, the plugin manager, the parser or the options to
+fn function_registrations<'db>(
+    db: &'db dyn Db,
+    function: Definition<'db>,
+    spec: Option<Definition<'db>>,
+    hook: bool,
+    held: Box<[(Name, Held)]>,
+) -> &'db Registrations {
+    super::project::assert_outside_home("function_registrations");
+    function_registrations_query(db, function, spec, hook, held)
+}
+
+/// see [`function_registrations`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _, _, _, _| Registrations::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn function_registrations<'db>(
+fn function_registrations_query<'db>(
     db: &'db dyn Db,
     function: Definition<'db>,
     spec: Option<Definition<'db>>,
@@ -1432,10 +1444,21 @@ fn is_hook_name(name: &str) -> bool {
 /// the modules of hook specifications the plugins of `program` add, through a
 /// `pluginmanager.add_hookspecs(module)` of their `pytest_addhooks`, as pytest-xdist adds its
 /// own hooks': those of every installed plugin and `conftest.py` of the project
+fn added_hookspecs<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [ProgramFile<'db>] {
+    super::project::assert_outside_home("added_hookspecs");
+    added_hookspecs_query(db, program)
+}
+
+/// see [`added_hookspecs`]
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
-fn added_hookspecs<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[ProgramFile<'db>]> {
+fn added_hookspecs_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[ProgramFile<'db>]> {
     let mut plugins: Vec<ProgramFile<'db>> = installed_plugins(db, program).files(db).collect();
-    plugins.extend(project_conftests(db, program).iter().flatten().copied());
+    plugins.extend(
+        project_conftests(db, program)
+            .into_iter()
+            .flatten()
+            .copied(),
+    );
     let mut found: Vec<ProgramFile<'db>> = Vec::new();
     for plugin in plugins {
         let Some(hooks) = module_hook_definitions(db, plugin, "pytest_addhooks") else {
@@ -1536,8 +1559,14 @@ fn hooks_registrations<'db>(
 }
 
 /// the markers the hooks of the plugin module `file` register
+fn module_registrations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> &'db Registrations {
+    super::project::assert_outside_home("module_registrations");
+    module_registrations_query(db, file)
+}
+
+/// see [`module_registrations`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn module_registrations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Registrations {
+fn module_registrations_query<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Registrations {
     let mut found = Registrations::default();
     let table = place_table(db, global_scope(db, file));
     for symbol in table.symbols() {
@@ -1556,8 +1585,14 @@ fn module_registrations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Registr
 }
 
 /// the markers the hooks of the plugin class `class` register, a class or an instance of one
+fn class_registrations<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> &'db Registrations {
+    super::project::assert_outside_home("class_registrations");
+    class_registrations_query(db, class)
+}
+
+/// see [`class_registrations`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn class_registrations<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Registrations {
+fn class_registrations_query<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Registrations {
     let mut found = Registrations::default();
     let mut names: Vec<Name> = Vec::new();
     for base in class.iter_mro(db) {
@@ -1680,11 +1715,17 @@ fn configured_markers(
 /// `conftest.py` they load register, `conftest.py` files of the project they do not load among
 /// them, and apart from those the markers a run of the module itself registers (see the module
 /// docs)
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn marker_registry<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
-) -> MarkerRegistry<'db> {
+) -> &'db MarkerRegistry<'db> {
+    super::project::assert_outside_home("marker_registry");
+    marker_registry_query(db, module)
+}
+
+/// see [`marker_registry`]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn marker_registry_query<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> MarkerRegistry<'db> {
     let program = module.program(db);
     let version = installed_pytest_version(db, program);
     let applies_overrides = version.is_some_and(|version| version.is_at_least(9, 1));
@@ -1797,8 +1838,17 @@ pub(super) fn marker_registry<'db>(
 
 /// the `conftest.py` files of the project, any of which a run may load, `None` where the project's
 /// files are not known
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 fn project_conftests<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<&'db [ProgramFile<'db>]> {
+    super::project::assert_outside_home("project_conftests");
+    project_conftests_query(db, program).as_deref()
+}
+
+/// see [`project_conftests`]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn project_conftests_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<Box<[ProgramFile<'db>]>> {
@@ -1821,8 +1871,14 @@ fn is_conftest(db: &dyn Db, file: ProgramFile<'_>) -> bool {
 /// `pytest_plugins`, which pytest registers as it imports the module, and which then register
 /// their markers for the modules it collects after it. `None` where the project's files are not
 /// known
-#[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
 fn project_names_plugins<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<bool> {
+    super::project::assert_outside_home("project_names_plugins");
+    *project_names_plugins_query(db, program)
+}
+
+/// see [`project_names_plugins`]
+#[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
+fn project_names_plugins_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<bool> {
     Some(
         project_modules(db, program)?
             .any(|module| !is_conftest(db, module) && binds_symbol(db, module, "pytest_plugins")),
@@ -1892,7 +1948,7 @@ pub(super) fn refusal<'db>(
     }
     // the markers a module other than a `conftest.py` registers as it is imported are not read,
     // and pytest may import such a module before this one
-    if *project_names_plugins(db, module.program(db)) != Some(false) {
+    if project_names_plugins(db, module.program(db)) != Some(false) {
         return None;
     }
     first
@@ -1917,7 +1973,7 @@ pub(super) fn imported_once_configured<'db>(db: &'db dyn Db, module: ProgramFile
             PluginScope::Class(_) => None,
         })
         .collect();
-    for conftest in project_conftests(db, program).iter().flatten() {
+    for conftest in project_conftests(db, program).into_iter().flatten() {
         early.push(*conftest);
         // importing a `conftest.py` of a package imports the packages it is in
         let Some(path) = conftest.file(db).path(db).as_system_path() else {
@@ -2064,6 +2120,7 @@ fn may_import_by_name<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
         }
     }
 
+    let _home = super::project::HomeComputation::enter("may_import_by_name");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let index = semantic_index(db, file);
     let mut calls = Calls {
@@ -2114,6 +2171,7 @@ fn has_unresolved_import<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
         }
     }
 
+    let _home = super::project::HomeComputation::enter("has_unresolved_import");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let mut imports = Imports {
         db,
@@ -2199,6 +2257,7 @@ fn touches_generator_state<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool
         }
     }
 
+    let _home = super::project::HomeComputation::enter("touches_generator_state");
     // pytest's own code keeps that state as it is modelled
     if is_pytests_own(db, file) {
         return false;

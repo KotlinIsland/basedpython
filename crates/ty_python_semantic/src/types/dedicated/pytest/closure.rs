@@ -37,16 +37,15 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
 use ty_python_core::{global_scope, semantic_index};
 
-use super::arguments::{
-    applied_fixture_argument_names, decorators_may_mark, fixture_argument_names,
-};
+use super::arguments::{applied_fixture_argument_names, decorators_may_mark};
 use super::fixtures::{FixtureSearchScope, autouse_fixtures, fixture_function};
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
 use super::nodes::{home_node, test_nodes};
 use super::plugins::{ITEM_HOOK, PluginScope, implements_hook, session_plugins};
 use super::{
-    FixtureLookup, Unread, home_lookup, lookup_fixture, marking_classes_of, overridden_fixture,
-    parametrize_marker, parametrized_names, requested_fixture_names, searched_conftests,
+    FixtureLookup, RoleReading, Unread, home_lookup, lookup_fixture, marking_classes_of,
+    overridden_fixture, parametrize_marker, parametrized_names, requested_fixture_names,
+    searched_conftests,
 };
 use crate::types::infer::original_class_type;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
@@ -57,15 +56,21 @@ pub(super) const ANYIO_BACKEND: &str = "anyio_backend";
 
 /// every name pytest may check a `parametrize` mark of `test` against, or `None` when they cannot
 /// be bounded (see the module docs)
+pub(super) fn fixture_closure<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+) -> Option<&'db [Name]> {
+    super::project::assert_outside_home("fixture_closure");
+    fixture_closure_query(db, test)
+}
+
+/// see [`fixture_closure`]
 #[salsa::tracked(
     returns(as_deref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn fixture_closure<'db>(
-    db: &'db dyn Db,
-    test: FunctionType<'db>,
-) -> Option<Box<[Name]>> {
+fn fixture_closure_query<'db>(db: &'db dyn Db, test: FunctionType<'db>) -> Option<Box<[Name]>> {
     // pytest checks the marks of the test collected under each node against the names it computes
     // there, so a name any node's closure holds may be used
     let mut closure: FxIndexSet<Name> = FxIndexSet::default();
@@ -77,7 +82,14 @@ pub(super) fn fixture_closure<'db>(
         if node.open {
             return None;
         }
-        closure.extend(closure_at(db, test, node.module, &node.classes, &lookup)?);
+        closure.extend(closure_at(
+            db,
+            test,
+            node.module,
+            &node.classes,
+            RoleReading::Collected,
+            &lookup,
+        )?);
     }
     Some(closure.into_iter().collect())
 }
@@ -93,6 +105,7 @@ pub(super) fn home_fixture_closure<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
+    let _home = super::project::HomeComputation::enter("home_fixture_closure");
     let node = home_node(db, test.definition(db));
     // a fixture asking for its own name asks for the one it overrides at the test's home
     let lookup = |requester: Option<FunctionType<'db>>, name: &Name| match requester {
@@ -101,9 +114,16 @@ pub(super) fn home_fixture_closure<'db>(
             .unwrap_or(FixtureLookup::Undetermined(Unread::Plugins(node.module))),
     };
     Some(
-        closure_at(db, test, node.module, &node.classes, &lookup)?
-            .into_iter()
-            .collect(),
+        closure_at(
+            db,
+            test,
+            node.module,
+            &node.classes,
+            RoleReading::Home,
+            &lookup,
+        )?
+        .into_iter()
+        .collect(),
     )
 }
 
@@ -126,12 +146,21 @@ pub struct AutouseFixture<'db> {
 /// a name the test asks the fixtures for itself is left out, being in its signature already, and so
 /// is one a `parametrize` mark passes it directly, which `getfixtureclosure` sets no fixture up for.
 /// a parameter with a default asks for nothing, so the name it spells is autoused all the same
+pub(super) fn test_autouse_fixtures<'db>(
+    db: &'db dyn Db,
+    test: FunctionType<'db>,
+) -> Option<&'db [AutouseFixture<'db>]> {
+    super::project::assert_outside_home("test_autouse_fixtures");
+    test_autouse_fixtures_query(db, test)
+}
+
+/// see [`test_autouse_fixtures`]
 #[salsa::tracked(
     returns(as_deref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn test_autouse_fixtures<'db>(
+fn test_autouse_fixtures_query<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<Box<[AutouseFixture<'db>]>> {
@@ -174,7 +203,8 @@ pub(super) fn test_autouse_fixtures<'db>(
                         if !fixtures.insert(*fixture) {
                             continue;
                         }
-                        if let (requests, Some(function)) = fixture_requests(db, *fixture)?
+                        if let (requests, Some(function)) =
+                            fixture_requests(db, *fixture, RoleReading::Collected)?
                             && requests.contains(&name)
                         {
                             requesters.push(function);
@@ -197,12 +227,14 @@ pub(super) fn test_autouse_fixtures<'db>(
 
 /// the names pytest computes for `test` collected from `file` under `classes`, or `None` when they
 /// cannot be bounded. `lookup` looks a name up for the test, or, given the fixture asking for its
-/// own name, for that fixture
+/// own name, for that fixture, and `roles` reads the roles of the test and of the fixtures, which
+/// decide the names each asks for
 fn closure_at<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
     file: ProgramFile<'db>,
     classes: &[Definition<'db>],
+    roles: RoleReading,
     lookup: &dyn Fn(Option<FunctionType<'db>>, &Name) -> FixtureLookup<'db>,
 ) -> Option<FxIndexSet<Name>> {
     let env = &ProgramEnvironment::from_file(test.program_file(db));
@@ -224,7 +256,7 @@ fn closure_at<'db>(
         initial.extend(session.usefixtures()?.iter().cloned());
     }
     initial.extend(usefixtures_names(db, env, test, file, classes)?);
-    initial.extend(fixture_argument_names(db, test)?.iter().cloned());
+    initial.extend(roles.argument_names(db, test)?.iter().cloned());
 
     if conftests
         .iter()
@@ -265,7 +297,7 @@ fn closure_at<'db>(
         match lookup(requester, &name) {
             FixtureLookup::Found(fixtures) => {
                 for (fixture, _) in fixtures {
-                    let (requests, function) = fixture_requests(db, fixture)?;
+                    let (requests, function) = fixture_requests(db, fixture, roles)?;
                     for request in requests {
                         if request == name {
                             pending.push((request, Some(function?)));
@@ -313,15 +345,17 @@ pub(super) fn serving_scopes<'db>(
 }
 
 /// what the fixture `definition` declares asks for, with the function to look up from for what it
-/// overrides, or `None` when that is not known
+/// overrides, or `None` when that is not known. `roles` reads the role of a fixture's function,
+/// which decides the names it asks for
 pub(super) fn fixture_requests<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
+    roles: RoleReading,
 ) -> Option<(Box<[Name]>, Option<FunctionType<'db>>)> {
     match definition.kind(db) {
         DefinitionKind::Function(_) => {
             let function = infer_definition_types(db, definition).function_type(definition)?;
-            Some((fixture_argument_names(db, function)?.into(), Some(function)))
+            Some((roles.argument_names(db, function)?.into(), Some(function)))
         }
         DefinitionKind::Assignment(_) => {
             let function = fixture_function(db, definition)?;

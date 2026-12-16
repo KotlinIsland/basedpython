@@ -19,7 +19,7 @@ use ty_python_core::semantic_index;
 
 use ty_module_resolver::KnownModule;
 
-use super::collected_role;
+use super::RoleReading;
 use super::fixtures::is_known_class_instance;
 use super::is_pytest_fixture;
 use crate::Db;
@@ -32,7 +32,8 @@ use crate::types::{
 };
 
 /// the names pytest certainly asks the fixtures for when it calls `function`, a test or a
-/// fixture, in the order of its parameters
+/// fixture, in the order of its parameters, as the check pass and the editor read its role (see
+/// [`collected_role`](super::collected_role))
 ///
 /// a parameter left out is either not filled from a fixture, or not known to be. none is known
 /// where a decorator may change the signature pytest reads (see [`fixture_argument_names`])
@@ -45,21 +46,56 @@ pub(in crate::types) fn requested_fixture_names<'db>(
 
 /// the names pytest asks the fixtures for when it calls `function`, a test or a fixture, in the
 /// order of its parameters, or `None` when they are not known: where a decorator may change the
-/// signature pytest reads, or `function` is not one pytest calls
+/// signature pytest reads, or `function` is not one pytest calls. the role is read as the check
+/// pass and the editor read it, which may read the project (see
+/// [`collected_role`](super::collected_role))
+pub(super) fn fixture_argument_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<&'db [Name]> {
+    super::project::assert_outside_home("fixture_argument_names");
+    fixture_argument_names_query(db, function)
+}
+
+/// see [`fixture_argument_names`]
 #[salsa::tracked(
     returns(as_deref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn fixture_argument_names<'db>(
+fn fixture_argument_names_query<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
-    let reading = signature_reading(db, function)?;
+    argument_names(db, function, RoleReading::Collected)
+}
+
+/// see [`fixture_argument_names`], with the role at home (see
+/// [`function_framework_role`](crate::types::dedicated::role::function_framework_role))
+#[salsa::tracked(
+    returns(as_deref),
+    cycle_initial = |_, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+pub(super) fn home_fixture_argument_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+) -> Option<Box<[Name]>> {
+    let _home = super::project::HomeComputation::enter("home_fixture_argument_names");
+    argument_names(db, function, RoleReading::Home)
+}
+
+/// see [`fixture_argument_names`], with the role read by `reading`
+fn argument_names<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    reading: RoleReading,
+) -> Option<Box<[Name]>> {
+    let signature = signature_reading(db, function, reading)?;
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);
     Some(
-        parameters_pytest_reads(&node.parameters, reading.receiver, reading.patched)?
+        parameters_pytest_reads(&node.parameters, signature.receiver, signature.patched)?
             .into_iter()
             .map(|parameter| parameter.parameter.name.id.clone())
             .collect(),
@@ -82,7 +118,7 @@ pub(in crate::types) fn fills_parameter<'db>(
     function: FunctionType<'db>,
     slot: ParameterSlot,
 ) -> bool {
-    let Some(reading) = signature_reading(db, function) else {
+    let Some(reading) = signature_reading(db, function, RoleReading::Collected) else {
         return false;
     };
     let module = parsed_module(db, function.python_file(db)).load(db);
@@ -114,7 +150,7 @@ pub(in crate::types) fn fills_parameter<'db>(
 /// then a patch's wrapper, whose list of patches a patch of a subclass appends to (see
 /// [`super::verification`])
 pub(super) fn is_patched<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Option<bool> {
-    Some(signature_reading(db, function)?.patched > 0)
+    Some(signature_reading(db, function, RoleReading::Collected)?.patched > 0)
 }
 
 /// what pytest drops from the parameters of a function it calls before it asks the fixtures for
@@ -126,12 +162,14 @@ struct SignatureReading {
 }
 
 /// how pytest reads the signature of `function`, a test or a fixture, or `None` when a decorator
-/// may change the signature it reads, or `function` is not one pytest calls
+/// may change the signature it reads, or `function` is not one pytest calls, with its role read by
+/// `reading`
 fn signature_reading<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
+    reading: RoleReading,
 ) -> Option<SignatureReading> {
-    let role = collected_role(db, function)?;
+    let role = reading.role(db, function)?;
     let definition = function.definition(db);
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = function.node(db, function.file(db), &module);

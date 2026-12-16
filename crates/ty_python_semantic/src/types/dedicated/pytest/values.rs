@@ -183,12 +183,18 @@ pub(super) struct NodeMarks<'db> {
 /// among them, which may be a fixture whose type is recovered from a body that reads
 /// `request.param` (see [`request_params`]). the fixpoint starts from a test with no nodes,
 /// whose names are left to its fixtures
+pub(super) fn test_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> &'db [NodeMarks<'db>] {
+    super::project::assert_outside_home("test_marks");
+    test_marks_query(db, test)
+}
+
+/// see [`test_marks`]
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn test_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> Box<[NodeMarks<'db>]> {
+fn test_marks_query<'db>(db: &'db dyn Db, test: Definition<'db>) -> Box<[NodeMarks<'db>]> {
     if is_generator_test(db, test) {
         return Box::default();
     }
@@ -626,6 +632,7 @@ pub(super) fn binding_value_type<'db>(
     value: NodeIndex,
     declared: Option<Type<'db>>,
 ) -> Type<'db> {
+    let _home = super::project::HomeComputation::enter("binding_value_type");
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let AnyRootNodeRef::Expr(node) = module.get_by_index(value) else {
         return Type::unknown();
@@ -681,12 +688,21 @@ pub(super) fn direct_names<'db>(
 
 /// each name the `parametrize` marks of the test the function `test` defines may pass it directly
 /// under some node, with what they pass it (see [`direct_values`])
+fn test_direct_values<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> &'db [(Name, DirectValues<'db>)] {
+    super::project::assert_outside_home("test_direct_values");
+    test_direct_values_query(db, test)
+}
+
+/// see [`test_direct_values`]
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn test_direct_values<'db>(
+fn test_direct_values_query<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> Box<[(Name, DirectValues<'db>)]> {
@@ -719,6 +735,7 @@ fn home_test_direct_values<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> Box<[(Name, DirectValues<'db>)]> {
+    let _home = super::project::HomeComputation::enter("home_test_direct_values");
     if is_generator_test(db, test) {
         return Box::default();
     }
@@ -855,15 +872,21 @@ fn direct_values_under<'db>(nodes: &[NodeMarks<'db>]) -> Box<[(Name, DirectValue
 ///
 /// the modules read here may hold the fixture through a star import, which infers it, and the
 /// fixpoint starts from a parameter that is not read
+pub(super) fn request_params<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> Option<&'db RequestParams> {
+    super::project::assert_outside_home("request_params");
+    request_params_query(db, fixture)
+}
+
+/// see [`request_params`]
 #[salsa::tracked(
     returns(as_ref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn request_params<'db>(
-    db: &'db dyn Db,
-    fixture: Definition<'db>,
-) -> Option<RequestParams> {
+fn request_params_query<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Option<RequestParams> {
     let file = fixture.program_file(db);
     let program = file.program(db);
     // a plugin's fixture serves the tests of any project that installs it
@@ -1017,6 +1040,7 @@ pub(super) fn home_request_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Option<Box<[PassedValue<'db>]>> {
+    let _home = super::project::HomeComputation::enter("home_request_params");
     let file = fixture.program_file(db);
     if is_installed(db, file) {
         return None;
@@ -1291,6 +1315,7 @@ pub(super) fn declared_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Option<DeclaredParams<'db>> {
+    let _home = super::project::HomeComputation::enter("declared_params");
     fixture_params(db, fixture)
 }
 

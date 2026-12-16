@@ -18,38 +18,46 @@ use ruff_db::files::system_path_to_file;
 use crate::Db;
 use crate::db::tests::{TestDb, TestDbBuilder};
 
-/// the tracked queries that read the whole project. none of them may run beneath the head of a
-/// cycle. this sees a query where it executes: one already computed before a cycle forms and read
-/// again inside it emits no event, which the plan's debug assertion covers
+/// the tracked queries that read the whole project which a check of [`PROJECT`] runs. none of
+/// them may run beneath the head of a cycle. this sees a query where it executes: one already
+/// computed before a cycle forms and read again inside it emits no event, which the debug
+/// assertion of every project-wide query covers (see [`super::project`])
 const PROJECT_QUERIES: &[&str] = &[
-    "added_hookspecs",
-    "aliased_functions",
-    "collected_conftests",
-    "collected_elsewhere",
-    "collected_files",
-    "collected_test_modules",
-    "fixture_nodes",
-    "item_tree",
-    "marked_tests",
-    "marker_registry",
-    "module_autouse_names",
-    "module_collection",
-    "node_direct_names",
-    "node_fixtures",
-    "project_collection",
-    "project_conftests",
-    "project_conftests_may_change",
-    "project_conventions",
-    "project_importers",
-    "project_names_plugins",
-    "session_hook_scopes",
-    "session_may_change_cases",
-    "supplying_modules",
-    "test_marks",
-    "test_module_plugins",
-    "test_nodes",
-    "unknown_fixture_strings",
-    "unnamed_module_collection",
+    "added_hookspecs_query",
+    "aliased_functions_query",
+    "collected_conftests_query",
+    "collected_elsewhere_query",
+    "collected_files_query",
+    "collected_test_modules_query",
+    "directory_supplies_query",
+    "fixture_argument_names_query",
+    "fixture_lookup_query",
+    "fixture_nodes_query",
+    "function_registrations_query",
+    "item_tree_query",
+    "marked_tests_query",
+    "marker_registry_query",
+    "module_autouse_names_query",
+    "module_collection_query",
+    "module_failures_query",
+    "module_registrations_query",
+    "node_direct_names_query",
+    "node_fixtures_query",
+    "project_collection_query",
+    "project_conftests_query",
+    "project_conftests_may_change_query",
+    "project_conventions_query",
+    "project_importers_query",
+    "project_names_plugins_query",
+    "session_hook_scopes_query",
+    "session_may_change_cases_query",
+    "supplying_modules_query",
+    "test_direct_values_query",
+    "test_marks_query",
+    "test_module_plugins_query",
+    "test_nodes_query",
+    "unknown_fixture_strings_query",
+    "unnamed_module_collection_query",
 ];
 
 /// a cycle that has not settled after this many executions of its head is not settling

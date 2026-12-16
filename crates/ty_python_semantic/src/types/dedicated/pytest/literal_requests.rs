@@ -88,14 +88,23 @@ impl<'db> LiteralFixtureRequest<'db> {
 /// `request` pytest gives a test or a fixture. a string pytest resolves to no fixture the checker reads is left out, and so is
 /// one a `parametrize` mark of the test passes directly, which pytest does not look up
 ///
-/// a mark applies to a test under each node it is collected under (see [`super::nodes`]): a mark
+/// a mark applies to a test under each node it is collected under (see `nodes`): a mark
 /// of a class to the tests it collects, its bases' among them, and the module's `pytestmark` to
 /// the tests collected from the module. its string is looked up from each of those nodes
 ///
 /// a mark's argument written in another module, through a mark that module binds to a name, is
 /// left out of both, and a string written of several parts, which has no one range, too
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub fn literal_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db [LiteralFixtureRequest<'db>] {
+    super::project::assert_outside_home("literal_fixture_requests");
+    literal_fixture_requests_query(db, file)
+}
+
+/// see [`literal_fixture_requests`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn literal_fixture_requests_query<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[LiteralFixtureRequest<'db>]> {
@@ -112,8 +121,17 @@ pub fn literal_fixture_requests<'db>(
 ///
 /// the test asks for these fixtures by its parameters, or the strings of its `usefixtures` marks,
 /// which name them again, so these are not requests of their own
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub fn indirect_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db [LiteralFixtureRequest<'db>] {
+    super::project::assert_outside_home("indirect_fixture_requests");
+    indirect_fixture_requests_query(db, file)
+}
+
+/// see [`indirect_fixture_requests`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn indirect_fixture_requests_query<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[LiteralFixtureRequest<'db>]> {
@@ -220,8 +238,17 @@ pub(super) struct UnknownFixtureString<'db> {
 /// [`super::marks_may_be_unread`] and [`super::may_be_xfailed`])
 ///
 /// the strings of `request.getfixturevalue` calls are reported as their calls are inferred
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn unknown_fixture_strings<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db [UnknownFixtureString<'db>] {
+    super::project::assert_outside_home("unknown_fixture_strings");
+    unknown_fixture_strings_query(db, file)
+}
+
+/// see [`unknown_fixture_strings`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn unknown_fixture_strings_query<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[UnknownFixtureString<'db>]> {
@@ -472,8 +499,14 @@ struct MarkedTests<'db> {
     by_module: FxHashMap<ProgramFile<'db>, Box<[(Definition<'db>, CollectionNode<'db>)]>>,
 }
 
+fn marked_tests<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db MarkedTests<'db> {
+    super::project::assert_outside_home("marked_tests");
+    marked_tests_query(db, program)
+}
+
+/// see [`marked_tests`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn marked_tests<'db>(db: &'db dyn Db, program: Program<'db>) -> MarkedTests<'db> {
+fn marked_tests_query<'db>(db: &'db dyn Db, program: Program<'db>) -> MarkedTests<'db> {
     let mut collected: FxHashSet<Definition<'db>> = FxHashSet::default();
     let mut by_module: FxHashMap<
         ProgramFile<'db>,
@@ -962,8 +995,17 @@ pub(super) struct UnreadRequest {
 
 /// the requests by name `file` makes that [`fixture_strings`] does not read (see
 /// [`UnreadRequest`])
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn unread_fixture_requests<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db [UnreadRequest] {
+    super::project::assert_outside_home("unread_fixture_requests");
+    unread_fixture_requests_query(db, file)
+}
+
+/// see [`unread_fixture_requests`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn unread_fixture_requests_query<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Box<[UnreadRequest]> {

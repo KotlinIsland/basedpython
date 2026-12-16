@@ -111,6 +111,7 @@ pub fn function_framework_role<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<FunctionFrameworkRole> {
+    let _home = pytest::HomeComputation::enter("function_framework_role");
     if pytest::is_fixture_function(db, function) {
         return Some(FunctionFrameworkRole::PytestFixture);
     }

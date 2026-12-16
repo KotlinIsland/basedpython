@@ -92,11 +92,17 @@ pub struct TestCase {
 
 /// the cases pytest makes of the test `binding` binds, in the order it makes them: none for a test
 /// it does not parametrize, or `None` when they are not known (see the module docs)
-#[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn binding_cases<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
-) -> Option<Box<[TestCase]>> {
+) -> Option<&'db [TestCase]> {
+    super::project::assert_outside_home("binding_cases");
+    binding_cases_query(db, binding)
+}
+
+/// see [`binding_cases`]
+#[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
+fn binding_cases_query<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Option<Box<[TestCase]>> {
     let test = pytest_test_for_binding(db, binding)?;
     // pytest's unittest support runs a `TestCase` method as it is
     if test.kind() != PytestTestKind::Pytest {
@@ -238,8 +244,14 @@ pub(super) fn case_options<'db>(
 /// pytest calls through the configuration (`config.hook`) whatever directory the conftest serves,
 /// or either hook of a plugin any module or conftest it may collect registers, as the hooks of a
 /// plugin are called for every module collected once it is registered
+pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db bool {
+    super::project::assert_outside_home("session_may_change_cases");
+    session_may_change_cases_query(db, program)
+}
+
+/// see [`session_may_change_cases`]
 #[salsa::tracked]
-pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+fn session_may_change_cases_query<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     let conftests = collected_conftests(db, program);
     if conftests.iter().any(|conftest| {
         implements_hook(
@@ -266,7 +278,7 @@ pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'d
 fn asyncio_leaves_cases<'db>(db: &'db dyn Db, function: Definition<'db>) -> bool {
     let is_async = may_be_coroutine_test(db, function);
     test_nodes(db, function).iter().all(|(node, _)| {
-        !*asyncio_may_fail_collection(db, node.module)
+        !asyncio_may_fail_collection(db, node.module)
             && (!is_async
                 || session_plugins(db, node.module)
                     .iter()
@@ -313,8 +325,14 @@ fn may_have_asyncio_mark<'db>(
 /// wrapper does for an asynchronous generator test it runs, which is any in its auto mode and one
 /// with an `asyncio` mark in its strict mode, where the warning filters may make an error of the
 /// warning it issues for it
-#[salsa::tracked]
 fn asyncio_may_fail_collection<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
+    super::project::assert_outside_home("asyncio_may_fail_collection");
+    *asyncio_may_fail_collection_query(db, module)
+}
+
+/// see [`asyncio_may_fail_collection`]
+#[salsa::tracked]
+fn asyncio_may_fail_collection_query<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
     let sessions: Vec<&SessionPlugins<'db>> = session_plugins(db, module)
         .iter()
         .filter(|session| {
@@ -370,7 +388,7 @@ fn may_have_loop_factories<'db>(
     session: &SessionPlugins<'db>,
 ) -> bool {
     session.has_loop_factories()
-        || *session_may_have_loop_factories(db, module.program(db))
+        || session_may_have_loop_factories(db, module.program(db))
         || session.conftests().iter().any(|conftest| {
             implements_hook(db, PluginScope::Module(*conftest), LOOP_FACTORIES_HOOK)
         })
@@ -379,8 +397,14 @@ fn may_have_loop_factories<'db>(
 /// whether a plugin any module or conftest a session may collect registers implements
 /// `pytest_asyncio_loop_factories`, as the hooks of a plugin are called for every module collected
 /// once it is registered
-#[salsa::tracked]
 fn session_may_have_loop_factories<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    super::project::assert_outside_home("session_may_have_loop_factories");
+    *session_may_have_loop_factories_query(db, program)
+}
+
+/// see [`session_may_have_loop_factories`]
+#[salsa::tracked]
+fn session_may_have_loop_factories_query<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     collected_test_modules(db, program)
         .iter()
         .chain(collected_conftests(db, program))
@@ -436,6 +460,7 @@ fn import_may_fail_parameter_marks<'db>(db: &'db dyn Db, file: ProgramFile<'db>)
             walk_expr(self, expression);
         }
     }
+    let _home = super::project::HomeComputation::enter("import_may_fail_parameter_marks");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut finder = Finder::default();
     finder.visit_body(module.suite());
@@ -513,6 +538,7 @@ fn module_rebinds<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleRebinds
             walk_expr(self, expression);
         }
     }
+    let _home = super::project::HomeComputation::enter("module_rebinds");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut finder = Finder::default();
     finder.visit_body(module.suite());

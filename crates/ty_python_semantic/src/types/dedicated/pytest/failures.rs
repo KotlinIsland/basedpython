@@ -117,11 +117,14 @@ pub(super) struct ModuleFailures<'db> {
 }
 
 /// the errors pytest raises collecting `module` (see [`ModuleFailures`])
+fn module_failures<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> &'db ModuleFailures<'db> {
+    super::project::assert_outside_home("module_failures");
+    module_failures_query(db, module)
+}
+
+/// see [`module_failures`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-pub(super) fn module_failures<'db>(
-    db: &'db dyn Db,
-    module: ProgramFile<'db>,
-) -> ModuleFailures<'db> {
+fn module_failures_query<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> ModuleFailures<'db> {
     let mut import = marked_fixtures(db, module);
     import.extend(refused_parameter_sets(db, module));
     import.extend(refused_marks(db, module));

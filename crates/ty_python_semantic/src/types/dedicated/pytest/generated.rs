@@ -157,6 +157,7 @@ pub(super) fn module_generated_arguments<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<GeneratedArguments> {
+    let _home = super::project::HomeComputation::enter("module_generated_arguments");
     module_hook_effects(db, file)
         .as_ref()
         .map(|effects| effects.arguments.clone())
@@ -169,6 +170,7 @@ pub(super) fn module_hook_effects<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> Option<HookEffects> {
+    let _home = super::project::HomeComputation::enter("module_hook_effects");
     let binds = super::plugins::binds_symbol(db, file, GENERATE_TESTS_HOOK);
     let specnamed = super::plugins::specnamed_hooks(db, file);
     if !binds && specnamed.implementing(GENERATE_TESTS_HOOK).next().is_none() {

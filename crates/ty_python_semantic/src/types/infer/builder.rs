@@ -439,6 +439,10 @@ impl SourcePlace<'_> {
 pub(super) struct TypeInferenceBuilder<'db, 'ast> {
     context: InferContext<'db, 'ast>,
 
+    /// inference answers pytest's questions from a definition's home alone (see
+    /// [`pytest::HomeComputation`])
+    _home: pytest::HomeComputation,
+
     index: &'db SemanticIndex<'db>,
     region: InferenceRegion<'db>,
 
@@ -900,6 +904,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         context.set_root(region.root(db, module));
         Self {
             context,
+            _home: pytest::HomeComputation::enter("type inference"),
             index,
             region,
             scope,
@@ -19428,6 +19433,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Consume the results already collected by this builder without compacting them.
     fn into_expression_cache_entry(self) -> FullExpressionCacheEntry<'db> {
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             expressions,
@@ -19506,6 +19512,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.infer_region();
 
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             expressions,
@@ -19664,6 +19671,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             expressions,
@@ -19733,6 +19741,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     fn finish_inferred_definition(self, definition: Definition<'db>) -> DefinitionInference<'db> {
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             expressions,
@@ -19910,6 +19919,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.infer_region();
 
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             string_annotations,
@@ -20010,6 +20020,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // exists, and a boolean operation one reads as a type is recorded in it for the region
         self.reachability_cache();
         let Self {
+            _home: _,
             region,
             index,
             cycle_recovery,
@@ -20094,6 +20105,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Extend the current region with the results of a speculative [`TypeInferenceBuilder`].
     fn extend(&mut self, other: Self) {
         let Self {
+            _home: _,
             legacy_aliases,
             context,
             expressions,

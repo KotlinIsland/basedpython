@@ -142,10 +142,10 @@ pub(super) fn read_parameter_request<'db>(
             .clone()
     })?;
     let function = parameter_function(db, parameter, roles)?;
-    if fixture_argument_names(db, function).is_none() {
+    if roles.argument_names(db, function).is_none() {
         return Some(ParameterRequest::Undetermined);
     }
-    if !is_fixture_request(db, function, &name) {
+    if !roles.is_fixture_request(db, function, &name) {
         return None;
     }
     Some(match roles.lookup(db, function, &name) {

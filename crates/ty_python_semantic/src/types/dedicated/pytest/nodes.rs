@@ -171,15 +171,21 @@ type Held<'db> = (Collected<'db>, bool);
 /// reading a binding that is not a `def`, a `class` or an import infers it, which may infer the
 /// body of a test whose requests are looked up among these very nodes. a module that collects
 /// nothing is the fixpoint's start
+pub(super) fn module_collection<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db ModuleCollection<'db> {
+    super::project::assert_outside_home("module_collection");
+    module_collection_query(db, file)
+}
+
+/// see [`module_collection`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| ModuleCollection::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn module_collection<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> ModuleCollection<'db> {
+fn module_collection_query<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleCollection<'db> {
     if !is_pytest_test_file(db, file) {
         return ModuleCollection::default();
     }
@@ -201,12 +207,21 @@ pub(super) fn module_collection_when_named<'db>(
 
 /// the tests pytest collects from `file`, a module not named as a test module, when a run names
 /// it (see [`module_collection_when_named`])
+fn unnamed_module_collection<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+) -> &'db ModuleCollection<'db> {
+    super::project::assert_outside_home("unnamed_module_collection");
+    unnamed_module_collection_query(db, file)
+}
+
+/// see [`unnamed_module_collection`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| ModuleCollection::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn unnamed_module_collection<'db>(
+fn unnamed_module_collection_query<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> ModuleCollection<'db> {
@@ -485,12 +500,22 @@ impl<'db> Collector<'db> {
 
 /// the names the `parametrize` marks of the tests collected under the node at `position` among
 /// the nodes of `module` may pass them directly
+fn node_direct_names<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    position: usize,
+) -> &'db DirectNames {
+    super::project::assert_outside_home("node_direct_names");
+    node_direct_names_query(db, module, position)
+}
+
+/// see [`node_direct_names`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _, _| DirectNames { any: true, names: Box::default() },
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn node_direct_names<'db>(
+fn node_direct_names_query<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     position: usize,
@@ -680,6 +705,7 @@ fn held_type<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Type<'db> {
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn collected_by_type<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Box<[Collected<'db>]> {
+    let _home = super::project::HomeComputation::enter("collected_by_type");
     let ty = held_type(db, binding);
     let elements = match ty {
         Type::Union(union) => union.elements(db).to_vec(),
@@ -754,15 +780,18 @@ pub(super) struct ProjectCollection<'db> {
 
 /// the tests of every test module below the project's first-party roots (see
 /// [`ProjectCollection`])
+fn project_collection<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db ProjectCollection<'db> {
+    super::project::assert_outside_home("project_collection");
+    project_collection_query(db, program)
+}
+
+/// see [`project_collection`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| ProjectCollection::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn project_collection<'db>(
-    db: &'db dyn Db,
-    program: Program<'db>,
-) -> ProjectCollection<'db> {
+fn project_collection_query<'db>(db: &'db dyn Db, program: Program<'db>) -> ProjectCollection<'db> {
     let modules = collected_test_modules(db, program);
 
     let mut tests: FxHashMap<Definition<'db>, FxIndexMap<CollectionNode<'db>, bool>> =
@@ -828,8 +857,17 @@ pub(super) fn project_collection<'db>(
 
 /// for each file, the test modules other than it that collect a test it defines, or a test under a
 /// class it defines, whose marks it may then write
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn collected_elsewhere<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
+    super::project::assert_outside_home("collected_elsewhere");
+    collected_elsewhere_query(db, program)
+}
+
+/// see [`collected_elsewhere`]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn collected_elsewhere_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
@@ -887,8 +925,17 @@ fn asyncio_may_not_run<'db>(
 
 /// the test modules a run of pytest with no path given finds below the project's first-party
 /// roots, in the order it finds them (see [`walks`])
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn collected_test_modules<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db [ProgramFile<'db>] {
+    super::project::assert_outside_home("collected_test_modules");
+    collected_test_modules_query(db, program)
+}
+
+/// see [`collected_test_modules`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn collected_test_modules_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Box<[ProgramFile<'db>]> {
@@ -911,8 +958,17 @@ pub(super) fn collected_test_modules<'db>(
 
 /// the `conftest.py` files of the directories a run of pytest with no path given looks in for
 /// tests below the project's first-party roots (see [`walks`])
-#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn collected_conftests<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db [ProgramFile<'db>] {
+    super::project::assert_outside_home("collected_conftests");
+    collected_conftests_query(db, program)
+}
+
+/// see [`collected_conftests`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn collected_conftests_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Box<[ProgramFile<'db>]> {
@@ -1239,6 +1295,7 @@ fn function_declared_options<'db>(db: &'db dyn Db, function: Definition<'db>) ->
         }
     }
 
+    let _home = super::project::HomeComputation::enter("function_declared_options");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return DeclaredOptions::default();
     };
@@ -1497,8 +1554,17 @@ fn collection_hooks_may_affect<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -
 /// the session sees, through which it may change any test the run collects (see
 /// [`SESSION_COLLECTION_HOOKS`] and [`hooks_may_affect`]). where the project's modules are not
 /// known one may
+pub(super) fn project_conftests_may_change<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db bool {
+    super::project::assert_outside_home("project_conftests_may_change");
+    project_conftests_may_change_query(db, program)
+}
+
+/// see [`project_conftests_may_change`]
 #[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
-pub(super) fn project_conftests_may_change<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+fn project_conftests_may_change_query<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     let Some(modules) = super::project_index::project_modules(db, program) else {
         return true;
     };
@@ -1529,6 +1595,7 @@ const DJANGO_TAG_HOOKS: [&str; 2] = ["pytest_collectstart", "pytest_itemcollecte
 /// pytest-django's plugin, the module `pytest_django.plugin` as `program` resolves it
 #[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
 fn django_plugin<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<ProgramFile<'db>> {
+    let _home = super::project::HomeComputation::enter("django_plugin");
     let module = resolve_real_module_confident(
         db,
         program.resolver_environment(db),
@@ -1652,8 +1719,17 @@ pub(super) fn module_hook_scopes<'db>(
 /// the `conftest.py` files and plugins a session that collects the project's tests loads, with
 /// those they register while pytest runs (see [`module_hook_scopes`] and [`with_registered`]),
 /// `None` when one of those is not read
-#[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
 fn session_hook_scopes<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Option<&'db [PluginScope<'db>]> {
+    super::project::assert_outside_home("session_hook_scopes");
+    session_hook_scopes_query(db, program)
+}
+
+/// see [`session_hook_scopes`]
+#[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
+fn session_hook_scopes_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<Box<[PluginScope<'db>]>> {
@@ -1991,6 +2067,7 @@ fn function_may_change_options<'db>(
         }
     }
 
+    let _home = super::project::HomeComputation::enter("function_may_change_options");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return true;
     };
@@ -2060,6 +2137,7 @@ fn runtime_registrations<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> RuntimeRegistrations<'db> {
+    let _home = super::project::HomeComputation::enter("runtime_registrations");
     let mut found = RuntimeRegistrations::default();
     let importing = ImportingFile::File(file.file(db), file.resolver_environment(db));
     let Some(hookspec) = ModuleName::new_static("_pytest.hookspec")
@@ -2254,6 +2332,7 @@ fn function_registrations<'db>(
         }
     }
 
+    let _home = super::project::HomeComputation::enter("function_registrations");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return RuntimeRegistrations::default();
     };
@@ -2342,6 +2421,7 @@ fn function_may_affect_items<'db>(
     function: Definition<'db>,
     spec: Option<Definition<'db>>,
 ) -> bool {
+    let _home = super::project::HomeComputation::enter("function_may_affect_items");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return true;
     };
@@ -3441,6 +3521,7 @@ pub(super) fn module_skips<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bo
         }
     }
 
+    let _home = super::project::HomeComputation::enter("module_skips");
     let parsed = parsed_module(db, module.python_file(db)).load(db);
     let index = semantic_index(db, module);
     let future_annotations = parsed.suite().iter().any(|statement| {
@@ -4189,12 +4270,23 @@ struct CollectedFiles<'db> {
 /// does not look in: a virtual environment, and those `norecursedirs` names, as
 /// `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the virtual
 /// environments are left out
+fn collected_files<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    directory: File,
+    norecursedirs: Option<Patterns>,
+) -> &'db CollectedFiles<'db> {
+    super::project::assert_outside_home("collected_files");
+    collected_files_query(db, program, directory, norecursedirs)
+}
+
+/// see [`collected_files`]
 #[allow(
     clippy::needless_pass_by_value,
     reason = "Salsa requires owned query keys, and lint expectations cannot observe diagnostics from the generated function"
 )]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn collected_files<'db>(
+fn collected_files_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: File,
@@ -4278,12 +4370,21 @@ fn is_not_recursed_into(path: &SystemPath, patterns: &[Box<str>]) -> bool {
 /// there is never reported: the binding that would give pytest the test there may not, the run may
 /// leave the module out, or the test may be skipped before its fixtures are set up. so is the node
 /// where it is declared when the project's walk does not collect it there
+pub(super) fn test_nodes<'db>(
+    db: &'db dyn Db,
+    test: Definition<'db>,
+) -> &'db [(CollectionNode<'db>, bool)] {
+    super::project::assert_outside_home("test_nodes");
+    test_nodes_query(db, test)
+}
+
+/// see [`test_nodes`]
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |db, _, _, test: Definition<'db>| Box::new([(home_node(db, test), false)]),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn test_nodes<'db>(
+fn test_nodes_query<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> Box<[(CollectionNode<'db>, bool)]> {
@@ -4408,8 +4509,14 @@ fn may_collect_name<'db>(
 }
 
 /// the conventions of every test module of [`collected_test_modules`], each naming once
+fn project_conventions<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db CollectionConventions {
+    super::project::assert_outside_home("project_conventions");
+    project_conventions_query(db, program)
+}
+
+/// see [`project_conventions`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn project_conventions<'db>(db: &'db dyn Db, program: Program<'db>) -> CollectionConventions {
+fn project_conventions_query<'db>(db: &'db dyn Db, program: Program<'db>) -> CollectionConventions {
     merged_conventions(db, collected_test_modules(db, program).iter().copied())
 }
 
@@ -4422,12 +4529,18 @@ fn project_conventions<'db>(db: &'db dyn Db, program: Program<'db>) -> Collectio
 /// that what may not be there at runtime is not left out. so a function the collection finds this
 /// way is among these, and a function neither among these nor collected by its own name is never
 /// among the project's tests (see [`collected_beyond_home`])
+fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [Definition<'db>] {
+    super::project::assert_outside_home("aliased_functions");
+    aliased_functions_query(db, program)
+}
+
+/// see [`aliased_functions`]
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Definition<'db>]> {
+fn aliased_functions_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[Definition<'db>]> {
     let mut aliased: FxIndexSet<Definition<'db>> = FxIndexSet::default();
     let mut classes: FxHashSet<Definition<'db>> = FxHashSet::default();
     let mut scopes: Vec<ScopeId<'db>> = collected_test_modules(db, program)
@@ -4525,12 +4638,21 @@ pub(super) fn home_node<'db>(db: &'db dyn Db, test: Definition<'db>) -> Collecti
 /// a fixture no test uses is never called, so what it is given cannot be wrong. it is looked up
 /// for every node that sees it, as for a test that may come to use it, or from where it is
 /// declared when no node sees it
+pub(super) fn fixture_nodes<'db>(
+    db: &'db dyn Db,
+    fixture: Definition<'db>,
+) -> &'db [(CollectionNode<'db>, DirectNames)] {
+    super::project::assert_outside_home("fixture_nodes");
+    fixture_nodes_query(db, fixture)
+}
+
+/// see [`fixture_nodes`]
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |_, _, _, _| Box::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn fixture_nodes<'db>(
+fn fixture_nodes_query<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Box<[(CollectionNode<'db>, DirectNames)]> {
@@ -4641,8 +4763,17 @@ fn seeing_nodes<'db>(
 
 /// for each test module a session of another test module registers as a plugin, the modules whose
 /// sessions do
-#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 fn test_module_plugins<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
+    super::project::assert_outside_home("test_module_plugins");
+    test_module_plugins_query(db, program)
+}
+
+/// see [`test_module_plugins`]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn test_module_plugins_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
@@ -4695,12 +4826,21 @@ fn node_scopes<'db>(
 
 /// the names of the autouse fixtures that serve every test of `module`: its own, its conftests'
 /// and the plugins', or `None` when one of them may hold an autouse fixture that is not read
+fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Option<&'db [Name]> {
+    super::project::assert_outside_home("module_autouse_names");
+    module_autouse_names_query(db, module)
+}
+
+/// see [`module_autouse_names`]
 #[salsa::tracked(
     returns(as_deref),
     cycle_initial = |_, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Option<Box<[Name]>> {
+fn module_autouse_names_query<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+) -> Option<Box<[Name]>> {
     let mut scopes = vec![FixtureSearchScope::Scope(global_scope(db, module))];
     for (conftest, _) in searched_conftests(db, module).iter().copied() {
         scopes.push(FixtureSearchScope::Scope(global_scope(db, conftest)));
@@ -4732,12 +4872,22 @@ fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Optio
 /// looked up among the fixtures, so these are all the fixtures the tests may use. as in
 /// [`super::closure`], a hook that may make the test's item leaves them unbounded, and so does a
 /// test or fixture that asks for `request`, through which it may ask for any fixture
+fn node_fixtures<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    position: usize,
+) -> Option<&'db FxHashSet<Definition<'db>>> {
+    super::project::assert_outside_home("node_fixtures");
+    node_fixtures_query(db, module, position)
+}
+
+/// see [`node_fixtures`]
 #[salsa::tracked(
     returns(as_ref),
     cycle_initial = |_, _, _, _, _| None,
     heap_size = ruff_memory_usage::heap_size,
 )]
-pub(super) fn node_fixtures<'db>(
+fn node_fixtures_query<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     position: usize,
@@ -4878,6 +5028,7 @@ fn fixtures_by_name<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> FxHashMap<Name, Box<[Definition<'db>]>> {
+    let _home = super::project::HomeComputation::enter("fixtures_by_name");
     let mut fixtures: FxHashMap<Name, Vec<Definition<'db>>> = FxHashMap::default();
     for exposure in fixture_name_candidates(db, scope)
         .iter()
