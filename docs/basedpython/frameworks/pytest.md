@@ -26,6 +26,7 @@ class TestStr(TestBase):
 
 ```text
 error[inconsistent-fixture-type]: `test_impl` is collected under `test_inherited.py::TestStr`, where `impl` provides `str`, but its body was typed with `int`
+error[incompatible-method-override]: Invalid override of fixture `impl`: Provides `str`, where `TestBase.impl` provides `int`
 ```
 
 so what a definition is typed with can be read off the definition and what is above it. where that place can't say what pytest passes a parameter, the parameter is left untyped, and a written type fills it: an annotation broad enough for every test pytest runs, here `impl: int | str`, which is then checked at each of them. see [untyped parameters, and how to type them](#untyped-parameters-and-how-to-type-them)
@@ -108,6 +109,7 @@ so what a definition is typed with can be read off the definition and what is ab
     - a `pytest_pyfunc_call` hook of a `conftest.py` or a plugin that isn't a wrapper, which calls the test in pytest's place with whatever arguments it gives it
     - a class a `type[...]` holds, which may be any subclass
     - a plugin that can't be read, or two installed plugins providing the fixture, whose load order isn't recorded
+- `incompatible-method-override`: a fixture method that overrides a fixture of the same name in a base class is checked by what it provides, since a test written against the base's fixture is passed the override's value: `Base.db -> Database` overridden by `TestSub.db -> Other` is reported at the override. only the values are compared, whichever pytest version declares `fixture`: a parameter the override adds is one pytest fills, and a fixture method declared under another `name=` sits beside the base's fixture rather than over it
 - `abstract-method-call`: a test pytest sets up with a fixture that is an abstract method with a trivial body, which pytest calls in a test class that isn't an `abc.ABC`, naming where pytest collects it
 - the ways a fixture's use fails every test that makes it are reported where they're written:
     - `fixture-scope-mismatch`: a fixture requests a fixture of a narrower scope, such as a `session` fixture requesting `tmp_path`, which pytest fails with a `ScopeMismatch`. the request is resolved as pytest resolves it for each test that may use the fixture, overrides included, and reported only where it meets a narrower fixture for all of them, whether or not a test uses the fixture, as a function nothing calls is checked: it fails whenever a test comes to use it. a scope is read where its type is a single scope name, so a callable scope, or one typed `str`, leaves the request unreported, and so does a fixture a `parametrize` mark passes a parameter indirectly, whose `scope` may narrow it
@@ -122,10 +124,20 @@ a parameter is left untyped where the place it's written in can't say what pytes
 - a `conftest.py` fixture asking for a fixture that each directory below it declares for itself
 - a test method of a class pytest doesn't collect, such as a mixin or an abstract base, unless the class declares a fixture
 - a test of a module pytest doesn't look in, such as one outside `testpaths`, which pytest collects only where a test module holds it, asking for a fixture only that test module declares
+- a test of a module pytest doesn't collect, such as a module of shared tests that test modules bring in with `from helpers import *`
 - a fixture of a module pytest reads as neither a test module nor a `conftest.py`, asking for anything but a plugin's fixture
 - a fixture asking for a name whose fixture overrides another and asks, itself or through what it asks for, for the requesting fixture, as `helper(db)` beside `db(db, helper)`: pytest gives `helper` the overridden `db` when the override asks for it, but the override itself when a test asks for `helper` first
 - a fixture that provides `Never`
 - `request.param` of a fixture with no `params` along its chain, which only marks passing its name indirectly feed, or of one a `pytest_generate_tests` hook of its module or of a `conftest.py` above it may parametrize. it's left as pytest declares it, and an annotated local, `name: str = request.param`, gives it a type
+
+`untyped-fixture-request`, which is off by default, reports a parameter left without an annotation where the function is a test only away from where it's written, a mixin's method or a shared module's test, naming the type pytest passes it where that's known:
+
+```text
+warning[untyped-fixture-request]: `test_roundtrip` is not known to be a test where it is written, so `backend` is not typed with what pytest passes it
+info: annotate `backend` with `str`, what pytest passes it, to check the body against it
+```
+
+turn it on with `untyped-fixture-request = "warn"` under `[tool.ty.rules]`
 
 ### test parametrization
 
