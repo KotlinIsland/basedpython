@@ -31,12 +31,12 @@
 //! a route whose path, or a prefix it is mounted under, is not a string ty knows exactly is left
 //! out rather than listed at a path it may not have
 
-use ruff_db::files::FileRange;
+use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::{self as ast};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::file_to_module;
 use ty_python_core::ProgramFile;
@@ -50,7 +50,7 @@ use ty_python_semantic::{
 use crate::declaration::declaration;
 use crate::django_template::{
     IncludedPatterns, UrlPattern, binds_urlpatterns, class_view_methods, function_view_methods,
-    urlconf_patterns,
+    router_routes, urlconf_patterns,
 };
 use crate::goto::{GotoTarget, navigation_target};
 use crate::{Db, NavigationTarget};
@@ -613,7 +613,15 @@ impl<'db> DjangoWalk<'db> {
 
     fn pattern(&mut self, pattern: &UrlPattern, prefix: &[RoutePart]) {
         let db = self.db;
-        let (UrlPattern::Route { file, call } | UrlPattern::Include { file, call, .. }) = pattern;
+        let (file, call) = match pattern {
+            UrlPattern::Route { file, call } | UrlPattern::Include { file, call, .. } => {
+                (file, call)
+            }
+            UrlPattern::Members { file, attribute } => {
+                self.router(*file, *attribute, prefix);
+                return;
+            }
+        };
         let file = db.program_file(*file);
         let parsed = parsed_module(db, file.python_file(db)).load(db);
         let Ok(found) = covering_node(parsed.syntax().into(), *call)
@@ -641,6 +649,7 @@ impl<'db> DjangoWalk<'db> {
         parts.push(RoutePart { text: route, regex });
 
         match pattern {
+            UrlPattern::Members { .. } => {}
             UrlPattern::Route { .. } => {
                 if let Some(view) = call.arguments.find_argument_value("view", 1) {
                     self.view(&model, file, call, view, &parts);
@@ -657,8 +666,33 @@ impl<'db> DjangoWalk<'db> {
                         self.pattern(pattern, &parts);
                     }
                 }
+                Some(IncludedPatterns::Members(attribute)) => {
+                    self.router(file.file(db), *attribute, &parts);
+                }
                 None => {}
             },
+        }
+    }
+
+    /// the routes of the rest framework router whose `urls` the attribute at `attribute` in
+    /// `file` reads, behind `prefix`. a router whose routes can't all be read is left out
+    fn router(&mut self, file: File, attribute: TextRange, prefix: &[RoutePart]) {
+        let Some(routes) = router_routes(self.db, file, attribute) else {
+            return;
+        };
+        for route in routes {
+            let mut parts = prefix.to_vec();
+            parts.push(RoutePart {
+                text: route.pattern,
+                regex: route.regex,
+            });
+            self.found.push(DjangoRoute {
+                path: format!("/{}", joined(&parts)),
+                handler: route.handler,
+                declaration: route.declaration,
+                as_view: None,
+                methods: route.methods,
+            });
         }
     }
 
@@ -1220,7 +1254,7 @@ urlpatterns = [
 
     /// django's `View` and rest framework's views and routers, as far as the methods of a route
     /// are read off them
-    const VIEW_SOURCES: [(&str, &str); 9] = [
+    const VIEW_SOURCES: [(&str, &str); 10] = [
         (
             "django/views/generic/base.py",
             "\
@@ -1321,6 +1355,8 @@ from rest_framework.views import APIView
 class ViewSetMixin:
     @classmethod
     def as_view(cls, actions: Any = None, **initkwargs: Any) -> Callable[..., Any]: ...
+    @classmethod
+    def get_extra_actions(cls) -> list[Any]: ...
 
 class ViewSet(ViewSetMixin, APIView): ...
 class GenericViewSet(ViewSetMixin, generics.GenericAPIView): ...
@@ -1332,6 +1368,75 @@ class ModelViewSet(
     mixins.ListModelMixin,
     GenericViewSet,
 ): ...
+",
+        ),
+        (
+            "rest_framework/routers.py",
+            r"
+from collections import namedtuple
+from typing import Any
+
+from rest_framework.views import APIView
+
+Route = namedtuple('Route', ['url', 'mapping', 'name', 'detail', 'initkwargs'])
+DynamicRoute = namedtuple('DynamicRoute', ['url', 'name', 'detail', 'initkwargs'])
+
+class BaseRouter:
+    def register(self, prefix: str, viewset: Any, basename: str | None = None) -> None: ...
+    def get_urls(self) -> list[Any]: ...
+    @property
+    def urls(self) -> list[Any]: ...
+
+class SimpleRouter(BaseRouter):
+    routes = [
+        Route(
+            url=r'^{prefix}{trailing_slash}$',
+            mapping={'get': 'list', 'post': 'create'},
+            name='{basename}-list',
+            detail=False,
+            initkwargs={'suffix': 'List'},
+        ),
+        DynamicRoute(
+            url=r'^{prefix}/{url_path}{trailing_slash}$',
+            name='{basename}-{url_name}',
+            detail=False,
+            initkwargs={},
+        ),
+        Route(
+            url=r'^{prefix}/{lookup}{trailing_slash}$',
+            mapping={
+                'get': 'retrieve',
+                'put': 'update',
+                'patch': 'partial_update',
+                'delete': 'destroy',
+            },
+            name='{basename}-detail',
+            detail=True,
+            initkwargs={'suffix': 'Instance'},
+        ),
+        DynamicRoute(
+            url=r'^{prefix}/{lookup}/{url_path}{trailing_slash}$',
+            name='{basename}-{url_name}',
+            detail=True,
+            initkwargs={},
+        ),
+    ]
+
+    def __init__(self, trailing_slash: bool = True, use_regex_path: bool = True) -> None: ...
+    def get_routes(self, viewset: Any) -> list[Any]: ...
+    def get_method_map(self, viewset: Any, method_map: Any) -> Any: ...
+    def get_lookup_regex(self, viewset: Any, lookup_prefix: str = '') -> str: ...
+
+class APIRootView(APIView):
+    def get(self, request: Any) -> Any: ...
+
+class DefaultRouter(SimpleRouter):
+    include_root_view = True
+    include_format_suffixes = True
+    root_view_name = 'api-root'
+    APIRootView = APIRootView
+
+    def get_api_root_view(self, api_urls: Any = None) -> Any: ...
 ",
         ),
         ("rest_framework/__init__.py", ""),
@@ -1484,6 +1589,121 @@ urlpatterns = [
         django POST|OPTIONS /create/ -> views.create declared at /urls.py:6 for urls
         django GET|OPTIONS /read/ -> views.read declared at /urls.py:7 for urls
         django GET|PUT|HEAD|OPTIONS /thing/ -> views.Thing declared at /urls.py:8 for urls
+        ");
+    }
+
+    /// a router serves, for each viewset registered with it, each of its `routes` whose mapping
+    /// binds a method the viewset has, and an `@action()` route for each action, at the pattern
+    /// the route's `url` makes of the prefix, the viewset's lookup and the trailing slash. a
+    /// `DefaultRouter` adds an index and, for each route, one with a format suffix
+    #[test]
+    fn a_router_serves_the_routes_it_builds_for_each_registration() {
+        let test = views_test(&[
+            (
+                "manage.py",
+                "\
+import os
+
+def main():
+    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')
+",
+            ),
+            (
+                "settings.py",
+                "REST_FRAMEWORK = {'FORMAT_SUFFIX_KWARG': 'fmt'}\n",
+            ),
+            (
+                "views.py",
+                "\
+from typing import Any
+
+from rest_framework import viewsets
+from rest_framework.decorators import action
+
+class Item: ...
+
+class Items(viewsets.ModelViewSet):
+    queryset = Item
+
+    @action(detail=True)
+    def mark_read(self, request: Any, pk: Any = None) -> Any: ...
+
+    @action(detail=False, methods=['post'], url_path='bulk-x')
+    def bulk(self, request: Any) -> Any: ...
+
+    @bulk.mapping.delete
+    def clear(self, request: Any) -> Any: ...
+
+class Slugs(viewsets.ViewSet):
+    lookup_field = 'slug'
+
+    def retrieve(self, request: Any, slug: Any = None) -> Any: ...
+
+class NoActions(viewsets.ViewSet):
+    @classmethod
+    def get_extra_actions(cls) -> list[Any]:
+        return []
+
+    def list(self, request: Any) -> Any: ...
+
+    @action(detail=False)
+    def hidden(self, request: Any) -> Any: ...
+",
+            ),
+            (
+                "routers.py",
+                "\
+from typing import Any
+
+from rest_framework.routers import SimpleRouter
+
+class OwnRoutes(SimpleRouter):
+    def get_routes(self, viewset: Any) -> list[Any]: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter, SimpleRouter
+
+import views
+from routers import OwnRoutes
+
+router = DefaultRouter(use_regex_path=False)
+router.register('items', views.Items)
+
+flat = SimpleRouter(trailing_slash=False)
+flat.register('slugs', views.Slugs, basename='slug')
+
+own = OwnRoutes()
+own.register('own', views.Items, basename='own')
+
+# the router asks a viewset's `get_extra_actions()` what its `@action()` routes are
+hidden = SimpleRouter()
+hidden.register('hidden', views.NoActions, basename='hidden')
+
+urlpatterns = [
+    path('api/', include(router.urls)),
+    path('own/', include(own.urls)),
+    path('hidden/', include(hidden.urls)),
+]
+urlpatterns += flat.urls
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django GET|HEAD|OPTIONS /api/ -> rest_framework.routers.DefaultRouter.APIRootView declared at /urls.py:7 for urls
+        django GET|HEAD|OPTIONS /api/<drf_format_suffix:fmt> -> rest_framework.routers.DefaultRouter.APIRootView declared at /urls.py:7 for urls
+        django GET|POST|HEAD|OPTIONS /api/items/ -> views.Items declared at /urls.py:8 for urls
+        django GET|PUT|PATCH|DELETE|HEAD|OPTIONS /api/items/<str:pk>/ -> views.Items declared at /urls.py:8 for urls
+        django GET|HEAD|OPTIONS /api/items/<str:pk>/mark_read/ -> views.Items.mark_read declared at /urls.py:8 for urls
+        django GET|HEAD|OPTIONS /api/items/<str:pk>/mark_read<drf_format_suffix:fmt> -> views.Items.mark_read declared at /urls.py:8 for urls
+        django GET|PUT|PATCH|DELETE|HEAD|OPTIONS /api/items/<str:pk><drf_format_suffix:fmt> -> views.Items declared at /urls.py:8 for urls
+        django POST|DELETE|OPTIONS /api/items/bulk-x/ -> views.Items.bulk declared at /urls.py:8 for urls
+        django POST|DELETE|OPTIONS /api/items/bulk-x<drf_format_suffix:fmt> -> views.Items.bulk declared at /urls.py:8 for urls
+        django GET|POST|HEAD|OPTIONS /api/items<drf_format_suffix:fmt> -> views.Items declared at /urls.py:8 for urls
+        django GET|HEAD|OPTIONS /slugs/(?P<slug>[^/.]+) -> views.Slugs declared at /urls.py:11 for urls
         ");
     }
 

@@ -369,7 +369,6 @@ pub(super) enum Binds {
 }
 
 /// a class of a view's lineage, as its body is written in the module that runs
-#[expect(dead_code, reason = "read by the router reader")]
 struct Read {
     identity: (CompactString, CompactString),
     /// whether the class is one whose dispatch the module doc models
@@ -416,7 +415,6 @@ impl Literal {
 }
 
 /// a function a class body defines
-#[expect(dead_code, reason = "read by the router reader")]
 pub(super) struct Function {
     /// the range of its name
     name: TextRange,
@@ -442,7 +440,6 @@ pub(super) enum Decorated {
 
 /// a method `@action()` routes, with what the action is given
 #[derive(Clone)]
-#[expect(dead_code, reason = "read by the router reader")]
 pub(super) struct Action {
     pub(super) name: String,
     /// the methods it answers, lower case, each with the method of the viewset that handles it
@@ -1042,12 +1039,32 @@ fn read_class(
     })
 }
 
+/// whether `class` is a protocol a stub declares a class to inherit, which nothing inherits as
+/// the module runs, as rest framework's stub has `GenericAPIView` inherit `UsesQuerySet`
+pub(super) fn is_stub_only_protocol(
+    db: &dyn Db,
+    importing: File,
+    class: &TypeHierarchyClass<'_>,
+) -> bool {
+    stub_only_class(db, importing, class, |stub, statement| {
+        statement.bases().iter().any(|base| {
+            let base = match base {
+                Expr::Subscript(subscript) => &*subscript.value,
+                base => base,
+            };
+            qualified_name(db, stub, base).is_some_and(|defined| {
+                names(&defined, ("typing", "Protocol"))
+                    || names(&defined, ("typing_extensions", "Protocol"))
+            })
+        })
+    }) == Some(true)
+}
+
 /// a view class's lineage, read
 pub(super) struct ViewClass {
     classes: Vec<Read>,
 }
 
-#[expect(dead_code, reason = "read by the router reader")]
 impl ViewClass {
     /// read every class of `lineage`, `None` where one of them can't be read or may answer a
     /// request otherwise than django does
@@ -1080,22 +1097,7 @@ impl ViewClass {
                 continue;
             }
             let Some(read) = read_class(db, importing, class, checks) else {
-                // a protocol a stub declares a class to inherit, which nothing inherits as the
-                // module runs, as rest framework's stub has `GenericAPIView` inherit
-                // `UsesQuerySet`
-                if stub_only_class(db, importing, class, |stub, statement| {
-                    statement.bases().iter().any(|base| {
-                        let base = match base {
-                            Expr::Subscript(subscript) => &*subscript.value,
-                            base => base,
-                        };
-                        qualified_name(db, stub, base).is_some_and(|defined| {
-                            names(&defined, ("typing", "Protocol"))
-                                || names(&defined, ("typing_extensions", "Protocol"))
-                        })
-                    })
-                }) == Some(true)
-                {
+                if is_stub_only_protocol(db, importing, class) {
                     continue;
                 }
                 return None;

@@ -70,9 +70,9 @@ fn a_route_is_listed_with_its_whole_path_handler_and_application() -> Result<()>
     Ok(())
 }
 
-/// django's `View`, its method decorators, and rest framework's views, as far as the methods of
-/// a route are read off them
-const DJANGO: [(&str, &str); 10] = [
+/// django's `View`, its method decorators, and rest framework's views and routers, as far as
+/// the methods of a route are read off them
+const DJANGO: [(&str, &str); 13] = [
     (
         "project/django/urls/__init__.py",
         "from .conf import include as include, path as path\n",
@@ -135,6 +135,76 @@ def api_view(http_method_names: list[str] | None = None) -> Callable[[Any], Any]
 def action(
     methods: list[str] | None = None, detail: bool | None = None, url_path: str | None = None
 ) -> Callable[[Any], Any]: ...
+",
+    ),
+    (
+        "project/rest_framework/mixins.py",
+        "\
+from typing import Any
+
+class ListModelMixin:
+    def list(self, request: Any) -> Any: ...
+
+class RetrieveModelMixin:
+    def retrieve(self, request: Any) -> Any: ...
+",
+    ),
+    (
+        "project/rest_framework/viewsets.py",
+        "\
+from typing import Any, Callable
+
+from rest_framework import mixins
+from rest_framework.views import APIView
+
+class ViewSetMixin:
+    @classmethod
+    def as_view(cls, actions: Any = None, **initkwargs: Any) -> Callable[..., Any]: ...
+
+class ReadOnlyModelViewSet(
+    mixins.RetrieveModelMixin, mixins.ListModelMixin, ViewSetMixin, APIView
+): ...
+",
+    ),
+    (
+        "project/rest_framework/routers.py",
+        r"
+from collections import namedtuple
+from typing import Any
+
+Route = namedtuple('Route', ['url', 'mapping', 'name', 'detail', 'initkwargs'])
+DynamicRoute = namedtuple('DynamicRoute', ['url', 'name', 'detail', 'initkwargs'])
+
+class BaseRouter:
+    def register(self, prefix: str, viewset: Any, basename: str | None = None) -> None: ...
+    @property
+    def urls(self) -> list[Any]: ...
+
+class SimpleRouter(BaseRouter):
+    routes = [
+        Route(
+            url=r'^{prefix}{trailing_slash}$',
+            mapping={'get': 'list', 'post': 'create'},
+            name='{basename}-list',
+            detail=False,
+            initkwargs={'suffix': 'List'},
+        ),
+        Route(
+            url=r'^{prefix}/{lookup}{trailing_slash}$',
+            mapping={'get': 'retrieve', 'delete': 'destroy'},
+            name='{basename}-detail',
+            detail=True,
+            initkwargs={'suffix': 'Instance'},
+        ),
+        DynamicRoute(
+            url=r'^{prefix}/{lookup}/{url_path}{trailing_slash}$',
+            name='{basename}-{url_name}',
+            detail=True,
+            initkwargs={},
+        ),
+    ]
+
+    def __init__(self, trailing_slash: bool = True, use_regex_path: bool = True) -> None: ...
 ",
     ),
     (
@@ -298,6 +368,42 @@ urlpatterns = [
         [
             route("POST|OPTIONS", "/create/"),
             route("PUT|OPTIONS", "/thing/"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_router_lists_the_routes_it_builds_for_each_registration() -> Result<()> {
+    let routes = django_routes(
+        "\
+from typing import Any
+
+from rest_framework import viewsets
+from rest_framework.decorators import action
+
+class Items(viewsets.ReadOnlyModelViewSet):
+    @action(detail=True, methods=['post'], url_path='mark-read')
+    def mark_read(self, request: Any, pk: Any = None) -> Any: ...
+",
+        "\
+from django.urls import include, path
+from rest_framework.routers import SimpleRouter
+
+import views
+
+router = SimpleRouter(trailing_slash=False)
+router.register('items', views.Items, basename='item')
+
+urlpatterns = [path('api/', include(router.urls))]
+",
+    )?;
+    assert_eq!(
+        routes,
+        [
+            route("GET|HEAD|OPTIONS", "/api/items"),
+            route("GET|HEAD|OPTIONS", "/api/items/(?P<pk>[^/.]+)"),
+            route("POST|OPTIONS", "/api/items/(?P<pk>[^/.]+)/mark-read"),
         ]
     );
     Ok(())

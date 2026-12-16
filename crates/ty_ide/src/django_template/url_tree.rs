@@ -84,7 +84,8 @@ pub(super) enum Url {
     Concat(Box<Url>, Box<Url>),
     Name(CompactString),
     /// an attribute of a module-level name that is no module, `router.urls` for one, by the name
-    Members(CompactString),
+    /// and the range of the attribute
+    Members(CompactString, TextRange),
     /// `path()` or `re_path()` given a view
     Route(Box<Route>),
     /// `path()` or `re_path()` given an `include()`
@@ -134,7 +135,8 @@ enum Target {
     /// `(target, app_name)`
     Applied(Box<Target>, CompactString),
     /// an attribute of a module-level name that is no module, `router.urls` for one, by the name
-    Members(CompactString),
+    /// and the range of the attribute
+    Members(CompactString, TextRange),
     Opaque,
 }
 
@@ -414,7 +416,8 @@ impl Reader<'_> {
                 reads.insert(name.range());
                 Url::Name(name.id.to_compact_string())
             }
-            Expr::Attribute(_) => project::local_binding(expr).map_or(Url::Opaque, Url::Members),
+            Expr::Attribute(_) => project::local_binding(expr)
+                .map_or(Url::Opaque, |name| Url::Members(name, expr.range())),
             Expr::Call(call) => self.call(call, reads),
             _ => Url::Opaque,
         }
@@ -574,9 +577,8 @@ impl Reader<'_> {
                 Target::File(module)
             }
             // a router's `urls` and the like, which only running it lists
-            Expr::Attribute(_) => {
-                project::local_binding(expr).map_or(Target::Opaque, Target::Members)
-            }
+            Expr::Attribute(_) => project::local_binding(expr)
+                .map_or(Target::Opaque, |name| Target::Members(name, expr.range())),
             _ => Target::Patterns(self.url(expr, reads)),
         }
     }
@@ -1025,7 +1027,7 @@ fn included_by<'db>(
             let (included, applied) = included_by(db, file, inner)?;
             Some((included, applied.or(Some(app))))
         }
-        Target::Members(_) | Target::Opaque => None,
+        Target::Members(..) | Target::Opaque => None,
     }
 }
 
@@ -1037,7 +1039,8 @@ enum Held<'db> {
     /// `admin.site.urls`, by the `path()` call it is given to
     Admin(File, TextRange),
     /// an attribute of a module-level name that is no module, `router.urls` for one, by the name
-    Members(File, &'db CompactString),
+    /// and the range of the attribute
+    Members(File, &'db CompactString, TextRange),
     /// patterns that couldn't be read, which may be any
     Unknown,
 }
@@ -1094,7 +1097,7 @@ impl<'db> PatternReader<'db> {
                 self.patterns(file, right);
             }
             Url::Name(name) => self.name(file, name),
-            Url::Members(name) => self.held.push(Held::Members(file, name)),
+            Url::Members(name, range) => self.held.push(Held::Members(file, name, *range)),
             Url::Nameless => {}
             _ => self.held.push(Held::Unknown),
         }
@@ -1239,7 +1242,7 @@ impl<'db> Walk<'db> {
                     }
                 }
                 Held::Include(file, include) => self.include(file, include, namespace, prefix),
-                Held::Members(file, name) => self.router(file, name, namespace, prefix),
+                Held::Members(file, name, _) => self.router(file, name, namespace, prefix),
                 // the admin's routes are only named as it runs
                 Held::Admin(..) => {}
                 Held::Unknown => self.found.complete = false,
@@ -1259,7 +1262,7 @@ impl<'db> Walk<'db> {
 
         let (target, applied) = applied(&include.target);
         let (included, app) = match target {
-            Target::Members(name) => (Err(name), app_name_given(applied)),
+            Target::Members(name, _) => (Err(name), app_name_given(applied)),
             target => match included_by(self.db, file, target) {
                 Some((Included::Module(module), _)) => {
                     // a module's own `app_name` outranks the one it is included with
@@ -1347,6 +1350,9 @@ fn app_name_given(applied: Option<&CompactString>) -> AppName {
 pub(crate) enum UrlPattern {
     /// a `path()` or `re_path()` call given a view, `admin.site.urls` among them
     Route { file: File, call: TextRange },
+    /// the patterns an attribute of a name that is no module holds, `router.urls` for one, by the
+    /// range of the attribute
+    Members { file: File, attribute: TextRange },
     /// a `path()` or `re_path()` call given an `include()`, with what it includes where that can
     /// be found
     Include {
@@ -1362,6 +1368,9 @@ pub(crate) enum IncludedPatterns {
     Module(File),
     /// a list of patterns
     Patterns(Vec<UrlPattern>),
+    /// an attribute of a name that is no module, `router.urls` for one, by the range of the
+    /// attribute, written in the module of the `include()`
+    Members(TextRange),
 }
 
 /// every pattern the `urlpatterns` of the url configuration module `file` holds that can be read
@@ -1385,17 +1394,19 @@ fn url_patterns(db: &dyn Db, held: Vec<Held<'_>>) -> Vec<UrlPattern> {
             Held::Include(file, include) => Some(UrlPattern::Include {
                 file,
                 call: include.call,
-                included: included_by(db, file, &include.target).map(
-                    |(included, _)| match included {
+                included: match applied(&include.target).0 {
+                    Target::Members(_, attribute) => Some(IncludedPatterns::Members(*attribute)),
+                    target => included_by(db, file, target).map(|(included, _)| match included {
                         Included::Module(module) => IncludedPatterns::Module(module),
                         Included::Patterns(patterns) => IncludedPatterns::Patterns(url_patterns(
                             db,
                             PatternReader::value(db, file, patterns),
                         )),
-                    },
-                ),
+                    }),
+                },
             }),
-            Held::Members(..) | Held::Unknown => None,
+            Held::Members(file, _, attribute) => Some(UrlPattern::Members { file, attribute }),
+            Held::Unknown => None,
         })
         .collect()
 }

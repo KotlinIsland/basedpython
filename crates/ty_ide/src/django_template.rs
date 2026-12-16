@@ -33,6 +33,7 @@ mod python;
 mod references;
 mod rename;
 mod resolve;
+mod routers;
 mod routes;
 mod semantic_tokens;
 mod settings;
@@ -57,6 +58,7 @@ pub(crate) use python::{
     string_completions as django_string_completions, string_definition as django_string_definition,
 };
 pub use rename::{PreparedTemplateRename, TemplateRename, TemplateRenameOutcome};
+pub(crate) use routers::router_routes;
 pub use signature_help::TemplateSignature;
 pub(crate) use symbols::DjangoSymbol;
 pub use symbols::TemplateSymbol;
