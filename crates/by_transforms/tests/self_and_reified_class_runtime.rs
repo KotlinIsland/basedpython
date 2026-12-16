@@ -227,7 +227,8 @@ fn a_type_argument_that_cannot_be_hashed_is_a_type_argument() {
     prints(
         indoc::indoc! {"
             from typing import Annotated
-            class Inv[T]: pass
+            class Inv[T]:
+                value: T
             def chk[T](x: object) -> bool:
                 return x is T
             print(chk[Inv[out Annotated[int, []]]](Inv[int]()), chk[Inv[out Annotated[int, []]]](Inv[str]()))

@@ -453,6 +453,10 @@ impl std::ops::Deref for MdtestRuleSelection {
 /// So is `strict-generic-narrowing`: the files inherited from ty spell its answers out
 /// with an explicit `[analysis]` table wherever they test it, and assume the gradual answer
 /// everywhere else.
+///
+/// So is `bivariant-unused-type-parameters`: the files inherited from ty write a generic whose
+/// type parameter nothing mentions as a stand-in for any generic, and rely on the spec's
+/// covariance for it.
 fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
     AnalysisSettings {
         sound_types: false,
@@ -460,6 +464,7 @@ fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
         float_literal_types: false,
         precise_raising_literal_operations: false,
         strict_generic_narrowing: false,
+        bivariant_unused_type_parameters: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }
@@ -485,6 +490,7 @@ fn mdtest_analysis_settings(
         sound_types: sound_types_default,
         infer_unannotated_signatures: infer_unannotated_signatures_default,
         bivariant_private_attributes: bivariant_private_attributes_default,
+        bivariant_unused_type_parameters: bivariant_unused_type_parameters_default,
         precise_unsolved_typevars: precise_unsolved_typevars_default,
         checked_operator_operands: checked_operator_operands_default,
         float_literal_types: float_literal_types_default,
@@ -566,6 +572,9 @@ fn mdtest_analysis_settings(
         bivariant_private_attributes: options
             .bivariant_private_attributes
             .unwrap_or(bivariant_private_attributes_default),
+        bivariant_unused_type_parameters: options
+            .bivariant_unused_type_parameters
+            .unwrap_or(bivariant_unused_type_parameters_default),
         precise_unsolved_typevars: options
             .precise_unsolved_typevars
             .unwrap_or(precise_unsolved_typevars_default),

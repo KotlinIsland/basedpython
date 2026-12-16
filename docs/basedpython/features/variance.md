@@ -32,6 +32,33 @@ affects subtyping in the obvious way:
     consumed)
 - `Both[Dog]` and `Both[Animal]` are assignable to neither (invariant)
 
+## an unused type parameter is bivariant
+
+a type parameter that nothing in its class mentions is inferred bivariant:
+
+```by
+class A[T]:
+    x: int
+```
+
+no member of `A` reads or writes a `T`, so nothing can tell `A[int]` from
+`A[str]`, and each is assignable to the other. the editor marks `T` as unused,
+as it does an unused local
+
+the typing spec's variance inference reports such a parameter as covariant,
+only because it checks covariance first. that order is not a fact about the
+class, so basedpython doesn't follow it. set
+`analysis.bivariant-unused-type-parameters` to `false` to infer covariance as the
+spec does:
+
+```toml
+[analysis]
+bivariant-unused-type-parameters = false
+```
+
+the option is resolved per module, so the module that declares a class governs
+how its variance is inferred, no matter which module reads it
+
 ## the declaration has to match the usage
 
 a keyword is a promise the rest of the program is checked against, so the class

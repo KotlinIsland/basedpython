@@ -314,6 +314,8 @@ pub(crate) struct Analysis {
 
     pub(crate) bivariant_private_attributes: Option<bool>,
 
+    pub(crate) bivariant_unused_type_parameters: Option<bool>,
+
     pub(crate) precise_unsolved_typevars: Option<bool>,
 
     /// see [`ty_python_semantic::AnalysisSettings::checked_operator_operands`]

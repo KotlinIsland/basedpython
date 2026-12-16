@@ -202,6 +202,48 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
 
 ---
 
+### `bivariant-unused-type-parameters`
+
+Whether a type parameter that nothing in its generic mentions is inferred bivariant. This
+is a basedpython feature.
+
+```python
+class A[T]:
+    x: int
+```
+
+No member of `A` mentions `T`, so nothing can tell `A[int]` and `A[str]` apart, and each is
+assignable to the other.
+
+When set to `false`, such a type parameter is inferred covariant, as the typing spec's
+variance inference reports it.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Infer a type parameter nothing mentions as covariant
+    bivariant-unused-type-parameters = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Infer a type parameter nothing mentions as covariant
+    bivariant-unused-type-parameters = false
+    ```
+
+---
+
 ### `block-scoped-declarations`
 
 Whether a `let` or `var` declaration written inside a block binds its name for
@@ -2400,6 +2442,54 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
     [overrides.analysis]
     # Let private attributes constrain inferred variance to covariance
     bivariant-private-attributes = false
+    ```
+
+---
+
+#### `bivariant-unused-type-parameters`
+
+Whether a type parameter that nothing in its generic mentions is inferred bivariant. This
+is a basedpython feature.
+
+```python
+class A[T]:
+    x: int
+```
+
+No member of `A` mentions `T`, so nothing can tell `A[int]` and `A[str]` apart, and each is
+assignable to the other.
+
+When set to `false`, such a type parameter is inferred covariant, as the typing spec's
+variance inference reports it.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Infer a type parameter nothing mentions as covariant
+    bivariant-unused-type-parameters = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Infer a type parameter nothing mentions as covariant
+    bivariant-unused-type-parameters = false
     ```
 
 ---

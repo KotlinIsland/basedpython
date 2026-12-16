@@ -4201,7 +4201,7 @@ mod subsumed_lowerings {
                 "ParametricIsPass",
                 &[Lowering::TupleLiteralType],
                 "class A[T]: ...\ndef f(x: object):\n    return x is A[(1, \"a\")]\n",
-                &["_parametric_is(x, A[tuple[_by_lit(1), _by_lit(text=(97,))]], (1,))"],
+                &["_parametric_is(x, A[tuple[_by_lit(1), _by_lit(text=(97,))]], (3,))"],
                 &[],
             ),
             case(

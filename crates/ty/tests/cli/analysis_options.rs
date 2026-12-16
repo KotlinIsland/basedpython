@@ -658,6 +658,87 @@ fn lexical_return_callable_typevars_is_per_module() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `bivariant-unused-type-parameters` is resolved per module: the module that *declares* a
+/// generic governs how the variance of a type parameter nothing mentions is inferred
+#[test]
+fn bivariant_unused_type_parameters_is_per_module() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [tool.ty.environment]
+            python-version = "3.13"
+
+            [tool.ty.analysis]
+            bivariant-unused-type-parameters = false
+
+            [[tool.ty.overrides]]
+            include = ["bivariant/**"]
+
+            [tool.ty.overrides.analysis]
+            bivariant-unused-type-parameters = true
+            "#,
+        ),
+        (
+            "bivariant/lib.py",
+            r#"
+            class Bivariant[T]: ...
+            "#,
+        ),
+        (
+            "covariant/lib.py",
+            r#"
+            class Covariant[T]: ...
+            "#,
+        ),
+        (
+            "covariant/main.py",
+            r#"
+            from bivariant.lib import Bivariant
+
+            class A: ...
+            class B(A): ...
+
+            # `Bivariant` is declared in a bivariant module, so it is bivariant even here
+            widened: Bivariant[A] = Bivariant[B]()
+            narrowed: Bivariant[B] = Bivariant[A]()
+            "#,
+        ),
+        (
+            "bivariant/main.py",
+            r#"
+            from covariant.lib import Covariant
+
+            class A: ...
+            class B(A): ...
+
+            # `Covariant` is declared in a covariant module, so it stays covariant even here
+            widened: Covariant[A] = Covariant[B]()
+            narrowed: Covariant[B] = Covariant[A]()
+            "#,
+        ),
+    ])?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    error[invalid-assignment]: Object of type `Covariant[A]` is not assignable to `Covariant[B]`
+     --> bivariant/main.py:9:26
+      |
+    9 | narrowed: Covariant[B] = Covariant[A]()
+      |           ------------   ^^^^^^^^^^^^^^ Incompatible value of type `Covariant[A]`
+      |           |
+      |           Declared type
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// `bivariant-private-attributes` is resolved per module: the module that *declares* a class
 /// governs how its variance is inferred, and consumers see the result regardless of their own
 /// setting.

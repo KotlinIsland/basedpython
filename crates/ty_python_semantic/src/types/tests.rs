@@ -1263,7 +1263,8 @@ type RecursiveAlias2[T] = None | list[T] | list[RecursiveAlias2[T]]
         TypeVarVariance::Contravariant,
     );
     assert_effective_variance(db, paramspec_concatenate, TypeVarVariance::Contravariant);
-    assert_effective_variance(db, paramspec_bivariant, TypeVarVariance::Covariant);
+    // basedpython: nothing reads `P`, so `bivariant-unused-type-parameters` leaves it bivariant
+    assert_effective_variance(db, paramspec_bivariant, TypeVarVariance::Bivariant);
     assert_effective_variance(db, recursive, TypeVarVariance::Covariant);
     assert_effective_variance(db, recursive2, TypeVarVariance::Invariant);
 

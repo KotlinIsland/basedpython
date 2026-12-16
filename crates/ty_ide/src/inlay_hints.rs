@@ -10800,7 +10800,7 @@ Source with applied edits:
 
         assert_snapshot!(test.inlay_hints(), @"
 
-        class Foo[[out ]T]: ...
+        class Foo[T]: ...
 
         a[: <class 'Foo[int]'>] = Foo[int]
         ---------------------------------------------

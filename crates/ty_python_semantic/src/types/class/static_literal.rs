@@ -4752,10 +4752,10 @@ impl<'db> VarianceInferable<'db> for StaticClassLiteral<'db> {
 impl<'db> StaticClassLiteral<'db> {
     /// basedpython: whether no member of this class mentions `typevar`.
     ///
-    /// The typing spec reports an inferred-bivariant class parameter as covariant, and does so
-    /// because the parameter is *unused* — nothing can tell two specializations apart. This fork
-    /// also concludes bivariance for a parameter that only a private member mentions, which is a
-    /// parameter the class genuinely uses, so that conclusion has to survive the spec's fallback.
+    /// The typing spec reports an *unused* parameter as covariant, although nothing can tell two
+    /// specializations apart. This fork also concludes bivariance for a parameter that only a
+    /// private member mentions, which is a parameter the class genuinely uses, so that conclusion
+    /// survives the spec's fallback even where `bivariant-unused-type-parameters` is off.
     ///
     /// Re-reading the class with `bivariant-private-attributes` switched off separates the two:
     /// with the fork's rule disabled a private member is merely immutable, and so reports

@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 use ty_python_core::definition::{DefinitionCategory, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::place::ScopedPlaceId;
 use ty_python_core::scope::{FileScopeId, ScopeKind};
+use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
 
 /// Returns `true` for definition kinds that create user-facing bindings we consider for
@@ -25,7 +26,10 @@ fn should_consider_definition(kind: &DefinitionKind<'_>) -> bool {
         | DefinitionKind::LambdaParameter { .. }
         | DefinitionKind::WithItem(_)
         | DefinitionKind::MatchPattern(_)
-        | DefinitionKind::ExceptHandler(_) => true,
+        | DefinitionKind::ExceptHandler(_)
+        | DefinitionKind::TypeVar(_)
+        | DefinitionKind::ParamSpec(_)
+        | DefinitionKind::TypeVarTuple(_) => true,
 
         // synthetic: the value of a statement expression is always read
         DefinitionKind::StatementExpressionValue(_) => false,
@@ -39,9 +43,6 @@ fn should_consider_definition(kind: &DefinitionKind<'_>) -> bool {
         | DefinitionKind::TypeAlias(_)
         | DefinitionKind::AugmentedAssignment(_)
         | DefinitionKind::DictKeyAssignment(_)
-        | DefinitionKind::TypeVar(_)
-        | DefinitionKind::ParamSpec(_)
-        | DefinitionKind::TypeVarTuple(_)
         | DefinitionKind::TypeMatchCapture(_)
         | DefinitionKind::LoopHeader(_) => false,
         DefinitionKind::NestedBindings(_) => false,
@@ -117,11 +118,12 @@ pub struct UnusedBinding {
 
 /// Collects unused local bindings for IDE-facing diagnostics.
 ///
-/// This intentionally reports only function-, lambda-, and comprehension-scope bindings.
-/// Module- and class-scope bindings can still be observed indirectly (for example via
-/// imports or attribute access), so reporting them here would risk false positives
-/// without broader reference analysis. Bare local annotations (`x: int`) are also
-/// reported, but only if the symbol is neither bound nor used elsewhere in the scope.
+/// This intentionally reports only function-, lambda-, and comprehension-scope bindings, and
+/// the type parameters of a generic class, function or type alias. Module- and class-scope
+/// bindings can still be observed indirectly (for example via imports or attribute access),
+/// so reporting them here would risk false positives without broader reference analysis. Bare
+/// local annotations (`x: int`) are also reported, but only if the symbol is neither bound nor
+/// used elsewhere in the scope.
 #[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
 pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding]> {
     let source_file = file.file(db);
@@ -137,6 +139,9 @@ pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding
             .filter_map(|(_, definition, is_used)| is_used.then_some(definition))
     });
     let used_user_visible_definitions = super::user_visible_definitions(db, used_definitions);
+    // a name in a quoted annotation is not a node the index was built from, so only inference
+    // sees it read. asked only once a binding would otherwise be reported
+    let mut inferred_scope_reads: Option<FxHashSet<(FileScopeId, ScopedSymbolId)>> = None;
 
     for scope_id in index.scope_ids() {
         let file_scope_id = scope_id.file_scope_id(db);
@@ -145,7 +150,10 @@ pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding
 
         if !matches!(
             scope_kind,
-            ScopeKind::Function | ScopeKind::Lambda | ScopeKind::Comprehension
+            ScopeKind::Function
+                | ScopeKind::Lambda
+                | ScopeKind::Comprehension
+                | ScopeKind::TypeParams
         ) {
             continue;
         }
@@ -189,6 +197,19 @@ pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding
 
             let kind = definition.kind(db);
             if !should_consider_definition(kind) {
+                continue;
+            }
+
+            // a type-parameter scope binds nothing else: a walrus in a bound or a base is a
+            // syntax error, already reported as one
+            if scope_kind == ScopeKind::TypeParams
+                && !matches!(
+                    kind,
+                    DefinitionKind::TypeVar(_)
+                        | DefinitionKind::ParamSpec(_)
+                        | DefinitionKind::TypeVarTuple(_)
+                )
+            {
                 continue;
             }
 
@@ -243,6 +264,17 @@ pub fn unused_bindings(db: &dyn Db, file: ProgramFile<'_>) -> Box<[UnusedBinding
             let category = kind.category(is_stub_file, &parsed);
             if matches!(category, DefinitionCategory::Declaration)
                 && (symbol.is_bound() || symbol.is_used())
+            {
+                continue;
+            }
+
+            if inferred_scope_reads
+                .get_or_insert_with(|| {
+                    crate::types::inferred_diagnostics(db, file)
+                        .scope_reads()
+                        .collect()
+                })
+                .contains(&(file_scope_id, symbol_id))
             {
                 continue;
             }
@@ -1178,6 +1210,130 @@ mod tests {
 
         let names = collect_unused_names_in_file("/src/main.by", &source)?;
         assert_eq!(names, vec!["unread".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_a_type_parameter_nothing_mentions() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class C[T]:
+                x: int
+
+            def f[U]() -> None: ...
+
+            type A[V] = int
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, vec!["T", "U", "V"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_every_kind_of_type_parameter() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class C[T, *Ts, **P]: ...
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, vec!["P", "T", "Ts"]);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_a_type_parameter_anything_mentions() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class Base[T]:
+                x: T
+
+            class InBase[T](Base[T]): ...
+
+            class InBody[T]:
+                x: T
+
+            class InMethod[T]:
+                def m(self) -> T: ...
+
+            class InBound[T, U: T]:
+                u: U
+
+            def in_parameter[T](_x: T) -> None: ...
+
+            def in_body[T]() -> None:
+                print(T)
+
+            type InAlias[T] = list[T]
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    /// a name in a quoted annotation is parsed out of the string during inference, so the index
+    /// never sees it read
+    #[test]
+    fn skips_a_type_parameter_a_quoted_annotation_mentions() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class C[T]:
+                x: \"list[T]\"
+
+            class D[T]:
+                def get(self) -> \"T\": ...
+
+            def f[T](_x: \"T\") -> None: ...
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn skips_a_local_a_quoted_annotation_mentions() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            def f() -> None:
+                T = int
+                y: \"T\" = 1
+                print(y)
+
+            def g(x: type) -> None:
+                def inner(y: \"x\") -> None:
+                    print(y)
+                print(inner)
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_only_the_type_parameters_of_a_type_parameter_scope() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class C[T](list[(y := int)]): ...
+            ",
+        );
+
+        assert_eq!(collect_unused_names(&source)?, vec!["T".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_an_underscore_type_parameter() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            class C[_T]: ...
+            ",
+        );
+
+        assert!(collect_unused_names(&source)?.is_empty());
         Ok(())
     }
 }

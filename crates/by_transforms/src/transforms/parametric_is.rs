@@ -1084,7 +1084,7 @@ mod tests {
         // target structure to the cell
         let out = out(indoc! {"
             class A[T]:
-                def __init__(self): ...
+                def get(self) -> T: ...
             def f[T](x: A[list[T]]) -> bool:
                 return x is A[list[int]]
         "});
@@ -1113,9 +1113,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unused_typevar_probes_as_the_covariant_one_the_checker_reads() {
-        // the typing spec has a parameter unused in the class body be covariant, and the probe
-        // answers what an assignment does
+    fn an_unused_typevar_probes_with_code_three() {
+        // a parameter nothing mentions matches either way, as an assignment does
         let out = out(indoc! {"
             class Box[T]:
                 def __init__(self): ...
@@ -1123,8 +1122,8 @@ mod tests {
                 return x is Box[int]
         "});
         assert!(
-            out.contains("return _parametric_is(x, Box[int], (1,))"),
-            "an unused parameter probes with code 1: {out}"
+            out.contains("return _parametric_is(x, Box[int], (3,))"),
+            "an unused parameter probes with code 3: {out}"
         );
     }
 

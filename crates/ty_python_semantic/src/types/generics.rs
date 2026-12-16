@@ -2407,18 +2407,18 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     // vs `Container[in int]`. No subtyping relation possible.
                     return self.never();
                 };
-                // basedpython: a parameter only a private member mentions is bivariant, so a
-                // comparison against it normally adds nothing. That is the right answer to the
-                // yes-or-no question an eager comparison asks. A lazy one is not asking: it is
-                // recording what the two sides say about the type variables in the target, and
-                // the class does carry the argument such a solve is after — skipping the position
-                // hands it back no bound at all. Reading the position covariantly recovers the
-                // argument without making the relation stricter, since the recorded constraint
-                // still leaves the source assignable for some solution.
+                // basedpython: a parameter nothing mentions, or only a private member does, is
+                // bivariant, so a comparison against it normally adds nothing. that is the right
+                // answer to the yes-or-no question an eager comparison asks. a lazy one is
+                // recording what the two sides say about the type variables in them, and the class
+                // does carry the argument such a solve is after: skipping the position hands it
+                // back no bound at all. reading the position covariantly recovers the argument.
+                // the variable can be on either side: in `Callable[[Id[T]], None]` it is the
+                // source, since a parameter is compared the other way round
                 let effective = if matches!(effective, TypeVarVariance::Bivariant)
                     && self.typevar_evaluation == TypeVarEvaluation::Lazy
-                    && bound_typevar.is_bivariant_by_privacy(db)
-                    && target_type.has_typevar(db, env)
+                    && bound_typevar.is_inferred_bivariant(db)
+                    && (target_type.has_typevar(db, env) || source_type.has_typevar(db, env))
                 {
                     TypeVarVariance::Covariant
                 } else {

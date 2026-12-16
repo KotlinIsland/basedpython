@@ -16866,7 +16866,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// binding a scope makes rather than the bindings live at the reading expression. a name in
     /// an annotation is evaluated lazily, one in a python file's quoted annotation among them,
     /// and a name declared `global` is read from the module. a nested scope's read of an
-    /// enclosing one is not among them: the index records that itself
+    /// enclosing one is not among them, as the index records that itself, unless the name is in a
+    /// quoted annotation, which the index never parsed
     ///
     /// recorded in every file, python's too: whether an import is read is asked of any file by
     /// [`crate::unread_imports`]
@@ -16882,6 +16883,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .record_scope_read(definition.file_scope(db), symbol);
                     }
                 }
+            }
+            PlaceLoadSourceKind::DefinitionsFromOwningScope { scope, id }
+                if self.in_string_annotation()
+                    && scope.file(db) == self.file()
+                    && let Some(symbol) = id.as_symbol() =>
+            {
+                self.context
+                    .record_scope_read(scope.file_scope_id(db), symbol);
             }
             PlaceLoadSourceKind::Implicit(ImplicitPlaceLoad::ExplicitGlobalSymbol {
                 file,

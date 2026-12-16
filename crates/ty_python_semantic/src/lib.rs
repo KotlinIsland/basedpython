@@ -322,6 +322,13 @@ pub struct AnalysisSettings {
     /// treated as immutable-but-readable, which constrains the type parameter to covariance.
     pub bivariant_private_attributes: bool,
 
+    /// Whether a type parameter that nothing in its generic mentions is inferred bivariant.
+    ///
+    /// No member of the class, and nothing else the generic is made of, can tell two
+    /// specializations apart, so each is assignable to the other. When this is disabled, such a
+    /// type parameter is inferred covariant, as the typing spec's inference algorithm reports it.
+    pub bivariant_unused_type_parameters: bool,
+
     /// Whether a type variable that a call leaves unsolved is solved to `Never`.
     ///
     /// `Never` is the precise answer for a type variable that no argument mentions: no value ever
@@ -496,6 +503,7 @@ impl AnalysisSettings {
             sound_types: basedpython,
             infer_unannotated_signatures: basedpython,
             bivariant_private_attributes: basedpython,
+            bivariant_unused_type_parameters: basedpython,
             precise_unsolved_typevars: basedpython,
             checked_operator_operands: basedpython,
             float_literal_types: basedpython,

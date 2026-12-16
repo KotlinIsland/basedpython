@@ -236,6 +236,7 @@ Settings: Settings {
         sound_types: true,
         infer_unannotated_signatures: true,
         bivariant_private_attributes: true,
+        bivariant_unused_type_parameters: true,
         precise_unsolved_typevars: true,
         checked_operator_operands: true,
         float_literal_types: true,

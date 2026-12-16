@@ -328,3 +328,86 @@ def g(w: Writes[object], s: SealedSink[object]):
     # error: [invalid-assignment]
     declared_invariant: SealedSink[int] = s
 ```
+
+## an unused type parameter is bivariant
+
+```toml
+[analysis]
+bivariant-unused-type-parameters = true
+```
+
+Nothing in `Id` mentions `T`, so nothing can tell `Id[int]` from `Id[str]`, and each is assignable
+to the other:
+
+```by
+class Id[T]:
+    value: int
+
+def f(a: Id[int], b: Id[str]):
+    widened: Id[object] = a  # ok
+    narrowed: Id[bool] = a  # ok
+    unrelated: Id[int] = b  # ok
+```
+
+A call still reads the argument back:
+
+```by
+class Id[T]:
+    value: int
+
+def kind[T](id: Id[T]) -> T:
+    raise NotImplementedError
+
+def g(a: Id[int]):
+    reveal_type(kind(a))  # revealed: int
+```
+
+So does one where the class is a callback's parameter type:
+
+```by
+from collections.abc import Callable
+
+class Id[T]:
+    value: int
+
+def kinds[T](callback: Callable[[Id[T]], None]) -> list[T]:
+    raise NotImplementedError
+
+def takes(id: Id[int]) -> None: ...
+def g():
+    reveal_type(kinds(takes))  # revealed: list[int]
+```
+
+A parameter only a constructor mentions is used, so it keeps the covariance the spec infers for it:
+
+```by
+class Box[T]:
+    def __init__(self, value: T): ...
+
+def h(box: Box[int], wide: Box[object]):
+    widened: Box[object] = box  # ok
+    # error: [invalid-assignment]
+    narrowed: Box[int] = wide
+```
+
+## an unused type parameter is covariant when `bivariant-unused-type-parameters` is off
+
+The typing spec's variance inference checks covariance first, so it reports a type parameter nothing
+mentions as covariant:
+
+```toml
+[analysis]
+bivariant-unused-type-parameters = false
+```
+
+```by
+class Id[T]:
+    value: int
+
+def f(a: Id[int], b: Id[str]):
+    widened: Id[object] = a  # ok
+    # error: [invalid-assignment]
+    narrowed: Id[bool] = a
+    # error: [invalid-assignment]
+    unrelated: Id[int] = b
+```

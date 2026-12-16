@@ -1804,12 +1804,12 @@ class Private[T]:
 def chk[T](x: object) -> bool:
     return x is T
 
-# the checker takes a parameter no member mentions for a covariant one
+# the checker takes a parameter no member mentions for a bivariant one
 assert chk[P[object]](P[bool]())
-assert not chk[P[bool]](P[object]())
+assert chk[P[bool]](P[object]())
 assert P[bool]() is P[object]
-assert not P[object]() is P[bool]
-# and one only a private member mentions for a bivariant one
+assert P[object]() is P[bool]
+# and one only a private member mentions too
 assert chk[Private[object]](Private[bool](True))
 assert chk[Private[bool]](Private[object](True))
 print("ok")
@@ -1827,8 +1827,10 @@ const PACKS_AND_SPECIAL_FORMS_PROGRAM: &str = r#"
 from collections.abc import Sequence
 from typing import LiteralString, Self
 
-class V[*Ts]: pass
-class M[A, *Ts, B]: pass
+class V[*Ts]:
+    def cells(self) -> tuple[*Ts]: ...
+class M[A, *Ts, B]:
+    def cells(self) -> tuple[A, *Ts, B]: ...
 class Out[out T]: pass
 
 def chk[T](x: object) -> bool:
@@ -2245,7 +2247,8 @@ const FORWARD_REFERENCES_THAT_HOLD_PROGRAM: &str = r#"
 import copy
 import pickle
 
-class Inv[T]: pass
+class Inv[T]:
+    value: T
 class Out[out T]: pass
 
 def chk[T](x: object) -> bool:

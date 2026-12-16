@@ -187,6 +187,13 @@
             "null"
           ]
         },
+        "bivariant-unused-type-parameters": {
+          "description": "Whether a type parameter that nothing in its generic mentions is inferred bivariant. This\nis a basedpython feature.\n\n```python\nclass A[T]:\n    x: int\n```\n\nNo member of `A` mentions `T`, so nothing can tell `A[int]` and `A[str]` apart, and each is\nassignable to the other.\n\nWhen set to `false`, such a type parameter is inferred covariant, as the typing spec's\nvariance inference reports it.\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "block-scoped-declarations": {
           "description": "Whether a `let` or `var` declaration written inside a block binds its name for\nthat block only. This is a basedpython feature.\n\nPython has no block scopes: a name bound anywhere in a function is a local of\nthat whole function, and the python a `.by` file lowers to keeps it that way. So\nthis is a rule the checker enforces rather than something the emitted code does:\n\n```by\nif flag:\n    let a = 1\n\nprint(a)  # error: `a` is not in scope here\n```\n\nOnly the binding keyword scopes a name to its block. A plain `a = 1` binds for\nthe whole enclosing function or module, as it does in python.\n\nDefaults to `true`, and to `false` under the `ty-compatible` type checking preset.",
           "type": [

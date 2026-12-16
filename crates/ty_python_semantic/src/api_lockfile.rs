@@ -1349,7 +1349,7 @@ SamePoint = Point
         m.NamedTuple:v=typing.NamedTuple
         m.Node.me:r=m.Node
         m.Node:c[]
-        m.Outer.Box:c<+T>[]
+        m.Outer.Box:c<*T>[]
         m.Outer:c[]
         m.Point:c[]{named_tuple}
         m.SamePoint:r=m.Point

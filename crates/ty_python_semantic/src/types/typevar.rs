@@ -495,6 +495,28 @@ impl<'db> TypeVarInstance<'db> {
         self.identity(db).definition(db)
     }
 
+    /// basedpython: whether this is a type parameter a generic declares in its own brackets that
+    /// no name reads: not in the generic's bases, its body, its methods or another parameter's
+    /// bound. a name in a quoted annotation is parsed only as inference reads it, so it is not
+    /// counted here
+    fn is_unread_type_param(self, db: &'db dyn Db) -> bool {
+        let Some(definition) = self.definition(db) else {
+            return false;
+        };
+        if !matches!(
+            definition.kind(db),
+            DefinitionKind::TypeVar(_)
+                | DefinitionKind::ParamSpec(_)
+                | DefinitionKind::TypeVarTuple(_)
+        ) {
+            return false;
+        }
+        semantic_index(db, definition.program_file(db))
+            .use_def_map(db, definition.file_scope(db))
+            .definitions_with_usage()
+            .any(|(_, binding, is_used)| binding == definition && !is_used)
+    }
+
     pub fn kind(self, db: &'db dyn Db) -> TypeVarKind<'db> {
         self.identity(db).kind(db)
     }
@@ -2093,17 +2115,22 @@ impl<'db> BoundTypeVarInstance<'db> {
                         .variance_of(db, &env, self.identity(db))
                         .evaluate(db)
                     {
-                        // When both directions are valid, the typing spec selects covariance. It
-                        // says so of a parameter the class never mentions; basedpython also infers
-                        // bivariance for one that only a private member mentions, and that
-                        // parameter really is used, so its inferred variance stands.
+                        // when both directions are valid, the typing spec selects covariance. it
+                        // says so of a parameter the class never mentions. a parameter only a
+                        // private member mentions really is used, so its inferred bivariance
+                        // stands, and so does that of one nothing reads at all under
+                        // `bivariant-unused-type-parameters`
                         TypeVarVariance::Bivariant
                             if binding_ty
                                 .as_class_literal()
                                 .and_then(ClassLiteral::as_static)
                                 .is_none_or(|class| {
                                     class.typevar_is_unused(db, self.identity(db))
-                                }) =>
+                                })
+                                && !(db
+                                    .analysis_settings(definition.file(db))
+                                    .bivariant_unused_type_parameters
+                                    && self.typevar(db).is_unread_type_param(db)) =>
                         {
                             TypeVarVariance::Covariant
                         }
@@ -2119,31 +2146,36 @@ impl<'db> BoundTypeVarInstance<'db> {
         self.variance_with_polarity(db, TypeVarVariance::Covariant)
     }
 
-    /// basedpython: whether this parameter is bivariant only because nothing but a private
-    /// member mentions it.
+    /// basedpython: whether this is a class's type parameter that inference concludes is
+    /// bivariant: one nothing mentions, or one only a private member mentions.
     ///
-    /// Inference reads this to tell the two sources of bivariance apart. A parameter declared
-    /// `in out`, and one no member mentions at all, are bivariant for good — there is no argument
-    /// hiding behind them to recover. A privately used one is different: the class really was
-    /// given an argument, and a solve that has to read it back gets nothing if the position is
-    /// skipped. Inference for a parameter no member mentions never reaches this: the spec's rule
-    /// reports it as covariant, so [`Self::variance`] never answers `Bivariant` for it.
-    pub(crate) fn is_bivariant_by_privacy(self, db: &'db dyn Db) -> bool {
+    /// Either way the class was given a type argument that no relation can observe. A solve that
+    /// has to read that argument back gets nothing if it skips the position, so inference reads
+    /// this to know there is an argument to recover. A declared variance is never bivariant, and
+    /// only a class carries a type argument a solve reads back.
+    pub(crate) fn is_inferred_bivariant(self, db: &'db dyn Db) -> bool {
+        let BindingContext::Definition(definition) = self.binding_context(db) else {
+            return false;
+        };
         self.typevar(db).explicit_variance(db).is_none()
             && self.variance(db) == TypeVarVariance::Bivariant
+            && binding_type(db, definition)
+                .as_class_literal()
+                .and_then(ClassLiteral::as_static)
+                .is_some()
     }
 
     /// basedpython: the variance a *solve* should read at this parameter's position.
     ///
     /// A bivariant position relates nothing, so descending into one recovers no type argument.
-    /// That is the right answer for a parameter that really is bivariant, and the wrong one for a
-    /// parameter that is bivariant only [by privacy](Self::is_bivariant_by_privacy): the class
-    /// was given an argument there, and reading it covariantly is what recovers it.
+    /// That is the wrong answer for a class's parameter that is
+    /// [inferred bivariant](Self::is_inferred_bivariant): the class was given an argument there,
+    /// and reading it covariantly is what recovers it.
     ///
     /// Reading it is only free while it cannot make the call stricter, and it stops being free as
     /// soon as the variable being solved has a domain. `C[str]` and `C[int]` are mutually
-    /// assignable when only a private member mentions `C`'s parameter, so every argument is a
-    /// valid solution — but recovering `str` for a `U: int` and then measuring it against that
+    /// assignable when nothing reads `C`'s parameter, or only a private member does, so every argument
+    /// is a valid solution — but recovering `str` for a `U: int` and then measuring it against that
     /// bound rejects a call the checker elsewhere says is fine. A bounded or constrained target
     /// therefore keeps the bivariant reading and is left to ordinary inference.
     pub(crate) fn solving_variance_with_polarity(
@@ -2155,7 +2187,7 @@ impl<'db> BoundTypeVarInstance<'db> {
     ) -> TypeVarVariance {
         let variance = polarity.compose_thunk(|| specialization_variance(db, self));
         if variance == TypeVarVariance::Bivariant
-            && self.is_bivariant_by_privacy(db)
+            && self.is_inferred_bivariant(db)
             && !any_over_type(db, env, target, false, |ty| {
                 matches!(ty, Type::TypeVar(target_typevar)
                     if target_typevar.typevar(db).bound_or_constraints(db, env).is_some())

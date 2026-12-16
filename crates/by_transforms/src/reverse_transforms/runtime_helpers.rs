@@ -1591,8 +1591,8 @@ mod tests {
             "x = map[int]\n"
         );
         assert_eq!(
-            rev("@dataclass\n@_by_variance(1)\nclass Out[T]:\n    x = 1\n"),
-            "@dataclass\nclass Out[T]:\n    x = 1\n"
+            rev("@dataclass\n@_by_variance(1)\nclass Out[T]:\n    def get(self) -> T: ...\n"),
+            "@dataclass\nclass Out[T]:\n    def get(self) -> T: ...\n"
         );
         assert_eq!(
             rev(

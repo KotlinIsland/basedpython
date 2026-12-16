@@ -3162,6 +3162,32 @@ pub struct AnalysisOptions {
     )]
     pub bivariant_private_attributes: Option<bool>,
 
+    /// Whether a type parameter that nothing in its generic mentions is inferred bivariant. This
+    /// is a basedpython feature.
+    ///
+    /// ```python
+    /// class A[T]:
+    ///     x: int
+    /// ```
+    ///
+    /// No member of `A` mentions `T`, so nothing can tell `A[int]` and `A[str]` apart, and each is
+    /// assignable to the other.
+    ///
+    /// When set to `false`, such a type parameter is inferred covariant, as the typing spec's
+    /// variance inference reports it.
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Infer a type parameter nothing mentions as covariant
+        bivariant-unused-type-parameters = false
+        "#
+    )]
+    pub bivariant_unused_type_parameters: Option<bool>,
+
     /// Whether a type variable that a call leaves unsolved is solved to `Never`. This is a
     /// basedpython feature.
     ///
@@ -3633,6 +3659,7 @@ impl Combine for AnalysisOptions {
             sound_types,
             infer_unannotated_signatures,
             bivariant_private_attributes,
+            bivariant_unused_type_parameters,
             precise_unsolved_typevars,
             checked_operator_operands,
             float_literal_types,
@@ -3671,6 +3698,8 @@ impl Combine for AnalysisOptions {
             .combine_with(infer_unannotated_signatures);
         self.bivariant_private_attributes
             .combine_with(bivariant_private_attributes);
+        self.bivariant_unused_type_parameters
+            .combine_with(bivariant_unused_type_parameters);
         self.precise_unsolved_typevars
             .combine_with(precise_unsolved_typevars);
         self.checked_operator_operands
@@ -3760,6 +3789,7 @@ impl AnalysisOptions {
             sound_types,
             infer_unannotated_signatures,
             bivariant_private_attributes,
+            bivariant_unused_type_parameters,
             precise_unsolved_typevars,
             checked_operator_operands,
             float_literal_types,
@@ -3799,6 +3829,7 @@ impl AnalysisOptions {
             sound_types: sound_types_default,
             infer_unannotated_signatures: infer_unannotated_signatures_default,
             bivariant_private_attributes: bivariant_private_attributes_default,
+            bivariant_unused_type_parameters: bivariant_unused_type_parameters_default,
             precise_unsolved_typevars: precise_unsolved_typevars_default,
             checked_operator_operands: checked_operator_operands_default,
             float_literal_types: float_literal_types_default,
@@ -3871,6 +3902,8 @@ impl AnalysisOptions {
                 .unwrap_or(infer_unannotated_signatures_default),
             bivariant_private_attributes: bivariant_private_attributes
                 .unwrap_or(bivariant_private_attributes_default),
+            bivariant_unused_type_parameters: bivariant_unused_type_parameters
+                .unwrap_or(bivariant_unused_type_parameters_default),
             precise_unsolved_typevars: precise_unsolved_typevars
                 .unwrap_or(precise_unsolved_typevars_default),
             checked_operator_operands: checked_operator_operands
