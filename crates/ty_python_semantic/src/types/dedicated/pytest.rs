@@ -3632,17 +3632,18 @@ pub(in crate::types) fn is_test_function<'db>(
 }
 
 /// `true` if the `def` `definition` declares a test pytest collects and fills from the fixtures,
-/// in the class it is defined in or through a class deriving from it, as the check pass reads
-/// collection
+/// where it is defined, through a class deriving from its own or through a test module importing
+/// it, as the check pass reads collection
 fn is_collected_test_definition<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     match collection::pytest_test_for_binding(db, definition) {
         Some(test) => test.kind() == collection::PytestTestKind::Pytest,
-        None => nodes::collected_through_subclass(db, definition),
+        None => nodes::collected_beyond_home(db, definition),
     }
 }
 
 /// the role pytest gives `function` as the check pass and the editor read it: its role at home,
-/// or a test where pytest collects it elsewhere, through a class deriving from its own
+/// or a test where pytest collects it elsewhere, through a class deriving from its own or a test
+/// module importing it
 ///
 /// the readers shared by inference and the check pass ask this, which is only ever the role at
 /// home for a function inference asks about: inference asks pytest only about a function its

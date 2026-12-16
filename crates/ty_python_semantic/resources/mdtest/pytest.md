@@ -3733,6 +3733,29 @@ def value() -> str:
     return ""
 ```
 
+A module pytest does not collect itself, such as a module of shared tests that test modules bring in
+with `from helpers import *`, is not a test module, so its functions are not tests where they are
+written. pytest collects them in each test module that holds them, which is checked the same way:
+
+`helpers.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`test_helper` is collected under `test_star.py`, where `value` provides `str`, but its body was typed with `int`"
+def test_helper(value: int) -> None: ...
+```
+
+`test_star.py`:
+
+```py
+import pytest
+
+from helpers import *
+
+@pytest.fixture
+def value() -> str:
+    return ""
+```
+
 A request no fixture answers under one of those nodes fails the test pytest collects there, though
 it resolves under another. It is reported, naming where:
 

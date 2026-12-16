@@ -4338,23 +4338,24 @@ pub(super) fn fixture_items<'db>(
     items
 }
 
-/// whether pytest collects the method `definition` of a class it does not collect itself, through
-/// a class it collects that inherits it: `class TestStatic(Mixin)` collects `Mixin.test_z`
-pub(super) fn collected_through_subclass<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-) -> bool {
+/// whether pytest collects the function `definition` where its home does not say it does: a method
+/// of a class it does not collect itself, through a class it collects that inherits it (`class
+/// TestStatic(Mixin)` collects `Mixin.test_z`), or a function of a module it does not collect,
+/// through a test module that imports it (`from shared import *`)
+pub(super) fn collected_beyond_home<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let file = definition.program_file(db);
-    // the class may be in a module of its own, which pytest need not collect
-    if definition.scope(db).node(db).scope_kind() != ScopeKind::Class
-        || !matches!(definition.kind(db), DefinitionKind::Function(_))
+    // only a function defined in a class or a module body is read
+    if !matches!(
+        definition.scope(db).node(db).scope_kind(),
+        ScopeKind::Class | ScopeKind::Module
+    ) || !matches!(definition.kind(db), DefinitionKind::Function(_))
     {
         return false;
     }
     let program = file.program(db);
-    // pytest finds a method under the name it is defined by, or through another binding of it: what
-    // neither may collect is never among the project's tests, which leaves every other method
-    // independent of the project's collection
+    // pytest finds a function under the name it is defined by, or through another binding of it:
+    // what neither may collect is never among the project's tests, which leaves every other
+    // function independent of the project's collection
     let by_own_name = definition.place(db).as_symbol().is_some_and(|symbol| {
         let name = place_table(db, definition.scope(db)).symbol(symbol).name();
         may_collect_name(db, program, name, NameKind::Function)
@@ -4419,8 +4420,8 @@ fn project_conventions<'db>(db: &'db dyn Db, program: Program<'db>) -> Collectio
 /// the scopes read are those [`Collector`] may read, by the same rules except that a name is
 /// checked against every configuration of the project rather than the collecting module's, and
 /// that what may not be there at runtime is not left out. so a function the collection finds this
-/// way is among these, and a method neither among these nor collected by its own name is never
-/// among the project's tests (see [`collected_through_subclass`])
+/// way is among these, and a function neither among these nor collected by its own name is never
+/// among the project's tests (see [`collected_beyond_home`])
 #[salsa::tracked(
     returns(deref),
     cycle_initial = |_, _, _, _| Box::default(),
