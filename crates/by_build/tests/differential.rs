@@ -29135,6 +29135,216 @@ class Konst:
     );
 }
 
+/// an instance of a `list`, `dict`, `set` or `bytearray` subclass written in python is written
+/// in place: its instance dict is settled as any dict is, beside what it holds as its base, so
+/// a name on the instance naming a class of the module names the compiled class. a subclass
+/// written in C keeps a field of its own settled the same way, as `defaultdict` keeps its
+/// `default_factory`, and what is read as the base is read off the instance, never through an
+/// `__iter__` its class wrote. an instance holding itself is settled once, and a tuple holding
+/// it beside a class of the module is still settled
+#[test]
+fn a_mutable_container_subclass_has_its_instance_dict_settled() {
+    agree_python(
+        "mutablesubclasses",
+        "\
+import collections
+
+
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+S = type(\"S\", (set,), {})
+D = type(\"D\", (dict,), {})
+L = type(\"L\", (list,), {})
+B = type(\"B\", (bytearray,), {})
+Odd = type(\"Odd\", (list,), {\"__iter__\": lambda self: iter((\"not\", \"items\"))})
+
+s = S({Q})
+s.owner = Q
+d = D(k=Q)
+d.owner = Q
+l = L([Q])
+l.owner = Q
+b = B(b\"xy\")
+b.owner = Q
+odd = Odd([Q])
+odd.owner = Q
+plain = bytearray(b\"q\")
+defaults = collections.defaultdict(Q)
+ordered = collections.OrderedDict(a=Q)
+ordered.owner = Q
+selfish = L([Q])
+selfish.me = selfish
+selfish.owner = Q
+
+
+class C:
+    s = s
+    d = d
+    l = l
+    b = b
+    odd = odd
+    defaults = defaults
+    ordered = ordered
+    held = (Q, plain)
+    selfish = (selfish, Q)
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(type(m.C.s).__name__, m.C.__dict__['s'] is m.s, m.s.owner is m.Q, m.Q in m.s)",
+            "(type(m.C.d).__name__, m.C.__dict__['d'] is m.d, m.d.owner is m.Q, m.d['k'] is m.Q)",
+            "(type(m.C.l).__name__, m.C.__dict__['l'] is m.l, m.l.owner is m.Q, m.l[0] is m.Q)",
+            "(type(m.C.b).__name__, m.C.__dict__['b'] is m.b, m.b.owner is m.Q, bytes(m.b))",
+            "(m.C.__dict__['odd'] is m.odd, m.odd.owner is m.Q, list.__getitem__(m.odd, 0) is m.Q)",
+            "(m.C.__dict__['defaults'] is m.defaults, m.defaults.default_factory is m.Q)",
+            "(m.C.__dict__['ordered'] is m.ordered, m.ordered.owner is m.Q, m.ordered['a'] is m.Q)",
+            "(m.C.held[0] is m.Q, m.C.held[1] is m.plain)",
+            "(m.C.selfish[0] is m.selfish, m.C.selfish[1] is m.Q, m.selfish.me is m.selfish, m.selfish.owner is m.Q)",
+        ],
+    );
+}
+
+/// an instance of a `list`, `dict`, `set` or `bytearray` subclass the module compiles is settled
+/// in place, what it holds and its instance dict alike, and is never replaced by a copy: a
+/// bound method, a weak reference or anything else settling cannot reach would go on holding
+/// the original, and a write through it would not be seen through the module's names. so every
+/// holder, settled or not, holds the one object, and a set iterates in the order it did
+///
+/// the instance stays an instance of the interpreted class, which only the compiled leg shows
+#[test]
+fn an_instance_of_a_compiled_mutable_container_subclass_stays_one_object() {
+    let Some(compiled) = agree_python_built(
+        "mutabletwins",
+        "\
+import weakref
+
+
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+class CS(set):
+    def size(self) -> int:
+        return len(self)
+
+
+class CD(dict):
+    def size(self) -> int:
+        return len(self)
+
+
+class CL(list):
+    def __iter__(self):
+        return iter((\"not\", \"the\", \"items\"))
+
+    def size(self) -> int:
+        return len(self)
+
+
+class CB(bytearray):
+    def size(self) -> int:
+        return len(self)
+
+
+cs = CS({1, Q})
+cd = CD({Q: 1, \"k\": Q})
+cl = CL([1, Q])
+cb = CB(b\"xy\")
+ordered = CS([16, 1, 2, 3, 4])
+tagged = CL([Q])
+tagged.owner = Q
+cyc = CL([1])
+cyc.append(cyc)
+add = cl.append
+held = weakref.ref(cs)
+KINDS = (cl, Q)
+
+
+class C:
+    cs = cs
+    cd = cd
+    cl = cl
+    cb = cb
+    kinds = KINDS
+    cycle = (cyc, Q)
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(m.C.__dict__['cs'] is m.cs, m.Q in m.cs, m.cs.size(), m.held() is m.cs)",
+            "(m.C.__dict__['cd'] is m.cd, m.cd[m.Q], m.cd['k'] is m.Q, m.cd.size())",
+            "(m.C.__dict__['cl'] is m.cl, list.__getitem__(m.cl, 1) is m.Q, m.cl.size())",
+            "(m.add(5), list.__getitem__(m.C.cl, 2), m.cl.size())",
+            "(m.C.__dict__['cb'] is m.cb, bytes(m.cb), m.cb.size())",
+            "(m.KINDS[0] is m.cl, m.C.__dict__['kinds'] is m.KINDS, m.KINDS[1] is m.Q)",
+            "list(set.__iter__(m.ordered))",
+            "(m.tagged.owner is m.Q, list.__getitem__(m.tagged, 0) is m.Q)",
+            "(m.C.cycle[0] is m.cyc, m.C.cycle[1] is m.Q, list.__getitem__(m.cyc, 1) is m.cyc)",
+        ],
+    ) else {
+        return;
+    };
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    assert_eq!(
+        run(
+            &python,
+            &compiled,
+            "import by_diff_mutabletwins as m\n\
+             assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
+             print(type(m.cl) is m.CL, type(m.cl).__name__, type(vars(m.CL)['size']).__name__)\n",
+        ),
+        "False CL method_descriptor"
+    );
+}
+
+/// a `__slots__` entry of a container subclass is a field of the instance and is settled in
+/// place as its instance dict is, whether the container can be written or not
+#[test]
+fn a_slot_of_a_container_subclass_is_settled() {
+    agree_python(
+        "containerslots",
+        "\
+class Q:
+    def hi(self) -> int:
+        return 1
+
+
+SlotList = type(\"SlotList\", (list,), {\"__slots__\": (\"note\",)})
+SlotDict = type(\"SlotDict\", (dict,), {\"__slots__\": (\"note\", \"unset\")})
+SlotFrozen = type(\"SlotFrozen\", (frozenset,), {\"__slots__\": (\"note\",)})
+
+sl = SlotList([Q])
+sl.note = Q
+sd = SlotDict(k=Q)
+sd.note = Q
+sf = SlotFrozen({1})
+sf.note = Q
+
+
+class C:
+    sl = sl
+    sd = sd
+    sf = sf
+
+    def hi(self) -> int:
+        return 2
+",
+        &[
+            "(m.C.__dict__['sl'] is m.sl, m.sl.note is m.Q, m.sl[0] is m.Q)",
+            "(m.C.__dict__['sd'] is m.sd, m.sd.note is m.Q, hasattr(m.sd, 'unset'), m.sd['k'] is m.Q)",
+            "(m.C.__dict__['sf'] is m.sf, m.sf.note is m.Q, type(m.sf).__name__)",
+        ],
+    );
+}
+
 /// a module function read from its **own module-level name** and installed on a class
 ///
 /// the three tests above leave a captured function where it stands because moving it

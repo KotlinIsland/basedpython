@@ -6997,6 +6997,79 @@ static Py_ssize_t By_SetSlotOf(PySetObject *table, PyObject *member) {
     return -1;
 }
 
+/* the member types of a field holding an object: the one a `__slots__` entry is laid out as,
+ * which raises where it is unset, and the one a type written in C may name a field with, which
+ * reads back `None` there — and the flag on one that cannot be written */
+#if PY_VERSION_HEX >= 0x030C0000
+#define BY_SLOT_MEMBER Py_T_OBJECT_EX
+#define BY_OBJECT_MEMBER _Py_T_OBJECT
+#define BY_READONLY_MEMBER Py_READONLY
+#else
+#define BY_SLOT_MEMBER T_OBJECT_EX
+#define BY_OBJECT_MEMBER T_OBJECT
+#define BY_READONLY_MEMBER READONLY
+#endif
+
+/* the `__slots__` entries `base` itself laid out, which are the member descriptors in its
+ * own dict that name it as their class — one copied in from another class is not its own */
+static PyObject *By_OwnSlots(PyTypeObject *base) {
+    PyObject *dict = By_TypeDict(base);
+    PyObject *slots = PyList_New(0);
+    PyObject *key, *member;
+    Py_ssize_t position = 0;
+    if (dict == NULL || slots == NULL) goto refused;
+    while (PyDict_Next(dict, &position, &key, &member)) {
+        if (Py_TYPE(member) != &PyMemberDescr_Type
+            || ((PyDescrObject *)member)->d_type != base) {
+            continue;
+        }
+        if (PyList_Append(slots, member) < 0) goto refused;
+    }
+    Py_DECREF(dict);
+    return slots;
+refused:
+    PyErr_Clear();
+    Py_XDECREF(dict);
+    Py_XDECREF(slots);
+    return NULL;
+}
+
+/* settle, in place, what each field of `value` that holds an object holds: every `__slots__`
+ * entry a class of its mro laid out, and a field a class written in C names, as `defaultdict`
+ * names its `default_factory`
+ *
+ * a field that cannot be settled, or that holds something that moved and cannot be written,
+ * keeps what the body gave it, as a name in an instance dict does (see `By_SettledOfSubclass`) */
+static void By_SettleMembers(PyObject *value, const By_Twins *twins, int depth) {
+    /* held: settling runs arbitrary code, which may assign the class's `__bases__` */
+    PyObject *mro = By_NewRef(Py_TYPE(value)->tp_mro);
+    Py_ssize_t at, slot;
+    for (at = 0; mro != NULL && PyTuple_Check(mro) && at < PyTuple_GET_SIZE(mro); at++) {
+        PyObject *slots = By_OwnSlots((PyTypeObject *)PyTuple_GET_ITEM(mro, at));
+        for (slot = 0; slots != NULL && slot < PyList_GET_SIZE(slots); slot++) {
+            PyMemberDef *member =
+                ((PyMemberDescrObject *)PyList_GET_ITEM(slots, slot))->d_member;
+            PyObject *held, *stands;
+            if (member->type != BY_SLOT_MEMBER && member->type != BY_OBJECT_MEMBER) continue;
+            held = PyMember_GetOne((const char *)value, member);
+            if (held == NULL) {
+                /* a slot never written holds nothing */
+                PyErr_Clear();
+                continue;
+            }
+            stands = By_SettledValue(held, twins, depth);
+            if (stands != NULL && stands != held && !(member->flags & BY_READONLY_MEMBER)
+                && PyMember_SetOne((char *)value, member, stands) < 0) {
+                PyErr_Clear();
+            }
+            Py_XDECREF(stands);
+            Py_DECREF(held);
+        }
+        Py_XDECREF(slots);
+    }
+    Py_XDECREF(mro);
+}
+
 /* whether an instance of `type`, a subclass of `base` — `tuple` or `frozenset` — holds nothing
  * but what `base` holds and, where it keeps one, its instance dict, so that reading those reads
  * everything it holds
@@ -7748,6 +7821,20 @@ static PyObject *By_SettledTuple(PyObject *value, const By_Twins *twins, int dep
     return moved != NULL ? moved : By_NewRef(value);
 }
 
+/* the builtin container `value` is an instance of, where its own class may be a subclass of
+ * it: `tuple`, `frozenset`, `list`, `dict`, `set` or `bytearray`, or NULL for anything else
+ *
+ * a class has at most one of them in its mro, since each lays its instance out its own way */
+static PyTypeObject *By_ContainerBase(PyObject *value) {
+    if (PyTuple_Check(value)) return &PyTuple_Type;
+    if (PyFrozenSet_Check(value)) return &PyFrozenSet_Type;
+    if (PyList_Check(value)) return &PyList_Type;
+    if (PyDict_Check(value)) return &PyDict_Type;
+    if (PySet_Check(value)) return &PySet_Type;
+    if (PyByteArray_Check(value)) return &PyByteArray_Type;
+    return NULL;
+}
+
 /* how many items a tuple or a frozenset holds, read off the object rather than through a
  * `__len__` its class wrote */
 static Py_ssize_t By_ItemCount(PyObject *value) {
@@ -7759,12 +7846,12 @@ static Py_ssize_t By_ItemCount(PyObject *value) {
  * where neither can be done. `base` is `tuple` or `frozenset`, whichever it is an instance of
  *
  * its state is its items and its instance dict (see `By_StateIsBaseAndDict`). the dict can be
- * written, so it is settled in place as any dict is, and only an item that moved makes a new
- * instance. that one is made the way the class's own `__new__` ends up making it,
- * `tuple.__new__(cls, items)` or `frozenset.__new__(cls, items)`, and handed what the old
- * one's dict holds: running the class's own `__new__` instead would be calling a constructor
- * whose effects have happened once already, and its arguments need not be the items —
- * `namedtuple` takes them one by one.
+ * written, so it is settled in place as any dict is, as is a `__slots__` entry (see
+ * `By_SettleMembers`), and only an item that moved makes a new instance. that one is made the
+ * way the class's own `__new__` ends up making it, `tuple.__new__(cls, items)` or
+ * `frozenset.__new__(cls, items)`, and handed what the old one's dict holds: running the
+ * class's own `__new__` instead would be calling a constructor whose effects have happened once
+ * already, and its arguments need not be the items — `namedtuple` takes them one by one.
  *
  * an instance of one of this module's twins is moved onto the class that replaced it the
  * same way, item or no item, as an instance with fields is by `By_MovedInstance`. a class
@@ -7792,6 +7879,7 @@ static PyObject *By_SettledOfSubclass(PyObject *value, PyTypeObject *base, const
          * instance is what stays where it is if it cannot */
         (void)By_SettleDictValues(dict, twins, depth);
     }
+    By_SettleMembers(value, twins, depth);
     items = base == &PyTuple_Type ? By_SettledTuple(value, twins, depth)
                                   : By_SettledSet(value, twins, depth);
     if (items == NULL) goto refused;
@@ -7828,6 +7916,64 @@ refused:
     Py_XDECREF(made);
     Py_XDECREF(items);
     Py_XDECREF(dict);
+    return NULL;
+}
+
+/* an instance of a subclass of `list`, `dict`, `set` or `bytearray`, settled in place: the
+ * instance itself, with its instance dict, its fields and what it holds as `base` settled where
+ * they stand, or NULL where what it holds as `base` is refused, as an instance of `base` itself
+ * would be
+ *
+ * it is never replaced, not even where its class is one of this module's twins, whose compiled
+ * class could hold what it holds. a mutable object is one object to everything holding it, and
+ * a holder settling cannot reach — a bound method, a weak reference, a `memoryview`, an
+ * instance of a class from outside the module — would go on holding the original while the
+ * module's names moved to a copy, so a write through one would not be seen through the other.
+ * the instance stays an instance of the interpreted class instead, which is the one answer
+ * every holder agrees on, and a class that stands on a twin is kept for the same reason rather
+ * than refused, since nothing else could stand for its instance either.
+ *
+ * an instance reached again while it is being settled further up is answered as itself, which
+ * is what it is going to be: that is what bounds a walk over an instance that holds itself, as
+ * `x.me = x` or `x.append(x)` does, where each holder of it would otherwise walk it again */
+static PyObject *By_SettledMutableOfSubclass(PyObject *value, PyTypeObject *base,
+                                             const By_Twins *twins, int depth) {
+    static PyObject *settling = NULL;
+    PyObject *key, *answer;
+    int entered;
+    if (settling == NULL && (settling = PySet_New(NULL)) == NULL) goto refused;
+    key = PyLong_FromVoidPtr(value);
+    if (key == NULL) goto refused;
+    entered = PySet_Contains(settling, key);
+    if (entered != 0 || PySet_Add(settling, key) < 0) {
+        Py_DECREF(key);
+        if (entered <= 0) goto refused;
+        return By_NewRef(value);
+    }
+    if (Py_TYPE(value)->tp_dictoffset != 0) {
+        /* an entry that cannot be settled keeps what the body gave it, as a name a moved
+         * instance carries does (see `By_MovedInstance`), rather than costing the instance */
+        PyObject *dict = PyObject_GenericGetDict(value, NULL);
+        if (dict != NULL && PyDict_Check(dict)) (void)By_SettleDictValues(dict, twins, depth);
+        if (dict == NULL) PyErr_Clear();
+        Py_XDECREF(dict);
+    }
+    By_SettleMembers(value, twins, depth);
+    if (base == &PySet_Type) {
+        answer = By_SettledSet(value, twins, depth);
+    } else if (base == &PyList_Type) {
+        answer = By_SettleListItems(value, twins, depth) ? By_NewRef(value) : NULL;
+    } else if (base == &PyDict_Type) {
+        answer = By_SettleDictValues(value, twins, depth) ? By_NewRef(value) : NULL;
+    } else {
+        /* a `bytearray` holds bytes */
+        answer = By_NewRef(value);
+    }
+    if (PySet_Discard(settling, key) < 0) PyErr_Clear();
+    Py_DECREF(key);
+    return answer;
+refused:
+    PyErr_Clear();
     return NULL;
 }
 
@@ -8020,36 +8166,6 @@ done:
     return named;
 }
 
-#if PY_VERSION_HEX >= 0x030C0000
-#define BY_SLOT_MEMBER Py_T_OBJECT_EX
-#else
-#define BY_SLOT_MEMBER T_OBJECT_EX
-#endif
-
-/* the `__slots__` entries `base` itself laid out, which are the member descriptors in its
- * own dict that name it as their class — one copied in from another class is not its own */
-static PyObject *By_OwnSlots(PyTypeObject *base) {
-    PyObject *dict = By_TypeDict(base);
-    PyObject *slots = PyList_New(0);
-    PyObject *key, *member;
-    Py_ssize_t position = 0;
-    if (dict == NULL || slots == NULL) goto refused;
-    while (PyDict_Next(dict, &position, &key, &member)) {
-        if (Py_TYPE(member) != &PyMemberDescr_Type
-            || ((PyDescrObject *)member)->d_type != base) {
-            continue;
-        }
-        if (PyList_Append(slots, member) < 0) goto refused;
-    }
-    Py_DECREF(dict);
-    return slots;
-refused:
-    PyErr_Clear();
-    Py_XDECREF(dict);
-    Py_XDECREF(slots);
-    return NULL;
-}
-
 /* whether every byte an instance of `type` has past `object`'s is a `__slots__` entry, the
  * instance dict or the weak reference list — so that its whole state is the dict and the
  * slots, and reading those reads everything it holds
@@ -8154,6 +8270,7 @@ refused:
 
 static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int depth) {
     PyObject *replacement;
+    PyTypeObject *container;
     Py_ssize_t index;
     if (value == NULL) return NULL;
     replacement = By_TwinFor(value, twins);
@@ -8166,10 +8283,11 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
      * it costs the same at any depth, and refusing it would refuse whatever holds it. a
      * `True` sitting five levels down as a keyword default is how that was found: it took
      * the whole `_registry` dict of `multiprocessing.managers` with it. `...` is one too,
-     * and is what `tuple[int, ...]` holds among its arguments */
+     * and is what `tuple[int, ...]` holds among its arguments. a `bytearray` can be written,
+     * but what it holds is bytes */
     if (value == Py_None || value == Py_Ellipsis || PyBool_Check(value) || PyLong_Check(value)
         || PyFloat_Check(value) || PyComplex_Check(value) || PyUnicode_Check(value)
-        || PyBytes_Check(value)) {
+        || PyBytes_Check(value) || PyByteArray_CheckExact(value)) {
         return By_NewRef(value);
     }
     /* an instance one of this module's twins built, which has its own bound to keep and
@@ -8180,7 +8298,8 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
     }
     /* a tuple or a frozenset already copied, which is answered at any depth for the same
      * reason — see `By_SettledCopyValue` */
-    if (twins->moved != NULL && (PyTuple_Check(value) || PyFrozenSet_Check(value))) {
+    container = By_ContainerBase(value);
+    if (twins->moved != NULL && (container == &PyTuple_Type || container == &PyFrozenSet_Type)) {
         PyObject *copied = By_MovedFor(value, twins->moved);
         if (copied != NULL) {
             copied = PyTuple_GET_ITEM(copied, 1);
@@ -8256,7 +8375,14 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         Py_XDECREF(parts[1]);
         return rebuilt;
     }
-    if (PyTuple_Check(value)) return By_SettledCopyValue(value, twins, depth - 1);
+    if (container == &PyTuple_Type || container == &PyFrozenSet_Type) {
+        return By_SettledCopyValue(value, twins, depth - 1);
+    }
+    /* a subclass of a builtin container that can be written has an instance dict and fields
+     * beside what its base holds */
+    if (container != NULL && Py_TYPE(value) != container) {
+        return By_SettledMutableOfSubclass(value, container, twins, depth - 1);
+    }
     /* a code object holds nothing python chose but its constants, which the compiler only
      * ever makes atoms, tuples and other code of — but `code.replace` takes any tuple, so
      * they are read rather than assumed. it cannot be written, and the code a forward
@@ -8281,8 +8407,7 @@ static PyObject *By_SettledValue(PyObject *value, const By_Twins *twins, int dep
         return By_SettleDictValues(value, twins, depth - 1) ? By_NewRef(value)
                                                                          : NULL;
     }
-    if (PyFrozenSet_Check(value)) return By_SettledCopyValue(value, twins, depth - 1);
-    if (PyAnySet_Check(value)) return By_SettledSet(value, twins, depth - 1);
+    if (PySet_CheckExact(value)) return By_SettledSet(value, twins, depth - 1);
     if (PyFunction_Check(value)) {
         return By_SettleFunction(value, twins, depth - 1) ? By_NewRef(value)
                                                                        : NULL;

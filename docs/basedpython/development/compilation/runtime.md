@@ -774,6 +774,55 @@ on its identity — the set is built again from its members and iterates in what
 that gives, as python's did in the order the members' addresses gave it. a subclass of
 `dict` or `set` moves the same way where every write it has is its base's own.
 
+a subclass of `list`, `dict`, `set` or `bytearray` is written in place as well: its instance
+dict is settled as any dict is, beside what it holds as its base, so a name on the instance
+naming a class of the module names the compiled class. a `__slots__` entry of a subclass of
+any of these, or of `tuple` or `frozenset`, is settled the same way, and so is a field a
+subclass written in C names, as `defaultdict` names its `default_factory`:
+
+```python
+class Ten:
+    pass
+
+
+Registry = type("Registry", (dict,), {})
+registry = Registry()
+registry.owner = Ten
+
+
+class Konst:
+    r = registry
+
+
+Konst.r is registry  # both: True
+Konst.r.owner is Ten  # both: True
+```
+
+an instance of a `list`, `dict`, `set` or `bytearray` subclass the module compiles is settled
+in place the same way, and stays an instance of the interpreted class. a copy of the compiled
+class could hold what it holds, but a mutable object is one object to everything holding it,
+and a holder settling cannot reach — a bound method, a weak reference, a `memoryview` — would
+go on holding the original while the module's names moved to the copy, so a write through one
+would not be seen through the other. every holder agrees on the one object instead, and only
+its class tells:
+
+```python
+class Tags(set):
+    pass
+
+
+tags = Tags({Ten})
+add = tags.add
+add(2)
+
+Ten in tags  # both: True
+2 in tags  # both: True
+type(tags) is Tags  # python: True; compiled: False
+```
+
+an instance of a class built at runtime over such a compiled subclass stays the instance the
+body made in the same way, with what it holds settled in place
+
 a `frozenset` is written in place where every member keeps its hash, which is all its own hash
 is made of, so every holder sees the move. where one does not — an instance hashed on its
 identity, a class — it cannot be written, and is settled as a copy the way a tuple is, below:
