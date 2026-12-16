@@ -77,8 +77,9 @@ pub(in crate::types) struct FixtureOverride<'db> {
 /// pytest never calls a fixture through the attribute: it calls the function the fixture of the
 /// name nearest the test wraps, passing each parameter by its name, and a test written against
 /// the fixture overridden is passed what the override provides. so the values provided are all
-/// that is compared, and only where the two have the same fixture name: pytest keeps fixtures of
-/// different names beside each other, whatever attribute holds them
+/// that is compared, and only where the two have the same fixture name: one of another name takes
+/// the overridden fixture's place in the class, which a test asking for the overridden name no
+/// longer finds there
 pub(in crate::types) fn fixture_override<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -89,6 +90,10 @@ pub(in crate::types) fn fixture_override<'db>(
 ) -> Option<FixtureOverride<'db>> {
     let declaration = fixtures::fixture_declaration(db, definition).as_ref()?;
     let overridden_declaration = fixtures::fixture_declaration(db, overridden).as_ref()?;
+    // a fixture whose function is not known, as one over a `staticmethod` is, is compared as the
+    // attribute it is
+    fixtures::fixture_function(db, definition)?;
+    fixtures::fixture_function(db, overridden)?;
     let request_file = definition.program_file(db);
     let provided = |definition: Definition<'db>, specialization: Option<Specialization<'db>>| {
         let source = if is_installed(db, definition.program_file(db)) {
