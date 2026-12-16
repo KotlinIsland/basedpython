@@ -360,6 +360,17 @@ pub(super) fn class_body<T>(
     class: &TypeHierarchyClass<'_>,
     read: impl FnOnce(&[Stmt]) -> T,
 ) -> Option<T> {
+    class_statement(db, importing, class, |_, class| read(&class.body))
+}
+
+/// read the statement of `class`, decorators and all, as it is written in the module that runs,
+/// with that module
+pub(super) fn class_statement<T>(
+    db: &dyn Db,
+    importing: File,
+    class: &TypeHierarchyClass<'_>,
+    read: impl FnOnce(File, &ast::StmtClassDef) -> T,
+) -> Option<T> {
     let module = file_to_module(db, class.file)?;
     let file = resolve_real_module(
         db,
@@ -380,7 +391,7 @@ pub(super) fn class_body<T>(
             found: None,
         };
         finder.visit_body(parsed.suite());
-        return finder.found.map(|class| read(&class.body));
+        return finder.found.map(|class| read(file, class));
     }
 
     let mut found = Vec::new();
@@ -389,7 +400,44 @@ pub(super) fn class_body<T>(
         return None;
     };
 
-    Some(read(&class.body))
+    Some(read(file, class))
+}
+
+/// read the statement of `class` as the stub that declares it writes it, where the module that
+/// runs binds nothing of its name: a class only the stub has, which no class inherits as the
+/// module runs. `None` where `class` is not declared by a stub, or the module binds its name
+pub(super) fn stub_only_class<T>(
+    db: &dyn Db,
+    importing: File,
+    class: &TypeHierarchyClass<'_>,
+    read: impl FnOnce(File, &ast::StmtClassDef) -> T,
+) -> Option<T> {
+    let module = file_to_module(db, class.file)?;
+    let stub = module.file(db)?;
+    let file = resolve_real_module(
+        db,
+        ImportingFile::File(
+            importing,
+            db.program_file(importing).resolver_environment(db),
+        ),
+        module.name(db),
+    )?
+    .file(db)?;
+    if stub == file {
+        return None;
+    }
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    if super::view_methods::bound_names(parsed.suite()).contains_key(class.name.as_str()) {
+        return None;
+    }
+
+    let parsed = parsed_module(db, db.program_file(stub).python_file(db)).load(db);
+    let mut finder = ClassAt {
+        name: class.selection_range,
+        found: None,
+    };
+    finder.visit_body(parsed.suite());
+    finder.found.map(|class| read(stub, class))
 }
 
 /// finds the class statement whose name is written at a range

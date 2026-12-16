@@ -41,13 +41,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::file_to_module;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_semantic::types::ide_support::string_literal_value;
+use ty_python_semantic::types::ide_support::{class_lineage, string_literal_value};
 use ty_python_semantic::{
-    HasDefinition, ImportAliasResolution, ResolvedDefinition, SemanticModel, class_definition_mro,
+    HasDefinition, HasType, ImportAliasResolution, ResolvedDefinition, SemanticModel,
+    class_definition_mro,
 };
 
 use crate::declaration::declaration;
-use crate::django_template::{IncludedPatterns, UrlPattern, binds_urlpatterns, urlconf_patterns};
+use crate::django_template::{
+    IncludedPatterns, UrlPattern, binds_urlpatterns, class_view_methods, function_view_methods,
+    urlconf_patterns,
+};
 use crate::goto::{GotoTarget, navigation_target};
 use crate::{Db, NavigationTarget};
 
@@ -535,7 +539,7 @@ fn django_endpoints(db: &dyn Db) -> Vec<Endpoint> {
             let application = target(db, &ResolvedDefinition::Module(root));
             walk.found.into_iter().map(move |route| Endpoint {
                 framework: Framework::Django,
-                methods: Vec::new(),
+                methods: route.methods,
                 path: route.path,
                 handler: target(db, &route.handler),
                 declaration: route.declaration,
@@ -555,6 +559,8 @@ pub(crate) struct DjangoRoute<'db> {
     /// the `View.as_view(...)` call that makes a class the view, with the attributes it sets on
     /// each instance
     pub(crate) as_view: Option<FileRange>,
+    /// the methods the view answers, as [`Endpoint::methods`] lists them
+    pub(crate) methods: Vec<String>,
 }
 
 /// every route of the url tree django walks from the urlconf module `root`
@@ -665,19 +671,31 @@ impl<'db> DjangoWalk<'db> {
         view: &ast::Expr,
         parts: &[RoutePart],
     ) {
+        let db = self.db;
         let ast::Expr::Call(view_call) = view else {
             if let Some(handler) = single_definition(model, view) {
-                self.route(file, call, parts, &handler, None);
+                let methods = match &handler {
+                    ResolvedDefinition::Definition(definition) => {
+                        function_view_methods(db, *definition)
+                    }
+                    _ => None,
+                };
+                self.route(file, call, parts, &handler, None, methods);
             }
             return;
         };
         if let ast::Expr::Attribute(as_view) = view_call.func.as_ref()
             && let Some(class) = single_definition(model, &as_view.value)
-            && (callee(self.db, model, view_call).as_deref() == Some(DJANGO_AS_VIEW)
+            && (callee(db, model, view_call).as_deref() == Some(DJANGO_AS_VIEW)
                 || (as_view.attr.as_str() == AS_VIEW && self.is_view_class(&class)))
         {
-            let as_view = FileRange::new(file.file(self.db), view_call.range());
-            self.route(file, call, parts, &class, Some(as_view));
+            let methods = as_view
+                .value
+                .inferred_type(model)
+                .and_then(|class| class_lineage(db, class))
+                .and_then(|lineage| class_view_methods(db, file.file(db), &lineage, view_call));
+            let as_view = FileRange::new(file.file(db), view_call.range());
+            self.route(file, call, parts, &class, Some(as_view), methods);
         }
     }
 
@@ -705,28 +723,35 @@ impl<'db> DjangoWalk<'db> {
         parts: &[RoutePart],
         handler: &ResolvedDefinition<'db>,
         as_view: Option<FileRange>,
+        methods: Option<Vec<String>>,
     ) {
-        // django matches a route against the path without its leading slash, and a regular
-        // expression's anchors say where the part it matches starts and stops, which joined
-        // into one path they no longer do
-        let path = parts
-            .iter()
-            .map(|part| {
-                if part.regex {
-                    let text = part.text.strip_prefix('^').unwrap_or(&part.text);
-                    text.strip_suffix('$').unwrap_or(text)
-                } else {
-                    &part.text
-                }
-            })
-            .collect::<String>();
         self.found.push(DjangoRoute {
-            path: format!("/{path}"),
+            path: format!("/{}", joined(parts)),
             handler: handler.clone(),
             declaration: FileRange::new(file.file(self.db), call.range()),
             as_view,
+            methods: methods.unwrap_or_default(),
         });
     }
+}
+
+/// the parts of a route joined into its path, without the leading slash
+///
+/// django matches a route against the path without its leading slash, and a regular
+/// expression's anchors say where the part it matches starts and stops, which joined into one
+/// path they no longer do
+fn joined(parts: &[RoutePart]) -> String {
+    parts
+        .iter()
+        .map(|part| {
+            if part.regex {
+                let text = part.text.strip_prefix('^').unwrap_or(&part.text);
+                text.strip_suffix('$').unwrap_or(text)
+            } else {
+                &part.text
+            }
+        })
+        .collect()
 }
 
 pub(crate) use ty_python_semantic::declaration::{callee, single_definition};
@@ -1116,6 +1141,349 @@ urlpatterns = [
         django  /left/ -> blog.views.left declared at /blog/urls.py:7 for blog.urls
         django  /right/ -> blog.views.right declared at /blog/urls.py:8 for blog.urls
         django  /star/ -> blog.views.star declared at /blog/urls.py:6 for blog.urls
+        ");
+    }
+
+    const DJANGO_HTTP_DECORATORS: &str = "\
+from collections.abc import Callable, Container
+from typing import Any, TypeVar
+
+_F = TypeVar('_F', bound=Callable[..., Any])
+
+def require_http_methods(request_method_list: Container[str]) -> Callable[[_F], _F]: ...
+
+require_GET: Callable[[_F], _F]
+require_POST: Callable[[_F], _F]
+require_safe: Callable[[_F], _F]
+";
+
+    #[test]
+    fn a_function_view_answers_what_its_decorators_let_through() {
+        let test = django_test(&[
+            ("django/views/decorators/http.pyi", DJANGO_HTTP_DECORATORS),
+            (
+                "django/views/decorators/csrf.pyi",
+                "from typing import TypeVar\n\n_F = TypeVar('_F')\n\ndef csrf_exempt(view_func: _F) -> _F: ...\n",
+            ),
+            (
+                "views.py",
+                "\
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_http_methods, require_safe
+from django.views.decorators.http import require_POST as post_only
+
+def anything(request: object) -> None: ...
+
+@post_only
+def subscribe(request: object) -> None: ...
+
+@require_safe
+def safe(request: object) -> None: ...
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PUT'])
+@require_http_methods(['PUT', 'GET'])
+def stacked(request: object) -> None: ...
+
+def own(view: object) -> object: ...
+
+@own
+@require_GET
+def unknown(request: object) -> None: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('anything/', views.anything),
+    path('subscribe/', views.subscribe),
+    path('safe/', views.safe),
+    path('stacked/', views.stacked),
+    path('unknown/', views.unknown),
+]
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django  /anything/ -> views.anything declared at /urls.py:6 for urls
+        django GET|HEAD /safe/ -> views.safe declared at /urls.py:8 for urls
+        django GET|PUT /stacked/ -> views.stacked declared at /urls.py:9 for urls
+        django POST /subscribe/ -> views.subscribe declared at /urls.py:7 for urls
+        django  /unknown/ -> views.unknown declared at /urls.py:10 for urls
+        ");
+    }
+
+    /// django's `View` and rest framework's views and routers, as far as the methods of a route
+    /// are read off them
+    const VIEW_SOURCES: [(&str, &str); 9] = [
+        (
+            "django/views/generic/base.py",
+            "\
+from typing import Any, Callable
+
+class View:
+    http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace']
+
+    def __init__(self, **kwargs: Any) -> None: ...
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., Any]: ...
+    def setup(self, request: Any, *args: Any, **kwargs: Any) -> None:
+        if hasattr(self, 'get') and not hasattr(self, 'head'):
+            self.head = self.get
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+    def http_method_not_allowed(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+    def options(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+",
+        ),
+        (
+            "django/views/__init__.py",
+            "from .generic.base import View as View\n",
+        ),
+        (
+            "django/utils/decorators.py",
+            "from typing import Any\n\ndef method_decorator(decorator: Any, name: str = '') -> Any: ...\n",
+        ),
+        (
+            "rest_framework/views.py",
+            "\
+from typing import Any, Callable
+
+from django.views.generic.base import View
+
+class APIView(View):
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., Any]: ...
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+    def options(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+",
+        ),
+        (
+            "rest_framework/decorators.py",
+            "\
+from typing import Any, Callable
+
+def api_view(http_method_names: list[str] | None = None) -> Callable[[Any], Any]: ...
+def action(
+    methods: list[str] | None = None,
+    detail: bool | None = None,
+    url_path: str | None = None,
+    url_name: str | None = None,
+    **kwargs: Any,
+) -> Callable[[Any], Any]: ...
+",
+        ),
+        (
+            "rest_framework/generics.py",
+            "\
+from rest_framework.views import APIView
+
+class GenericAPIView(APIView):
+    queryset = None
+    lookup_field = 'pk'
+    lookup_url_kwarg = None
+",
+        ),
+        (
+            "rest_framework/mixins.py",
+            "\
+from typing import Any
+
+class CreateModelMixin:
+    def create(self, request: Any) -> Any: ...
+
+class ListModelMixin:
+    def list(self, request: Any) -> Any: ...
+
+class RetrieveModelMixin:
+    def retrieve(self, request: Any) -> Any: ...
+
+class UpdateModelMixin:
+    def update(self, request: Any) -> Any: ...
+    def partial_update(self, request: Any) -> Any: ...
+
+class DestroyModelMixin:
+    def destroy(self, request: Any) -> Any: ...
+",
+        ),
+        (
+            "rest_framework/viewsets.py",
+            "\
+from typing import Any, Callable
+
+from rest_framework import generics, mixins
+from rest_framework.views import APIView
+
+class ViewSetMixin:
+    @classmethod
+    def as_view(cls, actions: Any = None, **initkwargs: Any) -> Callable[..., Any]: ...
+
+class ViewSet(ViewSetMixin, APIView): ...
+class GenericViewSet(ViewSetMixin, generics.GenericAPIView): ...
+class ModelViewSet(
+    mixins.CreateModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
+    mixins.DestroyModelMixin,
+    mixins.ListModelMixin,
+    GenericViewSet,
+): ...
+",
+        ),
+        ("rest_framework/__init__.py", ""),
+    ];
+
+    fn views_test(sources: &[(&str, &str)]) -> CursorTest {
+        let mut builder = CursorTest::builder();
+        builder
+            .source(
+                "django/urls/__init__.py",
+                "from .conf import include as include, path as path, re_path as re_path\n",
+            )
+            .source(
+                "django/urls/conf.py",
+                "\
+from typing import Any
+
+def include(arg: Any) -> Any: ...
+def path(route: str, view: Any, name: str | None = None) -> Any: ...
+def re_path(route: str, view: Any, name: str | None = None) -> Any: ...
+",
+            )
+            .source("django/views/decorators/http.pyi", DJANGO_HTTP_DECORATORS);
+        for (path, source) in VIEW_SOURCES.iter().chain(sources) {
+            builder.source(*path, *source);
+        }
+        builder.build()
+    }
+
+    /// django's `View.dispatch()` calls the handler each name of `http_method_names` names,
+    /// HEAD `get` where the class has no `head`, and `View.options()` answers OPTIONS
+    #[test]
+    fn a_view_class_answers_what_it_has_a_handler_for() {
+        let test = views_test(&[
+            (
+                "views.py",
+                "\
+from typing import Any
+
+from django.utils.decorators import method_decorator
+from django.views import View
+from django.views.decorators.http import require_POST
+
+class Read(View):
+    def get(self, request: Any) -> Any: ...
+
+class Write(View):
+    def post(self, request: Any) -> Any: ...
+
+class Narrowed(View):
+    http_method_names = ['get', 'post']
+
+    def get(self, request: Any) -> Any: ...
+    def post(self, request: Any) -> Any: ...
+    def put(self, request: Any) -> Any: ...
+
+@method_decorator(require_POST, name='dispatch')
+class Decorated(View):
+    def get(self, request: Any) -> Any: ...
+    def post(self, request: Any) -> Any: ...
+
+class HandsOn(View):
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        return super().dispatch(request, *args, **kwargs)
+
+    def get(self, request: Any) -> Any: ...
+
+class OwnDispatch(View):
+    def dispatch(self, request: Any, *args: Any, **kwargs: Any) -> Any: ...
+    def get(self, request: Any) -> Any: ...
+
+class SetsAHandler(View):
+    def setup(self, request: Any, *args: Any, **kwargs: Any) -> None:
+        self.put = self.get
+
+    def get(self, request: Any) -> Any: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('read/', views.Read.as_view()),
+    path('write/', views.Write.as_view()),
+    path('narrowed/', views.Narrowed.as_view()),
+    path('given/', views.Narrowed.as_view(http_method_names=['post', 'put'])),
+    path('decorated/', views.Decorated.as_view()),
+    path('hands-on/', views.HandsOn.as_view()),
+    path('own-dispatch/', views.OwnDispatch.as_view()),
+    path('sets-a-handler/', views.SetsAHandler.as_view()),
+]
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django POST|PUT /given/ -> views.Narrowed declared at /urls.py:9 for urls
+        django GET|HEAD|OPTIONS /hands-on/ -> views.HandsOn declared at /urls.py:11 for urls
+        django GET|POST /narrowed/ -> views.Narrowed declared at /urls.py:8 for urls
+        django  /own-dispatch/ -> views.OwnDispatch declared at /urls.py:12 for urls
+        django GET|HEAD|OPTIONS /read/ -> views.Read declared at /urls.py:6 for urls
+        django  /sets-a-handler/ -> views.SetsAHandler declared at /urls.py:13 for urls
+        django POST|OPTIONS /write/ -> views.Write declared at /urls.py:7 for urls
+        ");
+    }
+
+    /// `@api_view()` answers the methods it is given, GET where it is given none, and OPTIONS,
+    /// and an `APIView` answers as django's `View` does
+    #[test]
+    fn a_rest_framework_view_answers_what_rest_framework_dispatches() {
+        let test = views_test(&[
+            (
+                "views.py",
+                "\
+from typing import Any
+
+from rest_framework.decorators import api_view
+from rest_framework.views import APIView
+
+@api_view(['POST'])
+def create(request: Any) -> Any: ...
+
+@api_view()
+def read(request: Any) -> Any: ...
+
+class Thing(APIView):
+    def get(self, request: Any) -> Any: ...
+    def put(self, request: Any) -> Any: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('create/', views.create),
+    path('read/', views.read),
+    path('thing/', views.Thing.as_view()),
+]
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django POST|OPTIONS /create/ -> views.create declared at /urls.py:6 for urls
+        django GET|OPTIONS /read/ -> views.read declared at /urls.py:7 for urls
+        django GET|PUT|HEAD|OPTIONS /thing/ -> views.Thing declared at /urls.py:8 for urls
         ");
     }
 

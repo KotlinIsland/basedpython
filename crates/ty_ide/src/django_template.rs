@@ -43,6 +43,7 @@ mod test_discovery;
 mod url_arguments;
 mod url_tree;
 mod uses;
+mod view_methods;
 
 pub use code_lens::{DjangoCodeLens, DjangoLensAction, DjangoLensTarget};
 pub use completion::{TemplateCompletion, TemplateEdit};
@@ -60,6 +61,7 @@ pub use signature_help::TemplateSignature;
 pub(crate) use symbols::DjangoSymbol;
 pub use symbols::TemplateSymbol;
 pub(crate) use url_tree::{IncludedPatterns, UrlPattern, binds_urlpatterns, urlconf_patterns};
+pub(crate) use view_methods::{class_view_methods, function_view_methods};
 
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::{File, system_path_to_file};

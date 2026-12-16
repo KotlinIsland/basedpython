@@ -940,7 +940,7 @@ fn declared_parameters(
 ///
 /// the name in a string is a store as well, for what something may store by it:
 /// `setattr(self, "name", …)`, `self.__dict__["name"] = …`
-fn stores_attribute(body: &[Stmt], name: &str) -> bool {
+pub(super) fn stores_attribute(body: &[Stmt], name: &str) -> bool {
     struct Finder<'a> {
         name: &'a str,
         found: bool,

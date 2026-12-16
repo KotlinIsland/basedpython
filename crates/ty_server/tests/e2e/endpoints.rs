@@ -69,3 +69,236 @@ fn a_route_is_listed_with_its_whole_path_handler_and_application() -> Result<()>
     );
     Ok(())
 }
+
+/// django's `View`, its method decorators, and rest framework's views, as far as the methods of
+/// a route are read off them
+const DJANGO: [(&str, &str); 10] = [
+    (
+        "project/django/urls/__init__.py",
+        "from .conf import include as include, path as path\n",
+    ),
+    (
+        "project/django/urls/conf.py",
+        "from typing import Any\n\ndef include(arg: Any) -> Any: ...\ndef path(route: str, view: Any) -> Any: ...\n",
+    ),
+    (
+        "project/django/views/__init__.py",
+        "from .generic.base import View as View\n",
+    ),
+    (
+        "project/django/views/generic/base.py",
+        "\
+from typing import Any, Callable
+
+class View:
+    http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'trace']
+
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., Any]: ...
+    def dispatch(self, request: Any) -> Any: ...
+    def options(self, request: Any) -> Any: ...
+",
+    ),
+    (
+        "project/django/views/decorators/http.pyi",
+        "\
+from collections.abc import Callable, Container
+from typing import Any, TypeVar
+
+_F = TypeVar('_F', bound=Callable[..., Any])
+
+def require_http_methods(request_method_list: Container[str]) -> Callable[[_F], _F]: ...
+
+require_POST: Callable[[_F], _F]
+require_safe: Callable[[_F], _F]
+",
+    ),
+    ("project/rest_framework/__init__.py", ""),
+    (
+        "project/rest_framework/views.py",
+        "\
+from typing import Any, Callable
+
+from django.views import View
+
+class APIView(View):
+    @classmethod
+    def as_view(cls, **initkwargs: Any) -> Callable[..., Any]: ...
+",
+    ),
+    (
+        "project/rest_framework/decorators.py",
+        "\
+from typing import Any, Callable
+
+def api_view(http_method_names: list[str] | None = None) -> Callable[[Any], Any]: ...
+def action(
+    methods: list[str] | None = None, detail: bool | None = None, url_path: str | None = None
+) -> Callable[[Any], Any]: ...
+",
+    ),
+    (
+        "project/manage.py",
+        "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+    ),
+    ("project/settings.py", "ROOT_URLCONF = 'urls'\n"),
+];
+
+/// the methods and path of each route the project's `urls.py` serves
+fn django_routes(views: &str, urls: &str) -> Result<Vec<(String, String)>> {
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_files(DJANGO)?
+        .with_file(SystemPath::new("project/views.py"), views)?
+        .with_file(SystemPath::new("project/urls.py"), urls)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    let response = server.send_request_await::<Endpoints>(json!({}));
+    let mut routes: Vec<(String, String)> = response
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|endpoint| {
+            let methods = endpoint["methods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("|");
+            (methods, endpoint["path"].as_str().unwrap_or("").to_string())
+        })
+        .collect();
+    routes.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(routes)
+}
+
+fn route(methods: &str, path: &str) -> (String, String) {
+    (methods.to_string(), path.to_string())
+}
+
+#[test]
+fn a_function_view_lists_the_methods_its_decorators_let_through() -> Result<()> {
+    let routes = django_routes(
+        "\
+from django.views.decorators.http import require_POST, require_http_methods, require_safe
+
+def anything(request: object) -> None: ...
+
+@require_POST
+def subscribe(request: object) -> None: ...
+
+@require_safe
+def safe(request: object) -> None: ...
+
+@require_http_methods(['GET', 'PUT'])
+@require_http_methods(['PUT'])
+def stacked(request: object) -> None: ...
+",
+        "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('anything/', views.anything),
+    path('subscribe/', views.subscribe),
+    path('safe/', views.safe),
+    path('stacked/', views.stacked),
+]
+",
+    )?;
+    assert_eq!(
+        routes,
+        [
+            route("", "/anything/"),
+            route("GET|HEAD", "/safe/"),
+            route("PUT", "/stacked/"),
+            route("POST", "/subscribe/"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_view_class_lists_the_methods_it_has_a_handler_for() -> Result<()> {
+    let routes = django_routes(
+        "\
+from typing import Any
+
+from django.views import View
+
+class Read(View):
+    def get(self, request: Any) -> Any: ...
+
+class Narrowed(View):
+    http_method_names = ['post']
+
+    def get(self, request: Any) -> Any: ...
+    def post(self, request: Any) -> Any: ...
+
+class OwnDispatch(View):
+    def dispatch(self, request: Any) -> Any: ...
+    def get(self, request: Any) -> Any: ...
+",
+        "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('read/', views.Read.as_view()),
+    path('narrowed/', views.Narrowed.as_view()),
+    path('given/', views.Narrowed.as_view(http_method_names=['get', 'options'])),
+    path('own-dispatch/', views.OwnDispatch.as_view()),
+]
+",
+    )?;
+    assert_eq!(
+        routes,
+        [
+            route("GET|OPTIONS", "/given/"),
+            route("POST", "/narrowed/"),
+            route("", "/own-dispatch/"),
+            route("GET|HEAD|OPTIONS", "/read/"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rest_framework_view_lists_the_methods_rest_framework_dispatches() -> Result<()> {
+    let routes = django_routes(
+        "\
+from typing import Any
+
+from rest_framework.decorators import api_view
+from rest_framework.views import APIView
+
+@api_view(['POST'])
+def create(request: Any) -> Any: ...
+
+class Thing(APIView):
+    def put(self, request: Any) -> Any: ...
+",
+        "\
+from django.urls import path
+
+import views
+
+urlpatterns = [
+    path('create/', views.create),
+    path('thing/', views.Thing.as_view()),
+]
+",
+    )?;
+    assert_eq!(
+        routes,
+        [
+            route("POST|OPTIONS", "/create/"),
+            route("PUT|OPTIONS", "/thing/"),
+        ]
+    );
+    Ok(())
+}

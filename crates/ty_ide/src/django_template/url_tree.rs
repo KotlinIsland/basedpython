@@ -31,12 +31,13 @@ use ty_python_semantic::types::ide_support::{
 use super::bindings::{Binding, ModuleBindings, Read, Reads, bindings_of, module_bindings};
 use super::middleware;
 use super::names::AS_VIEW;
-use super::project::{self, RouteView, ServedRoute, UrlName, defined, defined_as};
+use super::project::{self, RouteView, ServedRoute, UrlName, defined, defined_as, definitions_of};
 use super::settings::{
     INSTALLED_APPS_SETTING, Overrides, ROOT_URLCONF_SETTING, Settings, overrides, settings_files,
 };
 use super::templates::configurations;
 use super::url_arguments::{Captures, Defaults, Takes};
+use super::view_methods;
 
 /// the names django reads off a url configuration module
 const URLPATTERNS: &str = "urlpatterns";
@@ -480,8 +481,10 @@ impl Reader<'_> {
                 // django takes a tuple or a list for what an `include()` returned,
                 // and anything else for a view. its own `as_view()` returns a function,
                 // which is read off where it is defined as it has no type without stubs
-                view if matches!(view, Expr::Call(made) if self.calls(&made.func, AS_VIEW.0, AS_VIEW.1))
-                    || is_never_tuple_or_list(&self.model, view) =>
+                view if matches!(view, Expr::Call(made) if self.calls(&made.func, AS_VIEW.0, AS_VIEW.1)
+                    || view_methods::is_rest_framework_as_view(self.db, self.file, made))
+                    || is_never_tuple_or_list(&self.model, view)
+                    || self.is_decorated_view(view) =>
                 {
                     Url::Route(Box::new(Route {
                         name,
@@ -576,6 +579,18 @@ impl Reader<'_> {
             }
             _ => Target::Patterns(self.url(expr, reads)),
         }
+    }
+
+    /// whether `expr` names a function under django's or rest framework's view decorators, which
+    /// each make a view function of what they decorate, whatever type its stub gives it
+    fn is_decorated_view(&self, expr: &Expr) -> bool {
+        let definitions = definitions_of(self.db, self.file, expr);
+        !definitions.is_empty()
+            && definitions.iter().all(|resolved| {
+                resolved
+                    .definition()
+                    .is_some_and(|definition| view_methods::is_decorated_view(self.db, definition))
+            })
     }
 
     /// whether `expr` is `admin.site.urls`, the urls of the admin site django makes itself
