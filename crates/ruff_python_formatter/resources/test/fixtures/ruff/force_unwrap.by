@@ -2,12 +2,25 @@ x = a!
 y = a!.bit_length()
 z = a?.b!
 
+# a force-unwrap through an optional chain
+x = a?!
+y = a?!.bit_length()
+z = a?.b?!
+w = a?!!
+v = (a  ?!)
+u = ( a + b )?!
+t = a?!   [ 0 ]
+
 print(f"{a!}")
 print(f"{a!:>4}")
 print(f"{a!!r}")
 print(f"{(a!)!r}")
 print(f"{(a!)=}")
 print(f"{a?.b()!}")
+print(f"{a?!}")
+print(f"{a?!:>4}")
+print(f"{a?!!r}")
+print(f"{T?!r}")
 print(f"{ [a!, b] }")
 print(f"{f'{a!}'}")
 print(f"{b:{a!}}")

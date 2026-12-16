@@ -2467,7 +2467,8 @@ impl<'a> From<&'a Expr> for HashableExpr<'a> {
                     | ast::UnaryOp::Not
                     | ast::UnaryOp::Optional
                     | ast::UnaryOp::Propagate
-                    | ast::UnaryOp::Force => None,
+                    | ast::UnaryOp::Force
+                    | ast::UnaryOp::ChainedForce => None,
                 },
                 Expr::BinOp(ast::ExprBinOp {
                     left,

@@ -526,12 +526,10 @@ pub(crate) struct AttributeRead<'db, 'ast> {
     pub(crate) file: File,
     /// the scope it is written in
     pub(crate) scope: ScopeId<'db>,
-    /// the type the member is read off
+    /// the type the member is read off: in an optional chain, the receiver that is present
     pub(crate) receiver: Type<'db>,
     /// the expression the member is read off, where the read is written as one
     pub(crate) receiver_expr: Option<&'ast ast::Expr>,
-    /// whether the read was written `a?.x`
-    pub(crate) optional: bool,
 }
 
 /// basedpython: the declarations of an attribute that no *declared* member
@@ -565,17 +563,9 @@ pub(crate) fn fallback_attribute_definitions<'db>(
         scope,
         receiver,
         receiver_expr,
-        optional,
     } = *access;
-    // an optional-chain link resolves against the chain's *present* type — the
-    // `None` it short-circuits with is not part of the receiver
-    let receiver_ty = if optional || receiver_expr.is_some_and(receivers::spine_has_optional) {
-        receivers::strip_none(db, env, receiver)
-    } else {
-        receiver
-    };
 
-    let extensions = resolve_extension_members(db, env, file, receiver_ty, name);
+    let extensions = resolve_extension_members(db, env, file, receiver, name);
     if !extensions.is_empty() {
         // every applicable extension is offered: when two supply the same name
         // the checker reports the ambiguity at the access site, and an editor
@@ -599,7 +589,7 @@ pub(crate) fn fallback_attribute_definitions<'db>(
     }
 
     let Some((declaring_scope, _)) =
-        receivers::resolve_receiver_attribute_in_scope(db, env, file, scope, receiver_ty, name)
+        receivers::resolve_receiver_attribute_in_scope(db, env, file, scope, receiver, name)
     else {
         return Vec::new();
     };

@@ -17749,7 +17749,7 @@ impl Lowering<'_, '_> {
                 });
                 Ok((Value::Register(dest), ty))
             }
-            // `~`, and the basedpython postfix operators `?` / `!` / `!!`
+            // `~`, and the basedpython postfix operators `?` / `^` / `!` / `?!`
             other => Err(Decline::new(format!(
                 "unary `{}` is not lowered yet",
                 other.as_str()

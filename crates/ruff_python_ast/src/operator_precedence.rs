@@ -90,8 +90,10 @@ impl OperatorPrecedence {
             ExprRef::UnaryOp(operator) => match operator.op {
                 UnaryOp::UAdd | UnaryOp::USub | UnaryOp::Invert => Self::PosNegBitNot,
                 UnaryOp::Not => Self::Not,
-                // basedpython postfix `?`/`^`/`!` bind like a trailer
-                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force => Self::CallAttribute,
+                // basedpython postfix `?`/`^`/`!`/`?!` bind like a trailer
+                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force | UnaryOp::ChainedForce => {
+                    Self::CallAttribute
+                }
             },
 
             // Math binary ops
@@ -204,7 +206,9 @@ impl From<UnaryOp> for OperatorPrecedence {
         match unary_op {
             UnaryOp::UAdd | UnaryOp::USub | UnaryOp::Invert => Self::PosNegBitNot,
             UnaryOp::Not => Self::Not,
-            UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force => Self::CallAttribute,
+            UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force | UnaryOp::ChainedForce => {
+                Self::CallAttribute
+            }
         }
     }
 }

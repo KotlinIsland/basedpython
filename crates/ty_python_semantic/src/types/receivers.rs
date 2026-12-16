@@ -35,10 +35,10 @@ use ty_python_core::{place_table, semantic_index};
 use crate::Db;
 use crate::place::{ConsideredDefinitions, symbol};
 use crate::types::ProgramEnvironment;
+use crate::types::Type;
 use crate::types::call::{Argument, CallArguments};
 use crate::types::name_fallback::claimed_by_name_resolution;
 use crate::types::signatures::{Parameters, Signature};
-use crate::types::{Type, UnionType};
 use ty_python_core::ProgramFile;
 
 /// the single signature of `ty` when it is a callable that declares a receiver
@@ -172,7 +172,8 @@ fn is_imported<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
 
 /// basedpython: whether `attribute` resolves through an *implicit receiver* —
 /// `x.fn` where `fn` names a receiver callable (`int.() -> str`) in scope rather
-/// than a member of `x`. `receiver_ty` is the type of the attribute's own value.
+/// than a member of `x`. `receiver_ty` is the type the attribute is looked up on: its own
+/// value's, or in an optional chain the value that is present.
 /// The receiver form is the last fallback, so a declared member and an
 /// applicable extension member both win over it
 pub(crate) fn is_implicit_receiver_attribute<'db>(
@@ -183,13 +184,6 @@ pub(crate) fn is_implicit_receiver_attribute<'db>(
     attribute: &ast::ExprAttribute,
     receiver_ty: Type<'db>,
 ) -> bool {
-    // an optional-chain link resolves against the chain's *present* type — the
-    // `None` it short-circuits with is not part of the receiver
-    let receiver_ty = if attribute.optional || spine_has_optional(&attribute.value) {
-        strip_none(db, env, receiver_ty)
-    } else {
-        receiver_ty
-    };
     let name = attribute.attr.as_str();
     if !receiver_ty.member(db, env, name).place.is_undefined() {
         return false;
@@ -204,36 +198,6 @@ pub(crate) fn is_implicit_receiver_attribute<'db>(
         return false;
     }
     resolve_receiver_attribute(db, env, file, scope, receiver_ty, name).is_some()
-}
-
-/// whether any link of the attribute spine `expr` is an optional access
-pub(crate) fn spine_has_optional(expr: &Expr) -> bool {
-    match expr {
-        Expr::Attribute(attribute) => attribute.optional || spine_has_optional(&attribute.value),
-        Expr::Subscript(subscript) => spine_has_optional(&subscript.value),
-        Expr::Call(call) => spine_has_optional(&call.func),
-        _ => false,
-    }
-}
-
-/// basedpython: `ty` without the `None` an optional chain unions in
-pub(crate) fn strip_none<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    ty: Type<'db>,
-) -> Type<'db> {
-    let Type::Union(union) = ty else {
-        return ty;
-    };
-    UnionType::from_elements(
-        db,
-        env,
-        union
-            .elements(db)
-            .iter()
-            .copied()
-            .filter(|element| !element.is_none(db)),
-    )
 }
 
 /// basedpython: what a bare name in a trailing lambda block resolves to through

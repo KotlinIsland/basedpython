@@ -109,6 +109,36 @@ when `None` is the only part of a value's type that lacks the attribute, the
 unsafe fix: the read now evaluates to `None` where it used to raise, and
 whatever uses it has to handle that
 
+## `?!` force-unwraps inside a chain
+
+`a?!` is a link of a chain too: `None` where `a` is `None`, and the
+[force-unwrap](wrapped-results.md) of the `a`
+that is present otherwise. the trailers after it are part of the chain:
+
+```by
+def f(count: int??):
+    bits = count?!.bit_length()
+    # → (None if count is None else _force_unwrap(count.value).bit_length())
+```
+
+a plain `!` is not a link: `user?.age!` force-unwraps the whole chain, and
+raises when `user` is `None`
+
+## extension members
+
+an [extension](extensions.md) member read through a chain is read off the
+receiver that is present:
+
+```by
+extension str:
+    def shout(self) -> str:
+        return self.upper()
+
+def f(name: str?):
+    loud = name?.shout()
+    # → (None if name is None else _by_ext__str__shout(name))
+```
+
 ## scope
 
 `?.` is recognized in attribute-access expressions only. there is no optional

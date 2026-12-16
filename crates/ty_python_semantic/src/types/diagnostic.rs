@@ -290,6 +290,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&OPTIONAL_OBJECT_CONVERSION);
     registry.register_lint(&BOOL_AS_INT);
     registry.register_lint(&UNUSED_RETURN_VALUE);
+    registry.register_lint(&REDUNDANT_FORCE_UNWRAP);
     registry.register_lint(&UNUSED_IMPORT);
     registry.register_lint(&MISSING_CONTEXT_ARGUMENT);
     registry.register_lint(&AMBIGUOUS_CONTEXT_ARGUMENT);
@@ -4169,6 +4170,31 @@ declare_lint! {
     pub(crate) static UNUSED_IMPORT = {
         summary: "detects an import that nothing uses",
         status: LintStatus::stable("0.0.1-beta.2"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a force-unwrap (`x!`, or the `!` of `x?!`) of a value that has nothing
+    /// absent to unwrap: no `None`, no wrapped optional and no error.
+    ///
+    /// ## Why is this bad?
+    /// The force-unwrap does nothing, and reads as if the value could be absent where it
+    /// cannot. In `x?!`, the `?` already short-circuits on `None`, so on an `x: int?` the
+    /// `!` has nothing left: write `x` there.
+    ///
+    /// ## Examples
+    /// ```by
+    /// def f(count: int, maybe: int?):
+    ///     a = count!    # warning: `count` is never absent
+    ///     b = maybe?!   # warning: the `?` took the only `None`
+    ///     c = maybe!    # ok
+    /// ```
+    pub(crate) static REDUNDANT_FORCE_UNWRAP = {
+        summary: "detects a force-unwrap of a value that is never absent",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }

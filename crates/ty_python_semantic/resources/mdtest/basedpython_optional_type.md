@@ -367,24 +367,24 @@ def up(o: Out[int]) -> Out[object]:
 ## `?.` on a wrapped optional reaches the present value
 
 the chain short-circuits on the wrapper's absent `None` and reads the attribute through the present
-value (the runtime unwraps with `.value`):
+value (the runtime unwraps with `.value`). a wrapper says nothing of what it holds, so the present
+value of an `A??` is an `A?`, and its own `None` is still reported. `?!` force-unwraps it instead:
 
 ```by
 class A:
     v: int = 7
 
-def f[T](t: T) -> T?:
-    return Some(t)
-
-def g(a: A):
-    w = f(a)
-    reveal_type(w?.v)  # revealed: int | None
+def g(w: A??):
+    # error: [missing-union-attribute]
+    w?.v
+    reveal_type(w?!.v)  # revealed: int | None
 ```
 
 ## a chain over a wrapped optional runs to the end of its trailers
 
 peeling the wrapper opens a chain like any other `?.`, so the trailers that follow are resolved
-against the present value and only the end result is unioned with `None`.
+against the present value and only the end result is unioned with `None`. here `?!` opens it, and
+force-unwraps the `A?` it reaches.
 
 ```by
 class Inner:
@@ -396,14 +396,10 @@ class A:
     def get(self) -> Inner:
         return self.inner
 
-def f[T](t: T) -> T?:
-    return Some(t)
-
-def g(a: A):
-    w = f(a)
-    reveal_type(w?.inner.code)  # revealed: str | None
-    reveal_type(w?.get())       # revealed: Inner | None
-    reveal_type(w?.get().code)  # revealed: str | None
+def g(w: A??):
+    reveal_type(w?!.inner.code)  # revealed: str | None
+    reveal_type(w?!.get())       # revealed: Inner | None
+    reveal_type(w?!.get().code)  # revealed: str | None
 ```
 
 ## force-unwrap `!` peels one optional layer
@@ -434,6 +430,146 @@ def g() -> int?:
     x = f()^
     reveal_type(x)  # revealed: int
     return x
+```
+
+## `?!` force-unwraps the present value
+
+`expr?!` is `None` where `expr` is `None`, and otherwise force-unwraps the value that is present. on
+an `int??` that is the inner `int?`: the outer absence passes through, and the inner one raises
+
+```by
+def g() -> int??:
+    return Some(5)
+
+result = g()
+reveal_type(result?!)  # revealed: int | None
+reveal_type(result?!!)  # revealed: int
+```
+
+like a `?.`, it opens a chain that runs on through the trailers after it, and a `?.` before it is
+part of the same chain
+
+```by
+class Box:
+    count: int??
+
+def f(result: int??, box: Box?):
+    reveal_type(result?!.bit_length())  # revealed: int | None
+    reveal_type(box?.count?!)  # revealed: int | None
+```
+
+## a force-unwrap of a value that is never absent is redundant
+
+`!` has nothing to unwrap on a value with no absent arm, and neither does the `!` of `?!` on the
+value an optional `int?` has once its `None` has been short-circuited. the value is taken as it is.
+that holds where narrowing removed the `None` too
+
+```by
+def f(a: int?):
+    if a is not None:
+        # error: [redundant-force-unwrap] "Cannot force unwrap value of non-optional type `int`"
+        reveal_type(a!)  # revealed: int
+```
+
+```by
+def f(a: int?, b: int):
+    # error: [redundant-force-unwrap] "Cannot force unwrap value of non-optional type `int`"
+    reveal_type(a?!)  # revealed: int | None
+    # error: [redundant-force-unwrap] "Cannot force unwrap value of non-optional type `int`"
+    reveal_type(b!)  # revealed: int
+```
+
+an `Any` may be absent, so it is unwrapped without a diagnostic
+
+```by
+from typing import Any
+
+def f(a: Any):
+    reveal_type(a!)  # revealed: Any
+```
+
+## a force-unwrap of a value that may be absent
+
+a value that may be `None` without being only `None` has something to unwrap: what it is where it is
+not `None`. that is a type variable whose bound or constraints may be `None`, and what narrowing
+leaves of one
+
+```by
+class A:
+    v: int = 7
+
+def f[T: A?, U in (int, None)](t: T, u: U):
+    reveal_type(t!)  # revealed: T & not None
+    reveal_type(u!)  # revealed: U & int
+```
+
+an exception is absent too, so a type variable that may be one is unwrapped where it is not
+
+```by
+def f[T in (int, ValueError), U: int | ValueError](t: T, u: U):
+    reveal_type(t!)  # revealed: T & int
+    reveal_type(u!)  # revealed: U & not BaseException
+```
+
+and so is one the `?` of `?!` has taken the `None` of
+
+```by
+def f[T: int | ValueError | None](t: T):
+    reveal_type(t?!)  # revealed: (T & not BaseException) | None
+```
+
+## a value is read through the wrapper only where its type says it is one
+
+`!`, `?!`, `??` and `?.` read a wrapped optional's present value off the wrapper, and only where
+each arm of the value's type besides `None` is the wrapper. a type alias is read as the type it
+aliases
+
+```by
+class A:
+    v: int = 7
+
+type W = A??
+
+def f(w: W, a: int???, u: W | None):
+    reveal_type(w?!)  # revealed: A | None
+    reveal_type(a?!)  # revealed: int | None
+    reveal_type(u ?? A())  # revealed: A | None
+```
+
+any other value is read as it is. a type variable or an `object` that holds a wrapper hands it on,
+and so does a union with another arm, which is not known to be the wrapper
+
+```by
+def f[T, Z: A??](t: T, z: Z, o: object, e: (int??) | str):
+    reveal_type(t!)  # revealed: T & not None
+    reveal_type(t ?? 1)  # revealed: (T & not None) | 1
+    reveal_type(t?.__class__)  # revealed: type[T] | None
+    reveal_type(z!)  # revealed: Z & not None
+    reveal_type(o!)  # revealed: not None
+    reveal_type(e!)  # revealed: Some[int | None] | str
+    reveal_type(e ?? 0)  # revealed: Some[int | None] | str | 0
+```
+
+the `?` of `?!` takes the `None` of such a value, which leaves its `!` nothing to unwrap
+
+```by
+def f[T: A?](t: T, e: (int??) | str):
+    # error: [redundant-force-unwrap] "Cannot force unwrap value of non-optional type `T & not None`"
+    t?!
+    # error: [redundant-force-unwrap] "Cannot force unwrap value of non-optional type `Some[int | None] | str`"
+    e?!
+```
+
+## an extension member read through a chain
+
+```by
+extension int:
+    def double(self) -> int:
+        return self * 2
+
+def f(n: int?, w: int??):
+    reveal_type(n?.double())  # revealed: int | None
+    reveal_type(w?!.double())  # revealed: int | None
 ```
 
 ## `^` / `!` on a result-like union peels the error arm

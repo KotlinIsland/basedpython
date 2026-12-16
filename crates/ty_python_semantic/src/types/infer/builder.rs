@@ -14,8 +14,8 @@ use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::{
     BindingKeyword, MemberVisibility, TypeModifier, is_declaration_marker, is_dotted_name,
-    is_let_marker_id, is_untyped_declaration_marker, statement_expression_values,
-    untyped_declaration_context,
+    is_let_marker_id, is_optional_chain_link, is_untyped_declaration_marker,
+    statement_expression_values, untyped_declaration_context,
 };
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{
@@ -101,13 +101,13 @@ use crate::types::diagnostic::{
     NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST,
     NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
     POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR,
-    REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING, SHARED_FIELD_DEFAULT, SLICED_QUERYSET_CHANGE,
-    TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS,
-    UNNAMED_AGGREGATE, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST,
-    UNSOUND_YIELD, UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
-    autofix_with_notimplementederror, display_required_elements,
-    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
-    report_attempted_instantiation_of_abstract_class,
+    REDUNDANT_FORCE_UNWRAP, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING, SHARED_FIELD_DEFAULT,
+    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
+    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNNAMED_AGGREGATE, UNRESOLVED_GLOBAL,
+    UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR,
+    USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
+    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
+    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -165,6 +165,7 @@ use crate::types::narrow::{
 };
 use crate::types::newtype::NewType;
 use crate::types::operator_domain::OperandRejection;
+use crate::types::optional_chain::{force_unwrapped, optional_chain_present};
 use crate::types::range_object::RangeInstance;
 use crate::types::receivers;
 use crate::types::regex;
@@ -1104,6 +1105,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     self.fluid_adoptions.extend(extra.fluid_adoptions.iter());
 
                     self.call_solutions.extend(extra.call_solutions.iter());
+
+                    self.basedpython_chain_present
+                        .extend(extra.basedpython_chain_present.iter().copied());
                 }
             }
         }
@@ -1149,6 +1153,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.qualifiers.extend(extra.qualifiers.iter().copied());
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
+            self.basedpython_chain_present
+                .extend(extra.basedpython_chain_present.iter().copied());
         }
     }
 
@@ -1340,6 +1346,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.fluid_adoptions.extend(extra.fluid_adoptions.iter());
 
             self.call_solutions.extend(extra.call_solutions.iter());
+
+            self.basedpython_chain_present
+                .extend(extra.basedpython_chain_present.iter().copied());
         }
     }
 
@@ -3812,7 +3821,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if self.context.is_lint_enabled(&INACCESSIBLE_MEMBER) {
                 self.check_member_reach(&keyword.attr, cls_ty, keyword.attr.as_str());
             }
-            self.check_underscore_member_use(&keyword.attr, subject_ty, None, false);
+            self.check_underscore_member_use(&keyword.attr, subject_ty, None);
         }
         // basedpython `case A(x, *_, y)`: the starred wildcard is not a subpattern of its own,
         // it only says that what follows it is counted back from the end of `__match_args__`
@@ -7122,9 +7131,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let previous_value = result.unwrap_or_else(|recovery_ty| recovery_ty);
                 self.check_underscore_member_use(
                     &attr.attr,
-                    self.expression_type(&attr.value),
+                    self.basedpython_attribute_receiver(attr),
                     Some(&attr.value),
-                    attr.optional,
                 );
                 self.store_expression_type(target, previous_value);
                 result
@@ -9147,7 +9155,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// short-circuit `None`, and would do so only on whichever speculative attempt happened to
     /// miss the cache first.
     fn is_expression_cacheable(&self, expression: &ast::Expr) -> bool {
-        !(self.is_basedpython_file() && is_basedpython_chain_link(expression))
+        !(self.is_basedpython_file() && is_optional_chain_link(expression))
     }
 
     /// Infer the type of an expression.
@@ -17462,7 +17470,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         receiver_type: Type<'db>,
     ) -> (Type<'db>, bool) {
         // every attribute, call and subscript asks; only a `.by` file that has already walked
-        // a `?.` can answer
+        // a `?.` or a `?!` can answer
         if self.basedpython_chain_present.is_empty() {
             return (receiver_type, false);
         }
@@ -17478,8 +17486,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Record a basedpython optional-chain link's present-receiver type and return the type
     /// the link itself evaluates to.
     ///
-    /// `short_circuits` is whether a `?.` anywhere in the chain can be absent; when it is,
-    /// the link evaluates to `present | None` and the chain carries on from `present`.
+    /// `short_circuits` is whether a `?.` or `?!` anywhere in the chain can short-circuit; when it
+    /// can, the link evaluates to `present | None` and the chain carries on from `present`.
     fn basedpython_chain_result(
         &mut self,
         link: impl Into<ExpressionNodeKey>,
@@ -17589,10 +17597,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let mut none_chain_was_optional = in_chain;
         if self.is_basedpython_file()
             && attribute.optional
-            && let Some(present) = optional_chain_present_value(db, env, value_type)
+            && let Some(present) = optional_chain_present(db, env, value_type)
         {
-            value_type = present;
-            none_chain_was_optional = true;
+            value_type = present.ty;
+            none_chain_was_optional |= present.short_circuits;
         }
 
         // basedpython safe variance: a private member does not specialize. It keeps the type it
@@ -18142,9 +18150,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 self.validate_member_visibility(attribute, self.expression_type(value));
                 self.check_underscore_member_use(
                     attr,
-                    self.expression_type(value),
+                    self.basedpython_attribute_receiver(attribute),
                     Some(value),
-                    attribute.optional,
                 );
                 Type::Never
             }
@@ -18161,18 +18168,33 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         &mut self,
         attribute: &ast::ExprAttribute,
     ) -> TypeAndQualifiers<'db> {
-        let ast::ExprAttribute {
-            value,
-            attr,
-            optional,
-            ..
-        } = attribute;
+        let ast::ExprAttribute { value, attr, .. } = attribute;
         let member = self
             .infer_attribute_load(attribute)
             .unwrap_or_else(|recovery_ty| recovery_ty);
         self.validate_member_visibility(attribute, self.expression_type(value));
-        self.check_underscore_member_use(attr, self.expression_type(value), Some(value), *optional);
+        self.check_underscore_member_use(
+            attr,
+            self.basedpython_attribute_receiver(attribute),
+            Some(value),
+        );
         member
+    }
+
+    /// basedpython: the type `attribute` is looked up on, once its value has been inferred: the
+    /// value's type, or in an optional chain the receiver that is present — see
+    /// [`Self::basedpython_chain_receiver`]
+    fn basedpython_attribute_receiver(&self, attribute: &ast::ExprAttribute) -> Type<'db> {
+        let (receiver, _) = self
+            .basedpython_chain_receiver(&attribute.value, self.expression_type(&attribute.value));
+        if attribute.optional
+            && self.is_basedpython_file()
+            && let Some(present) =
+                optional_chain_present(self.db(), self.program_environment(), receiver)
+        {
+            return present.ty;
+        }
+        receiver
     }
 
     /// basedpython: reports a read of the member `attr` off `receiver` when a `.by`
@@ -18182,7 +18204,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         attr: &ast::Identifier,
         receiver: Type<'db>,
         receiver_expr: Option<&ast::Expr>,
-        optional: bool,
     ) {
         self.check_underscore_name_use_of(attr, attr.as_str(), UnderscoreName::Member, |builder| {
             let access = AttributeRead {
@@ -18190,7 +18211,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 scope: builder.scope(),
                 receiver,
                 receiver_expr,
-                optional,
             };
             underscore_names::member_is_chosen(
                 builder.db(),
@@ -18410,6 +18430,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// basedpython: reports a force-unwrap (`a!`, or the `!` of `a?!`) of a value of type
+    /// `value_type`, which has nothing absent or wrapped to unwrap
+    fn report_nothing_to_force_unwrap(&self, unary: &ast::ExprUnaryOp, value_type: Type<'db>) {
+        let db = self.db();
+        let env = self.program_environment();
+        let Some(builder) = self.context.report_lint(&REDUNDANT_FORCE_UNWRAP, unary) else {
+            return;
+        };
+        let mut diagnostic = builder.into_diagnostic(format_args!(
+            "Cannot force unwrap value of non-optional type `{}`",
+            value_type.display(db, env),
+        ));
+        if unary.op == ast::UnaryOp::ChainedForce {
+            diagnostic
+                .info("the `?` short-circuits on `None`, which leaves the `!` nothing to unwrap");
+        }
+    }
+
     /// a `?` outside a type expression over a value that has no `| None`
     fn report_unsupported_optional_marker(
         &self,
@@ -18562,6 +18600,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn infer_unary_expression(&mut self, unary: &ast::ExprUnaryOp) -> Type<'db> {
         let operand_type = self.infer_expression(&unary.operand, TypeContext::default());
 
+        // basedpython `a?!`: a link of an optional chain, as a `?.` is. it short-circuits where
+        // `a` is `None`, force-unwraps the `a` that is present, and the chain carries on from
+        // what that unwraps to
+        if unary.op == ast::UnaryOp::ChainedForce {
+            let (operand_type, in_chain) =
+                self.basedpython_chain_receiver(&unary.operand, operand_type);
+            let present = if self.is_basedpython_file() {
+                optional_chain_present(self.db(), self.program_environment(), operand_type)
+            } else {
+                None
+            };
+            let short_circuits = present.is_some_and(|present| present.short_circuits);
+            let present = present.map_or(operand_type, |present| present.ty);
+            let unwrapped = self.infer_unary_expression_type(unary, present, None);
+            return self.basedpython_chain_result(
+                ast::ExprRef::UnaryOp(unary),
+                unwrapped,
+                in_chain || short_circuits,
+            );
+        }
+
         // Either sign preserves the built-in float type of a literal. The `float` return
         // annotation on `__pos__` and `__neg__` would also admit `int`.
         // basedpython: a `.by` float literal has a literal type of its own, which the sign folds
@@ -18611,7 +18670,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ast::UnaryOp::Not => {
                     unreachable!("Not operator is handled in its own case");
                 }
-                ast::UnaryOp::Optional | ast::UnaryOp::Propagate | ast::UnaryOp::Force => {
+                ast::UnaryOp::Optional
+                | ast::UnaryOp::Propagate
+                | ast::UnaryOp::Force
+                | ast::UnaryOp::ChainedForce => {
                     unreachable!("basedpython postfix operators are handled in their own case");
                 }
             };
@@ -18674,24 +18736,33 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 self.infer_unary_expression_type(unary, alias.value_type(db), receiver)
             }
 
-            // basedpython postfix `!` force-unwrap and `^` propagate both peel
-            // one absent layer. On a wrapped optional's present case they yield
-            // what it wraps; on a union they strip the absent arms — `None` for
-            // an optional (`T | None`, `T??`) and any `BaseException` subtype for
-            // a result-like union (`int | TypeError`) — leaving the present value,
-            // which is unwrapped where the transpiler reads `.value`: from an
-            // operand each of whose arms besides `None` is a wrapped optional's
-            // present case (`int??`, or `Some[int] | Some[str]` once narrowed)
+            // basedpython postfix `!` force-unwrap: what a wrapped optional holds, or the value
+            // without the arms it raises on. a `?!` force-unwraps the present value of its
+            // operand, which `infer_unary_expression` hands in
+            (ast::UnaryOp::Force | ast::UnaryOp::ChainedForce, _) => {
+                force_unwrapped(db, env, operand_type).unwrap_or_else(|| {
+                    self.report_nothing_to_force_unwrap(unary, operand_type);
+                    operand_type
+                })
+            }
+
+            // basedpython postfix `^` propagate peels one absent layer. On a wrapped optional's
+            // present case it yields what it wraps; on a union it strips the absent arms — `None`
+            // for an optional (`T | None`, `T??`) and any `BaseException` subtype for a
+            // result-like union (`int | TypeError`) — leaving the present value, which is
+            // unwrapped where the transpiler reads `.value`: from an operand each of whose arms
+            // besides `None` is a wrapped optional's present case (`int??`, or
+            // `Some[int] | Some[str]` once narrowed)
             (
-                ast::UnaryOp::Force | ast::UnaryOp::Propagate,
+                ast::UnaryOp::Propagate,
                 Type::KnownInstance(KnownInstanceType::WrappedOptional(inner)),
             ) => inner.inner(self.db()),
-            (ast::UnaryOp::Force | ast::UnaryOp::Propagate, Type::Union(_))
+            (ast::UnaryOp::Propagate, Type::Union(_))
                 if let Some(present) = operand_type.wrapped_optional_value(self.db(), env) =>
             {
                 present
             }
-            (ast::UnaryOp::Force | ast::UnaryOp::Propagate, Type::Union(union)) => {
+            (ast::UnaryOp::Propagate, Type::Union(union)) => {
                 let none = Type::none(self.db(), env);
                 let base_exception = KnownClass::BaseException.to_instance(self.db(), env);
                 let is_absent = |element: Type<'db>| {
@@ -18782,10 +18853,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 )))
             }
 
-            // basedpython `^` / `!` on non-optional operands. These are wrapped-type
-            // surface syntax that the transpiler lowers away; ty does not yet model the
-            // remaining unwrap/propagate cases
-            (ast::UnaryOp::Optional | ast::UnaryOp::Propagate | ast::UnaryOp::Force, _) => {
+            // basedpython `^` on non-optional operands. This is wrapped-type surface syntax
+            // that the transpiler lowers away; ty does not yet model the remaining propagate
+            // cases
+            (ast::UnaryOp::Optional | ast::UnaryOp::Propagate, _) => {
                 todo_type!("basedpython wrapped-type operator")
             }
 
@@ -18879,7 +18950,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ast::UnaryOp::UAdd => "__pos__",
                     ast::UnaryOp::USub => "__neg__",
                     ast::UnaryOp::Not => unreachable!(),
-                    ast::UnaryOp::Optional | ast::UnaryOp::Propagate | ast::UnaryOp::Force => {
+                    ast::UnaryOp::Optional
+                    | ast::UnaryOp::Propagate
+                    | ast::UnaryOp::Force
+                    | ast::UnaryOp::ChainedForce => {
                         unreachable!()
                     }
                 };
@@ -19533,6 +19607,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             fluid_timeline: _,
             mut fluid_adoptions,
             mut call_solutions,
+            mut basedpython_chain_present,
             mut collection_use_constraints,
             string_annotations,
             deferred_name_loads,
@@ -19555,7 +19630,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             leaves_inside_expression: _,
-            basedpython_chain_present: _,
             basedpython_statement_expression_values: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -19584,11 +19658,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             || !type_expression_flags.is_empty()
             || !collection_use_constraints.is_empty()
             || !fluid_adoptions.is_empty()
-            || !call_solutions.is_empty())
+            || !call_solutions.is_empty()
+            || !basedpython_chain_present.is_empty())
         .then(|| {
             collection_use_constraints.shrink_to_fit();
             fluid_adoptions.shrink_to_fit();
             call_solutions.shrink_to_fit();
+            basedpython_chain_present.shrink_to_fit();
             return_types_and_ranges.shrink_to_fit();
             Box::new(StatementInferenceInnerExtra {
                 legacy_aliases: legacy_aliases.into_iter().collect(),
@@ -19596,6 +19672,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 string_annotations: FrozenSet::from(string_annotations),
                 fluid_adoptions,
                 call_solutions,
+                basedpython_chain_present: FrozenMap::from(basedpython_chain_present),
                 deferred_name_loads: FrozenSet::from(deferred_name_loads),
                 expected_types: FrozenMap::from(expected_types),
                 called_functions: called_functions
@@ -19690,7 +19767,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             called_functions,
             expression_cache: _,
             leaves_inside_expression: _,
-            basedpython_chain_present: _,
+            basedpython_chain_present,
             basedpython_statement_expression_values: _,
             reachability_cache: _,
             declarations: _,
@@ -19728,6 +19805,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
             type_expression_flags: FrozenMap::from(type_expression_flags),
+            basedpython_chain_present: FrozenMap::from(basedpython_chain_present),
             expression_types: expressions.freeze(),
             bindings: bindings.into_boxed_slice(),
             called_functions: called_functions
@@ -19762,6 +19840,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             fluid_timeline,
             mut fluid_adoptions,
             mut call_solutions,
+            basedpython_chain_present,
             mut collection_use_constraints,
             string_annotations,
             deferred_name_loads,
@@ -19781,7 +19860,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // builder only state
             expression_cache: _,
             leaves_inside_expression: _,
-            basedpython_chain_present: _,
             basedpython_statement_expression_values: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -19805,6 +19883,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             + usize::from(!collection_use_constraints.is_empty())
             + usize::from(!fluid_adoptions.is_empty())
             + usize::from(!call_solutions.is_empty())
+            + usize::from(!basedpython_chain_present.is_empty())
             + usize::from(fluid_creation.is_some())
             + usize::from(fluid_timeline.is_some())
             + usize::from(!called_functions.is_empty())
@@ -19874,6 +19953,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     expected_types: FrozenMap::from(expected_types),
                     fluid_adoptions,
                     call_solutions,
+                    basedpython_chain_present: FrozenMap::from(basedpython_chain_present),
                     collection_use_constraints,
                     fluid_creation,
                     fluid_timeline,
@@ -19942,6 +20022,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             fluid_timeline: _,
             mut fluid_adoptions,
             mut call_solutions,
+            basedpython_chain_present,
             mut collection_use_constraints,
             expressions,
             comparison_truthiness: _,
@@ -19962,7 +20043,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // Builder only state
             expression_cache: _,
             leaves_inside_expression: _,
-            basedpython_chain_present: _,
             basedpython_statement_expression_values: _,
             reachability_cache: _,
             dataclass_field_specifiers: _,
@@ -19989,7 +20069,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             || !collection_use_constraints.is_empty()
             || !qualifiers.is_empty()
             || !fluid_adoptions.is_empty()
-            || !call_solutions.is_empty())
+            || !call_solutions.is_empty()
+            || !basedpython_chain_present.is_empty())
         .then(|| {
             collection_use_constraints.shrink_to_fit();
             fluid_adoptions.shrink_to_fit();
@@ -20004,6 +20085,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 collection_use_constraints,
                 fluid_adoptions,
                 call_solutions,
+                basedpython_chain_present: FrozenMap::from(basedpython_chain_present),
                 cycle_recovery,
                 context,
             })
@@ -20714,23 +20796,6 @@ fn attribute_dot(source: &str, attribute: &ast::ExprAttribute) -> Option<ruff_te
     .find(|token| token.kind() != SimpleTokenKind::RParen)
     .filter(|token| token.kind() == SimpleTokenKind::Dot)
     .map(|token| token.start())
-}
-
-/// Returns `true` if `expression` is a link of a basedpython optional chain: a `?.` access, or a
-/// trailer applied to one.
-///
-/// A chain runs from its first `?.` out through the trailers that follow it, exactly as far as the
-/// `None if a is None else <rest of chain>` lowering short-circuits. `a?.b.c()[0]` is one chain of
-/// four links, so an absent `a` skips all of `.b`, `.c`, `()` and `[0]`.
-fn is_basedpython_chain_link(expression: &ast::Expr) -> bool {
-    match expression {
-        ast::Expr::Attribute(attribute) => {
-            attribute.optional || is_basedpython_chain_link(&attribute.value)
-        }
-        ast::Expr::Call(call) => is_basedpython_chain_link(&call.func),
-        ast::Expr::Subscript(subscript) => is_basedpython_chain_link(&subscript.value),
-        _ => false,
-    }
 }
 
 // An empty literal cannot provide element types for the other branch. Infer the
@@ -21483,31 +21548,4 @@ fn is_unimplemented_abstract_method<'db>(
     function.as_abstract_method(db, class).is_some_and(|kind| {
         !kind.forwards() || class.abstract_methods(db).contains_key(function.name(db))
     })
-}
-
-/// basedpython `a?.b`: the value `a?.` looks `b` up on, which short-circuits to `None` where `a`
-/// is `None`: `a`'s type without `None`, and what a wrapped optional holds where it is present, as
-/// the runtime reads its `.value`, a present `None` included. `None` where that is `a`'s type as
-/// it is
-pub(crate) fn optional_chain_present_value<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    value_type: Type<'db>,
-) -> Option<Type<'db>> {
-    if let Some(present) = value_type.wrapped_optional_value(db, env) {
-        return Some(present);
-    }
-    let none = Type::none(db, env);
-    let narrowed = match value_type {
-        Type::Union(u) => u.map(db, env, |elem| {
-            if elem.is_subtype_of(db, env, none) {
-                Type::Never
-            } else {
-                *elem
-            }
-        }),
-        ty if ty.is_subtype_of(db, env, none) => Type::Never,
-        ty => ty,
-    };
-    (!narrowed.is_equivalent_to(db, env, value_type)).then_some(narrowed)
 }

@@ -1946,6 +1946,36 @@ def ab(a: int, *, c: int):
         ");
     }
 
+    /// a method called through an optional chain is the method of the receiver that is present
+    #[test]
+    fn signature_help_through_an_optional_chain() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class Counter:
+            def add(self, count: int) -> int:
+                return count
+
+        def f(counter: Counter?, wrapped: Counter??):
+            counter?.add(1)
+            wrapped?!.add(<CURSOR>
+        "#,
+            )
+            .build();
+
+        assert_snapshot!(test.signature_help_render(), @"
+
+        ============== active signature =============
+        (count: int) -> int
+        ---------------------------------------------
+
+        -------------- active parameter -------------
+        count: int
+        ---------------------------------------------
+        ");
+    }
+
     /// a keyword-variadic pack after a prefix is one `**K` parameter, which every argument past
     /// the prefix is passed to
     #[test]

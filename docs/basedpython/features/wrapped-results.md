@@ -20,7 +20,11 @@ def f() -> int?:
 > same for `^`). both operators also peel a result-like union (`T | E`, the error
 > arm a `BaseException` subtype): the type checker yields the value type, the
 > transpiler's `^` guard tests `isinstance(x, BaseException)` (returning the error
-> early) and `expr!` raises `RuntimeError` chaining the error as `__cause__`. the
+> early) and `expr!` raises `RuntimeError` chaining the error as `__cause__`.
+> `expr?!` short-circuits on the absent case like `?.` and force-unwraps the
+> present value, so on an `int??` it is `int?`. a force-unwrap of a value with
+> nothing absent to unwrap — `!` on an `int`, `?!` on an `int?` — is reported as
+> redundant. the
 > transpiler lowers `expr!` to a `_force_unwrap(...)` call that raises on the
 > absent value, and `expr^` to a guard hoisted before the enclosing statement
 > (`if x is None: return x` for an optional). the present-case constructor `Some(x)`
@@ -156,9 +160,10 @@ dispatch is type-directed. when a value satisfies both `T` and `E`
 
 ## operators
 
-all five postfix/infix operators apply uniformly to both `Optional` and
-`Result`. the "absent" case is `None_` for `Optional` and `Err(_)` for
-`Result`
+the postfix/infix operators apply to both `Optional` and `Result`. the
+"absent" case is `None_` for `Optional` and `Err(_)` for `Result`. `?!` is the
+one that tells them apart: it short-circuits on `None_` alone, so on a `Result`
+it is `!`
 
 ### `^` — propagate
 
@@ -198,6 +203,17 @@ x = foo()!     # raises if foo() is None_ or Err(_)
 panics raise `RuntimeError("force-unwrap of absent value")` and include the
 wrapped error as `__cause__` when the value was an `Err`
 
+a value that is never absent has nothing to unwrap, so its force-unwrap is a
+`redundant-force-unwrap` warning, and the value is taken as it is. that includes
+a value narrowing has already shown to be present:
+
+```by
+def f(n: int, o: int?):
+    m = n!         # warning: Cannot force unwrap value of non-optional type `int`
+    if o is not None:
+        p = o!     # warning: the same
+```
+
 inside an f-string replacement field a `!` is python's conversion flag when
 one can follow it, and the force-unwrap when none can:
 
@@ -211,6 +227,29 @@ print(f"{x!r}")         # the conversion alone, as in python
 `!=` is the comparison operator there as everywhere else, so `f"{x!=y}"`
 compares. a force-unwrap printed with `=` needs the parenthesised form,
 `f"{(x!)=}"`
+
+### `?!` — force unwrap through a chain
+
+`expr?!` is `None` on the absent case, and force-unwraps the present value
+otherwise. on a doubly wrapped value the outer absence passes through and the
+inner one raises:
+
+```by
+def f(x: int??):
+    y = x?!        # int? — None if x is None_, raises if x is Some(None_)
+```
+
+like `?.`, it opens a chain that runs on through the trailers after it, so
+`x?!.bit_length()` is `None` when `x` is absent. the `!` is written directly
+after the `?`; a `?` on its own is the optional type marker
+
+on a single optional the `?` takes the only absent case, which leaves the `!`
+nothing to unwrap:
+
+```by
+def f(n: int?):
+    m = n?!        # warning: Cannot force unwrap value of non-optional type `int`
+```
 
 ### `??` — coalesce
 

@@ -67,7 +67,6 @@ use crate::{Db, FxIndexSet};
 
 pub(super) use builder::MethodCall;
 use builder::TypeInferenceBuilder;
-pub(crate) use builder::optional_chain_present_value;
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};
@@ -434,6 +433,10 @@ pub(crate) struct FunctionDecoratorInference<'db> {
     /// basedpython: how the decorators' expressions are read, as the argument of `@deco(A and B)`
     /// is read as a type where `deco` takes a `TypeForm`
     type_expression_flags: FrozenMap<ExpressionNodeKey, TypeExpressionFlags>,
+    /// basedpython `?.`: the type each optional-chain link in the decorators has when every
+    /// receiver in its chain is present — see
+    /// [`ExpressionInferenceExtra::basedpython_chain_present`]
+    basedpython_chain_present: FrozenMap<ExpressionNodeKey, Type<'db>>,
     bindings: Box<[(Definition<'db>, Type<'db>)]>,
     called_functions: Box<[FunctionType<'db>]>,
     legacy_aliases: Box<[Definition<'db>]>,
@@ -469,6 +472,12 @@ impl<'db> FunctionDecoratorInference<'db> {
         &self,
     ) -> impl Iterator<Item = (ExpressionNodeKey, TypeExpressionFlags)> + '_ {
         self.type_expression_flags.iter().copied()
+    }
+
+    fn basedpython_chain_present(
+        &self,
+    ) -> impl Iterator<Item = (ExpressionNodeKey, Type<'db>)> + '_ {
+        self.basedpython_chain_present.iter().copied()
     }
 
     fn called_functions(&self) -> &[FunctionType<'db>] {
@@ -1351,6 +1360,11 @@ struct ScopeInferenceExtra<'db> {
     /// parameters to — see [`CallSolution`].
     call_solutions: FxHashMap<ExpressionNodeKey, CallSolution<'db>>,
 
+    /// basedpython `?.`: the type each optional-chain link in this scope has when every
+    /// receiver in its chain is present — see
+    /// [`ExpressionInferenceExtra::basedpython_chain_present`]
+    basedpython_chain_present: FrozenMap<ExpressionNodeKey, Type<'db>>,
+
     /// The fallback type for missing expressions/bindings/declarations or recursive type inference.
     cycle_recovery: Option<Type<'db>>,
 
@@ -1359,6 +1373,20 @@ struct ScopeInferenceExtra<'db> {
 }
 
 impl<'db> ScopeInference<'db> {
+    /// basedpython: the type the optional-chain link `link` has when every receiver in its
+    /// chain is present, without the `None` a short circuit adds. `None` for an expression
+    /// that is not a link of a chain that can short-circuit
+    pub(crate) fn basedpython_chain_present(
+        &self,
+        link: impl Into<ExpressionNodeKey>,
+    ) -> Option<Type<'db>> {
+        self.extra
+            .as_deref()?
+            .basedpython_chain_present
+            .get(&link.into())
+            .copied()
+    }
+
     /// basedpython: what `call` solved its callee's own type parameters to.
     pub(crate) fn call_solution(&self, call: &ast::ExprCall) -> Option<CallSolution<'db>> {
         self.extra
@@ -1396,6 +1424,16 @@ impl<'db> ScopeInference<'db> {
         self.expressions.map_values(|expr, ty| {
             ty.cycle_normalized(db, env, previous_inference.expression_type(expr), cycle)
         });
+        if let Some(extra) = self.extra.as_deref_mut() {
+            for (link, present) in &mut extra.basedpython_chain_present {
+                *present = match previous_inference.basedpython_chain_present(*link) {
+                    Some(previous_present) => {
+                        present.cycle_normalized(db, env, previous_present, cycle)
+                    }
+                    None => present.recursive_type_normalized(db, env, cycle),
+                };
+            }
+        }
 
         if cycle.iteration() > crate::TAINTED_CYCLES
             && let Some(previous_extra) = previous_inference.extra.as_deref()
@@ -1827,6 +1865,11 @@ struct OtherDefinitionInferenceExtra<'db> {
     /// parameters to — see [`CallSolution`].
     call_solutions: FxHashMap<ExpressionNodeKey, CallSolution<'db>>,
 
+    /// basedpython `?.`: the type each optional-chain link in this region has when every
+    /// receiver in its chain is present — see
+    /// [`ExpressionInferenceExtra::basedpython_chain_present`]
+    basedpython_chain_present: FrozenMap<ExpressionNodeKey, Type<'db>>,
+
     /// The creation-time type of a fluid specialization candidate defined by this
     /// region, with literal types retained.
     fluid_creation: Option<Type<'db>>,
@@ -1923,6 +1966,13 @@ impl<'db> DefinitionInferenceExtra<'db> {
     fn collection_use_constraints(&self) -> Option<&CollectionUseConstraints<'db>> {
         match self {
             Self::Other(extra) => Some(&extra.collection_use_constraints),
+            _ => None,
+        }
+    }
+
+    fn basedpython_chain_present(&self, link: ExpressionNodeKey) -> Option<Type<'db>> {
+        match self {
+            Self::Other(extra) => extra.basedpython_chain_present.get(&link).copied(),
             _ => None,
         }
     }
@@ -2068,6 +2118,18 @@ impl<'db> DefinitionInference<'db> {
                     ty.cycle_normalized(db, &env, previous_ty, cycle)
                 } else {
                     ty.recursive_type_normalized(db, &env, cycle)
+                };
+            }
+            for (link, present) in &mut extra.basedpython_chain_present {
+                *present = match previous_inference
+                    .extra
+                    .as_deref()
+                    .and_then(|previous| previous.basedpython_chain_present(*link))
+                {
+                    Some(previous_present) => {
+                        present.cycle_normalized(db, &env, previous_present, cycle)
+                    }
+                    None => present.recursive_type_normalized(db, &env, cycle),
                 };
             }
         }
@@ -2822,6 +2884,11 @@ struct StatementInferenceInnerExtra<'db> {
     /// parameters to — see [`CallSolution`].
     call_solutions: FxHashMap<ExpressionNodeKey, CallSolution<'db>>,
 
+    /// basedpython `?.`: the type each optional-chain link in this region has when every
+    /// receiver in its chain is present — see
+    /// [`ExpressionInferenceExtra::basedpython_chain_present`]
+    basedpython_chain_present: FrozenMap<ExpressionNodeKey, Type<'db>>,
+
     /// The fallback type for missing expressions/bindings/declarations or recursive type inference.
     cycle_recovery: Option<Type<'db>>,
 
@@ -2867,6 +2934,20 @@ impl<'db> StatementInferenceInner<'db> {
         for (expr, ty) in &mut self.expressions {
             let previous_ty = previous_inference.expression_type(*expr);
             *ty = ty.cycle_normalized(db, env, previous_ty, cycle);
+        }
+        if let Some(extra) = self.extra.as_deref_mut() {
+            for (link, present) in &mut extra.basedpython_chain_present {
+                *present = match previous_inference
+                    .extra
+                    .as_deref()
+                    .and_then(|previous| previous.basedpython_chain_present.get(link).copied())
+                {
+                    Some(previous_present) => {
+                        present.cycle_normalized(db, env, previous_present, cycle)
+                    }
+                    None => present.recursive_type_normalized(db, env, cycle),
+                };
+            }
         }
         for (binding, binding_ty) in &mut self.bindings {
             if let Some((_, previous_binding)) = previous_inference

@@ -44,9 +44,9 @@ use crate::types::diagnostic::{
     UNTYPED_FIXTURE_REQUEST, UNVERIFIABLE_FIXTURE_TYPE,
 };
 use crate::types::infer::{
-    infer_complete_scope_types, infer_definition_types, optional_chain_present_value,
-    original_class_type,
+    infer_complete_scope_types, infer_definition_types, original_class_type,
 };
+use crate::types::optional_chain::optional_chain_present;
 use crate::types::signatures::Parameter;
 use crate::types::{FunctionType, ProgramEnvironment, Type, UnionType, binding_type};
 use crate::{Db, FxIndexMap};
@@ -912,9 +912,9 @@ impl<'db, 'a> Checks<'db, 'a> {
         // `request?.param` reads `param` off the `request` that is present
         if attribute.optional
             && self.file.file(db).source_type(db).is_basedpython()
-            && let Some(present) = optional_chain_present_value(db, self.env, receiver_type)
+            && let Some(present) = optional_chain_present(db, self.env, receiver_type)
         {
-            receiver_type = present;
+            receiver_type = present.ty;
         }
         self.check_request_param_items(scope, attribute, receiver, receiver_type);
         let Some(function) =

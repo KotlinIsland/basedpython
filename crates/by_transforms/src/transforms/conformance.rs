@@ -28,12 +28,12 @@
 
 use std::collections::BTreeSet;
 
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::extension::spine_has_optional;
 use crate::type_info::TypeInfo;
 
 /// The registry helpers a module touching conformances calls.
@@ -122,7 +122,7 @@ impl<'ast> Visitor<'ast> for WitnessDispatchLower<'_> {
             && attr.ctx.is_load()
             && let Some(dispatch) = self.types.witness_dispatch(attr)
         {
-            if attr.optional || spine_has_optional(&attr.value) {
+            if attr.optional || is_optional_chain_link(&attr.value) {
                 self.errors.push(format!(
                     "protocol member `{}` cannot be reached through an optional chain yet",
                     attr.attr,

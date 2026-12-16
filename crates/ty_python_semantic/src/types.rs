@@ -60,7 +60,7 @@ pub(crate) use self::infer::{
     TypeExpressionFlags, infer_deferred_types, infer_definition_types, infer_expression_type,
     infer_expression_types, infer_expression_types_in, infer_predicate_truthiness,
     infer_same_file_expression_type_in, infer_scope_types, is_discarded_dict_key_assignment,
-    optional_chain_present_value, original_class_type,
+    original_class_type,
 };
 pub use self::infer::{ScopeInference, infer_complete_scope_types};
 use self::infer::{
@@ -79,6 +79,8 @@ pub(crate) use self::match_pattern::{
     singleton_pattern_type, starred_sequence_pattern_type, typed_dict_matches_class_pattern,
 };
 pub(crate) use self::operator_domain::{OperandGuard, UntestableOperand, operand_guard};
+pub use self::optional_chain::OptionalWrapperAccess;
+pub(crate) use self::optional_chain::optional_chain_present;
 pub(crate) use self::relation_error::{ErrorContext, ErrorContextTree, ParameterDescription};
 use self::set_theoretic::KnownUnion;
 use self::set_theoretic::NegativeIntersectionElements;
@@ -256,6 +258,7 @@ mod newtype;
 pub(crate) mod normal_completion;
 mod operator_domain;
 mod operator_override;
+pub(crate) mod optional_chain;
 mod overlapping;
 mod overrides;
 mod passed_operand;
@@ -3676,30 +3679,31 @@ impl<'db> Type<'db> {
 
     /// basedpython: what a value of this type holds where it is present, read from the runtime
     /// wrapper's `.value`: `X` for a `Some[X]`, and for a union each of whose arms besides `None` is
-    /// a `Some[…]`, as `int??` is, the union of what those arms hold. `None` for any other type,
-    /// one with an arm that is not read through the wrapper, which `.value` would not unwrap
+    /// a `Some[…]`, as `int??` is, the union of what those arms hold. a type alias is read as the
+    /// type it aliases, an arm of a union included. `None` for any other type, one with an arm that
+    /// is not read through the wrapper, which `.value` would not unwrap
     pub fn wrapped_optional_value(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Type<'db>> {
-        let present_of = |ty: Type<'db>| match ty {
-            Type::KnownInstance(KnownInstanceType::WrappedOptional(present)) => {
-                Some(present.inner(db))
+        /// pushes what each arm of `ty` holds, `false` where an arm is not the wrapper
+        fn present_arms<'db>(db: &'db dyn Db, ty: Type<'db>, present: &mut Vec<Type<'db>>) -> bool {
+            match ty.resolve_type_alias(db) {
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(inner)) => {
+                    present.push(inner.inner(db));
+                    true
+                }
+                Type::Union(union) => union
+                    .elements(db)
+                    .iter()
+                    .all(|element| present_arms(db, *element, present)),
+                ty => ty.is_none(db),
             }
-            _ => None,
-        };
-        let Type::Union(union) = self else {
-            return present_of(self);
-        };
-        let mut present = Vec::new();
-        for element in union.elements(db) {
-            if element.is_none(db) {
-                continue;
-            }
-            present.push(present_of(*element)?);
         }
-        (!present.is_empty()).then(|| UnionType::from_elements(db, env, present))
+        let mut present = Vec::new();
+        (present_arms(db, self, &mut present) && !present.is_empty())
+            .then(|| UnionType::from_elements(db, env, present))
     }
 
     fn is_bool(&self, db: &'db dyn Db) -> bool {

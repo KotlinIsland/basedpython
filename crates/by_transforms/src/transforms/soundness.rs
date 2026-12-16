@@ -1186,12 +1186,11 @@ mod tests {
 
     #[test]
     fn nested_force_unwrap_not_distorted() {
-        // a double `!` over-unwraps (its type is no longer checkable), so no
-        // check fires — and crucially no per-layer wrap distorts the
+        // a double `!` of a doubly optional value: no per-layer wrap distorts the
         // `_force_unwrap` nesting
-        let out = check("def f(a: list[str | None]):\n    b = a[0]!!\n");
+        let out = check("def f(a: list[str??]):\n    b = a[0]!!\n");
         assert!(
-            out.contains("b = _force_unwrap(_force_unwrap(a[0]))"),
+            out.contains("b = _soundness_check(_force_unwrap(_force_unwrap(a[0]).value), str)"),
             "got:\n{out}"
         );
     }

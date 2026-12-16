@@ -3404,6 +3404,11 @@ pub enum UnaryOp {
     /// basedpython: postfix `!` force-unwrap operator — `expr!` panics on
     /// the absent case of a wrapped value
     Force,
+    /// basedpython: postfix `?!`, a force-unwrap through an optional chain —
+    /// `expr?!` is `None` where `expr` is `None`, and otherwise force-unwraps
+    /// the present value. like a `?.`, it opens a chain that runs on through
+    /// the trailers that follow it
+    ChainedForce,
 }
 
 impl UnaryOp {
@@ -3416,15 +3421,16 @@ impl UnaryOp {
             UnaryOp::Optional => "?",
             UnaryOp::Propagate => "^",
             UnaryOp::Force => "!",
+            UnaryOp::ChainedForce => "?!",
         }
     }
 
     /// basedpython postfix operators render *after* their operand (`T?`,
-    /// `expr^`, `expr!`); the standard unary operators are prefix.
+    /// `expr^`, `expr!`, `expr?!`); the standard unary operators are prefix.
     pub const fn is_postfix(self) -> bool {
         matches!(
             self,
-            UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force
+            UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force | UnaryOp::ChainedForce
         )
     }
 }

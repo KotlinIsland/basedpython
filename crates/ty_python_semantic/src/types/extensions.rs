@@ -879,7 +879,8 @@ pub(crate) fn unary_extension_operator<'db>(
         ast::UnaryOp::Not
         | ast::UnaryOp::Optional
         | ast::UnaryOp::Propagate
-        | ast::UnaryOp::Force => return None,
+        | ast::UnaryOp::Force
+        | ast::UnaryOp::ChainedForce => return None,
     };
     Some(ExtensionOperator {
         resolution: extension_operator(db, env, file, operand, dunder)?,

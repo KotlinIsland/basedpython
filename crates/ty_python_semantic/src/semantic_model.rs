@@ -6,6 +6,7 @@ use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::find_node::CoveringNode;
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::{self as ast, ExprStringLiteral, ModExpression, PythonVersion};
 use ruff_python_ast::{Expr, ExprRef, name::Name};
 use ruff_python_parser::Parsed;
@@ -45,10 +46,10 @@ use crate::types::type_arguments::{
 use crate::types::{
     BoundMethodType, BoundTypeVarInstance, ClassLiteral, ClassPatternPositionalResult,
     ClassPatternPositionalSource, ClassType, CycleDetector, KnownClass, KnownInstanceType,
-    ProgramEnvironment, SpecialFormType, Type, TypeAliasType, TypeQualifiers, binding_type,
-    class_pattern_positional_result, class_pattern_positional_sources, infer_complete_scope_types,
-    infer_definition_types, inferred_declaration, is_discarded_dict_key_assignment,
-    optional_chain_present_value,
+    OptionalWrapperAccess, ProgramEnvironment, SpecialFormType, Type, TypeAliasType,
+    TypeQualifiers, binding_type, class_pattern_positional_result,
+    class_pattern_positional_sources, infer_complete_scope_types, infer_definition_types,
+    inferred_declaration, is_discarded_dict_key_assignment, optional_chain_present,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::node_key::NodeKey;
@@ -337,12 +338,7 @@ impl<'db> SemanticModel<'db> {
     /// the `None` an optional chain it is a link of short-circuits with, since the chain never
     /// reaches the subscript then (`d?.m` in `d?.m[int]`)
     fn subscripted_type(&self, value: &ast::Expr) -> Option<Type<'db>> {
-        let ty = value.inferred_type(self)?;
-        Some(if crate::types::receivers::spine_has_optional(value) {
-            crate::types::receivers::strip_none(self.db, &self.program_environment(), ty)
-        } else {
-            ty
-        })
+        self.chain_receiver_type(value)
     }
 
     /// basedpython: the generic `subscript` specializes, with the type parameters
@@ -745,19 +741,10 @@ impl<'db> SemanticModel<'db> {
         if !self.file.file(db).source_type(db).is_basedpython() {
             return None;
         }
-        let receiver_ty = attribute.value.inferred_type(self)?;
-        // an optional-chain link resolves against the chain's *present* type —
-        // the `None` it short-circuits with is not part of the receiver. without
-        // this the whole lookup fails on a `Show?` receiver, and the transpiler's
-        // "not through an optional chain" guard could never fire: it would emit a
-        // plain attribute access instead of the error it promises
-        let receiver_ty = if attribute.optional
-            || crate::types::receivers::spine_has_optional(&attribute.value)
-        {
-            crate::types::receivers::strip_none(db, &env, receiver_ty)
-        } else {
-            receiver_ty
-        };
+        // without the chain's present receiver the whole lookup fails on a `Show?` receiver,
+        // and the transpiler's "not through an optional chain" guard could never fire: it would
+        // emit a plain attribute access instead of the error it promises
+        let receiver_ty = self.attribute_receiver_type(attribute)?;
         let interface = receiver_ty.erase_restriction(db).nominal_class(db, &env)?;
         let member = attribute.attr.as_str();
         if !conformance::requires_witness_dispatch(db, interface, member) {
@@ -810,7 +797,7 @@ impl<'db> SemanticModel<'db> {
     ) -> Option<crate::types::extensions::ExtensionAttributeInfo> {
         let env = self.program_environment();
         let db = self.db;
-        let receiver_ty = attribute.value.inferred_type(self)?;
+        let receiver_ty = self.attribute_receiver_type(attribute)?;
         if !receiver_ty
             .member(db, &env, attribute.attr.as_str())
             .place
@@ -853,7 +840,7 @@ impl<'db> SemanticModel<'db> {
             return false;
         }
         let env = self.program_environment();
-        let Some(receiver_ty) = attribute.value.inferred_type(self) else {
+        let Some(receiver_ty) = self.attribute_receiver_type(attribute) else {
             return false;
         };
         let Some(_) = crate::types::extensions::resolve_extension_member(
@@ -1529,7 +1516,7 @@ impl<'db> SemanticModel<'db> {
     pub fn implicit_receiver_attribute(&self, attribute: &ast::ExprAttribute) -> bool {
         let env = &self.program_environment();
         let db = self.db;
-        let Some(receiver_ty) = attribute.value.inferred_type(self) else {
+        let Some(receiver_ty) = self.attribute_receiver_type(attribute) else {
             return false;
         };
         let Some(scope) = self.scope(ast::AnyNodeRef::from(attribute)) else {
@@ -1957,18 +1944,69 @@ impl<'db> SemanticModel<'db> {
 
     /// Returns the type `node` looks its attribute up on.
     ///
-    /// That is the type of `node.value`, except for a basedpython `a?.b`, which looks `b` up on
-    /// the `a` that is present: `a`'s type without `None`, or a wrapped optional's inner type.
+    /// That is the type of `node.value`, except in a basedpython optional chain. `a?.b` looks
+    /// `b` up on the `a` that is present: `a`'s type without `None`, or a wrapped optional's
+    /// inner type. A link of a chain, `a?.b` in `a?.b.c`, is looked up on as the chain has it
+    /// where every receiver in it is present, since the chain never reaches `.c` otherwise.
     pub fn attribute_receiver_type(&self, node: &ast::ExprAttribute) -> Option<Type<'db>> {
-        let ty = node.value.inferred_type(self)?;
+        let ty = self.chain_receiver_type(&node.value)?;
         if node.optional
-            && self.file().source_type(self.db).is_basedpython()
-            && let Some(present) =
-                optional_chain_present_value(self.db, &self.program_environment(), ty)
+            && let Some(present) = optional_chain_present(self.db, &self.program_environment(), ty)
+        {
+            return Some(present.ty);
+        }
+        Some(ty)
+    }
+
+    /// Returns the type the next link of an expression reads off `receiver`.
+    ///
+    /// That is `receiver`'s type, except where `receiver` is a link of a basedpython optional
+    /// chain (`a?.b` in `a?.b.c`), whose type carries the `None` the chain short-circuits with.
+    /// The next link is only reached where the chain did not short-circuit, so it reads the type
+    /// the link has then.
+    pub fn chain_receiver_type(&self, receiver: &ast::Expr) -> Option<Type<'db>> {
+        if self.file().source_type(self.db).is_basedpython()
+            && is_optional_chain_link(receiver)
+            && let Some(present) = self.chain_present_type(receiver)
         {
             return Some(present);
         }
-        Some(ty)
+        receiver.inferred_type(self)
+    }
+
+    /// Returns how a basedpython optional-chain link reads the present value of `receiver`, its
+    /// receiver: the link of `receiver?.b`, `receiver?!`, or `receiver ?? b`. Where each of
+    /// `receiver`'s arms besides `None` is a wrapped optional's present case, the present value
+    /// is the runtime wrapper's `.value`.
+    pub fn optional_chain_wrapper_access(&self, receiver: &ast::Expr) -> OptionalWrapperAccess {
+        self.chain_receiver_type(receiver)
+            .and_then(|ty| optional_chain_present(self.db, &self.program_environment(), ty))
+            .map_or(OptionalWrapperAccess::Never, |present| present.wrapper)
+    }
+
+    /// Returns whether the value `receiver?!` force-unwraps, `receiver`'s present value, is a
+    /// wrapped optional, whose runtime wrapper the force-unwrap reads the `.value` of, as `!`
+    /// does: `a?!` on an `a: int???`.
+    pub fn chained_force_opens_wrapper(&self, receiver: &ast::Expr) -> bool {
+        let env = self.program_environment();
+        self.chain_receiver_type(receiver).is_some_and(|ty| {
+            optional_chain_present(self.db, &env, ty)
+                .map_or(ty, |present| present.ty)
+                .wrapped_optional_value(self.db, &env)
+                .is_some()
+        })
+    }
+
+    /// the type the optional-chain link `link` has where every receiver in its chain is present,
+    /// as inference recorded it. `None` for an expression that is not a link of a chain that can
+    /// short-circuit
+    fn chain_present_type(&self, link: &ast::Expr) -> Option<Type<'db>> {
+        let file = self.program_file();
+        let index = semantic_index(self.db, file);
+        let link = ast::ExprRef::from(link);
+        let file_scope = index.try_expression_scope_id(&self.expr_ref_in_ast(link))?;
+        let scope = file_scope.to_scope_id(self.db, file);
+        infer_complete_scope_types(self.db, scope).basedpython_chain_present(link)
     }
 
     /// Returns completions for the members of `ty`.

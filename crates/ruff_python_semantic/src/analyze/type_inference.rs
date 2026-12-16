@@ -139,9 +139,9 @@ impl From<&Expr> for ResolvedPythonType {
                     ResolvedPythonType::Atom(_) => ResolvedPythonType::TypeError,
                     _ => ResolvedPythonType::Unknown,
                 },
-                // basedpython postfix `?` / `^` / `!` — lowered away before
+                // basedpython postfix `?` / `^` / `!` / `?!` — lowered away before
                 // python-level type inference
-                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force => {
+                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force | UnaryOp::ChainedForce => {
                     ResolvedPythonType::Unknown
                 }
             },

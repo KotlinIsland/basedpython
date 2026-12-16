@@ -18,13 +18,14 @@
 //!
 //! [`callable`]: super::callable
 
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, ExprAttribute, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::ImplicitReceiverReference;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::extension::{arguments_fragment, spine_has_optional};
+use super::extension::arguments_fragment;
 use super::repeated_underscore::WrittenNames;
 use super::trailing_lambda::RECEIVER_PARAMETER;
 use crate::type_info::TypeInfo;
@@ -163,7 +164,7 @@ impl ImplicitReceiverLower<'_> {
 /// whether the access is a link of a `?.` chain, which the receiver rewrite
 /// cannot yet be spliced into — the chain lowers to its own conditional
 fn is_chained(attribute: &ExprAttribute) -> bool {
-    attribute.optional || spine_has_optional(&attribute.value)
+    attribute.optional || is_optional_chain_link(&attribute.value)
 }
 
 fn chain_error(name: &str, verb: &str) -> String {

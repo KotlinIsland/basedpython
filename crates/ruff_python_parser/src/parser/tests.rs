@@ -2837,6 +2837,110 @@ fn string_tag_in_replacement_field() {
     );
 }
 
+/// whether `expr` is a `?!` whose operand is the name `name`
+fn is_chained_force_of(expr: &Expr, name: &str) -> bool {
+    matches!(
+        expr,
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::ChainedForce
+            && matches!(&*unary.operand, Expr::Name(operand) if operand.id.as_str() == name)
+    )
+}
+
+#[test]
+fn chained_force_unwrap() {
+    assert!(is_chained_force_of(&single_expression("a?!\n"), "a"));
+
+    // a trailer after it extends it, as a trailer after a `?.` does
+    let Expr::Call(call) = single_expression("a?!.b()\n") else {
+        panic!("expected a call");
+    };
+    let Expr::Attribute(attribute) = &*call.func else {
+        panic!("expected an attribute callee");
+    };
+    assert!(is_chained_force_of(&attribute.value, "a"));
+
+    // a plain `!` after it is a force-unwrap of its own
+    let Expr::UnaryOp(force) = single_expression("a?!!\n") else {
+        panic!("expected a force-unwrap");
+    };
+    assert_eq!(force.op, UnaryOp::Force);
+    assert!(is_chained_force_of(&force.operand, "a"));
+
+    // a `?.` link before it is its operand
+    let Expr::UnaryOp(unary) = single_expression("a?.b?!\n") else {
+        panic!("expected a chained force-unwrap");
+    };
+    assert_eq!(unary.op, UnaryOp::ChainedForce);
+    assert!(matches!(&*unary.operand, Expr::Attribute(attribute) if attribute.optional));
+}
+
+#[test]
+fn chained_force_unwrap_is_one_operator() {
+    // a `?` apart from the `!` is the optional type marker, which no `!` follows
+    let options = ParseOptions::from(Mode::Module).with_basedpython(true);
+    let parsed = crate::parse_unchecked("a? !\n", options);
+    assert!(!parsed.errors().is_empty());
+    let Some(Stmt::Expr(statement)) = parsed.syntax().as_module().and_then(|m| m.body.first())
+    else {
+        panic!("expected an expression statement: {:?}", parsed.syntax());
+    };
+    assert!(
+        matches!(&*statement.value, Expr::UnaryOp(unary) if unary.op == UnaryOp::Optional),
+        "{:?}",
+        statement.value
+    );
+    // a `!=` after the marker compares, as it always did
+    let expr = single_expression("a?!=b\n");
+    assert!(expr.is_compare_expr(), "{expr:?}");
+}
+
+#[test]
+fn chained_force_unwrap_in_interpolation() {
+    for source in [r#"f"{a?!}""#, r#"f"{a?!:>4}""#, r#"f"{a?!!r}""#] {
+        let (expr, _) = first_interpolation(source);
+        assert!(
+            is_chained_force_of(&expr, "a"),
+            "expected the field of {source:?} to be a chained force-unwrap, got {expr:?}"
+        );
+    }
+    // where a conversion can follow the `!`, the `?` is the marker and the `!` the conversion
+    let (expr, conversion) = first_interpolation(r#"f"{a?!r}""#);
+    assert!(
+        matches!(&expr, Expr::UnaryOp(unary) if unary.op == UnaryOp::Optional),
+        "{expr:?}"
+    );
+    assert_eq!(conversion, ruff_python_ast::ConversionFlag::Repr);
+}
+
+#[test]
+fn chained_force_unwrap_in_front_of_a_debug_equal_is_refused() {
+    // as for a `!`, both spellings of a `?!` in front of a replacement field's `=` are refused,
+    // and the refusal names the operator that was written
+    for source in [r#"f"{a?!=}""#, r#"f"{a?! = }""#, r#"f"{a?!=:>4}""#] {
+        let messages = basedpython_errors(source);
+        assert!(
+            messages
+                .first()
+                .is_some_and(|message| message.contains(r#"f"{(a?!) = }""#)),
+            "expected {source:?} to be refused with the parenthesised spelling, got {messages:?}"
+        );
+    }
+    assert_eq!(basedpython_errors(r#"f"{a?!=b}""#), Vec::<String>::new());
+}
+
+#[test]
+fn chained_force_unwrap_is_not_python() {
+    let parsed = crate::parse_unchecked("a?!\n", ParseOptions::from(Mode::Module));
+    assert!(
+        parsed
+            .errors()
+            .iter()
+            .any(|error| error.to_string().contains("`?!`")),
+        "{:?}",
+        parsed.errors()
+    );
+}
+
 #[test]
 fn force_unwrap_in_front_of_a_debug_equal_is_refused() {
     // a `!` in front of a replacement field's `=` is the one place the force-unwrap

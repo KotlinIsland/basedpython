@@ -141,27 +141,26 @@ pub(super) const fn starts_statement_expression(kind: TokenKind, next: TokenKind
     )
 }
 
-/// basedpython: the refusal for a force-unwrap written in front of a replacement field's
-/// `=` debug marker.
-///
-/// Both spellings of it — `f"{a!=}"`, which the lexer reads as one `!=`, and `f"{a! = }"`,
-/// which it reads as two tokens — are refused, because accepting either would make the
-/// meaning of `!=` inside a field depend on the whitespace around it. `f"{a!=b}"` is a
-/// comparison and has to stay one, and python's grammar has no other place where a space
-/// decides which operator was written.
 /// whether a token can name an inline protocol member: a name, or a soft keyword such as `match`
 /// or `type`, which is a name everywhere its keyword meaning does not apply
 fn is_member_name(kind: TokenKind) -> bool {
     kind == TokenKind::Identifier || kind.is_soft_keyword()
 }
 
-fn force_unwrap_before_debug_equal() -> ParseErrorType {
-    ParseErrorType::BasedPythonOnly(
-        "`!=` is the comparison operator inside a replacement field too, so a `!` written \
-         in front of the field's `=` cannot be the force-unwrap. Parenthesise the operand: \
-         `f\"{(a!) = }\"`"
-            .to_string(),
-    )
+/// basedpython: the refusal for a force-unwrap, `operator` (`!` or `?!`), written in front of a
+/// replacement field's `=` debug marker.
+///
+/// Both spellings of it — `f"{a!=}"`, which the lexer reads as one `!=`, and `f"{a! = }"`,
+/// which it reads as two tokens — are refused, because accepting either would make the
+/// meaning of `!=` inside a field depend on the whitespace around it. `f"{a!=b}"` is a
+/// comparison and has to stay one, and python's grammar has no other place where a space
+/// decides which operator was written.
+fn force_unwrap_before_debug_equal(operator: &str) -> ParseErrorType {
+    ParseErrorType::BasedPythonOnly(format!(
+        "`!=` is the comparison operator inside a replacement field too, so a `{operator}` \
+         written in front of the field's `=` cannot be the force-unwrap. Parenthesise the \
+         operand: `f\"{{(a{operator}) = }}\"`"
+    ))
 }
 
 /// basedpython: which infix cast a `cast` keyword followed by `after_cast` is, or `None` when
@@ -1627,6 +1626,29 @@ impl<'src> Parser<'src> {
                         node_index: AtomicNodeIndex::NONE,
                     })
                 }
+                // basedpython postfix `?!`, a force-unwrap through an optional chain.
+                // written as one operator, the `!` directly after the `?`, as `?.` is
+                // one token. a `?` is otherwise the optional type marker, which binds
+                // looser than any trailer and which no `!` can follow, so this takes
+                // no spelling away from it. in a replacement field the `!` is the
+                // force-unwrap's only where it would be on its own (see the
+                // `Exclamation` arms below): `f"{T?!r}"` is the marker's repr
+                TokenKind::Question
+                    if self.options.mode != Mode::Ipython && self.at_chained_force(context) =>
+                {
+                    self.error_if_not_basedpython(
+                        "`?!` (chained force-unwrap) operator is not valid in .py files"
+                            .to_string(),
+                    );
+                    self.bump(TokenKind::Question);
+                    self.bump(TokenKind::Exclamation);
+                    Expr::UnaryOp(ast::ExprUnaryOp {
+                        op: ast::UnaryOp::ChainedForce,
+                        operand: Box::new(lhs),
+                        range: self.node_range(start),
+                        node_index: AtomicNodeIndex::NONE,
+                    })
+                }
                 // basedpython: a `!` in front of a replacement field's `=` is the
                 // one place the force-unwrap cannot be claimed. `!=` is the
                 // comparison operator everywhere, `f"{a!=b}"` included, and the
@@ -1640,7 +1662,7 @@ impl<'src> Parser<'src> {
                         && self.peek() == TokenKind::Equal =>
                 {
                     let range = self.current_token_range();
-                    self.add_error(force_unwrap_before_debug_equal(), range);
+                    self.add_error(force_unwrap_before_debug_equal("!"), range);
                     break;
                 }
                 // basedpython postfix `!` force-unwrap. Inside an interpolated
@@ -2344,7 +2366,8 @@ impl<'src> Parser<'src> {
         context: ExpressionContext,
     ) -> ast::ExprUnaryOp {
         let start = self.node_start();
-        self.bump(TokenKind::from(op));
+        debug_assert_eq!(self.current_token_kind().as_unary_operator(), Some(op));
+        self.bump_any();
 
         let operand = self.parse_binary_expression_or_higher(OperatorPrecedence::from(op), context);
 
@@ -2381,6 +2404,32 @@ impl<'src> Parser<'src> {
             node_index: AtomicNodeIndex::NONE,
             optional: false,
         }
+    }
+
+    /// basedpython: whether the parser is at a `?!`: a `?` with a `!` directly after it, which
+    /// in a replacement field is the force-unwrap only where no conversion can follow it
+    fn at_chained_force(&mut self, context: ExpressionContext) -> bool {
+        let (next, next_range) = self.peek_nth(0);
+        if next != TokenKind::Exclamation || next_range.start() != self.current_token_range().end()
+        {
+            return false;
+        }
+        if !context.is_in_interpolation() {
+            return true;
+        }
+        let (after, _) = self.peek_nth(1);
+        if !self.options.is_basedpython {
+            return false;
+        }
+        // `f"{a?! = }"`, the spelling the lexer leaves apart, is refused as `f"{a?!=}"` is
+        if after == TokenKind::Equal {
+            self.add_error(force_unwrap_before_debug_equal("?!"), next_range);
+            return false;
+        }
+        matches!(
+            after,
+            TokenKind::Rbrace | TokenKind::Colon | TokenKind::Exclamation
+        )
     }
 
     /// Parse `a?.b` — basedpython None-chaining attribute access.
@@ -2535,7 +2584,17 @@ impl<'src> Parser<'src> {
             );
             if followed_by_end_of_field {
                 let range = self.current_token_range();
-                self.add_error(force_unwrap_before_debug_equal(), range);
+                // `a?!=` is a `?!` the lexer glued to the field's `=`: what is to the left is
+                // the `a?` it began with
+                let operator = match &lhs {
+                    Expr::UnaryOp(unary)
+                        if unary.op == UnaryOp::Optional && unary.end() == range.start() =>
+                    {
+                        "?!"
+                    }
+                    _ => "!",
+                };
+                self.add_error(force_unwrap_before_debug_equal(operator), range);
             }
         }
         record_identity(&mut identity_ops, 0, self.at_identity_operator(op));

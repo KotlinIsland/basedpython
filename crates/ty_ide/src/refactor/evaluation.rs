@@ -6,10 +6,10 @@
 //! its statement runs, and when nothing evaluated before it could observe the
 //! move. This module answers both, following python's evaluation order.
 
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal, walk_node};
 use ruff_python_ast::{self as ast, AnyNodeRef, CmpOp, Expr, Operator, Stmt, UnaryOp};
 use ruff_text_size::Ranged;
-use ty_python_core::evaluation_order::is_optional_chain;
 use ty_python_semantic::SemanticModel;
 use ty_python_semantic::types::ide_support::{
     BuiltinScalar, builtin_scalar_kinds, is_module_value,
@@ -242,7 +242,9 @@ fn operation_is_quiet(model: &SemanticModel<'_>, expr: &Expr) -> bool {
                 UnaryOp::Not => true,
                 UnaryOp::USub | UnaryOp::UAdd => all_in(&operand, NUMBERS),
                 UnaryOp::Invert => all_in(&operand, INTEGERS),
-                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force => false,
+                UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force | UnaryOp::ChainedForce => {
+                    false
+                }
             }
         }
         Expr::Compare(compare) => {
@@ -573,6 +575,7 @@ impl Walk<'_, '_> {
                 }
             },
             Expr::UnaryOp(unary) => match unary.op {
+                UnaryOp::ChainedForce => self.opaque(expr, NotOnce::OptionalChain),
                 UnaryOp::Optional | UnaryOp::Propagate | UnaryOp::Force => {
                     self.opaque(expr, NotOnce::Opaque)
                 }
@@ -652,7 +655,7 @@ impl Walk<'_, '_> {
                 if call.cast_kind.is_some() || call.is_string_tag {
                     return self.opaque(expr, NotOnce::Opaque);
                 }
-                if is_optional_chain(expr) {
+                if is_optional_chain_link(expr) {
                     return self.opaque(expr, NotOnce::OptionalChain);
                 }
                 if let Some(found) = self.expr(&call.func) {
@@ -667,7 +670,7 @@ impl Walk<'_, '_> {
                 None
             }
             Expr::Attribute(attribute) => {
-                if is_optional_chain(expr) {
+                if is_optional_chain_link(expr) {
                     return self.opaque(expr, NotOnce::OptionalChain);
                 }
                 let found = self.expr(&attribute.value);
@@ -678,7 +681,7 @@ impl Walk<'_, '_> {
                 if subscript.is_typeof || subscript.is_type_decoration {
                     return self.opaque(expr, NotOnce::Opaque);
                 }
-                if is_optional_chain(expr) {
+                if is_optional_chain_link(expr) {
                     return self.opaque(expr, NotOnce::OptionalChain);
                 }
                 if let Some(found) = self.exprs([&*subscript.value, &*subscript.slice]) {

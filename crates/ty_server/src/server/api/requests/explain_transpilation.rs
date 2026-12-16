@@ -157,6 +157,13 @@ impl<'a> SourceOrderVisitor<'a> for Collector<'_> {
                     "Lowered to a check that raises when the value is absent, and yields the value \
                      otherwise.",
                 ),
+                UnaryOp::ChainedForce => self.note(
+                    expr.range(),
+                    "null-safe force unwrap",
+                    "Lowered to a conditional that yields `None` when the receiver is `None`, and \
+                     otherwise a check that raises when the receiver's present value is absent. \
+                     Like a null-safe access, it short-circuits the rest of the chain.",
+                ),
                 UnaryOp::Propagate => self.note(
                     expr.range(),
                     "propagate operator",
@@ -220,6 +227,7 @@ mod tests {
         assert_eq!(constructs("x = a ?? b\n"), ["null-coalescing operator"]);
         assert_eq!(constructs("x = a!\n"), ["force unwrap"]);
         assert_eq!(constructs("x = a^\n"), ["propagate operator"]);
+        assert_eq!(constructs("x = a?!\n"), ["null-safe force unwrap"]);
     }
 
     #[test]

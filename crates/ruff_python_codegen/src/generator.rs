@@ -1329,12 +1329,13 @@ impl<'a> Generator<'a> {
                     Not("not ", NOT),
                     UAdd("+", UADD),
                     USub("-", USUB),
-                    // basedpython postfix operators render after the operand. `^`
-                    // and `!` take MAX precedence so they read as trailers
+                    // basedpython postfix operators render after the operand. `^`,
+                    // `!` and `?!` take MAX precedence so they read as trailers
                     // (`load()^.value`) and parenthesise looser operands (`(a + b)!`)
                     Optional("?", OR),
                     Propagate("^", MAX),
                     Force("!", MAX),
+                    ChainedForce("?!", MAX),
                 );
                 // the optional type's `?` applies to the whole expression it ends, as `??`
                 // does, so it takes `or`'s precedence where it stands: `str | (int?)` and
@@ -2954,6 +2955,9 @@ if True:
     #[test_case::test_case("x = load()^.value" ; "propagate then attribute")]
     #[test_case::test_case("x = foo()!" ; "force")]
     #[test_case::test_case("x = (a + b)!" ; "force parenthesises looser operand")]
+    #[test_case::test_case("x = a?!" ; "chained force")]
+    #[test_case::test_case("x = a?.b?!.c()" ; "chained force in a chain")]
+    #[test_case::test_case("x = (a + b)?!" ; "chained force parenthesises looser operand")]
     #[test_case::test_case("x = a?.b" ; "optional chain still works")]
     #[test_case::test_case("def f(a: int, context b: str):\n    ..." ; "context parameter")]
     #[test_case::test_case("def f(a: int, *, context b: str):\n    ..." ; "keyword-only context parameter")]
@@ -3075,5 +3079,6 @@ if True:
     fn force_unwrap_yields_to_fstring_conversion() {
         assert_eq!(based_round_trip(r#"x = f"{y!r}""#), r#"x = f"{y!r}""#);
         assert_eq!(based_round_trip(r#"x = f"{(y!)}""#), r#"x = f"{(y!)}""#);
+        assert_eq!(based_round_trip(r#"x = f"{y?!}""#), r#"x = f"{(y?!)}""#);
     }
 }

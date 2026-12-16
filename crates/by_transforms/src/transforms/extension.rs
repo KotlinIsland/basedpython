@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use ruff_python_ast::helpers::{MemberVisibility, property_backing_name};
+use ruff_python_ast::helpers::{MemberVisibility, is_optional_chain_link, property_backing_name};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, ArgOrKeyword, Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
@@ -540,18 +540,6 @@ pub(crate) fn hoist_backing_functions<T: Clone>(
     (result, new_table)
 }
 
-/// does the postfix spine of `expr` contain an optional (`?.`) segment? the
-/// receiver of an extension rewrite must not, because the rewrite hoists the
-/// member access out of the chain's short-circuit
-pub(super) fn spine_has_optional(expr: &Expr) -> bool {
-    match expr {
-        Expr::Attribute(attr) => attr.optional || spine_has_optional(&attr.value),
-        Expr::Subscript(subscript) => spine_has_optional(&subscript.value),
-        Expr::Call(call) => spine_has_optional(&call.func),
-        _ => false,
-    }
-}
-
 /// a call's arguments (positional and keyword), passed through without the parentheses of the
 /// call. `None` when the call has no arguments
 pub(super) fn arguments_fragment(source: &str, arguments: &ast::Arguments) -> Option<Fragment> {
@@ -571,6 +559,70 @@ pub(super) fn arguments_fragment(source: &str, arguments: &ast::Arguments) -> Op
         before = written.end();
     }
     span.map(Fragment::Src)
+}
+
+/// whether `attribute` is read through a basedpython optional chain: written `a?.b`, or off a
+/// link of one
+fn is_chain_access(attribute: &ast::ExprAttribute) -> bool {
+    attribute.optional || is_optional_chain_link(&attribute.value)
+}
+
+/// The fragments a call of an extension method lowers to, given the fragments that produce its
+/// receiver: the backing function called with the receiver and the call's arguments, and the
+/// `context` parameters the call fills implicitly.
+///
+/// A `class def` is handed the class object, through `type(…)` when the receiver is an
+/// instance, and a `static def` no receiver at all.
+pub(super) fn extension_call_fragments(
+    source: &str,
+    types: &dyn TypeInfo,
+    written: WrittenNames,
+    info: &ty_python_semantic::ExtensionAttributeInfo,
+    receiver: &[Fragment],
+    call: &ast::ExprCall,
+    errors: &mut Vec<String>,
+) -> Vec<Fragment> {
+    let mut fragments = vec![Fragment::Lit(format!("{}(", info.function))];
+    let mut written_any = false;
+    match info.kind {
+        ExtensionMemberKind::StaticMethod => {}
+        ExtensionMemberKind::ClassMethod if !info.receiver_is_class => {
+            fragments.push(Fragment::Lit(format!("{}(", written.builtin("type"))));
+            fragments.extend_from_slice(receiver);
+            fragments.push(Fragment::Lit(")".to_owned()));
+            written_any = true;
+        }
+        _ => {
+            fragments.extend_from_slice(receiver);
+            written_any = true;
+        }
+    }
+    if let Some(arguments) = arguments_fragment(source, &call.arguments) {
+        if written_any {
+            fragments.push(Fragment::Lit(", ".to_owned()));
+        }
+        fragments.push(arguments);
+        written_any = true;
+    }
+    // this template replaces the whole call, so `context` parameters have to be filled here —
+    // the injection `context_params` anchors to the closing paren lands inside the range being
+    // replaced and is dropped
+    let implicit = match types.implicit_context_arguments(call) {
+        Ok(implicit) => implicit,
+        Err(error) => {
+            errors.push(error);
+            Vec::new()
+        }
+    };
+    for argument in implicit {
+        if written_any {
+            fragments.push(Fragment::Lit(", ".to_owned()));
+        }
+        fragments.push(Fragment::Lit(argument.keyword(written)));
+        written_any = true;
+    }
+    fragments.push(Fragment::Lit(")".to_owned()));
+    fragments
 }
 
 /// The fragments an extension member *reference* lowers to, given the fragments
@@ -669,24 +721,6 @@ impl<'a> ExtensionCallLower<'a> {
             self.imports.insert(import.statement());
         }
     }
-
-    /// the receiver a backing function is handed: the receiver itself for
-    /// methods, the class object for a `class def` (via `type(…)` when the
-    /// access went through an instance)
-    fn receiver_fragments(
-        &self,
-        info: &ty_python_semantic::ExtensionAttributeInfo,
-        receiver: &Expr,
-        fragments: &mut Vec<Fragment>,
-    ) {
-        if info.kind == ExtensionMemberKind::ClassMethod && !info.receiver_is_class {
-            fragments.push(Fragment::Lit(format!("{}(", self.written.builtin("type"))));
-            fragments.push(Fragment::argument(receiver));
-            fragments.push(Fragment::Lit(")".to_owned()));
-        } else {
-            fragments.push(Fragment::argument(receiver));
-        }
-    }
 }
 
 impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
@@ -696,116 +730,44 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
-            Expr::Call(call) => {
+            // an access through an optional chain is written by the chain's lowering, which
+            // reads the receiver that is present
+            Expr::Call(call)
                 if let Expr::Attribute(attr) = call.func.as_ref()
                     && attr.ctx.is_load()
+                    && !is_chain_access(attr)
                     && let Some(info) = self.types.extension_attribute_info(attr)
                     && !matches!(
                         info.kind,
                         ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
-                    )
-                {
-                    if attr.optional || spine_has_optional(&attr.value) {
-                        self.errors.push(format!(
-                            "extension member `{}` cannot be called through an \
-                            optional chain yet",
-                            attr.attr,
-                        ));
-                    } else {
-                        self.handled.push(attr.range());
-                        self.note_import(&info);
-                        let mut fragments = vec![Fragment::Lit(format!("{}(", info.function))];
-                        let receiver_counts = info.kind != ExtensionMemberKind::StaticMethod;
-                        let mut written = false;
-                        if receiver_counts {
-                            self.receiver_fragments(&info, &attr.value, &mut fragments);
-                            written = true;
-                        }
-                        if let Some(arguments) = arguments_fragment(self.source, &call.arguments) {
-                            if written {
-                                fragments.push(Fragment::Lit(", ".to_owned()));
-                            }
-                            fragments.push(arguments);
-                            written = true;
-                        }
-                        // this template replaces the whole call, so `context`
-                        // parameters have to be filled here — the injection
-                        // `context_params` anchors to the closing paren lands
-                        // inside the range being replaced and is dropped
-                        let implicit = match self.types.implicit_context_arguments(call) {
-                            Ok(implicit) => implicit,
-                            Err(error) => {
-                                self.errors.push(error);
-                                Vec::new()
-                            }
-                        };
-                        for argument in implicit {
-                            if written {
-                                fragments.push(Fragment::Lit(", ".to_owned()));
-                            }
-                            fragments.push(Fragment::Lit(argument.keyword(self.written)));
-                            written = true;
-                        }
-                        fragments.push(Fragment::Lit(")".to_owned()));
-                        self.edits.push((call.range(), fragments));
-                    }
-                }
+                    ) =>
+            {
+                self.handled.push(attr.range());
+                self.note_import(&info);
+                let receiver = [Fragment::argument(&attr.value)];
+                let fragments = extension_call_fragments(
+                    self.source,
+                    self.types,
+                    self.written,
+                    &info,
+                    &receiver,
+                    call,
+                    &mut self.errors,
+                );
+                self.edits.push((call.range(), fragments));
             }
-            Expr::Attribute(attr) => {
+            Expr::Attribute(attr)
                 if attr.ctx.is_load()
                     && !self.handled.contains(&attr.range())
-                    && let Some(info) = self.types.extension_attribute_info(attr)
-                {
-                    if attr.optional || spine_has_optional(&attr.value) {
-                        self.errors.push(format!(
-                            "extension member `{}` cannot be accessed through an \
-                            optional chain yet",
-                            attr.attr,
-                        ));
-                    } else {
-                        self.note_import(&info);
-                        let mut fragments = Vec::new();
-                        match info.kind {
-                            ExtensionMemberKind::Property => {
-                                fragments.push(Fragment::Lit(format!("{}(", info.function)));
-                                fragments.push(Fragment::argument(&attr.value));
-                                fragments.push(Fragment::Lit(")".to_owned()));
-                            }
-                            // a class-level property reads like an instance one but
-                            // its backing function takes the class, so an instance
-                            // receiver has to be widened the way a `class def` is
-                            ExtensionMemberKind::StaticProperty => {
-                                fragments.push(Fragment::Lit(format!("{}(", info.function)));
-                                if info.receiver_is_class {
-                                    fragments.push(Fragment::argument(&attr.value));
-                                } else {
-                                    fragments.push(Fragment::Lit(format!(
-                                        "{}(",
-                                        self.written.builtin("type")
-                                    )));
-                                    fragments.push(Fragment::argument(&attr.value));
-                                    fragments.push(Fragment::Lit(")".to_owned()));
-                                }
-                                fragments.push(Fragment::Lit(")".to_owned()));
-                            }
-                            ExtensionMemberKind::StaticMethod => {
-                                fragments.push(Fragment::Lit(info.function.clone()));
-                            }
-                            ExtensionMemberKind::Method | ExtensionMemberKind::ClassMethod => {
-                                // an unapplied member reference: bind the
-                                // receiver the way the bound method would have
-                                self.needs_functools = true;
-                                fragments.push(Fragment::Lit(format!(
-                                    "{}.partial({}, ",
-                                    self.functools, info.function
-                                )));
-                                self.receiver_fragments(&info, &attr.value, &mut fragments);
-                                fragments.push(Fragment::Lit(")".to_owned()));
-                            }
-                        }
-                        self.edits.push((attr.range(), fragments));
-                    }
-                }
+                    && !is_chain_access(attr)
+                    && let Some(info) = self.types.extension_attribute_info(attr) =>
+            {
+                self.note_import(&info);
+                let receiver = [Fragment::argument(&attr.value)];
+                let (fragments, needs_functools) =
+                    member_reference_fragments(&info, &receiver, &self.functools, self.written);
+                self.needs_functools |= needs_functools;
+                self.edits.push((attr.range(), fragments));
             }
             Expr::UnaryOp(_) | Expr::BinOp(_) | Expr::Compare(_) => self.lower_operator(expr),
             _ => {}
@@ -1320,13 +1282,16 @@ mod tests {
     }
 
     #[test]
-    fn optional_chain_receiver_is_rejected() {
-        let err = transpile(
+    fn optional_chain_receiver_calls_the_backing_function() {
+        let out = transpile(
             "extension list:\n    def second(self) -> Element:\n        return self[1]\n\nxs: list[int]? = [1, 2]\nprint(xs?.second())\n",
             &Config::test_default(),
         )
-        .unwrap_err();
-        assert!(err.contains("optional chain"), "got:\n{err}");
+        .unwrap();
+        assert!(
+            out.contains("print((None if xs is None else _by_ext__list__second(xs)))"),
+            "got:\n{out}"
+        );
     }
 
     /// an accessor's body is written as a class property's is, with whatever lowers in it

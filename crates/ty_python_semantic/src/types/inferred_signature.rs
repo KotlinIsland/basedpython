@@ -1186,7 +1186,8 @@ fn unary_dunder(op: ast::UnaryOp) -> Option<&'static str> {
         ast::UnaryOp::Not
         | ast::UnaryOp::Optional
         | ast::UnaryOp::Propagate
-        | ast::UnaryOp::Force => None,
+        | ast::UnaryOp::Force
+        | ast::UnaryOp::ChainedForce => None,
     }
 }
 

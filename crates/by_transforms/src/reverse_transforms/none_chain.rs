@@ -3,6 +3,9 @@
 //!   `None if (_t := a.b) is None else _t.c` → `a.b?.c`
 //!
 //! recursive: handles chained optional access by decoding nested none-if expressions
+//!
+//! a `?!` link has no reverse: its force-unwrap is the transpiler's own runtime helper, which
+//! python written by hand never calls, as for a plain `!`
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};

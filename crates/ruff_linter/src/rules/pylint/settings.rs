@@ -46,7 +46,8 @@ impl AllowedValue {
                         | UnaryOp::Not
                         | UnaryOp::Optional
                         | UnaryOp::Propagate
-                        | UnaryOp::Force,
+                        | UnaryOp::Force
+                        | UnaryOp::ChainedForce,
                     ) => return false,
                 };
                 value == *allowed
@@ -66,7 +67,8 @@ impl AllowedValue {
                         | UnaryOp::Not
                         | UnaryOp::Optional
                         | UnaryOp::Propagate
-                        | UnaryOp::Force,
+                        | UnaryOp::Force
+                        | UnaryOp::ChainedForce,
                     ) => return false,
                 };
                 AllowedFloatValue(value) == *allowed

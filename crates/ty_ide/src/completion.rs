@@ -15566,14 +15566,17 @@ if foo:
     }
 
     /// basedpython: `?.` looks its attribute up on the receiver without its `None`, so that is
-    /// what it completes
+    /// what it completes, as does a link of a chain, which the chain only reaches when the
+    /// receiver is present
     #[test]
     fn basedpython_optional_chain_completions() {
         for source in [
             "def f(b: int?):\n    b?.<CURSOR>",
             "def f(b: int?):\n    b?.bit_<CURSOR>",
             "def f(b: int?):\n    x = b?.<CURSOR>",
-            "def f(b: int??):\n    b?.<CURSOR>",
+            "def f(b: int??):\n    b?!.<CURSOR>",
+            "class A:\n    b: int\n\ndef f(a: A?):\n    a?.b.<CURSOR>",
+            "class A:\n    b: int\n\ndef f(a: A?):\n    x = a?.b.<CURSOR>",
         ] {
             CursorTest::builder()
                 .source("main.by", source)
@@ -15582,6 +15585,39 @@ if foo:
                 .build()
                 .contains("bit_length");
         }
+    }
+
+    /// a link of a chain is completed as the chain has it where every receiver is present, and
+    /// that keeps a `None` the link's own declaration has
+    #[test]
+    fn basedpython_optional_chain_link_keeps_its_declared_none() {
+        CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    b: int?\n\ndef f(a: A?):\n    a?.b.<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .build()
+            .not_contains("bit_length");
+    }
+
+    /// the present value of an unbounded `T` is `T` without `None`, which has the members of
+    /// `object`, and a member of a member keeps going
+    #[test]
+    fn basedpython_optional_chain_through_a_type_variable() {
+        CursorTest::builder()
+            .source("main.by", "def f[T](t: T):\n    t?.<CURSOR>")
+            .completion_test_builder()
+            .skip_auto_import()
+            .build()
+            .contains("__class__");
+        CursorTest::builder()
+            .source("main.by", "def f[T](t: T):\n    t?.__class__.<CURSOR>")
+            .completion_test_builder()
+            .skip_auto_import()
+            .build()
+            .contains("__name__");
     }
 
     #[test]

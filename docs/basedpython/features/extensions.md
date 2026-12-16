@@ -497,9 +497,6 @@ header already carries
 
 ## current limitations
 
-- an extension member cannot be reached through an optional chain
-    (`xs?.second()`) yet — the transpiler reports an error rather than emit
-    code that breaks the chain's short-circuit
 - extension members resolve on a single receiver type, not across a union
 - an unapplied method reference (`f = xs.second`) lowers to
     `functools.partial`, which binds the receiver eagerly like a bound method

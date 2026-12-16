@@ -1013,6 +1013,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(decorator_inference.deferred_name_loads.iter().copied());
             self.type_expression_flags
                 .extend(decorator_inference.type_expression_flags());
+            self.basedpython_chain_present
+                .extend(decorator_inference.basedpython_chain_present());
             self.bindings.extend(decorator_inference.bindings());
             self.called_functions
                 .extend(decorator_inference.called_functions().iter().copied());
@@ -2424,18 +2426,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn is_implicit_receiver_attribute(&self, attribute: &ast::ExprAttribute) -> bool {
         let env = self.program_environment();
         self.is_basedpython_file()
-            && self
-                .try_expression_type(&attribute.value)
-                .is_some_and(|receiver_ty| {
-                    crate::types::receivers::is_implicit_receiver_attribute(
-                        self.db(),
-                        env,
-                        self.file(),
-                        self.scope(),
-                        attribute,
-                        receiver_ty,
-                    )
-                })
+            && self.try_expression_type(&attribute.value).is_some()
+            && crate::types::receivers::is_implicit_receiver_attribute(
+                self.db(),
+                env,
+                self.file(),
+                self.scope(),
+                attribute,
+                self.basedpython_attribute_receiver(attribute),
+            )
     }
 
     /// basedpython: a trailing-lambda block binds one argument, as `it`, plus the

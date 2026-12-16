@@ -26,8 +26,8 @@ use ty_python_semantic::types::repeated_underscore::{
 };
 use ty_python_semantic::types::type_arguments::{TypeParameterShape, fixed_default};
 use ty_python_semantic::types::{
-    DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution, SpecialFormType,
-    Type, UnpackedKwargs, character,
+    DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution,
+    OptionalWrapperAccess, SpecialFormType, Type, UnpackedKwargs, character,
 };
 use ty_python_semantic::{
     AnonNamedTupleClass, AnonNamedTupleId, Db, HasType, ImplicitReceiverReference, LoweringModel,
@@ -883,6 +883,15 @@ pub(crate) trait TypeInfo {
     /// not to be `None`) — its runtime values are `None` or the injected
     /// `Optional` wrapper, so consumers unwrap with `.value`
     fn wrapped_optional(&self, expr: &Expr) -> bool;
+
+    /// how an optional-chain link (`expr?.b`, `expr?!`, `expr ?? b`) reads the
+    /// present value of `expr`, its receiver: as it is, or through the runtime
+    /// `Optional` wrapper of a wrapped optional (`int??`), whose `.value` it is
+    fn optional_wrapper_access(&self, expr: &Expr) -> OptionalWrapperAccess;
+
+    /// whether the value `expr?!` force-unwraps, `expr`'s present value, is a
+    /// wrapped optional, whose `.value` the force-unwrap reads as `!` does
+    fn chained_force_opens_wrapper(&self, expr: &Expr) -> bool;
 
     /// whether writing `?` after the type expression `expr` would produce the
     /// *wrapped* optional rather than the plain union `expr | None`.
@@ -1883,6 +1892,14 @@ impl TypeInfo for LoweringModel<'_> {
         })
     }
 
+    fn optional_wrapper_access(&self, expr: &Expr) -> OptionalWrapperAccess {
+        SemanticModel::optional_chain_wrapper_access(self, expr)
+    }
+
+    fn chained_force_opens_wrapper(&self, expr: &Expr) -> bool {
+        SemanticModel::chained_force_opens_wrapper(self, expr)
+    }
+
     fn optional_wraps(&self, expr: &Expr) -> bool {
         expr.inferred_type(self).is_some_and(
             |ty| matches!(ty, Type::TypeVar(typevar) if !typevar.is_typing_self(self.db())),
@@ -1976,7 +1993,8 @@ impl TypeInfo for LoweringModel<'_> {
         &self,
         call: &ExprCall,
     ) -> Result<Vec<ImplicitContextArgument>, String> {
-        let Some(callee) = call.func.inferred_type(self) else {
+        // a call through an optional chain (`a?.m()`) calls the callee that is present
+        let Some(callee) = self.chain_receiver_type(&call.func) else {
             return Ok(Vec::new());
         };
         let implicit = ty_python_semantic::types::context_params::implicit_context_arguments(

@@ -2960,6 +2960,16 @@
             }
           ]
         },
+        "redundant-force-unwrap": {
+          "title": "detects a force-unwrap of a value that is never absent",
+          "description": "## What it does\nChecks for a force-unwrap (`x!`, or the `!` of `x?!`) of a value that has nothing\nabsent to unwrap: no `None`, no wrapped optional and no error.\n\n## Why is this bad?\nThe force-unwrap does nothing, and reads as if the value could be absent where it\ncannot. In `x?!`, the `?` already short-circuits on `None`, so on an `x: int?` the\n`!` has nothing left: write `x` there.\n\n## Examples\n```by\ndef f(count: int, maybe: int?):\n    a = count!    # warning: `count` is never absent\n    b = maybe?!   # warning: the `?` took the only `None`\n    c = maybe!    # ok\n```",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "redundant-return-annotation": {
           "title": "detects an explicit `-> None` that is already the default",
           "description": "## What it does\nChecks for an explicit `-> None` return annotation that leaves the function's\ntype exactly where deleting it would.\n\n## Why is this bad?\nOnce unannotated signatures are recovered, `None` is what a `def` already\nmeans when it says nothing about its return type, so writing it out adds a\nword without adding information. Leaving it off is also how the type reads\nback: `reveal_type` of such a function shows `def f()`, not `def f() -> None`.\n\nNothing is reported when neither option below is on — there `-> None` is\nload-bearing, since removing it makes the function return `Unknown`.\n\nWhere the type would come from instead does not matter, only whether it is\nstill `None`. A `def` that would return something else keeps its annotation: a\nbody that always raises returns `Never`, a generator returns a generator, and\nan override or an overload implementation returns whatever it inherits.\n\n## Examples\n```python\ndef f() -> None:  # warning: redundant `-> None`\n    print(\"hi\")\n\ndef g():  # ok — says the same thing\n    print(\"hi\")\n\ndef h() -> None:  # ok — the body returns `Never`, not `None`\n    raise ValueError\n\nclass Base:\n    def m(self) -> int | None: ...\n\nclass Sub(Base):\n    def m(self) -> None:  # ok — without it, `m` would return `int | None`\n        print(\"hi\")\n```\n\n## Options\n- `analysis.return-type-inference`\n- `analysis.sound-types`",

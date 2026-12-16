@@ -1046,6 +1046,24 @@ const fn is_singleton(expr: &Expr) -> bool {
     )
 }
 
+/// basedpython: whether `expr` is a link of an optional chain: a `?.` access or a `?!`
+/// force-unwrap, or a trailer applied to one.
+///
+/// A chain runs from its first `?.` or `?!` out through the attributes, calls and subscripts that
+/// follow it, and an absent receiver skips all of them: `a?.b.c()[0]` is one chain of four links.
+/// A plain `!` ends a chain, so in `a?.b!.c` the `.c` is not one.
+pub fn is_optional_chain_link(expr: &Expr) -> bool {
+    match expr {
+        Expr::Attribute(attribute) => {
+            attribute.optional || is_optional_chain_link(&attribute.value)
+        }
+        Expr::Call(call) => is_optional_chain_link(&call.func),
+        Expr::Subscript(subscript) => is_optional_chain_link(&subscript.value),
+        Expr::UnaryOp(unary) => unary.op == UnaryOp::ChainedForce,
+        _ => false,
+    }
+}
+
 /// Return `true` if the [`Expr`] is a literal or tuple of literals.
 pub fn is_constant(expr: &Expr) -> bool {
     if let Expr::Tuple(tuple) = expr {

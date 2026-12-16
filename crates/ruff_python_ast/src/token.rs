@@ -618,21 +618,6 @@ impl From<BoolOp> for TokenKind {
     }
 }
 
-impl From<UnaryOp> for TokenKind {
-    #[inline]
-    fn from(op: UnaryOp) -> Self {
-        match op {
-            UnaryOp::Invert => TokenKind::Tilde,
-            UnaryOp::Not => TokenKind::Not,
-            UnaryOp::UAdd => TokenKind::Plus,
-            UnaryOp::USub => TokenKind::Minus,
-            UnaryOp::Optional => TokenKind::Question,
-            UnaryOp::Propagate => TokenKind::CircumFlex,
-            UnaryOp::Force => TokenKind::Exclamation,
-        }
-    }
-}
-
 impl From<Operator> for TokenKind {
     #[inline]
     fn from(op: Operator) -> Self {

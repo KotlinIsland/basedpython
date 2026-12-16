@@ -14,6 +14,7 @@ use crate::types::diagnostic::{
 use crate::types::function::OverloadLiteral;
 use crate::types::inferred_signature::gradual_hole;
 use crate::types::int_range::{IntInterval, IntervalArithmetic};
+use crate::types::optional_chain::coalesced;
 use crate::types::set_theoretic::{KnownUnion, RecursivelyDefined};
 use crate::types::tuple::{Tuple, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::typevar::TypeVarConstraints;
@@ -305,35 +306,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             node_index: _,
         } = binary;
 
-        // basedpython `a ?? b` lowers to `a if a is not None else b`. infer
-        // accordingly: result is `(left minus None) | right`, and for a
-        // wrapped optional, which lowers to `a.value if a is not None else b`,
-        // what its present case holds `| right`
+        // basedpython `a ?? b` lowers to `a if a is not None else b`, reading the present `a`
+        // the way an optional chain does — a wrapped optional's through its `.value`. infer
+        // accordingly: result is `(present left) | right`
         if *op == ast::Operator::Coalesce {
-            let db = self.db();
             let left_ty = self.infer_expression(left, tcx);
             let right_ty = self.infer_expression(right, tcx);
-            let none = Type::none(db, env);
-            let left_non_none = if let Some(present) = left_ty.wrapped_optional_value(db, env) {
-                present
-            } else if left_ty.is_subtype_of(db, env, none) {
-                Type::Never
-            } else {
-                match left_ty {
-                    Type::Union(u) => u.map(db, env, |elem| {
-                        if elem.is_subtype_of(db, env, none) {
-                            Type::Never
-                        } else {
-                            *elem
-                        }
-                    }),
-                    _ => left_ty,
-                }
-            };
-            if left_non_none.is_equivalent_to(db, env, right_ty) {
-                return left_non_none;
-            }
-            return UnionType::from_two_elements(db, env, left_non_none, right_ty);
+            return coalesced(self.db(), env, left_ty, right_ty);
         }
 
         let (left_ty, right_ty) =

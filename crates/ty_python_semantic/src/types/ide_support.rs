@@ -561,7 +561,6 @@ fn definitions_for_fallback_attribute<'db>(
         scope: scope.to_scope_id(db, model.program_file()),
         receiver: lhs_ty,
         receiver_expr: Some(&attribute.value),
-        optional: attribute.optional,
     };
     definition_resolution::fallback_attribute_definitions(
         db,
@@ -1983,7 +1982,9 @@ pub fn call_signature_details<'db>(
     call_expr: &ast::ExprCall,
 ) -> Vec<CallSignatureDetails<'db>> {
     let db = model.db();
-    let Some(func_type) = call_expr.func.inferred_type(model) else {
+    // a call is a link of the optional chain its callee is one of (`a?.m` in `a?.m(1)`), and calls
+    // the callee that is present
+    let Some(func_type) = model.chain_receiver_type(&call_expr.func) else {
         return Vec::new();
     };
 
@@ -2380,7 +2381,10 @@ pub fn definitions_for_unary_op<'db>(
         ast::UnaryOp::USub => "__neg__",
         ast::UnaryOp::Not => "__bool__",
         // basedpython postfix operators dispatch to no runtime dunder
-        ast::UnaryOp::Optional | ast::UnaryOp::Propagate | ast::UnaryOp::Force => return None,
+        ast::UnaryOp::Optional
+        | ast::UnaryOp::Propagate
+        | ast::UnaryOp::Force
+        | ast::UnaryOp::ChainedForce => return None,
     };
 
     let env = &model.program_environment();

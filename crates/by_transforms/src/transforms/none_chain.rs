@@ -1,25 +1,40 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, ExprName, Stmt};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use crate::transforms::extension::{extension_call_fragments, member_reference_fragments};
 use crate::transforms::operand::Operand;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::source_util::temporary_name;
 use crate::transforms::walrus_scope::WalrusRegions;
 use crate::type_info::TypeInfo;
+use ty_python_semantic::ExtensionAttributeInfo;
+use ty_python_semantic::ExtensionMemberKind;
+use ty_python_semantic::types::OptionalWrapperAccess;
 
 /// rewrites `a?.b` to `(None if a is None else a.b)` and chains like `a?.b?.c`
-/// to `(None if a is None else None if (__by_t_0__ := a.b) is None else __by_t_0__.c)`
+/// to `(None if a is None else None if (__by_t_0__ := a.b) is None else __by_t_0__.c)`.
+/// a `?!` is a link of the same chains, `a?!` being `(None if a is None else _force_unwrap(a))`
 pub(crate) struct NoneChain<'src> {
     source: &'src str,
     types: &'src dyn TypeInfo,
     regions: &'src WalrusRegions,
+    written: WrittenNames<'src>,
+    /// the name the `functools` module is imported under
+    functools: String,
     template_edits: Vec<(TextRange, Vec<Fragment>)>,
     errors: Vec<String>,
+    /// the imports the extension members a chain reads need
+    imports: BTreeSet<String>,
+    /// whether an extension member reference needs `functools.partial`
+    needs_functools: bool,
+    /// whether an expansion wrote a `?!`'s `_force_unwrap`
+    forces: bool,
 }
 
 /// How many temporaries a single expansion may need before it starts reusing
@@ -39,155 +54,370 @@ fn pick_temp_var(written: WrittenNames<'_>, types: &dyn TypeInfo, anchor: &Expr)
         .unwrap_or_else(|| temp_var(written, TEMP_VARS))
 }
 
-/// walks an attribute-access chain and returns `Some((python_form, guards, base))`
-/// when any `?.` is present, where `python_form` has all `?.` replaced by `.`,
-/// `guards` is the ordered list of accumulated sub-expressions that must be
-/// non-None before each subsequent optional access is safe, and `base` is the
-/// first `?.`'s receiver — everything before the first `?`
-///
-/// a `?.` whose base is a *wrapped* optional (`int??`, a generic `T?`)
-/// reaches its present value through the runtime wrapper: the guard still
-/// tests the wrapper against `None`, but the access reads `.value` first
-fn expand_chain<'a>(
-    expr: &'a Expr,
-    source: &str,
-    types: &dyn TypeInfo,
-) -> Option<(String, Vec<String>, &'a Expr)> {
-    let Expr::Attribute(attr) = expr else {
-        return None;
+/// what a link of an optional chain does to the value it is applied to
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    /// `.name`, written `?.name` when the link is guarded
+    Attribute(&'a ExprAttribute),
+    /// `?!`, which force-unwraps the present value, reading the `.value` of a present value that
+    /// is a wrapped optional
+    Force { opens_wrapper: bool },
+}
+
+/// one link of an optional chain's attribute part
+#[derive(Clone, Copy)]
+struct Link<'a> {
+    /// whether the link short-circuits on a `None` receiver: a `?.` or a `?!`
+    guarded: bool,
+    /// how a guarded link reaches the present value of its receiver, which for a wrapped
+    /// optional (`int??`) is the runtime wrapper's `.value`
+    access: OptionalWrapperAccess,
+    step: Step<'a>,
+}
+
+/// the part of an optional chain the expansion writes: the receiver of its first guarded link,
+/// and the links from there on, in source order. the first link is always guarded
+struct Chain<'a> {
+    base: &'a Expr,
+    links: Vec<Link<'a>>,
+}
+
+/// the present value of the receiver `receiver` writes, reached the way `access` says
+fn present_value(mut receiver: Vec<Fragment>, access: OptionalWrapperAccess) -> Vec<Fragment> {
+    if access == OptionalWrapperAccess::Always {
+        receiver.push(Fragment::Lit(".value".to_owned()));
+    }
+    receiver
+}
+
+/// the attribute part of the chain `expr` ends, when it has a guarded link: the `.name`, `?.name`
+/// and `?!` links back to its first `?.` or `?!`
+fn expand_chain<'a>(expr: &'a Expr, types: &dyn TypeInfo) -> Option<Chain<'a>> {
+    let (receiver, step, guarded) = match expr {
+        Expr::Attribute(attr) => (&*attr.value, Step::Attribute(attr), attr.optional),
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::ChainedForce => {
+            let opens_wrapper = types.chained_force_opens_wrapper(&unary.operand);
+            (&*unary.operand, Step::Force { opens_wrapper }, true)
+        }
+        _ => return None,
     };
-    let field = attr.attr.as_str();
-    let unwrap = if attr.optional && types.wrapped_optional(&attr.value) {
-        ".value"
+    let access = if guarded {
+        types.optional_wrapper_access(receiver)
     } else {
-        ""
+        OptionalWrapperAccess::Never
     };
-    match expand_chain(&attr.value, source, types) {
-        Some((v_form, mut guards, base)) => {
-            if attr.optional {
-                guards.push(v_form.clone());
-            }
-            Some((format!("{v_form}{unwrap}.{field}"), guards, base))
+    let link = Link {
+        guarded,
+        access,
+        step,
+    };
+    match expand_chain(receiver, types) {
+        Some(mut chain) => {
+            chain.links.push(link);
+            Some(chain)
         }
-        None => {
-            if !attr.optional {
-                return None;
-            }
-            let start = usize::from(attr.value.range().start());
-            let end = usize::from(attr.value.range().end());
-            let v_form = source[start..end].to_owned();
-            Some((
-                format!("{v_form}{unwrap}.{field}"),
-                vec![v_form],
-                &attr.value,
-            ))
-        }
+        None if guarded => Some(Chain {
+            base: receiver,
+            links: vec![link],
+        }),
+        None => None,
     }
 }
 
-/// builds a `None if ... is None else ...` chain from guards and final result,
-/// using walrus assignment to avoid evaluating compound intermediate
-/// expressions twice. `trailers` — the calls, subscripts and attributes applied to
-/// the chain's last access — pass through after the result, with `closing` ends of parentheses
-/// opened ahead of the chain among them
-///
-/// returns fragments rather than text: a compound chain base is walrus-bound
-/// exactly once, and passing it through as a [`Fragment::Operand`] span lets
-/// sibling lowerings inside it (an extension call, a cast, …) materialize
-/// instead of being clobbered. only the first guard can carry the raw base —
-/// every later guard is an incremental `temp.suffix` — and a name-only base
-/// has no interior for an edit to target, so the `Src` is needed exactly there
-///
-/// where python refuses `:=` (see [`WalrusRegions`]), the guards from the first
-/// compound one on are written as the clauses of a comprehension instead, each
-/// binding the temporary as its variable — `([t.c for t in (a.b,) if t is not None
-/// for t in (t.d,) if t is not None] or [None])[0]` — which evaluates each guard
-/// once and stops at the first `None` the same way
-fn build_expansion(
-    guards: &[String],
-    result: &str,
-    temp: &str,
-    base: TextRange,
-    trailers: TextRange,
-    closing: usize,
-    walrus: bool,
-) -> Vec<Fragment> {
-    let mut fragments: Vec<Fragment> = Vec::new();
-    let mut s = String::new();
-    let mut use_t = false;
-    let result_opening = "(".repeat(closing);
-    let mut prev_guard: Option<&str> = None;
-    // the comprehension's clauses, once a compound guard has opened one
-    let mut clauses: Vec<Fragment> = Vec::new();
-
-    for (position, guard) in guards.iter().enumerate() {
-        let guard_expr = if let Some(prev) = prev_guard.filter(|_| use_t) {
-            let incremental = &guard[prev.len() + 1..];
-            format!("{temp}.{incremental}")
-        } else {
-            guard.clone()
-        };
-
-        if guard_expr.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            let _ = write!(s, "None if {guard_expr} is None else ");
-        } else if walrus {
-            if position == 0 {
-                let _ = write!(s, "None if ({temp} := ");
-                fragments.push(Fragment::Lit(std::mem::take(&mut s)));
-                fragments.push(Fragment::Operand(Operand::value(&base)));
-                let _ = write!(s, ") is None else ");
-            } else {
-                let _ = write!(s, "None if ({temp} := {guard_expr}) is None else ");
-            }
-            use_t = true;
-        } else {
-            if clauses.is_empty() {
-                s.push_str("([");
-            }
-            clauses.push(Fragment::Lit(format!(" for {temp} in (")));
-            if position == 0 {
-                clauses.push(Fragment::Operand(Operand::element(&base)));
-            } else {
-                clauses.push(Fragment::Lit(guard_expr));
-            }
-            clauses.push(Fragment::Lit(format!(",) if {temp} is not None")));
-            use_t = true;
+/// the name `fragments` write, when they write nothing but a name
+fn written_name(fragments: &[Fragment]) -> Option<&str> {
+    match fragments {
+        [Fragment::Lit(text)]
+            if !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_') =>
+        {
+            Some(text)
         }
-        prev_guard = Some(guard.as_str());
+        _ => None,
     }
-
-    if let Some(last) = prev_guard.filter(|_| use_t) {
-        let incremental = &result[last.len() + 1..];
-        let _ = write!(s, "{result_opening}{temp}.{incremental}");
-    } else {
-        let _ = write!(s, "{result_opening}{result}");
-    }
-    fragments.push(Fragment::Lit(s));
-    fragments.push(Fragment::Src(trailers));
-    if !clauses.is_empty() {
-        fragments.extend(clauses);
-        fragments.push(Fragment::Lit("] or [None])[0]".to_owned()));
-    }
-    fragments
 }
 
-/// the `?.` attribute chain at the base of `expr`, with its expansion, when `expr` is a
-/// link of an optional chain.
-///
-/// a chain runs from its first `?.` out through the trailers applied to it — `.attr`,
-/// `(...)`, `[...]`. only the attribute part expands; the trailers stay source
-fn chain_head<'a>(
-    expr: &'a Expr,
-    source: &str,
-    types: &dyn TypeInfo,
-) -> Option<(&'a Expr, String, Vec<String>, &'a Expr)> {
-    if let Some((form, guards, base)) = expand_chain(expr, source, types) {
-        return Some((expr, form, guards, base));
+/// the trailers between `head` and `expr`, innermost first: the attributes, calls and subscripts
+/// applied to the chain's attribute part
+fn trailer_layers<'a>(expr: &'a Expr, head: &Expr, layers: &mut Vec<&'a Expr>) {
+    if expr.range() == head.range() {
+        return;
     }
     match expr {
-        Expr::Attribute(attribute) => chain_head(&attribute.value, source, types),
-        Expr::Call(call) => chain_head(&call.func, source, types),
-        Expr::Subscript(subscript) => chain_head(&subscript.value, source, types),
+        Expr::Attribute(attribute) => trailer_layers(&attribute.value, head, layers),
+        Expr::Call(call) => trailer_layers(&call.func, head, layers),
+        Expr::Subscript(subscript) => trailer_layers(&subscript.value, head, layers),
+        _ => return,
+    }
+    layers.push(expr);
+}
+
+/// how many `(` the source writes in `range`
+fn left_parentheses(source: &str, range: TextRange) -> usize {
+    SimpleTokenizer::new(source, range)
+        .filter(|token| token.kind() == SimpleTokenKind::LParen)
+        .count()
+}
+
+/// writes `count` more `(` in front of `value`
+fn open_groups(value: &mut Vec<Fragment>, count: usize) {
+    if count > 0 {
+        value.insert(0, Fragment::Lit("(".repeat(count)));
+    }
+}
+
+/// the call of `func` that `layer` is, when it is one
+fn call_of<'a>(layer: Option<&&'a Expr>, func: TextRange) -> Option<&'a ExprCall> {
+    match layer {
+        Some(Expr::Call(call)) if call.func.range() == func => Some(call),
+        _ => None,
+    }
+}
+
+impl NoneChain<'_> {
+    /// builds a `None if ... is None else ...` chain from the chain's links, using walrus
+    /// assignment to avoid evaluating compound intermediate expressions twice. the trailers
+    /// between `head` and `expr` — the calls, subscripts and attributes applied to the chain's
+    /// last access — pass through after the result, with `closing` ends of parentheses opened
+    /// ahead of the chain among them
+    ///
+    /// returns fragments rather than text: a compound chain base is walrus-bound
+    /// exactly once, and passing it through as a [`Fragment::Operand`] span lets
+    /// sibling lowerings inside it (an extension call, a cast, …) materialize
+    /// instead of being clobbered. only the first guard can carry the raw base —
+    /// every later guard reads the temporary — and a name-only base
+    /// has no interior for an edit to target, so the `Src` is needed exactly there
+    ///
+    /// where python refuses `:=` (see [`WalrusRegions`]), the guards from the first
+    /// compound one on are written as the clauses of a comprehension instead, each
+    /// binding the temporary as its variable — `([t.c for t in (a.b,) if t is not None
+    /// for t in (t.d,) if t is not None] or [None])[0]` — which evaluates each guard
+    /// once and stops at the first `None` the same way
+    ///
+    /// an extension member the chain reads, which the extension pass leaves to it, is written
+    /// as its backing function applied to the receiver the chain has there
+    fn build_expansion(
+        &mut self,
+        chain: &Chain<'_>,
+        expr: &Expr,
+        head: &Expr,
+        temp: &str,
+        closing: usize,
+        walrus: bool,
+    ) -> Vec<Fragment> {
+        let base = chain.base.range();
+        let mut fragments: Vec<Fragment> = Vec::new();
+        let mut s = String::new();
+        // what writes the value the next link reads
+        let mut receiver = vec![Fragment::Lit(
+            self.source[base.start().to_usize()..base.end().to_usize()].to_owned(),
+        )];
+        // the comprehension's clauses, once a compound guard has opened one
+        let mut clauses: Vec<Fragment> = Vec::new();
+        let mut layers = Vec::new();
+        trailer_layers(expr, head, &mut layers);
+        let mut layers = layers.as_slice();
+        // the call of the chain's last link, when that is an extension method it takes in
+        let mut head_call = None;
+
+        for (position, link) in chain.links.iter().enumerate() {
+            if link.guarded {
+                if let Some(name) = written_name(&receiver) {
+                    let _ = write!(s, "None if {name} is None else ");
+                } else if walrus {
+                    let _ = write!(s, "None if ({temp} := ");
+                    fragments.push(Fragment::Lit(std::mem::take(&mut s)));
+                    if position == 0 {
+                        fragments.push(Fragment::Operand(Operand::value(&base)));
+                    } else {
+                        fragments.append(&mut receiver);
+                    }
+                    s.push_str(") is None else ");
+                    receiver = vec![Fragment::Lit(temp.to_owned())];
+                } else {
+                    if clauses.is_empty() {
+                        s.push_str("([");
+                    }
+                    clauses.push(Fragment::Lit(format!(" for {temp} in (")));
+                    if position == 0 {
+                        clauses.push(Fragment::Operand(Operand::element(&base)));
+                    } else {
+                        clauses.append(&mut receiver);
+                    }
+                    clauses.push(Fragment::Lit(format!(",) if {temp} is not None")));
+                    receiver = vec![Fragment::Lit(temp.to_owned())];
+                }
+                receiver = present_value(receiver, link.access);
+            }
+            let extension = match link.step {
+                Step::Attribute(attribute) => self
+                    .types
+                    .extension_attribute_info(attribute)
+                    .map(|info| (attribute, info)),
+                Step::Force { .. } => None,
+            };
+            // the last link may be an extension method the first trailer calls
+            let called = if position + 1 == chain.links.len()
+                && let Some((attribute, info)) = &extension
+                && takes_its_call(info)
+            {
+                call_of(layers.first(), attribute.range())
+            } else {
+                None
+            };
+            receiver = match &extension {
+                Some((_, info)) => self.extension_access(info, &receiver, called),
+                None => self.apply(link.step, receiver),
+            };
+            if called.is_some() {
+                layers = &layers[1..];
+                head_call = called;
+            }
+        }
+
+        fragments.push(Fragment::Lit(std::mem::take(&mut s)));
+        let mut value = receiver;
+        // the parentheses opened ahead of the chain are written in front of the value as the
+        // groups they open are reached: an extension trailer wraps its receiver in a call, which
+        // takes in the groups around that receiver and leaves the ones around the call outside
+        let mut opened = 0;
+        // what the trailers write from here on passes through as source: after the call the
+        // last link took in, the parentheses written around the callee
+        let mut written = head.range().end();
+        if let Some(call) = &head_call {
+            push_source(&mut value, written, call.arguments.range().start());
+            written = call.range().end();
+        }
+        let mut layers = layers.iter().peekable();
+        while let Some(layer) = layers.next() {
+            let Expr::Attribute(attribute) = layer else {
+                continue;
+            };
+            let Some(info) = self.types.extension_attribute_info(attribute) else {
+                continue;
+            };
+            push_source(&mut value, written, receiver_end(self.source, attribute));
+            let around_receiver = left_parentheses(
+                self.source,
+                TextRange::new(attribute.range().start(), head.range().start()),
+            );
+            open_groups(&mut value, around_receiver - opened);
+            opened = around_receiver;
+            let called = call_of(layers.peek().copied(), attribute.range())
+                .filter(|_| takes_its_call(&info));
+            value = self.extension_access(&info, &value, called);
+            written = match called {
+                Some(call) => {
+                    layers.next();
+                    call.range().end()
+                }
+                None => attribute.range().end(),
+            };
+        }
+        open_groups(&mut value, closing - opened);
+        push_source(&mut value, written, expr.range().end());
+        fragments.append(&mut value);
+        if !clauses.is_empty() {
+            fragments.extend(clauses);
+            fragments.push(Fragment::Lit("] or [None])[0]".to_owned()));
+        }
+        fragments
+    }
+
+    /// the link `step`, which reads no extension member, applied to the value `receiver` writes
+    fn apply(&mut self, step: Step<'_>, mut receiver: Vec<Fragment>) -> Vec<Fragment> {
+        match step {
+            Step::Force { opens_wrapper } => {
+                self.forces = true;
+                let mut forced = vec![Fragment::Lit("_force_unwrap(".to_owned())];
+                forced.append(&mut receiver);
+                forced.push(Fragment::Lit(
+                    if opens_wrapper { ").value" } else { ")" }.to_owned(),
+                ));
+                forced
+            }
+            Step::Attribute(attribute) => {
+                receiver.push(Fragment::Lit(format!(".{}", attribute.attr)));
+                receiver
+            }
+        }
+    }
+
+    /// the extension member `info` read off the value `receiver` writes, or with `called`, the
+    /// call of it
+    fn extension_access(
+        &mut self,
+        info: &ExtensionAttributeInfo,
+        receiver: &[Fragment],
+        called: Option<&ExprCall>,
+    ) -> Vec<Fragment> {
+        if let Some(import) = &info.import {
+            self.imports.insert(import.statement());
+        }
+        match called {
+            Some(call) => extension_call_fragments(
+                self.source,
+                self.types,
+                self.written,
+                info,
+                receiver,
+                call,
+                &mut self.errors,
+            ),
+            _ => {
+                let (fragments, needs_functools) =
+                    member_reference_fragments(info, receiver, &self.functools, self.written);
+                self.needs_functools |= needs_functools;
+                fragments
+            }
+        }
+    }
+}
+
+/// whether a call of the extension member `info` is written as a call of its backing function.
+/// a call of a property is a call of the value it reads, which the trailer writes on its own
+fn takes_its_call(info: &ExtensionAttributeInfo) -> bool {
+    !matches!(
+        info.kind,
+        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
+    )
+}
+
+/// where the source `attribute`'s value is written in ends, the parentheses around it included
+/// and the trivia before the `.` left out
+fn receiver_end(source: &str, attribute: &ExprAttribute) -> TextSize {
+    SimpleTokenizer::new(
+        source,
+        TextRange::new(
+            attribute.value.range().end(),
+            attribute.attr.range().start(),
+        ),
+    )
+    .take_while(|token| token.kind() != SimpleTokenKind::Dot)
+    .filter(|token| token.kind() == SimpleTokenKind::RParen)
+    .last()
+    .map_or(attribute.value.range().end(), |token| token.end())
+}
+
+/// appends the source from `start` to `end` to `value`, through which the edits inside it apply
+fn push_source(value: &mut Vec<Fragment>, start: TextSize, end: TextSize) {
+    if start < end {
+        value.push(Fragment::Src(TextRange::new(start, end)));
+    }
+}
+
+/// the expression whose attribute part is the chain at the base of `expr`, with that chain,
+/// when `expr` is a link of an optional chain.
+///
+/// a chain runs from its first `?.` or `?!` out through the trailers applied to it — `.attr`,
+/// `(...)`, `[...]`. only the attribute part expands; the trailers stay source
+fn chain_head<'a>(expr: &'a Expr, types: &dyn TypeInfo) -> Option<(&'a Expr, Chain<'a>)> {
+    if let Some(chain) = expand_chain(expr, types) {
+        return Some((expr, chain));
+    }
+    match expr {
+        Expr::Attribute(attribute) => chain_head(&attribute.value, types),
+        Expr::Call(call) => chain_head(&call.func, types),
+        Expr::Subscript(subscript) => chain_head(&subscript.value, types),
         _ => None,
     }
 }
@@ -208,16 +438,30 @@ impl TypeAwarePass for NoneChainPass<'_> {
     }
 
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
+        let written = WrittenNames::new(self.source);
         let mut inner = NoneChain {
             source: self.source,
             types,
             regions: &ctx.walrus_regions,
+            written,
+            functools: written.imported_module("functools"),
             template_edits: Vec::new(),
             errors: Vec::new(),
+            imports: BTreeSet::new(),
+            needs_functools: false,
+            forces: false,
         };
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
+        if inner.forces {
+            ctx.runtime.insert(crate::runtime::FORCE_UNWRAP);
+        }
+        if inner.needs_functools {
+            ctx.required_imports
+                .push(written.import_module("functools"));
+        }
+        ctx.required_imports.extend(inner.imports);
         ctx.template_edits.extend(inner.template_edits);
         ctx.errors.extend(inner.errors);
     }
@@ -306,35 +550,24 @@ impl<'ast> Visitor<'ast> for NoneChain<'_> {
         // followed into its `else` branch — `not a?.b` would yield `a.b`, and
         // `[i for i in a?.b]` would not even parse. the parentheses keep the emitted tree
         // the one that was parsed
-        if let Some((head, form, guards, base)) = chain_head(expr, self.source, self.types) {
-            let temp = pick_temp_var(WrittenNames::new(self.source), self.types, expr);
-            let trailers = TextRange::new(head.range().end(), expr.range().end());
+        if let Some((head, chain)) = chain_head(expr, self.types) {
+            let temp = pick_temp_var(self.written, self.types, expr);
             // the trailers close the parentheses the source opened ahead of the chain
-            let closing = SimpleTokenizer::new(
+            let closing = left_parentheses(
                 self.source,
                 TextRange::new(expr.range().start(), head.range().start()),
-            )
-            .filter(|token| token.kind() == SimpleTokenKind::LParen)
-            .count();
+            );
             let walrus = self.regions.allows(expr.range());
             if !walrus {
                 self.refuse_class_body_names(expr, head);
             }
             let mut fragments = vec![Fragment::Lit("(".to_owned())];
-            fragments.extend(build_expansion(
-                &guards,
-                &form,
-                &temp,
-                base.range(),
-                trailers,
-                closing,
-                walrus,
-            ));
+            fragments.extend(self.build_expansion(&chain, expr, head, &temp, closing, walrus));
             fragments.push(Fragment::Lit(")".to_owned()));
             self.template_edits.push((expr.range(), fragments));
             // the base passes through as source, so a chain or a `??` inside it
             // lowers on its own
-            self.visit_expr(base);
+            self.visit_expr(chain.base);
             self.visit_trailers(expr, head);
             return;
         }
@@ -582,6 +815,115 @@ mod tests {
             transpile(source, &Config::test_default())
                 .unwrap_or_else(|err| panic!("refused {source:?}: {err}"));
         }
+    }
+
+    /// the lowered body of the single statement `x = ...` of `input`, past the runtime
+    /// helpers a `?!` brings in
+    fn lowered_assignment(input: &str) -> String {
+        let out = transpile(input, &Config::test_default()).unwrap();
+        out.lines()
+            .find(|line| line.starts_with("x = "))
+            .unwrap_or_else(|| panic!("no assignment in: {out}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn chained_force() {
+        assert_eq!(
+            lowered_assignment("x = a?!\n"),
+            "x = (None if a is None else _force_unwrap(a))"
+        );
+    }
+
+    #[test]
+    fn chained_force_runs_to_the_end_of_its_trailers() {
+        assert_eq!(
+            lowered_assignment("x = a?!.b()[0]\n"),
+            "x = (None if a is None else _force_unwrap(a).b()[0])"
+        );
+    }
+
+    #[test]
+    fn chained_force_after_an_optional_attribute() {
+        assert_eq!(
+            lowered_assignment("x = a?.b?!\n"),
+            "x = (None if a is None else None if (__by_t_0__ := a.b) is None else _force_unwrap(__by_t_0__))"
+        );
+        assert_eq!(
+            lowered_assignment("x = f()?!?.b\n"),
+            "x = (None if (__by_t_0__ := f()) is None else None if (__by_t_0__ := _force_unwrap(__by_t_0__)) is None else __by_t_0__.b)"
+        );
+    }
+
+    /// a plain `!` after a chain applies to the whole chain
+    #[test]
+    fn force_unwrap_of_a_chained_force() {
+        assert_eq!(
+            lowered_assignment("x = a?!!\n"),
+            "x = _force_unwrap((None if a is None else _force_unwrap(a)))"
+        );
+    }
+
+    #[test]
+    fn chained_force_of_a_wrapped_optional_unwraps_value() {
+        let out = transpile(
+            "def g() -> int??:\n    return Some(5)\nw = g()\nx = w?!\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("x = (None if w is None else _force_unwrap(w.value))\n"),
+            "got: {out}"
+        );
+        assert!(out.contains("def _force_unwrap("), "got: {out}");
+    }
+
+    #[test]
+    fn chain_over_an_aliased_wrapped_optional_unwraps_value() {
+        let out = transpile(
+            "type W = int??\ndef f(w: W):\n    return w?.bit_length()\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("return (None if w is None else w.value.bit_length())\n"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn extension_members_through_a_chain() {
+        let out = transpile(
+            "extension int:\n    def double(self) -> int:\n        return self * 2\n\n\
+             def f(s: str?):\n    return (s?.count(\"a\").double(), s?.index(\"a\")?.double())\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "return ((None if s is None else _by_ext__int__double(s.count(\"a\"))), \
+                 (None if (__by_t_0__ := (None if s is None else s.index(\"a\"))) is None \
+                 else _by_ext__int__double(__by_t_0__)))\n"
+            ),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn parentheses_around_extension_trailers_close_where_written() {
+        let out = transpile(
+            "extension int:\n    def double(self) -> int:\n        return self * 2\n\n\
+             def f(n: int?):\n    return ((n?.double()  .  double()).__add__(1)).__neg__()\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "return (None if n is None else \
+                 ((_by_ext__int__double(_by_ext__int__double(n))).__add__(1)).__neg__())\n"
+            ),
+            "got: {out}"
+        );
     }
 
     #[test]

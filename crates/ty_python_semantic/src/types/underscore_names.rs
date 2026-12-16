@@ -69,7 +69,6 @@ pub(crate) fn name_is_chosen<'db>(
                     scope,
                     receiver,
                     receiver_expr: None,
-                    optional: false,
                 };
                 member_is_chosen(db, env, &access, id)
             }

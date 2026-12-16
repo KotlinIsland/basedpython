@@ -405,7 +405,10 @@ fn unary_op(expr: &ast::ExprUnaryOp, params: &Parameters) -> Option<&'static str
         ast::UnaryOp::UAdd => "pos",
         ast::UnaryOp::USub => "neg",
         // basedpython postfix operators have no `operator` module equivalent
-        ast::UnaryOp::Optional | ast::UnaryOp::Propagate | ast::UnaryOp::Force => return None,
+        ast::UnaryOp::Optional
+        | ast::UnaryOp::Propagate
+        | ast::UnaryOp::Force
+        | ast::UnaryOp::ChainedForce => return None,
     })
 }
 

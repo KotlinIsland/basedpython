@@ -20,6 +20,7 @@
 //! comprehension but its first iterable, the target of a basedpython `a?.b` once `a` is `None` —
 //! is left out, along with everything below it
 
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::token::{Tokens, parenthesized_range};
 use ruff_python_ast::{
     self as ast, AnyNodeRef, Expr, InterpolatedStringElement, InterpolatedStringElements, Stmt,
@@ -222,7 +223,7 @@ fn for_each_certain_child<'a>(expression: &'a Expr, f: &mut impl FnMut(&'a Expr)
         Expr::Call(node) => {
             f(&node.func);
             // basedpython: in `a?.b(x)` the call and its arguments are skipped when `a` is `None`
-            if is_optional_chain(&node.func) {
+            if is_optional_chain_link(&node.func) {
                 return;
             }
             // positional arguments, starred ones included, are evaluated before keyword
@@ -249,7 +250,7 @@ fn for_each_certain_child<'a>(expression: &'a Expr, f: &mut impl FnMut(&'a Expr)
                 return;
             }
             f(&node.value);
-            if !is_optional_chain(&node.value) {
+            if !is_optional_chain_link(&node.value) {
                 f(&node.slice);
             }
         }
@@ -317,17 +318,6 @@ fn for_each_interpolation_in<'a>(
     }
 }
 
-/// whether `expression` is a link of a basedpython optional chain, `a?.b`, which is skipped along
-/// with the rest of the chain when the receiver is `None`
-pub fn is_optional_chain(expression: &Expr) -> bool {
-    match expression {
-        Expr::Attribute(attribute) => attribute.optional || is_optional_chain(&attribute.value),
-        Expr::Call(call) => is_optional_chain(&call.func),
-        Expr::Subscript(subscript) => is_optional_chain(&subscript.value),
-        _ => false,
-    }
-}
-
 /// the calls a statement certainly makes, in the order it makes them, grouped by the expression of
 /// the statement each is part of: the value of an assignment, then each of its targets, and so on,
 /// in the order the statement evaluates them. each call is an [`ast::ExprCall`], or the
@@ -373,7 +363,7 @@ pub(crate) fn terminal_call_candidates_by_expression<'a>(
 }
 
 fn is_candidate_call(call: &ast::ExprCall) -> bool {
-    call.cast_kind.is_none() && !is_optional_chain(&call.func)
+    call.cast_kind.is_none() && !is_optional_chain_link(&call.func)
 }
 
 /// the ranges of `statement` that python evaluates after the call at `call`, one of its

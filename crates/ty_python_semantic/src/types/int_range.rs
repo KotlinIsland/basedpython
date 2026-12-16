@@ -395,7 +395,8 @@ impl IntInterval {
             ast::UnaryOp::Not
             | ast::UnaryOp::Optional
             | ast::UnaryOp::Propagate
-            | ast::UnaryOp::Force => None,
+            | ast::UnaryOp::Force
+            | ast::UnaryOp::ChainedForce => None,
         }
     }
 

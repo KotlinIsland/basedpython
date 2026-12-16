@@ -1290,6 +1290,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chained_force_unwrap_link_is_refused() {
+        assert_snapshot!(
+            RefactorTest::basedpython(
+                "
+                def f(count: int??):
+                    return <START>count?!<END>.bit_length()
+                ",
+            )
+            .apply(RefactorKind::ExtractVariable),
+            @"refused: Extract variable `value` (the expression can't be evaluated before its statement: it is a link of an optional chain, which is evaluated as a whole)"
+        );
+    }
+
     fn parameter(source: &str) -> String {
         RefactorTest::python(source).apply(RefactorKind::IntroduceParameter)
     }
