@@ -1891,7 +1891,8 @@ fn remove_override(db: &dyn Db, class: &ClassSite<'_>, statement: &Stmt) -> Vec<
     }]
 }
 
-/// the type of the receiver of the attribute whose name is at `range` in `file`: `x` of `x.name`
+/// the type of the receiver of the attribute whose name is at `range` in `file`: `x` of `x.name`,
+/// and the `x` that is present of `x?.name`
 fn attribute_receiver_type<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
@@ -1905,7 +1906,7 @@ fn attribute_receiver_type<'db>(
         }
         _ => None,
     })?;
-    attribute.value.inferred_type(&SemanticModel::new(db, file))
+    SemanticModel::new(db, file).attribute_receiver_type(attribute)
 }
 
 #[cfg(test)]

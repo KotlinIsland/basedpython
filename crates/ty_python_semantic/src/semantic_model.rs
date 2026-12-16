@@ -48,6 +48,7 @@ use crate::types::{
     ProgramEnvironment, SpecialFormType, Type, TypeAliasType, TypeQualifiers, binding_type,
     class_pattern_positional_result, class_pattern_positional_sources, infer_complete_scope_types,
     infer_definition_types, inferred_declaration, is_discarded_dict_key_assignment,
+    optional_chain_present_value,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::node_key::NodeKey;
@@ -1948,10 +1949,26 @@ impl<'db> SemanticModel<'db> {
 
     /// Returns completions for symbols available in a `object.<CURSOR>` context.
     pub fn attribute_completions(&self, node: &ast::ExprAttribute) -> Vec<Completion<'db>> {
-        let Some(ty) = node.value.inferred_type(self) else {
+        let Some(ty) = self.attribute_receiver_type(node) else {
             return Vec::new();
         };
         self.member_completions(ty)
+    }
+
+    /// Returns the type `node` looks its attribute up on.
+    ///
+    /// That is the type of `node.value`, except for a basedpython `a?.b`, which looks `b` up on
+    /// the `a` that is present: `a`'s type without `None`, or a wrapped optional's inner type.
+    pub fn attribute_receiver_type(&self, node: &ast::ExprAttribute) -> Option<Type<'db>> {
+        let ty = node.value.inferred_type(self)?;
+        if node.optional
+            && self.file().source_type(self.db).is_basedpython()
+            && let Some(present) =
+                optional_chain_present_value(self.db, &self.program_environment(), ty)
+        {
+            return Some(present);
+        }
+        Some(ty)
     }
 
     /// Returns completions for the members of `ty`.

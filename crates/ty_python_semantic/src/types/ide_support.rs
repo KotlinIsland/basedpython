@@ -466,7 +466,7 @@ pub fn definitions_for_attribute<'db>(
     attribute: &ast::ExprAttribute,
 ) -> Vec<ResolvedDefinition<'db>> {
     // Determine the type of the LHS
-    let Some(lhs_ty) = attribute.value.inferred_type(model) else {
+    let Some(lhs_ty) = model.attribute_receiver_type(attribute) else {
         return vec![];
     };
     let resolved = definitions_for_member(model, lhs_ty, attribute.attr.as_str());
@@ -878,7 +878,7 @@ impl<'a> ImplementationsFinder<'a> {
         attribute: &'a ast::ExprAttribute,
     ) -> Option<Self> {
         let db = model.db();
-        let lhs_ty = attribute.value.inferred_type(model)?;
+        let lhs_ty = model.attribute_receiver_type(attribute)?;
         let env = model.program_environment();
         let mut roots = Vec::new();
         let mut seen = FxHashSet::default();
@@ -1065,7 +1065,7 @@ pub fn static_member_type_for_attribute<'db>(
     attribute: &ast::ExprAttribute,
 ) -> Option<Type<'db>> {
     let db = model.db();
-    let lhs_ty = attribute.value.inferred_type(model)?;
+    let lhs_ty = model.attribute_receiver_type(attribute)?;
     lhs_ty
         .static_member(db, &model.program_environment(), attribute.attr.as_str())
         .ignore_possibly_undefined()

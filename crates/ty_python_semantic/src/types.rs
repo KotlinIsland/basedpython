@@ -60,7 +60,7 @@ pub(crate) use self::infer::{
     TypeExpressionFlags, infer_deferred_types, infer_definition_types, infer_expression_type,
     infer_expression_types, infer_expression_types_in, infer_predicate_truthiness,
     infer_same_file_expression_type_in, infer_scope_types, is_discarded_dict_key_assignment,
-    original_class_type,
+    optional_chain_present_value, original_class_type,
 };
 pub use self::infer::{ScopeInference, infer_complete_scope_types};
 use self::infer::{

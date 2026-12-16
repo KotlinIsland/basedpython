@@ -2398,6 +2398,30 @@ a = Test()
         ");
     }
 
+    /// basedpython: `?.` reads its attribute off the receiver that is present
+    #[test]
+    fn goto_definition_optional_chain_attribute() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                "class A:\n    x: int\n\ndef f(a: A?):\n    a?.<CURSOR>x\n",
+            )
+            .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> main.by:5:8
+          |
+        5 |     a?.x
+          |        ^ Clicking here
+        info: Found 1 definition
+         --> main.by:2:5
+          |
+        2 |     x: int
+          |     -
+        ");
+    }
+
     /// The same name in a python file has nothing behind it.
     #[test]
     fn goto_definition_implicit_typing_name_is_basedpython_only() {

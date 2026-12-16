@@ -3703,7 +3703,7 @@ fn add_extension_completions<'db>(
     completions: &mut Completions<'db>,
 ) {
     let env = &model.program_environment();
-    let Some(receiver) = expr.value.inferred_type(model) else {
+    let Some(receiver) = model.attribute_receiver_type(expr) else {
         return;
     };
     for (name, ty) in extension_members(model.db(), env, file, receiver) {
@@ -4873,7 +4873,13 @@ fn add_postfix_completions<'db>(
     completions: &mut Completions<'db>,
 ) {
     let env = &model.program_environment();
-    if expr.ctx.is_store() || expr.ctx.is_del() || cursor.is_in_type_expression(model) {
+    // a postfix construct applies to the whole receiver, where `?.` reads through the receiver
+    // that is present, so a rewrite of `x?.` would drop the `?`
+    if expr.optional
+        || expr.ctx.is_store()
+        || expr.ctx.is_del()
+        || cursor.is_in_type_expression(model)
+    {
         return;
     }
 
@@ -5900,10 +5906,16 @@ fn attribute_chain(expr: &ast::ExprAttribute) -> Option<(&ast::ExprName, Vec<&st
     }
 }
 
+/// Whether `token` is a `.` an attribute is read through: python's `.`, or basedpython's `?.`
+fn is_attribute_dot(token: &Token) -> bool {
+    matches!(token.kind(), TokenKind::Dot | TokenKind::QuestionDot)
+}
+
 /// The kind of tokens identified under the cursor.
 #[derive(Debug)]
 enum CompletionTargetTokens<'t> {
-    /// A dot from a possible `object.attribute` access.
+    /// A dot from a possible `object.attribute` access, or a `?.` from a possible
+    /// `object?.attribute` one.
     /// The attribute name may be missing.
     PossibleObjectDot { dot: &'t Token },
     /// A token was found under the cursor, but it didn't
@@ -5919,10 +5931,12 @@ impl<'t> CompletionTargetTokens<'t> {
     fn find(cursor: &ContextCursor<'t>) -> Option<CompletionTargetTokens<'t>> {
         let before = cursor.tokens_before;
         Some(
-            if let Some([dot]) = token_suffix_by_kinds(before, [TokenKind::Dot]) {
+            if let [.., dot] = before
+                && is_attribute_dot(dot)
+            {
                 CompletionTargetTokens::PossibleObjectDot { dot }
             } else if let [.., dot, attribute] = before
-                && dot.kind() == TokenKind::Dot
+                && is_attribute_dot(dot)
                 && is_name_like_token(attribute)
             {
                 CompletionTargetTokens::PossibleObjectDot { dot }
@@ -15549,6 +15563,52 @@ if foo:
             .skip_auto_import()
             .filter(|c| c.detail.as_deref() == Some("extension"));
         assert_snapshot!(builder.build().snapshot(), @"second()");
+    }
+
+    /// basedpython: `?.` looks its attribute up on the receiver without its `None`, so that is
+    /// what it completes
+    #[test]
+    fn basedpython_optional_chain_completions() {
+        for source in [
+            "def f(b: int?):\n    b?.<CURSOR>",
+            "def f(b: int?):\n    b?.bit_<CURSOR>",
+            "def f(b: int?):\n    x = b?.<CURSOR>",
+            "def f(b: int??):\n    b?.<CURSOR>",
+        ] {
+            CursorTest::builder()
+                .source("main.by", source)
+                .completion_test_builder()
+                .skip_auto_import()
+                .build()
+                .contains("bit_length");
+        }
+    }
+
+    #[test]
+    fn basedpython_optional_chain_extension_completions() {
+        let builder = CursorTest::builder()
+            .source(
+                "main.by",
+                "extension list:\n    def second(self) -> int:\n        return 0\n\ndef f(xs: list[int]?):\n    xs?.<CURSOR>",
+            )
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.detail.as_deref() == Some("extension"));
+        assert_snapshot!(builder.build().snapshot(), @"second()");
+    }
+
+    /// a postfix template rewrites the receiver it is written on, which would drop the `?`
+    #[test]
+    fn basedpython_optional_chain_offers_no_postfix_templates() {
+        let builder = CursorTest::builder()
+            .source("main.by", "def f(b: int?):\n    b?.<CURSOR>")
+            .completion_test_builder()
+            .skip_auto_import()
+            .filter(|c| c.detail.as_deref() == Some("postfix"));
+        assert_snapshot!(
+            builder.build().snapshot(),
+            @"<No completions found after filtering out completions>"
+        );
     }
 
     /// basedpython: an inline protocol's members. The type is structural, so it

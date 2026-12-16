@@ -21489,7 +21489,7 @@ fn is_unimplemented_abstract_method<'db>(
 /// is `None`: `a`'s type without `None`, and what a wrapped optional holds where it is present, as
 /// the runtime reads its `.value`, a present `None` included. `None` where that is `a`'s type as
 /// it is
-pub(in crate::types) fn optional_chain_present_value<'db>(
+pub(crate) fn optional_chain_present_value<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     value_type: Type<'db>,
