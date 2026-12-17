@@ -17,11 +17,16 @@
 //! `DefaultRouter` adds the index of what it registers and, for each route, one with a format
 //! suffix
 //!
-//! a router is read only where all of what makes its routes can be: a router class of the
-//! project's or a library's that changes how the routes are built, rather than only the
-//! `routes` they are built from, a viewset whose methods can't all be read or that changes what
-//! rest framework's `ViewSetMixin` binds, and a router used otherwise than by `register()` before
-//! its `urls` is read each leave the router's routes out.
+//! a router is read only where how it builds its routes can be: a router class of the project's
+//! or a library's that changes how the routes are built, rather than only the `routes` they are
+//! built from, a router used otherwise than by `register()` before its `urls` is read, a prefix
+//! that isn't known, and what makes `register()` or `urls` raise each leave the router's routes
+//! out. a registration whose viewset's methods can't all be read, or that changes what rest
+//! framework's `ViewSetMixin` binds, leaves out its own routes and, as django serves a request by
+//! the first pattern that matches it, each later route whose requests one of its routes may
+//! match: every later route of a router of regular expressions, where a part of a pattern that
+//! can't be read may close the group it is in and match anything, and in a router of `path()`
+//! patterns each whose text up to its first converter may start as one of its routes does.
 //! only what the module that builds the router and the module that reads its `urls` do with it
 //! is read
 
@@ -208,41 +213,121 @@ pub(crate) fn router_routes(
 
     // `register()` refuses a basename it was given before
     let mut basenames = FxHashSet::default();
-    for basename in registrations
-        .iter()
-        .filter_map(|registration| registration.basename.as_ref())
-    {
-        if !basenames.insert(basename) {
+    for registration in &registrations {
+        if let Basename::Given(basename) = &registration.basename
+            && !basenames.insert(basename)
+        {
             return None;
         }
     }
 
+    // each route, with how many of the registrations whose routes can't all be read come before
+    // it
     let mut routes = Vec::new();
+    let mut unread: Vec<&str> = Vec::new();
     for registration in &registrations {
-        routes.extend(registration_routes(
-            db,
-            &class,
-            registration,
-            &trailing_slash,
-            regex,
-        )?);
+        let found = match &registration.viewset {
+            Ok(viewset) => {
+                registration_routes(db, &class, registration, viewset, &trailing_slash, regex)
+            }
+            Err(unlisted) => Err(*unlisted),
+        };
+        match found {
+            Ok(found) => routes.extend(found.into_iter().map(|route| (route, unread.len()))),
+            Err(Unlisted::Registration) => unread.push(&registration.prefix),
+            Err(Unlisted::Router) => return None,
+        }
     }
     if class.root_view {
         let declaration = FileRange::new(defining, construction.range());
-        routes.push(root_route(db, defining, &lineage, &class, declaration)?);
+        let root = root_route(db, defining, &lineage, &class, declaration)?;
+        routes.push((root, unread.len()));
     }
     if class.format_suffixes
         && let Some(kwarg) = format_suffix_kwarg(db)
     {
         routes = routes
             .into_iter()
-            .flat_map(|route| {
+            .flat_map(|(route, before)| {
                 let suffixed = suffixed(&route, &kwarg);
-                [route, suffixed]
+                [(route, before), (suffixed, before)]
             })
             .collect();
     }
-    Some(routes)
+
+    // django serves a request by the first pattern that matches it
+    Some(
+        routes
+            .into_iter()
+            .filter(|(route, before)| {
+                let reach = Reach::of(&route.pattern);
+                unread[..*before]
+                    .iter()
+                    .all(|prefix| !class.may_take(prefix, &trailing_slash, regex, &reach))
+            })
+            .map(|(route, _)| route)
+            .collect(),
+    )
+}
+
+/// why the routes of a registration aren't listed
+#[derive(Clone, Copy)]
+enum Unlisted {
+    /// what is read makes `register()` or the router's `urls` raise, which then serves nothing,
+    /// or can't say where the router's routes are: none of the router's routes is listed
+    Router,
+    /// the registration's own routes can't all be read
+    Registration,
+}
+
+/// the requests a pattern of `path()`'s syntax may match, by the text each starts with
+struct Reach {
+    /// the text before the pattern's first part that isn't matched as it is written
+    literal: String,
+    /// whether that text is the whole pattern, which matches only a request for it
+    exact: bool,
+}
+
+impl Reach {
+    /// what `pattern` may match: `path()` matches the text of a pattern before its first
+    /// `<converter:name>` as it is written, from the start of the request
+    fn of(pattern: &str) -> Self {
+        match pattern.find('<') {
+            Some(at) => Reach {
+                literal: pattern[..at].to_string(),
+                exact: false,
+            },
+            None => Reach {
+                literal: pattern.to_string(),
+                exact: true,
+            },
+        }
+    }
+
+    /// what the route `format_suffix_patterns()` adds after one that matches what `self` does
+    /// may match: `rstrip('$').rstrip('/')` of the route, and a format suffix
+    fn suffixed(&self) -> Reach {
+        Reach {
+            literal: self
+                .literal
+                .trim_end_matches('$')
+                .trim_end_matches('/')
+                .to_string(),
+            exact: false,
+        }
+    }
+
+    /// whether a request may match both `self` and `other`
+    fn overlaps(&self, other: &Reach) -> bool {
+        match (self.exact, other.exact) {
+            (true, true) => self.literal == other.literal,
+            (true, false) => self.literal.starts_with(&other.literal),
+            (false, true) => other.literal.starts_with(&self.literal),
+            (false, false) => {
+                self.literal.starts_with(&other.literal) || other.literal.starts_with(&self.literal)
+            }
+        }
+    }
 }
 
 /// whether `expr` names the router `router`
@@ -405,6 +490,15 @@ impl RouterClass {
         let routes = class_statement(db, importing, binding.0, |file, statement| {
             route_templates(db, file, &statement.body, is_rest_framework(binding.1))
         })??;
+        // `str.format()` fails on a field of a route's `url` the router doesn't give, which for
+        // a `DynamicRoute` is what is left once `{url_path}` is replaced
+        for route in &routes {
+            let url = match route.mapping {
+                Some(_) => route.url.clone(),
+                None => route.url.replace("{url_path}", ""),
+            };
+            format(&url, "", "", "")?;
+        }
 
         Some(Self {
             routes,
@@ -412,6 +506,63 @@ impl RouterClass {
             format_suffixes,
             default_router,
         })
+    }
+
+    /// whether a route a registration at `prefix` whose routes can't all be read may make can
+    /// match a request `reach` matches. in a router of regular expressions, a part of its pattern
+    /// that can't be read, its viewset's `lookup_value_regex` or an action's `url_path`, may
+    /// close the group it is written in and match anything
+    fn may_take(&self, prefix: &str, trailing_slash: &str, regex: bool, reach: &Reach) -> bool {
+        if regex {
+            return true;
+        }
+        self.routes.iter().any(|route| {
+            let taken = route.reach(prefix, trailing_slash);
+            taken.overlaps(reach) || (self.format_suffixes && taken.suffixed().overlaps(reach))
+        })
+    }
+}
+
+impl RouteTemplate {
+    /// what the route may match in a router of `path()` patterns, for a registration at `prefix`
+    /// whose lookup and actions aren't known
+    fn reach(&self, prefix: &str, trailing_slash: &str) -> Reach {
+        let url = self.url.strip_prefix('^').unwrap_or(&self.url);
+        let url = url.strip_suffix('$').unwrap_or(url);
+        let mut known = String::new();
+        let mut whole = true;
+        let mut characters = url.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '{' | '}' if characters.peek() == Some(&character) => {
+                    characters.next();
+                    known.push(character);
+                }
+                '{' => {
+                    let field: String = characters
+                        .by_ref()
+                        .take_while(|character| *character != '}')
+                        .collect();
+                    match field.as_str() {
+                        "prefix" => known.push_str(prefix),
+                        "trailing_slash" => known.push_str(trailing_slash),
+                        _ => {
+                            whole = false;
+                            break;
+                        }
+                    }
+                }
+                character => known.push(character),
+            }
+        }
+        if prefix.is_empty()
+            && let Some(rest) = known.strip_prefix('/')
+        {
+            known = rest.to_string();
+        }
+        let mut reach = Reach::of(&known);
+        reach.exact &= whole;
+        reach
     }
 }
 
@@ -554,13 +705,28 @@ fn string_dict(expr: &Expr) -> Option<Vec<(String, String)>> {
 /// a `register(prefix, viewset, basename=None)` call
 struct Registration<'db> {
     prefix: String,
-    /// the basename it is given, where it is given one
-    basename: Option<String>,
-    viewset: ViewClass,
-    handler: ResolvedDefinition<'db>,
+    basename: Basename,
+    /// the viewset, or why its routes aren't listed where it can't be read in full
+    viewset: Result<Viewset<'db>, Unlisted>,
     call: FileRange,
 }
 
+/// the basename a registration is given
+enum Basename {
+    Given(String),
+    /// the one `register()` names after the viewset's queryset, given none
+    OfQueryset,
+    /// one that isn't a literal string
+    Unknown,
+}
+
+/// a registration's viewset, read in full
+struct Viewset<'db> {
+    class: ViewClass,
+    handler: ResolvedDefinition<'db>,
+}
+
+/// the registration `call` makes, `None` where `register()` refuses it or the prefix isn't known
 fn registration<'db>(
     db: &'db dyn Db,
     file: File,
@@ -581,34 +747,61 @@ fn registration<'db>(
     }
     let prefix = string_literal_value(model, arguments.find_argument_value("prefix", 0)?)?;
     let viewset = arguments.find_argument_value("viewset", 1)?;
-    let handler = single_definition(model, viewset)?;
-    let lineage = viewset
-        .inferred_type(model)
-        .and_then(|class| class_lineage(db, class))?;
-    let viewset_class = ViewClass::read(db, file, &lineage)?;
-    if !viewset_class.inherits(VIEWSET_MIXIN)
-        || viewset_class.decorates_otherwise()
-        || changes_viewset_mixin(db, file, &lineage)?
-    {
-        return None;
-    }
-    // `register()` names the routes after the viewset's queryset where it isn't given a
-    // basename, and refuses a viewset without one
     let basename = match arguments.find_argument_value("basename", 2) {
-        None => None,
-        Some(basename) if matches!(Literal::of(basename), Literal::None) => None,
-        Some(basename) => Some(string_literal_value(model, basename)?),
+        None => Basename::OfQueryset,
+        Some(basename) if matches!(Literal::of(basename), Literal::None) => Basename::OfQueryset,
+        Some(basename) => match string_literal_value(model, basename) {
+            Some(basename) => Basename::Given(basename),
+            None => Basename::Unknown,
+        },
     };
-    if basename.is_none() && matches!(viewset_class.value("queryset"), None | Some(Literal::None)) {
-        return None;
-    }
+    let viewset = match read_viewset(db, file, model, viewset) {
+        Ok(viewset) => {
+            // `register()` refuses a viewset without a queryset to name its routes after
+            if matches!(basename, Basename::OfQueryset)
+                && matches!(viewset.class.value("queryset"), None | Some(Literal::None))
+            {
+                return None;
+            }
+            Ok(viewset)
+        }
+        Err(Unlisted::Router) => return None,
+        Err(Unlisted::Registration) => Err(Unlisted::Registration),
+    };
     Some(Registration {
         prefix,
         basename,
-        viewset: viewset_class,
-        handler,
+        viewset,
         call: FileRange::new(file, call.range()),
     })
+}
+
+/// the viewset `expr` names
+fn read_viewset<'db>(
+    db: &'db dyn Db,
+    file: File,
+    model: &SemanticModel<'db>,
+    expr: &Expr,
+) -> Result<Viewset<'db>, Unlisted> {
+    let unread = Unlisted::Registration;
+    let handler = single_definition(model, expr).ok_or(unread)?;
+    let lineage = expr
+        .inferred_type(model)
+        .and_then(|class| class_lineage(db, class))
+        .ok_or(unread)?;
+    let class = ViewClass::read(db, file, &lineage).ok_or(unread)?;
+    // `get_urls()` calls the viewset's `get_extra_actions()`, which a class that isn't a
+    // `ViewSetMixin` has only where it defines one
+    if !class.inherits(VIEWSET_MIXIN) {
+        return Err(match class.has("get_extra_actions") {
+            Some(false) => Unlisted::Router,
+            _ => unread,
+        });
+    }
+    if class.decorates_otherwise() || changes_viewset_mixin(db, file, &lineage).ok_or(unread)? {
+        return Err(unread);
+    }
+    Ok(Viewset { class, handler })
 }
 
 /// whether a class of the viewset `lineage` changes what `ViewSetMixin` binds, which the router
@@ -658,14 +851,20 @@ fn registration_routes<'db>(
     db: &'db dyn Db,
     class: &RouterClass,
     registration: &Registration<'db>,
+    viewset: &Viewset<'db>,
     trailing_slash: &str,
     regex: bool,
-) -> Option<Vec<RouterRoute<'db>>> {
-    let viewset = &registration.viewset;
-    let lookup = lookup(viewset, regex)?;
+) -> Result<Vec<RouterRoute<'db>>, Unlisted> {
+    let unread = Unlisted::Registration;
+    let handler = &viewset.handler;
+    let viewset = &viewset.class;
+    // a part that can't be read leaves the registration's routes out, once every route is read
+    // for what makes `urls` raise
+    let lookup = lookup(viewset, regex);
+    let mut complete = lookup.is_some();
 
     // `get_routes()` refuses an action named like a method a route maps
-    let actions = viewset.actions()?;
+    let actions = viewset.actions().ok_or(unread)?;
     let known: FxHashSet<&str> = class
         .routes
         .iter()
@@ -676,7 +875,7 @@ fn registration_routes<'db>(
         .iter()
         .any(|(action, ..)| known.contains(action.name.as_str()))
     {
-        return None;
+        return Err(Unlisted::Router);
     }
 
     let mut routes = Vec::new();
@@ -693,7 +892,7 @@ fn registration_routes<'db>(
                 url,
                 mapping.clone(),
                 template.initkwargs.clone(),
-                registration.handler.clone(),
+                handler.clone(),
             )),
             None => {
                 for (action, file, name) in &actions {
@@ -707,7 +906,7 @@ fn registration_routes<'db>(
                         url.replace("{url_path}", &path),
                         action.mapping.clone(),
                         initkwargs,
-                        method(db, *file, *name).unwrap_or_else(|| registration.handler.clone()),
+                        method(db, *file, *name).unwrap_or_else(|| handler.clone()),
                     ));
                 }
             }
@@ -718,15 +917,37 @@ fn registration_routes<'db>(
     for (url, mapping, mut initkwargs, handler) in routes {
         // only what the viewset has is bound
         let mut bound = Vec::new();
+        let mut bound_known = true;
         for (method, action) in mapping {
-            if viewset.has(&action)? {
-                bound.push(method);
+            match viewset.has(&action) {
+                Some(true) => bound.push(method),
+                Some(false) => {}
+                None => bound_known = false,
             }
         }
-        if bound.is_empty() {
+        initkwargs.push(("basename".to_string(), None));
+        initkwargs.push(("detail".to_string(), None));
+        // the view is made where the mapping binds anything
+        let made = !bound.is_empty();
+        if made || !bound_known {
+            match as_view_refuses(viewset, &initkwargs) {
+                Some(true) if made => return Err(Unlisted::Router),
+                Some(false) => {}
+                _ => complete = false,
+            }
+        }
+        if !bound_known {
+            complete = false;
             continue;
         }
-        let mut pattern = format(&url, &registration.prefix, &lookup, trailing_slash)?;
+        if !made {
+            continue;
+        }
+        let Some(lookup) = &lookup else {
+            continue;
+        };
+        let mut pattern =
+            format(&url, &registration.prefix, lookup, trailing_slash).ok_or(Unlisted::Router)?;
         if registration.prefix.is_empty() {
             if regex {
                 if let Some(rest) = pattern.strip_prefix("^/") {
@@ -736,39 +957,58 @@ fn registration_routes<'db>(
                 pattern = rest.to_string();
             }
         }
-        initkwargs.push(("basename".to_string(), None));
-        initkwargs.push(("detail".to_string(), None));
-        let methods = viewset_methods(viewset, &initkwargs, bound)?;
         found.push(RouterRoute {
             pattern,
             regex,
-            methods,
+            methods: viewset_methods(viewset, &initkwargs, bound),
             handler,
             declaration: registration.call,
         });
     }
-    Some(found)
+    if complete { Ok(found) } else { Err(unread) }
 }
 
-/// the methods the view `viewset.as_view(mapping, **initkwargs)` answers, `None` where
-/// `as_view()` refuses what it is given
+/// whether `viewset.as_view(mapping, **initkwargs)` refuses what it is given, `None` where that
+/// can't be read
+fn as_view_refuses(
+    viewset: &ViewClass,
+    initkwargs: &[(String, Option<Vec<String>>)],
+) -> Option<bool> {
+    let given = |name: &str| initkwargs.iter().any(|(given, _)| given == name);
+    if given("name") && given("suffix") {
+        return Some(true);
+    }
+    // a method's name, and a name the viewset has no attribute for
+    let refused = viewset.http_method_names();
+    let mut known = refused.is_some();
+    for (name, _) in initkwargs {
+        if refused
+            .as_ref()
+            .is_some_and(|refused| refused.contains(name))
+        {
+            return Some(true);
+        }
+        if VIEWSET_SET_ATTRIBUTES.contains(&name.as_str()) {
+            continue;
+        }
+        match viewset.has(name) {
+            Some(true) => {}
+            Some(false) => return Some(true),
+            None => known = false,
+        }
+    }
+    known.then_some(false)
+}
+
+/// the methods the view `viewset.as_view(mapping, **initkwargs)` answers, which binds the
+/// methods `bound`
 fn viewset_methods(
     viewset: &ViewClass,
     initkwargs: &[(String, Option<Vec<String>>)],
     mut bound: Vec<String>,
-) -> Option<Vec<String>> {
-    let refused = viewset.http_method_names()?;
-    let given = |name: &str| initkwargs.iter().any(|(given, _)| given == name);
-    if given("name") && given("suffix") {
-        return None;
-    }
+) -> Vec<String> {
     let mut made = Given::default();
     for (name, value) in initkwargs {
-        if refused.iter().any(|method| method == name)
-            || !(VIEWSET_SET_ATTRIBUTES.contains(&name.as_str()) || viewset.has(name)?)
-        {
-            return None;
-        }
         if let Some(value) = value {
             made.http_method_names = Some(value.clone());
         } else {
@@ -780,7 +1020,7 @@ fn viewset_methods(
         bound.push("head".to_string());
     }
     made.actions = bound;
-    Some(viewset.methods(&made, false).unwrap_or_default())
+    viewset.methods(&made, false).unwrap_or_default()
 }
 
 /// the pattern `SimpleRouter.get_lookup_regex()` matches one object of a viewset with

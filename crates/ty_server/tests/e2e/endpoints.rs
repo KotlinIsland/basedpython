@@ -408,3 +408,44 @@ urlpatterns = [path('api/', include(router.urls))]
     );
     Ok(())
 }
+
+#[test]
+fn a_router_lists_the_routes_a_registration_it_cannot_read_leaves_served() -> Result<()> {
+    let routes = django_routes(
+        "\
+from typing import Any
+
+from rest_framework import viewsets
+
+class Items(viewsets.ReadOnlyModelViewSet): ...
+
+class OwnAsView(viewsets.ReadOnlyModelViewSet):
+    @classmethod
+    def as_view(cls, actions: Any = None, **initkwargs: Any) -> Any: ...
+",
+        "\
+from django.urls import include, path
+from rest_framework.routers import SimpleRouter
+
+import views
+
+router = SimpleRouter(trailing_slash=False, use_regex_path=False)
+router.register('items', views.Items, basename='item')
+router.register('own', views.OwnAsView, basename='own')
+router.register('others', views.Items, basename='other')
+router.register('own/more', views.Items, basename='more')
+
+urlpatterns = [path('api/', include(router.urls))]
+",
+    )?;
+    assert_eq!(
+        routes,
+        [
+            route("GET|HEAD|OPTIONS", "/api/items"),
+            route("GET|HEAD|OPTIONS", "/api/items/<str:pk>"),
+            route("GET|HEAD|OPTIONS", "/api/others"),
+            route("GET|HEAD|OPTIONS", "/api/others/<str:pk>"),
+        ]
+    );
+    Ok(())
+}

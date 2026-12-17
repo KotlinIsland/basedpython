@@ -1707,6 +1707,92 @@ urlpatterns += flat.urls
         ");
     }
 
+    /// a registration whose viewset can't be read in full leaves out its own routes, and each
+    /// later one its routes may match a request for first. what makes `register()` or the
+    /// router's `urls` raise leaves the router out
+    #[test]
+    fn a_router_leaves_out_what_a_registration_it_cannot_read_may_serve() {
+        let test = views_test(&[
+            (
+                "views.py",
+                "\
+from typing import Any
+
+from rest_framework import viewsets
+from rest_framework.decorators import action
+
+class Item: ...
+
+class Items(viewsets.GenericViewSet):
+    queryset = Item
+
+    def list(self, request: Any) -> Any: ...
+    def retrieve(self, request: Any, pk: Any = None) -> Any: ...
+
+class Unread(viewsets.ModelViewSet):
+    queryset = Item
+
+    @classmethod
+    def get_extra_actions(cls) -> list[Any]:
+        return []
+
+class Refused(viewsets.ModelViewSet):
+    queryset = Item
+
+    @action(detail=False)
+    def list(self, request: Any) -> Any: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import include, path
+from rest_framework.routers import SimpleRouter
+
+import views
+
+# a part of a regular expression the router can't read may match anything
+regex = SimpleRouter()
+regex.register('before', views.Items, basename='before')
+regex.register('unread', views.Unread, basename='unread')
+regex.register('after', views.Items, basename='after')
+
+paths = SimpleRouter(use_regex_path=False)
+paths.register('before', views.Items, basename='before')
+paths.register('unread', views.Unread, basename='unread')
+paths.register('after', views.Items, basename='after')
+paths.register('unread/sub', views.Items, basename='sub')
+
+# `urls` refuses an action named like a method a route maps
+raises = SimpleRouter()
+raises.register('items', views.Items, basename='items')
+raises.register('unread', views.Unread, basename='unread')
+raises.register('refused', views.Refused, basename='refused')
+
+# `register()` refuses a basename it was given before
+twice = SimpleRouter()
+twice.register('items', views.Items, basename='items')
+twice.register('unread', views.Unread, basename='items')
+
+urlpatterns = [
+    path('regex/', include(regex.urls)),
+    path('paths/', include(paths.urls)),
+    path('raises/', include(raises.urls)),
+    path('twice/', include(twice.urls)),
+]
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django GET|HEAD|OPTIONS /paths/after/ -> views.Items declared at /urls.py:15 for urls
+        django GET|HEAD|OPTIONS /paths/after/<str:pk>/ -> views.Items declared at /urls.py:15 for urls
+        django GET|HEAD|OPTIONS /paths/before/ -> views.Items declared at /urls.py:13 for urls
+        django GET|HEAD|OPTIONS /paths/before/<str:pk>/ -> views.Items declared at /urls.py:13 for urls
+        django GET|HEAD|OPTIONS /regex/before/ -> views.Items declared at /urls.py:8 for urls
+        django GET|HEAD|OPTIONS /regex/before/(?P<pk>[^/.]+)/ -> views.Items declared at /urls.py:8 for urls
+        ");
+    }
+
     #[test]
     fn a_call_named_like_path_is_not_a_route() {
         let test = django_test(&[(
