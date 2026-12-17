@@ -5312,6 +5312,21 @@ def q():
         assert_snapshot!(test.goto_definition(), @"No goto target found");
     }
 
+    /// a setting the settings module may bind through `globals()` isn't django's default
+    #[test]
+    fn goto_definition_django_setting_bound_through_globals() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "globals()[\"USE_TZ\"] = False\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.USE<CURSOR>_TZ\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
     /// a name django doesn't copy off the settings module isn't a setting
     #[test]
     fn goto_definition_django_settings_lower_case_name() {

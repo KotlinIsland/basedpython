@@ -549,8 +549,56 @@ impl Interpreter<'_> {
         if !matches!(runner.body(&mut state, parsed.suite()), Ended::Normally) {
             state.forget();
         }
+        let writes = DynamicWrites::of(parsed.suite());
+        if writes.by_any_name {
+            state.forget();
+        }
+        for name in writes.declared_global {
+            state.globals.insert(name, Binding::MaybeUnbound);
+        }
         self.modules.insert(file, Some(state.clone()));
         state
+    }
+}
+
+/// the globals a module's code may bind other than by the statements of its top level, which the
+/// interpreter runs
+#[derive(Default)]
+struct DynamicWrites {
+    /// what a function binds after a `global` statement naming it, whenever it is called
+    declared_global: Vec<Name>,
+    /// whether the module reads `globals()`, `vars()` or `locals()`, or runs `exec` or `eval`,
+    /// which may bind a global of any name
+    by_any_name: bool,
+}
+
+impl DynamicWrites {
+    fn of(suite: &[Stmt]) -> Self {
+        let mut writes = Self::default();
+        ruff_python_ast::visitor::Visitor::visit_body(&mut writes, suite);
+        writes
+    }
+}
+
+impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for DynamicWrites {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if let Stmt::Global(global) = stmt {
+            self.declared_global
+                .extend(global.names.iter().map(|name| name.id.clone()));
+        }
+        ruff_python_ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Name(name) = expr
+            && matches!(
+                name.id.as_str(),
+                "globals" | "vars" | "locals" | "exec" | "eval"
+            )
+        {
+            self.by_any_name = true;
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
     }
 }
 

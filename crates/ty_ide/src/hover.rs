@@ -1521,6 +1521,30 @@ class TagAdmin(admin.ModelAdmin):
     }
 
     /// a module the settings module doesn't star-import sets no setting
+    /// code that binds a global other than by a statement of the module's top level, a function
+    /// declaring it `global` or a write through `globals()`, leaves whether the project sets the
+    /// setting untold
+    #[test]
+    fn hover_django_setting_bound_other_than_at_the_top_level() {
+        for settings in [
+            "def configure():\n    global USE_TZ\n    USE_TZ = False\n\nconfigure()\n",
+            "globals()[\"USE_TZ\"] = False\n",
+        ] {
+            let test = crate::tests::django_settings_test(&[
+                ("project/settings.py", settings),
+                (
+                    "project/views.py",
+                    "from django.conf import settings\n\nassert settings.USE<CURSOR>_TZ\n",
+                ),
+            ])
+            .build();
+
+            let hover = test.hover();
+            assert!(hover.contains("django's default: `True`"), "{hover}");
+            assert!(!hover.contains("the project's settings"), "{hover}");
+        }
+    }
+
     /// a global of a module of split settings that the settings module binds again after its
     /// star import is no setting, nor is one of a module that star-imports the settings module
     #[test]
