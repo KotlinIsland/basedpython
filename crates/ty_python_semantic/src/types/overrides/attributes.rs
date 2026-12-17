@@ -31,6 +31,7 @@ use crate::{
             INCOMPATIBLE_PROPERTY_OVERRIDE,
         },
         function::AbstractMethodKind,
+        member::fluid_decided_class_attribute,
     },
 };
 
@@ -247,6 +248,20 @@ fn unbound_member_contract<'db>(
     } else if is_class_var && !qualifiers.contains(TypeQualifiers::FINAL) {
         // A bare mutable `ClassVar` promises the public type inferred from its initializer.
         own_place.public_type(db, env)
+    } else if !class_member.place.is_undefined()
+        && let scope = literal.body_scope(db)
+        && let Some(symbol) = place_table(db, scope).symbol_id(name)
+        && let Some((_, decided)) = fluid_decided_class_attribute(db, scope, symbol)
+    {
+        // basedpython: the type the class's methods decided for an unannotated `items = []`
+        // declares it, so an override is checked against it, and it against what it overrides, as
+        // an annotation is. only a class-body binding is one: `class_member` is cleared for a
+        // receiver annotation's contract, and for one an inherited contract takes from it
+        decided.apply_projected_optional_owner_specialization_to_member(
+            db,
+            env,
+            owner.specialization(db),
+        )
     } else {
         return Some(MemberContract::Inferred(own_place.ty));
     };

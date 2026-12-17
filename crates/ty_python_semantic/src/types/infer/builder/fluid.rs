@@ -248,6 +248,17 @@ enum FluidEventKind {
 }
 
 impl<'db> FluidTimeline<'db> {
+    /// whether an event before the first lock that folds a constraint is anchored at a use
+    /// `is_from` accepts: a put, a typed read or an adopted declaration, rather than an escape
+    pub(crate) fn has_constraint_from(
+        &self,
+        mut is_from: impl FnMut(ExpressionNodeKey) -> bool,
+    ) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.constraint.is_some() && is_from(event.anchor))
+    }
+
     fn solution(&self, index: usize, promote: bool) -> Option<Type<'db>> {
         let event = &self.events[index];
         if promote {

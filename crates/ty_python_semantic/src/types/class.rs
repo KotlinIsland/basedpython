@@ -35,7 +35,7 @@ use crate::place::{
     ConsideredDefinitions, DefinedPlace, Provenance, RequiresExplicitReExport, TypeOrigin,
     place_by_id, place_from_declarations,
 };
-use crate::reachability::{DeclarationsIteratorExtension, ReachabilityConstraintsExtension};
+use crate::reachability::DeclarationsIteratorExtension;
 use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::projection::ProjectionError;
 use crate::types::constraints::{
@@ -46,7 +46,10 @@ use crate::types::function::DataclassTransformerParams;
 use crate::types::generics::{GenericContext, Specialization, walk_specialization};
 use crate::types::infer::infer_definition_types;
 use crate::types::known_instance::DeprecatedInstance;
-use crate::types::member::{ClassBodyDeclaration, Member, inherited_class_body_declaration};
+use crate::types::member::{
+    ClassBodyDeclaration, Member, fluid_decided_class_attribute, inherited_class_body_declaration,
+    reachable_end_of_scope_bindings,
+};
 use crate::types::mro::{Mro, StaticMroError};
 use crate::types::relation::{
     DisjointnessChecker, RelationVisitors, TypeRelation, TypeRelationChecker,
@@ -3106,18 +3109,25 @@ impl<'db, I: Iterator<Item = ClassBase<'db>>> MroLookup<'db, I> {
             let qualifier_only = declared.is_qualifier_only();
             let declared = declared.ignore_conflicting_declarations();
             let mut declaration = if declared.is_undefined() {
-                let mut bindings = use_def.end_of_scope_symbol_bindings(symbol);
-                let predicates = bindings.predicates();
-                let constraints = bindings.reachability_constraints();
-                if !bindings.any(|binding| {
-                    binding.binding.definition().is_some()
-                        && !constraints
-                            .evaluate(db, predicates, binding.reachability_constraint)
-                            .is_always_false()
-                }) {
+                if reachable_end_of_scope_bindings(db, scope, symbol)
+                    .next()
+                    .is_none()
+                {
                     continue;
                 }
-                *inherited_class_body_declaration(db, scope, symbol)?
+                if let Some(inherited) = inherited_class_body_declaration(db, scope, symbol) {
+                    *inherited
+                } else {
+                    // basedpython: a collection the base's methods decided the type of, through
+                    // `self` and `cls`, is what they rely on in a subclass too, which rebinds
+                    // the same attribute they use: `items = []` in a base whose methods append
+                    // `int`s declares `items: list[int]` to its subclasses
+                    let (definition, decided) = fluid_decided_class_attribute(db, scope, symbol)?;
+                    ClassBodyDeclaration {
+                        member: Place::declared(decided).with_definition(definition).into(),
+                        class: base,
+                    }
+                }
             } else if declared.qualifiers.contains(TypeQualifiers::FINAL)
                 || !declarations.contains_only_annotated_assignments(db)
             {

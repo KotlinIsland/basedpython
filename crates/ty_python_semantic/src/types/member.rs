@@ -3,12 +3,16 @@ use crate::place::{
     ConsideredDefinitions, DefinedPlace, Place, PlaceAndQualifiers, RequiresExplicitReExport,
     TypeOrigin, place_by_id, place_from_bindings, place_from_declarations,
 };
+use crate::reachability::ReachabilityConstraintsExtension;
 use crate::types::dedicated::django;
 use crate::types::{
-    ProgramEnvironment, StaticClassLiteral, Type, class::MroLookup, infer::nearest_enclosing_class,
+    ProgramEnvironment, StaticClassLiteral, Type,
+    class::MroLookup,
+    infer::{fluid_type_decided_in_nested_scopes, nearest_enclosing_class},
 };
 use ty_python_core::{
-    place_table, scope::ScopeId, semantic_index, symbol::ScopedSymbolId, use_def_map,
+    definition::Definition, place_table, scope::ScopeId, semantic_index, symbol::ScopedSymbolId,
+    use_def_map,
 };
 
 /// The return type of certain member-lookup operations. Contains information
@@ -192,6 +196,45 @@ pub(super) fn inherited_class_body_declaration<'db>(
             !django::binding_replaces_stub_declared_field(db, class, inherited.class, name)
         })
         .map(Box::new)
+}
+
+/// Returns the definitions of the bindings of `symbol` in `scope` that reach the end of the scope
+/// and are not statically unreachable.
+pub(super) fn reachable_end_of_scope_bindings<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    symbol: ScopedSymbolId,
+) -> impl Iterator<Item = Definition<'db>> + 'db {
+    let bindings = use_def_map(db, scope).end_of_scope_symbol_bindings(symbol);
+    let predicates = bindings.predicates();
+    let constraints = bindings.reachability_constraints();
+    bindings.filter_map(move |binding| {
+        binding.binding.definition().filter(|_| {
+            !constraints
+                .evaluate(db, predicates, binding.reachability_constraint)
+                .is_always_false()
+        })
+    })
+}
+
+/// basedpython: returns the type a class's methods decided, through `self` and `cls`, for an
+/// attribute the class body binds once without an annotation, with that binding:
+/// `self.items.append(1)` decides `list[int]` for `items = []`. the type declares the attribute
+/// as an annotation would, since a subclass rebinds the attribute those methods use
+///
+/// `None` where the symbol has more than one reachable binding or a type no method's use decided
+pub(super) fn fluid_decided_class_attribute<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    symbol: ScopedSymbolId,
+) -> Option<(Definition<'db>, Type<'db>)> {
+    let mut reachable = reachable_end_of_scope_bindings(db, scope, symbol);
+    let definition = reachable.next()?;
+    if reachable.next().is_some() {
+        return None;
+    }
+    let decided = (*fluid_type_decided_in_nested_scopes(db, definition))?;
+    Some((definition, decided))
 }
 
 pub(super) fn class_body_declaration_from_bases<'db>(

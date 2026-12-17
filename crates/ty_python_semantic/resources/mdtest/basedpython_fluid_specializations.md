@@ -965,6 +965,105 @@ a use outside the class is checked against what the class makes of it
 Registry.items.append("x")  # error: [invalid-argument-type]
 ```
 
+a subclass rebinds the attribute the base's methods use through `self`, so its binding is declared
+the type those methods made, as an annotation in the base would declare it
+
+```py
+class Base:
+    items = []
+
+    def add(self, item: int) -> None:
+        self.items.append(item)
+
+class Empty(Base):
+    items = []
+
+    def put(self, item: str) -> None:
+        self.items.append(item)  # error: [invalid-argument-type]
+
+reveal_type(Empty.items)  # revealed: list[int]
+
+class Filled(Base):
+    items = ["a"]  # error: [invalid-assignment]
+```
+
+an annotated override is checked against that type as against an annotation in the base
+
+```py
+class Annotated(Base):
+    items: list[str] = []  # error: [incompatible-attribute-override]
+
+class Same(Base):
+    items: list[int] = []  # ok
+```
+
+so is a decided attribute overriding a method, and two bases that decided different types conflict
+
+```py
+class Sized:
+    def items(self) -> int:
+        return 0
+
+class Listed(Sized):
+    items = []  # error: [incompatible-attribute-override]
+
+    def add(self, item: int) -> None:
+        self.items.append(item)
+
+class Named:
+    items = []
+
+    def name(self, item: str) -> None:
+        self.items.append(item)
+
+class Both(Base, Named):  # error: [incompatible-attribute-override]
+    pass
+```
+
+a base attribute whose type no method decides declares nothing, and a subclass's binding is fluid on
+its own. `len` decides nothing of an element
+
+```py
+class Counted:
+    items = []
+
+    def count(self) -> int:
+        return len(self.items)
+
+class Own(Counted):
+    items = []
+
+    def put(self, item: str) -> None:
+        self.items.append(item)
+
+reveal_type(Own.items)  # revealed: list[str]
+
+class Free(Counted):
+    items: list[bytes] = []  # ok
+```
+
+nor does an attribute that isn't generic, whose type no use can change, so an override of it is
+exempt as any other inferred attribute's is
+
+```py
+class Handler:
+    def handle(self) -> None: ...
+
+class OtherHandler:
+    def handle(self) -> None: ...
+
+class Service:
+    handler = Handler()
+
+    def run(self) -> None:
+        self.handler.handle()
+
+class Custom(Service):
+    handler = OtherHandler()
+
+reveal_type(Custom.handler)  # revealed: OtherHandler
+```
+
 a read declared to give a type variable bounds nothing: a method's own means nothing where the class
 binds the collection, and the class's own, or `Self`, would type one collection every specialization
 of the class shares by each of them

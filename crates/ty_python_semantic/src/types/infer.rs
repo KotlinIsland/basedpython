@@ -61,7 +61,7 @@ use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::unpacker::{UnpackResult, Unpacker};
 use crate::types::{
     ClassLiteral, DeclaredType, KnownClass, RecursiveType, StaticClassLiteral, Type,
-    TypeQualifiers, any_over_type,
+    TypeQualifiers, any_over_type, binding_type,
 };
 use crate::{Db, FxIndexSet};
 
@@ -315,6 +315,41 @@ pub(crate) fn infer_creation_definition_types<'db>(
         &module,
     )
     .finish_definition(definition)
+}
+
+/// basedpython: the type of the fluid candidate `definition` binds, if a use in a nested scope of
+/// the scope it binds in decided it: put something in, bounded a read of it or adopted a declared
+/// type for it, as a method's `self.items.append(1)` does for a class body's `items = []`. a
+/// type still diverging in a cycle is not yet decided
+#[salsa::tracked(cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+pub(crate) fn fluid_type_decided_in_nested_scopes<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<Type<'db>> {
+    let index = semantic_index(db, definition.program_file(db));
+    let env = ProgramEnvironment::from_scope(definition.scope(db));
+    let module = parsed_module(db, index.python_file).load(db);
+    let value = definition
+        .kind(db)
+        .as_unannotated_assignment()?
+        .value(&module);
+    // a collection literal's timeline is on the standalone inference of the value, a constructor
+    // call's on the definition's
+    let timeline = match index.try_expression(value) {
+        Some(expression) => {
+            infer_expression_types_in(db, &env, expression, TypeContext::default()).fluid_timeline()
+        }
+        None => infer_definition_types(db, definition).fluid_timeline(),
+    }?;
+    let uses = index.fluid_uses(definition);
+    if !timeline.has_constraint_from(|anchor| {
+        uses.iter()
+            .any(|use_| use_.use_expression == anchor && use_.is_deferred())
+    }) {
+        return None;
+    }
+    let ty = binding_type(db, definition);
+    (!any_over_type(db, &env, ty, false, |ty| ty.is_divergent())).then_some(ty)
 }
 
 /// Infer all types for a [`Definition`] (including sub-expressions).

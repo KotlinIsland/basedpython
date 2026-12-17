@@ -209,6 +209,17 @@ class Pipeline:
 Pipeline.middleware.append(1)  # error: the class decided `list[str]`
 ```
 
+a subclass that rebinds the attribute rebinds the one the base's methods use, so its binding is
+declared the type they made, as an annotation in the base would declare it:
+
+```python
+class Strict(Pipeline):
+    middleware = [1]  # error: `list[int]` is not a `list[str]`
+
+class Annotated(Pipeline):
+    middleware: list[int] = []  # error: incompatible override of `list[str]`
+```
+
 ### the public type
 
 the binding's public type — what nested scopes and post-lock uses see — is the solution at
@@ -227,7 +238,7 @@ known limitations:
 - uses in other modules are not tracked
 - an instance attribute used through anything but a method's first parameter (`other.done`, or
     `self.done` inside a lambda) is not tracked, nor is a class attribute used through the class's
-    name (`Pipeline.middleware`) or in a subclass
+    name (`Pipeline.middleware`) or in a subclass's methods
 - a use through a `global` declaration is not tracked
 - a comprehension is treated like a nested function, though it runs where it is written
 - a use whose binding is not unique (e.g. conditionally reassigned names) is not fluid
