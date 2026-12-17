@@ -29,12 +29,12 @@ use crate::django_registry::{GLOBAL_SETTINGS, resolve_real};
 use crate::place::{ModuleGlobals, imported_symbol};
 use crate::types::ProgramEnvironment;
 use crate::types::definition_resolution::{ImportAliasResolution, resolve_definition};
-use crate::types::ide_support::ResolvedDefinition;
+use crate::types::ide_support::{ResolvedDefinition, definitions_for_name};
 use crate::types::{ClassType, Type};
 use crate::{Db, HasType, SemanticModel};
 use ty_module_resolver::ImportingFile;
 use ty_python_core::definition::{DefinitionKind, DefinitionState};
-use ty_python_core::{ProgramFile, global_scope, place_table, use_def_map};
+use ty_python_core::{ProgramFile, global_scope, place_table, semantic_index, use_def_map};
 
 /// the environment variable a project names its settings module with
 const SETTINGS_MODULE_VARIABLE: &str = "DJANGO_SETTINGS_MODULE";
@@ -297,8 +297,9 @@ pub fn setting_summary(
     })
 }
 
-/// the setting `expression` names: an attribute of `django.conf.settings`, or a global the
-/// project's settings module binds
+/// the setting `expression` names: an attribute of `django.conf.settings`, a global the
+/// project's settings module binds, or a global of a module the settings module takes it from by
+/// an import
 pub fn setting_at(model: &SemanticModel<'_>, expression: ast::ExprRef<'_>) -> Option<Name> {
     let db = model.db();
     let name = match expression {
@@ -307,9 +308,37 @@ pub fn setting_at(model: &SemanticModel<'_>, expression: ast::ExprRef<'_>) -> Op
             is_settings_instance(db, &model.program_environment(), holder)
                 .then(|| attribute.attr.id.clone())?
         }
-        ast::ExprRef::Name(name) => (db.django_settings_file() == Some(model.file())
-            && model.resolves_to_module_scope(name) == Some(true))
-        .then(|| name.id.clone())?,
+        ast::ExprRef::Name(name) => {
+            let settings = db.django_settings_file()?;
+            if model.resolves_to_module_scope(name) != Some(true) {
+                return None;
+            }
+            // a global of a module the settings module takes the name from by an import
+            if model.file() != settings {
+                // a store is the binding it makes, where a load reads whatever reaches it,
+                // which in a module that star-imports the settings module is the settings
+                // module's own
+                let bound = if name.ctx.is_store() {
+                    semantic_index(db, model.program_file())
+                        .try_definition(db, name)
+                        .map(ResolvedDefinition::Definition)
+                        .into_iter()
+                        .collect()
+                } else {
+                    definitions_for_name(
+                        model,
+                        name.id.as_str(),
+                        expression.into(),
+                        ImportAliasResolution::ResolveAliases,
+                    )
+                };
+                let read = setting_definitions(model, &name.id);
+                if !bound.iter().any(|definition| read.contains(definition)) {
+                    return None;
+                }
+            }
+            name.id.clone()
+        }
         _ => return None,
     };
     is_setting_name(&name).then_some(name)

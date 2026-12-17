@@ -1476,6 +1476,101 @@ class TagAdmin(admin.ModelAdmin):
         "#);
     }
 
+    /// a setting a module of split settings writes, which the settings module gets by a star
+    /// import, shows django's default as the settings module's own assignment does
+    #[test]
+    fn hover_django_setting_in_split_settings() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEB<CURSOR>UG = False\n"),
+            ("project/settings.py", "from .base import *\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.hover(), @"
+        variable project.base.DEBUG
+        ---------------------------------------------
+        Literal[False]
+        ---------------------------------------------
+        django's default: `False` · the project's settings set it
+
+        ---------------------------------------------
+        variable `project.base.DEBUG`
+        ---
+        ```python
+        Literal[False]
+        ```
+        ---
+        django's default: `False` · the project's settings set it
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/project/base.py:1:1
+          |
+        1 | DEBUG = False
+          | ^^^-^
+          | |  |
+          | |  Cursor offset
+          | source
+        ");
+    }
+
+    /// a module the settings module doesn't star-import sets no setting
+    /// a global of a module of split settings that the settings module binds again after its
+    /// star import is no setting, nor is one of a module that star-imports the settings module
+    #[test]
+    fn hover_django_setting_name_the_settings_module_does_not_take() {
+        for (path, source, settings) in [
+            (
+                "project/base.py",
+                "DEB<CURSOR>UG = False\n",
+                "from .base import *\n\nDEBUG = True\n",
+            ),
+            (
+                "project/test_settings.py",
+                "from .settings import *\n\nDEB<CURSOR>UG = False\n",
+                "DEBUG = True\n",
+            ),
+        ] {
+            let test = crate::tests::django_settings_test(&[
+                ("project/settings.py", settings),
+                (path, source),
+            ])
+            .build();
+
+            assert!(!test.hover().contains("django"), "{path}: {}", test.hover());
+        }
+    }
+
+    #[test]
+    fn hover_django_setting_name_outside_the_settings() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEBUG = False\n"),
+            ("project/other.py", "DEB<CURSOR>UG = False\n"),
+            ("project/settings.py", "from .base import *\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.hover(), @"
+        variable project.other.DEBUG
+        ---------------------------------------------
+        Literal[False]
+        ---------------------------------------------
+        variable `project.other.DEBUG`
+        ---
+        ```python
+        Literal[False]
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/project/other.py:1:1
+          |
+        1 | DEBUG = False
+          | ^^^-^
+          | |  |
+          | |  Cursor offset
+          | source
+        ");
+    }
+
     /// `settings.NAME` shows django's default, and that the project leaves it alone
     #[test]
     fn hover_django_setting_read_off_the_settings() {
