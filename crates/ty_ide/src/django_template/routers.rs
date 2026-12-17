@@ -953,6 +953,9 @@ fn registration_routes<'db>(
                 if let Some(rest) = pattern.strip_prefix("^/") {
                     pattern = format!("^{rest}");
                 }
+            } else if pattern.is_empty() {
+                // `get_urls()` reads the first character of the pattern, which raises
+                return Err(Unlisted::Router);
             } else if let Some(rest) = pattern.strip_prefix('/') {
                 pattern = rest.to_string();
             }

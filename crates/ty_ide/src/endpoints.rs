@@ -1793,6 +1793,54 @@ urlpatterns = [
         ");
     }
 
+    /// `get_urls()` reads the first character of a `path()` pattern a registration without a
+    /// prefix makes, which raises where the pattern is empty
+    #[test]
+    fn a_router_whose_urls_raise_serves_nothing() {
+        let test = views_test(&[
+            (
+                "views.py",
+                "\
+from typing import Any
+
+from rest_framework import viewsets
+
+class Item: ...
+
+class Items(viewsets.GenericViewSet):
+    queryset = Item
+
+    def list(self, request: Any) -> Any: ...
+    def retrieve(self, request: Any, pk: Any = None) -> Any: ...
+",
+            ),
+            (
+                "urls.py",
+                "\
+from django.urls import include, path
+from rest_framework.routers import SimpleRouter
+
+import views
+
+empty = SimpleRouter(trailing_slash=False, use_regex_path=False)
+empty.register('', views.Items, basename='empty')
+
+slashed = SimpleRouter(use_regex_path=False)
+slashed.register('', views.Items, basename='slashed')
+
+urlpatterns = [
+    path('empty/', include(empty.urls)),
+    path('slashed/', include(slashed.urls)),
+]
+<CURSOR>",
+            ),
+        ]);
+        assert_snapshot!(test.endpoints(), @"
+        django GET|HEAD|OPTIONS /slashed/ -> views.Items declared at /urls.py:10 for urls
+        django GET|HEAD|OPTIONS /slashed/<str:pk>/ -> views.Items declared at /urls.py:10 for urls
+        ");
+    }
+
     #[test]
     fn a_call_named_like_path_is_not_a_route() {
         let test = django_test(&[(
