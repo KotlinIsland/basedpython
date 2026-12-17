@@ -10,7 +10,7 @@
 //! backends such as hatchling, flit, pdm and maturin do not write it, so a
 //! reader that trusts it misses a large fraction of a real environment.
 
-use ruff_db::files::{directory_listing, system_path_to_file};
+use ruff_db::files::{File, directory_listing, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::SystemPath;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -651,6 +651,42 @@ pub fn installed_distribution_version<'db>(
     module: Module<'db>,
     distribution: &DistributionName,
 ) -> Option<Box<str>> {
+    let metadata = installed_metadata(db, module, distribution)?;
+    metadata_field(&source_text(db, metadata), "Version").map(Box::from)
+}
+
+/// the name the distribution that installed `module` gives itself in its
+/// `METADATA`, which is how `importlib.metadata`, and so pip and pytest, spell
+/// it: `pytest-django` for `pytest_django.plugin`, which
+/// `pytest_django-4.9.0.dist-info` installed
+///
+/// `None` unless exactly one distribution installs the top-level name `module`
+/// was resolved from (see [`DistributionIndex::owners_of`]), its `METADATA` is
+/// found as [`installed_distribution_version`] finds it, and it has a `Name` field
+pub fn installing_distribution_name<'db>(
+    db: &'db dyn Db,
+    resolver_environment: ResolverEnvironment<'db>,
+    module: Module<'db>,
+) -> Option<Box<str>> {
+    let [owner] = distribution_index(db, resolver_environment).owners_of(db, module) else {
+        return None;
+    };
+    let metadata = installed_metadata(db, module, owner)?;
+    metadata_field(&source_text(db, metadata), "Name").map(Box::from)
+}
+
+/// the `METADATA` of `distribution`, where it is installed into the
+/// `site-packages` directory `module` was resolved from
+///
+/// `None` unless the module came from a `site-packages` search path and that
+/// directory holds exactly one `.dist-info` directory of the distribution: a
+/// second one is left behind by an install that did not finish, and which of the
+/// two describes the installed files is not recorded
+fn installed_metadata<'db>(
+    db: &'db dyn Db,
+    module: Module<'db>,
+    distribution: &DistributionName,
+) -> Option<File> {
     let search_path = module.search_path(db)?;
     if !search_path.is_site_packages() {
         return None;
@@ -665,18 +701,20 @@ pub fn installed_distribution_version<'db>(
     if dist_infos.next().is_some() {
         return None;
     }
-    let metadata = system_path_to_file(db, site_packages.join(name).join("METADATA")).ok()?;
-    metadata_version(&source_text(db, metadata)).map(Box::from)
+    system_path_to_file(db, site_packages.join(name).join("METADATA")).ok()
 }
 
-/// the `Version` field of a `METADATA` file, whose fields end at the first empty
-/// line, as [`required_distributions`] reads them
-fn metadata_version(metadata: &str) -> Option<&str> {
+/// the `field` of a `METADATA` file, whose fields end at the first empty line, as
+/// [`required_distributions`] reads them
+fn metadata_field<'a>(metadata: &'a str, field: &str) -> Option<&'a str> {
     metadata
         .lines()
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .take_while(|line| !line.is_empty())
-        .find_map(|line| Some(line.strip_prefix("Version:")?.trim()))
+        .find_map(|line| {
+            let value = line.strip_prefix(field)?.strip_prefix(':')?;
+            Some(value.trim())
+        })
 }
 
 /// The distribution a `<name>-<version>.dist-info` directory belongs to.
@@ -1127,7 +1165,7 @@ Requires-Dist: not-a-field-down-here
         }
 
         #[test]
-        fn the_version_is_read_from_the_fields_alone() {
+        fn a_field_is_read_from_the_fields_alone() {
             let metadata = "\
 Metadata-Version: 2.4
 Name: pytest-asyncio
@@ -1136,8 +1174,9 @@ Version: 1.5.0
 Version: 0.0.1
 ";
 
-            assert_eq!(metadata_version(metadata), Some("1.5.0"));
-            assert_eq!(metadata_version("Name: x\n\nVersion: 1.0\n"), None);
+            assert_eq!(metadata_field(metadata, "Version"), Some("1.5.0"));
+            assert_eq!(metadata_field(metadata, "Name"), Some("pytest-asyncio"));
+            assert_eq!(metadata_field("Name: x\n\nVersion: 1.0\n", "Version"), None);
         }
 
         #[test]
