@@ -175,6 +175,85 @@ a.append("a")
 reveal_type(a)  # revealed: list[int | str]
 ```
 
+## a typed read bounds what nothing is put into
+
+a subscript read declared to give a type, as an annotated assignment's value or a `return`'s, bounds
+the element it gives from above. an empty collection nothing is put into is inferred to hold what
+its reads expect
+
+```py
+def first_name() -> str:
+    names = []
+    name: str = names[0]
+    reveal_type(names)  # revealed: list[str]
+    return name
+```
+
+what is put in decides the element, and a read that expects something else is reported against it
+
+```py
+def counts() -> None:
+    values = []
+    values.append(1)
+    label: str = values[0]  # error: [invalid-assignment]
+    reveal_type(values)  # revealed: list[int]
+```
+
+a read expected to give `object`, as an argument to `print` is, holds of every element and bounds
+nothing
+
+```py
+def show() -> None:
+    values = []
+    values.append(1)
+    print(values[0])
+    reveal_type(values)  # revealed: list[int]
+```
+
+a union bounds the element by the whole union
+
+```py
+def either() -> None:
+    values = []
+    value: int | str = values[0]
+    reveal_type(values)  # revealed: list[int | str]
+```
+
+a read that expects another type of an element than an earlier read is reported, as no element is
+both
+
+```py
+def conflicting() -> None:
+    values = []
+    text: str = values[0]
+    number: int = values[0]  # error: [invalid-assignment]
+    reveal_type(values)  # revealed: list[str]
+```
+
+a read that gives something other than an element can give a view of the collection that a later put
+changes under it, so it bounds nothing
+
+```py
+def view() -> list[str]:
+    values = []
+    rest: list[str] = values[1:]
+    reveal_type(values)  # revealed: list[Never]
+    return rest
+```
+
+nor does a call argument, whose expected type is the one the call's inference tried, which for an
+overloaded or generic callee is not one the argument must have
+
+```py
+def same[T](x: T, y: T) -> T:
+    return x
+
+def argument() -> None:
+    values = []
+    same(1, values[0])
+    reveal_type(values)  # revealed: list[Never]
+```
+
 ## aliasing locks
 
 binding the value to another name creates an observer the checker no longer tracks: the
@@ -851,6 +930,69 @@ class Restartable:
 
     def wait(self) -> None:
         reveal_type(self.done)  # revealed: Cell[Unknown]
+```
+
+## class attributes
+
+a collection a class body binds once is fluid across the class's methods, which read and change it
+through `self` and `cls`: what they put in widens it, and what they read it as bounds it
+
+```py
+class Pipeline:
+    middleware = []
+
+    def first(self) -> str:
+        return self.middleware[0]
+
+reveal_type(Pipeline.middleware)  # revealed: list[str]
+
+class Registry:
+    items = []
+
+    @classmethod
+    def register(cls, item: int) -> None:
+        cls.items.append(item)
+
+    def latest(self) -> int:
+        return self.items[-1]
+
+reveal_type(Registry.items)  # revealed: list[int]
+```
+
+a use outside the class is checked against what the class makes of it
+
+```py
+Registry.items.append("x")  # error: [invalid-argument-type]
+```
+
+a read declared to give a type variable bounds nothing: a method's own means nothing where the class
+binds the collection, and the class's own, or `Self`, would type one collection every specialization
+of the class shares by each of them
+
+```py
+class Shared[T]:
+    items = []
+
+    def first(self) -> T:
+        return self.items[0]
+
+reveal_type(Shared.items)  # revealed: list[Unknown]
+```
+
+a method that assigns the attribute through `self` shadows the class body's binding on the instance,
+so the class body's collection is left gradual
+
+```py
+class Shadowed:
+    items = []
+
+    def reset(self) -> None:
+        self.items = []
+
+    def add(self, item: int) -> None:
+        self.items.append(item)
+
+reveal_type(Shadowed.items)  # revealed: list[Unknown]
 ```
 
 ## a gradual declared type locks

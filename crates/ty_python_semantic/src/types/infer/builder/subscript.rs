@@ -54,7 +54,7 @@ use crate::types::{
     ClassType, CycleDetector, DisplaySettings, DynamicType, InternedType, KnownClass,
     KnownInstanceType, LintDiagnosticGuard, MemberLookupPolicy, Parameter, Parameters,
     SpecialFormType, StaticClassLiteral, Type, TypeAliasType, TypeContext, TypeMapping,
-    TypeVarBoundOrConstraints, UnionType, UnionTypeInstance,
+    TypeVarBoundOrConstraints, UnionType, UnionTypeInstance, any_over_type,
 };
 use crate::{Db, FxOrderSet, ProgramEnvironment};
 use ty_python_core::definition::Definition;
@@ -550,6 +550,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Err(specialized) => return Ok(specialized),
         };
         let ty = loaded.unwrap_or_else(|recovery_ty| recovery_ty);
+
+        self.record_fluid_subscript_load(subscript, tcx);
 
         self.check_django_negative_index(subscript, value_ty);
         let ty = self.django_sliced_queryset(subscript, value_ty, ty);
@@ -2684,6 +2686,146 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         is_valid_assignment
+    }
+
+    /// record the bound a subscript read `a[k]` of a fluid candidate places on its specialization
+    ///
+    /// a read that gives an element of the candidate, as `list.__getitem__` does with an `int`
+    /// key, bounds that element by the type it is expected to give: `x: str = a[0]` holds of a
+    /// `list[T]` only where `T` is a `str`, which is the element an empty `a` is inferred to
+    /// hold when nothing put into it says otherwise. it is sound to bound the element where the
+    /// read is because a read gives only an element something already put in, and what is put in
+    /// later is a different element. a read that gives anything else, such as `a[1:]`, can hand
+    /// out a view of the candidate that a later put changes under it, and bounds nothing; so do a
+    /// read whose key also solves the element and one expected to give `object` or a type with a
+    /// gradual part, which holds of every element. nor does a type that names a type variable:
+    /// one a method binds means nothing where a class attribute is bound, and a class's own, or
+    /// `Self`, would type a collection every specialization of the class shares by each of them
+    fn record_fluid_subscript_load(
+        &mut self,
+        subscript: &ast::ExprSubscript,
+        tcx: TypeContext<'db>,
+    ) {
+        let db = self.db();
+        let env = self.program_environment();
+        let object = subscript.value.as_ref();
+        if !self.fluid_specializations_enabled() {
+            return;
+        }
+        let Some(expected) = tcx.expected_type().filter(|expected| {
+            !expected.is_object()
+                && !any_over_type(db, env, *expected, false, |ty| {
+                    ty.is_dynamic() || matches!(ty, Type::TypeVar(_))
+                })
+        }) else {
+            return;
+        };
+        let Some(collection_def) = self.index.fluid_candidate_binding(object) else {
+            return;
+        };
+        if !self.fluid_use_contributes_constraints(collection_def, object) {
+            return;
+        }
+        let object_ty = self.expression_type(object);
+        let Some((class_literal, _)) = self.fluid_class_specialization(object_ty) else {
+            return;
+        };
+        let Some(collection_generic_context) = class_literal.generic_context(db) else {
+            return;
+        };
+        let identity_instance = Type::instance(db, env, class_literal.identity_specialization(db));
+        let Place::Defined(DefinedPlace {
+            ty: dunder_callable,
+            definedness: Definedness::AlwaysDefined,
+            ..
+        }) = identity_instance
+            .member_lookup_with_policy(
+                db,
+                env,
+                "__getitem__",
+                MemberLookupPolicy::NO_INSTANCE_FALLBACK,
+            )
+            .place
+        else {
+            return;
+        };
+
+        // the overload of `__getitem__` on the identity receiver the key selects, and what the
+        // key alone solves of the class's parameters
+        let ast_arguments = [ArgOrKeyword::Arg(&subscript.slice)];
+        let mut call_arguments = CallArguments::positional([Type::unknown()]);
+        let identity_bindings = dunder_callable
+            .bindings(db, env)
+            .match_parameters(db, env, &call_arguments)
+            .with_generic_context(db, Some(collection_generic_context));
+        let Ok(inferred) = self
+            .speculate_without_diagnostics()
+            .infer_and_check_argument_types(
+                ArgumentsIter::synthesized(&ast_arguments),
+                &mut call_arguments,
+                &mut |builder, (_, _, tcx)| builder.infer_expression(&subscript.slice, tcx),
+                identity_bindings,
+                TypeContext::default(),
+            )
+        else {
+            return;
+        };
+        let Some((element, from_key)) = inferred
+            .into_bindings()
+            .iter_flat()
+            .flat_map(CallableBinding::matching_overloads)
+            .find_map(|(_, overload)| {
+                Some((
+                    overload.signature.return_ty.as_typevar()?,
+                    overload.partial_specialization(db, env)?,
+                ))
+            })
+        else {
+            return;
+        };
+        let unsolved = Type::Dynamic(DynamicType::UnspecializedTypeVar);
+        if !collection_generic_context
+            .variables(db)
+            .any(|typevar| typevar == element)
+            || from_key
+                .get(db, element)
+                .is_some_and(|solved| solved != unsolved)
+        {
+            return;
+        }
+        let bound = identity_instance.apply_specialization(
+            db,
+            collection_generic_context.specialize(
+                db,
+                collection_generic_context
+                    .variables(db)
+                    .map(|typevar| {
+                        if typevar == element {
+                            expected
+                        } else {
+                            Type::unknown()
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let adopt_bound =
+            match self.fluid_bounding_at_use(collection_def, ast::ExprRef::from(object), bound) {
+                FluidWidening::Untracked => true,
+                FluidWidening::NoSolution => false,
+                // the read gives what it is expected to under the bounded view, or the bound is
+                // one the view's elements already break, and the read is reported against the
+                // view it had
+                FluidWidening::Widened(bounded) => {
+                    let slice_ty = self.expression_type(&subscript.slice);
+                    bounded
+                        .subscript(db, env, slice_ty, ExprContext::Load, TypeContext::default())
+                        .is_ok_and(|read| read.is_assignable_to(db, env, expected))
+                }
+            };
+        if adopt_bound {
+            self.fluid_adoptions.insert(object.into(), bound);
+        }
     }
 
     #[expect(clippy::too_many_arguments)]

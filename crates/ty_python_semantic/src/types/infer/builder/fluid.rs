@@ -49,22 +49,140 @@ use crate::types::ProgramEnvironment;
 use crate::types::any_over_type;
 use crate::types::binding_type;
 use crate::types::constraints::{CandidateTypeVarSolution, ConstraintSetBuilder};
-use crate::types::generics::{GenericContext, SpecializationBuilder};
+use crate::types::generics::{GenericContext, SpecializationBuilder, SpecializationError};
 use crate::types::infer::{
     InferenceRegion, ScopeInference, StatementInference, infer_expression_types_in,
     infer_scope_types, infer_statement_types,
 };
 use crate::types::member::inherited_class_body_declaration;
 use crate::types::{
-    ClassLiteral, KnownFunction, RestrictedType, Specialization, Type, TypeContext, TypeVarVariance,
+    BoundTypeVarInstance, ClassLiteral, KnownFunction, RestrictedType, Specialization, Type,
+    TypeContext, TypeVarVariance,
 };
 use crate::{Db, FxIndexSet};
+
+/// a requirement a use of a fluid candidate places on its specialization
+#[derive(Clone, Copy, Debug)]
+struct FluidConstraint<'db> {
+    /// the candidate's class specialized as the use requires
+    ty: Type<'db>,
+    /// whether `ty` bounds the specialization from above, as the type a read is expected to give
+    /// does, rather than from below, as a value a use puts in does
+    upper: bool,
+}
+
+impl<'db> FluidConstraint<'db> {
+    fn lower(ty: Type<'db>) -> Self {
+        Self { ty, upper: false }
+    }
+}
+
+/// solves a fluid candidate's specialization from the constraints its uses place on it
+///
+/// what the uses put in bounds each type parameter from below, and a parameter something is put
+/// into is solved from that alone. the type a read is expected to give bounds the parameter it
+/// gives from above, whatever the class's variance in it, and solves a parameter nothing is put
+/// into: to the intersection of the bounds, so reads that expect a `str` and an `int` of the same
+/// element leave it `Never`
+struct FluidSolver<'db, 'c> {
+    db: &'db dyn Db,
+    env: &'c ProgramEnvironment<'db>,
+    identity_instance: Type<'db>,
+    lower: SpecializationBuilder<'db, 'c>,
+    upper: SpecializationBuilder<'db, 'c>,
+    /// the type parameters some read bounds from above
+    bounded: FxHashSet<BoundTypeVarInstance<'db>>,
+}
+
+impl<'db, 'c> FluidSolver<'db, 'c> {
+    fn new(
+        db: &'db dyn Db,
+        env: &'c ProgramEnvironment<'db>,
+        constraints: &'c ConstraintSetBuilder<'db>,
+        generic_context: GenericContext<'db>,
+        identity_instance: Type<'db>,
+    ) -> Self {
+        Self {
+            db,
+            env,
+            identity_instance,
+            lower: SpecializationBuilder::new(db, env, constraints, generic_context),
+            upper: SpecializationBuilder::new(db, env, constraints, generic_context),
+            bounded: FxHashSet::default(),
+        }
+    }
+
+    fn infer(&mut self, constraint: FluidConstraint<'db>) -> Result<(), SpecializationError<'db>> {
+        if !constraint.upper {
+            return self.lower.infer(self.identity_instance, constraint.ty);
+        }
+        let (db, env) = (self.db, self.env);
+        // a read bounds a parameter with `Unknown` where its result doesn't name the parameter.
+        // a bound of another class, as a descriptor's `__get__` can give for the attribute it is
+        // bound to, says nothing of this one's parameters
+        let (Some((class, parameters)), Some((bound_class, bounds))) = (
+            self.identity_instance.class_specialization(db, env),
+            constraint
+                .ty
+                .erase_restriction(db)
+                .class_specialization(db, env),
+        ) else {
+            return Ok(());
+        };
+        if class != bound_class {
+            return Ok(());
+        }
+        for (parameter, bound) in parameters.types(db).iter().zip(bounds.types(db)) {
+            if bound.is_unknown() {
+                continue;
+            }
+            let Some(typevar) = parameter.as_typevar() else {
+                continue;
+            };
+            // a bound no earlier one leaves an element of, as an `int` is of what another read
+            // expects to be a `str`, is the read's mistake, and the read is reported against the
+            // bounds it is checked with rather than leaving the parameter `Never`
+            if self.bounded.contains(&typevar)
+                && let Some(earlier) = self.upper.build_merged_with(|_, _| None).get(db, typevar)
+                && !bound.is_never()
+                && earlier.is_disjoint_from(db, env, *bound)
+            {
+                continue;
+            }
+            self.bounded.insert(typevar);
+            self.upper
+                .infer_with_polarity(*parameter, *bound, TypeVarVariance::Contravariant)?;
+        }
+        Ok(())
+    }
+
+    /// the specialization `choose` makes of what each parameter is solved to: its lower bounds,
+    /// or where it has none, its upper bounds, if a read gives it any
+    fn build_merged_with(
+        &mut self,
+        mut choose: impl FnMut(BoundTypeVarInstance<'db>, Option<Type<'db>>) -> Option<Type<'db>>,
+    ) -> Specialization<'db> {
+        let db = self.db;
+        let upper = (!self.bounded.is_empty()).then(|| self.upper.build_merged_with(|_, _| None));
+        let bounded = &self.bounded;
+        self.lower.build_merged_with(|typevar, bounds| {
+            let solved = bounds
+                .and_then(CandidateTypeVarSolution::inference_lower)
+                .or_else(|| {
+                    upper
+                        .filter(|_| bounded.contains(&typevar))
+                        .and_then(|upper| upper.get(db, typevar))
+                });
+            choose(typevar, solved)
+        })
+    }
+}
 
 /// the constraining and locking events of a fluid candidate binding that can
 /// have executed before a given program point
 struct FluidConstraints<'db> {
-    /// constraint types learned from widening uses, in flow order
-    constraints: Vec<Type<'db>>,
+    /// constraints learned from widening uses and typed reads, in flow order
+    constraints: Vec<FluidConstraint<'db>>,
     /// whether the specialization is locked at this point
     locked: bool,
     /// whether the lock promotes literal types: an escape promotes (the unknown
@@ -121,6 +239,8 @@ struct FluidEvent<'db> {
 enum FluidEventKind {
     /// a widening constraint
     Constrain,
+    /// the type a read is expected to give, bounding the specialization from above
+    Bound,
     /// a type-contextual use whose context adopts and locks the specialization
     AdoptLock,
     /// an escape to an unknown observer, locking the specialization
@@ -142,7 +262,7 @@ impl<'db> FluidTimeline<'db> {
         match self.events.last().map(|event| event.kind) {
             Some(FluidEventKind::EscapeLock) => (true, true),
             Some(FluidEventKind::AdoptLock) => (true, false),
-            Some(FluidEventKind::Constrain) | None => (false, false),
+            Some(FluidEventKind::Constrain | FluidEventKind::Bound) | None => (false, false),
         }
     }
 
@@ -265,8 +385,7 @@ impl<'db> FluidRegionInference<'db> {
 /// incrementally folds resolved constraint instances into one specialization,
 /// snapshotting the cumulative solution after each event
 struct FluidFold<'db, 'c> {
-    builder: SpecializationBuilder<'db, 'c>,
-    identity_instance: Type<'db>,
+    builder: FluidSolver<'db, 'c>,
     /// the file being inferred, so a solved element type can honour `strict-float`
     file: ruff_db::files::File,
     /// whether an earlier constraint failed to fold: every solution from that
@@ -289,7 +408,10 @@ impl<'db> FluidFold<'db, '_> {
         {
             self.poisoned = self
                 .builder
-                .infer(self.identity_instance, constraint)
+                .infer(FluidConstraint {
+                    ty: constraint,
+                    upper: kind == FluidEventKind::Bound,
+                })
                 .is_err();
         }
         let (solution, solution_promoted) = if self.poisoned {
@@ -316,14 +438,7 @@ impl<'db> FluidFold<'db, '_> {
         env: &ProgramEnvironment<'db>,
         promote: bool,
     ) -> Option<Type<'db>> {
-        build_fluid_solution(
-            db,
-            env,
-            self.file,
-            &mut self.builder,
-            self.identity_instance,
-            promote,
-        )
+        build_fluid_solution(db, env, self.file, &mut self.builder, promote)
     }
 }
 
@@ -339,13 +454,13 @@ fn build_fluid_solution<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: ruff_db::files::File,
-    builder: &mut SpecializationBuilder<'db, '_>,
-    identity_instance: Type<'db>,
+    builder: &mut FluidSolver<'db, '_>,
     promote: bool,
 ) -> Option<Type<'db>> {
+    let identity_instance = builder.identity_instance;
     let mut has_solution = true;
-    let specialization = builder.build_merged_with(|typevar, bounds| {
-        let lower = bounds?.inference_lower()?;
+    let specialization = builder.build_merged_with(|typevar, solved| {
+        let lower = solved?;
         // a parameter list has no union: evidence for a `ParamSpec` that does not agree on one
         // parameter list leaves the specialization without a solution
         if typevar.is_paramspec(db) && lower.as_paramspec_value(db).is_none() {
@@ -765,7 +880,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 && (before_own_statement
                     || !matches!(
                         upto.role,
-                        FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
+                        FluidUseRole::MethodReceiver
+                            | FluidUseRole::SubscriptStore
+                            | FluidUseRole::SubscriptLoad
                     ))
                 && upto.shares_statement_with(use_)
                 && use_.role.contributes_constraints()
@@ -784,6 +901,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
                 FluidUseRole::MethodReceiver
                 | FluidUseRole::SubscriptStore
+                | FluidUseRole::SubscriptLoad
                 | FluidUseRole::TypeContextual => {
                     let Some(region) = use_.region else {
                         // Constraint-bearing roles always carry a region; be
@@ -802,9 +920,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         // Infer `C[Divergent]` for the initial cycle result.
                         let divergent_specialization =
                             generic_context.repeat_specialization(db, Type::Divergent(divergent));
-                        constraints.push(
+                        constraints.push(FluidConstraint::lower(
                             identity_instance.apply_specialization(db, divergent_specialization),
-                        );
+                        ));
                         continue;
                     }
 
@@ -822,11 +940,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                 adoption,
                             )
                         {
-                            constraints.push(adoption);
+                            constraints.push(FluidConstraint::lower(adoption));
                             locked = true;
                             break;
                         }
                         continue;
+                    }
+
+                    if use_.role == FluidUseRole::SubscriptLoad
+                        && let Some(bound) = statement_use_types.fluid_adoption(use_.use_expression)
+                    {
+                        constraints.push(FluidConstraint {
+                            ty: bound,
+                            upper: true,
+                        });
                     }
 
                     let Some(use_constraints) =
@@ -843,13 +970,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // literals. Constraints are tracked per statement; only record
                     // each statement's constraints once.
                     if seen_statements.insert(region) {
-                        constraints.extend(use_constraints.iter().filter_map(|constraint| {
-                            self.resolve_fluid_widening_constraint(
-                                identity_instance,
-                                generic_context,
-                                *constraint,
-                            )
-                        }));
+                        constraints.extend(
+                            use_constraints
+                                .iter()
+                                .filter_map(|constraint| {
+                                    self.resolve_fluid_widening_constraint(
+                                        identity_instance,
+                                        generic_context,
+                                        *constraint,
+                                    )
+                                })
+                                .map(FluidConstraint::lower),
+                        );
                     }
                 }
             }
@@ -885,8 +1017,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         let constraint_sets = ConstraintSetBuilder::new();
         let mut fold = FluidFold {
-            builder: SpecializationBuilder::new(db, env, &constraint_sets, generic_context),
-            identity_instance,
+            builder: FluidSolver::new(
+                db,
+                env,
+                &constraint_sets,
+                generic_context,
+                identity_instance,
+            ),
             file: self.file(),
             poisoned: false,
             events: Vec::new(),
@@ -894,7 +1031,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         if let Some(creation_constraint) = creation_constraint {
             fold.poisoned = fold
                 .builder
-                .infer(identity_instance, creation_constraint)
+                .infer(FluidConstraint::lower(creation_constraint))
                 .is_err();
         }
 
@@ -918,6 +1055,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
                 FluidUseRole::MethodReceiver
                 | FluidUseRole::SubscriptStore
+                | FluidUseRole::SubscriptLoad
                 | FluidUseRole::TypeContextual => {
                     let Some(region) = use_.region else {
                         // Constraint-bearing roles always carry a region; be
@@ -978,6 +1116,18 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                             break;
                         }
                         continue;
+                    }
+
+                    if use_.role == FluidUseRole::SubscriptLoad
+                        && let Some(bound) = statement_use_types.fluid_adoption(use_.use_expression)
+                    {
+                        fold.record(
+                            db,
+                            env,
+                            use_.use_expression,
+                            FluidEventKind::Bound,
+                            Some(bound),
+                        );
                     }
 
                     let Some(use_constraints) =
@@ -1075,7 +1225,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 (before_own_statement
                     || !matches!(
                         upto.role,
-                        FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore
+                        FluidUseRole::MethodReceiver
+                            | FluidUseRole::SubscriptStore
+                            | FluidUseRole::SubscriptLoad
                     ))
                     && upto.shares_statement_with(use_)
                     && use_.role.contributes_constraints()
@@ -1085,9 +1237,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 if !use_events.is_empty() {
                     excluded_any = true;
                     if own_statement_skip
-                        && use_events
-                            .iter()
-                            .any(|event| event.kind != FluidEventKind::Constrain)
+                        && use_events.iter().any(|event| {
+                            !matches!(
+                                event.kind,
+                                FluidEventKind::Constrain | FluidEventKind::Bound
+                            )
+                        })
                     {
                         return None;
                     }
@@ -1102,9 +1257,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 if !chain_broken {
                     chain = Some(first_event + offset);
                 }
-                constraints.extend(event.constraint);
+                constraints.extend(event.constraint.map(|ty| FluidConstraint {
+                    ty,
+                    upper: event.kind == FluidEventKind::Bound,
+                }));
                 match event.kind {
-                    FluidEventKind::Constrain => {}
+                    FluidEventKind::Constrain | FluidEventKind::Bound => {}
                     FluidEventKind::AdoptLock => {
                         locked = true;
                         break 'uses;
@@ -1220,7 +1378,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             self.solve_fluid_specialization(
                 identity_instance,
                 generic_context,
-                std::iter::once(constraint),
+                std::iter::once(FluidConstraint::lower(constraint)),
                 true,
             )
             .unwrap_or(constraint),
@@ -1233,26 +1391,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         &self,
         identity_instance: Type<'db>,
         generic_context: GenericContext<'db>,
-        constraint_instances: impl IntoIterator<Item = Type<'db>>,
+        constraint_instances: impl IntoIterator<Item = FluidConstraint<'db>>,
         promote: bool,
     ) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();
         let constraints = ConstraintSetBuilder::new();
-        let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
+        let mut builder =
+            FluidSolver::new(db, env, &constraints, generic_context, identity_instance);
 
         for constraint in constraint_instances {
-            builder.infer(identity_instance, constraint).ok()?;
+            builder.infer(constraint).ok()?;
         }
 
-        build_fluid_solution(
-            db,
-            env,
-            self.file(),
-            &mut builder,
-            identity_instance,
-            promote,
-        )
+        build_fluid_solution(db, env, self.file(), &mut builder, promote)
     }
 
     /// the public ("eventual") type of a fluid candidate: the solution of the
@@ -1313,7 +1465,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 .solve_fluid_specialization(
                     identity_instance,
                     generic_context,
-                    creation_constraint,
+                    creation_constraint.map(FluidConstraint::lower),
                     promote,
                 )
                 .unwrap_or(creation),
@@ -1495,13 +1647,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     fn fluid_view_adopting(
         &self,
         view: &FluidUseView<'db>,
-        adopted: impl IntoIterator<Item = Type<'db>>,
+        adopted: impl IntoIterator<Item = FluidConstraint<'db>>,
         promote: bool,
     ) -> Option<Type<'db>> {
         self.solve_fluid_specialization(
             view.identity_instance,
             view.generic_context,
             view.creation_constraint
+                .map(FluidConstraint::lower)
                 .into_iter()
                 .chain(view.gathered.constraints.iter().copied())
                 .chain(adopted),
@@ -1544,8 +1697,44 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         if resolved.is_empty() {
             return FluidWidening::Untracked;
         }
-        match self.fluid_view_adopting(&view, resolved, false) {
+        match self.fluid_view_adopting(
+            &view,
+            resolved.into_iter().map(FluidConstraint::lower),
+            false,
+        ) {
             Some(widened) => FluidWidening::Widened(widened),
+            None => FluidWidening::NoSolution,
+        }
+    }
+
+    /// the view a subscript read of a fluid candidate adopts with the type it is expected to give,
+    /// `bound`: the candidate's class specialized with that type where the read's result names a
+    /// type parameter, and `Unknown` elsewhere. the caller records the bound only if the read
+    /// gives what it is expected to under [`FluidWidening::Widened`]
+    pub(super) fn fluid_bounding_at_use(
+        &self,
+        candidate_def: Definition<'db>,
+        use_expr: ast::ExprRef<'_>,
+        bound: Type<'db>,
+    ) -> FluidWidening<'db> {
+        if self.fluid_use_observes_public_type(candidate_def, use_expr.into()) {
+            return FluidWidening::Untracked;
+        }
+        let Some(view) = self.fluid_use_view(candidate_def, use_expr, true) else {
+            return FluidWidening::Untracked;
+        };
+        if view.gathered.locked {
+            return FluidWidening::Untracked;
+        }
+        match self.fluid_view_adopting(
+            &view,
+            [FluidConstraint {
+                ty: bound,
+                upper: true,
+            }],
+            false,
+        ) {
+            Some(bounded) => FluidWidening::Widened(bounded),
             None => FluidWidening::NoSolution,
         }
     }
@@ -1654,9 +1843,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 view.identity_instance,
                 view.generic_context,
                 annotation,
-            ) && let Some(adopted) =
-                self.fluid_view_adopting(&view, [annotation], view.gathered.promote_on_lock)
-                && adopted.is_assignable_to(db, env, annotation)
+            ) && let Some(adopted) = self.fluid_view_adopting(
+                &view,
+                [FluidConstraint::lower(annotation)],
+                view.gathered.promote_on_lock,
+            ) && adopted.is_assignable_to(db, env, annotation)
             {
                 return adopted;
             }

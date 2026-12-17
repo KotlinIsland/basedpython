@@ -71,7 +71,7 @@ declares is not unannotated: it takes the inherited declaration. each use of the
 classified:
 
 - *reads* — subscript loads, truthiness tests, iteration, read-only method calls — use the
-    specialization solved from the events so far, and change nothing
+    specialization solved from the events so far, and put nothing in
 - *widening uses* — method calls and subscript stores whose arguments don't fit the current
     specialization — are not errors. the specialization at later uses becomes the union of the
     previous types and the promoted argument types
@@ -83,6 +83,18 @@ classified:
     a use whose value doesn't fit the declared type even then is an error, and adopts nothing
 - *escapes* — any use the checker can't analyze (aliasing to another name, storing in a
     container, an un-called bound method, ...) — promote the current specialization and lock it
+
+a subscript load declared to give a type, as an annotated assignment's value or a `return`'s,
+bounds the element it gives from above, which decides an element nothing is put into. an element
+something is put into is decided by what is put in, and a read expecting something else is an error
+against it, as is a read expecting another type of the element than an earlier read. a load that
+gives anything but an element (`names[1:]`), a call argument, and a read declared to give `object`,
+a gradual type or a type variable bound nothing
+
+```python
+names = []
+first: str = names[0]  # names: list[str]
+```
 
 a declared type with a gradual type argument counts as constraining the typevars: a parameter
 typed `Future[Any]` relies on `Future[Any]` as much as one typed `Future[int]` relies on
@@ -181,6 +193,22 @@ class Worker:
         return self.done.result()  # self.done is Future[int]
 ```
 
+### class attributes
+
+a collection a class body binds once is fluid across the class's methods, which use it through
+`self` and `cls`, until a method assigns the attribute through `self`, shadowing it on the
+instance. uses in the methods take effect where the class body binds it:
+
+```python
+class Pipeline:
+    middleware = []           # list[str]
+
+    def first(self) -> str:
+        return self.middleware[0]
+
+Pipeline.middleware.append(1)  # error: the class decided `list[str]`
+```
+
 ### the public type
 
 the binding's public type — what nested scopes and post-lock uses see — is the solution at
@@ -198,7 +226,8 @@ known limitations:
 
 - uses in other modules are not tracked
 - an instance attribute used through anything but a method's first parameter (`other.done`, or
-    `self.done` inside a lambda) is not tracked
+    `self.done` inside a lambda) is not tracked, nor is a class attribute used through the class's
+    name (`Pipeline.middleware`) or in a subclass
 - a use through a `global` declaration is not tracked
 - a comprehension is treated like a nested function, though it runs where it is written
 - a use whose binding is not unique (e.g. conditionally reassigned names) is not fluid

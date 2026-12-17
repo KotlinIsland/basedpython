@@ -3284,6 +3284,11 @@ impl<'db> UseDefMapBuilder<'db> {
         self.all_definitions[def_id].state()
     }
 
+    /// every definition recorded in the scope so far, in the order they were recorded
+    pub(super) fn definitions(&self) -> impl Iterator<Item = DefinitionState<'db>> + '_ {
+        self.all_definitions.iter().map(|entry| entry.state())
+    }
+
     /// Remove nested writes from the final class namespace while preserving snapshots of reads.
     pub(super) fn remove_nested_class_bindings(&mut self, symbol: ScopedSymbolId) {
         debug_assert!(self.is_class_scope);

@@ -27,8 +27,12 @@ pub enum FluidUseRole {
     /// object of a subscript store `a[k] = v` — the key and value can
     /// constrain the specialization
     SubscriptStore,
+    /// object of a subscript read `a[k]` that is a `return`'s value or an
+    /// annotated assignment's — the type it is declared to give bounds the
+    /// specialization from above
+    SubscriptLoad,
     /// a read that can neither constrain nor leak the specialization
-    /// (`a[k]`, `if a:`, `for x in a:`, a bare expression statement)
+    /// (any other `a[k]`, `if a:`, `for x in a:`, a bare expression statement)
     Read,
     /// a use inferred with bidirectional type context (call argument, return
     /// value, annotated assignment) — adopts the contextual specialization
@@ -40,6 +44,20 @@ pub enum FluidUseRole {
 }
 
 impl FluidUseRole {
+    /// the role a use that contributes constraints takes in the header of a compound statement
+    /// (`if a.pop():`), whose constraints can't be read back: a read still only reads, and any
+    /// other use is opaque
+    #[must_use]
+    pub(crate) fn outside_simple_statement(self) -> Self {
+        match self {
+            FluidUseRole::SubscriptLoad | FluidUseRole::Read => FluidUseRole::Read,
+            FluidUseRole::MethodReceiver
+            | FluidUseRole::SubscriptStore
+            | FluidUseRole::TypeContextual
+            | FluidUseRole::Escape => FluidUseRole::Escape,
+        }
+    }
+
     /// whether constraints learned at this use must be read back from the
     /// containing statement's inference
     pub fn contributes_constraints(self) -> bool {
@@ -47,6 +65,7 @@ impl FluidUseRole {
             self,
             FluidUseRole::MethodReceiver
                 | FluidUseRole::SubscriptStore
+                | FluidUseRole::SubscriptLoad
                 | FluidUseRole::TypeContextual
         )
     }

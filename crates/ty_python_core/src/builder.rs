@@ -42,13 +42,13 @@ use crate::ast_node_ref::AstNodeRef;
 use crate::definition::{
     AnnotatedAssignmentDefinitionNodeRef, AssignmentDefinitionNodeRef, BindingsOwner,
     ComprehensionDefinitionNodeRef, Definition, DefinitionCategory, DefinitionKind,
-    DefinitionNodeKey, DefinitionNodeRef, DictKeyAssignmentNodeRef, ExceptHandlerDefinitionNodeRef,
-    ForStmtDefinitionNodeRef, ImportDefinitionNodeRef, ImportFromDefinitionNodeRef,
-    ImportFromSubmoduleDefinitionNodeRef, LambdaParameterDefinitionNodeRef,
-    LoopHeaderDefinitionNodeRef, LoopStmtRef, MatchPatternDefinitionNodeRef,
-    NestedBindingExecution, NestedBindingsDefinitionKind, ParameterDefinitionNodeRef,
-    ParameterName, StarImportDefinitionNodeRef, TypeMatchCaptureDefinitionNodeRef,
-    WithItemDefinitionNodeRef, repeats_underscore,
+    DefinitionNodeKey, DefinitionNodeRef, DefinitionState, DictKeyAssignmentNodeRef,
+    ExceptHandlerDefinitionNodeRef, ForStmtDefinitionNodeRef, ImportDefinitionNodeRef,
+    ImportFromDefinitionNodeRef, ImportFromSubmoduleDefinitionNodeRef,
+    LambdaParameterDefinitionNodeRef, LoopHeaderDefinitionNodeRef, LoopStmtRef,
+    MatchPatternDefinitionNodeRef, NestedBindingExecution, NestedBindingsDefinitionKind,
+    ParameterDefinitionNodeRef, ParameterName, StarImportDefinitionNodeRef,
+    TypeMatchCaptureDefinitionNodeRef, WithItemDefinitionNodeRef, repeats_underscore,
 };
 use crate::evaluation_order;
 use crate::expression::{Expression, ExpressionContext, ExpressionKind};
@@ -1049,10 +1049,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             let (mut role, discarded_call_result) =
                 classify_fluid_use(pending.statement, pending.use_expression);
             // a nested function that returns the value hands its caller an alias of a binding
-            // that lives on
+            // that lives on. a read in the returned expression (`return a[0]`) hands it
+            // nothing of the binding's
             if escaping
                 || (pending.use_scope == pending.statement_scope
-                    && matches!(pending.statement, ast::Stmt::Return(_)))
+                    && matches!(pending.statement, ast::Stmt::Return(_))
+                    && !matches!(role, FluidUseRole::Read | FluidUseRole::SubscriptLoad))
             {
                 role = FluidUseRole::Escape;
             }
@@ -1061,7 +1063,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             let region =
                 if pending.use_scope == pending.statement_scope {
                     if role.contributes_constraints() && !is_simple_statement(pending.statement) {
-                        role = FluidUseRole::Escape;
+                        role = role.outside_simple_statement();
                     }
                     role.contributes_constraints().then(|| {
                         FluidUseRegion::Statement(self.add_standalone_statement_in(
@@ -8161,6 +8163,33 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             },
         ) in attributes
         {
+            if uses.is_empty() {
+                continue;
+            }
+            let class_symbol = self.place_tables[class].symbol_id(&attribute);
+            if class_symbol.is_some_and(|symbol| {
+                let symbol = self.place_tables[class].symbol(symbol);
+                symbol.is_bound() || symbol.is_declared()
+            }) {
+                // the class body's binding is what the methods read and change until one of them
+                // assigns the attribute through `self`, which shadows it on the instance
+                if definitions.is_empty()
+                    && let Some(symbol) = class_symbol
+                    && let Some(definition) = self.class_body_fluid_candidate(class, symbol)
+                {
+                    let bound_at = definition
+                        .kind(self.db)
+                        .as_unannotated_assignment()
+                        .map_or(TextSize::default(), |assignment| {
+                            assignment.value(self.module).end()
+                        });
+                    for pending in &mut uses {
+                        pending.creation = bound_at;
+                    }
+                    self.record_deferred_fluid_uses(definition, uses, false);
+                }
+                continue;
+            }
             let [
                 InstanceAttributeDefinition {
                     definition,
@@ -8171,22 +8200,41 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             else {
                 continue;
             };
-            if uses.is_empty()
-                || self.place_tables[class]
-                    .symbol_id(&attribute)
-                    .is_some_and(|symbol| {
-                        let symbol = self.place_tables[class].symbol(symbol);
-                        symbol.is_bound() || symbol.is_declared()
-                    })
-            {
-                continue;
-            }
             for pending in &mut uses {
                 pending.creation = *bound_at;
                 pending.creation_loops.clone_from(loops);
             }
             self.record_deferred_fluid_uses(*definition, uses, false);
         }
+    }
+
+    /// the one definition the body of `class` makes of `symbol`, if it makes exactly one and it is
+    /// a fluid specialization candidate
+    fn class_body_fluid_candidate(
+        &self,
+        class: FileScopeId,
+        symbol: ScopedSymbolId,
+    ) -> Option<Definition<'db>> {
+        // a `global` or `nonlocal` name the class body binds is no attribute of the class
+        let class_symbol = self.place_tables[class].symbol(symbol);
+        if class_symbol.is_global() || class_symbol.is_nonlocal() {
+            return None;
+        }
+        let place = ScopedPlaceId::Symbol(symbol);
+        self.use_def_maps[class]
+            .definitions()
+            .filter_map(DefinitionState::definition)
+            .filter(|definition| definition.place(self.db) == place)
+            .exactly_one()
+            .ok()
+            .filter(|definition| {
+                definition
+                    .kind(self.db)
+                    .as_unannotated_assignment()
+                    .is_some_and(|assignment| {
+                        is_fluid_specialization_candidate(assignment.value(self.module))
+                    })
+            })
     }
 
     /// record `fluid_use` among the uses of `candidate_def`, and where among them it is
@@ -8309,15 +8357,7 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
             .map(|(candidate_def, use_expression, range, loops)| {
                 let (mut role, discarded_call_result) = classify_fluid_use(stmt, use_expression);
                 if role.contributes_constraints() && !is_simple_statement(stmt) {
-                    role = match role {
-                        // A method call in a compound statement header (e.g. `if a.pop():`)
-                        // cannot be read back for constraints; treat it as an opaque use.
-                        FluidUseRole::MethodReceiver | FluidUseRole::SubscriptStore => {
-                            FluidUseRole::Escape
-                        }
-                        FluidUseRole::TypeContextual => FluidUseRole::Escape,
-                        role => role,
-                    };
+                    role = role.outside_simple_statement();
                 }
                 (
                     candidate_def,
@@ -8893,6 +8933,7 @@ fn classify_fluid_use(stmt: &ast::Stmt, use_expression: ExpressionNodeKey) -> (F
 
     let mut classifier = FluidUseClassifier {
         use_expression,
+        contextual_statement: matches!(stmt, ast::Stmt::Return(_) | ast::Stmt::AnnAssign(_)),
         stack: Vec::new(),
         result: None,
     };
@@ -8934,6 +8975,9 @@ enum FoundFluidUse<'ast> {
 
 struct FluidUseClassifier<'ast> {
     use_expression: ExpressionNodeKey,
+    /// whether the statement infers its direct value with a type context: a `return`'s value
+    /// with the declared return type, an annotated assignment's with the annotation
+    contextual_statement: bool,
     stack: Vec<&'ast ast::Expr>,
     result: Option<FoundFluidUse<'ast>>,
 }
@@ -9033,6 +9077,14 @@ impl<'ast> FluidUseClassifier<'ast> {
                 if ExpressionNodeKey::from(subscript.value.as_ref()) == use_key =>
             {
                 match subscript.ctx {
+                    // a read bounds the specialization only by the type it is expected to give,
+                    // so it contributes that only where the type is declared: as a `return`'s
+                    // value or an annotated assignment's. a call argument's expected type is
+                    // what the call's inference tried, which for an overloaded or generic callee
+                    // is not a type the argument must have
+                    ast::ExprContext::Load if rest.is_empty() && self.contextual_statement => {
+                        FluidUseRole::SubscriptLoad
+                    }
                     ast::ExprContext::Load => FluidUseRole::Read,
                     ast::ExprContext::Store => FluidUseRole::SubscriptStore,
                     ast::ExprContext::Del | ast::ExprContext::Invalid => FluidUseRole::Escape,
