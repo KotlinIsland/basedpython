@@ -54,9 +54,9 @@ use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
-    ImportingFile, KnownModule, ModuleName, SearchPath, file_to_module, resolve_module,
-    resolve_module_for_import_from, resolve_real_module, resolve_real_module_confident,
-    stub_file_to_real_module,
+    ImportingFile, KnownModule, ModuleName, SearchPath, distribution_index, file_to_module,
+    resolve_module, resolve_module_for_import_from, resolve_real_module,
+    resolve_real_module_confident, stub_file_to_real_module,
 };
 use ty_python_core::ast_ids::try_scoped_use_id;
 use ty_python_core::definition::{
@@ -895,13 +895,40 @@ enum UnreadBinding {
 /// nothing when its kind of definition or its type rules out a fixture object, and otherwise a
 /// fixture of any name, since pytest names a fixture by the `name` its decorator gives before the
 /// attribute that holds it. a value typed `Any` is one such, while a name an import that fails
-/// binds is none (see [`ImportSource::Unresolved`])
+/// binds is none (see [`ImportSource::Unresolved`]), and neither is a binding of pytest's own
+/// modules (see [`is_pytest_own_module`])
 fn unread_binding<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
+    if is_pytest_own_module(db, definition.program_file(db)) {
+        return UnreadBinding::NotAFixture;
+    }
     match unread_binding_by_kind(db, definition) {
         UnreadBinding::NotAFixture => UnreadBinding::NotAFixture,
         _ if !may_hold_fixture_object(db, definition) => UnreadBinding::NotAFixture,
         _ => UnreadBinding::AnyName,
     }
+}
+
+/// returns whether `file` is a module of the installed pytest distribution's own packages,
+/// `_pytest` and `pytest`, as the `RECORD` of the distribution that installed it says, which
+/// leaves out a module of another distribution, or of the workspace, that is named the same
+///
+/// pytest's own modules are taken to hold exactly the fixtures they declare. before pytest 8.4 any
+/// object carrying a fixture marker is a fixture, and pytest's builtin plugins bind hundreds of
+/// values, as `StashKey[int]()` and the names they import from `typing`, whose types do not show
+/// that they carry none, while they are not fixtures at runtime. this is an assumption about
+/// pytest's code, as the one that the standard library makes no fixture is about the standard
+/// library's
+fn is_pytest_own_module<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
+    let Some(module) = file_to_module(db, file.resolver_file(db)) else {
+        return false;
+    };
+    if !matches!(module.name(db).first_component(), "_pytest" | "pytest") {
+        return false;
+    }
+    matches!(
+        distribution_index(db, file.resolver_environment(db)).owners_of(db, module),
+        [owner] if owner.normalized() == "pytest"
+    )
 }
 
 fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
@@ -2411,6 +2438,7 @@ fn runtime_only_binding<'db>(
                 Some(FixtureName::Pattern(_) | FixtureName::Unknown) => UnreadBinding::AnyName,
             }
         }
+        _ if is_pytest_own_module(db, file) => UnreadBinding::NotAFixture,
         // a value read off an import of the standard library's holds no fixture
         DefinitionKind::Assignment(assignment)
             if runtime_only_value_holds_no_fixture(db, file, assignment.value(&module)) =>

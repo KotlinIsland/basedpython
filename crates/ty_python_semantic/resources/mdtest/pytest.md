@@ -27763,6 +27763,298 @@ def test_returned(counted) -> None:  # no diagnostic
     ...
 ```
 
+### Before pytest 8.4 pytest's own modules hold exactly the fixtures they declare
+
+pytest's builtin plugins bind values whose types say nothing of whether they carry a fixture marker,
+such as the keys of its stash. pytest's own modules, as the `RECORD` of the pytest distribution
+lists them, are taken to hold only the fixtures they declare, so a name no fixture provides is
+reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("stash",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 3, 5)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/stash.py`:
+
+```py
+from typing import Any
+
+from _pytest.fixtures import fixture
+
+class StashKey: ...
+
+key = StashKey()
+loaded: Any = None
+
+@fixture
+def stashed() -> int:
+    return 1
+```
+
+`/.venv/<path-to-site-packages>/pytest-8.3.5.dist-info/RECORD`:
+
+```text
+_pytest/__init__.py,sha256=a,1
+_pytest/_version.py,sha256=a,1
+_pytest/config/__init__.py,sha256=a,1
+_pytest/fixtures.pyi,sha256=a,1
+_pytest/stash.py,sha256=a,1
+pytest/__init__.pyi,sha256=a,1
+```
+
+`test_own.py`:
+
+```py
+def test_it(stashed, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    reveal_type(stashed)  # revealed: int
+
+class TestMissing:
+    def test_method(self, missing) -> None: ...  # error: [unknown-fixture] "No fixture named `missing` is defined"
+```
+
+A class fixture that requests its own name, with no fixture of that name further out, requests
+itself:
+
+`test_own_cycle.py`:
+
+```py
+import pytest
+
+class TestChain:
+    @pytest.fixture
+    # error: [cyclic-fixture-dependency] "Fixture `value` requests itself, with no fixture of that name further out for it to override"
+    def value(self, value) -> int:
+        return value
+
+    def test_value(self, value) -> None: ...
+```
+
+A fixture method declared under another name takes the place of the base's fixture in the class, so
+a test of the class that asks for the base's name finds none:
+
+`test_own_renamed.py`:
+
+```py
+import pytest
+
+class Base:
+    @pytest.fixture
+    def db(self) -> int:
+        return 1
+
+class TestRenamed(Base):
+    @pytest.fixture(name="other")
+    def db(self) -> int:
+        return 2
+
+    def test_db(self, db) -> None: ...  # error: [unknown-fixture] "No fixture named `db` is defined"
+```
+
+### From pytest 8.4 pytest's own modules hold exactly the fixtures they declare
+
+From 8.4 a binding's type rules out most values, but not one typed `Any`, which pytest's own modules
+are taken to hold no fixture in either:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("stash",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 4, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/stash.py`:
+
+```py
+from typing import Any
+
+def load() -> Any: ...
+
+loaded = load()
+```
+
+`/.venv/<path-to-site-packages>/pytest-8.4.0.dist-info/RECORD`:
+
+```text
+_pytest/__init__.py,sha256=a,1
+_pytest/_version.py,sha256=a,1
+_pytest/config/__init__.py,sha256=a,1
+_pytest/fixtures.pyi,sha256=a,1
+_pytest/stash.py,sha256=a,1
+pytest/__init__.pyi,sha256=a,1
+```
+
+`test_own.py`:
+
+```py
+import pytest
+
+def test_it(missing) -> None: ...  # error: [unknown-fixture] "No fixture named `missing` is defined"
+
+class TestChain:
+    @pytest.fixture
+    # error: [cyclic-fixture-dependency] "Fixture `value` requests itself, with no fixture of that name further out for it to override"
+    def value(self, value) -> int:
+        return value
+
+    def test_value(self, value) -> None: ...
+
+class Base:
+    @pytest.fixture
+    def db(self) -> int:
+        return 1
+
+class TestRenamed(Base):
+    @pytest.fixture(name="other")
+    def db(self) -> int:
+        return 2
+
+    def test_db(self, db) -> None: ...  # error: [unknown-fixture] "No fixture named `db` is defined"
+```
+
+### A `_pytest` no pytest distribution installs may hold any fixture
+
+The modules above are taken to hold only what they declare because the pytest distribution installs
+them. The same modules, with no `RECORD` to say where they came from, are read as any other plugin
+is:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("stash",)
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 3, 5)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/stash.py`:
+
+```py
+class StashKey: ...
+
+key = StashKey()
+```
+
+`test_own.py`:
+
+```py
+def test_it(missing) -> None: ...  # no diagnostic
+```
+
 ### A pre-release of pytest 8.4.0 is read as an earlier version
 
 A pre-release of 8.4.0 may predate the change, so a binding's type rules nothing out there either:
