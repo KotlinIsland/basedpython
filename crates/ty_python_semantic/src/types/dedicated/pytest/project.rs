@@ -10,12 +10,16 @@
 //! plain function that asserts first, so a call whose answer salsa already holds is checked too
 
 #[cfg(debug_assertions)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[cfg(debug_assertions)]
 thread_local! {
-    /// the computations under way on this thread that must stay at home, innermost last
-    static HOME_COMPUTATIONS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    /// the computations under way on this thread that must stay at home, each with the number it
+    /// entered under, innermost last
+    static HOME_COMPUTATIONS: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
+
+    /// the number the next computation entered on this thread is given
+    static NEXT_HOME_COMPUTATION: Cell<u64> = const { Cell::new(0) };
 }
 
 /// a computation under way that must answer from a definition's home, for as long as it lives
@@ -30,8 +34,16 @@ thread_local! {
 /// was computed under the guard of the query that computed it, so reusing it hands on nothing that
 /// was not checked when it ran. what this sees is what runs: a route no test or check runs is not
 /// seen
+///
+/// the computation ends when the guard is dropped. a guard an inference builder holds in a field
+/// ends with its builder, which need not be in the reverse order of entering, so dropping one
+/// leaves the computation it entered and no other. it asserts nothing, as it may run while a panic
+/// unwinds
 #[must_use]
 pub(crate) struct HomeComputation {
+    #[cfg(debug_assertions)]
+    entry: u64,
+    #[cfg(not(debug_assertions))]
     _private: (),
 }
 
@@ -40,10 +52,16 @@ impl HomeComputation {
     #[inline]
     pub(crate) fn enter(name: &'static str) -> Self {
         #[cfg(debug_assertions)]
-        HOME_COMPUTATIONS.with(|computations| computations.borrow_mut().push(name));
+        {
+            let entry = NEXT_HOME_COMPUTATION.with(|next| next.replace(next.get().wrapping_add(1)));
+            HOME_COMPUTATIONS.with(|computations| computations.borrow_mut().push((entry, name)));
+            Self { entry }
+        }
         #[cfg(not(debug_assertions))]
-        let _ = name;
-        Self { _private: () }
+        {
+            let _ = name;
+            Self { _private: () }
+        }
     }
 }
 
@@ -52,7 +70,13 @@ impl Drop for HomeComputation {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         HOME_COMPUTATIONS.with(|computations| {
-            computations.borrow_mut().pop();
+            let mut computations = computations.borrow_mut();
+            if let Some(position) = computations
+                .iter()
+                .rposition(|(entry, _)| *entry == self.entry)
+            {
+                computations.remove(position);
+            }
         });
     }
 }
@@ -69,7 +93,11 @@ pub(super) fn assert_outside_home(query: &'static str) {
         }
         panic!(
             "the project-wide pytest query `{query}` was reached from a computation that must stay at home: {}",
-            computations.join(" > ")
+            computations
+                .iter()
+                .map(|(_, name)| *name)
+                .collect::<Vec<_>>()
+                .join(" > ")
         );
     });
     #[cfg(not(debug_assertions))]
@@ -95,6 +123,25 @@ mod tests {
         {
             let _home = HomeComputation::enter("type inference");
         }
+        assert_outside_home("collected_test_modules");
+        let inference = HomeComputation::enter("type inference");
+        let unpacking = HomeComputation::enter("unpacking");
+        drop(inference);
+        drop(unpacking);
+        assert_outside_home("collected_test_modules");
+    }
+
+    /// a guard dropped before one entered after it leaves its own computation, so the one still
+    /// under way is the one named
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(
+        expected = "the project-wide pytest query `collected_test_modules` was reached from a computation that must stay at home: unpacking"
+    )]
+    fn a_guard_leaves_its_own_computation() {
+        let inference = HomeComputation::enter("type inference");
+        let _unpacking = HomeComputation::enter("unpacking");
+        drop(inference);
         assert_outside_home("collected_test_modules");
     }
 
