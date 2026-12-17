@@ -4649,6 +4649,421 @@ class TestList(Pep695Base[bool]):
     # error: [incompatible-method-override] "Provides `list[str]`, where `Pep695Base.value` provides `list[bool]`"
     def value(self) -> list[str]:
         return []
+
+class TestSameList(Pep695Base[bool]):
+    @pytest.fixture
+    def value(self) -> list[bool]:  # ok
+        return []
+```
+
+## A generic base class's fixture provides what the test's class specializes it to
+
+A fixture method of a generic base class is read with the type arguments that the class a test is
+collected under gives the base, through the class's method resolution order. A test written in
+`TestInt(Base[int])` is typed with the `int` that `Base.value` provides there, and a test that
+`TestInt` inherits is checked against it.
+
+### Where `fixture` returns a fixture definition
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.13"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+A test of the subclass, and a fixture of it, are typed with what the base's fixture provides there:
+
+`test_generic.py`:
+
+```py
+import pytest
+
+class Base[T]:
+    def make(self) -> T:
+        raise NotImplementedError
+
+    @pytest.fixture
+    def value(self) -> T:
+        return self.make()
+
+class TestInt(Base[int]):
+    def make(self) -> int:
+        return 1
+
+    def test_untyped(self, value) -> None:
+        reveal_type(value)  # revealed: int
+
+    # error: [invalid-fixture-type] "Fixture `value` provides `int`, but the parameter is annotated `str`"
+    def test_typed(self, value: str) -> None: ...
+    @pytest.fixture
+    def doubled(self, value) -> int:
+        reveal_type(value)  # revealed: int
+        return value * 2
+```
+
+An override in the subclass is compared with the base's fixture as the subclass specializes it:
+
+`test_override.py`:
+
+```py
+import pytest
+
+class Base[T]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class TestOverride(Base[int]):
+    @pytest.fixture
+    # error: [incompatible-method-override] "Provides `str`, where `Base.value` provides `int`"
+    def value(self) -> str:
+        return ""
+
+class TestNarrower(Base[int]):
+    @pytest.fixture
+    def value(self) -> bool:  # ok
+        return True
+```
+
+The type arguments are read through each class in between, as the method resolution order
+specializes it, so `Flip[int, str]` gives `Base` its second type argument. A class in between that
+declares the fixture again provides it with its own type arguments:
+
+`test_between.py`:
+
+```py
+import pytest
+
+class Base[T]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class Flip[A, B](Base[B]): ...
+
+class TestFlip(Flip[int, str]):
+    def test_flip(self, value) -> None:
+        reveal_type(value)  # revealed: str
+
+class Again[T](Base[T]):
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class TestAgain(Again[bytes]):
+    def test_again(self, value) -> None:
+        reveal_type(value)  # revealed: bytes
+```
+
+A generator fixture provides what it yields, specialized the same way:
+
+`test_yielding.py`:
+
+```py
+from collections.abc import Iterator
+import pytest
+
+class Base[T]:
+    item: T
+
+    @pytest.fixture
+    def value(self) -> Iterator[T]:
+        yield self.item
+
+class TestStr(Base[str]):
+    def test_yielded(self, value) -> None:
+        reveal_type(value)  # revealed: str
+```
+
+A base the subclass does not specialize has its type variables' defaults, and a type variable
+without one leaves the parameter unknown:
+
+`test_unspecialized.py`:
+
+```py
+import pytest
+
+class Defaulted[T = int]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class TestDefaulted(Defaulted):
+    def test_default(self, value) -> None:
+        reveal_type(value)  # revealed: int
+
+class Base[T]:
+    @pytest.fixture
+    def other(self) -> T:
+        raise NotImplementedError
+
+class TestRaw(Base):  # error: [missing-type-argument]
+    def test_raw(self, other) -> None:
+        reveal_type(other)  # revealed: other@test_raw
+```
+
+A generic class's own tests and fixtures see its type variables rather than their defaults, since a
+subclass may give the class another type argument:
+
+`test_own_default.py`:
+
+```py
+import pytest
+
+class Shared[T = int]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+    def test_shared(self, value) -> None:
+        reveal_type(value)  # revealed: value@test_shared
+
+    @pytest.fixture
+    def derived(self, value) -> list[T]:
+        return [value]
+
+class TestStr(Shared[str]):
+    def test_derived(self, derived) -> None:
+        reveal_type(derived)  # revealed: list[str]
+```
+
+A test that a base class writes is checked under each subclass that collects it, with the type
+arguments that subclass gives:
+
+`test_shared.py`:
+
+```py
+import pytest
+
+class Shared[T]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+    # error: [inconsistent-fixture-type] "`test_shared` is collected under `test_shared.py::TestStr`, where `value` provides `str`, but its body was typed with `int`"
+    def test_shared(self, value: int) -> None: ...
+
+class TestInt(Shared[int]): ...
+class TestStr(Shared[str]): ...
+```
+
+`Generic[T]` declares the same:
+
+`test_legacy.py`:
+
+```py
+from typing import Generic, TypeVar
+import pytest
+
+T = TypeVar("T")
+
+class Base(Generic[T]):
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+class TestInt(Base[int]):
+    def test_untyped(self, value) -> None:
+        reveal_type(value)  # revealed: int
+
+    # error: [invalid-fixture-type] "Fixture `value` provides `int`, but the parameter is annotated `str`"
+    def test_typed(self, value: str) -> None: ...
+```
+
+### Where `fixture` returns the function
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., object])
+
+@overload
+def fixture(function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`test_generic.py`:
+
+```py
+import pytest
+
+class Base[T]:
+    @pytest.fixture
+    def value(self) -> T:
+        raise NotImplementedError
+
+    # error: [inconsistent-fixture-type] "`test_shared` is collected under `test_generic.py::TestStr`, where `value` provides `str`, but its body was typed with `int`"
+    def test_shared(self, value: int) -> None: ...
+
+class TestInt(Base[int]):
+    def test_untyped(self, value) -> None:
+        reveal_type(value)  # revealed: int
+
+    # error: [invalid-fixture-type] "Fixture `value` provides `int`, but the parameter is annotated `str`"
+    def test_typed(self, value: str) -> None: ...
+
+class TestStr(Base[str]): ...
+```
+
+### An asynchronous fixture provides what a plugin awaits, specialized
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/__init__.py`:
+
+```py
+from .plugin import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio/plugin.py`:
+
+```py
+from typing import Any, Callable, TypeVar, overload
+
+F = TypeVar("F", bound=Callable[..., Any])
+
+@overload
+def fixture(fixture_function: F, *, scope: str = ..., name: str | None = None) -> F: ...
+@overload
+def fixture(fixture_function: None = None, *, scope: str = ..., name: str | None = None) -> Callable[[F], F]: ...
+def fixture(fixture_function: Any = None, **kwargs: Any) -> Any:
+    return fixture_function
+```
+
+`/.venv/<path-to-site-packages>/pytest_asyncio-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+asyncio = pytest_asyncio.plugin
+```
+
+`pyproject.toml`:
+
+```toml
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+```
+
+`test_async.py`:
+
+```py
+from collections.abc import AsyncIterator
+import pytest
+
+class Base[T]:
+    item: T
+
+    @pytest.fixture
+    async def returned(self) -> T:
+        return self.item
+
+    @pytest.fixture
+    async def yielded(self) -> AsyncIterator[T]:
+        yield self.item
+
+class TestInt(Base[int]):
+    def test_it(self, returned, yielded) -> None:
+        reveal_type(returned)  # revealed: int
+        reveal_type(yielded)  # revealed: int
 ```
 
 ## A binding of a dynamic value is passed beside the fixtures behind it

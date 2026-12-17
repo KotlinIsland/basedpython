@@ -78,6 +78,7 @@ use crate::place::definitions::{DefinitionResolution, definitions_for_module_glo
 use crate::place::known_module_symbol;
 use crate::reachability::{is_range_reachable, literal_condition_truthiness};
 use crate::types::function::{FunctionType, KnownFunction};
+use crate::types::generics::Specialization;
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
     ClassBase, ClassLiteral, KnownClass, ProgramEnvironment, RestrictedType, Type, binding_type,
@@ -418,6 +419,48 @@ pub(super) fn class_fixtures<'db>(
     } else {
         ScopeFixtures::Missing
     }
+}
+
+/// the specialization that `class`, a class a test is collected under, gives the class whose body
+/// declares `fixture`, a fixture [`class_fixtures`] finds through it: that class's entry in the
+/// method resolution order of `class`, which solves the type variables of what the fixture
+/// provides, as `Base.value -> T` provides `int` for the tests of `TestInt(Base[int])`
+///
+/// `None` where no entry of the order declares the fixture, as for a module's fixture that a class
+/// body binds, where that entry is not generic, or where `class` declares the fixture itself, which
+/// leaves the fixture's type variables unsolved. a base the order holds unspecialized, as
+/// `class TestRaw(Base)` does, has its type variables' defaults. the order holds each class once:
+/// of bases that specialize one class two ways, which is reported as an invalid generic class, the
+/// leftmost is read
+pub(super) fn inherited_specialization<'db>(
+    db: &'db dyn Db,
+    class: Definition<'db>,
+    fixture: Definition<'db>,
+) -> Option<Specialization<'db>> {
+    let class = original_class_type(db, class)?;
+    let declaring_scope = fixture.scope(db);
+    let declares = |ancestor: ClassBase<'db>| {
+        ancestor
+            .into_class()
+            .and_then(|ancestor| ancestor.static_class_literal_and_specialization(db))
+            .filter(|(ancestor, _)| ancestor.body_scope(db) == declaring_scope)
+    };
+    let mut mro = class.iter_mro(db);
+    // the order gives `class` itself its type variables' defaults, but a fixture it declares sees
+    // the class's own type variables, which each subclass collecting its tests may solve otherwise:
+    //
+    // ```py
+    // class Base[T = int]:
+    //     @pytest.fixture
+    //     def value(self) -> T: ...
+    //
+    //     def test_value(self, value): ...  # `str` under `TestStr(Base[str])`
+    // ```
+    if mro.next().and_then(declares).is_some() {
+        return None;
+    }
+    mro.find_map(declares)
+        .and_then(|(_, specialization)| specialization)
 }
 
 /// returns whether a test collected under the class `class` finds `fixture` among the fixtures of

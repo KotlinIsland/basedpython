@@ -86,6 +86,7 @@ use super::{
     replayed_override, searched_conftests,
 };
 use crate::types::dedicated::role::FunctionFrameworkRole;
+use crate::types::generics::Specialization;
 use crate::types::{FunctionType, ProgramEnvironment, infer_definition_types};
 use crate::{Db, FxIndexMap, FxIndexSet};
 
@@ -105,13 +106,23 @@ pub(super) enum SiteValue<'db> {
     /// dynamic type where a binding of one nearer than them may hold a fixture of the name (see
     /// [`super::replayed_lookup`])
     Fixtures {
-        fixtures: Box<[(Definition<'db>, FixtureSource)]>,
+        fixtures: Box<[SiteFixture<'db>]>,
         dynamic: Option<Definition<'db>>,
     },
     /// the values a `parametrize` mark of the item passes the name directly
     Direct(Box<[PassedValue<'db>]>),
     /// a source the checker cannot read may pass the name: the one named
     Undetermined(Unread<'db>),
+}
+
+/// a fixture pytest's resolution finds for a value site, read one way: from its source, with the
+/// specialization of its class that the class it is found through gives (see
+/// [`super::fixtures::inherited_specialization`])
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct SiteFixture<'db> {
+    pub(super) definition: Definition<'db>,
+    pub(super) source: FixtureSource,
+    pub(super) specialization: Option<Specialization<'db>>,
 }
 
 /// what pytest passes each value site of one item (see the module docs)
@@ -401,7 +412,15 @@ fn site_value<'db>(level: &ReplayedLookup<'db>) -> Option<SiteValue<'db>> {
         FixtureLookup::Found(found) => Some(SiteValue::Fixtures {
             fixtures: found
                 .iter()
-                .map(|(fixture, found)| (*fixture, found.source))
+                .flat_map(|(fixture, found)| {
+                    found
+                        .readings()
+                        .map(|(source, specialization)| SiteFixture {
+                            definition: *fixture,
+                            source,
+                            specialization,
+                        })
+                })
                 .collect(),
             dynamic: level.dynamic,
         }),
@@ -898,9 +917,9 @@ impl<'db> Replay<'_, 'db> {
             return true;
         };
         self.param(name).is_some()
-            || fixtures.iter().all(|(fixture, _)| {
+            || fixtures.iter().all(|fixture| {
                 matches!(
-                    declared_params(self.db, *fixture),
+                    declared_params(self.db, fixture.definition),
                     Some(DeclaredParams::None)
                 )
             })

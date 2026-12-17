@@ -17,6 +17,7 @@
 //! session registers, and typed from their declarations, so an upgrade of one
 //! updates them for free. see `docs/basedpython/frameworks/pytest.md`
 
+use indexmap::map::Entry;
 use ruff_db::diagnostic::{Annotation, Span};
 use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::parsed_module;
@@ -240,11 +241,16 @@ fn resolution_of<'db>(
         FixtureLookup::Found(fixtures) => {
             let provided: Option<Vec<_>> = fixtures
                 .iter()
-                .map(|(definition, found)| {
+                .flat_map(|(definition, found)| {
+                    found
+                        .readings()
+                        .map(move |(source, specialization)| (*definition, source, specialization))
+                })
+                .map(|(definition, source, specialization)| {
                     // what a fixture provides is recovered from its body, whose own requests are
                     // typed the same way, so typing them goes as deep as the fixtures go
                     stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
-                        fixture_value_type(db, env, file, *definition, found.source, None)
+                        fixture_value_type(db, env, file, definition, source, specialization)
                     })
                 })
                 .collect();
@@ -449,14 +455,67 @@ pub(in crate::types) struct FoundFixture<'db> {
     /// the exposures it is found through
     exposures: Vec<fixtures::FixtureExposure<'db>>,
     source: FixtureSource,
+    /// the specializations that solve the type variables of what it provides, one for each class
+    /// of a node it is found through, which gives the class that declares it its type arguments
+    /// (see [`fixtures::inherited_specialization`]). `None` for a fixture found through no class,
+    /// or that a class gives no specialization
+    specializations: Vec<Option<Specialization<'db>>>,
+}
+
+impl<'db> FoundFixture<'db> {
+    /// a fixture found in a module or among the plugins, whose value no class specializes
+    fn unspecialized(
+        exposures: Vec<fixtures::FixtureExposure<'db>>,
+        source: FixtureSource,
+    ) -> Self {
+        Self {
+            exposures,
+            source,
+            specializations: vec![None],
+        }
+    }
+
+    /// each way the fixture's value is read: its source with each of its specializations
+    fn readings(&self) -> impl Iterator<Item = (FixtureSource, Option<Specialization<'db>>)> {
+        let source = self.source;
+        self.specializations
+            .iter()
+            .map(move |specialization| (source, *specialization))
+    }
 }
 
 impl<'db> FixtureLookup<'db> {
+    /// the fixtures found in a module or among the plugins, whose values no class specializes
     fn found(fixtures: fixtures::FoundFixtures<'db>, source: FixtureSource) -> Self {
         Self::Found(
             fixtures
                 .into_iter()
-                .map(|(fixture, exposures)| (fixture, FoundFixture { exposures, source }))
+                .map(|(fixture, exposures)| {
+                    (fixture, FoundFixture::unspecialized(exposures, source))
+                })
+                .collect(),
+        )
+    }
+
+    /// the fixtures found through `class`, a class of the node a test is collected under, which
+    /// specializes the generic classes that declare them
+    fn found_in_class(
+        db: &'db dyn Db,
+        fixtures: fixtures::FoundFixtures<'db>,
+        class: Definition<'db>,
+    ) -> Self {
+        Self::Found(
+            fixtures
+                .into_iter()
+                .map(|(fixture, exposures)| {
+                    let specialization = fixtures::inherited_specialization(db, class, fixture);
+                    let found = FoundFixture {
+                        exposures,
+                        source: FixtureSource::Project,
+                        specializations: vec![specialization],
+                    };
+                    (fixture, found)
+                })
                 .collect(),
         )
     }
@@ -788,7 +847,7 @@ fn home_fixture_lookup<'db>(
     for class in classes.iter().skip(start) {
         match fixtures::class_fixtures(db, *class, name, excluded) {
             fixtures::ScopeFixtures::Found(fixtures) => {
-                let lookup = FixtureLookup::found(fixtures, FixtureSource::Project);
+                let lookup = FixtureLookup::found_in_class(db, fixtures, *class);
                 return home_order(db, &node, definition, name, is_own_name, lookup);
             }
             fixtures::ScopeFixtures::Undetermined => {
@@ -935,13 +994,23 @@ fn combine<'db>(lookups: Vec<NodeLookup<'db>>) -> Option<FixtureLookup<'db>> {
             FixtureLookup::Request => request = true,
             FixtureLookup::Found(more) => {
                 for (fixture, more) in more {
-                    let found = found.entry(fixture).or_insert(FoundFixture {
-                        exposures: Vec::new(),
-                        source: more.source,
-                    });
+                    let found = match found.entry(fixture) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(more);
+                            continue;
+                        }
+                        Entry::Occupied(entry) => entry.into_mut(),
+                    };
                     for exposure in more.exposures {
                         if !found.exposures.contains(&exposure) {
                             found.exposures.push(exposure);
+                        }
+                    }
+                    // the nodes may collect the test under classes that specialize the fixture's
+                    // class differently, and the parameter is given what it provides under any
+                    for specialization in more.specializations {
+                        if !found.specializations.contains(&specialization) {
+                            found.specializations.push(specialization);
                         }
                     }
                 }
@@ -1291,7 +1360,7 @@ fn lookup_in_scopes<'db>(
     for class in classes.iter().skip(start) {
         match fixtures::class_fixtures(db, *class, name, excluded) {
             fixtures::ScopeFixtures::Found(fixtures) => {
-                return FixtureLookup::found(fixtures, FixtureSource::Project);
+                return FixtureLookup::found_in_class(db, fixtures, *class);
             }
             fixtures::ScopeFixtures::Undetermined => {
                 return FixtureLookup::Undetermined(Unread::Fixtures(UnreadScope::Class(*class)));
@@ -1314,7 +1383,7 @@ fn lookup_in_classes_then_modules<'db>(
     for class in classes {
         match fixtures::class_fixtures(db, *class, name, None) {
             fixtures::ScopeFixtures::Found(fixtures) => {
-                return FixtureLookup::found(fixtures, FixtureSource::Project);
+                return FixtureLookup::found_in_class(db, fixtures, *class);
             }
             fixtures::ScopeFixtures::Undetermined => {
                 return FixtureLookup::Undetermined(Unread::Fixtures(UnreadScope::Class(*class)));
@@ -1433,7 +1502,7 @@ fn plugin_lookup<'db>(
                 .into_iter()
                 .map(|(fixture, exposures)| {
                     let source = FixtureSource::of_plugin_fixture(db, fixture);
-                    (fixture, FoundFixture { exposures, source })
+                    (fixture, FoundFixture::unspecialized(exposures, source))
                 })
                 .collect(),
         ),

@@ -26,14 +26,14 @@ use super::collected_role;
 use super::fixture_values::{fixture_value_request, home_fixture_value_request};
 use super::nodes::CollectionNode;
 use super::values::{self, PassedValue};
-use super::verification::{self, SiteValue};
+use super::verification::{self, SiteFixture, SiteValue};
 use super::{
-    FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureResolution, FixtureSource,
-    ParametrizedValue, ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type,
-    home_lookup, home_parametrized_values, injected_parameter_type, is_fixture_request,
-    is_own_name, missing_request_param, missing_under, node_id, parametrized_values,
-    report_unknown_fixture, request_param_site, requested_fixture_names, requests_may_be_recursive,
-    resolution_of, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
+    FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureResolution, ParametrizedValue,
+    ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type, home_lookup,
+    home_parametrized_values, injected_parameter_type, is_fixture_request, is_own_name,
+    missing_request_param, missing_under, node_id, parametrized_values, report_unknown_fixture,
+    request_param_site, requested_fixture_names, requests_may_be_recursive, resolution_of,
+    resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
 use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
 use crate::types::context::InferContext;
@@ -401,7 +401,7 @@ impl<'db, 'a> Checks<'db, 'a> {
                     (
                         provided,
                         Passed::Fixture {
-                            fixture: fixtures.first().map(|(fixture, _)| *fixture),
+                            fixture: fixtures.first().map(|fixture| fixture.definition),
                             dynamic: *dynamic,
                         },
                     )
@@ -1095,7 +1095,7 @@ impl<'db> Checks<'db, '_> {
                     };
                     (
                         provided,
-                        fixtures.first().map(|(fixture, _)| *fixture),
+                        fixtures.first().map(|fixture| fixture.definition),
                         *dynamic,
                         None,
                     )
@@ -1206,15 +1206,22 @@ fn provided_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     node: &CollectionNode<'db>,
-    fixtures: &[(Definition<'db>, FixtureSource)],
+    fixtures: &[SiteFixture<'db>],
 ) -> Option<Type<'db>> {
     let provided: Vec<Type<'db>> = fixtures
         .iter()
-        .map(|(fixture, source)| {
+        .map(|fixture| {
             // what a fixture provides is recovered from its body, whose own requests are typed the
             // same way, so typing them goes as deep as the fixtures go
             stacker::maybe_grow(FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, || {
-                fixture_value_type(db, env, node.module, *fixture, *source, None)
+                fixture_value_type(
+                    db,
+                    env,
+                    node.module,
+                    fixture.definition,
+                    fixture.source,
+                    fixture.specialization,
+                )
             })
         })
         .collect::<Option<_>>()?;
