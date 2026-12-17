@@ -3522,8 +3522,9 @@ pub(in crate::types) fn parametrized_values<'db>(
 
 /// the values the `parametrize` marks of `function`, a test, pass its parameter `name` directly
 /// where it is written, its home, where every one of them is read (see
-/// [`values::home_direct_values`]): what its body is typed with
-pub(in crate::types) fn home_parametrized_values<'db>(
+/// [`values::home_direct_values`]): what its body is typed with. whether `function` is a test is
+/// read the check pass's way, off the whole project (see [`collected_role`])
+pub(in crate::types) fn parametrized_values_at_home<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     name: &Name,

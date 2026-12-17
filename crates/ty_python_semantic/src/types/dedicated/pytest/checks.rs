@@ -30,8 +30,8 @@ use super::verification::{self, SiteFixture, SiteValue};
 use super::{
     FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureResolution, ParametrizedValue,
     ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type, home_lookup,
-    home_parametrized_values, injected_parameter_type, is_fixture_request, is_own_name,
-    missing_request_param, missing_under, node_id, parametrized_values, report_unknown_fixture,
+    injected_parameter_type, is_fixture_request, is_own_name, missing_request_param, missing_under,
+    node_id, parametrized_values, parametrized_values_at_home, report_unknown_fixture,
     request_param_site, requested_fixture_names, requests_may_be_recursive, resolution_of,
     resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
@@ -197,7 +197,7 @@ impl<'db, 'a> Checks<'db, 'a> {
             // a name a `parametrize` mark passes directly is no fixture's. what the home passes is
             // checked wherever it is read, though another node's marks may not be: those nodes are
             // checked as their items are
-            let home_values = home_parametrized_values(db, function, name);
+            let home_values = parametrized_values_at_home(db, function, name);
             if home_reached && let Some(values) = &home_values {
                 self.check_parametrized_values(scope, parameter, name, values);
             }
