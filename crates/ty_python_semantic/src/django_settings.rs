@@ -18,17 +18,19 @@ use ruff_db::system::SystemPath;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
     ModuleName, file_to_module, resolve_module, resolve_module_for_import_from,
 };
 
-use crate::django_registry::settings::{SettingRead, module_settings};
+use crate::django_registry::settings::{SettingRead, is_project_module, module_settings};
 use crate::django_registry::{GLOBAL_SETTINGS, resolve_real};
 use crate::place::{ModuleGlobals, imported_symbol};
 use crate::types::ProgramEnvironment;
-use crate::types::definition_resolution::{ImportAliasResolution, resolve_definition};
+use crate::types::definition_resolution::{
+    ImportAliasResolution, find_symbol_in_scope, resolve_definition,
+};
 use crate::types::ide_support::{ResolvedDefinition, definitions_for_name};
 use crate::types::{ClassType, Type};
 use crate::{Db, HasType, SemanticModel};
@@ -495,6 +497,141 @@ pub fn setting_read_definitions<'db>(
     let name = setting_at(model, expression)?;
     let definitions = definitions_of_setting(model, &name, alias_resolution);
     (!definitions.is_empty()).then_some(definitions)
+}
+
+/// every setting django gives a default in `django.conf.global_settings`, found for `model`'s
+/// file, in the order the module binds them
+pub fn default_setting_names(model: &SemanticModel<'_>) -> Vec<Name> {
+    let db = model.db();
+    let Some(defaults) = resolve_real(
+        db,
+        model.program_file().as_importing_file(db),
+        GLOBAL_SETTINGS,
+    ) else {
+        return Vec::new();
+    };
+    let scope = global_scope(db, db.program_file(defaults));
+    place_table(db, scope)
+        .symbols()
+        .filter(|symbol| symbol.is_bound() && is_setting_name(symbol.name()))
+        .map(|symbol| symbol.name().clone())
+        .collect()
+}
+
+/// how a global `file` binds at its top level reaches the settings module, `None` where none
+/// does: `file` is the settings module, or a module of the project's the settings module gets
+/// every global of by star imports
+///
+/// a module that binds `__all__` gives a star import of it only the names it lists, and a
+/// basedpython module gives one only the names it binds itself, so neither passes on what it
+/// gets by a star import of its own
+pub fn settings_writes(db: &dyn Db, file: File) -> Option<SettingsWrites> {
+    let settings = db.django_settings_file()?;
+    let mut writes = SettingsWrites {
+        star_imports: Vec::new(),
+    };
+    let mut path = Vec::new();
+    find_star_import_paths(db, settings, file, &mut path, &mut writes).then_some(writes)
+}
+
+/// the star imports a global of a split settings module takes on its way to the settings
+/// module, every one of each way there is
+#[derive(Debug)]
+pub struct SettingsWrites {
+    star_imports: Vec<(File, TextRange)>,
+}
+
+impl SettingsWrites {
+    /// whether the settings module takes `name` off the module these are the writes of, were it
+    /// to bind it: no module on the way binds the name itself after the star import it gets the
+    /// module's globals by, which would hide it
+    pub fn reach(&self, db: &dyn Db, name: &str) -> bool {
+        self.star_imports.iter().all(|(module, import)| {
+            let program_file = db.program_file(*module);
+            let parsed = parsed_module(db, program_file.python_file(db)).load(db);
+            find_symbol_in_scope(db, global_scope(db, program_file), name)
+                .iter()
+                .all(|definition| definition.full_range(db, &parsed).start() < import.end())
+        })
+    }
+}
+
+/// adds to `writes` the star imports of each way from `module` to `file`, `path` being the ones
+/// taken to reach `module`, and says whether there is one
+fn find_star_import_paths(
+    db: &dyn Db,
+    module: File,
+    file: File,
+    path: &mut Vec<(File, TextRange)>,
+    writes: &mut SettingsWrites,
+) -> bool {
+    if module == file {
+        writes.star_imports.extend(path.iter().copied());
+        return true;
+    }
+    if path.iter().any(|(importing, _)| *importing == module)
+        || (!path.is_empty() && module.source_type(db).is_basedpython())
+    {
+        return false;
+    }
+    let mut found = false;
+    for (imported, import) in star_imported_modules(db, module) {
+        if !is_project_module(db, imported) || binds_dunder_all(db, imported) {
+            continue;
+        }
+        path.push((module, import));
+        found |= find_star_import_paths(db, imported, file, path, writes);
+        path.pop();
+    }
+    found
+}
+
+/// the modules the top level of `file` star-imports from, with the import of each
+fn star_imported_modules(db: &dyn Db, file: File) -> Vec<(File, TextRange)> {
+    struct StarImports<'a> {
+        found: Vec<&'a ast::StmtImportFrom>,
+    }
+
+    impl<'a> Visitor<'a> for StarImports<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                // what a function or a class body imports is its own
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                Stmt::ImportFrom(import)
+                    if import.names.iter().any(|alias| alias.name.as_str() == "*") =>
+                {
+                    self.found.push(import);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, _expr: &'a Expr) {}
+    }
+
+    let parsed = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
+    let mut imports = StarImports { found: Vec::new() };
+    imports.visit_body(parsed.suite());
+    let importing = ImportingFile::File(
+        file,
+        crate::types::context::chosen_resolver_environment(db, file),
+    );
+    imports
+        .found
+        .into_iter()
+        .filter_map(|import| {
+            let imported = resolve_module_for_import_from(db, importing, import)?.file(db)?;
+            Some((imported, import.range()))
+        })
+        .collect()
+}
+
+/// whether the top level of `file` binds `__all__`
+fn binds_dunder_all(db: &dyn Db, file: File) -> bool {
+    let table = place_table(db, global_scope(db, db.program_file(file)));
+    table
+        .symbol_id("__all__")
+        .is_some_and(|symbol| table.symbol(symbol).is_bound())
 }
 
 /// the text of the value the one top-level assignment of `name` in `file` gives it

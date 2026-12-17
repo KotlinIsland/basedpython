@@ -555,7 +555,7 @@ impl Interpreter<'_> {
 }
 
 /// whether `file` is one of the project's own modules, rather than a library's
-fn is_project_module(db: &dyn Db, file: File) -> bool {
+pub(crate) fn is_project_module(db: &dyn Db, file: File) -> bool {
     ty_module_resolver::file_to_module(db, db.program_file(file).resolver_file(db))
         .and_then(|module| module.search_path(db))
         .is_some_and(ty_module_resolver::SearchPath::is_first_party)

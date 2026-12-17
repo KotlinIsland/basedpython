@@ -373,19 +373,9 @@ fn django_hover_docs<'db>(
             model.program_file().as_importing_file(db),
             &name,
         )?;
-        let mut facts = vec![match summary.default {
-            Some(default) if is_inline_code(&default) => format!("django's default: `{default}`"),
-            Some(_) => "django gives a default in `django.conf.global_settings`".to_string(),
-            None => "django gives no default".to_string(),
-        }];
-        match summary.set_by_project {
-            Some(true) => facts.push("the project's settings set it".to_string()),
-            Some(false) => {
-                facts.push("the project's settings leave it at django's default".to_string());
-            }
-            None => {}
-        }
-        return Some(HoverContent::Docstring(Docstring::new(facts.join(" · "))));
+        return Some(HoverContent::Docstring(Docstring::new(setting_facts(
+            summary,
+        ))));
     }
 
     let mut definitions = declared?.iter();
@@ -433,6 +423,23 @@ fn django_hover_docs<'db>(
         facts.push(format!("help text: {help_text}"));
     }
     (!facts.is_empty()).then(|| HoverContent::Docstring(Docstring::new(facts.join(" · "))))
+}
+
+/// what the editor says of a setting: django's default for it, and whether the project sets it
+pub(crate) fn setting_facts(summary: django_settings::SettingSummary) -> String {
+    let mut facts = vec![match summary.default {
+        Some(default) if is_inline_code(&default) => format!("django's default: `{default}`"),
+        Some(_) => "django gives a default in `django.conf.global_settings`".to_string(),
+        None => "django gives no default".to_string(),
+    }];
+    match summary.set_by_project {
+        Some(true) => facts.push("the project's settings set it".to_string()),
+        Some(false) => {
+            facts.push("the project's settings leave it at django's default".to_string());
+        }
+        None => {}
+    }
+    facts.join(" · ")
 }
 
 /// whether `text` reads as itself in a markdown code span

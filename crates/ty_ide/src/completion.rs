@@ -41,7 +41,7 @@ use ty_python_semantic::types::{SpecialFormType, UnionType};
 use ty_python_semantic::{
     Completion as SemanticCompletion, FixtureCompletion, HasDefinition, NameKind, ParameterSlot,
     ResolvedDefinition, SemanticModel, SubscriptTypeArguments, default_lint_registry,
-    fixture_parameter_completions, fixture_string_completions, implicit_names,
+    django_settings, fixture_parameter_completions, fixture_string_completions, implicit_names,
     suppression_code_written_at,
     types::{CycleDetector, KnownClass, Type},
 };
@@ -52,6 +52,7 @@ use crate::common_aliases;
 use crate::django_template::django_string_completions;
 use crate::docstring::Docstring;
 use crate::goto::Definitions;
+use crate::hover::setting_facts;
 use crate::import_order;
 use crate::override_members;
 use crate::pytest_markers::offered_markers;
@@ -284,9 +285,15 @@ pub fn completion<'db>(
                 } else {
                     Vec::new()
                 };
-                // only basedpython's implicit names and the aliases above have to know what the
-                // scope already carries, so nothing else pays for collecting it
-                let collect_in_scope = source_type.is_basedpython() || !aliases.is_empty();
+                let settings_writes = (context.cursor.is_at_statement_start()
+                    && context.cursor.is_at_module_level())
+                .then(|| django_settings::settings_writes(db, file))
+                .flatten();
+                // only basedpython's implicit names, the aliases above and django's settings have
+                // to know what the scope already carries, so nothing else pays for collecting it
+                let collect_in_scope = source_type.is_basedpython()
+                    || !aliases.is_empty()
+                    || settings_writes.is_some();
                 let mut in_scope = FxHashSet::default();
                 for semantic_completion in model.scoped_completions(scoped.node) {
                     let module_dependency_kind = if semantic_completion.builtin {
@@ -303,6 +310,9 @@ pub fn completion<'db>(
                     );
                 }
                 add_keyword_completions(db, &env, &mut completions);
+                if let Some(writes) = &settings_writes {
+                    add_django_setting_completions(&model, writes, &in_scope, &mut completions);
+                }
                 add_type_keyword_completions(
                     &context.cursor,
                     &model,
@@ -5319,6 +5329,35 @@ fn add_fixture_completions<'db>(
                 .context_specific(true)
                 .docstring(documentation),
         );
+    }
+}
+
+/// adds the settings django gives a default that the module doesn't bind yet and that, written at
+/// the cursor, would be a global the settings module takes, which django copies off it
+fn add_django_setting_completions<'db>(
+    model: &SemanticModel<'db>,
+    writes: &django_settings::SettingsWrites,
+    in_scope: &FxHashSet<CompactString>,
+    completions: &mut Completions<'db>,
+) {
+    let db = model.db();
+    for name in django_settings::default_setting_names(model) {
+        if in_scope.contains(name.as_str())
+            || !completions.query.is_match(name.as_str())
+            || !writes.reach(db, &name)
+        {
+            continue;
+        }
+        let mut builder = Completion::builder(name.as_str())
+            .kind(CompletionKind::Constant)
+            .detail("django setting")
+            .context_specific(true);
+        if let Some(summary) =
+            django_settings::setting_summary(db, model.program_file().as_importing_file(db), &name)
+        {
+            builder = builder.documentation(setting_facts(summary));
+        }
+        completions.add(builder);
     }
 }
 
@@ -13505,6 +13544,97 @@ template_name = "<CURSOR>"
         );
 
         assert_snapshot!(builder.build().snapshot(), @"<No completions found>");
+    }
+
+    /// a statement of the settings module's top level offers the settings django gives a default
+    /// that the module doesn't set yet, with what django defaults them to
+    #[test]
+    fn django_settings_module_offers_djangos_settings() {
+        let builder = crate::tests::django_settings_test(&[(
+            "project/settings.py",
+            "ALLOWED_HOSTS = ['example.com']\n<CURSOR>\n",
+        )])
+        .completion_test_builder()
+        .skip_keywords()
+        .skip_builtins()
+        .skip_auto_import()
+        .type_signatures();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"
+        DEBUG :: django setting
+        USE_TZ :: django setting
+        ALLOWED_HOSTS :: list[str]
+        ");
+        let documentation = test
+            .completions()
+            .iter()
+            .find(|completion| completion.name == "DEBUG")
+            .and_then(|completion| completion.documentation.as_ref())
+            .expect("django's default for `DEBUG`");
+        assert_snapshot!(documentation.render(crate::MarkupKind::PlainText), @"django's default: `False` · the project's settings leave it at django's default");
+    }
+
+    /// the settings of split settings are written in a module the settings module star-imports
+    #[test]
+    fn django_settings_module_of_split_settings_offers_djangos_settings() {
+        let builder = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEBUG = False\nUSE_<CURSOR>\n"),
+            ("project/settings.py", "from .base import *\n"),
+        ])
+        .completion_test_builder()
+        .skip_keywords()
+        .skip_builtins()
+        .skip_auto_import()
+        .type_signatures();
+
+        assert_snapshot!(builder.build().snapshot(), @"USE_TZ :: django setting");
+    }
+
+    /// a setting the settings module binds after the star import of a split settings module
+    /// is the settings module's, whatever that module binds, where one it binds before the star
+    /// import is the split module's
+    #[test]
+    fn django_settings_of_split_settings_the_settings_module_binds_later_are_not_offered() {
+        let builder = crate::tests::django_settings_test(&[
+            ("project/base.py", "S<CURSOR>\n"),
+            (
+                "project/settings.py",
+                "USE_TZ = False\n\nfrom .base import *\n\nALLOWED_HOSTS = []\n",
+            ),
+        ])
+        .completion_test_builder()
+        .skip_keywords()
+        .skip_builtins()
+        .skip_auto_import()
+        .type_signatures();
+
+        let completions = builder.build();
+        completions.contains("USE_TZ");
+        completions.not_contains("ALLOWED_HOSTS");
+    }
+
+    /// a name written anywhere but as a global the settings module binds is no setting: in a
+    /// function, in an expression, and in a module the settings module doesn't star-import
+    #[test]
+    fn django_settings_are_offered_only_where_a_global_of_the_settings_is_written() {
+        for (path, source) in [
+            ("project/settings.py", "def f():\n    USE_<CURSOR>\n"),
+            ("project/settings.py", "DEBUG = USE_<CURSOR>\n"),
+            ("project/other.py", "USE_<CURSOR>\n"),
+        ] {
+            let mut builder = crate::tests::django_settings_test(&[]);
+            if path != "project/settings.py" {
+                builder.source("project/settings.py", "DEBUG = True\n");
+            }
+            builder.source(path, source);
+            let test = builder
+                .completion_test_builder()
+                .skip_keywords()
+                .skip_builtins()
+                .skip_auto_import();
+            test.build().not_contains("USE_TZ");
+        }
     }
 
     #[test]
