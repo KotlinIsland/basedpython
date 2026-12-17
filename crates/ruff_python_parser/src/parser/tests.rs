@@ -1269,7 +1269,6 @@ fn basedpython_generic_callable_type() {
         };
         let spelled = callable
             .type_params()
-            .as_deref()
             .map(|type_params| &source[ruff_text_size::Ranged::range(type_params)])
             .expect("the type parameters should be recorded");
         assert_eq!(spelled, type_params, "type parameters for `{source}`");
