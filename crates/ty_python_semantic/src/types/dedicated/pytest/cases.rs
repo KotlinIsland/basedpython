@@ -209,7 +209,7 @@ pub(super) fn case_options<'db>(
     {
         return None;
     }
-    if *session_may_change_cases(db, module.program(db)) {
+    if session_may_change_cases(db, module.program(db)) {
         return None;
     }
     let mut options: Option<&IdOptions> = None;
@@ -244,9 +244,9 @@ pub(super) fn case_options<'db>(
 /// pytest calls through the configuration (`config.hook`) whatever directory the conftest serves,
 /// or either hook of a plugin any module or conftest it may collect registers, as the hooks of a
 /// plugin are called for every module collected once it is registered
-pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db bool {
+pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     super::project::assert_outside_home("session_may_change_cases");
-    session_may_change_cases_query(db, program)
+    *session_may_change_cases_query(db, program)
 }
 
 /// see [`session_may_change_cases`]

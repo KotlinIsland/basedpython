@@ -1554,12 +1554,9 @@ fn collection_hooks_may_affect<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -
 /// the session sees, through which it may change any test the run collects (see
 /// [`SESSION_COLLECTION_HOOKS`] and [`hooks_may_affect`]). where the project's modules are not
 /// known one may
-pub(super) fn project_conftests_may_change<'db>(
-    db: &'db dyn Db,
-    program: Program<'db>,
-) -> &'db bool {
+pub(super) fn project_conftests_may_change<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
     super::project::assert_outside_home("project_conftests_may_change");
-    project_conftests_may_change_query(db, program)
+    *project_conftests_may_change_query(db, program)
 }
 
 /// see [`project_conftests_may_change`]

@@ -400,7 +400,7 @@ fn class_decorator_supplies_nothing_at<'db>(
 /// another implementation changes the value only by writing that state, which is outside what the
 /// checker reads
 fn values_may_be_changed<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
-    collection_may_be_replaced(db, module) || *project_conftests_may_change(db, module.program(db))
+    collection_may_be_replaced(db, module) || project_conftests_may_change(db, module.program(db))
 }
 
 /// [`values_may_be_changed`], as the body of a test or a fixture of `module` is typed: only the
@@ -1329,7 +1329,7 @@ fn hooks_may_parametrize<'db>(
     classes: &[Definition<'db>],
 ) -> bool {
     hooks_may_parametrize_at_home(db, module, classes)
-        || *session_may_change_cases(db, module.program(db))
+        || session_may_change_cases(db, module.program(db))
 }
 
 /// [`hooks_may_parametrize`], read off the home of a test of `module` collected under `classes`
