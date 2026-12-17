@@ -3258,9 +3258,15 @@ builtin_plugins = {*default_plugins, "pytester"}
 `conftest.py`:
 
 ```py
+import pytest
+
 class Registry: ...
 
 registry = Registry()
+
+@pytest.fixture
+def flow(session) -> int:
+    return 1
 ```
 
 `test_sibling.py`:
@@ -3280,6 +3286,29 @@ class TestSibling:
 
     def test_derived(self, derived) -> None:
         reveal_type(derived)  # revealed: int
+```
+
+A fixture of the class that asks for nothing sets up no fixture it overrides, so a fixture that
+requests it is passed what the class gives, whatever the conftest's `flow` asks for:
+
+`test_flow.py`:
+
+```py
+import pytest
+
+class Flow: ...
+
+class TestPrepare:
+    @pytest.fixture
+    def flow(self) -> Flow:
+        return Flow()
+
+    @pytest.fixture
+    def deployment(self, flow) -> Flow:  # ok
+        reveal_type(flow)  # revealed: Flow
+        return flow
+
+    def test_both(self, deployment, flow) -> None: ...
 ```
 
 ### Where `fixture` returns the function
@@ -3320,9 +3349,15 @@ builtin_plugins = {*default_plugins, "pytester"}
 `conftest.py`:
 
 ```py
+import pytest
+
 class Registry: ...
 
 registry = Registry()
+
+@pytest.fixture
+def flow(session) -> int:
+    return 1
 ```
 
 `test_sibling.py`:
@@ -3342,6 +3377,29 @@ class TestSibling:
 
     def test_derived(self, derived) -> None:
         reveal_type(derived)  # revealed: int
+```
+
+A fixture of the class that asks for nothing sets up no fixture it overrides, so a fixture that
+requests it is passed what the class gives, whatever the conftest's `flow` asks for:
+
+`test_flow.py`:
+
+```py
+import pytest
+
+class Flow: ...
+
+class TestPrepare:
+    @pytest.fixture
+    def flow(self) -> Flow:
+        return Flow()
+
+    @pytest.fixture
+    def deployment(self, flow) -> Flow:  # ok
+        reveal_type(flow)  # revealed: Flow
+        return flow
+
+    def test_both(self, deployment, flow) -> None: ...
 ```
 
 ## A fixture's requests take what its home gives them

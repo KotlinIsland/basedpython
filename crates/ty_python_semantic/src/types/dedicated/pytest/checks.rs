@@ -449,7 +449,7 @@ impl<'db, 'a> Checks<'db, 'a> {
                     }
                     continue;
                 }
-                // pytest fails the item as it sets it up
+                // pytest passes nothing there
                 SiteValue::Missing => continue,
             };
             if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
@@ -1134,7 +1134,7 @@ impl<'db> Checks<'db, '_> {
                     }
                     continue;
                 }
-                // pytest fails the item as it sets it up
+                // pytest passes nothing there
                 SiteValue::Missing => continue,
             };
             if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {

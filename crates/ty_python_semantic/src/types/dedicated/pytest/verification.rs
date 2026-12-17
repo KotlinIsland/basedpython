@@ -65,7 +65,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 
 use super::abstractness::{Abstractness, definition_abstractness};
 use super::arguments::{fixture_argument_names, is_patched};
-use super::chains::{asked_names, may_ask_for};
+use super::chains::{asked_names, may_ask_for, may_ask_for_name};
 use super::closure::{
     ANYIO_BACKEND, added_fixture_names, fixture_requests, is_async, serving_scopes,
     usefixtures_names,
@@ -113,8 +113,8 @@ pub(super) enum SiteValue<'db> {
     Direct(Box<[PassedValue<'db>]>),
     /// a source the checker cannot read may pass the name: the one named
     Undetermined(Unread<'db>),
-    /// no fixture answers the name, so pytest fails the item as it sets it up, passing nothing,
-    /// which `unknown-fixture` reports
+    /// no fixture answers the name, so pytest passes nothing: it fails the item as it sets it up,
+    /// unless it skips the item first
     Missing,
 }
 
@@ -372,7 +372,8 @@ pub(super) fn abstract_fixtures<'db>(
 /// what a request of `name` that the fixture `fixture` makes may take at an item of `node` whose
 /// fixtures may be set up in any order: the fixture the lookup finds from the node, and the one
 /// further out than each fixture of the name that may ask for `fixture`, itself or through others,
-/// while it is still being set up. a fixture of the name asks for the one it overrides
+/// while it is still being set up. a fixture of the name asks for the one it overrides, and a level
+/// further out is set up only while every level before it is, each having asked for the name
 fn levels_reaching<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
@@ -384,6 +385,8 @@ fn levels_reaching<'db>(
     let mut index = 0;
     // the first level is always reachable, unless the fixture is one of the name
     let mut reachable = true;
+    // whether the level may be being set up when `fixture` asks
+    let mut set_up = true;
     loop {
         let level = levels.at(index).clone();
         let FixtureLookup::Found(found) = &level.lookup else {
@@ -401,15 +404,24 @@ fn levels_reaching<'db>(
         if reachable {
             values.extend(site_value(&level));
         }
-        reachable = found
-            .iter()
-            .any(|(level, _)| may_ask_for(db, node, *level, fixture));
+        reachable = set_up
+            && found
+                .iter()
+                .any(|(level, _)| may_ask_for(db, node, *level, fixture));
+        set_up = set_up
+            && found
+                .iter()
+                .any(|(level, _)| may_ask_for_name(db, node, *level, name));
+        if !reachable && !set_up {
+            break;
+        }
         index += 1;
     }
     values
 }
 
-/// the value a request takes from `level`, `None` where it is pytest's own `request`
+/// the value a request takes from `level`, `None` where it is pytest's own `request` and no
+/// binding of a dynamic value nearer may hold a fixture of the name
 fn site_value<'db>(level: &ReplayedLookup<'db>) -> Option<SiteValue<'db>> {
     match &level.lookup {
         FixtureLookup::Found(found) => Some(SiteValue::Fixtures {

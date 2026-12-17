@@ -179,6 +179,33 @@ pub(super) fn may_ask_for<'db>(
     from: Definition<'db>,
     target: Definition<'db>,
 ) -> bool {
+    may_ask(db, node, from, Asked::Fixture(target))
+}
+
+/// whether the fixture `from`, asked for for the tests collected under `node`, may ask, itself or
+/// through the fixtures it asks for, for the name `target` (see [`may_ask_for`])
+pub(super) fn may_ask_for_name<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    from: Definition<'db>,
+    target: &Name,
+) -> bool {
+    may_ask(db, node, from, Asked::Name(target))
+}
+
+/// what [`may_ask`] looks for among the requests
+#[derive(Clone, Copy)]
+enum Asked<'a, 'db> {
+    Fixture(Definition<'db>),
+    Name(&'a Name),
+}
+
+fn may_ask<'db>(
+    db: &'db dyn Db,
+    node: &CollectionNode<'db>,
+    from: Definition<'db>,
+    target: Asked<'_, 'db>,
+) -> bool {
     let env = ProgramEnvironment::from_file(node.module);
     let modules: Vec<_> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
@@ -193,6 +220,11 @@ pub(super) fn may_ask_for<'db>(
             return true;
         };
         for name in names {
+            if let Asked::Name(target) = target
+                && name == target
+            {
+                return true;
+            }
             let mut lookups = vec![lookup_in_scopes(
                 db,
                 &env,
@@ -211,7 +243,9 @@ pub(super) fn may_ask_for<'db>(
                     FixtureLookup::Missing | FixtureLookup::Request => {}
                     FixtureLookup::Found(found) => {
                         for (asked, _) in found {
-                            if asked == target {
+                            if let Asked::Fixture(target) = target
+                                && asked == target
+                            {
                                 return true;
                             }
                             if !levels.insert(asked) {
