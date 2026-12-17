@@ -24967,6 +24967,177 @@ def test_it(tmp_path) -> None:
     reveal_type(tmp_path)  # revealed: bytes
 ```
 
+### A core plugin blocked by name and loaded again by `-p` under its module name
+
+`-p no:legacypath` unregisters the core plugin `legacypath`, so the `LegacyTmpdirPlugin` its
+`pytest_configure` registers is not, and `tmpdir` is missing. `-p _pytest.legacypath` loads the same
+module again under its module name, which the block doesn't name, and its hooks register the plugin
+there too:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir", "legacypath")
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`/.venv/<path-to-site-packages>/_pytest/legacypath.py`:
+
+```py
+import pytest
+
+class LegacyPath: ...
+
+class LegacyTmpdirPlugin:
+    @staticmethod
+    @pytest.fixture
+    def tmpdir() -> LegacyPath:
+        return LegacyPath()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = -p no:legacypath -p _pytest.legacypath
+```
+
+`test_loaded.py`:
+
+```py
+def test_it(tmpdir) -> None:
+    reveal_type(tmpdir)  # revealed: LegacyPath
+```
+
+### A core plugin blocked by name and loaded again by `pytest_plugins` under its module name
+
+A `pytest_plugins` naming the module of a blocked core plugin loads it again in the same way:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ("tmpdir", "legacypath")
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/tmpdir.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def tmp_path() -> bytes:
+    return b""
+```
+
+`/.venv/<path-to-site-packages>/_pytest/legacypath.py`:
+
+```py
+import pytest
+
+class LegacyPath: ...
+
+class LegacyTmpdirPlugin:
+    @staticmethod
+    @pytest.fixture
+    def tmpdir() -> LegacyPath:
+        return LegacyPath()
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = -p no:legacypath
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["_pytest.legacypath"]
+```
+
+`test_named.py`:
+
+```py
+def test_it(tmpdir) -> None:
+    reveal_type(tmpdir)  # revealed: LegacyPath
+```
+
 ### A configuration further out may load a blocked plugin
 
 pytest uses the configuration nearest to what it is asked to run. Running the outer directory here

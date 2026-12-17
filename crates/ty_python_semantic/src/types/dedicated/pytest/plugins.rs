@@ -1312,15 +1312,28 @@ impl<'db> Session<'db> {
         }
     }
 
+    /// registers the class `class` of `_pytest.legacypath` under `name`, as the module's hooks do
+    /// wherever it is registered: as the core plugin `legacypath`, or under its module name where
+    /// `-p no:legacypath` blocks that and `-p _pytest.legacypath` loads it again
     fn register_legacy_plugin(&mut self, name: &str, class: &str) {
         if self.blocked.contains(name) {
             return;
         }
-        let Some(PluginScope::Module(file)) = self
+        let Some(file) = self
             .registrations
             .iter()
-            .find(|registration| registration.registered && &*registration.name == "legacypath")
-            .map(|registration| registration.scope)
+            .find_map(|registration| match registration {
+                Registration {
+                    registered: true,
+                    scope: PluginScope::Module(file),
+                    ..
+                } if file_to_module(self.db, file.resolver_file(self.db))
+                    .is_some_and(|module| module.name(self.db) == "_pytest.legacypath") =>
+                {
+                    Some(*file)
+                }
+                _ => None,
+            })
         else {
             return;
         };
