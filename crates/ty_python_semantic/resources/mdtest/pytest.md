@@ -4384,6 +4384,47 @@ class TestMemory(SharedTests):
         return "memory"
 ```
 
+A type is named only where every test pytest collects is passed one. Where no fixture answers the
+name, pytest fails the test and passes it nothing, so no type is named:
+
+`partial.py`:
+
+```py
+class PartialTests:
+    # snapshot: untyped-fixture-request
+    # error: [unknown-fixture] "No fixture named `store` is defined for the test collected under `test_partial.py::TestWithoutStore`"
+    def test_store(self, store) -> None: ...
+```
+
+```snapshot
+warning[untyped-fixture-request]: `test_store` is not known to be a test where it is written, so `store` is not typed with what pytest passes it
+ --> src/partial.py:4:26
+  |
+4 |     def test_store(self, store) -> None: ...
+  |                          ^^^^^
+  |
+ ::: src/test_partial.py:5:7
+  |
+5 | class TestWithStore(PartialTests):
+  |       ------------- pytest collects the test under `test_partial.py::TestWithStore` through this name
+info: annotate `store` with a type every value pytest may pass it has, to check the body against it
+```
+
+`test_partial.py`:
+
+```py
+import pytest
+
+from partial import PartialTests
+
+class TestWithStore(PartialTests):
+    @pytest.fixture
+    def store(self) -> str:
+        return "memory"
+
+class TestWithoutStore(PartialTests): ...
+```
+
 A test at its home is typed with the fixtures there, so the rule leaves it alone:
 
 `test_home.py`:

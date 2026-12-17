@@ -113,6 +113,9 @@ pub(super) enum SiteValue<'db> {
     Direct(Box<[PassedValue<'db>]>),
     /// a source the checker cannot read may pass the name: the one named
     Undetermined(Unread<'db>),
+    /// no fixture answers the name, so pytest fails the item as it sets it up, passing nothing,
+    /// which `unknown-fixture` reports
+    Missing,
 }
 
 /// a fixture pytest's resolution finds for a value site, read one way: from its source, with the
@@ -406,7 +409,7 @@ fn levels_reaching<'db>(
     values
 }
 
-/// the value a request takes from `level`, `None` where nothing answers it
+/// the value a request takes from `level`, `None` where it is pytest's own `request`
 fn site_value<'db>(level: &ReplayedLookup<'db>) -> Option<SiteValue<'db>> {
     match &level.lookup {
         FixtureLookup::Found(found) => Some(SiteValue::Fixtures {
@@ -425,12 +428,14 @@ fn site_value<'db>(level: &ReplayedLookup<'db>) -> Option<SiteValue<'db>> {
             dynamic: level.dynamic,
         }),
         FixtureLookup::Undetermined(unread) => Some(SiteValue::Undetermined(*unread)),
-        FixtureLookup::Request | FixtureLookup::Missing => {
-            level.dynamic.map(|dynamic| SiteValue::Fixtures {
+        FixtureLookup::Request | FixtureLookup::Missing if let Some(dynamic) = level.dynamic => {
+            Some(SiteValue::Fixtures {
                 fixtures: Box::default(),
                 dynamic: Some(dynamic),
             })
         }
+        FixtureLookup::Request => None,
+        FixtureLookup::Missing => Some(SiteValue::Missing),
     }
 }
 
@@ -878,8 +883,7 @@ impl<'db> Replay<'_, 'db> {
     }
 
     /// what pytest passes a request of `name` made now, setting up the fixtures it finds, `None`
-    /// where no fixture answers it, which `unknown-fixture` reports, or where it is pytest's own
-    /// `request`
+    /// where it is pytest's own `request`
     fn request(&mut self, name: &Name) -> Option<SiteValue<'db>> {
         if name == "request" {
             return None;

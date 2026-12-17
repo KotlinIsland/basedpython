@@ -331,24 +331,23 @@ impl<'db, 'a> Checks<'db, 'a> {
                             None => provided,
                         }),
                     ),
-                    SiteValue::Direct(_) | SiteValue::Undetermined(_) => None,
+                    SiteValue::Direct(_) | SiteValue::Undetermined(_) | SiteValue::Missing => None,
                 };
                 (node, test, value, provided)
             })
             .collect();
-        // an item whose value is not read may pass the home's, so only the others decide whether
-        // no item reaches the site
-        let home_reached = items
-            .iter()
-            .all(|(_, _, value, _)| matches!(value, SiteValue::Undetermined(_)))
-            || items.iter().any(|(_, _, value, provided)| match value {
-                SiteValue::Fixtures { .. } => *provided == Some(home),
-                SiteValue::Direct(values) => matches!(
-                    home_values,
-                    Some(values::DirectValues::Read(home_values)) if home_values == values
-                ),
-                SiteValue::Undetermined(_) => false,
-            });
+        // an item whose value is not read may pass the home's, and one pytest finds no fixture
+        // for passes nothing, so only the others decide whether no item reaches the site
+        let home_reached = items.iter().all(|(_, _, value, _)| {
+            matches!(value, SiteValue::Undetermined(_) | SiteValue::Missing)
+        }) || items.iter().any(|(_, _, value, provided)| match value {
+            SiteValue::Fixtures { .. } => *provided == Some(home),
+            SiteValue::Direct(values) => matches!(
+                home_values,
+                Some(values::DirectValues::Read(home_values)) if home_values == values
+            ),
+            SiteValue::Undetermined(_) | SiteValue::Missing => false,
+        });
         let typed = binding_type(db, definition);
         let annotated = parameter.should_annotation_be_displayed()
             && !parameter.annotated_type().is_inferred_parameter_hole(db);
@@ -450,6 +449,8 @@ impl<'db, 'a> Checks<'db, 'a> {
                     }
                     continue;
                 }
+                // pytest fails the item as it sets it up
+                SiteValue::Missing => continue,
             };
             if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
                 continue;
@@ -998,7 +999,7 @@ impl<'db> Checks<'db, '_> {
                     }
                     continue;
                 }
-                SiteValue::Fixtures { .. } => continue,
+                SiteValue::Fixtures { .. } | SiteValue::Missing => continue,
             };
             let mut passed = Vec::new();
             let mut first = None;
@@ -1133,6 +1134,8 @@ impl<'db> Checks<'db, '_> {
                     }
                     continue;
                 }
+                // pytest fails the item as it sets it up
+                SiteValue::Missing => continue,
             };
             if passed.is_assignable_to(db, env, typed) || reported.contains(&passed) {
                 continue;
