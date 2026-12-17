@@ -14,50 +14,35 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use ruff_db::files::system_path_to_file;
+use ruff_python_ast::name::Name;
+use ty_python_core::definition::DefinitionKind;
+use ty_python_core::{ProgramFile, semantic_index, use_def_map};
 
+use super::{
+    autouse_fixtures_of_tests, collected_pytest_tests, fixture_bindings_for_parameter,
+    indirect_fixture_requests, literal_fixture_requests, pytest_test_cases,
+    unread_fixture_request_conflict,
+};
 use crate::Db;
 use crate::db::tests::{TestDb, TestDbBuilder};
 
-/// the tracked queries that read the whole project which a check of [`PROJECT`] runs. none of
-/// them may run beneath the head of a cycle. this sees a query where it executes: one already
-/// computed before a cycle forms and read again inside it emits no event, which the debug
-/// assertion of every project-wide query covers (see [`super::project`])
-const PROJECT_QUERIES: &[&str] = &[
-    "added_hookspecs_query",
-    "aliased_functions_query",
-    "collected_conftests_query",
-    "collected_elsewhere_query",
-    "collected_files_query",
-    "collected_test_modules_query",
-    "directory_supplies_query",
-    "fixture_argument_names_query",
-    "fixture_lookup_query",
-    "fixture_nodes_query",
-    "function_registrations_query",
-    "item_tree_query",
-    "marked_tests_query",
-    "marker_registry_query",
-    "module_autouse_names_query",
-    "module_collection_query",
-    "module_failures_query",
-    "module_registrations_query",
-    "node_direct_names_query",
-    "node_fixtures_query",
-    "project_collection_query",
-    "project_conftests_query",
-    "project_conftests_may_change_query",
-    "project_conventions_query",
-    "project_importers_query",
-    "project_names_plugins_query",
-    "session_hook_scopes_query",
-    "session_may_change_cases_query",
-    "supplying_modules_query",
-    "test_direct_values_query",
-    "test_marks_query",
-    "test_module_plugins_query",
-    "test_nodes_query",
-    "unknown_fixture_strings_query",
-    "unnamed_module_collection_query",
+/// the project queries (see [`super::classification`]) a check of [`PROJECT`] does not run, each
+/// with why. every other project query runs in it, and none may run beneath the head of a cycle.
+/// this sees a query where it executes: one already computed before a cycle forms and read again
+/// inside it emits no event, which the debug assertion of every project query covers (see
+/// [`super::project`])
+const UNRUN_PROJECT_QUERIES: &[(&str, &str)] = &[
+    (
+        "request_params_query",
+        "its readers need what a fixture's request is passed, which is undetermined where the \
+         project has no python environment: the session's plugins are not known, and any of them \
+         may define a fixture of any name",
+    ),
+    (
+        "session_may_have_loop_factories_query",
+        "it is read only for a test pytest-asyncio may parametrize, and the project's environment \
+         holds no pytest-asyncio",
+    ),
 ];
 
 /// a cycle that has not settled after this many executions of its head is not settling
@@ -302,6 +287,14 @@ def other(client):
 
 def pytest_custom_hook():
     pass
+
+# a plugin a hook registers, whose own hooks register a marker
+class MarkerPlugin:
+    def pytest_configure(self, config):
+        config.addinivalue_line("markers", "slow: a slow test")
+
+def pytest_configure(config):
+    config.pluginmanager.register(MarkerPlugin())
 "#,
     ),
     // a plugin module of the project, which the conftest above names in `pytest_plugins`: what its
@@ -335,9 +328,10 @@ class TestMade:
 "#,
     ),
     // the rest of what pytest's support reads off the project: a fixture named in a string, a mark
-    // whose name pytest refuses as a misspelling of `parametrize`, and (in the conftest above) a
-    // hook pytest does not specify. `request_params` is not reached: with no python environment
-    // the session's plugins are not known, and any of them may bind `request`
+    // whose name pytest refuses as a misspelling of `parametrize`, a `parametrize` mark naming
+    // what only the test's fixtures ask for, and (in the conftest above) a hook pytest does not
+    // specify. `request.param` is not read: with no python environment the session's plugins are
+    // not known, and any of them may bind `request`
     (
         "/src/tests/test_features.py",
         r#"
@@ -346,6 +340,11 @@ import pytest
 @pytest.mark.usefixtures("client")
 @pytest.mark.parameterize
 def test_features(other):
+    pass
+
+# a name the test's fixtures ask for, not the test itself
+@pytest.mark.parametrize("db", ["parametrized"])
+def test_closure(client):
     pass
 "#,
     ),
@@ -495,6 +494,31 @@ struct Cycle {
     ran: BTreeSet<String>,
 }
 
+/// what the editor reads of pytest's support for `file`, outside any check: its tests' cases and
+/// autouse fixtures, the fixtures its parameters and strings name, and whether renaming a fixture
+/// conflicts there
+fn read_as_the_editor_does(db: &TestDb, file: ProgramFile<'_>) {
+    for test in collected_pytest_tests(db, file) {
+        pytest_test_cases(db, &test);
+    }
+    for scope in semantic_index(db, file).scope_ids() {
+        for (_, definition, _) in use_def_map(db, scope).definitions_with_usage() {
+            if matches!(definition.kind(db), DefinitionKind::Parameter(_)) {
+                fixture_bindings_for_parameter(db, definition);
+            }
+        }
+    }
+    autouse_fixtures_of_tests(db, file);
+    literal_fixture_requests(db, file);
+    indirect_fixture_requests(db, file);
+    unread_fixture_request_conflict(
+        db,
+        file,
+        &Name::new_static("db"),
+        &Name::new_static("renamed"),
+    );
+}
+
 fn query_name(debug: &str) -> &str {
     debug.split_once('(').map_or(debug, |(name, _)| name)
 }
@@ -512,8 +536,8 @@ fn project_db() -> anyhow::Result<TestDb> {
     builder.build()
 }
 
-/// checks every file of the project, `first` before the rest, and reads its cycles off salsa's
-/// events, with the names of every query that executed
+/// checks every file of the project, `first` before the rest, then reads each as the editor does,
+/// and reads its cycles off salsa's events, with the names of every query that executed
 ///
 /// a cycle spans the events from its head's `WillExecute` to its `DidFinalizeCycle`. salsa emits
 /// `WillIterateCycle` only from the second iteration on, and a cycle that settles at once emits
@@ -524,9 +548,14 @@ fn check_project_cycles(first: usize) -> anyhow::Result<(Vec<Cycle>, BTreeSet<St
     let mut db = project_db()?;
     db.clear_salsa_events();
     let order = std::iter::once(first).chain((0..PROJECT.len()).filter(|index| *index != first));
+    let mut files = Vec::new();
     for index in order {
         let file = system_path_to_file(&db, PROJECT[index].0)?;
         db.check_file(file);
+        files.push(file);
+    }
+    for file in files {
+        read_as_the_editor_does(&db, db.program_file(file));
     }
     let events = db.take_salsa_events();
     salsa::attach(&db, || {
@@ -576,6 +605,9 @@ fn check_project_cycles(first: usize) -> anyhow::Result<(Vec<Cycle>, BTreeSet<St
 /// that never settles fails the test rather than hanging it
 #[test]
 fn pytest_support_never_ties_the_project_into_one_cycle() {
+    let project_queries = super::classification::classify_pytest_support()
+        .unwrap_or_else(|errors| panic!("{}", errors.join("\n")))
+        .project;
     let mut failures = Vec::new();
     let mut ran_anywhere = BTreeSet::new();
     // each finding, with the first files it is found from
@@ -615,7 +647,7 @@ fn pytest_support_never_ties_the_project_into_one_cycle() {
             let project: Vec<_> = cycle
                 .ran
                 .iter()
-                .filter(|name| PROJECT_QUERIES.contains(&name.as_str()))
+                .filter(|name| project_queries.contains(*name))
                 .cloned()
                 .collect();
             if !project.is_empty() {
@@ -633,14 +665,27 @@ fn pytest_support_never_ties_the_project_into_one_cycle() {
         }
     }
 
-    let unrun: Vec<_> = PROJECT_QUERIES
-        .iter()
-        .filter(|query| !ran_anywhere.contains(**query))
-        .collect();
-    if !unrun.is_empty() {
-        failures.push(format!(
-            "listed project queries that never ran, misspelled or gone: {unrun:?}"
-        ));
+    for query in &project_queries {
+        let listed = UNRUN_PROJECT_QUERIES
+            .iter()
+            .any(|(unrun, _)| *unrun == query.as_str());
+        match (ran_anywhere.contains(query), listed) {
+            (false, false) => failures.push(format!(
+                "the project query `{query}` never ran: give `PROJECT` a shape that runs it, or \
+                 list it in `UNRUN_PROJECT_QUERIES` with why none can"
+            )),
+            (true, true) => failures.push(format!(
+                "the project query `{query}` ran, though `UNRUN_PROJECT_QUERIES` lists it"
+            )),
+            _ => {}
+        }
+    }
+    for (query, _) in UNRUN_PROJECT_QUERIES {
+        if !project_queries.contains(*query) {
+            failures.push(format!(
+                "`UNRUN_PROJECT_QUERIES` lists `{query}`, which is no project query"
+            ));
+        }
     }
     for ((head, project), entries) in beneath {
         failures.push(format!(
