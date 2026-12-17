@@ -3872,10 +3872,49 @@ impl<'db> VarianceInferable<'db> for &Signature<'db> {
             Either::Right(self.parameters.iter().map(parameter_variance))
         };
 
+        // basedpython: a bound on one of the signature's own type parameters can name another
+        // type parameter, as `Y` in `[B: Y](b: B) -> R`. a wider upper bound lets the callable
+        // be called with more, so the bound is contravariant, as a parameter's type is. a
+        // wider lower bound lets it be called with less, and a constraint is one of the
+        // exact types it may be called with. a bound naming a sibling, `R: T` in `def f[T, R:
+        // T]`, is no position of `T` at all: a call solves the two together
+        let binds_typevar = self
+            .generic_context
+            .is_some_and(|generic_context| generic_context.contains(context.db, context.typevar));
+        let bound_variances = self
+            .generic_context
+            .iter()
+            .filter(|_| !binds_typevar)
+            .flat_map(|generic_context| generic_context.variables(context.db))
+            // the bound of a method's `Self` is its class, and the receiver it types is the
+            // instance a member is looked up on, which constrains no variance
+            .filter(|bound_typevar| !bound_typevar.typevar(context.db).is_self(context.db))
+            .flat_map(|bound_typevar| {
+                let typevar = bound_typevar.typevar(context.db);
+                let upper = match typevar.bound_or_constraints(context.db, context.env) {
+                    Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                        vec![bound.with_polarity(TypeVarVariance::Contravariant)]
+                    }
+                    Some(TypeVarBoundOrConstraints::Constraints(constraints)) => constraints
+                        .elements(context.db)
+                        .iter()
+                        .map(|constraint| constraint.with_polarity(TypeVarVariance::Invariant))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                upper.into_iter().chain(
+                    typevar
+                        .lower_bound(context.db)
+                        .map(|lower| lower.with_polarity(TypeVarVariance::Covariant)),
+                )
+            })
+            .map(|bound| bound.build_variance_term(context));
+
         VarianceTerm::join(
             context.db,
-            itertools::chain(
+            itertools::chain!(
                 parameter_variances,
+                bound_variances,
                 Some(self.return_ty.build_variance_term(context)),
             ),
         )

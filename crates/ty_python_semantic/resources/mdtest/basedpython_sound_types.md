@@ -355,18 +355,20 @@ destructured(1)  # error: [invalid-argument-type]
 
 ### calling the parameter itself
 
-calling a parameter asks for a `__call__` shaped like the call, which is what a function has
+calling a parameter asks for a `__call__` shaped like the call, which is what a function has. what
+the call returns is the [call type](./basedpython_deferred_type_ops.md) `fn(1)`, so a call of
+`apply` returns what calling its argument with `1` does
 
 ```by
 def apply(fn):
     return fn(1)
 
-reveal_type(apply)  # revealed: def apply(fn: some protocol(def __call__(self, int, /) -> Unknown)) -> Unknown
+reveal_type(apply)  # revealed: def apply(fn: some protocol(def __call__(self, int, /) -> Unknown)) -> fn(1)
 
 def takes_int(a: int) -> str:
     return ""
 
-apply(takes_int)  # ok
+reveal_type(apply(takes_int))  # revealed: str
 apply(1)  # error: [invalid-argument-type]
 ```
 

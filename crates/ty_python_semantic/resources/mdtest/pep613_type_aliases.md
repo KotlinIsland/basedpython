@@ -1259,7 +1259,7 @@ from typing import TypeAlias
 def make() -> int:
     return 1
 
-Made: TypeAlias = make()  # error: [invalid-type-form] "Function calls are not allowed in type alias definitions"
+Made: TypeAlias = make()  # error: [invalid-type-form] "Function `make` is not valid in a type alias definition"
 
 def g(made: Made):
     reveal_type(made)  # revealed: Unknown

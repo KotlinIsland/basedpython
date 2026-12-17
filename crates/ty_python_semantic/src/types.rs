@@ -12644,6 +12644,33 @@ impl<'db> Type<'db> {
                 reference.apply_type_mapping_impl(db, type_mapping, visitor)
             }
 
+            // the value of a symbolic expression widens where a literal does, to the type it
+            // reduces to: `[f(x)]` with `f: F` and `F: (int) -> str` is a `list[str]`, as `[1]`
+            // is a `list[int]`. it is the value of one particular call, and a list made from it
+            // could be given any other `str` later. a written one, `x: F(int)` or `-> I + 1`,
+            // stays, as a written `Literal[1]` does
+            Type::Deferred(deferred)
+                if *deferred.promotable(db)
+                    && matches!(
+                        type_mapping,
+                        TypeMapping::Promote(
+                            PromotionMode::On,
+                            PromotionKind::Regular {
+                                literals: LiteralPromotion::Widen,
+                                ..
+                            },
+                        )
+                    ) =>
+            {
+                deferred.reduced(db, env).apply_type_mapping_impl(
+                    db,
+                    env,
+                    type_mapping,
+                    tcx,
+                    visitor,
+                )
+            }
+
             // Re-evaluate the deferred operation against the mapped operands: once a
             // specialization substitutes the type parameter, `Dim + 1` with `Dim = 5`
             // folds to `Literal[6]` (and stays symbolic while still unresolved).

@@ -15,8 +15,9 @@ use ruff_text_size::{Ranged, TextRange};
 
 use super::{DeferredExpressionState, InferenceRegion, TypeInferenceBuilder};
 use crate::types::ClassType;
-use crate::types::call::CallArguments;
+use crate::types::call::{CallArguments, CallError};
 use crate::types::dedicated::django;
+use crate::types::deferred::is_symbolic_operand;
 use crate::types::diagnostic::{
     self, CYCLIC_TYPE_ALIAS_DEFINITION, EXPERIMENTAL_SYNTAX, INVALID_INIT_TYPE_VARIABLE,
     INVALID_PARAMSPEC, INVALID_TYPE_FORM, MISSING_ATTRIBUTE, NOT_SUBSCRIPTABLE,
@@ -318,6 +319,46 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .map(|builder| {
                 diagnostic::add_type_expression_reference_link(builder.into_diagnostic(message))
             })
+    }
+
+    /// basedpython: a *call type* — `Fn(A, B)` is the type calling a value of type `Fn` with
+    /// values of types `A` and `B` returns. The callee and the arguments are type expressions,
+    /// so each stands for a value of the type it names, the view a body has of its parameters.
+    ///
+    /// The call is checked against the callee's bound, as the same call in a body is, and a
+    /// call the bound does not admit is reported here. A callee that is still a type parameter
+    /// keeps the call symbolic, so that it is made again with whatever a specialization
+    /// substitutes; any other callee answers it now, as the same call in a body does
+    fn infer_call_type_expression(&mut self, call_expr: &ast::ExprCall) -> Type<'db> {
+        let db = self.db();
+        let env = self.program_environment();
+        let callee = self.infer_type_expression(&call_expr.func);
+        let arguments: Vec<Type<'db>> = call_expr
+            .arguments
+            .args
+            .iter()
+            .map(|argument| self.infer_type_expression(argument))
+            .collect();
+        let return_type = match callee.try_call(
+            db,
+            env,
+            &CallArguments::positional(arguments.iter().copied()),
+        ) {
+            Ok(bindings) => bindings.return_type(db, env),
+            Err(CallError(_, bindings)) => {
+                bindings.report_diagnostics(&self.context, call_expr.into());
+                return Type::unknown();
+            }
+        };
+        if !is_symbolic_operand(callee)
+            || callee
+                .as_typevar()
+                .is_some_and(|typevar| typevar.typevar(db).is_self(db))
+        {
+            return return_type;
+        }
+        let operands = std::iter::once(callee).chain(arguments).collect();
+        DeferredType::build(db, env, &DeferredOperation::Call, operands)
     }
 
     /// basedpython: an [attribute type](crate::types::deferred) whose receiver is
@@ -2035,6 +2076,21 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         &DeferredOperation::Call,
                         operands.into_boxed_slice(),
                     );
+                }
+                // basedpython: a plain call names the type calling a value of the callee's
+                // type with values of the argument types returns, so `Fn(A, B)` (with
+                // `Fn: (A, object) -> object`) is what calling an `Fn` with an `A` and a `B`
+                // gives once `Fn` is known
+                if self.is_basedpython_file()
+                    && !self.in_string_annotation()
+                    && call_expr.arguments.keywords.is_empty()
+                    && call_expr
+                        .arguments
+                        .args
+                        .iter()
+                        .all(|arg| !arg.is_starred_expr())
+                {
+                    return self.infer_call_type_expression(call_expr);
                 }
                 if !self.in_string_annotation() {
                     self.infer_call_expression(call_expr, TypeContext::default());

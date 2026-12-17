@@ -100,6 +100,7 @@ pub(crate) fn map_type_with(
     ty: Type<'_>,
     layouts: &Layouts,
 ) -> Lowered<RType> {
+    let ty = ty.reduce_deferred(db, env);
     // a use-site modifier says something about the *place*, not about what the value
     // is: `A()` infers `final A`, and the thing being laid out is still an `A`. asking
     // `nominal_class_name` through the modifier is what stops a constructed value from
@@ -257,6 +258,11 @@ pub(crate) fn map_type(
     env: &ProgramEnvironment<'_>,
     ty: Type<'_>,
 ) -> Lowered<RType> {
+    // a symbolic type, `f(int)` for the call of a parameter `f`, holds a value of the type it
+    // reduces to, as a type variable holds one of its bound. the symbolic form itself is no
+    // gradual type, so a call of an unannotated `f`, which reduces to `Unknown`, would
+    // otherwise pass every test below and read as `None`
+    let ty = ty.reduce_deferred(db, env);
     // a gradual type is not a proof of anything, so it lands on the widest
     // representation. `object` assumes nothing, which is exactly why it needs no
     // check: the representation invariant only bites when *narrowing*

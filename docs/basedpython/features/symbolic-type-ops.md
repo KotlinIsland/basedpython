@@ -113,9 +113,9 @@ def annotated[I: int](i: I) -> I + 0:
     return i
 ```
 
-`+`, `-`, `*` and the unary operators are decided this way. a method call is
-decided too, by a simpler rule: it stands for itself, so the only body that names
-its value is the one that makes the same call.
+`+`, `-`, `*` and the unary operators are decided this way. a call is decided
+too, by a simpler rule: it stands for itself, so the only body that names its
+value is the one that makes the same call.
 
 ```by
 def starts[S: str](s: S) -> S.startswith("foo"):
@@ -138,11 +138,79 @@ def from_len[I: int](i: I, xs: list[int]) -> I + 1:
     return len(xs) cast! I + 1
 ```
 
+### a new list widens its values
+
+a list built without an expected type widens the value of a literal expression in
+it, so `[1]` is a `list[int]`. it widens the value of a symbolic expression the
+same way, to the type the operation reduces to, since the list could hold any
+other `int` later. a type somebody wrote stays, as a declared `Literal[1]` does:
+
+```by
+def plus[I: int](i: I, x: I + 1):
+    reveal_type([i + 1])    # `list[int]`
+    reveal_type([x])        # `list[I + 1]`
+
+def exact[I: int](i: I) -> list[I + 1]:
+    return [i + 1]          # ok: the return type is what the list is expected to be
+```
+
+## call types
+
+a call in a type position is the type the call returns. the callee and the
+arguments are types, each standing for a value of that type, so `Fn(A)` is what
+calling an `Fn` with an `A` gives:
+
+```by
+def apply[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A):
+    return fn(a)
+
+def length(s: str) -> int:
+    return len(s)
+
+reveal_type(apply(length, "abc"))   # `int`
+reveal_type(apply(len, "abc"))      # `Literal[3]`
+```
+
+while the callee is a type parameter the call is kept symbolic, and each call of
+`apply` makes it again with the function it was given. the call is checked
+against the parameter's bound, as `I + 1` needs `I` to support `+`, so the bound
+is what says how the body may call it:
+
+```by
+def pair[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A, A):   # error: too many positional arguments
+    return fn(a, a)                                         # error: too many positional arguments
+```
+
+a returned callable makes the call when it is called, which is what a partial
+application needs: the type of `b` is only known once one is passed. `B: Y`
+bounds it by the second parameter of the function given, so a `partial` of
+`concat` takes only a `str`
+
+```by
+def partial[A, Y, Fn: (A, Y) -> object, B: Y](fn: Fn, a: A) -> (b: B) -> Fn(A, B):
+    return lambda b: fn(a, b)
+
+def choose[T](x: T | None, y: T) -> T | None:
+    return x if x is not None else y
+
+def concat(a: int, b: str) -> bytes:
+    return b""
+
+reveal_type(partial(concat, 1)("x"))    # `bytes`
+reveal_type(partial(choose, None)(2))   # `Literal[2] | None`
+partial(concat, 1)(b"x")                # error: `b"x"` does not satisfy the bound `str`
+```
+
+a callee that is a function rather than a type parameter answers the call where
+it is written, so `(typeof f)(int)` is the type `f` returns for an `int`
+
 ## polyfill
 
 there is no runtime construct: the operation is resolved at transpile time and
 the result type is written directly into the output. `Literal` is imported from
-`typing` when a folded result needs it
+`typing` when a folded result needs it. an operation that is still symbolic is
+written as the type it reads as before it is specialized, so `-> Fn(A)` above is
+`-> object`
 
 an operation written inside an f-string value, such as the type a `cast` names,
 is written there as the type it folds to. before python 3.12 a replacement field

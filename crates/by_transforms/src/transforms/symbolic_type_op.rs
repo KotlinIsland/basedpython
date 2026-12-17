@@ -149,8 +149,8 @@ impl TypeExprVisitor for FoldCollector<'_> {
         }
         // some forms *must* be replaced, because their source spelling names nothing at
         // runtime: a `type def` application (its declaration is erased, so the name would
-        // dangle) and an attribute type (`T.a` is an attribute access on a `TypeVar`
-        // object). `Any` is the honest spelling when the resolved type has none the output
+        // dangle), an attribute type (`T.a` is an attribute access on a `TypeVar` object)
+        // and a call type (`Fn(A)` calls a `TypeVar` object). `Any` is the honest spelling when the resolved type has none the output
         // can resolve — a deferred application, or a member python cannot write down such
         // as a bound method or a callable, which ty renders in arrow form. anything else
         // keeps its source so ty's own diagnostic stands.
@@ -160,8 +160,9 @@ impl TypeExprVisitor for FoldCollector<'_> {
         // `Array[int]`), the `.by` file keeps the precise type either way, and the
         // transpiler has no warning channel — only hard errors, which would reject
         // perfectly good source
-        let must_replace =
-            self.types.is_type_fn_application(expr) || self.types.is_attribute_type(expr);
+        let must_replace = self.types.is_type_fn_application(expr)
+            || self.types.is_attribute_type(expr)
+            || expr.is_call_expr();
         let spelled = self
             .types
             .symbolic_type_fold(expr, self.min_version)
@@ -799,6 +800,39 @@ mod tests {
             indoc! {"
                 from typing import Literal
                 d: Literal[True]
+            "},
+        );
+    }
+
+    #[test]
+    fn call_type_folds_to_its_reduced_type() {
+        // `Fn(A)` would call a `TypeVar` object at import, so the call type is written as
+        // the type it reads as before `Fn` is known
+        check_py312(
+            indoc! {"
+                def apply[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A):
+                    return fn(a)
+            "},
+            indoc! {"
+                from typing import Callable
+                def apply[A, Fn: Callable[[A], object]](fn: Fn, a: A) -> object:
+                    return fn(a)
+            "},
+        );
+    }
+
+    #[test]
+    fn concrete_call_type_folds_to_its_result() {
+        check_py312(
+            indoc! {"
+                def f(x: int) -> str:
+                    return ''
+                y: (typeof f)(int) = ''
+            "},
+            indoc! {"
+                def f(x: int) -> str:
+                    return ''
+                y: str = ''
             "},
         );
     }

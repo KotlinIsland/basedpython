@@ -13344,7 +13344,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.basedpython_chain_result(call_expression, return_type, in_chain)
     }
 
-    /// basedpython: keep a method call on a symbolic receiver symbolic.
+    /// basedpython: keep a method call on a symbolic receiver, or a call of a symbolic callee,
+    /// symbolic.
     ///
     /// This is the value-level counterpart of the [`DeferredOperation::Call`] a type
     /// expression builds, the way `-i` is the counterpart of `-> -I` and `x.a` of `T.a`.
@@ -13373,10 +13374,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         {
             return return_type;
         }
-        let ast::Expr::Attribute(method) = &*call_expression.func else {
-            return return_type;
+        // a method call is symbolic through its receiver, a plain call through its callee: a
+        // value of a type parameter's type, `f` in `def g[Fn: (int) -> object](f: Fn)`, which
+        // the call type `Fn(int)` names
+        let receiver_expression = match &*call_expression.func {
+            ast::Expr::Attribute(method) => &method.value,
+            callee => callee,
         };
-        let Some(receiver) = self.try_expression_type(&method.value) else {
+        let Some(receiver) = self.try_expression_type(receiver_expression) else {
             return return_type;
         };
         // the receiver has to be symbolic on its own, not merely to mention a type
@@ -13402,7 +13407,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             env,
             &DeferredOperation::Call,
             operands.into_boxed_slice(),
-        );
+        )
+        .into_promotable_deferred(self.db());
         // a call that turned out not to defer was already answered by the inference above,
         // which saw the arguments in context; re-deriving it from the operands could only
         // lose information
@@ -18651,6 +18657,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     &DeferredOperation::Unary(op),
                     Box::new([operand_type]),
                 )
+                .into_promotable_deferred(self.db())
             }
             (_, Type::Deferred(deferred)) => deferred.reduced(self.db(), env),
             (_, Type::RecursiveVar(_)) => {

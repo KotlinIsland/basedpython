@@ -1981,6 +1981,13 @@ fn fmt_deferred_operation<'db>(
         Type::Deferred(nested) if nested.is_checked(db) => {
             fmt_deferred_operation(db, env, nested, settings, minimum, f)
         }
+        // `|` and `&` bind looser than every operator, so a union a loop built up as an
+        // operand reads `(0 | I) + 1` rather than `0 | I + 1`. an argument needs nothing
+        Type::Union(_) | Type::Intersection(_) if minimum > 0 => {
+            f.write_char('(')?;
+            ty.display_with(db, env, settings.clone()).fmt_detailed(f)?;
+            f.write_char(')')
+        }
         _ => ty.display_with(db, env, settings.clone()).fmt_detailed(f),
     };
 
@@ -2021,9 +2028,31 @@ fn fmt_deferred_operation<'db>(
             }
             f.write_char(')')?;
         }
+        // a plain call reads back as the call type it was written as, `Fn@f(A@f, B)`. a
+        // specialization can make the callee a function, which reads as its name, or any
+        // other callable type, which is parenthesised since it would otherwise run into the
+        // argument list
+        (DeferredOperation::Call, [callee, args @ ..]) => {
+            match callee {
+                Type::FunctionLiteral(function) => f.write_str(function.name(db))?,
+                Type::TypeVar(_) => operand(f, *callee, receiver)?,
+                _ => {
+                    f.write_char('(')?;
+                    operand(f, *callee, 0)?;
+                    f.write_char(')')?;
+                }
+            }
+            f.write_char('(')?;
+            for (index, arg) in args.iter().enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                operand(f, *arg, 0)?;
+            }
+            f.write_char(')')?;
+        }
         // `is_checked` admits no other shape; a deferral built with the wrong operand
-        // count, or a call through a callee that names no receiver, is still better
-        // shown reduced than not at all
+        // count is still better shown reduced than not at all
         _ => Type::Deferred(deferred)
             .reduce_deferred(db, env)
             .display_with(db, env, settings.clone())

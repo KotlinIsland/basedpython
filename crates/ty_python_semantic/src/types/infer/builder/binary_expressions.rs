@@ -779,12 +779,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     && is_integer_operand(db, env, left)
                     && is_integer_operand(db, env, right) =>
             {
-                Some(DeferredType::build(
-                    db,
-                    env,
-                    &DeferredOperation::Binary(op),
-                    Box::new([left, right]),
-                ))
+                Some(
+                    DeferredType::build(
+                        db,
+                        env,
+                        &DeferredOperation::Binary(op),
+                        Box::new([left, right]),
+                    )
+                    .into_promotable_deferred(db),
+                )
             }
             (Type::Deferred(deferred), _, _) => visitor.visit(db, (left_ty, op, right_ty), || {
                 self.infer_binary_expression_type_impl(

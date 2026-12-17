@@ -51,6 +51,7 @@ use crate::types::match_type::{MatchTypeOutcome, evaluate_match_type};
 use crate::types::type_fn::{
     TypeFnArguments, TypeFnOutcome, declared_return_type, evaluate_type_fn,
 };
+use crate::types::typevar::TypeVarSet;
 use crate::types::{KnownClass, KnownInstanceType, TypeContext};
 use crate::{Db, FxOrderMap};
 
@@ -133,12 +134,20 @@ impl DeferredOperation {
     }
 }
 
+/// An operation kept symbolic until a specialization substitutes the type parameters among its
+/// `operands`.
+///
+/// `promotable` is the flag a literal carries: whether the operation is the value of an
+/// expression, which a new list widens to the type it reduces to as it widens `1` to `int`, or a
+/// type somebody wrote, `-> I + 1`, which stays as written. only the outermost operation carries
+/// it, so the operands of two operations that differ only in it are the same types
 #[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
 pub struct DeferredType<'db> {
     #[returns(ref)]
     pub(crate) operation: DeferredOperation,
     #[returns(deref)]
     pub(crate) operands: Box<[Type<'db>]>,
+    pub(crate) promotable: bool,
 }
 
 // The Salsa heap is tracked separately.
@@ -170,8 +179,10 @@ impl<'db> DeferredType<'db> {
         // an operation stands for its operands' values, and whether a literal may be promoted
         // is not part of its value: a body's `s.startswith("foo")` is the call its annotation writes
         for operand in &mut operands {
-            if let Type::LiteralValue(literal) = operand {
-                *literal = literal.to_unpromotable();
+            match operand {
+                Type::LiteralValue(literal) => *literal = literal.to_unpromotable(),
+                Type::Deferred(deferred) => *deferred = deferred.to_unpromotable(db),
+                _ => {}
             }
         }
         if operation
@@ -184,12 +195,20 @@ impl<'db> DeferredType<'db> {
             // per turn round the loop, and a union of those has no fixed point. past the limit
             // the operation stands for the type it already reads as everywhere but under
             // type-mapping, which is what makes the accumulation stop
+            //
+            // an operand that mentions `Divergent`, the type a cycle starts its value from, is
+            // such a value too, and can be nothing else: no type expression spells it. kept
+            // symbolic it would carry the marker past the point where the cycle removes it,
+            // `t = f(t)` reading as `F(0 | Divergent)`
             if operands.iter().any(|operand| {
                 deferral_depth(db, *operand, DEFERRAL_DEPTH_LIMIT) >= DEFERRAL_DEPTH_LIMIT
+                    || any_over_type(db, env, *operand, false, |ty| {
+                        matches!(ty, Type::Divergent(_))
+                    })
             }) {
                 return reduce(db, env, operation, &operands);
             }
-            return Type::Deferred(Self::new(db, operation.clone(), operands));
+            return Type::Deferred(Self::new(db, operation.clone(), operands, false));
         }
         evaluate(db, env, operation, &operands).unwrap_or_else(Type::unknown)
     }
@@ -224,7 +243,31 @@ impl<'db> DeferredType<'db> {
         env: &ProgramEnvironment<'db>,
         operands: Box<[Type<'db>]>,
     ) -> Type<'db> {
-        Self::build(db, env, self.operation(db), operands)
+        let built = Self::build(db, env, self.operation(db), operands);
+        if *self.promotable(db) {
+            built.into_promotable_deferred(db)
+        } else {
+            built
+        }
+    }
+
+    /// this operation as the value of an expression, which a new list widens. see
+    /// [`DeferredType`]
+    fn to_promotable(self, db: &'db dyn Db) -> Self {
+        if *self.promotable(db) {
+            self
+        } else {
+            Self::new(db, self.operation(db).clone(), self.operands(db), true)
+        }
+    }
+
+    /// this operation as a type somebody wrote, which stays as it is
+    fn to_unpromotable(self, db: &'db dyn Db) -> Self {
+        if *self.promotable(db) {
+            Self::new(db, self.operation(db).clone(), self.operands(db), false)
+        } else {
+            self
+        }
     }
 
     /// basedpython: whether this deferral is an attribute type (`T.a`).
@@ -380,6 +423,9 @@ impl<'db> LinearForm<'db> {
         let Type::Deferred(deferred) = ty else {
             return Some(Self::atom(ty));
         };
+        // whether a list may widen an operation says nothing of the value it names, so a
+        // body's `fn(a)` is the call its annotation writes
+        let ty = Type::Deferred(deferred.to_unpromotable(db));
         if !deferred.is_checked_arithmetic(db) {
             return Some(Self::atom(ty));
         }
@@ -423,13 +469,21 @@ impl<'db> LinearForm<'db> {
 }
 
 impl<'db> Type<'db> {
+    /// `self` as the value of an expression, when it is an operation kept symbolic: a new list
+    /// widens it to the type it reduces to, as it widens a literal. any other type is returned
+    /// unchanged
+    #[must_use]
+    pub(crate) fn into_promotable_deferred(self, db: &'db dyn Db) -> Type<'db> {
+        match self {
+            Type::Deferred(deferred) => Type::Deferred(deferred.to_promotable(db)),
+            _ => self,
+        }
+    }
+
     /// Collapse a top-level [`DeferredType`] to its reduced form; any other type is
     /// returned unchanged.
-    pub(crate) fn reduce_deferred(
-        self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-    ) -> Type<'db> {
+    #[must_use]
+    pub fn reduce_deferred(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         match self {
             Type::Deferred(deferred) => deferred.reduced(db, env),
             _ => self,
@@ -438,9 +492,32 @@ impl<'db> Type<'db> {
 }
 
 /// How deeply deferred operations nest inside one another in `ty`, saturating at `limit`.
+///
+/// a union counts as deep as its deepest element, and an intersection as its deepest positive
+/// one. a loop accumulating `t = t + f(i)` gives `t` the type `0 | 0 + F(int)` on its second
+/// turn, so each layer the loop adds sits inside the union of the value the loop started from
+/// and the one it has built so far, and `while t: t = f(t)` narrows that union as well
 fn deferral_depth<'db>(db: &'db dyn Db, ty: Type<'db>, limit: usize) -> usize {
-    let Type::Deferred(deferred) = ty else {
-        return 0;
+    let deepest = |elements: &[Type<'db>]| {
+        elements
+            .iter()
+            .map(|element| deferral_depth(db, *element, limit))
+            .max()
+            .unwrap_or(0)
+    };
+    let deferred = match ty {
+        Type::Deferred(deferred) => deferred,
+        Type::Union(union) => return deepest(union.elements(db)),
+        Type::Intersection(intersection) => {
+            return deepest(
+                &intersection
+                    .positive(db)
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        _ => return 0,
     };
     if limit <= 1 {
         return 1;
@@ -648,10 +725,13 @@ fn evaluate<'db>(
     }
 }
 
-/// Whether `ty` still mentions a type parameter (or a nested deferred operation),
+/// Whether `ty` still mentions a free type parameter (or a nested deferred operation),
 /// meaning an operation over it cannot be evaluated yet.
+///
+/// A type parameter the operand binds itself is not one a specialization substitutes: the
+/// `T` of a generic function `choose[T]` is solved by calling it, so the call `choose(None,
+/// B)` waits for `B` alone.
 fn operand_is_symbolic<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
-    any_over_type(db, env, ty, false, |t| {
-        t.as_typevar().is_some() || matches!(t, Type::Deferred(_))
-    })
+    !matches!(ty.free_typevars(db, env).0, TypeVarSet::None)
+        || any_over_type(db, env, ty, false, |t| matches!(t, Type::Deferred(_)))
 }

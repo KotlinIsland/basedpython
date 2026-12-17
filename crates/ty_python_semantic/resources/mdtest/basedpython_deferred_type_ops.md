@@ -117,6 +117,74 @@ reveal_type(starts("foobar"))  # revealed: True
 reveal_type(starts("bar"))  # revealed: False
 ```
 
+## calls of a type parameter
+
+a plain call in a type expression is the type the call returns. the callee and the arguments are
+type expressions, each standing for a value of the type it names, so `Fn(A)` is what calling an `Fn`
+with an `A` returns. while the callee is a type parameter the call stays symbolic, and a call site
+makes it again with the callee and arguments it specializes
+
+```by
+def apply[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A):
+    return fn(a)
+
+def takes_int(a: int) -> str:
+    return ""
+
+reveal_type(apply(takes_int, 1))  # revealed: str
+reveal_type(apply(len, "abc"))  # revealed: 3
+reveal_type(apply(str.upper, "abc"))  # revealed: LiteralString
+```
+
+## a call is checked against the callee's bound
+
+a call of a type parameter, in a body or in a type expression, is checked against the parameter's
+bound, as `I + 1` needs `I` to support `+`. a bound that admits the call is what lets every
+specialization make it
+
+```by
+def pair[A, Fn: (A) -> object](
+    fn: Fn,
+    a: A,
+) -> Fn(A, A):  # error: [too-many-positional-arguments] "Too many positional arguments: expected 1, got 2"
+    return fn(a, a)  # error: [too-many-positional-arguments] "Too many positional arguments: expected 1, got 2"
+```
+
+## a returned callable makes the call when it is called
+
+a type parameter only the returned callable mentions belongs to that callable, so the call it
+returns waits for an argument to be passed for `b`
+
+```by
+def partial[A, Y, Fn: (A, Y) -> object, B: Y](fn: Fn, a: A) -> (b: B) -> Fn(A, B):
+    return lambda b: fn(a, b)
+
+def concat(a: int, b: str) -> bytes:
+    return b""
+
+p = partial(concat, 1)
+reveal_type(p)  # revealed: [B'return](b: B'return) -> concat(1, B'return)
+reveal_type(p("x"))  # revealed: bytes
+p(b"x")  # error: [invalid-argument-type]
+```
+
+## a generic callee waits only on what a specialization substitutes
+
+a callee that is generic itself binds its own type parameters, so the call waits only for the ones a
+specialization substitutes
+
+```by
+def partial[A, Y, Fn: (A, Y) -> object, B: Y](fn: Fn, a: A) -> (b: B) -> Fn(A, B):
+    return lambda b: fn(a, b)
+
+def choose[T](x: T | None, y: T) -> T | None:
+    return x if x is not None else y
+
+q = partial(choose, None)
+reveal_type(q)  # revealed: [B'return](b: B'return) -> choose(None, B'return)
+reveal_type(q(2))  # revealed: 2 | None
+```
+
 ## a fully concrete operation folds immediately
 
 operations whose operands are already concrete are folded at definition time, in type position just
@@ -377,6 +445,65 @@ def other_prefix[S: str](s: S) -> S.startswith("foo"):
     return s.startswith("bar")
 ```
 
+## a call of a type parameter agrees only with the same call
+
+```by
+def apply[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A):
+    result = fn(a)
+    return result
+
+def wrong[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A):
+    # error: [invalid-explicit-return]
+    return 1
+```
+
+## a symbolic value in a new list widens as a literal does
+
+a list built without an expected type widens the value of a literal expression in it, so `[1]` is a
+`list[int]`. the value of a symbolic expression widens the same way, to the type it reduces to: the
+list can be given any other value of that type later.
+
+```by
+def each[T, F: (T) -> str](f: F, xs: list[T]) -> list[str]:
+    out = [f(x) for x in xs]
+    reveal_type(out)  # revealed: list[str]
+    return out
+
+def plus[I: int](i: I):
+    reveal_type([i + 1])  # revealed: list[int]
+```
+
+## a written symbolic type stays in a list
+
+a type somebody wrote stays as it is, as a declared `Literal[1]` does: a parameter declared `I + 1`,
+and the return type of a function put in a list.
+
+```by
+def declared[I: int](x: I + 1, xs: list[I + 1]):
+    reveal_type([x])  # revealed: list[I + 1]
+    reveal_type([*xs])  # revealed: list[I + 1]
+
+def inc[I: int](i: I) -> I + 1:
+    return i + 1
+
+reveal_type([inc][0](3))  # revealed: 4
+```
+
+## an expected type keeps a symbolic value in a list
+
+the list is checked against the return type, so the value is kept. a list inferred on its own first
+has already widened.
+
+```by
+def exact[F: (int) -> str](f: F, n: int) -> list[F(int)]:
+    return [f(n)]
+
+def widened[F: (int) -> str](f: F, n: int) -> list[F(int)]:
+    out = [f(n)]
+    # error: [invalid-explicit-return]
+    return out
+```
+
 ## a call on a `some` parameter
 
 a `some` annotation opens an ordinary type parameter, so a call on it is checked the same way.
@@ -463,4 +590,61 @@ def count_up(start=1):
     while True:
         reveal_type(i)  # revealed: int
         i += 1
+```
+
+## arithmetic accumulated from a literal terminates
+
+a value that starts as a literal is a union by the second time round the loop, `0 | 0 + I`. the
+depth limit counts the deepest element of the union, so the loop still reaches a fixed point.
+
+```by
+def total[I: int](i: I) -> int:
+    t = 0
+    for _ in range(3):
+        reveal_type(t)  # revealed: int
+        t = t + i
+    return t
+```
+
+## calls accumulated by a loop terminate
+
+the same limit stops a loop that calls a type parameter, whether it adds the result to what it has
+or passes what it has back in.
+
+```by
+def total[F: (int) -> int](f: F) -> int:
+    t = 0
+    for i in range(3):
+        reveal_type(t)  # revealed: int
+        t = t + f(i)
+    return t
+```
+
+## a call fed its own result terminates
+
+`t = f(t)` reads `t` as the value the loop has not finished building. the call of that value stands
+for its reduced form, so the loop settles on `int`, which is not a `str`.
+
+```by
+def apply_three[F: (int) -> int](f: F) -> str:
+    t = 0
+    for _ in range(3):
+        reveal_type(t)  # revealed: int
+        t = f(t)
+    # error: [invalid-explicit-return]
+    return t
+```
+
+## a call fed its narrowed result terminates
+
+the condition of a `while` narrows the value the loop feeds back, and the limit sees through that
+too.
+
+```by
+def until_zero[F: (int) -> int](f: F) -> str:
+    t = 1
+    while t:
+        t = f(t)
+    # error: [invalid-explicit-return]
+    return t
 ```

@@ -713,7 +713,7 @@ pub fn finite_string_set<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<Stri
 
 /// basedpython: whether the transpiler writes the type expression `expr` as the type it folds to
 /// rather than as its source: an arithmetic operation (`1 + 1`, `~F`), a single rich comparison
-/// (`I < 10`), a positional method call (`S.upper()`), a type function application (`F[bool]`)
+/// (`I < 10`), a positional call (`S.upper()`, `Fn(A)`), a type function application (`F[bool]`)
 /// or an attribute type (`T.a`). `|` and `&` have lowerings of their own, a signed number is a
 /// literal rather than an operation, and `not` and the wrapped-optional operators are not
 /// arithmetic. `type_of` answers for the type of an expression `expr` holds, or of `expr` itself
@@ -751,8 +751,7 @@ pub fn is_symbolic_type_operation<'db>(
                 )
         }
         ast::Expr::Call(call) => {
-            matches!(call.func.as_ref(), ast::Expr::Attribute(_))
-                && call.arguments.keywords.is_empty()
+            call.arguments.keywords.is_empty()
                 && !call.arguments.args.iter().any(ast::Expr::is_starred_expr)
         }
         ast::Expr::Subscript(subscript) => {

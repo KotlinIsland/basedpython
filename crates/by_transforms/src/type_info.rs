@@ -1853,10 +1853,15 @@ impl TypeInfo for LoweringModel<'_> {
             return Some(AbsentTest::WrappedOptional);
         }
         let base_exception = KnownClass::BaseException.to_instance(db, &self.program_environment());
+        // a symbolic operation, such as the call `a()` of a `some` parameter, is at runtime
+        // whatever the type it reduces to holds, so each arm is judged by that type
         let elements: Vec<Type> = match ty {
             Type::Union(union) => union.elements(db).to_vec(),
             other => vec![other],
-        };
+        }
+        .into_iter()
+        .map(|element| element.reduce_deferred(db, &self.program_environment()))
+        .collect();
         // an exception arm wins over a `None` arm: a `T | E` (or a decomposed
         // `(T ? E)?` carrying both) propagates the error. `Any`/`Unknown` arms
         // are assignable to anything, so exclude them from the exception probe
