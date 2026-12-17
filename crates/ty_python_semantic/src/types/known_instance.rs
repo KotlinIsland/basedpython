@@ -274,20 +274,22 @@ pub enum KnownInstanceType<'db> {
     /// A single instance of `typing.Annotated`
     Annotated(InternedType<'db>),
 
-    /// basedpython: a doubly-or-more wrapped optional, e.g. the type of `int??`.
-    /// A single `T?` is the lossless union `T | None`, but a nested optional
-    /// cannot collapse that way (the outer- and inner-`None` states would
-    /// merge), so each extra layer wraps the inner type here. `int??` is
-    /// `WrappedOptional(int | None)` and `int???` is
-    /// `WrappedOptional(WrappedOptional(int | None))`. The `!` force-unwrap
-    /// operator peels one layer.
+    /// basedpython: the present case of a wrapped optional, displayed `Some[X]`: the runtime
+    /// wrapper `Some(x)` makes around a value of type `X`, and the type of `Some(x)`. A single
+    /// `T?` is the lossless union `T | None`, but a nested optional cannot collapse that way (the
+    /// outer- and inner-`None` states would merge), so each extra layer, and a `?` over a type
+    /// variable, is the union of this present case with the absent case `None`. `int??` is
+    /// `Some[int | None] | None` and `int???` is `Some[Some[int | None] | None] | None`. It is
+    /// never `None` itself, which is what lets `x is None` narrow a wrapped optional as it narrows
+    /// any other union with `None`. The `!` force-unwrap operator peels one layer, reading what
+    /// the wrapper holds.
     WrappedOptional(InternedType<'db>),
 
     /// basedpython: the runtime class a wrapped optional evaluates to outside a type
     /// expression — `int??` read as a value, as an alias or `isinstance`'s classes. python
     /// gets the one wrapper class whatever the layers wrap, so the value is a class, and the
-    /// wrapped optional it was written as (a [`Self::WrappedOptional`] type) is what it
-    /// denotes in a type expression
+    /// wrapped optional it was written as (a `Some[X] | None` type) is what it denotes in a type
+    /// expression
     WrappedOptionalClass(InternedType<'db>),
 
     /// An instance of `typing.GenericAlias` representing a `type[...]` expression.

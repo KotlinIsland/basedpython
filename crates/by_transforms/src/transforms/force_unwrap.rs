@@ -3,7 +3,9 @@
 //! The parser models `expr!` as an `ExprUnaryOp` carrying `UnaryOp::Force`.
 //! Each layer unwraps one level of optionality, raising on the absent value
 //! (`None` for an optional, a `BaseException` for a result). This pass rewrites
-//! `expr!` to `_force_unwrap(expr)` and injects the helper:
+//! `expr!` to `_force_unwrap(expr)`, and to `_force_unwrap(expr).value` where the
+//! checker types `expr` as a wrapped optional (`int??`, a generic `T?`), whose
+//! present value the runtime wrapper holds, and injects the helper:
 //!
 //! ```python
 //! def _force_unwrap(_v):
@@ -35,21 +37,23 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use crate::type_info::TypeInfo;
 
-struct ForceUnwrap {
+struct ForceUnwrap<'t> {
+    types: &'t dyn TypeInfo,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     used: bool,
 }
 
-impl ForceUnwrap {
-    fn new() -> Self {
+impl<'t> ForceUnwrap<'t> {
+    fn new(types: &'t dyn TypeInfo) -> Self {
         Self {
+            types,
             edits: Vec::new(),
             used: false,
         }
     }
 }
 
-impl<'ast> Visitor<'ast> for ForceUnwrap {
+impl<'ast> Visitor<'ast> for ForceUnwrap<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         walk_stmt(self, stmt);
     }
@@ -63,12 +67,20 @@ impl<'ast> Visitor<'ast> for ForceUnwrap {
             // are left for the sibling lowerings that key edits on them
             let operand =
                 TextRange::new(expr.range().start(), expr.range().end() - TextSize::from(1));
+            // a wrapped optional holds its present value in the wrapper, which is read where the
+            // checker's type says the operand is one, and only there: an operand typed `T | None`
+            // can hold a wrapper as its `T`, which `!` hands back as it is
+            let close = if self.types.wrapped_optional(&unary.operand) {
+                ").value"
+            } else {
+                ")"
+            };
             self.edits.push((
                 expr.range(),
                 vec![
                     Fragment::Lit("_force_unwrap(".to_owned()),
                     Fragment::Src(operand),
-                    Fragment::Lit(")".to_owned()),
+                    Fragment::Lit(close.to_owned()),
                 ],
             ));
             self.used = true;
@@ -88,16 +100,13 @@ impl<'src> ForceUnwrapPass<'src> {
 }
 
 impl TypeAwarePass for ForceUnwrapPass<'_> {
-    fn run(&self, stmts: &[Stmt], _types: &dyn TypeInfo, ctx: &mut PassContext) {
+    fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let _ = self.source;
-        let mut inner = ForceUnwrap::new();
+        let mut inner = ForceUnwrap::new(types);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
         if inner.used {
-            // the helper unwraps the `Optional` value wrapper, so its runtime
-            // class must be present (deduped if `Some`/`int??` already added it)
-            ctx.runtime.insert(crate::runtime::OPTIONAL);
             ctx.runtime.insert(crate::runtime::FORCE_UNWRAP);
         }
         ctx.template_edits.extend(inner.edits);
@@ -134,27 +143,7 @@ mod tests {
         check(
             "x = a!\n",
             indoc! {"
-                class Optional:
-                    def __init__(self, value):
-                        self.value = value
-
-                    def __class_getitem__(cls, item):
-                        return cls
-
-                    def __eq__(self, other):
-                        if isinstance(other, Optional):
-                            return self.value == other.value
-                        return NotImplemented
-
-                    def __hash__(self):
-                        return hash((Optional, self.value))
-
-                    def __repr__(self):
-                        return f\"Some({self.value!r})\"
-
                 def _force_unwrap(_v):
-                    if isinstance(_v, Optional):
-                        return _v.value
                     if _v is None:
                         raise RuntimeError(\"force-unwrap of absent value\")
                     if isinstance(_v, BaseException):
@@ -167,31 +156,33 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_operand_reads_the_present_value() {
+        // the wrapper holds a wrapped optional's present value, and only an operand the checker
+        // types as one is read through it: a `T | None` may hold a wrapper as its `T`
+        let out = transpile(
+            indoc! {"
+                def f(x: int??) -> int?:
+                    return x!
+
+                def g[T](x: T | None) -> T:
+                    return x!
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("return _force_unwrap(x).value\n"),
+            "got: {out}"
+        );
+        assert!(out.contains("return _force_unwrap(x)\n"), "got: {out}");
+    }
+
+    #[test]
     fn nested_force_unwrap() {
         check(
             "x = a!!\n",
             indoc! {"
-                class Optional:
-                    def __init__(self, value):
-                        self.value = value
-
-                    def __class_getitem__(cls, item):
-                        return cls
-
-                    def __eq__(self, other):
-                        if isinstance(other, Optional):
-                            return self.value == other.value
-                        return NotImplemented
-
-                    def __hash__(self):
-                        return hash((Optional, self.value))
-
-                    def __repr__(self):
-                        return f\"Some({self.value!r})\"
-
                 def _force_unwrap(_v):
-                    if isinstance(_v, Optional):
-                        return _v.value
                     if _v is None:
                         raise RuntimeError(\"force-unwrap of absent value\")
                     if isinstance(_v, BaseException):
@@ -208,27 +199,7 @@ mod tests {
         check(
             "x = f()!\n",
             indoc! {"
-                class Optional:
-                    def __init__(self, value):
-                        self.value = value
-
-                    def __class_getitem__(cls, item):
-                        return cls
-
-                    def __eq__(self, other):
-                        if isinstance(other, Optional):
-                            return self.value == other.value
-                        return NotImplemented
-
-                    def __hash__(self):
-                        return hash((Optional, self.value))
-
-                    def __repr__(self):
-                        return f\"Some({self.value!r})\"
-
                 def _force_unwrap(_v):
-                    if isinstance(_v, Optional):
-                        return _v.value
                     if _v is None:
                         raise RuntimeError(\"force-unwrap of absent value\")
                     if isinstance(_v, BaseException):
@@ -245,27 +216,7 @@ mod tests {
         check(
             "x = a!\ny = b!\n",
             indoc! {"
-                class Optional:
-                    def __init__(self, value):
-                        self.value = value
-
-                    def __class_getitem__(cls, item):
-                        return cls
-
-                    def __eq__(self, other):
-                        if isinstance(other, Optional):
-                            return self.value == other.value
-                        return NotImplemented
-
-                    def __hash__(self):
-                        return hash((Optional, self.value))
-
-                    def __repr__(self):
-                        return f\"Some({self.value!r})\"
-
                 def _force_unwrap(_v):
-                    if isinstance(_v, Optional):
-                        return _v.value
                     if _v is None:
                         raise RuntimeError(\"force-unwrap of absent value\")
                     if isinstance(_v, BaseException):

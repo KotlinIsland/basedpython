@@ -81,14 +81,26 @@ Nested = int??
 def f(x: Nested): ...       # x: int??
 ```
 
+a wrapped optional is either `None` or the wrapper `Some(…)` makes, and the
+wrapper is never `None`, so `x is None` tells the two apart as it does for any
+optional. the type checker displays the wrapper alone as `Some[…]`:
+
+```by
+def f(x: int??) -> str:
+    if x is None:
+        return "absent"
+    reveal_type(x)          # Some[int | None]
+    return f"present {x!}"  # x! is an `int?`: the present case may hold `None`
+```
+
 ### `?` over a type variable is the wrapped form
 
 a plain union `T | None` would flatten when `T` binds to an optional — calling
 `f[T](t: T) -> T?` with an `int?` argument must yield `int??`, keeping the
 outer absence distinct from a present-inner-`None`. so `?` applied to a bare
-type variable denotes the *wrapped* optional (`Optional[T | None]` at runtime),
+type variable denotes the *wrapped* optional, whose present case holds a `T`,
 and the function's result is `Some(…)` / `None` regardless of what `T` binds
-to:
+to. bound to `int`, the present case holds an `int` and never a `None`:
 
 ```by
 def f[T](t: T) -> T?:
@@ -202,10 +214,11 @@ compares. a force-unwrap printed with `=` needs the parenthesised form,
 
 ### `??` — coalesce
 
-> against a genuine wrapped type (`int??`, `T ? E`) the wrapper-aware behaviour
-> below is **not yet implemented** — `??` only lowers the plain `is not None`
-> form today (see [none-coalesce](none-coalesce.md)), so it does not yet consume
-> a wrapper layer.
+> against a result (`T ? E`) the wrapper-aware behaviour below is **not yet
+> implemented** — `??` only lowers the plain `is not None` form there (see
+> [none-coalesce](none-coalesce.md)). a wrapped optional (`int??`, a generic
+> `T?`) is unwrapped: `x ?? 0` for an `int??` is the `int?` its present case
+> holds, or `0`.
 
 `expr ?? default` evaluates to the inner value on the present case, and to
 `default` on the absent case:

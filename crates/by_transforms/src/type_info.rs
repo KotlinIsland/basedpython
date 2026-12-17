@@ -879,7 +879,8 @@ pub(crate) trait TypeInfo {
     fn propagate_absent_test(&self, expr: &Expr) -> Option<AbsentTest>;
 
     /// whether `expr`'s inferred type is a wrapped optional (`int??`, a
-    /// generic `T?`) — its runtime values are `None` or the injected
+    /// generic `T?`) or its present case alone (`Some(1)`, an `int??` known
+    /// not to be `None`) — its runtime values are `None` or the injected
     /// `Optional` wrapper, so consumers unwrap with `.value`
     fn wrapped_optional(&self, expr: &Expr) -> bool;
 
@@ -1845,10 +1846,10 @@ impl TypeInfo for LoweringModel<'_> {
     fn propagate_absent_test(&self, expr: &Expr) -> Option<AbsentTest> {
         let ty = expr.inferred_type(self)?;
         let db = self.db();
-        if matches!(
-            ty,
-            Type::KnownInstance(KnownInstanceType::WrappedOptional(_))
-        ) {
+        if ty
+            .wrapped_optional_value(db, &self.program_environment())
+            .is_some()
+        {
             return Some(AbsentTest::WrappedOptional);
         }
         let base_exception = KnownClass::BaseException.to_instance(db, &self.program_environment());
@@ -1871,10 +1872,10 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn wrapped_optional(&self, expr: &Expr) -> bool {
-        matches!(
-            expr.inferred_type(self),
-            Some(Type::KnownInstance(KnownInstanceType::WrappedOptional(_)))
-        )
+        expr.inferred_type(self).is_some_and(|ty| {
+            ty.wrapped_optional_value(self.db(), &self.program_environment())
+                .is_some()
+        })
     }
 
     fn optional_wraps(&self, expr: &Expr) -> bool {

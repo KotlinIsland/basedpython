@@ -23,7 +23,7 @@
 //! ## when `T?` would not mean `T | None`
 //!
 //! `?` over a bare type variable is the *wrapped* optional
-//! (`WrappedOptional(T | None)`), because specializing a plain `T | None` with
+//! (`Some[T] | None`), because specializing a plain `T | None` with
 //! an optional `T` would flatten the layer. a stub's `Value | None` therefore
 //! has to stay a union — see [`TypeInfo::optional_wraps`]
 

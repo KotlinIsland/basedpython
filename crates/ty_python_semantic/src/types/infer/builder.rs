@@ -321,12 +321,12 @@ fn should_preserve_inferred_binding_type<'db>(db: &'db dyn Db, ty: Type<'db>) ->
         || regex::groups_of(db, ty).is_some()
 }
 
-/// Whether `ty` carries an optional layer at its top level: a wrapped optional
-/// (`int??`), or a union with a `None` arm alongside at least one other member
-/// (`int | None`). A bare `None` is not optional — there is nothing to lose.
+/// Whether `ty` carries an optional layer at its top level: a union with a `None`
+/// arm alongside at least one other member (`int | None`, or a wrapped optional
+/// such as `int??`). A bare `None` is not optional — there is nothing to lose —
+/// and neither is the present case of a wrapped optional (`Some(1)`) alone.
 fn is_optional_value<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
     match ty {
-        Type::KnownInstance(KnownInstanceType::WrappedOptional(_)) => true,
         Type::Union(union) => {
             let elements = union.elements(db);
             elements.iter().any(|element| element.is_none(db))
@@ -18660,14 +18660,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
 
             // basedpython postfix `!` force-unwrap and `^` propagate both peel
-            // one absent layer. On a `WrappedOptional` they yield the wrapped
-            // inner type; on a union they strip the absent arms — `None` for an
-            // optional (`T | None`) and any `BaseException` subtype for a
-            // result-like union (`int | TypeError`) — leaving the present value
+            // one absent layer. On a wrapped optional's present case they yield
+            // what it wraps; on a union they strip the absent arms — `None` for
+            // an optional (`T | None`, `T??`) and any `BaseException` subtype for
+            // a result-like union (`int | TypeError`) — leaving the present value,
+            // which is unwrapped where the transpiler reads `.value`: from an
+            // operand each of whose arms besides `None` is a wrapped optional's
+            // present case (`int??`, or `Some[int] | Some[str]` once narrowed)
             (
                 ast::UnaryOp::Force | ast::UnaryOp::Propagate,
                 Type::KnownInstance(KnownInstanceType::WrappedOptional(inner)),
             ) => inner.inner(self.db()),
+            (ast::UnaryOp::Force | ast::UnaryOp::Propagate, Type::Union(_))
+                if let Some(present) = operand_type.wrapped_optional_value(self.db(), env) =>
+            {
+                present
+            }
             (ast::UnaryOp::Force | ast::UnaryOp::Propagate, Type::Union(union)) => {
                 let none = Type::none(self.db(), env);
                 let base_exception = KnownClass::BaseException.to_instance(self.db(), env);
@@ -18753,20 +18761,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         self.inference_flags(),
                     )
                     .unwrap_or_else(|error| error.fallback_type);
-                let operand_is_optional = matches!(
-                    &*unary.operand,
-                    ast::Expr::UnaryOp(operand) if operand.op == ast::UnaryOp::Optional
-                );
-                let inner = if operand_is_optional {
-                    inner
-                } else {
-                    UnionType::from_elements_leave_aliases(db, env, [inner, Type::none(db, env)])
-                };
                 Type::KnownInstance(KnownInstanceType::WrappedOptionalClass(InternedType::new(
                     db,
-                    Type::KnownInstance(KnownInstanceType::WrappedOptional(InternedType::new(
-                        db, inner,
-                    ))),
+                    Type::wrapped_optional(db, env, inner),
                 )))
             }
 
@@ -21457,17 +21454,17 @@ fn is_unimplemented_abstract_method<'db>(
 }
 
 /// basedpython `a?.b`: the value `a?.` looks `b` up on, which short-circuits to `None` where `a`
-/// is `None`: `a`'s type without `None`, and a wrapped optional's inner type, as the runtime reads
-/// its `.value`. `None` where that is `a`'s type as it is
+/// is `None`: `a`'s type without `None`, and what a wrapped optional holds where it is present, as
+/// the runtime reads its `.value`, a present `None` included. `None` where that is `a`'s type as
+/// it is
 pub(in crate::types) fn optional_chain_present_value<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     value_type: Type<'db>,
 ) -> Option<Type<'db>> {
-    let (value_type, unwrapped) = match value_type {
-        Type::KnownInstance(KnownInstanceType::WrappedOptional(inner)) => (inner.inner(db), true),
-        value_type => (value_type, false),
-    };
+    if let Some(present) = value_type.wrapped_optional_value(db, env) {
+        return Some(present);
+    }
     let none = Type::none(db, env);
     let narrowed = match value_type {
         Type::Union(u) => u.map(db, env, |elem| {
@@ -21480,5 +21477,5 @@ pub(in crate::types) fn optional_chain_present_value<'db>(
         ty if ty.is_subtype_of(db, env, none) => Type::Never,
         ty => ty,
     };
-    (unwrapped || !narrowed.is_equivalent_to(db, env, value_type)).then_some(narrowed)
+    (!narrowed.is_equivalent_to(db, env, value_type)).then_some(narrowed)
 }

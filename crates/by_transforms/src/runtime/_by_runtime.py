@@ -450,8 +450,6 @@ class Optional:
 
 
 def _force_unwrap(_v):
-    if isinstance(_v, Optional):
-        return _v.value
     if _v is None:
         raise RuntimeError("force-unwrap of absent value")
     if isinstance(_v, BaseException):

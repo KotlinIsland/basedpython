@@ -4894,6 +4894,63 @@ impl<'db> FmtDetailed<'db> for DisplayUnionType<'_, 'db> {
         }
         let db = self.db;
 
+        // basedpython: a wrapped optional is spelled with `?`, `int??` rather than the
+        // `Some[int | None] | None` it is, and beside other arms (`int?? | str`) its present
+        // case and `None` stay together as that one spelling
+        if let Some((base, depth)) = optional_spelling(db, self.env, Type::Union(*self.ty)) {
+            return write_optional_spelling(f, db, self.env, &self.settings, base, depth);
+        }
+        let elements = self.ty.elements(db);
+        if let [present] = elements
+            .iter()
+            .copied()
+            .filter(|element| {
+                matches!(
+                    element,
+                    Type::KnownInstance(KnownInstanceType::WrappedOptional(_))
+                )
+            })
+            .collect::<Vec<_>>()
+            .as_slice()
+            && let Some(none) = elements.iter().copied().find(|element| element.is_none(db))
+            && let Some((base, depth)) = optional_spelling(
+                db,
+                self.env,
+                UnionType::from_elements(db, self.env, [*present, none]),
+            )
+        {
+            let rest: Vec<Type<'db>> = elements
+                .iter()
+                .copied()
+                .filter(|element| element != present && *element != none)
+                .collect();
+            let optional_first = elements.first() == Some(present);
+            let rest = UnionType::from_elements(db, self.env, rest);
+            let write_rest = |f: &mut TypeWriter<'_, '_, 'db>| match rest {
+                Type::Union(_) => rest
+                    .display_with(db, self.env, self.settings.clone())
+                    .fmt_detailed(f),
+                _ => DisplayMaybeParenthesizedType {
+                    ty: rest,
+                    db,
+                    env: self.env,
+                    settings: self.settings.singleline(),
+                }
+                .fmt_detailed(f),
+            };
+            if optional_first {
+                write_optional_spelling(f, db, self.env, &self.settings, base, depth)?;
+                f.write_str(" | ")?;
+                return write_rest(f);
+            }
+            // `?` takes the whole union to its left, so after other arms the optional is
+            // parenthesized: `str | int??` would be `(str | int)??`
+            write_rest(f)?;
+            f.write_str(" | (")?;
+            write_optional_spelling(f, db, self.env, &self.settings, base, depth)?;
+            return f.write_char(')');
+        }
+
         // basedpython: the int members are shown as the canonical intervals of their values
         let merged = merged_int_members(db, self.ty.elements(db));
         let elements = merged.as_deref().unwrap_or(self.ty.elements(db));
@@ -5381,6 +5438,12 @@ impl<'db> FmtDetailed<'db> for DisplayMaybeParenthesizedType<'_, 'db> {
             Type::KnownBoundMethod(_) | Type::FunctionLiteral(_) | Type::BoundMethod(_) => {
                 write_parentheses(f)
             }
+            // a wrapped optional spelled with `?` (`int??`) is one operand, like the type it
+            // is optional over
+            Type::Union(_) if optional_spelling(db, self.env, self.ty).is_some() => self
+                .ty
+                .display_with(db, self.env, self.settings.clone())
+                .fmt_detailed(f),
             Type::Union(union)
                 if matches!(
                     self.settings.numeric_tower_display,
@@ -5518,6 +5581,78 @@ fn strip_none<'db>(
         return None;
     }
     Some(UnionType::from_elements(db, env, others))
+}
+
+/// basedpython: the `?` spelling of a wrapped optional, `Some[X] | None`, as the type expression
+/// that reads back as it writes it: the base the `?`s follow and how many of them there are.
+/// `int??` is `Some[int | None] | None`, which is `int` and two, and `T?` over a type variable is
+/// `Some[T] | None`, which is `T` and one. `None` for a type no `?` spells: `Some[int] | None`
+/// (what `T?` is with `T` as `int`) is not `int?`, which reads back as the plain `int | None`
+fn optional_spelling<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> Option<(Type<'db>, usize)> {
+    let Type::Union(union) = ty else {
+        return None;
+    };
+    let present = match union.elements(db) {
+        [
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(present)),
+            none,
+        ]
+        | [
+            none,
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(present)),
+        ] if none.is_none(db) => present.inner(db),
+        _ => return None,
+    };
+    // what a `?` wraps is an optional `?` itself spells, or a type variable other than `Self`,
+    // which mirrors the type expression reading of `?` over its operand
+    if let Some((base, depth)) = optional_spelling(db, env, present) {
+        return Some((base, depth + 1));
+    }
+    // `B??` is `Some[B | None] | None` when `B?` is the plain `B | None`, which it is not over a
+    // type variable: `U??` wraps `U?`, so `Some[U | None] | None` is spelled `(U | None)??`
+    if let Some(base) = strip_none(db, env, present) {
+        return match base {
+            Type::TypeVar(typevar) if !typevar.is_typing_self(db) => Some((present, 2)),
+            _ => Some((base, 2)),
+        };
+    }
+    // `object??` is `Some[object] | None`: the `object?` it wraps is `object` itself, which
+    // `None` is already one of
+    if Type::none(db, env).is_subtype_of(db, env, present) {
+        return Some((present, 2));
+    }
+    match present {
+        Type::TypeVar(typevar) if !typevar.is_typing_self(db) => Some((present, 1)),
+        _ => None,
+    }
+}
+
+/// writes a wrapped optional in the `?` spelling [`optional_spelling`] found for it
+fn write_optional_spelling<'db>(
+    f: &mut TypeWriter<'_, '_, 'db>,
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    settings: &DisplaySettings<'db>,
+    base: Type<'db>,
+    depth: usize,
+) -> fmt::Result {
+    let parenthesize = matches!(base, Type::Union(_) | Type::Intersection(_));
+    if parenthesize {
+        f.write_char('(')?;
+    }
+    base.display_with(db, env, settings.clone())
+        .fmt_detailed(f)?;
+    if parenthesize {
+        f.write_char(')')?;
+    }
+    for _ in 0..depth {
+        f.write_char('?')?;
+    }
+    Ok(())
 }
 
 impl<'db> KnownInstanceType<'db> {
@@ -5703,31 +5838,15 @@ impl<'db> FmtDetailed<'db> for DisplayKnownInstanceRepr<'_, 'db> {
                 f.write_str("'>")
             }
             KnownInstanceType::WrappedOptional(inner) => {
-                // render a nested optional in surface `?` notation: count the
-                // wrapper layers, then the innermost `base | None` union adds
-                // one more `?`. e.g. `WrappedOptional(int | None)` -> `int??`
-                let mut depth = 1usize;
-                let mut current = inner.inner(self.db);
-                while let Type::KnownInstance(KnownInstanceType::WrappedOptional(next)) = current {
-                    depth += 1;
-                    current = next.inner(self.db);
-                }
-                let (base, extra) = match strip_none(self.db, env, current) {
-                    Some(base) => (base, 1),
-                    None => (current, 0),
-                };
-                let parenthesize = matches!(base, Type::Union(_) | Type::Intersection(_));
-                if parenthesize {
-                    f.write_char('(')?;
-                }
-                base.display(self.db, env).fmt_detailed(f)?;
-                if parenthesize {
-                    f.write_char(')')?;
-                }
-                for _ in 0..(depth + extra) {
-                    f.write_char('?')?;
-                }
-                Ok(())
+                // the present case alone, which no type expression spells: `?` writes it
+                // only beside the `None` it is optional over (see `optional_spelling`)
+                f.set_invalid_type_annotation();
+                f.write_str("Some[")?;
+                inner
+                    .inner(self.db)
+                    .display_with(self.db, env, self.settings.clone())
+                    .fmt_detailed(f)?;
+                f.write_char(']')
             }
             KnownInstanceType::Callable(callable) => {
                 f.set_invalid_type_annotation();

@@ -636,7 +636,7 @@ a: Filter = Any
 enum class Option:
     case Some, Nothing
 
-# error: [invalid-assignment] "Object of type `[_SomeT](value: _SomeT, /) -> _SomeT?` is not assignable to `Option`"
+# error: [invalid-assignment] "Object of type `[_SomeT](value: _SomeT, /) -> Some[_SomeT]` is not assignable to `Option`"
 a: Option = Some
 ```
 

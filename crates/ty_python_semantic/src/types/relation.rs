@@ -4307,21 +4307,17 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 self.check_type_pair(db, source_form.instance_fallback(db, env), target)
             }
 
-            // basedpython: wrapped optionals are covariant in their inner type —
-            // `Literal[1]??` is assignable to `int??` because every wrapped
-            // value of the former is a wrapped value of the latter
+            // basedpython: a wrapped optional's present case is covariant in what
+            // it holds — `Some(1)` is assignable to `int??` because every value
+            // it wraps is a value the latter's present case wraps
             (
                 Type::KnownInstance(KnownInstanceType::WrappedOptional(source_inner)),
                 Type::KnownInstance(KnownInstanceType::WrappedOptional(target_inner)),
             ) => self.check_type_pair(db, source_inner.inner(db), target_inner.inner(db)),
 
-            // basedpython: a wrapped optional's values are the absent outer
-            // state (`None`) and wrapped values (`Some(…)`, handled by the
-            // covariance arm above) — a bare inner value is *not* one of them
-            // (it carries no wrapper), so only `None` remains assignable here
-            (_, Type::KnownInstance(KnownInstanceType::WrappedOptional(_))) => {
-                self.check_type_pair(db, source, Type::none(db, env))
-            }
+            // basedpython: only a wrapper is a present case. a bare value is not one,
+            // however well what it is would fit inside: it carries no wrapper
+            (_, Type::KnownInstance(KnownInstanceType::WrappedOptional(_))) => self.never(),
 
             (Type::KnownInstance(source), _) => {
                 self.check_type_pair(db, source.instance_fallback(db, env), target)
@@ -5242,6 +5238,18 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                 // concrete unfolding, even though their wrapped types differ.
                 self.never()
             }
+
+            // basedpython: a wrapped optional's present case stands for every wrapper holding
+            // one of the values it wraps, so two of them share a wrapper unless no value is one
+            // both could hold
+            (
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(left_inner)),
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(right_inner)),
+            ) => nontrivial_check(self, || {
+                self.with_recursion_guard(db, left, right, || {
+                    self.check_type_pair(db, left_inner.inner(db), right_inner.inner(db))
+                })
+            }),
 
             // These types are disjoint whenever their represented objects differ.
             (

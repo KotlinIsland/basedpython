@@ -306,13 +306,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         } = binary;
 
         // basedpython `a ?? b` lowers to `a if a is not None else b`. infer
-        // accordingly: result is `(left minus None) | right`
+        // accordingly: result is `(left minus None) | right`, and for a
+        // wrapped optional, which lowers to `a.value if a is not None else b`,
+        // what its present case holds `| right`
         if *op == ast::Operator::Coalesce {
             let db = self.db();
             let left_ty = self.infer_expression(left, tcx);
             let right_ty = self.infer_expression(right, tcx);
             let none = Type::none(db, env);
-            let left_non_none = if left_ty.is_subtype_of(db, env, none) {
+            let left_non_none = if let Some(present) = left_ty.wrapped_optional_value(db, env) {
+                present
+            } else if left_ty.is_subtype_of(db, env, none) {
                 Type::Never
             } else {
                 match left_ty {

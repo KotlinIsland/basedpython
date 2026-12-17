@@ -3653,6 +3653,55 @@ impl<'db> Type<'db> {
         self.is_instance_of(db, KnownClass::NoneType)
     }
 
+    /// basedpython: the wrapped optional whose present case holds a `present`, `Some[present] |
+    /// None`. `None` is its absent case, and every other value is the runtime wrapper that `Some(…)`
+    /// makes, so `int??` is `Some[int | None] | None` and keeps a present `None` apart from an
+    /// absent one
+    fn wrapped_optional(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        present: Type<'db>,
+    ) -> Type<'db> {
+        UnionType::from_elements_leave_aliases(
+            db,
+            env,
+            [
+                Type::KnownInstance(KnownInstanceType::WrappedOptional(InternedType::new(
+                    db, present,
+                ))),
+                Type::none(db, env),
+            ],
+        )
+    }
+
+    /// basedpython: what a value of this type holds where it is present, read from the runtime
+    /// wrapper's `.value`: `X` for a `Some[X]`, and for a union each of whose arms besides `None` is
+    /// a `Some[…]`, as `int??` is, the union of what those arms hold. `None` for any other type,
+    /// one with an arm that is not read through the wrapper, which `.value` would not unwrap
+    pub fn wrapped_optional_value(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Type<'db>> {
+        let present_of = |ty: Type<'db>| match ty {
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(present)) => {
+                Some(present.inner(db))
+            }
+            _ => None,
+        };
+        let Type::Union(union) = self else {
+            return present_of(self);
+        };
+        let mut present = Vec::new();
+        for element in union.elements(db) {
+            if element.is_none(db) {
+                continue;
+            }
+            present.push(present_of(*element)?);
+        }
+        (!present.is_empty()).then(|| UnionType::from_elements(db, env, present))
+    }
+
     fn is_bool(&self, db: &'db dyn Db) -> bool {
         self.is_instance_of(db, KnownClass::Bool)
     }
@@ -13525,6 +13574,10 @@ impl<'db> Type<'db> {
             Type::SpecialForm(special_form) => {
                 Type::string_literal(db, special_form.to_compact_string())
             }
+            // the runtime wrapper spells what it holds, as `repr` does (see there)
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(_)) => {
+                KnownClass::Str.to_instance(db, env)
+            }
             Type::KnownInstance(known_instance) => {
                 Type::string_literal(db, known_instance.repr(db, env).to_compact_string())
             }
@@ -13578,6 +13631,12 @@ impl<'db> Type<'db> {
                 | LiteralValueTypeKind::Template(_) => KnownClass::Str.to_instance(db, env),
             },
             Type::SpecialForm(special_form) => Type::string_literal(db, &*special_form.to_string()),
+            // a wrapped optional's present case is a value of the runtime wrapper, which spells
+            // what it holds (`Some(1)`), rather than a type form the program evaluates, as the
+            // other known instances are, whose spelling is their display
+            Type::KnownInstance(KnownInstanceType::WrappedOptional(_)) => {
+                KnownClass::Str.to_instance(db, env)
+            }
             Type::KnownInstance(known_instance) => {
                 Type::string_literal(db, known_instance.repr(db, env).to_compact_string())
             }

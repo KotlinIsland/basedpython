@@ -151,11 +151,79 @@ def h() -> int???:
 reveal_type(h())  # revealed: int???
 ```
 
+a wrapped optional is its absent case `None` or its present case, the wrapper `Some(…)` makes, which
+holds a value of the layer below: `int??` holds an `int?`. the present case alone has no `?`
+spelling, and is displayed `Some[…]`
+
+```by
+reveal_type(Some(1))  # revealed: Some[1]
+reveal_type(Some(None))  # revealed: Some[None]
+```
+
+## a wrapped optional narrows like any optional
+
+the wrapper is never `None`, so `x is None` tells the two cases apart, as it does for an `int?`, and
+`!` reads what the present case holds, which for an `int??` may be a present `None`
+
+```by
+def f(x: int??) -> None:
+    if x is None:
+        reveal_type(x)  # revealed: None
+    else:
+        reveal_type(x)  # revealed: Some[int | None]
+        reveal_type(x!)  # revealed: int | None
+```
+
+the wrapper is always true, so a truthiness test tells them apart too
+
+```by
+def g(x: int??) -> None:
+    if x:
+        reveal_type(x)  # revealed: Some[int | None]
+    else:
+        reveal_type(x)  # revealed: None
+```
+
+narrowed to their present cases, wrapped optionals of different types unwrap together
+
+```by
+def u(x: (int??) | (str??)) -> None:
+    if x is not None:
+        reveal_type(x!)  # revealed: int | None | str
+```
+
+`??` falls back where the wrapped optional is absent, and otherwise gives what its present case
+holds
+
+```by
+def h(x: int??) -> int?:
+    reveal_type(x ?? 0)  # revealed: int | None
+    return x ?? None
+```
+
+a `?.` looks the attribute up on what the present case holds, which may be the present `None`
+
+```by
+def k(x: int??) -> None:
+    # error: [missing-union-attribute] "Attribute `bit_length` is not defined on `None` in union `int | None`"
+    x?.bit_length
+```
+
+the wrapper's text is what it holds, which the type does not spell, so `repr` is a `str` rather than
+the type's display
+
+```by
+def r(x: int??) -> None:
+    if x is not None:
+        reveal_type(repr(x))  # revealed: str
+    reveal_type(repr(Some(1)))  # revealed: str
+```
+
 ## `?` over a bare type variable is the wrapped form
 
-specializing a plain `T | None` with an optional `T` would flatten the layer, so `T?` denotes
-`WrappedOptional(T | None)`: calling with `T = int | None` yields `int??` — the outer absence and
-the present-inner-`None` stay distinguishable. the function's result is `Some(…)` / `None` (the
+specializing a plain `T | None` with an optional `T` would flatten the layer, so `T?` denotes the
+wrapped optional `Some[T] | None`: calling with `T = int | None` yields `int??` — the outer absence
+and the present-inner-`None` stay distinguishable. the function's result is `Some(…)` / `None` (the
 wrapped runtime convention):
 
 ```by
@@ -174,6 +242,35 @@ a bare `return t` is the present case, and is wrapped in `Some(…)` where it is
 ```by
 def promoted[T](t: T) -> T?:
     return t
+```
+
+## a wrapped optional is displayed as `?` would write it
+
+a wrapped optional is displayed with the `?`s that read back as it, parenthesized where `?` would
+take more than it: `?` takes the whole union to its left, and over a type variable it wraps
+
+```by
+def f[U](a: (U | None)??, b: U??, c: str | (int??)) -> None:
+    reveal_type(a)  # revealed: (U | None)??
+    reveal_type(b)  # revealed: U??
+    reveal_type(c)  # revealed: str | (int??)
+```
+
+## a `T?` holds a `T`
+
+the present case of a `T?` holds a `T`, so specialized with `int` it is a wrapped optional of `int`,
+which no `?` spells (`int?` is the plain `int | None`), and specialized with `int?` it is `int??`.
+only the latter has a present `None`
+
+```by
+class Box[E]:
+    value: E? = None
+
+def f(ints: Box[int], optionals: Box[int?]) -> None:
+    reveal_type(ints.value)  # revealed: Some[int] | None
+    reveal_type(optionals.value)  # revealed: int??
+    optionals.value = Some(None)
+    ints.value = Some(None)  # error: [invalid-assignment]
 ```
 
 ## a `T?` parameter is solved from what its argument wraps
@@ -205,11 +302,12 @@ def f(x: Alias, y: Alias | str) -> None:
 ```
 
 a type parameter read as a value is a `TypeForm[T]`, which is not a type expression, so its wrapped
-optional is still the wrapper class but denotes nothing more precise than `Unknown??`
+optional is still the wrapper class but denotes nothing more precise than a present case holding
+`Unknown`
 
 ```by
 def g[T](t: T) -> None:
-    reveal_type(T?)  # revealed: <special-form 'Unknown??'>
+    reveal_type(T?)  # revealed: <special-form 'Some[Unknown] | None'>
 ```
 
 ## `Self?` is a plain union
@@ -390,7 +488,7 @@ the members the wrapper does have still resolve:
 def f() -> int??:
     return Some(1)
 
-reveal_type(f().__class__)  # revealed: <class 'object'>
+reveal_type(Some(1).__class__)  # revealed: <class 'object'>
 reveal_type(f().__hash__())  # revealed: int
 ```
 
@@ -473,14 +571,14 @@ def f(x: int?):
 
 ## a lesser depth of optional is flagged too
 
-widening drops a *layer* of optionality: passing `object??` (rendered `object?`) to an `object`
-parameter still discards the outer layer.
+widening drops a *layer* of optionality: passing `object??` to an `object` parameter still discards
+the outer layer.
 
 ```by
 def sink(o: object): ...
 
 def f(x: object??):
-    # error: [optional-object-conversion] "Optional `object?` is implicitly widened to `object`"
+    # error: [optional-object-conversion] "Optional `object??` is implicitly widened to `object`"
     sink(x)
 ```
 

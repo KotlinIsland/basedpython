@@ -16,6 +16,11 @@
 //!   promoted element stored
 //! - an assignment through `global` is promoted where the module declared the name, and an
 //!   assignment through a property is checked against its setter, not its getter
+//! - `is None` tells the absent case from a present `None`, which a checker that took the
+//!   wrapper to overlap nothing would lower to `False`, and `??` falls back only on the absent
+//!   case, giving what the present case holds
+//! - `!` reads the wrapper only where the checker typed its operand a wrapped optional, so a
+//!   generic `T | None` holding a wrapper as its `T` hands the wrapper back as typed
 
 use std::process::Command;
 
@@ -26,12 +31,6 @@ mod interpreters;
 
 /// basedpython whose module-level `assert`s exercise the promotion end to end
 const PROGRAM: &str = r#"
-# reads a value as python sees it. the checker folds `repr(x)` of a wrapped optional to the
-# type's own name, which would make the asserts below look always false to it and leave the
-# rest of the program unreachable, unconverted
-def shown(x: object) -> str:
-    return repr(x)
-
 class Box[Element]:
     private value: Element? = None
 
@@ -43,9 +42,9 @@ class Box[Element]:
 
 # an attribute assignment, and a present `None` kept apart from the absent case
 b = Box[int?]()
-assert shown(b.get()) == "None", shown(b.get())
+assert repr(b.get()) == "None", repr(b.get())
 b.set(None)
-assert shown(b.get()) == "Some(None)", shown(b.get())
+assert repr(b.get()) == "Some(None)", repr(b.get())
 assert b.get()! is None
 b.set(3)
 assert b.get()! == 3
@@ -86,19 +85,19 @@ def listed[T](t: T) -> list[T?]:
     xs: list[T?] = [t, None]
     return xs
 
-assert [shown(x) for x in listed(1)] == ["Some(1)", "None"], listed(1)
+assert [repr(x) for x in listed(1)] == ["Some(1)", "None"], listed(1)
 
 # a nested optional's present case
 y: int?? = 5
 assert y! == 5
 
 # a value that is already wrapped, or absent, is not wrapped again
-assert shown(take(Some(1))) == "Some(1)", shown(take(Some(1)))
-assert shown(take(None)) == "None", shown(take(None))
+assert repr(take(Some(1))) == "Some(1)", repr(take(Some(1)))
+assert repr(take(None)) == "None", repr(take(None))
 
 # a reified callee is given the type argument solved from the present case
 def kind[T](t: T?) -> str:
-    return shown(T)
+    return repr(T)
 
 assert kind(1) == kind(Some(1)), (kind(1), kind(Some(1)))
 assert kind(t=1) == kind(Some(1)), kind(t=1)
@@ -107,7 +106,7 @@ assert kind(t=1) == kind(Some(1)), kind(t=1)
 zs: list[int??] = [1, 2]
 assert zs.count(1) == 1, zs
 zs.remove(1)
-assert [shown(z) for z in zs] == ["Some(2)"], zs
+assert [repr(z) for z in zs] == ["Some(2)"], zs
 assert len({Some(1), Some(1)}) == 1
 
 # an assignment through `global`
@@ -118,7 +117,27 @@ def set_global() -> None:
     g = 4
 
 set_global()
-assert shown(g) == "Some(4)", shown(g)
+assert repr(g) == "Some(4)", repr(g)
+
+# `is None` tells the absent case from the present one, whatever it holds
+def state(x: int??) -> str:
+    if x is None:
+        return "absent"
+    return "present"
+
+assert [state(None), state(Some(None)), state(1)] == ["absent", "present", "present"]
+
+# `??` falls back on the absent case alone, and gives what the present case holds
+ws: list[int??] = [None, Some(None), 2]
+assert [w ?? -1 for w in ws] == [-1, None, 2], ws
+
+# `!` over a `T | None` hands back the `T` it holds, a wrapper included
+def unwrap_or_raise[T](x: T | None) -> T:
+    return x!
+
+r = unwrap_or_raise(Some(5))
+assert (r ?? 0) == 5, repr(r)
+assert repr(unwrap_or_raise(Some(None))) == "Some(None)"
 
 # a property's setter takes what it declares, whatever its getter returns
 class P:
@@ -134,7 +153,7 @@ class P:
 
 o = P()
 o.p = 1
-assert o.v + 1 == 2, shown(o.v)
+assert o.v + 1 == 2, repr(o.v)
 
 print("ok")
 "#;
@@ -155,12 +174,17 @@ fn promoted_values_run_correctly() {
         "kind[_by_lit(1)](Optional(1))",
         "g = Optional(4)",
         "o.p = 1",
+        "w.value if w is not None else -1",
     ] {
         assert!(
             transpiled.contains(converted),
             "expected `{converted}` in:\n{transpiled}"
         );
     }
+    assert!(
+        !transpiled.contains("if False"),
+        "`x is None` folded to a constant in:\n{transpiled}"
+    );
 
     let output = Command::new(&python.command)
         .arg("-c")

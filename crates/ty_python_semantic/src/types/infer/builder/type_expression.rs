@@ -58,12 +58,12 @@ use ty_python_core::scope::ScopeKind;
 use crate::types::ProgramEnvironment;
 use crate::types::{
     BindingContext, BoundTypeVarInstance, CallableType, DeferredOperation, DeferredType,
-    DynamicType, GenericContext, InternedType, IntersectionBuilder, IntersectionType,
-    InvalidTypeExpression, KnownClass, KnownInstanceType, LintDiagnosticGuard,
-    LiteralValueTypeKind, OverlappingType, ParamSpecAttrKind, Parameter, Parameters,
-    RestrictedType, SpecialFormType, SubclassOfType, Type, TypeCheckDiagnostics, TypeContext,
-    TypeFormType, TypeGuardType, TypeIsType, TypeMapping, TypeVarKind, UnionBuilder, UnionType,
-    UnsafeUnionType, any_over_type, binding_type, specialized_class_instance, todo_type,
+    DynamicType, GenericContext, IntersectionBuilder, IntersectionType, InvalidTypeExpression,
+    KnownClass, KnownInstanceType, LintDiagnosticGuard, LiteralValueTypeKind, OverlappingType,
+    ParamSpecAttrKind, Parameter, Parameters, RestrictedType, SpecialFormType, SubclassOfType,
+    Type, TypeCheckDiagnostics, TypeContext, TypeFormType, TypeGuardType, TypeIsType, TypeMapping,
+    TypeVarKind, UnionBuilder, UnionType, UnsafeUnionType, any_over_type, binding_type,
+    specialized_class_instance, todo_type,
 };
 use crate::{
     DisplaySettings, FxOrderSet, SemanticModel, add_inferred_python_version_hint_to_diagnostic,
@@ -1541,9 +1541,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // basedpython: `T?` in type position is the optional type
                 // `T | None`. a nested optional (`T??`) cannot collapse into a
                 // union (the outer- and inner-`None` states would merge), so
-                // each extra layer wraps the inner type in `WrappedOptional` —
-                // and `?` over a *bare type variable* is wrapped too
-                // (`WrappedOptional(T | None)`), because specializing a plain
+                // each extra layer is a wrapped optional, `Some[T?] | None`:
+                // `None` is the absent case and the runtime wrapper `Some(…)`
+                // makes is the present one. `?` over a *bare type variable* is
+                // wrapped too (`Some[T] | None`), because specializing a plain
                 // `T | None` with an optional `T` would flatten the layer
                 // (`f[T](t: T) -> T?` called with `int | None` must yield
                 // `int??`, not `int | None`). a generic optional's values are
@@ -1556,26 +1557,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         ast::Expr::UnaryOp(operand)
                             if matches!(operand.op, ast::UnaryOp::Optional)
                     );
-                    if operand_is_optional {
-                        return Type::KnownInstance(KnownInstanceType::WrappedOptional(
-                            InternedType::new(self.db(), inner),
-                        ));
+                    // `Self` is the one type variable that can never bind to an
+                    // optional: it stands for the enclosing class, so `Self?` has
+                    // no inner layer to keep apart and is the plain union
+                    if operand_is_optional
+                        || matches!(inner, Type::TypeVar(typevar)
+                            if !typevar.is_typing_self(self.db()))
+                    {
+                        return Type::wrapped_optional(self.db(), env, inner);
                     }
                     let decomposition = UnionType::from_elements_leave_aliases(
                         self.db(),
                         env,
                         [inner, Type::none(self.db(), env)],
                     );
-                    // `Self` is the one type variable that can never bind to an
-                    // optional: it stands for the enclosing class, so `Self?` has
-                    // no inner layer to keep apart and is the plain union
-                    if matches!(inner, Type::TypeVar(typevar)
-                        if !typevar.is_typing_self(self.db()))
-                    {
-                        return Type::KnownInstance(KnownInstanceType::WrappedOptional(
-                            InternedType::new(self.db(), decomposition),
-                        ));
-                    }
                     return decomposition;
                 }
                 // basedpython: a unary numeric operation in a type expression,
