@@ -5589,10 +5589,10 @@ data = json.loads("{}")
 
 ## A binding of a module holds no fixture
 
-Before pytest 8.4 any object that carries a fixture marker is a fixture, but a module is not one,
-however it is bound. `pytest.importorskip` and `importlib.import_module` return the module a literal
-name resolves to, so a binding of what they return is read as an `import` is, and the fixtures
-behind it are checked:
+Before pytest 8.4 any object that carries a fixture marker is a fixture, and a module carries one
+only through its own namespace. `pytest.importorskip` and `importlib.import_module` return the
+module a literal name resolves to, so where that module carries no marker a binding of what they
+return holds no fixture, and the fixtures behind it are checked:
 
 ```toml
 [environment]
@@ -5677,6 +5677,47 @@ def test_db(db: int) -> None:
 
 # error: [invalid-fixture-type] "Fixture `db` provides `int`, but the parameter is annotated `str`"
 def test_str(db: str) -> None: ...
+```
+
+A module still may be a fixture where it may carry the attribute pytest reads its marker from,
+`_pytestfixturefunction`: through what it binds or writes to its namespace, a module `__getattr__`,
+or a class assigned to its `__class__`:
+
+`marked.py`:
+
+```py
+_pytestfixturefunction = None
+```
+
+`swapped.py`:
+
+```py
+import sys
+import types
+
+class Swapped(types.ModuleType): ...
+
+sys.modules[__name__].__class__ = Swapped
+```
+
+`lazy.py`:
+
+```py
+def __getattr__(name: str) -> object:
+    return None
+```
+
+`modules/test_marked.py`:
+
+```py
+import pytest
+
+marked = pytest.importorskip("marked")
+lazy = pytest.importorskip("lazy")
+swapped = pytest.importorskip("swapped")
+
+# error: [unverifiable-fixture-type] "`test_db` is collected under `modules/test_marked.py`, where `modules/test_marked.py` may hold a fixture `db` the checker does not read, so `db` cannot be verified against `int`, the type its body was typed with"
+def test_db(db: int) -> None: ...
 ```
 
 A name that doesn't resolve leaves the call's type the stub's `Any`, a dynamic value that may hold a

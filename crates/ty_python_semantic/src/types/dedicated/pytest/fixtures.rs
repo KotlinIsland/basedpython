@@ -54,7 +54,7 @@ use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
-    ImportingFile, KnownModule, ModuleName, SearchPath, distribution_index, file_to_module,
+    ImportingFile, KnownModule, Module, ModuleName, SearchPath, distribution_index, file_to_module,
     resolve_module, resolve_module_for_import_from, resolve_real_module,
     resolve_real_module_confident, stub_file_to_real_module,
 };
@@ -1451,11 +1451,11 @@ fn candidate_named<'db>(
 ///
 /// before 8.4.0 pytest takes any object whose `_pytestfixturefunction` attribute holds a fixture
 /// marker, and most objects can be given an attribute at runtime, so with an earlier or unknown
-/// version every value may be one but a module, which is read as the binding of an `import` is
-/// (see [`unread_binding_by_kind`]), whatever binds it:
+/// version every value may be one, but a value typed as a particular module, whatever binds it, is
+/// one only where that module may carry the attribute (see [`module_may_carry_fixture_marker`]):
 ///
 /// ```py
-/// json = pytest.importorskip("json")  # `<module 'json'>`
+/// json = pytest.importorskip("json")  # `<module 'json'>`, which carries none
 /// ```
 ///
 /// pytest reads a class's attribute from the class (`safe_getattr(holderobj_tp, name)`), through
@@ -1483,11 +1483,17 @@ fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
     }
     let mut value = binding_type(db, definition);
     let Some(fixture_object) = fixture_object else {
-        let is_module = |value: Type<'db>| matches!(value, Type::ModuleLiteral(_));
-        return !(is_module(value)
-            || value
-                .as_union()
-                .is_some_and(|union| union.elements(db).iter().copied().all(is_module)));
+        let file = definition.program_file(db);
+        let may_carry_marker = |value: Type<'db>| match value {
+            Type::ModuleLiteral(module) => {
+                module_may_carry_fixture_marker(db, file, module.module(db))
+            }
+            _ => true,
+        };
+        return match value {
+            Type::Union(union) => union.elements(db).iter().copied().any(may_carry_marker),
+            value => may_carry_marker(value),
+        };
     };
     let env = ProgramEnvironment::from_definition(definition);
     let index = semantic_index(db, definition.program_file(db));
@@ -1505,6 +1511,35 @@ fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) ->
     // pytest takes an attribute for a fixture only when its type is exactly the fixture class, which
     // the value may have only where that class's instances are among the values its type allows
     fixture_object.is_assignable_to(db, &env, value)
+}
+
+/// returns whether pytest before 8.4, reading `_pytestfixturefunction` off the module `module`
+/// imported in `file` (`getfixturemarker`), may find something: what the module binds or writes to
+/// its own namespace under that name, or what a module `__getattr__` or a class assigned to its
+/// `__class__` answers. the module is the one that runs, as [`import_source`] reads it, and a
+/// namespace package binds nothing
+fn module_may_carry_fixture_marker<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    module: Module<'db>,
+) -> bool {
+    let importing_file = ImportingFile::File(file.file(db), file.resolver_environment(db));
+    let module = resolve_real_module(db, importing_file, module.name(db)).unwrap_or(module);
+    let Some(module_file) = module.file(db) else {
+        return false;
+    };
+    let module_file = ProgramFile::new(db, module_file, file.program(db));
+    let table = place_table(db, global_scope(db, module_file));
+    let unbound = unbound_fixtures(db, module_file);
+    ["_pytestfixturefunction", "__getattr__", "__class__"]
+        .into_iter()
+        .map(Name::new_static)
+        .any(|name| {
+            table.symbol_by_name(&name).is_some_and(Symbol::is_bound)
+                || unbound.unread.may_expose(&name)
+                || unbound.may_rebind(&name)
+                || unbound.written.iter().any(|(written, _)| *written == name)
+        })
 }
 
 /// the type of the objects the installed pytest takes for fixtures,
@@ -2217,7 +2252,8 @@ fn is_modules_subscript<'db>(
 ///
 /// this is decided by the kind of definition, inferring only decorators and imports, and then by
 /// the binding's type, which pytest 8.4 and later decide by, and which before 8.4 rules out only a
-/// module: see [`may_hold_fixture_object`] and [`exposure_may_exist_at_runtime`]
+/// module that carries no fixture marker: see [`may_hold_fixture_object`] and
+/// [`exposure_may_exist_at_runtime`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| UnreadFixtures {
