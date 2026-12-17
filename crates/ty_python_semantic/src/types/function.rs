@@ -75,7 +75,7 @@ use crate::types::constraints::ConstraintSet;
 use crate::types::context::InferContext;
 use crate::types::cyclic::ActiveRecursionDetector;
 
-use crate::types::dedicated::attrs;
+use crate::types::dedicated::{attrs, pytest};
 use crate::types::generics::{
     ApplySpecialization, GenericContext, Specialization, enclosing_binding_contexts, typing_self,
 };
@@ -1600,6 +1600,7 @@ impl<'db> OverloadLiteral<'db> {
         // draws on the nearest overridden method; see `return_type_source`
         if infers_unannotated_signatures(db, self.file(db))
             && !is_constructor_like_method(self.name(db))
+            && self.takes_types_of_overridden(db)
             && raw_signature.has_inherited_annotations_to_fill()
             && let Some(sources) = self.overridden_parameter_sources(db, env)
         {
@@ -1949,7 +1950,7 @@ impl<'db> OverloadLiteral<'db> {
         }
 
         let infers = infers_return_types(db, self.file(db));
-        let base = if infers {
+        let base = if infers && self.takes_types_of_overridden(db) {
             self.overridden_method(db, env)
                 .map_or(OverriddenReturnType::NotOverridden, overridden)
         } else {
@@ -2230,6 +2231,25 @@ impl<'db> OverloadLiteral<'db> {
             );
         }
         Some(sources)
+    }
+
+    /// basedpython: whether the types this method does not write may be taken from the method it
+    /// overrides. a pytest fixture's may not: pytest never calls a fixture through the attribute,
+    /// but calls the function it wraps, passing each parameter what the fixture of its name
+    /// provides, and passes on what the function returns, whatever the fixture it overrides takes
+    /// and returns
+    ///
+    /// ```py
+    /// class TestBase:
+    ///     @pytest.fixture
+    ///     def value(self): return 1
+    ///
+    /// class TestStr(TestBase):
+    ///     @pytest.fixture
+    ///     def value(self): return "s"  # provides `str`
+    /// ```
+    fn takes_types_of_overridden(self, db: &'db dyn Db) -> bool {
+        !pytest::is_fixture_definition(db, self.definition(db))
     }
 
     /// basedpython: the method this method overrides, found by looking `self`'s name up in the

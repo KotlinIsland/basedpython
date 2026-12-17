@@ -125,12 +125,24 @@ pub(in crate::types) fn is_fixture_function<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> bool {
-    let module = parsed_module(db, function.python_file(db)).load(db);
-    let node = function.node(db, function.file(db), &module);
+    is_fixture_definition(db, function.definition(db))
+}
+
+/// `true` if the function `definition` defines is decorated with `@pytest.fixture` (bare or
+/// called)
+pub(in crate::types) fn is_fixture_definition<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> bool {
+    let DefinitionKind::Function(function) = definition.kind(db) else {
+        return false;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let node = function.node(&module);
     // the decorators are read without being applied: applying one reads the function's signature,
     // and a return type recovered from the body infers the body, whose parameters are typed by
     // whether the function is a fixture
-    let types = function_known_decorators(db, function.definition(db));
+    let types = function_known_decorators(db, definition);
 
     node.decorator_list.iter().any(|decorator| {
         let marker = match &decorator.expression {

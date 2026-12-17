@@ -575,7 +575,9 @@ class Sub(Base):
 Sub().m("nope")  # error: invalid-argument-type
 ```
 
-`Protocol` members and `abstractmethod` declarations are ordinary base methods for this purpose
+`Protocol` members and `abstractmethod` declarations are ordinary base methods for this purpose.
+a pytest fixture method inherits no types, as pytest never calls it through the attribute: what it
+is passed and what it provides are its own (see [pytest support](../frameworks/pytest.md))
 
 a method that overrides nothing falls back to the analysis above. which base parameter each
 parameter corresponds to, and when a base parameter's type is not inherited — one that mentions a

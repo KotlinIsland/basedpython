@@ -4674,6 +4674,38 @@ info: pytest passes a test that requests `db` under `TestOther` what `TestOther.
 info: This violates the Liskov Substitution Principle
 ```
 
+An override that writes no types provides what its own body returns, and its parameters take what
+the fixtures of their names provide, not what the fixture it overrides declares:
+
+`test_unannotated.py`:
+
+```py
+import pytest
+
+class TestCount:
+    @pytest.fixture
+    def count(self):
+        return 1
+
+    @pytest.fixture
+    def doubled(self, count: int) -> int:
+        return count * 2
+
+    # error: [inconsistent-fixture-type] "`test_count` is collected under `test_unannotated.py::TestText`, where `count` provides `str`, but its body was typed with `int`"
+    def test_count(self, count) -> None:
+        reveal_type(count)  # revealed: int
+
+class TestText(TestCount):
+    @pytest.fixture
+    def count(self):  # error: [incompatible-method-override] "Provides `str`, where `TestCount.count` provides `int`"
+        return "one"
+
+    @pytest.fixture
+    def doubled(self, count):  # error: [incompatible-method-override] "Provides `str`, where `TestCount.doubled` provides `int`"
+        reveal_type(count)  # revealed: str
+        return count * 2
+```
+
 ### Where `fixture` returns the function
 
 Before pytest 8.4, `fixture` returns the function it is given, which the override check compares
@@ -4743,6 +4775,40 @@ class TestReplica(Base):
     @pytest.fixture
     def db(self, url) -> Replica:  # ok
         return Replica()
+```
+
+A method that writes no types usually takes them from the method it overrides. A fixture method
+takes none, though `fixture` returns the function, as what pytest passes it and what it provides are
+its own: an override that writes no types provides what its body returns, and its parameters take
+what the fixtures of their names provide:
+
+`test_unannotated.py`:
+
+```py
+import pytest
+
+class TestCount:
+    @pytest.fixture
+    def count(self):
+        return 1
+
+    @pytest.fixture
+    def doubled(self, count: int) -> int:
+        return count * 2
+
+    # error: [inconsistent-fixture-type] "`test_count` is collected under `test_unannotated.py::TestText`, where `count` provides `str`, but its body was typed with `int`"
+    def test_count(self, count) -> None:
+        reveal_type(count)  # revealed: int
+
+class TestText(TestCount):
+    @pytest.fixture
+    def count(self):  # error: [incompatible-method-override] "Provides `str`, where `TestCount.count` provides `int`"
+        return "one"
+
+    @pytest.fixture
+    def doubled(self, count):  # error: [incompatible-method-override] "Provides `str`, where `TestCount.doubled` provides `int`"
+        reveal_type(count)  # revealed: str
+        return count * 2
 ```
 
 ### A generic base class's fixture provides what its subclass specializes it to
