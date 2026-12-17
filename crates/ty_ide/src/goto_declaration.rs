@@ -1,6 +1,6 @@
 use crate::goto::{
-    ClassCallName, django_lookup_definitions, django_synthesized_member_definitions,
-    find_goto_target,
+    ClassCallName, django_lookup_definitions, django_setting_declaration,
+    django_synthesized_member_definitions, find_goto_target,
 };
 use crate::{Db, NavigationTargets, RangedValue};
 use ruff_db::files::FileRange;
@@ -22,6 +22,15 @@ pub fn goto_declaration(
     let module = parsed_module(db, file.python_file(db)).load(db);
     let model = SemanticModel::new(db, file);
     let goto_target = find_goto_target(&model, &module, offset)?;
+
+    // basedpython: django declares every setting it gives a default in `global_settings`, which
+    // the settings module only sets
+    if let Some(declared) = django_setting_declaration(&model, &goto_target) {
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), goto_target.range()),
+            value: declared.into_navigation_targets(model.db()),
+        });
+    }
 
     let declaration_targets = goto_target
         .definitions(&model, ImportAliasResolution::ResolveAliases)
@@ -2772,6 +2781,101 @@ def ab(a: int, *, c: int): ...
         8 | a: bool = True
           | -
         "#);
+    }
+
+    /// a setting's assignment in the settings module is declared by django's default for it
+    #[test]
+    fn goto_declaration_django_setting_in_the_settings_module() {
+        let test = crate::tests::django_settings_test(&[(
+            "project/settings.py",
+            "ALLOWED_<CURSOR>HOSTS = ['example.com']\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_declaration(), @"
+        info[goto-declaration]: Go to declaration
+         --> src/project/settings.py:1:1
+          |
+        1 | ALLOWED_HOSTS = ['example.com']
+          | ^^^^^^^^^^^^^ Clicking here
+        info: Found 1 declaration
+         --> site-packages/django/conf/global_settings.py:4:1
+          |
+        4 | ALLOWED_HOSTS = []
+          | -------------
+        ");
+    }
+
+    /// a read of a setting off `django.conf.settings` is declared where the assignment it reads is
+    #[test]
+    fn goto_declaration_django_setting_read() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "DEBUG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\ndef debug():\n    return settings.DEB<CURSOR>UG\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_declaration(), @"
+        info[goto-declaration]: Go to declaration
+         --> src/project/views.py:4:21
+          |
+        4 |     return settings.DEBUG
+          |                     ^^^^^ Clicking here
+        info: Found 1 declaration
+         --> site-packages/django/conf/global_settings.py:1:1
+          |
+        1 | DEBUG = False
+          | -----
+        ");
+    }
+
+    /// a setting django gives no default is declared by the project's own assignment
+    #[test]
+    fn goto_declaration_django_setting_of_the_projects_own() {
+        let test = crate::tests::django_settings_test(&[(
+            "project/settings.py",
+            "MY_<CURSOR>SETTING = 1\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_declaration(), @"
+        info[goto-declaration]: Go to declaration
+         --> src/project/settings.py:1:1
+          |
+        1 | MY_SETTING = 1
+          | ^^^^^^^^^^ Clicking here
+        info: Found 1 declaration
+         --> src/project/settings.py:1:1
+          |
+        1 | MY_SETTING = 1
+          | ----------
+        ");
+    }
+
+    /// a read of the settings module's own global is a read of what the module binds
+    #[test]
+    fn goto_declaration_django_setting_read_in_the_settings_module() {
+        let test = crate::tests::django_settings_test(&[(
+            "project/settings.py",
+            "DEBUG = True\n\nif DEB<CURSOR>UG:\n    ALLOWED_HOSTS = ['*']\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_declaration(), @"
+        info[goto-declaration]: Go to declaration
+         --> src/project/settings.py:3:4
+          |
+        3 | if DEBUG:
+          |    ^^^^^ Clicking here
+        info: Found 1 declaration
+         --> src/project/settings.py:1:1
+          |
+        1 | DEBUG = True
+          | -----
+        ");
     }
 
     #[test]

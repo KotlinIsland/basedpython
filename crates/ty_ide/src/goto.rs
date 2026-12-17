@@ -1596,6 +1596,27 @@ fn definitions_for_expression<'db>(
     ty_python_semantic::declaration::expression_definitions(model, expression, alias_resolution)
 }
 
+/// basedpython: where django declares the setting `goto_target` assigns in a settings module, or
+/// reads off `django.conf.settings`: its default in `django.conf.global_settings`. `None` for a
+/// setting django gives no default, which the project declares itself, and for anything else
+pub(crate) fn django_setting_declaration<'db>(
+    model: &SemanticModel<'db>,
+    goto_target: &GotoTarget<'_>,
+) -> Option<Definitions<'db>> {
+    let GotoTarget::Expression(expression) = goto_target else {
+        return None;
+    };
+    // a read of the module's own global reads what the module binds
+    if let ExprRef::Name(name) = expression
+        && !name.ctx.is_store()
+    {
+        return None;
+    }
+    let name = django_settings::setting_at(model, *expression)?;
+    let defaults = django_settings::setting_default_definitions(model, &name);
+    (!defaults.is_empty()).then(|| Definitions::new(defaults))
+}
+
 /// basedpython: the definitions of the model field a django lookup expression's
 /// leading name names — `author` in `Book.objects.filter(author.name == "x")`
 ///
