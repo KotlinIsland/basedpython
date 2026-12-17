@@ -433,25 +433,129 @@ run():
     parse("1")  # error: [unused-return-value]
 ```
 
-## a call with several sources is reported when any of them would be
+## a callee that picks one of several values is judged as itself
+
+a callee with more than one parameter its result can come from hands back whichever one it picks,
+and the pick is the result: throwing it away is throwing away `max(a, b)`. so the call is judged as
+itself, however each value it was given would be.
+
+```by
+import random
+
+def pick[T](a: T, b: T) -> T:
+    return random.choice((a, b))
+
+def use(x: int, y: int):
+    pick(x, y)  # error: [unused-return-value]
+```
+
+a variadic parameter is one parameter, but it takes many values, and the callee picks among them:
+
+```by
+def first[T](*values: T) -> T:
+    return values[0]
+
+def first_named[T](**values: T) -> T:
+    return next(iter(values.values()))
+
+def use_variadic(x: int):
+    first(x)  # error: [unused-return-value]
+    first_named(a=x)  # error: [unused-return-value]
+```
+
+the count is read from the signature rather than the call, so `first(x)` is reported though it
+passes one value.
+
+a method returning `Self` with a parameter typed `Self` can hand back either its receiver or that
+argument:
+
+```by
+class Version:
+    def newer(self, other: Self) -> Self:
+        return other
+
+    def newest(self, *others: Self) -> Self:
+        return self
+
+def use_receiver(v: Version, w: Version):
+    v.newer(w)  # error: [unused-return-value]
+    v.newest()  # error: [unused-return-value]
+```
+
+a callable returning the type variable is a source of its own, beside a parameter of that type or
+another such callable:
+
+```by
+def get[T](default: T, fetch: () -> T) -> T:
+    return default
+
+def either_of[T](f: () -> T, g: () -> T) -> T:
+    return f()
+
+def use_callable(x: int):
+    get(x, lambda: x)  # error: [unused-return-value]
+    either_of(lambda: x, lambda: x)  # error: [unused-return-value]
+```
+
+the diagnostic names the callee that picked, since its pick is what was lost:
 
 ```by
 def parse(text: str) -> int:
     return 1
 
-def pick[T](a: T, b: T) -> T:
-    return a
-
-def use(x: int, y: int):
-    pick(x, y)  # ok
-    pick(x, parse("1"))  # error: [unused-return-value]
+def use_parsed(x: int):
+    pick(parse("1"), x)  # snapshot: unused-return-value
 ```
 
-a call whose own result would not be reported loses nothing as a source either:
+```snapshot
+warning[unused-return-value]: The result of this call is unused
+  --> src/mdtest_snippet.by:40:5
+   |
+40 |     pick(parse("1"), x)  # snapshot: unused-return-value
+   |     ^^^^^^^^^^^^^^^^^^^
+info: `pick` returns `int`
+help: Decorate `pick` with `@ignorable_return_value` if discarding its result is expected
+```
+
+an ignorable callee stays silent whatever it picks among:
 
 ```by
-def use_print(x: int):
-    pick(x, print("a"))  # ok
+@ignorable_return_value
+def pick_ignorable[T](a: T, b: T) -> T:
+    return a
+
+def use_ignorable(x: int, y: int):
+    pick_ignorable(x, y)  # ok
+```
+
+## matched overloads are judged one by one
+
+each overload a call matches is counted on its own. when an argument of a gradual type matches more
+than one overload, the call forwards only if every one of them hands back the same argument.
+
+`overloaded.pyi`:
+
+```pyi
+from typing import overload
+
+@overload
+def same[T](value: T, flag: int) -> T: ...
+@overload
+def same[T](value: T, flag: str) -> T: ...
+@overload
+def choose[T](a: T, b: object, flag: int) -> T: ...
+@overload
+def choose[T](a: object, b: T, flag: str) -> T: ...
+```
+
+```py
+from typing import Any
+
+from overloaded import choose, same
+
+def use(x: int, y: int, flag: Any):
+    same(x, flag)  # ok
+    choose(x, y, flag)  # error: [unused-return-value]
 ```
 
 ## a parameter that can supply a value of its own is not forwarded
@@ -464,12 +568,13 @@ that only takes such values, as a key function does, changes nothing.
 def first[T](items: list[T], default: T) -> T:
     return items[0] if items else default
 
-def most[T](a: T, b: T, key: (T) -> int) -> T:
-    return a if key(a) >= key(b) else b
+def checked[T](value: T, key: (T) -> int) -> T:
+    assert key(value) >= 0
+    return value
 
-def use(items: list[int], x: int, y: int):
+def use(items: list[int], x: int):
     first(items, x)  # error: [unused-return-value]
-    most(x, y, lambda v: v)  # ok
+    checked(x, lambda v: v)  # ok
 ```
 
 a value of a type variable bounded by the one returned is a value of that one too, so a parameter of
@@ -491,15 +596,20 @@ judged as itself.
 `defaults.pyi`:
 
 ```pyi
-def either[T](a: T, b: T = ...) -> T: ...
+from typing import Callable
+
+def either[T](value: T = ..., *, key: Callable[[T], int] = ...) -> T: ...
 ```
 
 ```by
 from defaults import either
 
-def use(x: int, y: int):
-    either(x, y)  # ok
-    either(x)  # error: [unused-return-value]
+def length(text: str) -> int:
+    return len(text)
+
+def use(x: str):
+    either(x)  # ok
+    either(key=length)  # error: [unused-return-value]
 ```
 
 ## a marker on the callee decides before its arguments do

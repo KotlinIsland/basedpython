@@ -19,7 +19,9 @@
 //!
 //! A callee that hands back what it was given — `def fixed[T](arg: T) -> T` —
 //! throws nothing away of its own when its result is: what is lost is whatever
-//! the argument was, so the discard is judged by the argument instead.
+//! the argument was, so the discard is judged by the argument instead. One
+//! that could hand back any of several values — `def pick[T](a: T, b: T) -> T`
+//! — chooses one, and the choice is its result, so it is judged as itself.
 
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
@@ -138,37 +140,30 @@ impl<'db> DiscardJudge<'db, '_> {
         if CalleeDeclaration::of(db, callee).is_none() {
             return lost;
         }
-        let Some(sources) = self.forwarded_sources(call, callee) else {
+        let Some(source) = self.forwarded_source(call, callee) else {
             return lost;
         };
-        for source in sources {
-            match self.source(call, source) {
-                Discard::Kept => {}
-                // a value nothing else holds is lost to whoever discarded the call
-                // that handed it back
-                Discard::Fresh => return lost,
-                Discard::Lost(inner) => {
-                    let forwarded = match source.argument {
-                        ForwardedArgument::Receiver => Forwarded::Receiver,
-                        ForwardedArgument::Argument(_) if source.called => Forwarded::Called,
-                        ForwardedArgument::Argument(_) => Forwarded::Argument,
-                    };
-                    return Discard::Lost(LostResult {
-                        forwarded: Some(forwarded),
-                        ..inner
-                    });
-                }
+        match self.source(call, source) {
+            Discard::Kept => Discard::Kept,
+            // a value nothing else holds is lost to whoever discarded the call
+            // that handed it back
+            Discard::Fresh => lost,
+            Discard::Lost(inner) => {
+                let forwarded = match source.argument {
+                    ForwardedArgument::Receiver => Forwarded::Receiver,
+                    ForwardedArgument::Argument(_) if source.called => Forwarded::Called,
+                    ForwardedArgument::Argument(_) => Forwarded::Argument,
+                };
+                Discard::Lost(LostResult {
+                    forwarded: Some(forwarded),
+                    ..inner
+                })
             }
         }
-        Discard::Kept
     }
 
-    /// The arguments `call` hands its result back from, bound as the call binds them.
-    fn forwarded_sources(
-        &self,
-        call: &ast::ExprCall,
-        callee: Type<'db>,
-    ) -> Option<Vec<ForwardedSource>> {
+    /// The argument `call` hands its result back from, bound as the call binds it.
+    fn forwarded_source(&self, call: &ast::ExprCall, callee: Type<'db>) -> Option<ForwardedSource> {
         let db = self.db;
         let env = self.env;
         let bindings = callee.bindings(db, env);
@@ -190,7 +185,7 @@ impl<'db> DiscardJudge<'db, '_> {
                 &[],
             )
             .unwrap_or_else(CallError::into_bindings);
-        bindings.forwarded_result_sources(db, env)
+        bindings.forwarded_result_source(db, env)
     }
 
     fn source<'ast>(

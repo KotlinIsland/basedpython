@@ -183,7 +183,23 @@ a parameter that is a callable returning the type variable hands back what calli
 `None`, so the call it is passed to has no result to discard, and a call in the block is reported as
 a statement of the block
 
-a call with several such arguments (`pick(a, b)`) is reported when any one of them would be
+only a callee with exactly one place its result can come from hands back what it was given. one
+with several picks which value to hand back, and the pick is the result, so throwing it away loses
+what throwing away `max(a, b)` would. it is judged as itself
+
+```by
+import random
+
+def pick[T](a: T, b: T) -> T:
+    return random.choice((a, b))
+
+pick(a, b)  # warning: which one was picked is lost
+```
+
+a variadic parameter (`*values: T`, `**values: T`) counts as several, since it takes any number of
+values, and so do a receiver beside a parameter typed `Self`, and a callable returning the type
+variable beside a parameter of it or another such callable. the places are counted in the signature,
+not the call, so `first(x)` is reported for `def first[T](*values: T) -> T` as `first(x, y)` is
 
 the callee is judged as itself, as any other call is, when
 

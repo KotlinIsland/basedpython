@@ -2147,22 +2147,8 @@ impl<'db> Bindings<'db> {
         )
     }
 
-    /// basedpython: where the value this call returns comes from, when the callee hands back
-    /// something it was given rather than something it made
-    ///
-    /// that is a callee whose declared return type is one of its own type variables, every
-    /// parameter that can supply a value of which is either annotated as that type variable or
-    /// is a callable returning it: `def fixed[T](arg: T) -> T` hands back `arg`,
-    /// `def run[R](f: () -> R) -> R` hands back what calling `f` returns, and a method
-    /// returning `Self` hands back its receiver. a parameter that can supply a value of the type
-    /// variable any other way (`items: list[T]`, `cls: type[T]`) may be where a fresh one comes
-    /// from, and one left to its default hands back what the callee made, so such a call
-    /// forwards nothing
-    ///
-    /// `None` when the call is not one such call: a union callee, or an overload the call
-    /// matched that does not forward. the sources of every matched overload are listed together
     /// basedpython: whether some overload of the callee declares a type variable as its return
-    /// type, which [`Self::forwarded_result_sources`] needs of one before it can forward
+    /// type, which [`Self::forwarded_result_source`] needs of one before it can forward
     pub(crate) fn may_forward_result(&self) -> bool {
         self.single_element().is_some_and(|binding| {
             binding
@@ -2172,23 +2158,41 @@ impl<'db> Bindings<'db> {
         })
     }
 
-    pub(crate) fn forwarded_result_sources(
+    /// basedpython: where the value this call returns comes from, when the callee hands back
+    /// something it was given rather than something it made
+    ///
+    /// that is a callee whose declared return type is one of its own type variables, exactly one
+    /// parameter of which can supply a value of it, by being annotated as that type variable or
+    /// by being a callable returning it: `def fixed[T](arg: T) -> T` hands back `arg`,
+    /// `def run[R](f: () -> R) -> R` hands back what calling `f` returns, and a method
+    /// returning `Self` hands back its receiver
+    ///
+    /// a callee with several such parameters (`def pick[T](a: T, b: T) -> T`), or with a variadic
+    /// one (`*items: T`), picks which value it hands back, and which one it picked is the result,
+    /// so such a call forwards nothing. neither does one with a parameter that can supply a value
+    /// of the type variable any other way (`items: list[T]`, `cls: type[T]`), which may be where a
+    /// fresh one comes from, nor one whose forwarding parameter is left to its default, which
+    /// hands back what the callee made
+    ///
+    /// `None` when the call is not one such call: a union callee, an overload the call matched
+    /// that does not forward, or matched overloads that forward different arguments
+    pub(crate) fn forwarded_result_source(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-    ) -> Option<Vec<ForwardedSource>> {
+    ) -> Option<ForwardedSource> {
         let binding = self.single_element()?;
-        let mut sources = Vec::new();
-        let mut matched_any = false;
+        let mut source = None;
         for (_, overload) in binding.matching_overloads() {
-            matched_any = true;
-            for source in overload_forwarded_sources(db, env, binding, overload)? {
-                if !sources.contains(&source) {
-                    sources.push(source);
-                }
+            let forwarded = overload_forwarded_source(db, env, binding, overload)?;
+            if source
+                .replace(forwarded)
+                .is_some_and(|other| other != forwarded)
+            {
+                return None;
             }
         }
-        matched_any.then_some(sources)
+        source
     }
 
     /// basedpython: the parameter each of the call's source-order arguments was matched to, for
@@ -15196,8 +15200,8 @@ fn overload_parameter_names<'db>(
         .collect()
 }
 
-/// basedpython: one place the value a call returns may come from, see
-/// [`Bindings::forwarded_result_sources`]
+/// basedpython: where the value a call returns comes from, see
+/// [`Bindings::forwarded_result_source`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForwardedSource {
     pub(crate) argument: ForwardedArgument,
@@ -15214,14 +15218,14 @@ pub(crate) enum ForwardedArgument {
     Argument(usize),
 }
 
-/// basedpython: the sources `overload` hands its result back from, see
-/// [`Bindings::forwarded_result_sources`]
-fn overload_forwarded_sources<'db>(
+/// basedpython: the source `overload` hands its result back from, see
+/// [`Bindings::forwarded_result_source`]
+fn overload_forwarded_source<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     binding: &CallableBinding<'db>,
     overload: &Binding<'db>,
-) -> Option<Vec<ForwardedSource>> {
+) -> Option<ForwardedSource> {
     let signature = &overload.signature;
     let Type::TypeVar(returned) = signature.return_ty else {
         return None;
@@ -15266,11 +15270,11 @@ fn overload_forwarded_sources<'db>(
         })
     };
 
-    let mut forwarding = Vec::new();
+    let mut forwarding = None;
     for (index, parameter) in signature.parameters().iter().enumerate() {
         let annotated = parameter.annotated_type();
-        if annotated == signature.return_ty {
-            forwarding.push((index, false));
+        let called = if annotated == signature.return_ty {
+            false
         } else if let Type::Callable(callable) = annotated
             && callable
                 .signatures(db)
@@ -15278,54 +15282,39 @@ fn overload_forwarded_sources<'db>(
                 .iter()
                 .all(|callable| callable.return_ty == signature.return_ty)
         {
-            forwarding.push((index, true));
+            true
         } else if supplies_returned(annotated) {
             // a parameter that can hand the callee a value of the type variable — an element
             // of `items: list[T]`, an instance `cls: type[T]` constructs — is somewhere the
             // result may come from other than the arguments forwarded. one that only takes
             // such values, as `key: (T) -> int` does, is not
             return None;
+        } else {
+            continue;
+        };
+        if parameter.is_variadic()
+            || parameter.is_keyword_variadic()
+            || forwarding.replace((index, called)).is_some()
+        {
+            return None;
         }
     }
-    if forwarding.is_empty() {
-        return None;
-    }
+    let (index, called) = forwarding?;
 
     // a forwarding parameter no argument was matched to hands back its default, which is
     // nothing the caller gave
-    let parameters = signature.parameters();
-    if forwarding.iter().any(|&(index, _)| {
-        let parameter = &parameters[index];
-        !parameter.is_variadic()
-            && !parameter.is_keyword_variadic()
-            && !overload.argument_matches.iter().any(|matched| {
-                matched
-                    .parameters
-                    .iter()
-                    .any(|matched| matched.index == index)
-            })
-    }) {
-        return None;
-    }
-
+    let argument_index = overload.argument_matches.iter().position(|matched| {
+        matched
+            .parameters
+            .iter()
+            .any(|matched| matched.index == index)
+    })?;
     let bound = usize::from(binding.bound_type.is_some());
-    let mut sources = Vec::new();
-    for (argument_index, matched) in overload.argument_matches.iter().enumerate() {
-        for parameter in &matched.parameters {
-            let Some(&(_, called)) = forwarding
-                .iter()
-                .find(|(index, _)| *index == parameter.index)
-            else {
-                continue;
-            };
-            let argument = match argument_index.checked_sub(bound) {
-                Some(index) => ForwardedArgument::Argument(index),
-                None => ForwardedArgument::Receiver,
-            };
-            sources.push(ForwardedSource { argument, called });
-        }
-    }
-    (!sources.is_empty()).then_some(sources)
+    let argument = match argument_index.checked_sub(bound) {
+        Some(index) => ForwardedArgument::Argument(index),
+        None => ForwardedArgument::Receiver,
+    };
+    Some(ForwardedSource { argument, called })
 }
 
 /// basedpython: the parameter of a callee one of a call's arguments was matched to
