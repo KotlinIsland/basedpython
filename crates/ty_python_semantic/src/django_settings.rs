@@ -656,7 +656,7 @@ fn written_value(db: &dyn Db, file: File, name: &str) -> Option<Box<str>> {
 }
 
 /// python's `str.isupper`, which is the test django copies a name by
-fn is_setting_name(name: &str) -> bool {
+pub fn is_setting_name(name: &str) -> bool {
     let mut cased = false;
     for character in name.chars() {
         if character.is_lowercase() {

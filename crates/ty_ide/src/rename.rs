@@ -16,7 +16,9 @@ use rustc_hash::FxHashSet;
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_semantic::types::ide_support::naming_class;
-use ty_python_semantic::{ResolvedDefinition, SemanticModel};
+use ty_python_semantic::{
+    ImportAliasResolution, ResolvedDefinition, SemanticModel, django_settings,
+};
 
 /// Returns the range of the symbol if it can be renamed, None if not.
 pub fn can_rename(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> Option<TextRange> {
@@ -106,6 +108,10 @@ pub fn prepare_rename(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> P
         return PreparedRename::NoSymbol;
     };
 
+    if let Some(why) = django_setting_refusal(&model, &goto_target) {
+        return PreparedRename::Refused(why);
+    }
+
     // Don't allow renaming of import module components
     if matches!(goto_target, GotoTarget::ImportModuleComponent { .. }) {
         return PreparedRename::Refused(format!(
@@ -157,6 +163,35 @@ pub fn prepare_rename(db: &dyn Db, file: ProgramFile<'_>, offset: TextSize) -> P
         range: goto_target.range(),
         placeholder: name.into_owned(),
     }
+}
+
+/// basedpython: why the django setting `goto_target` binds or reads can't be renamed: a global
+/// of the settings module, of a module it takes the name from by an import, or a read of it off
+/// `django.conf.settings`
+///
+/// django copies the settings module's upper-case globals by their names, and django, apps and
+/// the project read each setting by its name, in code and in strings alike, `getattr(settings,
+/// "DEBUG")` and `override_settings(DEBUG=True)`, so there is no telling every place a rename
+/// would have to change
+fn django_setting_refusal(
+    model: &SemanticModel<'_>,
+    goto_target: &GotoTarget<'_>,
+) -> Option<String> {
+    let name = match goto_target {
+        GotoTarget::Expression(expression) => django_settings::setting_at(model, *expression)?,
+        // `from .base import SECRET_KEY` and `from .base import KEY as SECRET_KEY` bind the
+        // setting the import names
+        _ => {
+            let name = ast::name::Name::new(goto_target.to_string()?.as_ref());
+            let settings = django_settings::setting_definitions(model, &name);
+            let bound = goto_target.definitions(model, ImportAliasResolution::ResolveAliases)?;
+            if !bound.iter().any(|definition| settings.contains(definition)) {
+                return None;
+            }
+            name
+        }
+    };
+    Some(format!("`{name}` is a setting django reads by its name"))
 }
 
 /// why a symbol cannot be renamed to `new_name`, if it cannot: a name that is
@@ -276,6 +311,10 @@ pub fn rename_checked(
     // Get the definitions for the symbol at the offset
     let goto_target = find_goto_target(&model, &module, offset)?;
 
+    if let Some(why) = django_setting_refusal(&model, &goto_target) {
+        return Some(RenameOutcome::Refused(why));
+    }
+
     // Determine if we should do a multi-file rename or single-file rename
     // based on whether the current file is part of the project
     let current_file_in_project = is_file_in_project(db, file.file(db));
@@ -290,7 +329,28 @@ pub fn rename_checked(
     };
 
     // Find all references that need to be renamed
-    references(db, file, &goto_target, rename_mode).map(RenameOutcome::Edits)
+    let edits = references(db, file, &goto_target, rename_mode)?;
+
+    // basedpython: a global of a module that another star-imports is renamed with the assignments
+    // the other makes to what the star import gave it, so renaming `DEBUG` in `base.py` renames
+    // the settings module's `DEBUG = True` after `from .base import *` too
+    if goto_target
+        .to_string()
+        .is_some_and(|name| django_settings::is_setting_name(&name))
+    {
+        for edit in &edits {
+            let program_file = db.program_file(edit.file());
+            let model = SemanticModel::new(db, program_file);
+            let module = ruff_db::parsed::parsed_module(db, program_file.python_file(db)).load(db);
+            if let Some(target) = find_goto_target(&model, &module, edit.range().start())
+                && let Some(why) = django_setting_refusal(&model, &target)
+            {
+                return Some(RenameOutcome::Refused(why));
+            }
+        }
+    }
+
+    Some(RenameOutcome::Edits(edits))
 }
 
 /// basedpython: a rename that goes with renaming a symbol, which the user decides on
@@ -727,6 +787,151 @@ mod tests {
 
             main
         }
+    }
+
+    /// a setting django gives a default is read by its name, in the settings module and off
+    /// `django.conf.settings`
+    #[test]
+    fn rename_django_setting_django_defines() {
+        for (path, source) in [
+            ("project/settings.py", "DEB<CURSOR>UG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.DEB<CURSOR>UG\n",
+            ),
+        ] {
+            let mut builder = crate::tests::django_settings_test(&[]);
+            if path != "project/settings.py" {
+                builder.source("project/settings.py", "DEBUG = True\n");
+            }
+            let test = builder.source(path, source).build();
+
+            assert_eq!(
+                test.prepare_rename(),
+                "Cannot rename: `DEBUG` is a setting django reads by its name"
+            );
+            assert_eq!(test.rename("RENAMED"), "Cannot rename");
+        }
+    }
+
+    /// a setting django gives no default is read by its name all the same, by apps and in
+    /// strings no rename sees
+    #[test]
+    fn rename_django_setting_of_the_projects_own() {
+        for (path, source) in [
+            ("project/settings.py", "MY_SET<CURSOR>TING = 1\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.MY_<CURSOR>SETTING\n",
+            ),
+        ] {
+            let mut builder = crate::tests::django_settings_test(&[]);
+            if path != "project/settings.py" {
+                builder.source("project/settings.py", "MY_SETTING = 1\n");
+            }
+            let test = builder.source(path, source).build();
+
+            assert_eq!(
+                test.prepare_rename(),
+                "Cannot rename: `MY_SETTING` is a setting django reads by its name"
+            );
+            assert_eq!(test.rename("RENAMED"), "Cannot rename");
+        }
+    }
+
+    /// a global of a module of split settings that the settings module binds again is no setting
+    /// itself, but renaming it would rename the settings module's assignment with it
+    #[test]
+    fn rename_django_setting_a_split_settings_module_hides() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEB<CURSOR>UG = False\n"),
+            (
+                "project/settings.py",
+                "from .base import *\n\nDEBUG = True\n",
+            ),
+        ])
+        .build();
+
+        assert_eq!(test.rename("RENAMED"), "Cannot rename");
+    }
+
+    /// a global the settings module imports is a setting under the name it binds there
+    #[test]
+    fn rename_django_setting_the_settings_module_imports() {
+        let settings = "from .conf import MY_SECRET\nfrom .conf import OTHER as RENAMED_OTHER\n";
+        let conf = "MY_SECRET = 1\nOTHER = 2\n";
+        let views = "from django.conf import settings\n\nassert settings.RENAMED_OTHER\n";
+        for (path, source, name) in [
+            (
+                "project/conf.py",
+                "MY_SEC<CURSOR>RET = 1\nOTHER = 2\n",
+                "MY_SECRET",
+            ),
+            (
+                "project/settings.py",
+                "from .conf import MY_SEC<CURSOR>RET\nfrom .conf import OTHER as RENAMED_OTHER\n",
+                "MY_SECRET",
+            ),
+            (
+                "project/settings.py",
+                "from .conf import MY_SECRET\nfrom .conf import OTHER as RENAMED_<CURSOR>OTHER\n",
+                "RENAMED_OTHER",
+            ),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.RENAMED_<CURSOR>OTHER\n",
+                "RENAMED_OTHER",
+            ),
+        ] {
+            let mut builder = crate::tests::django_settings_test(&[]);
+            for (other, text) in [
+                ("project/settings.py", settings),
+                ("project/conf.py", conf),
+                ("project/views.py", views),
+            ] {
+                if other != path {
+                    builder.source(other, text);
+                }
+            }
+            let test = builder.source(path, source).build();
+
+            assert_eq!(
+                test.prepare_rename(),
+                format!("Cannot rename: `{name}` is a setting django reads by its name"),
+                "{path}"
+            );
+        }
+    }
+
+    /// a global imported into the settings module under another name keeps the setting's name
+    /// when it is renamed
+    #[test]
+    fn rename_django_setting_alias_imports() {
+        let test = crate::tests::django_settings_test(&[
+            (
+                "project/settings.py",
+                "from .conf import OTHER as RENAMED_OTHER\n",
+            ),
+            ("project/conf.py", "OTH<CURSOR>ER = 2\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.RENAMED_OTHER\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.rename("RENAMED"), @"
+        info[rename]: Rename symbol (found 2 locations)
+         --> src/project/conf.py:1:1
+          |
+        1 | OTHER = 2
+          | ^^^^^
+          |
+         ::: src/project/settings.py:1:19
+          |
+        1 | from .conf import OTHER as RENAMED_OTHER
+          |                   -----
+        ");
     }
 
     #[test]
