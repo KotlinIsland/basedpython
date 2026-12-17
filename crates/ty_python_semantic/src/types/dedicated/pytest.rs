@@ -91,8 +91,8 @@ pub(in crate::types) fn fixture_override<'db>(
 ) -> Option<FixtureOverride<'db>> {
     let declaration = fixtures::fixture_declaration(db, definition).as_ref()?;
     let overridden_declaration = fixtures::fixture_declaration(db, overridden).as_ref()?;
-    // a fixture whose function is not known, as one over a `staticmethod` is, is compared as the
-    // attribute it is
+    // a fixture whose function is not known, as one over a decorator other than a `staticmethod`
+    // or `classmethod` is, is compared as the attribute it is
     fixtures::fixture_function(db, definition)?;
     fixtures::fixture_function(db, overridden)?;
     let request_file = definition.program_file(db);

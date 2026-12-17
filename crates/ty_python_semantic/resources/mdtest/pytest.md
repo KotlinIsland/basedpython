@@ -4706,6 +4706,38 @@ class TestText(TestCount):
         return count * 2
 ```
 
+pytest calls the function a `staticmethod` or `classmethod` below the fixture decorator holds,
+through the descriptor, so such a fixture provides what its function returns, and an override of it
+is compared by that:
+
+`test_descriptors.py`:
+
+```py
+import pytest
+
+class TestHeld:
+    @pytest.fixture
+    @staticmethod
+    def static_value() -> int:
+        return 1
+
+    @pytest.fixture
+    @classmethod
+    def class_value(cls) -> int:
+        return 1
+
+    # error: [inconsistent-fixture-type] "`test_values` is collected under `test_descriptors.py::TestHeldStr`, where `static_value` provides `str`, but its body was typed with `int`"
+    def test_values(self, static_value, class_value) -> None:
+        reveal_type(static_value)  # revealed: int
+        reveal_type(class_value)  # revealed: int
+
+class TestHeldStr(TestHeld):
+    @pytest.fixture
+    @staticmethod
+    def static_value() -> str:  # error: [incompatible-method-override] "Invalid override of fixture `static_value`"
+        return "one"
+```
+
 ### Where `fixture` returns the function
 
 Before pytest 8.4, `fixture` returns the function it is given, which the override check compares
@@ -4809,6 +4841,38 @@ class TestText(TestCount):
     def doubled(self, count):  # error: [incompatible-method-override] "Provides `str`, where `TestCount.doubled` provides `int`"
         reveal_type(count)  # revealed: str
         return count * 2
+```
+
+pytest calls the function a `staticmethod` or `classmethod` below the fixture decorator holds,
+through the descriptor, so such a fixture provides what its function returns, and an override of it
+is compared by that:
+
+`test_descriptors.py`:
+
+```py
+import pytest
+
+class TestHeld:
+    @pytest.fixture
+    @staticmethod
+    def static_value() -> int:
+        return 1
+
+    @pytest.fixture
+    @classmethod
+    def class_value(cls) -> int:
+        return 1
+
+    # error: [inconsistent-fixture-type] "`test_values` is collected under `test_descriptors.py::TestHeldStr`, where `static_value` provides `str`, but its body was typed with `int`"
+    def test_values(self, static_value, class_value) -> None:
+        reveal_type(static_value)  # revealed: int
+        reveal_type(class_value)  # revealed: int
+
+class TestHeldStr(TestHeld):
+    @pytest.fixture
+    @staticmethod
+    def static_value() -> str:  # error: [incompatible-method-override] "Invalid override of fixture `static_value`"
+        return "one"
 ```
 
 ### A generic base class's fixture provides what its subclass specializes it to

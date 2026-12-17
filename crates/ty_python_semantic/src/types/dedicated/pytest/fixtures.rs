@@ -3778,11 +3778,13 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
 
 /// Returns the function a fixture declaration wraps, when nothing else stands between the fixture
 /// and it: a function decorated by nothing but the fixture decorator, and in a class perhaps a
-/// `staticmethod` above it or an `abstractmethod`, or the function an assignment applies the
-/// fixture decorator to
+/// `staticmethod` above it, a `staticmethod` or `classmethod` right below it, or an
+/// `abstractmethod`, or the function an assignment applies the fixture decorator to
 ///
 /// A decorator below the fixture's changes what the fixture calls, so the function's own
-/// annotations no longer say what the fixture provides.
+/// annotations no longer say what the fixture provides. pytest calls the function a `staticmethod`
+/// or `classmethod` holds through the descriptor, unbound or bound to the class, which returns what
+/// the function does
 ///
 /// answering infers the fixture's definition, which applies its decorator to the function's
 /// signature, and a return type recovered from the body asks what the fixtures its parameters
@@ -3800,8 +3802,18 @@ pub(super) fn fixture_function<'db>(
     let (function, decorators) = match definition.kind(db) {
         // a `staticmethod` above the fixture's decorator gives back what it holds
         DefinitionKind::Function(function) => {
-            let static_method = is_static_method_of_class(db, definition, function.node(&module));
-            (definition, if static_method { 2 } else { 1 })
+            let node = function.node(&module);
+            let static_method = is_static_method_of_class(db, definition, node);
+            let fixture_position = usize::from(static_method);
+            let descriptor_below = definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+                && node
+                    .decorator_list
+                    .get(fixture_position + 1)
+                    .is_some_and(|decorator| is_method_descriptor(db, definition, decorator));
+            (
+                definition,
+                1 + fixture_position + usize::from(descriptor_below),
+            )
         }
         DefinitionKind::Assignment(assignment) => {
             let value = unwrap_static_method(db, definition, assignment.value(&module));
@@ -3903,6 +3915,21 @@ pub(super) fn binds_receiver<'db>(
             .decorator_list
             .iter()
             .any(|decorator| is_static_method_decorator(db, definition, decorator))
+}
+
+/// returns whether `decorator` of the function `definition` defines is `staticmethod` or
+/// `classmethod`
+fn is_method_descriptor<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> bool {
+    matches!(
+        function_known_decorators(db, definition).expression_type(&decorator.expression),
+        Some(Type::ClassLiteral(class))
+            if class.is_known(db, KnownClass::Staticmethod)
+                || class.is_known(db, KnownClass::Classmethod)
+    )
 }
 
 /// returns whether `decorator` of the function `definition` defines is `staticmethod`
