@@ -139,6 +139,9 @@ pub(in crate::types) fn is_fixture_definition<'db>(
     };
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let node = function.node(&module);
+    if node.decorator_list.is_empty() {
+        return false;
+    }
     // the decorators are read without being applied: applying one reads the function's signature,
     // and a return type recovered from the body infers the body, whose parameters are typed by
     // whether the function is a fixture

@@ -1600,8 +1600,8 @@ impl<'db> OverloadLiteral<'db> {
         // draws on the nearest overridden method; see `return_type_source`
         if infers_unannotated_signatures(db, self.file(db))
             && !is_constructor_like_method(self.name(db))
-            && self.takes_types_of_overridden(db)
             && raw_signature.has_inherited_annotations_to_fill()
+            && self.takes_types_of_overridden(db)
             && let Some(sources) = self.overridden_parameter_sources(db, env)
         {
             // a type variable this method can see is one bound by its class or a scope around
