@@ -87,6 +87,32 @@ impl ast::ExprStatement {
     }
 }
 
+impl ast::ExprCallableType {
+    pub(crate) fn visit_source_order<'a, V>(&'a self, visitor: &mut V)
+    where
+        V: SourceOrderVisitor<'a> + ?Sized,
+    {
+        let ast::ExprCallableType {
+            receiver,
+            args,
+            returns,
+            callable_shape: _,
+            range: _,
+            node_index: _,
+        } = self;
+        if let Some(type_params) = self.type_params() {
+            visitor.visit_type_params(type_params);
+        }
+        if let Some(receiver) = receiver {
+            visitor.visit_expr(receiver);
+        }
+        for arg in args {
+            visitor.visit_expr(arg);
+        }
+        visitor.visit_expr(returns);
+    }
+}
+
 impl ast::ExprCompare {
     pub(crate) fn visit_source_order<'a, V>(&'a self, visitor: &mut V)
     where

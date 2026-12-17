@@ -5,6 +5,10 @@
 //!
 //! only fires in annotation positions when `Callable` resolves to the typing import.
 //!
+//! a protocol with a `__call__`, which a callable type with named parameters or with a
+//! type-parameter list of its own lowers to, is left as it is: it is a class, which other
+//! code may name and test against, where a callable type is not
+//!
 //! the rewrite is emitted as edits over the punctuation — `Callable[[` becomes
 //! `(`, the `],` between the parameters and the return becomes `) -> `, and the
 //! closing `]` goes — rather than one replacement rendered over the whole

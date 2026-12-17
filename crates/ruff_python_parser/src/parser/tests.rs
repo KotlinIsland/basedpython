@@ -1249,6 +1249,110 @@ fn basedpython_receiver_callable_type() {
 }
 
 #[test]
+fn basedpython_generic_callable_type() {
+    // `[T](...) -> R` records the type parameters the callable binds ahead of its parameter list
+    for (source, type_params, arg_count) in [
+        ("f: [T](t: T) -> T", "[T]", 1usize),
+        (
+            "f: [T: int, *Ts, **P](T, /, name: str) -> T",
+            "[T: int, *Ts, **P]",
+            2,
+        ),
+        ("f: [T]() -> list[T]", "[T]", 0),
+    ] {
+        let parsed = parse_basedpython_module(source);
+        let [Stmt::AnnAssign(assign)] = parsed.syntax().body.as_slice() else {
+            panic!("expected a single AnnAssign for `{source}`");
+        };
+        let Expr::CallableType(callable) = assign.annotation.as_ref() else {
+            panic!("expected a callable type for `{source}`");
+        };
+        let spelled = callable
+            .type_params()
+            .as_deref()
+            .map(|type_params| &source[ruff_text_size::Ranged::range(type_params)])
+            .expect("the type parameters should be recorded");
+        assert_eq!(spelled, type_params, "type parameters for `{source}`");
+        assert_eq!(callable.args.len(), arg_count, "arg count for `{source}`");
+    }
+}
+
+#[test]
+fn basedpython_generic_callable_type_binds_tighter_than_a_union() {
+    // as `(a) -> int | None` is a callable or `None`, so is `[T](a: T) -> T | None`
+    let parsed = parse_basedpython_module("f: [T](a: T) -> T | None");
+    let [Stmt::AnnAssign(assign)] = parsed.syntax().body.as_slice() else {
+        panic!("expected a single AnnAssign");
+    };
+    let Expr::BinOp(union) = assign.annotation.as_ref() else {
+        panic!("expected a union");
+    };
+    assert!(matches!(
+        union.left.as_ref(),
+        Expr::CallableType(callable) if callable.type_params().is_some()
+    ));
+}
+
+#[test]
+fn basedpython_generic_callable_type_in_a_return_type() {
+    // the callable a function returns may be generic itself
+    let source = "def f[A](a: A) -> [B](b: B) -> tuple[A, B]: ...";
+    let parsed = parse_basedpython_module(source);
+    let [Stmt::FunctionDef(function)] = parsed.syntax().body.as_slice() else {
+        panic!("expected a single function");
+    };
+    let Some(Expr::CallableType(callable)) = function.returns.as_deref() else {
+        panic!("expected a callable return type");
+    };
+    assert!(callable.type_params().is_some());
+}
+
+#[test]
+fn basedpython_list_type_argument_is_not_a_generic_callable_type() {
+    // a `[` that no `(...) ->` follows is the list of a `Callable[[...], R]`, as before
+    for source in [
+        "f: Callable[[int], str]",
+        "f: Callable[[T], T]",
+        "f: Callable[[], None]",
+    ] {
+        let parsed = parse_basedpython_module(source);
+        assert!(
+            parsed.errors().is_empty(),
+            "unexpected errors for `{source}`: {:?}",
+            parsed.errors()
+        );
+        let [Stmt::AnnAssign(assign)] = parsed.syntax().body.as_slice() else {
+            panic!("expected a single AnnAssign for `{source}`");
+        };
+        assert!(
+            assign.annotation.is_subscript_expr(),
+            "expected a subscript for `{source}`"
+        );
+    }
+}
+
+#[test]
+fn basedpython_generic_callable_type_is_not_parsed_in_py() {
+    // python has no generic callable type, so the list is a list display there
+    let parsed = crate::Parser::new("f: [T](t: T) -> T", ParseOptions::from(Mode::Module))
+        .parse()
+        .try_into_module()
+        .expect("recovers to a module");
+    assert!(!parsed.errors().is_empty(), "expected a syntax error");
+    for stmt in parsed.syntax().body.as_slice() {
+        if let Stmt::AnnAssign(assign) = stmt {
+            assert!(
+                !matches!(
+                    assign.annotation.as_ref(),
+                    Expr::CallableType(callable) if callable.type_params().is_some()
+                ),
+                "a python file parsed a generic callable type"
+            );
+        }
+    }
+}
+
+#[test]
 fn basedpython_receiver_callable_rejected_in_py() {
     // `.` followed by `(` is never valid python, so the form is `.by`-only
     let parsed = crate::Parser::new("f: int.() -> str", ParseOptions::from(Mode::Module))

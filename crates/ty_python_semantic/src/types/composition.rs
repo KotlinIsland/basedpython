@@ -182,6 +182,7 @@ pub(crate) fn check_scope<'db, 'ast>(
         NodeWithScopeKind::ClassTypeParameters(_)
         | NodeWithScopeKind::FunctionTypeParameters(_)
         | NodeWithScopeKind::TypeAliasTypeParameters(_)
+        | NodeWithScopeKind::CallableTypeParameters(_)
         | NodeWithScopeKind::TypeAlias(_) => {}
     }
 }
@@ -494,6 +495,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
             NodeWithScopeKind::ClassTypeParameters(_)
             | NodeWithScopeKind::FunctionTypeParameters(_)
             | NodeWithScopeKind::TypeAliasTypeParameters(_)
+            | NodeWithScopeKind::CallableTypeParameters(_)
             | NodeWithScopeKind::TypeAlias(_) => {}
         }
     }

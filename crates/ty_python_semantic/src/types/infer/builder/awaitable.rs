@@ -120,6 +120,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 | NodeWithScopeKind::ClassTypeParameters(_)
                 | NodeWithScopeKind::FunctionTypeParameters(_)
                 | NodeWithScopeKind::TypeAliasTypeParameters(_)
+                | NodeWithScopeKind::CallableTypeParameters(_)
                 | NodeWithScopeKind::TypeAlias(_) => {
                     return false;
                 }

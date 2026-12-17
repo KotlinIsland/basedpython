@@ -42,3 +42,14 @@ type Commented = (
 # a callable type's return binds tighter than a comparison, so the narrowing
 # predicate it returns keeps its parentheses
 def narrows(check: (first: object, second: object) -> (second is int)): ...
+
+
+# a generic callable type binds its type parameters ahead of its parameter list
+u: [T](t: T) -> T
+v: [T: int, *Ts, **P](T, /, name: str) -> T
+w: [T](a: T) -> T | None
+x: list[[T](t: T) -> T]
+
+
+def partial[A, Y, Fn: (A, Y) -> object](fn: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
+    return lambda b: fn(a, b)

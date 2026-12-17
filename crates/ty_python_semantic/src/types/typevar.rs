@@ -43,7 +43,7 @@ use crate::{
 use ty_python_core::{
     Program,
     definition::{Definition, DefinitionKind},
-    scope::{NodeWithScopeKind, ScopeId, ScopeKind},
+    scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind},
     semantic_index,
 };
 
@@ -1424,6 +1424,47 @@ pub(crate) fn bound_scope_violation_for<'db>(
         })
         .map(|(_, (type_params_scope, _))| type_params_scope);
 
+    // basedpython: a generic callable type's list, `[B: Y]` in `def f[Y]() -> [B: Y](b: B) ->
+    // None`, may name the lists the callable is written in. a callable type is a type, so where
+    // it is written something specializes it with the rest of that type: a call of `f` the
+    // return type it is part of, a call of an enclosing generic callable the callable it
+    // returns, a specialization of an alias its value, and projecting a member from a class the
+    // member's type. the walk passes through enclosing callable lists to the first other scope,
+    // whose own list is allowed: a function's, an alias's, or, from a class body, the class's
+    let callable_enclosing_type_params: SmallVec<[FileScopeId; 2]> = if matches!(
+        index.scope(own_scope).node(),
+        NodeWithScopeKind::CallableTypeParameters(_)
+    ) {
+        let mut allowed = SmallVec::new();
+        let mut ancestors = index.ancestor_scopes(own_scope).skip(1).peekable();
+        while let Some((scope_id, scope)) = ancestors.next() {
+            match scope.node() {
+                NodeWithScopeKind::CallableTypeParameters(_) => allowed.push(scope_id),
+                NodeWithScopeKind::FunctionTypeParameters(_)
+                | NodeWithScopeKind::TypeAliasTypeParameters(_) => {
+                    allowed.push(scope_id);
+                    break;
+                }
+                NodeWithScopeKind::TypeAlias(_) => {}
+                NodeWithScopeKind::Class(_) => {
+                    if let Some((class_type_params, type_params)) = ancestors.peek()
+                        && matches!(
+                            type_params.node(),
+                            NodeWithScopeKind::ClassTypeParameters(_)
+                        )
+                    {
+                        allowed.push(*class_type_params);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        allowed
+    } else {
+        SmallVec::new()
+    };
+
     // the bound's own lazy attributes are not searched: a name this bound writes is a type
     // variable of its own, and what *that* variable is bounded by is its own declaration's problem
     find_over_type(db, env, bound, false, |ty| {
@@ -1450,7 +1491,8 @@ pub(crate) fn bound_scope_violation_for<'db>(
             Some(definition)
                 if in_type_param_list
                     && definition.file(db) == file
-                    && method_owner_type_params == Some(definition.file_scope(db)) =>
+                    && (method_owner_type_params == Some(definition.file_scope(db))
+                        || callable_enclosing_type_params.contains(&definition.file_scope(db))) =>
             {
                 return None;
             }

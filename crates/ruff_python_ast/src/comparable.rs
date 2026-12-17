@@ -1503,6 +1503,7 @@ fn ipy_escape_command_fields(node: &ast::ExprIpyEscapeCommand) -> IpyEscapeComma
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct CallableTypeFields<'a> {
+    type_params: Option<ComparableTypeParams<'a>>,
     receiver: Option<ComparableExpr<'a>>,
     args: ComparableExprSlice<'a>,
     returns: ComparableExpr<'a>,
@@ -1518,6 +1519,7 @@ fn callable_type_fields(node: &ast::ExprCallableType) -> CallableTypeFields<'_> 
         callable_shape: _,
     } = node;
     CallableTypeFields {
+        type_params: node.type_params().map(Into::into),
         receiver: receiver.as_ref().map(Into::into),
         args: ComparableSlice::new(args),
         returns: returns.into(),

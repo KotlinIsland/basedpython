@@ -8905,7 +8905,7 @@ impl<'src> Parser<'src> {
     /// If the parser isn't positioned at a `[` token.
     ///
     /// See: <https://docs.python.org/3/reference/compound_stmts.html#type-parameter-lists>
-    fn parse_type_params(&mut self) -> ast::TypeParams {
+    pub(super) fn parse_type_params(&mut self) -> ast::TypeParams {
         let start = self.node_start();
         self.bump(TokenKind::Lsqb);
 

@@ -925,6 +925,15 @@ impl<'src> Parser<'src> {
             };
         }
 
+        // basedpython: a generic callable type, `[T](x: T) -> T`
+        if context.is_in_type_expression()
+            && self.options.is_basedpython
+            && self.at(TokenKind::Lsqb)
+            && let Some(callable) = self.try_parse_generic_callable_type(left_precedence, context)
+        {
+            return callable;
+        }
+
         let token = self.current_token_kind();
 
         if token != TokenKind::Identifier {
@@ -4031,12 +4040,65 @@ impl<'src> Parser<'src> {
         start: TextSize,
         context: ExpressionContext,
     ) -> Expr {
+        self.parse_generic_callable_type_arrow(None, receiver, params, start, context)
+    }
+
+    /// basedpython: parses a generic callable type, `[T](x: T) -> T`, when the parser is at
+    /// a `[` in a type expression that a parameter list and a `->` follow. `None`, with
+    /// nothing consumed, when that is not what follows: `[` starts a list everywhere else,
+    /// and a list called with a parameter list and followed by `->` is never python
+    fn try_parse_generic_callable_type(
+        &mut self,
+        left_precedence: OperatorPrecedence,
+        context: ExpressionContext,
+    ) -> Option<ParsedExpr> {
+        // the `->` would not be consumed where only a tighter operand may follow, as it is
+        // not for `(int) -> str`
+        if OperatorPrecedence::BitOr < left_precedence {
+            return None;
+        }
+        let checkpoint = self.checkpoint();
+        let start = self.node_start();
+        let type_params = self.parse_type_params();
+        if !self.at(TokenKind::Lpar) {
+            self.rewind(checkpoint);
+            return None;
+        }
+        let params = self.parse_parenthesized_expression(context);
+        if !self.at(TokenKind::Rarrow) {
+            self.rewind(checkpoint);
+            return None;
+        }
+        Some(ParsedExpr {
+            expr: self.parse_generic_callable_type_arrow(
+                Some(Box::new(type_params)),
+                None,
+                params,
+                start,
+                context,
+            ),
+            is_parenthesized: false,
+            parameter_borrow: ParameterBorrow::None,
+        })
+    }
+
+    /// basedpython: [`Self::parse_callable_type_arrow`] for a callable type that may bind
+    /// type parameters of its own
+    fn parse_generic_callable_type_arrow(
+        &mut self,
+        type_params: Option<Box<ast::TypeParams>>,
+        receiver: Option<Expr>,
+        params: ParsedExpr,
+        start: TextSize,
+        context: ExpressionContext,
+    ) -> Expr {
         // the receiver form reaches here from the postfix loop, where the `->` is
         // only expected rather than guaranteed
         self.expect(TokenKind::Rarrow);
         // parse return type stopping before `|` so the union wraps the whole callable
         let returns = self.parse_binary_expression_or_higher(OperatorPrecedence::BitOr, context);
-        let (args, shape) = Self::callable_parameter_spec(params);
+        let (args, mut shape) = Self::callable_parameter_spec(params);
+        shape.type_params = type_params;
         Expr::CallableType(ast::ExprCallableType {
             receiver: receiver.map(Box::new),
             args,
@@ -5056,6 +5118,7 @@ impl<'src> Parser<'src> {
                 slash,
                 star,
                 borrows: borrows.into_boxed_slice(),
+                type_params: None,
             }
             .into_stored(),
         }

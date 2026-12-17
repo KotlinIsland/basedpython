@@ -166,6 +166,7 @@ ModModule {
                                                     ),
                                                     star: None,
                                                     borrows: [],
+                                                    type_params: None,
                                                 },
                                             ),
                                         },

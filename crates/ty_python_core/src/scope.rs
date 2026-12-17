@@ -77,6 +77,7 @@ impl<'db> ScopeId<'db> {
                 .map(|name| name.id.as_str())
                 .unwrap_or("<type alias>"),
             NodeWithScopeKind::Lambda(_) => "<lambda>",
+            NodeWithScopeKind::CallableTypeParameters(_) => "<callable>",
             NodeWithScopeKind::ListComprehension(_) => "<listcomp>",
             NodeWithScopeKind::SetComprehension(_) => "<setcomp>",
             NodeWithScopeKind::DictComprehension(_) => "<dictcomp>",
@@ -293,6 +294,8 @@ pub enum NodeWithScopeRef<'a> {
     ClassTypeParameters(&'a ast::StmtClassDef),
     TypeAlias(&'a ast::StmtTypeAlias),
     TypeAliasTypeParameters(&'a ast::StmtTypeAlias),
+    /// basedpython: the type parameters of a generic callable type, `[T](x: T) -> T`
+    CallableTypeParameters(&'a ast::ExprCallableType),
     ListComprehension(&'a ast::ExprListComp),
     SetComprehension(&'a ast::ExprSetComp),
     DictComprehension(&'a ast::ExprDictComp),
@@ -320,6 +323,9 @@ impl NodeWithScopeRef<'_> {
             }
             NodeWithScopeRef::Lambda(lambda) => {
                 NodeWithScopeKind::Lambda(AstNodeRef::new(module, lambda))
+            }
+            NodeWithScopeRef::CallableTypeParameters(callable) => {
+                NodeWithScopeKind::CallableTypeParameters(AstNodeRef::new(module, callable))
             }
             NodeWithScopeRef::FunctionTypeParameters(function) => {
                 NodeWithScopeKind::FunctionTypeParameters(AstNodeRef::new(module, function))
@@ -364,6 +370,10 @@ impl NodeWithScopeRef<'_> {
                 suite_start(&function.body, function.end())
             }
             NodeWithScopeRef::Lambda(lambda) => lambda.body.start(),
+            NodeWithScopeRef::CallableTypeParameters(callable) => callable
+                .args
+                .first()
+                .map_or(callable.returns.start(), Ranged::start),
             NodeWithScopeRef::TypeAlias(type_alias)
             | NodeWithScopeRef::TypeAliasTypeParameters(type_alias) => type_alias.value.start(),
             NodeWithScopeRef::ListComprehension(comprehension) => {
@@ -390,6 +400,9 @@ impl NodeWithScopeRef<'_> {
             }
             NodeWithScopeRef::Lambda(lambda) => {
                 NodeWithScopeKey::Lambda(NodeKey::from_node(lambda))
+            }
+            NodeWithScopeRef::CallableTypeParameters(callable) => {
+                NodeWithScopeKey::CallableTypeParameters(NodeKey::from_node(callable))
             }
             NodeWithScopeRef::FunctionTypeParameters(function) => {
                 NodeWithScopeKey::FunctionTypeParameters(NodeKey::from_node(function))
@@ -430,6 +443,8 @@ pub enum NodeWithScopeKind {
     TypeAliasTypeParameters(AstNodeRef<ast::StmtTypeAlias>),
     TypeAlias(AstNodeRef<ast::StmtTypeAlias>),
     Lambda(AstNodeRef<ast::ExprLambda>),
+    /// basedpython: the type parameters of a generic callable type, `[T](x: T) -> T`
+    CallableTypeParameters(AstNodeRef<ast::ExprCallableType>),
     ListComprehension(AstNodeRef<ast::ExprListComp>),
     SetComprehension(AstNodeRef<ast::ExprSetComp>),
     DictComprehension(AstNodeRef<ast::ExprDictComp>),
@@ -445,7 +460,8 @@ impl NodeWithScopeKind {
             Self::Lambda(_) => ScopeKind::Lambda,
             Self::FunctionTypeParameters(_)
             | Self::ClassTypeParameters(_)
-            | Self::TypeAliasTypeParameters(_) => ScopeKind::TypeParams,
+            | Self::TypeAliasTypeParameters(_)
+            | Self::CallableTypeParameters(_) => ScopeKind::TypeParams,
             Self::TypeAlias(_) => ScopeKind::TypeAlias,
             Self::ListComprehension(_)
             | Self::SetComprehension(_)
@@ -500,6 +516,7 @@ impl NodeWithScopeKind {
             Self::TypeAlias(type_alias) => Some(type_alias.index()),
             Self::TypeAliasTypeParameters(type_alias) => Some(type_alias.index()),
             Self::Lambda(lambda) => Some(lambda.index()),
+            Self::CallableTypeParameters(callable) => Some(callable.index()),
             Self::ListComprehension(comp) => Some(comp.index()),
             Self::SetComprehension(comp) => Some(comp.index()),
             Self::DictComprehension(comp) => Some(comp.index()),
@@ -518,6 +535,7 @@ pub enum NodeWithScopeKey {
     TypeAlias(NodeKey),
     TypeAliasTypeParameters(NodeKey),
     Lambda(NodeKey),
+    CallableTypeParameters(NodeKey),
     ListComprehension(NodeKey),
     SetComprehension(NodeKey),
     DictComprehension(NodeKey),

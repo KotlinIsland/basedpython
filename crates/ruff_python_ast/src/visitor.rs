@@ -697,8 +697,14 @@ pub fn walk_expr<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, expr: &'a Expr) {
             returns,
             range: _,
             node_index: _,
-            callable_shape: _,
+            callable_shape,
         }) => {
+            if let Some(type_params) = callable_shape
+                .as_deref()
+                .and_then(|shape| shape.type_params.as_deref())
+            {
+                visitor.visit_type_params(type_params);
+            }
             if let Some(receiver) = receiver {
                 visitor.visit_expr(receiver);
             }

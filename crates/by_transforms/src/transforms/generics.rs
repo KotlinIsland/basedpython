@@ -533,6 +533,24 @@ impl<'src> GenericPolyfill<'src> {
         names: &[String],
         qualified: &[(TextRange, String)],
     ) -> ProcessedTypeParams {
+        self.process_type_params_quoting(params, names, qualified, false)
+    }
+
+    /// [`Self::process_type_params`], with each bound and default quoted where `quoted`
+    fn process_type_params_quoting(
+        &mut self,
+        params: &[TypeParam],
+        names: &[String],
+        qualified: &[(TextRange, String)],
+        quoted: bool,
+    ) -> ProcessedTypeParams {
+        let quote = |quotes: &WrittenQuotes, spelled: String| {
+            if quoted {
+                quotes.quote(&spelled)
+            } else {
+                spelled
+            }
+        };
         let mut generic_args: Vec<String> = Vec::new();
         let mut param_names: Vec<String> = Vec::new();
         let mut defs: Vec<String> = Vec::new();
@@ -577,13 +595,13 @@ impl<'src> GenericPolyfill<'src> {
                                 extra_args.push(inner);
                             }
                         } else {
-                            let bound = self.through_classes(bound, qualified);
+                            let bound = quote(self.quotes, self.through_classes(bound, qualified));
                             extra_args.push(format!("bound={bound}"));
                         }
                     }
 
                     if let Some(default) = &tv.default {
-                        let default = self.through_classes(default, qualified);
+                        let default = quote(self.quotes, self.through_classes(default, qualified));
                         extra_args.push(format!("default={default}"));
                     }
 
@@ -876,7 +894,44 @@ impl<'src> GenericPolyfill<'src> {
         }
     }
 
-    fn process_type_alias(&mut self, alias: &StmtTypeAlias) {
+    /// basedpython: declares the `TypeVar`s of a generic callable type, `[T](t: T) -> T`, whose
+    /// list is lowered. the callable itself is written as a protocol by the callable lowering,
+    /// which reads each parameter by the name declared here; a list kept as native syntax is
+    /// written on that protocol's `__call__`, so there is nothing to declare
+    fn process_callable_type(&mut self, callable: &ruff_python_ast::ExprCallableType) {
+        let Some((defs, anchor)) = self.callable_type_defs(callable) else {
+            return;
+        };
+        let (line_start, indent) = self.line_start_of(anchor);
+        let indent = indent.to_owned();
+        let prefix = self.dedupe_defs(&defs, &indent);
+        if !prefix.is_empty() {
+            self.statement_prefixes.push((line_start, prefix));
+        }
+    }
+
+    /// the `TypeVar` declarations of a generic callable type's list, `[T](t: T) -> T`, where the
+    /// list is lowered, and where the declarations are written ahead of
+    fn callable_type_defs(
+        &mut self,
+        callable: &ruff_python_ast::ExprCallableType,
+    ) -> Option<(Vec<String>, TextSize)> {
+        let tp = callable.type_params()?;
+        let (names, anchor) = self.decided.declared(tp)?;
+        let decided = Rc::clone(&self.decided);
+        // each bound and default is quoted, as the list kept as native syntax quotes them: the
+        // declarations are written at module scope, for the protocol there, where a bound
+        // naming a type parameter of a class's alias, `type Inner[U] = [T: U](t: T) -> T`, is
+        // not yet bound
+        let ProcessedTypeParams { defs, .. } =
+            self.process_type_params_quoting(&tp.type_params, &names, decided.qualified(tp), true);
+        Some((defs, anchor))
+    }
+
+    /// `alias`, with `value_defs` the declarations of the generic callable types in its value,
+    /// which a replaced alias writes after its own, since a bound in them may name one of its
+    /// parameters: `type Bounded[U] = [T: U](t: T) -> T`
+    fn process_type_alias(&mut self, alias: &StmtTypeAlias, value_defs: &[String]) {
         // `type Point = tuple[float, float]`
         //   → `Point = TypeAliasType("Point", tuple[float, float])`
         if !self.replaces_alias(alias) {
@@ -929,6 +984,7 @@ impl<'src> GenericPolyfill<'src> {
         } else {
             (String::new(), Vec::new())
         };
+        let defs: Vec<String> = defs.into_iter().chain(value_defs.iter().cloned()).collect();
 
         // basedpython: a match type has no value expression — `alias.value` is the subject
         // its `case` blocks are matched against. the checker resolves every application, so
@@ -1097,8 +1153,27 @@ impl<'ast> Visitor<'ast> for GenericPolyfill<'_> {
             Stmt::ClassDef(class) => self.process_class(class),
             Stmt::FunctionDef(func) => self.process_function(func),
             Stmt::TypeAlias(alias) => {
-                self.process_type_alias(alias);
-                return; // don't recurse into the alias value
+                // the alias's replacement writes its value, so nothing else in it is lowered
+                // here. a generic callable type in the value declares its own list: in the
+                // replacement of an alias at module scope, after the alias's own, and otherwise
+                // where the list was decided to be declared. the protocol the callable is
+                // written as is a module-scope class, which reads a list declared in a class or
+                // function body around the alias from nowhere
+                let callables = callable_types_in(&alias.value);
+                if self.replaces_alias(alias) && self.depth == 0 {
+                    let value_defs: Vec<String> = callables
+                        .into_iter()
+                        .filter_map(|callable| self.callable_type_defs(callable))
+                        .flat_map(|(defs, _)| defs)
+                        .collect();
+                    self.process_type_alias(alias, &value_defs);
+                } else {
+                    self.process_type_alias(alias, &[]);
+                    for callable in callables {
+                        self.process_callable_type(callable);
+                    }
+                }
+                return;
             }
             _ => {}
         }
@@ -1112,8 +1187,31 @@ impl<'ast> Visitor<'ast> for GenericPolyfill<'_> {
         if let Expr::Subscript(sub) = expr {
             self.rewrite_parameters_subscript(sub);
         }
+        if let Expr::CallableType(callable) = expr {
+            self.process_callable_type(callable);
+        }
         walk_expr(self, expr);
     }
+}
+
+/// every generic callable type in `expr`, `[T](t: T) -> T`, outermost first
+fn callable_types_in(expr: &Expr) -> Vec<&ruff_python_ast::ExprCallableType> {
+    struct Collect<'ast> {
+        found: Vec<&'ast ruff_python_ast::ExprCallableType>,
+    }
+    impl<'ast> Visitor<'ast> for Collect<'ast> {
+        fn visit_expr(&mut self, expr: &'ast Expr) {
+            if let Expr::CallableType(callable) = expr
+                && callable.type_params().is_some()
+            {
+                self.found.push(callable);
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut collect = Collect { found: Vec::new() };
+    collect.visit_expr(expr);
+    collect.found
 }
 
 fn has_parameters_bound(params: &[TypeParam]) -> bool {
@@ -1149,12 +1247,18 @@ fn polyfilled_name(written: WrittenNames, name: &str) -> String {
 /// need 3.12, and a pep 696 default (`[T = int]`) 3.13. a defaulted list on a 3.12 target is
 /// polyfilled exactly as below 3.12
 fn is_native(config: &Config, params: &[TypeParam]) -> bool {
+    is_native_at(config.min_version, params)
+}
+
+/// whether a list of `params` is written as native syntax on a `min_version` target: pep 695's
+/// from python 3.12, and pep 696's defaults from 3.13
+pub(crate) fn is_native_at(min_version: PythonVersion, params: &[TypeParam]) -> bool {
     let required = if params.iter().any(|p| p.default().is_some()) {
         PythonVersion::PY313
     } else {
         PythonVersion::PY312
     };
-    config.min_version >= required
+    min_version >= required
 }
 
 /// basedpython: the span of the `T` of the `some T` that declares `param`, which the parameter's
@@ -1725,8 +1829,11 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                     let module_statement = self.module_statement.take();
                     self.decide(tp, alias.start(), native);
                     self.module_statement = module_statement;
-                    self.local_lists.truncate(local_lists);
                 }
+                // a generic callable type in the value declares its list ahead of the alias,
+                // where the alias's own list is already declared
+                self.visit_expr(&alias.value);
+                self.local_lists.truncate(local_lists);
                 return;
             }
             _ => {}
@@ -1774,6 +1881,22 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
         }
         walk_body(self, body);
         self.suite = outer;
+    }
+
+    // basedpython: a generic callable type, `[T](t: T) -> T`, is written as a protocol whose
+    // `__call__` is generic over its list, which below python 3.12 declares each parameter as
+    // a `TypeVar` the way a function's list does
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::CallableType(callable) = expr
+            && let Some(tp) = callable.type_params()
+        {
+            self.decide(
+                tp,
+                callable.start(),
+                is_native(self.config, &tp.type_params),
+            );
+        }
+        walk_expr(self, expr);
     }
 }
 

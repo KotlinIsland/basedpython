@@ -438,6 +438,7 @@ pub(crate) fn type_parameter_list_of<'db>(
         NodeWithScopeKind::TypeAliasTypeParameters(alias) => {
             alias.node(&module).type_params.as_deref()
         }
+        NodeWithScopeKind::CallableTypeParameters(callable) => callable.node(&module).type_params(),
         _ => None,
     };
     type_params.map(Ranged::range)

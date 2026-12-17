@@ -10742,10 +10742,11 @@ pub struct ExprCallableType {
     pub receiver: Option<Box<Expr>>,
     pub args: Vec<Expr>,
     pub returns: Box<Expr>,
-    /// basedpython: where the `/` and bare `*` separators fell, and which
-    /// parameters were declared a `local` / `once` borrow. `None` for an ordinary
-    /// `(int, str) -> bool`, which carries none of it — boxed so that this
-    /// surface costs one pointer rather than widening every `Expr`
+    /// basedpython: where the `/` and bare `*` separators fell, which
+    /// parameters were declared a `local` / `once` borrow, and the type-parameter
+    /// list of a generic callable type. `None` for an ordinary `(int, str) -> bool`,
+    /// which carries none of it — boxed so that this surface costs one pointer
+    /// rather than widening every `Expr`
     pub callable_shape: Option<Box<crate::CallableParameterShape>>,
 }
 
@@ -12005,31 +12006,6 @@ impl ExprIpyEscapeCommand {
             range: _,
             node_index: _,
         } = self;
-    }
-}
-
-impl ExprCallableType {
-    pub(crate) fn visit_source_order<'a, V>(&'a self, visitor: &mut V)
-    where
-        V: SourceOrderVisitor<'a> + ?Sized,
-    {
-        let ExprCallableType {
-            receiver,
-            args,
-            returns,
-            callable_shape: _,
-            range: _,
-            node_index: _,
-        } = self;
-
-        if let Some(receiver) = receiver {
-            visitor.visit_expr(receiver);
-        }
-
-        for elm in args {
-            visitor.visit_expr(elm);
-        }
-        visitor.visit_expr(returns);
     }
 }
 

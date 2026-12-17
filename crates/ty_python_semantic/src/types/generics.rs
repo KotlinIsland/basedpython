@@ -99,6 +99,21 @@ pub(crate) fn enclosing_binding_contexts<'db>(
 /// If no enclosing scope has already bound the typevar, we might be in a syntactic position that
 /// is about to bind it (indicated by a non-`None` `typevar_binding_context`), in which case we
 /// bind the typevar with that new binding context.
+/// basedpython: the definition that binds the type parameters of a generic callable type,
+/// `[T](x: T) -> T`: the definition of its first type parameter, since a callable type is an
+/// expression and has no definition of its own. `None` for a callable that declares none
+pub(crate) fn callable_type_binding_context<'db>(
+    db: &'db dyn Db,
+    index: &SemanticIndex<'db>,
+    callable: &ast::ExprCallableType,
+) -> Option<Definition<'db>> {
+    Some(match callable.type_params()?.type_params.first()? {
+        ast::TypeParam::TypeVar(node) => index.expect_single_definition(db, node),
+        ast::TypeParam::ParamSpec(node) => index.expect_single_definition(db, node),
+        ast::TypeParam::TypeVarTuple(node) => index.expect_single_definition(db, node),
+    })
+}
+
 pub(crate) fn bind_typevar<'db>(
     db: &'db dyn Db,
     index: &SemanticIndex<'db>,
@@ -236,6 +251,20 @@ fn find_typevar_binding<'db>(
         {
             let definition = index.expect_single_definition(db, class);
             return Some(typevar.with_binding_context(db, definition));
+        }
+        // basedpython: a generic callable type, `[T](x: T) -> T`, binds the type parameters
+        // declared in its own scope
+        if let NodeWithScopeKind::CallableTypeParameters(callable) = ancestor_scope.node()
+            && let Some(typevar_definition) = typevar.definition(db)
+            && typevar_definition.file_scope(db) == ancestor_scope_id
+        {
+            let module =
+                parsed_module(db, typevar_definition.program_file(db).python_file(db)).load(db);
+            if let Some(definition) =
+                callable_type_binding_context(db, index, callable.node(&module))
+            {
+                return Some(typevar.with_binding_context(db, definition));
+            }
         }
         if let NodeWithScopeKind::TypeAliasTypeParameters(type_alias) = ancestor_scope.node()
             && !crossed_class_scope

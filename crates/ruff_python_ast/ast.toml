@@ -721,11 +721,14 @@ first argument is bound as the receiver, callable as `x.fn()` and supplying
 the implicit member scope of a trailing lambda block""" },
   { name = "args", type = "Expr*" },
   { name = "returns", type = "Expr" },
-  { name = "callable_shape", type = "Box<crate::CallableParameterShape>?", skip_visit = true, doc = """basedpython: where the `/` and bare `*` separators fell, and which
-parameters were declared a `local` / `once` borrow. `None` for an ordinary
-`(int, str) -> bool`, which carries none of it — boxed so that this
-surface costs one pointer rather than widening every `Expr`""" },
+  { name = "callable_shape", type = "Box<crate::CallableParameterShape>?", skip_visit = true, doc = """basedpython: where the `/` and bare `*` separators fell, which
+parameters were declared a `local` / `once` borrow, and the type-parameter
+list of a generic callable type. `None` for an ordinary `(int, str) -> bool`,
+which carries none of it — boxed so that this surface costs one pointer
+rather than widening every `Expr`""" },
 ]
+# the type-parameter list, which comes first in the source, is held in `callable_shape`
+custom_source_order = true
 
 [Expr.nodes.ExprProtocolType]
 doc = """basedpython inline protocol type expression:

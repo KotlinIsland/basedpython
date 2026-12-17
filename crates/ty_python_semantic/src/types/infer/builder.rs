@@ -1697,6 +1697,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             NodeWithScopeKind::TypeAlias(type_alias) => {
                 self.infer_type_alias(type_alias.node(self.module()));
             }
+            NodeWithScopeKind::CallableTypeParameters(callable) => {
+                self.infer_callable_type_params(callable.node(self.module()));
+            }
             NodeWithScopeKind::ListComprehension(comprehension) => {
                 self.infer_list_comprehension_expression_scope(
                     comprehension.node(self.module()),
@@ -20514,6 +20517,8 @@ pub(super) enum TypeParamReification {
     TypeAlias,
     /// a `type def`, whose declaration the transpiler erases entirely
     TypeDef,
+    /// basedpython: a generic callable type, `[T](x: T) -> T`, which is erased
+    CallableType,
 }
 
 impl TypeParamReification {
@@ -20545,6 +20550,10 @@ impl TypeParamReification {
                 "a `type def` is erased by the transpiler, so its type parameters have no \
                  runtime value",
             ),
+            Self::CallableType => Some(
+                "a callable type is erased by the transpiler, so its type parameters have no \
+                 runtime value",
+            ),
         }
     }
 
@@ -20567,6 +20576,10 @@ impl TypeParamReification {
             Self::TypeDef => Some(
                 "a `type def` is erased by the transpiler, so nothing observes its type \
                  parameters",
+            ),
+            Self::CallableType => Some(
+                "a callable type's type parameter is solved afresh at each call, so no two \
+                 uses of it are related by variance",
             ),
         }
     }

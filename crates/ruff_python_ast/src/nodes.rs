@@ -3548,10 +3548,11 @@ impl Parameter {
 
 /// basedpython: the extra shape a callable type's parameter list can carry
 /// beyond the parameter types themselves — where the `/` and bare `*` separators
-/// fell, and which parameters were declared a borrow.
+/// fell, which parameters were declared a borrow, and the type-parameter list of a
+/// generic callable type.
 ///
 /// Boxed behind an `Option` on [`ExprCallableType`](crate::ExprCallableType): an
-/// ordinary `(int, str) -> bool` has none of it, and paying three words for it on
+/// ordinary `(int, str) -> bool` has none of it, and paying four words for it on
 /// every callable type would widen `Expr` itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
@@ -3564,12 +3565,19 @@ pub struct CallableParameterShape {
     /// long as the last modified parameter, so it is empty when none carries one
     /// and never longer than `args`
     pub borrows: Box<[ParameterBorrow]>,
+    /// the type parameters a generic callable type binds, the `[T]` of
+    /// `[T](x: T) -> T`, which each call of a value of the type picks anew. only a
+    /// callable type carries one; a tuple read as a parameter list never does
+    pub type_params: Option<Box<crate::TypeParams>>,
 }
 
 impl CallableParameterShape {
     /// whether nothing was written at all, in which case the shape is not stored
     pub fn is_empty(&self) -> bool {
-        self.slash.is_none() && self.star.is_none() && self.borrows.is_empty()
+        self.slash.is_none()
+            && self.star.is_none()
+            && self.borrows.is_empty()
+            && self.type_params.is_none()
     }
 
     /// the shape to store on a node, or `None` when the list carries none of it
@@ -3612,6 +3620,14 @@ callable_shape_accessors!(crate::ExprCallableType);
 callable_shape_accessors!(crate::ExprTuple);
 
 impl crate::ExprCallableType {
+    /// basedpython: the type-parameter list of a generic callable type, the `[T]` of
+    /// `[T](x: T) -> T`
+    pub fn type_params(&self) -> Option<&crate::TypeParams> {
+        self.callable_shape
+            .as_ref()
+            .and_then(|shape| shape.type_params.as_deref())
+    }
+
     /// basedpython: whether `typing.Callable` cannot spell this signature, which is then written
     /// as a protocol of its own: a parameter written with a label, a variadic one, or a `/` or
     /// `*` marker. a [`Self::parameter_pack_tail`] that names a parameter pack is spelled by

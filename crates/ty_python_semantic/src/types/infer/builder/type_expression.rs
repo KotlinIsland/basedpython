@@ -27,7 +27,10 @@ use crate::types::diagnostic::{
     report_unsupported_binary_operation,
 };
 use crate::types::function::{FunctionDecorators, FunctionType};
+use crate::types::generics::callable_type_binding_context;
+use crate::types::infer::builder::TypeParamReification;
 use crate::types::infer::builder::binary_expressions::BinaryInferenceState;
+use crate::types::infer::infer_scope_types;
 use crate::types::infer::legacy_type_alias::{
     TypeExpressionAssignment, non_alias_assignment, type_expression_assignment,
 };
@@ -41,7 +44,9 @@ use crate::types::repeated_underscore::{
     LoweredParameters, ParameterSlot, WrittenNames, callable_parameter_slots,
     lower_repeated_underscores,
 };
-use crate::types::signatures::{ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Signature};
+use crate::types::signatures::{
+    CallableSignature, ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Signature,
+};
 use crate::types::special_form::{AliasSpec, LegacyStdlibAlias};
 use crate::types::string_annotation::parse_string_annotation;
 use crate::types::template::{
@@ -54,7 +59,7 @@ use crate::types::type_fn::{
     first_bound_violation,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::ScopeKind;
+use ty_python_core::scope::{NodeWithScopeRef, ScopeKind};
 
 use crate::types::ProgramEnvironment;
 use crate::types::{
@@ -2194,6 +2199,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // basedpython: `(int, str) -> bool` sugar for `Callable[[int, str], bool]`
             // `(...) -> R` — a single bare ellipsis parameter list is the
             // gradual "any arguments" callable, equivalent to `Callable[..., R]`
+            ast::Expr::CallableType(callable) if callable.type_params().is_some() => {
+                self.infer_generic_callable_type(callable)
+            }
             ast::Expr::CallableType(callable) => self.infer_callable_arrow(callable, None),
 
             // basedpython: `protocol(a: int; def f(self) -> int)` — an inline structural protocol
@@ -2292,6 +2300,76 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ///
     /// `receiver` is the implicit first parameter of a protocol method member, which is excluded
     /// from `callable.args` interpreted as types. It is `None` for a plain callable arrow.
+    /// basedpython: infers a generic callable type, `[T](x: T) -> T`, which binds its type
+    /// parameters in a scope of its own. its parameters and return type are inferred in that
+    /// scope, which records the callable's type under the callable, so it is read from there
+    fn infer_generic_callable_type(&mut self, callable: &ast::ExprCallableType) -> Type<'db> {
+        let db = self.db();
+        // a string annotation is parsed as it is inferred, so the semantic index made no scope
+        // for a callable inside one, and its type parameters have no definitions to bind
+        let scope = if self.in_string_annotation() {
+            None
+        } else {
+            self.index
+                .try_node_scope(NodeWithScopeRef::CallableTypeParameters(callable))
+        };
+        let Some(scope) = scope else {
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, callable) {
+                builder.into_diagnostic(
+                    "A generic callable type is not allowed in a string annotation",
+                );
+            }
+            return Type::unknown();
+        };
+        let scope = scope.to_scope_id(db, self.program_file());
+        infer_scope_types(db, scope, TypeContext::default())
+            .expression_type(ast::ExprRef::from(callable))
+    }
+
+    /// basedpython: infers the scope a generic callable type, `[T](x: T) -> T`, binds its type
+    /// parameters in. the type parameters are inferred first, then the callable with them in
+    /// scope, and the callable's type, generic over them, is recorded under the callable for the
+    /// enclosing scope to read
+    pub(super) fn infer_callable_type_params(&mut self, callable: &ast::ExprCallableType) {
+        let db = self.db();
+        let Some(type_params) = callable.type_params() else {
+            return;
+        };
+        let Some(binding_context) = callable_type_binding_context(db, self.index, callable) else {
+            return;
+        };
+        let previous_typevar_binding_context =
+            self.typevar_binding_context.replace(binding_context);
+        self.infer_type_parameters(type_params, TypeParamReification::CallableType);
+        let callable_type = self.infer_callable_arrow(callable, None);
+        self.typevar_binding_context = previous_typevar_binding_context;
+        let callable_type = match (
+            callable_type,
+            GenericContext::from_type_params(db, self.index, binding_context, type_params),
+        ) {
+            (Type::Callable(callable_type), Some(generic_context)) => {
+                Type::Callable(CallableType::new(
+                    db,
+                    CallableSignature::from_overloads(
+                        callable_type
+                            .signatures(db)
+                            .overloads
+                            .iter()
+                            .map(|signature| {
+                                let mut signature = signature.clone();
+                                signature.generic_context = Some(generic_context);
+                                signature
+                            }),
+                    ),
+                    callable_type.kind(db),
+                ))
+            }
+            (callable_type, _) => callable_type,
+        };
+        self.expressions
+            .insert(ast::ExprRef::from(callable).into(), callable_type);
+    }
+
     fn infer_callable_arrow(
         &mut self,
         callable: &ast::ExprCallableType,

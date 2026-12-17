@@ -32,9 +32,9 @@ use crate::types::typevar::{BoundTypeVarInstance, TypeVarDomain};
 use crate::types::visitor::{any_over_type, any_over_type_expanding_aliases};
 use crate::types::{
     ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
-    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType,
-    LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy, OverlappingType,
-    PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
+    DeferredOperation, IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType,
+    LiteralValueType, LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy,
+    OverlappingType, PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
     TypeVarBoundOrConstraints, UnionType, UnsafeUnionType, UpcastPolicy,
 };
 use crate::{
@@ -3053,6 +3053,33 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 if target_deferred.is_checked(db) =>
             {
                 self.check_source_intersection(db, intersection, target)
+            }
+            // basedpython: two calls name the same value when they call the same callee with
+            // the same arguments, so each operand is compared as an invariant type argument
+            // is. comparing them by identity would refuse a type parameter this relation made
+            // inferable: `[B](b: B) -> Fn(A, B)` is compared under a fresh `B'`, which only a
+            // constraint can equate with the `B` of the other call
+            (Type::Deferred(source_deferred), Type::Deferred(target_deferred))
+                if *target_deferred.operation(db) == DeferredOperation::Call
+                    && *source_deferred.operation(db) == DeferredOperation::Call
+                    && source_deferred.operands(db).len() == target_deferred.operands(db).len() =>
+            {
+                source_deferred
+                    .operands(db)
+                    .iter()
+                    .zip(target_deferred.operands(db))
+                    .fold(self.always(), |result, (source_operand, target_operand)| {
+                        result.and(db, self.constraints, || {
+                            self.check_relation_in_invariant_position(
+                                db,
+                                env,
+                                *source_operand,
+                                None,
+                                *target_operand,
+                                None,
+                            )
+                        })
+                    })
             }
             (_, Type::Deferred(target_deferred)) if target_deferred.is_checked(db) => {
                 let names_another_value =

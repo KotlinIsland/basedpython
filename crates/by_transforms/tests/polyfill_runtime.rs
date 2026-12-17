@@ -705,6 +705,63 @@ assert abstractmethod == Annotated == TypeIs == NewType == TypeVar == Generic ==
 print("ok")
 "#;
 
+/// generic callable types, `[T](t: T) -> T`, each written as a protocol whose `__call__` is generic
+/// over the list. below 3.12 the list is declared as `TypeVar`s, which have to be declared after
+/// whatever their bounds name, and a list kept as native syntax evaluates a bound when it is read
+const GENERIC_CALLABLES: &str = r#"
+import sys
+import typing
+
+b: [F: (x: int) -> int](f: F) -> F
+constrained: [F in ((x: int) -> int, (y: str) -> str)](f: F) -> F
+tuple_bound: [T: (int, str)](t: T) -> T
+type Id = [T](t: T) -> T
+type Bounded[U] = [T: U](t: T) -> T
+
+class Holder:
+    type Inner = [T](t: T) -> T
+    type Bounded[U] = [T: U](t: T) -> T
+
+def identity[T](t: T) -> T:
+    return t
+
+f: [T](t: T) -> T = identity
+assert f(1) == 1, "a generic callable type holds a generic function"
+
+def twice() -> [T](t: T) -> (T, T):
+    return lambda t: (t, t)
+
+assert twice()(2) == (2, 2), "a function returns one"
+
+def resolves(protocol):
+    call = protocol.__call__
+    params = getattr(call, "__type_params__", ())
+    for param in params:
+        param.__bound__
+        param.__constraints__
+    # `get_type_hints` reads a function's own list from python 3.13
+    if not params or sys.version_info >= (3, 13):
+        typing.get_type_hints(call)
+    return params
+
+def local():
+    type Local = [T](t: T) -> T
+    return Local
+
+hints = typing.get_type_hints(sys.modules[__name__])
+resolves(hints["b"])
+for param in resolves(hints["constrained"]):
+    assert param.__bound__ is None and len(param.__constraints__) == 2, "a constraint list"
+for param in resolves(hints["tuple_bound"]):
+    assert param.__bound__ is not None and param.__constraints__ == (), "a tuple bound"
+resolves(Id.__value__)
+resolves(Bounded.__value__)
+resolves(Holder.Inner.__value__)
+resolves(Holder.Bounded.__value__)
+resolves(local().__value__)
+print("ok")
+"#;
+
 /// run `program`, transpiled for `target`, on the oldest interpreter found that runs what it is
 /// transpiled for, and say which one ran it. `extensions` asks for one with
 /// `typing_extensions`. none is a skip, said so
@@ -833,6 +890,11 @@ fn polyfilled_aliases_and_bounds_run() {
 #[test]
 fn polyfilled_dependent_bounds_run() {
     run_polyfilled_with_extensions(DEPENDENT_BOUNDS);
+}
+
+#[test]
+fn generic_callable_types_run() {
+    run_at_every_version(GENERIC_CALLABLES);
 }
 
 #[test]

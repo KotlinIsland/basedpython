@@ -282,3 +282,67 @@ def f(fn: (*: tuple[int, str]) -> object): ...
 
 reveal_type(f)  # revealed: def f(fn: (*args: (int, str)) -> object)
 ```
+
+## a generic callable type
+
+a list ahead of the parameters makes the callable generic over it, as a `def` with the same list is.
+each call of a value of the type solves the list afresh
+
+```by
+def identity[T](t: T) -> T:
+    return t
+
+f: [T](t: T) -> T = identity
+reveal_type(f)  # revealed: def identity[T](t: T) -> T
+reveal_type(f(1))  # revealed: 1
+reveal_type(f("a"))  # revealed: "a"
+```
+
+## a generic callable type's parameters are read only inside it
+
+```by
+def takes(f: [T](t: T) -> list[T] | None):
+    reveal_type(f)  # revealed: ([T](t: T) -> list[T]) | None
+
+x: T  # error: [unresolved-reference]
+```
+
+## a returned generic callable
+
+a function may return a generic callable, which leaves the list to be solved where the result is
+called rather than where the function is
+
+```by
+def make() -> [T](t: T) -> tuple[T, T]:
+    return lambda t: (t, t)
+
+reveal_type(make())  # revealed: [T](t: T) -> (T, T)
+reveal_type(make()(1))  # revealed: (1, 1)
+reveal_type(make()("a"))  # revealed: ("a", "a")
+```
+
+## a bound may name the list the callable is written in
+
+a bound of a generic callable type may name a type parameter of the function whose signature the
+callable is written in. a call of the function substitutes it, as it substitutes the rest of the
+return type
+
+```by
+def partial[A, Y, Fn: (A, Y) -> object](fn: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
+    return lambda b: fn(a, b)
+
+def concat(a: int, b: str) -> bytes:
+    return b""
+
+p = partial(concat, 1)
+reveal_type(p)  # revealed: [B](b: B) -> concat(1, B)
+reveal_type(p("x"))  # revealed: bytes
+p(b"x")  # error: [invalid-argument-type]
+```
+
+the body is still checked against what the callable promises
+
+```by
+def wrong[A, Y, Fn: (A, Y) -> object](fn: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
+    return lambda b: 1  # error: [invalid-explicit-return]
+```

@@ -1851,6 +1851,11 @@ impl<'db> SemanticTokenVisitor<'db> {
     /// ahead of the field it modifies.
     fn visit_callable_type(&mut self, callable: &ast::ExprCallableType, receiver_first: bool) {
         let mut gap_start = callable.start();
+        // a generic callable type's list, `[T]` in `[T](t: T) -> T`
+        if let Some(type_params) = callable.type_params() {
+            self.visit_type_params(type_params);
+            gap_start = type_params.end();
+        }
         if let Some(receiver) = callable.receiver.as_deref() {
             self.visit_expr(receiver);
             gap_start = receiver.end();
@@ -8410,6 +8415,25 @@ def both[reified in out T]() -> None: ...
         "out" @ 143..146: Keyword
         "T" @ 147..148: TypeParameter [definition]
         "None" @ 155..159: BuiltinConstant
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_generic_callable_type() {
+        // a generic callable type declares its type parameters as a function's list does, and
+        // each read of one inside the callable is the parameter it binds
+        let test = SemanticTokenTest::new_by("f: [T: int](t: T) -> list[T]\n");
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "f" @ 0..1: Variable [definition]
+        "T" @ 4..5: TypeParameter [definition]
+        "int" @ 7..10: Class
+        "t" @ 12..13: Parameter [definition]
+        "T" @ 15..16: TypeParameter
+        "list" @ 21..25: Class
+        "T" @ 26..27: TypeParameter
         "#);
     }
 

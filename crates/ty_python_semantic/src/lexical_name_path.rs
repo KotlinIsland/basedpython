@@ -63,6 +63,7 @@ fn lexical_name_path_component_for_node(
         | NodeWithScopeKind::ClassTypeParameters(_)
         | NodeWithScopeKind::FunctionTypeParameters(_)
         | NodeWithScopeKind::TypeAliasTypeParameters(_)
+        | NodeWithScopeKind::CallableTypeParameters(_)
         | NodeWithScopeKind::Lambda(_)
         | NodeWithScopeKind::ListComprehension(_)
         | NodeWithScopeKind::SetComprehension(_)

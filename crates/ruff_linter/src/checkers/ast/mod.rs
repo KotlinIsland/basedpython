@@ -2598,6 +2598,13 @@ impl<'a> Visitor<'a> for Checker<'a> {
                 self.semantic.flags |= SemanticModelFlags::NAMED_EXPRESSION_ASSIGNMENT;
                 self.visit_expr(target);
             }
+            // basedpython: a generic callable type, `[T](t: T) -> T`, binds its type parameters
+            // in a scope of their own, as a function's list does, so they are read only inside it
+            Expr::CallableType(callable) if callable.type_params().is_some() => {
+                self.semantic.push_scope(ScopeKind::Type);
+                visitor::walk_expr(self, expr);
+                self.semantic.pop_scope();
+            }
             _ => visitor::walk_expr(self, expr),
         }
 

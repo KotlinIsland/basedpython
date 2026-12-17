@@ -5875,6 +5875,23 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             // and read at the expression itself, which gives exhaustiveness and
             // the union of branch types from the existing flow analysis.
             ast::Expr::Statement(statement) => self.visit_statement_expression(expr, statement),
+            // basedpython: a generic callable type, `[T](x: T) -> T`, binds its type parameters
+            // in a scope of its own, which its receiver, parameters and return type are read in
+            ast::Expr::CallableType(callable) if callable.type_params().is_some() => {
+                self.with_type_params(
+                    NodeWithScopeRef::CallableTypeParameters(callable),
+                    callable.type_params(),
+                    |builder| {
+                        if let Some(receiver) = &callable.receiver {
+                            builder.visit_expr(receiver);
+                        }
+                        for argument in &callable.args {
+                            builder.visit_expr(argument);
+                        }
+                        builder.visit_expr(&callable.returns);
+                    },
+                );
+            }
             _ => {
                 walk_expr(self, expr);
             }

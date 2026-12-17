@@ -1819,6 +1819,10 @@ impl<'a> Generator<'a> {
                     Mode::BasedPython,
                     "callable type syntax should be transpiled before codegen"
                 );
+                // basedpython: a generic callable's type parameters lead it — `[T](x: T) -> T`
+                if let Some(type_params) = callable.type_params() {
+                    self.unparse_type_params(type_params);
+                }
                 // basedpython: the implicit receiver leads the type — `int.() -> str`
                 if let Some(receiver) = &callable.receiver {
                     self.unparse_expr(receiver, precedence::MAX);

@@ -17,6 +17,11 @@
 //! `(a: int) -> str`          → `class _Callable_<hash>(Protocol):
 //!                                  def __call__(self, a: "int") -> "str": ...`
 //!                              and the annotation becomes `_Callable_<hash>`
+//!
+//! a generic callable type, `[T](t: T) -> T`, is always written as a protocol, since only
+//! a `__call__` can be generic over a list of its own. from python 3.12 the list is written
+//! on the `__call__`; below it the generics polyfill declares each parameter as a `TypeVar`
+//! and its reads name that
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,11 +31,12 @@ use std::hash::Hash;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
     ReturnGuardForm, UseSiteVariance, any_over_expr, callable_parameter_label,
-    is_classvar_marker_id, is_final_marker_id, is_let_marker_id, is_top_star_marker,
-    predicate_guard, type_modifier_marker, use_site_variance_marker,
+    is_classvar_marker_id, is_final_marker_id, is_let_marker_id, is_top_parameters_form,
+    is_top_star_marker, predicate_guard, type_modifier_marker, use_site_variance_marker,
 };
 use ruff_python_ast::{
-    Expr, ExprCallableType, ExprSubscript, ExprTuple, Operator, PythonVersion, Stmt, UnaryOp,
+    Expr, ExprCallableType, ExprSubscript, ExprTuple, Operator, PythonVersion, Stmt, TypeParam,
+    UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::RuntimeSpelling;
@@ -171,12 +177,27 @@ pub(crate) struct CallableSyntax<'src> {
     conflicts: RefCell<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ProtocolShape {
+    /// the type-parameter list `__call__` is generic over, `[T]`, or nothing for a callable
+    /// that declares none or whose list is declared as `TypeVar`s
+    type_params: String,
     /// rendered `def __call__(self, ...) -> R:` parameter list (everything
     /// between the surrounding `(self, ` and `) -> R:`)
     params: String,
     returns: String,
+}
+
+/// the hash names the protocol class, so a shape with no list hashes as it did before lists
+/// existed, and the classes already written keep their names
+impl Hash for ProtocolShape {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.params.hash(state);
+        self.returns.hash(state);
+        if !self.type_params.is_empty() {
+            self.type_params.hash(state);
+        }
+    }
 }
 
 impl<'src> CallableSyntax<'src> {
@@ -544,6 +565,76 @@ impl<'src> CallableSyntax<'src> {
             self.written.imported("typing", "TypeIs"),
             self.rewrite_or_leaf(ty)
         )
+    }
+
+    /// basedpython: the type-parameter list of a generic callable type, `[T](t: T) -> T`, as the
+    /// list its protocol's `__call__` is generic over, or nothing where the list is declared as
+    /// `TypeVar`s below python 3.12, which its reads name instead. a lower bound has no python
+    /// spelling and is left out, as a function's is
+    ///
+    /// each bound and default is quoted, as every other type in the protocol is: the class is
+    /// written at module scope, where a type parameter of an alias or function around the
+    /// callable type is not bound, and python evaluates a bound when it is read. a constraint
+    /// list is not, since python reads a parenthesised list of strings as one tuple bound
+    fn render_native_type_params(&mut self, ct: &ExprCallableType) -> String {
+        let Some(tp) = ct.type_params() else {
+            return String::new();
+        };
+        // the list is lowered even where it is declared as `TypeVar`s: a bound that is itself
+        // written as a class, `[F: (x: int) -> int]`, names that class in the `TypeVar`
+        // declaration, and lowering it here is what writes the class
+        let params = self.render_type_params(&tp.type_params);
+        if !super::generics::is_native_at(self.min_version, &tp.type_params) {
+            return String::new();
+        }
+        params
+    }
+
+    /// the list `type_params` as native syntax, each bound and default quoted
+    fn render_type_params(&mut self, type_params: &[TypeParam]) -> String {
+        let params: Vec<String> = type_params
+            .iter()
+            .map(|param| {
+                let (prefix, bound, default) = match param {
+                    TypeParam::TypeVar(type_var) => match type_var.bound.as_deref() {
+                        Some(bound) if is_top_parameters_form(bound) => ("**", None, None),
+                        bound => ("", bound, type_var.default.as_deref()),
+                    },
+                    TypeParam::ParamSpec(param_spec) => ("**", None, param_spec.default.as_deref()),
+                    TypeParam::TypeVarTuple(pack) => ("*", None, pack.default.as_deref()),
+                };
+                let is_type_mapping =
+                    matches!(param, TypeParam::TypeVar(type_var) if type_var.is_type_mapping);
+                let mut rendered = format!("{prefix}{}", param.name());
+                match bound {
+                    // the type mapping `T in (int, str)` is python's constraint list. its members
+                    // stay unquoted: python reads a tuple of strings as one constant, a bound
+                    Some(bound) if is_type_mapping => {
+                        let members: Vec<String> = match bound {
+                            Expr::Tuple(tuple) if tuple.parenthesized => tuple
+                                .elts
+                                .iter()
+                                .map(|member| self.rewrite_or_leaf(member))
+                                .collect(),
+                            member => vec![self.rewrite_or_leaf(member)],
+                        };
+                        let _ = write!(rendered, ": ({})", members.join(", "));
+                    }
+                    // anything else is a bound, `T: (int, str)` a tuple one
+                    Some(bound) => {
+                        let bound = self.quotes.quote(&self.rewrite_or_leaf(bound));
+                        let _ = write!(rendered, ": {bound}");
+                    }
+                    None => {}
+                }
+                if let Some(default) = default {
+                    let default = self.quotes.quote(&self.rewrite_or_leaf(default));
+                    let _ = write!(rendered, " = {default}");
+                }
+                rendered
+            })
+            .collect();
+        format!("[{}]", params.join(", "))
     }
 
     /// `rewrite` the expression if it is a callable structural form this pass
@@ -935,8 +1026,9 @@ impl<'src> CallableSyntax<'src> {
         self.protocol_shapes.insert(shape.clone(), name.clone());
         let _ = writeln!(
             self.protocol_class_defs,
-            "class {name}({protocol}):\n    def __call__({params}) -> {ret}: ...\n",
+            "class {name}({protocol}):\n    def __call__{type_params}({params}) -> {ret}: ...\n",
             protocol = self.protocol_base.name(self.written),
+            type_params = shape.type_params,
             params = shape.params,
             ret = shape.returns,
         );
@@ -979,7 +1071,9 @@ impl<'src> CallableSyntax<'src> {
         match expr {
             // basedpython ParamSpec/Concatenate: `(**P) -> R` is `Callable[P, R]`
             // and `(T1, …, **P) -> R` is `Callable[Concatenate[T1, …, P], R]`
-            Expr::CallableType(ct) if self.paramspec_tail(ct).is_some() => {
+            Expr::CallableType(ct)
+                if ct.type_params().is_none() && self.paramspec_tail(ct).is_some() =>
+            {
                 self.needs_import = true;
                 let (prefix, paramspec) = self.paramspec_tail(ct)?;
                 let ret_str = self.render_return(ct);
@@ -1017,10 +1111,15 @@ impl<'src> CallableSyntax<'src> {
                         self.quotes.quote(&rendered)
                     )
                 });
+                let type_params = self.render_native_type_params(ct);
                 let params = self.render_protocol_params(ct, false, "self", implicit_receiver);
                 let returns = self.quotes.quote(&self.render_return(ct));
                 (self.flat_unions, self.hoists) = (flat_unions, hoists);
-                let shape = ProtocolShape { params, returns };
+                let shape = ProtocolShape {
+                    type_params,
+                    params,
+                    returns,
+                };
                 Some(self.class_name_for(shape))
             }
             // `(...) -> R` — a single bare ellipsis parameter list is python's
@@ -1029,7 +1128,7 @@ impl<'src> CallableSyntax<'src> {
             // a receiver in front of a gradual parameter list is absorbed by it:
             // `Callable[..., R]` already accepts the receiver-first call, and
             // `Concatenate[T, ...]` is not spellable on every supported version
-            Expr::CallableType(ct) if matches!(ct.args.as_slice(), [Expr::EllipsisLiteral(_)]) => {
+            Expr::CallableType(ct) if matches!(&*ct.args, [Expr::EllipsisLiteral(_)]) => {
                 self.needs_import = true;
                 let ret_str = self.render_return(ct);
                 Some(format!(
@@ -1459,7 +1558,9 @@ fn paramspec_tail<'ct>(
 /// whether `ct` is written as a protocol class of its own, which is hoisted to module scope with
 /// its annotations written as strings
 pub(crate) fn is_hoisted(ct: &ExprCallableType, types: Option<&dyn TypeInfo>) -> bool {
-    ct.needs_a_protocol() && paramspec_tail(ct, types).is_none()
+    // a generic callable type is generic over its own list, which only a protocol's `__call__`
+    // can be
+    ct.type_params().is_some() || ct.needs_a_protocol() && paramspec_tail(ct, types).is_none()
 }
 
 /// `range`'s source with every one of `substitutions` inside it applied

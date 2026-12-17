@@ -1288,6 +1288,9 @@ impl<'db> InferenceRegion<'db> {
                 | NodeWithScopeKind::TypeAliasTypeParameters(alias) => {
                     Some(alias.node(module).range())
                 }
+                NodeWithScopeKind::CallableTypeParameters(callable) => {
+                    Some(callable.node(module).range())
+                }
                 NodeWithScopeKind::Lambda(lambda) => Some(lambda.node(module).range()),
                 NodeWithScopeKind::ListComprehension(comprehension) => {
                     Some(comprehension.node(module).range())
