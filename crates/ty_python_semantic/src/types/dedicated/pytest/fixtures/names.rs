@@ -143,6 +143,8 @@ impl GivenNamesBuilder {
 /// reads every binding of `scope` for the fixture names its syntax may give, see [`ScopeNames`]
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn scope_names<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> ScopeNames<'db> {
+    let _home =
+        super::super::project::HomeComputation::enter("pytest::fixtures::names::scope_names");
     let file = scope.program_file(db);
     let module = parsed_module(db, file.python_file(db)).load(db);
     let table = place_table(db, scope);
@@ -338,6 +340,8 @@ impl ModuleGivenNames {
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn given_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>, symbol: Name) -> GivenNames {
+    let _home =
+        super::super::project::HomeComputation::enter("pytest::fixtures::names::given_names");
     let mut given = GivenNamesBuilder::default();
     if file.file(db).is_stub(db)
         && let Some(source) =
@@ -436,6 +440,9 @@ fn add_imported_names<'db>(
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn module_given_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleGivenNames {
+    let _home = super::super::project::HomeComputation::enter(
+        "pytest::fixtures::names::module_given_names",
+    );
     let runtime = if file.file(db).is_stub(db) {
         stub_file_to_real_module(db, file.resolver_file(db))
             .and_then(|module| module.file(db))
@@ -578,6 +585,9 @@ pub(super) fn module_fixture_names<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> ModuleFixtureNames {
+    let _home = super::super::project::HomeComputation::enter(
+        "pytest::fixtures::names::module_fixture_names",
+    );
     let mut literal: Vec<(Name, Name)> = Vec::new();
     let mut computed = Vec::new();
     // the symbols are sorted, so `computed` is too

@@ -150,7 +150,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(
-        expected = "the project-wide pytest query `collected_test_modules` was reached from a computation that must stay at home: type inference > home_fixture_lookup"
+        expected = "the project-wide pytest query `pytest::nodes::collected_test_modules` was reached from a computation that must stay at home: type inference > pytest::home_fixture_lookup"
     )]
     fn a_project_query_fails_below_a_home_computation() {
         let db = TestDbBuilder::new()
@@ -163,7 +163,7 @@ mod tests {
         assert!(!collected_test_modules(&db, program).is_empty());
 
         let _inference = HomeComputation::enter("type inference");
-        let _lookup = HomeComputation::enter("home_fixture_lookup");
+        let _lookup = HomeComputation::enter("pytest::home_fixture_lookup");
         collected_test_modules(&db, program);
     }
 }

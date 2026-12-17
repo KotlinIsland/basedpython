@@ -175,7 +175,7 @@ pub(super) fn module_collection<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db ModuleCollection<'db> {
-    super::project::assert_outside_home("module_collection");
+    super::project::assert_outside_home("pytest::nodes::module_collection");
     module_collection_query(db, file)
 }
 
@@ -211,7 +211,7 @@ fn unnamed_module_collection<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db ModuleCollection<'db> {
-    super::project::assert_outside_home("unnamed_module_collection");
+    super::project::assert_outside_home("pytest::nodes::unnamed_module_collection");
     unnamed_module_collection_query(db, file)
 }
 
@@ -505,7 +505,7 @@ fn node_direct_names<'db>(
     module: ProgramFile<'db>,
     position: usize,
 ) -> &'db DirectNames {
-    super::project::assert_outside_home("node_direct_names");
+    super::project::assert_outside_home("pytest::nodes::node_direct_names");
     node_direct_names_query(db, module, position)
 }
 
@@ -705,7 +705,7 @@ fn held_type<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Type<'db> {
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn collected_by_type<'db>(db: &'db dyn Db, binding: Definition<'db>) -> Box<[Collected<'db>]> {
-    let _home = super::project::HomeComputation::enter("collected_by_type");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::collected_by_type");
     let ty = held_type(db, binding);
     let elements = match ty {
         Type::Union(union) => union.elements(db).to_vec(),
@@ -781,7 +781,7 @@ pub(super) struct ProjectCollection<'db> {
 /// the tests of every test module below the project's first-party roots (see
 /// [`ProjectCollection`])
 fn project_collection<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db ProjectCollection<'db> {
-    super::project::assert_outside_home("project_collection");
+    super::project::assert_outside_home("pytest::nodes::project_collection");
     project_collection_query(db, program)
 }
 
@@ -861,7 +861,7 @@ pub(super) fn collected_elsewhere<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> &'db FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
-    super::project::assert_outside_home("collected_elsewhere");
+    super::project::assert_outside_home("pytest::nodes::collected_elsewhere");
     collected_elsewhere_query(db, program)
 }
 
@@ -929,7 +929,7 @@ pub(super) fn collected_test_modules<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> &'db [ProgramFile<'db>] {
-    super::project::assert_outside_home("collected_test_modules");
+    super::project::assert_outside_home("pytest::nodes::collected_test_modules");
     collected_test_modules_query(db, program)
 }
 
@@ -962,7 +962,7 @@ pub(super) fn collected_conftests<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> &'db [ProgramFile<'db>] {
-    super::project::assert_outside_home("collected_conftests");
+    super::project::assert_outside_home("pytest::nodes::collected_conftests");
     collected_conftests_query(db, program)
 }
 
@@ -1295,7 +1295,7 @@ fn function_declared_options<'db>(db: &'db dyn Db, function: Definition<'db>) ->
         }
     }
 
-    let _home = super::project::HomeComputation::enter("function_declared_options");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::function_declared_options");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return DeclaredOptions::default();
     };
@@ -1555,7 +1555,7 @@ fn collection_hooks_may_affect<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -
 /// [`SESSION_COLLECTION_HOOKS`] and [`hooks_may_affect`]). where the project's modules are not
 /// known one may
 pub(super) fn project_conftests_may_change<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
-    super::project::assert_outside_home("project_conftests_may_change");
+    super::project::assert_outside_home("pytest::nodes::project_conftests_may_change");
     *project_conftests_may_change_query(db, program)
 }
 
@@ -1592,7 +1592,7 @@ const DJANGO_TAG_HOOKS: [&str; 2] = ["pytest_collectstart", "pytest_itemcollecte
 /// pytest-django's plugin, the module `pytest_django.plugin` as `program` resolves it
 #[salsa::tracked(heap_size = ruff_memory_usage::heap_size)]
 fn django_plugin<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<ProgramFile<'db>> {
-    let _home = super::project::HomeComputation::enter("django_plugin");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::django_plugin");
     let module = resolve_real_module_confident(
         db,
         program.resolver_environment(db),
@@ -1720,7 +1720,7 @@ fn session_hook_scopes<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<&'db [PluginScope<'db>]> {
-    super::project::assert_outside_home("session_hook_scopes");
+    super::project::assert_outside_home("pytest::nodes::session_hook_scopes");
     session_hook_scopes_query(db, program)
 }
 
@@ -2064,7 +2064,8 @@ fn function_may_change_options<'db>(
         }
     }
 
-    let _home = super::project::HomeComputation::enter("function_may_change_options");
+    let _home =
+        super::project::HomeComputation::enter("pytest::nodes::function_may_change_options");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return true;
     };
@@ -2134,7 +2135,7 @@ fn runtime_registrations<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> RuntimeRegistrations<'db> {
-    let _home = super::project::HomeComputation::enter("runtime_registrations");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::runtime_registrations");
     let mut found = RuntimeRegistrations::default();
     let importing = ImportingFile::File(file.file(db), file.resolver_environment(db));
     let Some(hookspec) = ModuleName::new_static("_pytest.hookspec")
@@ -2329,7 +2330,7 @@ fn function_registrations<'db>(
         }
     }
 
-    let _home = super::project::HomeComputation::enter("function_registrations");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::function_registrations");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return RuntimeRegistrations::default();
     };
@@ -2418,7 +2419,7 @@ fn function_may_affect_items<'db>(
     function: Definition<'db>,
     spec: Option<Definition<'db>>,
 ) -> bool {
-    let _home = super::project::HomeComputation::enter("function_may_affect_items");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::function_may_affect_items");
     let DefinitionKind::Function(node) = function.kind(db) else {
         return true;
     };
@@ -3518,7 +3519,7 @@ pub(super) fn module_skips<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bo
         }
     }
 
-    let _home = super::project::HomeComputation::enter("module_skips");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::module_skips");
     let parsed = parsed_module(db, module.python_file(db)).load(db);
     let index = semantic_index(db, module);
     let future_annotations = parsed.suite().iter().any(|statement| {
@@ -4273,7 +4274,7 @@ fn collected_files<'db>(
     directory: File,
     norecursedirs: Option<Patterns>,
 ) -> &'db CollectedFiles<'db> {
-    super::project::assert_outside_home("collected_files");
+    super::project::assert_outside_home("pytest::nodes::collected_files");
     collected_files_query(db, program, directory, norecursedirs)
 }
 
@@ -4371,7 +4372,7 @@ pub(super) fn test_nodes<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> &'db [(CollectionNode<'db>, bool)] {
-    super::project::assert_outside_home("test_nodes");
+    super::project::assert_outside_home("pytest::nodes::test_nodes");
     test_nodes_query(db, test)
 }
 
@@ -4507,7 +4508,7 @@ fn may_collect_name<'db>(
 
 /// the conventions of every test module of [`collected_test_modules`], each naming once
 fn project_conventions<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db CollectionConventions {
-    super::project::assert_outside_home("project_conventions");
+    super::project::assert_outside_home("pytest::nodes::project_conventions");
     project_conventions_query(db, program)
 }
 
@@ -4527,7 +4528,7 @@ fn project_conventions_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Col
 /// way is among these, and a function neither among these nor collected by its own name is never
 /// among the project's tests (see [`collected_beyond_home`])
 fn aliased_functions<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [Definition<'db>] {
-    super::project::assert_outside_home("aliased_functions");
+    super::project::assert_outside_home("pytest::nodes::aliased_functions");
     aliased_functions_query(db, program)
 }
 
@@ -4612,6 +4613,7 @@ fn aliased_functions_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[
 
 /// the node the test `test` declares is collected under where it is declared
 pub(super) fn home_node<'db>(db: &'db dyn Db, test: Definition<'db>) -> CollectionNode<'db> {
+    let _home = super::project::HomeComputation::enter("pytest::nodes::home_node");
     let classes: Box<[Definition<'db>]> = enclosing_classes(db, test).collect();
     CollectionNode {
         module: test.program_file(db),
@@ -4639,7 +4641,7 @@ pub(super) fn fixture_nodes<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> &'db [(CollectionNode<'db>, DirectNames)] {
-    super::project::assert_outside_home("fixture_nodes");
+    super::project::assert_outside_home("pytest::nodes::fixture_nodes");
     fixture_nodes_query(db, fixture)
 }
 
@@ -4764,7 +4766,7 @@ fn test_module_plugins<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> &'db FxHashMap<ProgramFile<'db>, Box<[ProgramFile<'db>]>> {
-    super::project::assert_outside_home("test_module_plugins");
+    super::project::assert_outside_home("pytest::nodes::test_module_plugins");
     test_module_plugins_query(db, program)
 }
 
@@ -4824,7 +4826,7 @@ fn node_scopes<'db>(
 /// the names of the autouse fixtures that serve every test of `module`: its own, its conftests'
 /// and the plugins', or `None` when one of them may hold an autouse fixture that is not read
 fn module_autouse_names<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Option<&'db [Name]> {
-    super::project::assert_outside_home("module_autouse_names");
+    super::project::assert_outside_home("pytest::nodes::module_autouse_names");
     module_autouse_names_query(db, module)
 }
 
@@ -4874,7 +4876,7 @@ fn node_fixtures<'db>(
     module: ProgramFile<'db>,
     position: usize,
 ) -> Option<&'db FxHashSet<Definition<'db>>> {
-    super::project::assert_outside_home("node_fixtures");
+    super::project::assert_outside_home("pytest::nodes::node_fixtures");
     node_fixtures_query(db, module, position)
 }
 
@@ -5025,7 +5027,7 @@ fn fixtures_by_name<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
 ) -> FxHashMap<Name, Box<[Definition<'db>]>> {
-    let _home = super::project::HomeComputation::enter("fixtures_by_name");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::fixtures_by_name");
     let mut fixtures: FxHashMap<Name, Vec<Definition<'db>>> = FxHashMap::default();
     for exposure in fixture_name_candidates(db, scope)
         .iter()

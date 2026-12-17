@@ -519,7 +519,7 @@ impl<'a, 'db> Levels<'a, 'db> {
 
 /// see [`ItemTree`]
 fn item_tree<'db>(db: &'db dyn Db, item: Item<'db>) -> &'db ItemTree<'db> {
-    super::project::assert_outside_home("item_tree");
+    super::project::assert_outside_home("pytest::verification::item_tree");
     item_tree_query(db, item)
 }
 

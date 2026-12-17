@@ -402,7 +402,7 @@ fn function_registrations<'db>(
     hook: bool,
     held: Box<[(Name, Held)]>,
 ) -> &'db Registrations {
-    super::project::assert_outside_home("function_registrations");
+    super::project::assert_outside_home("pytest::markers::function_registrations");
     function_registrations_query(db, function, spec, hook, held)
 }
 
@@ -1445,7 +1445,7 @@ fn is_hook_name(name: &str) -> bool {
 /// `pluginmanager.add_hookspecs(module)` of their `pytest_addhooks`, as pytest-xdist adds its
 /// own hooks': those of every installed plugin and `conftest.py` of the project
 fn added_hookspecs<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [ProgramFile<'db>] {
-    super::project::assert_outside_home("added_hookspecs");
+    super::project::assert_outside_home("pytest::markers::added_hookspecs");
     added_hookspecs_query(db, program)
 }
 
@@ -1560,7 +1560,7 @@ fn hooks_registrations<'db>(
 
 /// the markers the hooks of the plugin module `file` register
 fn module_registrations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> &'db Registrations {
-    super::project::assert_outside_home("module_registrations");
+    super::project::assert_outside_home("pytest::markers::module_registrations");
     module_registrations_query(db, file)
 }
 
@@ -1586,7 +1586,7 @@ fn module_registrations_query<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> R
 
 /// the markers the hooks of the plugin class `class` register, a class or an instance of one
 fn class_registrations<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> &'db Registrations {
-    super::project::assert_outside_home("class_registrations");
+    super::project::assert_outside_home("pytest::markers::class_registrations");
     class_registrations_query(db, class)
 }
 
@@ -1719,7 +1719,7 @@ pub(super) fn marker_registry<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
 ) -> &'db MarkerRegistry<'db> {
-    super::project::assert_outside_home("marker_registry");
+    super::project::assert_outside_home("pytest::markers::marker_registry");
     marker_registry_query(db, module)
 }
 
@@ -1842,7 +1842,7 @@ fn project_conftests<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<&'db [ProgramFile<'db>]> {
-    super::project::assert_outside_home("project_conftests");
+    super::project::assert_outside_home("pytest::markers::project_conftests");
     project_conftests_query(db, program).as_deref()
 }
 
@@ -1872,7 +1872,7 @@ fn is_conftest(db: &dyn Db, file: ProgramFile<'_>) -> bool {
 /// their markers for the modules it collects after it. `None` where the project's files are not
 /// known
 fn project_names_plugins<'db>(db: &'db dyn Db, program: Program<'db>) -> Option<bool> {
-    super::project::assert_outside_home("project_names_plugins");
+    super::project::assert_outside_home("pytest::markers::project_names_plugins");
     *project_names_plugins_query(db, program)
 }
 
@@ -2120,7 +2120,7 @@ fn may_import_by_name<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
         }
     }
 
-    let _home = super::project::HomeComputation::enter("may_import_by_name");
+    let _home = super::project::HomeComputation::enter("pytest::markers::may_import_by_name");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let index = semantic_index(db, file);
     let mut calls = Calls {
@@ -2171,7 +2171,7 @@ fn has_unresolved_import<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
         }
     }
 
-    let _home = super::project::HomeComputation::enter("has_unresolved_import");
+    let _home = super::project::HomeComputation::enter("pytest::markers::has_unresolved_import");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let mut imports = Imports {
         db,
@@ -2257,7 +2257,7 @@ fn touches_generator_state<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool
         }
     }
 
-    let _home = super::project::HomeComputation::enter("touches_generator_state");
+    let _home = super::project::HomeComputation::enter("pytest::markers::touches_generator_state");
     // pytest's own code keeps that state as it is modelled
     if is_pytests_own(db, file) {
         return false;

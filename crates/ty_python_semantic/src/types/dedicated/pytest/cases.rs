@@ -96,7 +96,7 @@ pub(super) fn binding_cases<'db>(
     db: &'db dyn Db,
     binding: Definition<'db>,
 ) -> Option<&'db [TestCase]> {
-    super::project::assert_outside_home("binding_cases");
+    super::project::assert_outside_home("pytest::cases::binding_cases");
     binding_cases_query(db, binding)
 }
 
@@ -245,7 +245,7 @@ pub(super) fn case_options<'db>(
 /// or either hook of a plugin any module or conftest it may collect registers, as the hooks of a
 /// plugin are called for every module collected once it is registered
 pub(super) fn session_may_change_cases<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
-    super::project::assert_outside_home("session_may_change_cases");
+    super::project::assert_outside_home("pytest::cases::session_may_change_cases");
     *session_may_change_cases_query(db, program)
 }
 
@@ -326,7 +326,7 @@ fn may_have_asyncio_mark<'db>(
 /// with an `asyncio` mark in its strict mode, where the warning filters may make an error of the
 /// warning it issues for it
 fn asyncio_may_fail_collection<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> bool {
-    super::project::assert_outside_home("asyncio_may_fail_collection");
+    super::project::assert_outside_home("pytest::cases::asyncio_may_fail_collection");
     *asyncio_may_fail_collection_query(db, module)
 }
 
@@ -398,7 +398,7 @@ fn may_have_loop_factories<'db>(
 /// `pytest_asyncio_loop_factories`, as the hooks of a plugin are called for every module collected
 /// once it is registered
 fn session_may_have_loop_factories<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
-    super::project::assert_outside_home("session_may_have_loop_factories");
+    super::project::assert_outside_home("pytest::cases::session_may_have_loop_factories");
     *session_may_have_loop_factories_query(db, program)
 }
 
@@ -460,7 +460,8 @@ fn import_may_fail_parameter_marks<'db>(db: &'db dyn Db, file: ProgramFile<'db>)
             walk_expr(self, expression);
         }
     }
-    let _home = super::project::HomeComputation::enter("import_may_fail_parameter_marks");
+    let _home =
+        super::project::HomeComputation::enter("pytest::cases::import_may_fail_parameter_marks");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut finder = Finder::default();
     finder.visit_body(module.suite());
@@ -538,7 +539,7 @@ fn module_rebinds<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleRebinds
             walk_expr(self, expression);
         }
     }
-    let _home = super::project::HomeComputation::enter("module_rebinds");
+    let _home = super::project::HomeComputation::enter("pytest::cases::module_rebinds");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut finder = Finder::default();
     finder.visit_body(module.suite());

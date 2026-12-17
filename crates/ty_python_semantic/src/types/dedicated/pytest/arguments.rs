@@ -53,7 +53,7 @@ pub(super) fn fixture_argument_names<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<&'db [Name]> {
-    super::project::assert_outside_home("fixture_argument_names");
+    super::project::assert_outside_home("pytest::arguments::fixture_argument_names");
     fixture_argument_names_query(db, function)
 }
 
@@ -81,7 +81,8 @@ pub(super) fn home_fixture_argument_names<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
-    let _home = super::project::HomeComputation::enter("home_fixture_argument_names");
+    let _home =
+        super::project::HomeComputation::enter("pytest::arguments::home_fixture_argument_names");
     argument_names(db, function, RoleReading::Home)
 }
 

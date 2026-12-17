@@ -179,7 +179,7 @@ fn searched_conftests<'db>(
     db: &'db dyn Db,
     request_file: ProgramFile<'db>,
 ) -> Box<[(ProgramFile<'db>, bool)]> {
-    let _home = project::HomeComputation::enter("searched_conftests");
+    let _home = project::HomeComputation::enter("pytest::searched_conftests");
     let env = ProgramEnvironment::from_file(request_file);
     let sessions = plugins::session_plugins(db, request_file);
     let mut conftests: Vec<ProgramFile<'db>> = Vec::new();
@@ -676,7 +676,7 @@ fn fixture_lookup<'db>(
     function: FunctionType<'db>,
     name: Name,
 ) -> &'db RequestResolution<'db> {
-    project::assert_outside_home("fixture_lookup");
+    project::assert_outside_home("pytest::fixture_lookup");
     fixture_lookup_query(db, function, name)
 }
 
@@ -813,7 +813,7 @@ fn home_fixture_lookup<'db>(
     function: FunctionType<'db>,
     name: Name,
 ) -> FixtureLookup<'db> {
-    let _home = project::HomeComputation::enter("home_fixture_lookup");
+    let _home = project::HomeComputation::enter("pytest::home_fixture_lookup");
     let definition = function.definition(db);
     let file = definition.program_file(db);
     let env = &ProgramEnvironment::from_file(file);
@@ -1426,7 +1426,7 @@ fn module_chain_fixtures<'db>(
     module: ProgramFile<'db>,
     name: Name,
 ) -> FixtureLookup<'db> {
-    let _home = project::HomeComputation::enter("module_chain_fixtures");
+    let _home = project::HomeComputation::enter("pytest::module_chain_fixtures");
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((module, true))
         .chain(searched_conftests(db, module).iter().copied())
         .collect();
@@ -1904,7 +1904,7 @@ fn marked_names<'db>(
     module: ProgramFile<'db>,
     classes: Box<[Definition<'db>]>,
 ) -> Option<Box<[Name]>> {
-    let _home = project::HomeComputation::enter("marked_names");
+    let _home = project::HomeComputation::enter("pytest::marked_names");
     let env = &ProgramEnvironment::from_file(module);
     let mut names = pytestmark_direct_names(db, env, global_scope(db, module))?;
     for class in marking_classes_of(db, &classes)? {
@@ -2829,7 +2829,7 @@ fn held_marks<'db>(db: &'db dyn Db, definition: Definition<'db>) -> HeldMarks<'d
         }
     }
 
-    let _home = project::HomeComputation::enter("held_marks");
+    let _home = project::HomeComputation::enter("pytest::held_marks");
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let mut elements = Vec::new();
     let mut holders = Vec::new();
@@ -2941,7 +2941,7 @@ fn list_may_be_mutated<'db>(db: &'db dyn Db, file: ProgramFile<'db>, holders: Bo
         }
     }
 
-    let _home = project::HomeComputation::enter("list_may_be_mutated");
+    let _home = project::HomeComputation::enter("pytest::list_may_be_mutated");
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let mut forwarding = Forwarding {
         holders: holders.to_vec(),
@@ -3304,7 +3304,7 @@ pub(in crate::types) fn parametrized_names(
     db: &dyn Db,
     function: FunctionType<'_>,
 ) -> ParametrizedNames {
-    let _home = project::HomeComputation::enter("parametrized_names");
+    let _home = project::HomeComputation::enter("pytest::parametrized_names");
     marked_parametrize_names(db, function, parametrize_direct_names)
 }
 
@@ -3904,6 +3904,8 @@ mod arguments;
 mod cases;
 mod chains;
 mod checks;
+#[cfg(test)]
+mod classification;
 mod closure;
 mod collection;
 mod completion;

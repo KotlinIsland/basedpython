@@ -184,7 +184,7 @@ pub(super) struct NodeMarks<'db> {
 /// `request.param` (see [`request_params`]). the fixpoint starts from a test with no nodes,
 /// whose names are left to its fixtures
 pub(super) fn test_marks<'db>(db: &'db dyn Db, test: Definition<'db>) -> &'db [NodeMarks<'db>] {
-    super::project::assert_outside_home("test_marks");
+    super::project::assert_outside_home("pytest::values::test_marks");
     test_marks_query(db, test)
 }
 
@@ -632,7 +632,7 @@ pub(super) fn binding_value_type<'db>(
     value: NodeIndex,
     declared: Option<Type<'db>>,
 ) -> Type<'db> {
-    let _home = super::project::HomeComputation::enter("binding_value_type");
+    let _home = super::project::HomeComputation::enter("pytest::values::binding_value_type");
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let AnyRootNodeRef::Expr(node) = module.get_by_index(value) else {
         return Type::unknown();
@@ -692,7 +692,7 @@ fn test_direct_values<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> &'db [(Name, DirectValues<'db>)] {
-    super::project::assert_outside_home("test_direct_values");
+    super::project::assert_outside_home("pytest::values::test_direct_values");
     test_direct_values_query(db, test)
 }
 
@@ -735,7 +735,7 @@ fn home_test_direct_values<'db>(
     db: &'db dyn Db,
     test: Definition<'db>,
 ) -> Box<[(Name, DirectValues<'db>)]> {
-    let _home = super::project::HomeComputation::enter("home_test_direct_values");
+    let _home = super::project::HomeComputation::enter("pytest::values::home_test_direct_values");
     if is_generator_test(db, test) {
         return Box::default();
     }
@@ -876,7 +876,7 @@ pub(super) fn request_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Option<&'db RequestParams> {
-    super::project::assert_outside_home("request_params");
+    super::project::assert_outside_home("pytest::values::request_params");
     request_params_query(db, fixture)
 }
 
@@ -1040,7 +1040,7 @@ pub(super) fn home_request_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Option<Box<[PassedValue<'db>]>> {
-    let _home = super::project::HomeComputation::enter("home_request_params");
+    let _home = super::project::HomeComputation::enter("pytest::values::home_request_params");
     let file = fixture.program_file(db);
     if is_installed(db, file) {
         return None;
@@ -1315,7 +1315,7 @@ pub(super) fn declared_params<'db>(
     db: &'db dyn Db,
     fixture: Definition<'db>,
 ) -> Option<DeclaredParams<'db>> {
-    let _home = super::project::HomeComputation::enter("declared_params");
+    let _home = super::project::HomeComputation::enter("pytest::values::declared_params");
     fixture_params(db, fixture)
 }
 

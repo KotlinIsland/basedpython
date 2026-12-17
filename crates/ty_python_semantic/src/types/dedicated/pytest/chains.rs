@@ -61,7 +61,7 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// as well (see [`fixture_argument_names`])
 #[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn asked_names<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Option<Box<[Name]>> {
-    let _home = super::project::HomeComputation::enter("asked_names");
+    let _home = super::project::HomeComputation::enter("pytest::chains::asked_names");
     let DefinitionKind::Function(function) = fixture.kind(db) else {
         return None;
     };
@@ -376,7 +376,7 @@ struct RequestGraph<'db> {
 /// reading a request may infer a fixture's decorators and parameters, which may ask what the tests
 /// of a node use. an empty graph, where no request is a cycle, is the fixpoint's start
 fn request_graph<'db>(db: &'db dyn Db, node: RequestNode<'db>) -> &'db RequestGraph<'db> {
-    super::project::assert_outside_home("request_graph");
+    super::project::assert_outside_home("pytest::chains::request_graph");
     request_graph_query(db, node)
 }
 

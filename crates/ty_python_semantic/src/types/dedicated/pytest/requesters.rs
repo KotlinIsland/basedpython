@@ -195,7 +195,7 @@ impl<'db> ModuleSupplies<'db> {
     heap_size = ruff_memory_usage::heap_size,
 )]
 pub(super) fn module_supplies<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleSupplies<'db> {
-    let _home = super::project::HomeComputation::enter("module_supplies");
+    let _home = super::project::HomeComputation::enter("pytest::requesters::module_supplies");
     let env = &ProgramEnvironment::from_file(file);
     let index = semantic_index(db, file);
     let module = parsed_module(db, file.python_file(db)).load(db);
@@ -356,7 +356,7 @@ struct DirectorySupplies<'db> {
 /// the modules that may give a test a fixture: the test modules pytest collects, and the
 /// `conftest.py` files that apply to them
 fn supplying_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [ProgramFile<'db>] {
-    super::project::assert_outside_home("supplying_modules");
+    super::project::assert_outside_home("pytest::requesters::supplying_modules");
     supplying_modules_query(db, program)
 }
 
@@ -386,7 +386,7 @@ fn directory_supplies<'db>(
     program: Program<'db>,
     directory: File,
 ) -> &'db DirectorySupplies<'db> {
-    super::project::assert_outside_home("directory_supplies");
+    super::project::assert_outside_home("pytest::requesters::directory_supplies");
     directory_supplies_query(db, program, directory)
 }
 

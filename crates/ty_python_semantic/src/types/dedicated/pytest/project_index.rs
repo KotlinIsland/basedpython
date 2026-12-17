@@ -123,7 +123,7 @@ impl NamesBuilder {
 /// the index of `file` (see the module docs)
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn module_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleIndex {
-    let _home = super::project::HomeComputation::enter("module_index");
+    let _home = super::project::HomeComputation::enter("pytest::project_index::module_index");
     let module = parsed_module(db, file.python_file(db)).load(db);
     let mut indexer = Indexer {
         db,
@@ -352,7 +352,7 @@ fn project_importers<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Option<&'db FxHashMap<File, Box<[File]>>> {
-    super::project::assert_outside_home("project_importers");
+    super::project::assert_outside_home("pytest::project_index::project_importers");
     project_importers_query(db, program)
 }
 

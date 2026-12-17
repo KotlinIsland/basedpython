@@ -98,7 +98,7 @@ pub fn literal_fixture_requests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db [LiteralFixtureRequest<'db>] {
-    super::project::assert_outside_home("literal_fixture_requests");
+    super::project::assert_outside_home("pytest::literal_requests::literal_fixture_requests");
     literal_fixture_requests_query(db, file)
 }
 
@@ -125,7 +125,7 @@ pub fn indirect_fixture_requests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db [LiteralFixtureRequest<'db>] {
-    super::project::assert_outside_home("indirect_fixture_requests");
+    super::project::assert_outside_home("pytest::literal_requests::indirect_fixture_requests");
     indirect_fixture_requests_query(db, file)
 }
 
@@ -242,7 +242,7 @@ pub(super) fn unknown_fixture_strings<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db [UnknownFixtureString<'db>] {
-    super::project::assert_outside_home("unknown_fixture_strings");
+    super::project::assert_outside_home("pytest::literal_requests::unknown_fixture_strings");
     unknown_fixture_strings_query(db, file)
 }
 
@@ -500,7 +500,7 @@ struct MarkedTests<'db> {
 }
 
 fn marked_tests<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db MarkedTests<'db> {
-    super::project::assert_outside_home("marked_tests");
+    super::project::assert_outside_home("pytest::literal_requests::marked_tests");
     marked_tests_query(db, program)
 }
 
@@ -999,7 +999,7 @@ pub(super) fn unread_fixture_requests<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db [UnreadRequest] {
-    super::project::assert_outside_home("unread_fixture_requests");
+    super::project::assert_outside_home("pytest::literal_requests::unread_fixture_requests");
     unread_fixture_requests_query(db, file)
 }
 

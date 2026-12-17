@@ -1603,7 +1603,7 @@ pub(super) enum PluginArgument {
 /// pytest picks for that name does
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn pytest_config_file(db: &dyn Db, file: File) -> ConfigFile {
-    let _home = super::project::HomeComputation::enter("pytest_config_file");
+    let _home = super::project::HomeComputation::enter("pytest::config::pytest_config_file");
     let Some(name) = file
         .path(db)
         .as_system_path()

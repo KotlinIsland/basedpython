@@ -118,7 +118,7 @@ pub(super) struct ModuleFailures<'db> {
 
 /// the errors pytest raises collecting `module` (see [`ModuleFailures`])
 fn module_failures<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> &'db ModuleFailures<'db> {
-    super::project::assert_outside_home("module_failures");
+    super::project::assert_outside_home("pytest::failures::module_failures");
     module_failures_query(db, module)
 }
 

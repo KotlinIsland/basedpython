@@ -60,7 +60,7 @@ pub(super) fn fixture_closure<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<&'db [Name]> {
-    super::project::assert_outside_home("fixture_closure");
+    super::project::assert_outside_home("pytest::closure::fixture_closure");
     fixture_closure_query(db, test)
 }
 
@@ -105,7 +105,7 @@ pub(super) fn home_fixture_closure<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<Box<[Name]>> {
-    let _home = super::project::HomeComputation::enter("home_fixture_closure");
+    let _home = super::project::HomeComputation::enter("pytest::closure::home_fixture_closure");
     let node = home_node(db, test.definition(db));
     // a fixture asking for its own name asks for the one it overrides at the test's home
     let lookup = |requester: Option<FunctionType<'db>>, name: &Name| match requester {
@@ -150,7 +150,7 @@ pub(super) fn test_autouse_fixtures<'db>(
     db: &'db dyn Db,
     test: FunctionType<'db>,
 ) -> Option<&'db [AutouseFixture<'db>]> {
-    super::project::assert_outside_home("test_autouse_fixtures");
+    super::project::assert_outside_home("pytest::closure::test_autouse_fixtures");
     test_autouse_fixtures_query(db, test)
 }
 
