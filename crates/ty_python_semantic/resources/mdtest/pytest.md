@@ -3213,6 +3213,137 @@ def test_it(outer) -> None:
     reveal_type(outer)  # revealed: str
 ```
 
+## A fixture method's requests take the fixtures of its class
+
+pytest calls a fixture method bound to an instance of the class it collects tests under, so the
+receiver is no request, and the other parameters find the fixtures of the class. This holds where a
+`conftest.py` binds a value that may be a fixture of any name, as pytest before 8.4 takes any object
+carrying a fixture marker for one, which would leave a request of the receiver unknown:
+
+### Where `fixture` returns a fixture definition
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+class Registry: ...
+
+registry = Registry()
+```
+
+`test_sibling.py`:
+
+```py
+import pytest
+
+class TestSibling:
+    @pytest.fixture
+    def base(self) -> int:
+        return 1
+
+    @pytest.fixture
+    def derived(self, base):
+        reveal_type(base)  # revealed: int
+        return base + 1
+
+    def test_derived(self, derived) -> None:
+        reveal_type(derived)  # revealed: int
+```
+
+### Where `fixture` returns the function
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Callable, TypeVar
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def fixture(function: F) -> F: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`conftest.py`:
+
+```py
+class Registry: ...
+
+registry = Registry()
+```
+
+`test_sibling.py`:
+
+```py
+import pytest
+
+class TestSibling:
+    @pytest.fixture
+    def base(self) -> int:
+        return 1
+
+    @pytest.fixture
+    def derived(self, base):
+        reveal_type(base)  # revealed: int
+        return base + 1
+
+    def test_derived(self, derived) -> None:
+        reveal_type(derived)  # revealed: int
+```
+
 ## A fixture's requests take what its home gives them
 
 pytest looks a fixture's requests up from the test that uses the fixture, not from where the fixture

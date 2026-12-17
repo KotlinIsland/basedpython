@@ -3884,12 +3884,37 @@ fn is_static_method_of_class<'db>(
     function: &ast::StmtFunctionDef,
 ) -> bool {
     definition.scope(db).node(db).scope_kind() == ScopeKind::Class
-        && function.decorator_list.first().is_some_and(|decorator| {
-            matches!(
-                function_known_decorators(db, definition).expression_type(&decorator.expression),
-                Some(Type::ClassLiteral(class)) if class.is_known(db, KnownClass::Staticmethod)
-            )
-        })
+        && function
+            .decorator_list
+            .first()
+            .is_some_and(|decorator| is_static_method_decorator(db, definition, decorator))
+}
+
+/// returns whether the function `definition` defines is a method of a class that pytest calls
+/// bound to what it reads the method off, an instance of the class or the class itself: a method
+/// no `staticmethod` decorates
+pub(super) fn binds_receiver<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    function: &ast::StmtFunctionDef,
+) -> bool {
+    definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+        && !function
+            .decorator_list
+            .iter()
+            .any(|decorator| is_static_method_decorator(db, definition, decorator))
+}
+
+/// returns whether `decorator` of the function `definition` defines is `staticmethod`
+fn is_static_method_decorator<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> bool {
+    matches!(
+        function_known_decorators(db, definition).expression_type(&decorator.expression),
+        Some(Type::ClassLiteral(class)) if class.is_known(db, KnownClass::Staticmethod)
+    )
 }
 
 /// Returns whether `definition` is in an `if TYPE_CHECKING` block.

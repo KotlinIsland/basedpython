@@ -33,7 +33,8 @@ use ty_python_core::{ProgramFile, SemanticIndex, global_scope, place_table, sema
 
 use super::arguments::fixture_argument_names;
 use super::fixtures::{
-    FixtureSearchScope, enclosing_classes, exposed_names, fixture_declaration, fixture_function,
+    FixtureSearchScope, binds_receiver, enclosing_classes, exposed_names, fixture_declaration,
+    fixture_function,
 };
 use super::nodes::{CollectionNode, DirectNames, fixture_nodes};
 use super::{
@@ -53,7 +54,11 @@ use crate::{Db, FxIndexMap, FxIndexSet};
 /// other than to read an attribute of it or to call its `getfixturevalue` with a string
 ///
 /// it is read off the `def` as written: what the function's type says is not asked for, as that
-/// may infer the bodies of the fixtures whose requests are being looked up
+/// may infer the bodies of the fixtures whose requests are being looked up. the receiver of a
+/// method is left out: pytest calls the method bound to the instance of the class it collects
+/// tests under. a class registered as a plugin may be registered itself, leaving the method
+/// unbound so that pytest asks for the receiver too, which the reading of its signature leaves out
+/// as well (see [`fixture_argument_names`])
 #[salsa::tracked(returns(as_deref), heap_size = ruff_memory_usage::heap_size)]
 pub(super) fn asked_names<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Option<Box<[Name]>> {
     let _home = super::project::HomeComputation::enter("asked_names");
@@ -63,9 +68,12 @@ pub(super) fn asked_names<'db>(db: &'db dyn Db, fixture: Definition<'db>) -> Opt
     let file = fixture.program_file(db);
     let module = parsed_module(db, fixture.python_file(db)).load(db);
     let node = function.node(&module);
-    let mut names: Vec<Name> = node
-        .parameters
+    let parameters = &node.parameters;
+    let receiver = binds_receiver(db, fixture, node)
+        && !(parameters.posonlyargs.is_empty() && parameters.args.is_empty());
+    let mut names: Vec<Name> = parameters
         .iter_non_variadic_params()
+        .skip(usize::from(receiver))
         .map(|parameter| parameter.parameter.name.id.clone())
         .collect();
     if !names.iter().any(|name| name == "request") {
