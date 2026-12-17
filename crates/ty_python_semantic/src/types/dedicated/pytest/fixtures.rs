@@ -668,7 +668,7 @@ pub(super) struct UnreadFixtureSource<'db> {
     pub(super) binding: Option<Definition<'db>>,
     /// every such binding holds a value of a dynamic type, or of a union with a dynamic element,
     /// and nothing else of the scope is unread: a readable source of a dynamic value, as
-    /// `of = pytest.importorskip("of")` is
+    /// `of = pytest.importorskip("of")` is where `of` doesn't resolve
     pub(super) dynamic: bool,
 }
 
@@ -1451,7 +1451,12 @@ fn candidate_named<'db>(
 ///
 /// before 8.4.0 pytest takes any object whose `_pytestfixturefunction` attribute holds a fixture
 /// marker, and most objects can be given an attribute at runtime, so with an earlier or unknown
-/// version every value may be one
+/// version every value may be one but a module, which is read as the binding of an `import` is
+/// (see [`unread_binding_by_kind`]), whatever binds it:
+///
+/// ```py
+/// json = pytest.importorskip("json")  # `<module 'json'>`
+/// ```
 ///
 /// pytest reads a class's attribute from the class (`safe_getattr(holderobj_tp, name)`), through
 /// the descriptor protocol, so the value a class binds is taken as its `__get__` returns it with no
@@ -1470,11 +1475,21 @@ fn candidate_named<'db>(
 fn may_hold_fixture_object<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
     let _home = super::project::HomeComputation::enter("may_hold_fixture_object");
     let program = definition.program_file(db).program(db);
-    let Some(fixture_object) = fixture_object_type(db, program) else {
+    let fixture_object = fixture_object_type(db, program);
+    // before 8.4 a function's decorators decide (see `unread_binding_by_kind`), and its binding is
+    // not inferred, which may infer its body
+    if fixture_object.is_none() && matches!(definition.kind(db), DefinitionKind::Function(_)) {
         return true;
+    }
+    let mut value = binding_type(db, definition);
+    let Some(fixture_object) = fixture_object else {
+        let is_module = |value: Type<'db>| matches!(value, Type::ModuleLiteral(_));
+        return !(is_module(value)
+            || value
+                .as_union()
+                .is_some_and(|union| union.elements(db).iter().copied().all(is_module)));
     };
     let env = ProgramEnvironment::from_definition(definition);
-    let mut value = binding_type(db, definition);
     let index = semantic_index(db, definition.program_file(db));
     if let Some(class_ref) = index.scope(definition.file_scope(db)).node().as_class() {
         let Some(class) = original_class_type(db, index.expect_single_definition(db, class_ref))
@@ -2201,8 +2216,8 @@ fn is_modules_subscript<'db>(
 /// decorator may make a fixture of it
 ///
 /// this is decided by the kind of definition, inferring only decorators and imports, and then by
-/// the binding's type, which pytest 8.4 and later decide by: see [`may_hold_fixture_object`] and
-/// [`exposure_may_exist_at_runtime`]
+/// the binding's type, which pytest 8.4 and later decide by, and which before 8.4 rules out only a
+/// module: see [`may_hold_fixture_object`] and [`exposure_may_exist_at_runtime`]
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _| UnreadFixtures {

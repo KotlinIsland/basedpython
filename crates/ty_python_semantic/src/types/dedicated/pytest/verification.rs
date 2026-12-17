@@ -34,10 +34,10 @@
 //!    for each fixture of the name still being set up (`_get_active_fixturedef`), so an override
 //!    asking for its own name is given the fixture it overrides
 //!
-//! a binding of a dynamic value nearer than the fixture found, as `json.loads` or
-//! `pytest.importorskip` gives, may hold a fixture of the name, which passes a value of a dynamic
-//! type: the request takes that beside what the fixtures behind the binding provide (see
-//! [`super::replayed_lookup`])
+//! a binding of a dynamic value nearer than the fixture found, as `json.loads` gives, or
+//! `pytest.importorskip` of a module that doesn't resolve, may hold a fixture of the name, which
+//! passes a value of a dynamic type: the request takes that beside what the fixtures behind the
+//! binding provide (see [`super::replayed_lookup`])
 //!
 //! where something the replay does not read may request a fixture, such as a `usefixtures` mark
 //! it cannot read or a `request` that escapes the functions that are read, the item is *open*: the

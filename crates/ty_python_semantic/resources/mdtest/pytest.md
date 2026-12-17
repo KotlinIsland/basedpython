@@ -5428,10 +5428,10 @@ class TestInt(Base[int]):
 
 ## A binding of a dynamic value is passed beside the fixtures behind it
 
-A binding whose value has a dynamic type, as one `json.loads` or `pytest.importorskip` gives, may
-hold a fixture of any name. That is a source that is read: where it holds a fixture of the name,
-pytest passes a value of a dynamic type, which a parameter of any type admits, and where it does
-not, pytest passes what the scopes further out give.
+A binding whose value has a dynamic type, as one `json.loads` gives, or `pytest.importorskip` of a
+module that doesn't resolve, may hold a fixture of any name. That is a source that is read: where it
+holds a fixture of the name, pytest passes a value of a dynamic type, which a parameter of any type
+admits, and where it does not, pytest passes what the scopes further out give.
 
 ```toml
 [environment]
@@ -5585,6 +5585,112 @@ import json
 from test_unread_a import test_x
 
 data = json.loads("{}")
+```
+
+## A binding of a module holds no fixture
+
+Before pytest 8.4 any object that carries a fixture marker is a fixture, but a module is not one,
+however it is bound. `pytest.importorskip` and `importlib.import_module` return the module a literal
+name resolves to, so a binding of what they return is read as an `import` is, and the fixtures
+behind it are checked:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+from _pytest.outcomes import importorskip as importorskip
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (8, 3, 5)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/outcomes.pyi`:
+
+```pyi
+from typing import Any
+
+def importorskip(modname: str, minversion: str | None = None, reason: str | None = None) -> Any: ...
+```
+
+`modules/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db() -> int:
+    return 1
+```
+
+`modules/test_modules.py`:
+
+```py
+import importlib
+import pytest
+from pytest import importorskip as skip_without
+
+json = pytest.importorskip("json")
+decoder = importlib.import_module("json.decoder")
+abc = skip_without("collections.abc", minversion="1")
+
+reveal_type(json)  # revealed: <module 'json'>
+reveal_type(abc)  # revealed: <module 'collections.abc'>
+
+def test_db(db: int) -> None:
+    reveal_type(db)  # revealed: int
+
+# error: [invalid-fixture-type] "Fixture `db` provides `int`, but the parameter is annotated `str`"
+def test_str(db: str) -> None: ...
+```
+
+A name that doesn't resolve leaves the call's type the stub's `Any`, a dynamic value that may hold a
+fixture of any name:
+
+`modules/test_unresolved.py`:
+
+```py
+import pytest
+
+odf = pytest.importorskip("odf")
+
+# error: [inconsistent-fixture-type] "`test_str` is collected under `modules/test_unresolved.py`, where `db` provides `Unknown | int`, but its body was typed with `str`"
+def test_str(db: str) -> None: ...
 ```
 
 ## A fixture asking for a plugin's fixture is passed it, behind which there is none

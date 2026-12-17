@@ -1167,10 +1167,10 @@ struct ReplayedLookup<'db> {
 /// scope at `start`, with `excluded`, the fixture asking, left out (see [`lookup_in_scopes`])
 ///
 /// a scope that may hold a fixture of the name only through a binding whose value has a dynamic
-/// type, as one `json.loads` or `pytest.importorskip` gives, is a source that is read: where the
-/// value is a fixture of the name it provides a value of a dynamic type, and where it is not, the
-/// scopes further out give the name. so the lookup passes over it, and the replay passes what those
-/// scopes give beside a dynamic value
+/// type, as one `json.loads` gives, or `pytest.importorskip` of a module that doesn't resolve, is a
+/// source that is read: where the value is a fixture of the name it provides a value of a dynamic
+/// type, and where it is not, the scopes further out give the name. so the lookup passes over it,
+/// and the replay passes what those scopes give beside a dynamic value
 ///
 /// ```py
 /// # conftest.py
