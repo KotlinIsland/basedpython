@@ -19,12 +19,17 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
-use ty_module_resolver::{ModuleName, file_to_module, resolve_module};
+use rustc_hash::FxHashSet;
+use ty_module_resolver::{
+    ModuleName, file_to_module, resolve_module, resolve_module_for_import_from,
+};
 
 use crate::django_registry::settings::{SettingRead, module_settings};
 use crate::django_registry::{GLOBAL_SETTINGS, resolve_real};
 use crate::place::{ModuleGlobals, imported_symbol};
 use crate::types::ProgramEnvironment;
+use crate::types::definition_resolution::{ImportAliasResolution, resolve_definition};
+use crate::types::ide_support::ResolvedDefinition;
 use crate::types::{ClassType, Type};
 use crate::{Db, HasType, SemanticModel};
 use ty_module_resolver::ImportingFile;
@@ -308,6 +313,159 @@ pub fn setting_at(model: &SemanticModel<'_>, expression: ast::ExprRef<'_>) -> Op
         _ => return None,
     };
     is_setting_name(&name).then_some(name)
+}
+
+/// the definitions `settings.NAME`, read off `django.conf.settings` in `model`'s file, takes its
+/// value from
+///
+/// django copies a setting off the settings module where the module binds it and off
+/// `django.conf.global_settings` where it doesn't, so these are the bindings of the name the
+/// module holds once it has run, with one it gets by a star import followed to the module that
+/// writes it, or django's default where the module binds no such name. empty where no module is
+/// the settings module, `name` isn't a setting, or what the module binds it to can't be told
+pub fn setting_definitions<'db>(
+    model: &SemanticModel<'db>,
+    name: &str,
+) -> Vec<ResolvedDefinition<'db>> {
+    definitions_of_setting(model, name, ImportAliasResolution::ResolveAliases)
+}
+
+/// [`setting_definitions`], with an import of the name in the settings module kept or followed
+/// as `alias_resolution` says
+fn definitions_of_setting<'db>(
+    model: &SemanticModel<'db>,
+    name: &str,
+    alias_resolution: ImportAliasResolution,
+) -> Vec<ResolvedDefinition<'db>> {
+    let db = model.db();
+    if !is_setting_name(name) {
+        return Vec::new();
+    }
+    let Some(settings) = db.django_settings_file() else {
+        return Vec::new();
+    };
+    let env = model.program_environment();
+    let module = ProgramFile::new(db, settings, env.program(db));
+    let bound = live_bindings(
+        db,
+        &env,
+        module,
+        name,
+        alias_resolution,
+        &mut FxHashSet::default(),
+    );
+    if !bound.is_empty() {
+        return bound;
+    }
+    // a name the module deletes, or binds only from a function that declares it `global`, may
+    // or may not be bound once the module has run
+    let table = place_table(db, global_scope(db, module));
+    if table.symbol_id(name).is_some() {
+        return Vec::new();
+    }
+    match module_settings(db, settings).read(name) {
+        SettingRead::Unbound => setting_default_definitions(model, name),
+        SettingRead::Bound(_) | SettingRead::Unknown => Vec::new(),
+    }
+}
+
+/// the definitions `django.conf.global_settings` gives the setting `name` its default by, found
+/// for `model`'s file. empty where `name` isn't a setting or django gives it no default
+pub fn setting_default_definitions<'db>(
+    model: &SemanticModel<'db>,
+    name: &str,
+) -> Vec<ResolvedDefinition<'db>> {
+    let db = model.db();
+    if !is_setting_name(name) {
+        return Vec::new();
+    }
+    let Some(defaults) = resolve_real(
+        db,
+        model.program_file().as_importing_file(db),
+        GLOBAL_SETTINGS,
+    ) else {
+        return Vec::new();
+    };
+    let env = model.program_environment();
+    let module = ProgramFile::new(db, defaults, env.program(db));
+    live_bindings(
+        db,
+        &env,
+        module,
+        name,
+        ImportAliasResolution::ResolveAliases,
+        &mut FxHashSet::default(),
+    )
+}
+
+/// the bindings of the global `name` that `module` holds once it has run, a binding by a star
+/// import followed to the bindings the imported module holds
+fn live_bindings<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    module: ProgramFile<'db>,
+    name: &str,
+    alias_resolution: ImportAliasResolution,
+    visited: &mut FxHashSet<ProgramFile<'db>>,
+) -> Vec<ResolvedDefinition<'db>> {
+    if !visited.insert(module) {
+        return Vec::new();
+    }
+    let scope = global_scope(db, module);
+    let Some(symbol) = place_table(db, scope).symbol_id(name) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for binding in use_def_map(db, scope).end_of_scope_symbol_bindings(symbol) {
+        let Some(definition) = binding.binding.definition() else {
+            continue;
+        };
+        let DefinitionKind::StarImport(star_import) = definition.kind(db) else {
+            found.extend(resolve_definition(
+                db,
+                env,
+                definition,
+                Some(name),
+                alias_resolution,
+            ));
+            continue;
+        };
+        let parsed = parsed_module(db, module.python_file(db)).load(db);
+        let imported = resolve_module_for_import_from(
+            db,
+            module.as_importing_file(db),
+            star_import.import(&parsed),
+        )
+        .and_then(|imported| imported.file(db));
+        if let Some(imported) = imported {
+            let imported = ProgramFile::new(db, imported, env.program(db));
+            found.extend(live_bindings(
+                db,
+                env,
+                imported,
+                name,
+                alias_resolution,
+                visited,
+            ));
+        }
+    }
+    found
+}
+
+/// the definitions a read of a setting off `django.conf.settings` takes its value from, see
+/// [`setting_definitions`]. `None` for an expression that isn't such a read, and for one of a
+/// setting whose definitions can't be told
+pub fn setting_read_definitions<'db>(
+    model: &SemanticModel<'db>,
+    expression: ast::ExprRef<'_>,
+    alias_resolution: ImportAliasResolution,
+) -> Option<Vec<ResolvedDefinition<'db>>> {
+    if !expression.is_attribute_expr() {
+        return None;
+    }
+    let name = setting_at(model, expression)?;
+    let definitions = definitions_of_setting(model, &name, alias_resolution);
+    (!definitions.is_empty()).then_some(definitions)
 }
 
 /// the text of the value the one top-level assignment of `name` in `file` gives it

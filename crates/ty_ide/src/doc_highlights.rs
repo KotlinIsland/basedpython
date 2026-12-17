@@ -98,6 +98,37 @@ mod tests {
         ");
     }
 
+    /// the reads of one setting off `django.conf.settings` in a file are highlighted together
+    #[test]
+    fn django_setting_read_highlights() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "DEBUG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\
+                 \n\
+                 def debug():\n\
+                 \x20   if settings.DEB<CURSOR>UG:\n\
+                 \x20       return settings.DEBUG, settings.USE_TZ\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.document_highlights(), @"
+        info[document_highlights]: Highlight 1 (Read)
+         --> src/project/views.py:4:17
+          |
+        4 |     if settings.DEBUG:
+          |                 ^^^^^
+
+        info[document_highlights]: Highlight 2 (Read)
+         --> src/project/views.py:5:25
+          |
+        5 |         return settings.DEBUG, settings.USE_TZ
+          |                         ^^^^^
+        ");
+    }
+
     struct HighlightResult {
         index: usize,
         file_range: FileRange,

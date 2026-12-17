@@ -587,6 +587,43 @@ mod tests {
         CursorTest::builder().source("main.py", source).build()
     }
 
+    /// a django project whose `manage.py` names `project.settings` as its settings module, with
+    /// `sources` written into it, over django's settings object and a `global_settings` that
+    /// gives `DEBUG`, `ALLOWED_HOSTS` and `USE_TZ` defaults
+    pub(super) fn django_settings_test(sources: &[(&str, &str)]) -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .with_django_settings()
+            .site_packages("django/__init__.pyi", "")
+            .site_packages(
+                "django/conf/__init__.pyi",
+                "from typing import Any\n\
+                 \n\
+                 class LazySettings:\n\
+                 \x20   def __getattr__(self, name: str) -> Any: ...\n\
+                 \n\
+                 settings: LazySettings",
+            )
+            .site_packages(
+                "django/conf/global_settings.py",
+                "DEBUG = False\n\
+                 \n\
+                 # hosts/domain names that are valid for this site\n\
+                 ALLOWED_HOSTS = []\n\
+                 \n\
+                 USE_TZ = True\n",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+            )
+            .source("project/__init__.py", "");
+        for (path, source) in sources {
+            builder.source(*path, *source);
+        }
+        builder
+    }
+
     pub(super) struct CursorTest {
         pub(super) db: ty_project::TestDb,
         pub(super) cursor: Cursor,

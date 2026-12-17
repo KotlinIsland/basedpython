@@ -25,7 +25,7 @@ use ty_python_semantic::types::{KnownClass, Type, TypeDefinition};
 use ty_python_semantic::{Db as SemanticDb, ResolvedDefinition};
 use ty_python_semantic::{
     HasDefinition, HasType, ImportAliasResolution, ProgramEnvironment, SemanticModel,
-    TypeQualifiers, definitions_for_imported_symbol, definitions_for_name,
+    TypeQualifiers, definitions_for_imported_symbol, definitions_for_name, django_settings,
     fixture_bindings_for_parameter,
 };
 
@@ -732,8 +732,11 @@ impl GotoTarget<'_> {
         alias_resolution: ImportAliasResolution,
     ) -> Option<Definitions<'db>> {
         let definitions = match self {
+            // basedpython: `settings.DEBUG` reads what the settings module binds, which no member
+            // `LazySettings` declares stands for
             GotoTarget::Expression(expression) => {
-                definitions_for_expression(model, *expression, alias_resolution)
+                django_settings::setting_read_definitions(model, *expression, alias_resolution)
+                    .or_else(|| definitions_for_expression(model, *expression, alias_resolution))
             }
             // For already-defined symbols, they are their own definitions.
             // For property setters/deleters, the getter is a co-definition of

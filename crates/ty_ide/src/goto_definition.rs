@@ -5187,6 +5187,146 @@ def q():
         assert_snapshot!(test.goto_definition(), @"No goto target found");
     }
 
+    /// `settings.DEBUG` goes to where the settings module sets it
+    #[test]
+    fn goto_definition_django_setting_the_settings_module_sets() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "DEBUG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\ndef debug():\n    return settings.DEB<CURSOR>UG\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/views.py:4:21
+          |
+        4 |     return settings.DEBUG
+          |                     ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/settings.py:1:1
+          |
+        1 | DEBUG = True
+          | -----
+        ");
+    }
+
+    /// a setting the settings module leaves alone is read off django's defaults
+    #[test]
+    fn goto_definition_django_setting_left_at_its_default() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "DEBUG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\ndef tz():\n    return settings.USE_<CURSOR>TZ\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/views.py:4:21
+          |
+        4 |     return settings.USE_TZ
+          |                     ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/django/conf/global_settings.py:6:1
+          |
+        6 | USE_TZ = True
+          | ------
+        ");
+    }
+
+    /// a setting the settings module gets by a star import is written where the import reads it
+    #[test]
+    fn goto_definition_django_setting_of_split_settings() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEBUG = False\nMY_SETTING = 1\n"),
+            ("project/settings.py", "from .base import *\n\nDEBUG = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\ndef mine():\n    return settings.MY_<CURSOR>SETTING\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/views.py:4:21
+          |
+        4 |     return settings.MY_SETTING
+          |                     ^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/base.py:2:1
+          |
+        2 | MY_SETTING = 1
+          | ----------
+        ");
+    }
+
+    /// a read takes its value from what the settings module binds once it has run: an
+    /// assignment after a star import hides what the star import gave it
+    #[test]
+    fn goto_definition_django_setting_the_settings_module_rebinds() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/base.py", "DEBUG = False\n"),
+            (
+                "project/settings.py",
+                "from .base import *\n\nDEBUG = True\n",
+            ),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.DEB<CURSOR>UG\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/views.py:3:17
+          |
+        3 | assert settings.DEBUG
+          |                 ^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/settings.py:3:1
+          |
+        3 | DEBUG = True
+          | -----
+        ");
+    }
+
+    /// a setting the settings module deletes is no assignment of it
+    #[test]
+    fn goto_definition_django_setting_the_settings_module_deletes() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "USE_TZ = False\ndel USE_TZ\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\nassert settings.USE<CURSOR>_TZ\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
+    /// a name django doesn't copy off the settings module isn't a setting
+    #[test]
+    fn goto_definition_django_settings_lower_case_name() {
+        let test = crate::tests::django_settings_test(&[
+            ("project/settings.py", "debug = True\n"),
+            (
+                "project/views.py",
+                "from django.conf import settings\n\ndef debug():\n    return settings.deb<CURSOR>ug\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
     /// basedpython: the name of a keyword field of a subscript is the type parameter it gives a
     /// type argument
     #[test]

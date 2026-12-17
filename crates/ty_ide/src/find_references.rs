@@ -393,6 +393,118 @@ def v():
         "#);
     }
 
+    /// the files of a project reading django's `DEBUG` and `USE_TZ`, beside a module that reads
+    /// django's defaults and an object of its own whose `DEBUG` is no setting
+    const DJANGO_SETTING_READS: [(&str, &str); 2] = [
+        (
+            "project/views.py",
+            "from django.conf import global_settings, settings\n\
+             \n\
+             class Local:\n\
+             \x20   DEBUG = False\n\
+             \n\
+             def debug():\n\
+             \x20   return settings.DEBUG, settings.USE_TZ, Local.DEBUG, global_settings.DEBUG\n",
+        ),
+        (
+            "project/checks.py",
+            "from django.conf import settings\n\nassert not settings.DEBUG\n",
+        ),
+    ];
+
+    /// a setting's assignment in the settings module is referenced by every read of the setting
+    /// off `django.conf.settings`
+    #[test]
+    fn references_django_setting_from_the_settings_module() {
+        let test = crate::tests::django_settings_test(&DJANGO_SETTING_READS)
+            .source(
+                "project/settings.py",
+                "DEB<CURSOR>UG = True\n\nif DEBUG:\n    ALLOWED_HOSTS = ['*']\n",
+            )
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 4 references
+         --> src/project/checks.py:3:21
+          |
+        3 | assert not settings.DEBUG
+          |                     -----
+          |
+         ::: src/project/settings.py:1:1
+          |
+        1 | DEBUG = True
+          | -----
+        2 |
+        3 | if DEBUG:
+          |    -----
+          |
+         ::: src/project/views.py:7:21
+          |
+        7 |     return settings.DEBUG, settings.USE_TZ, Local.DEBUG, global_settings.DEBUG
+          |                     -----
+        ");
+    }
+
+    /// a read of a setting is referenced by the other reads, and by the settings module's
+    /// assignment it reads
+    #[test]
+    fn references_django_setting_from_a_read() {
+        let mut builder = crate::tests::django_settings_test(&DJANGO_SETTING_READS[..1]);
+        builder
+            .source("project/settings.py", "DEBUG = True\n")
+            .source(
+                "project/checks.py",
+                "from django.conf import settings\n\nassert not settings.DEB<CURSOR>UG\n",
+            );
+        let test = builder.build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> src/project/checks.py:3:21
+          |
+        3 | assert not settings.DEBUG
+          |                     -----
+          |
+         ::: src/project/settings.py:1:1
+          |
+        1 | DEBUG = True
+          | -----
+          |
+         ::: src/project/views.py:7:21
+          |
+        7 |     return settings.DEBUG, settings.USE_TZ, Local.DEBUG, global_settings.DEBUG
+          |                     -----
+        ");
+    }
+
+    /// a setting the settings module gets by a star import is referenced from the module that
+    /// writes it
+    #[test]
+    fn references_django_setting_of_split_settings() {
+        let test = crate::tests::django_settings_test(&DJANGO_SETTING_READS)
+            .source("project/base.py", "DEB<CURSOR>UG = False\n")
+            .source("project/settings.py", "from .base import *\n")
+            .build();
+
+        assert_snapshot!(test.references(), @"
+        info[references]: Found 3 references
+         --> src/project/base.py:1:1
+          |
+        1 | DEBUG = False
+          | -----
+          |
+         ::: src/project/checks.py:3:21
+          |
+        3 | assert not settings.DEBUG
+          |                     -----
+          |
+         ::: src/project/views.py:7:21
+          |
+        7 |     return settings.DEBUG, settings.USE_TZ, Local.DEBUG, global_settings.DEBUG
+          |                     -----
+        ");
+    }
+
     #[test]
     fn references_do_not_mix_global_and_nonlocal_comprehension_walruses() {
         let test = cursor_test(
