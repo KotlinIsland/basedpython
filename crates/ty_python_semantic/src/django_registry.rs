@@ -922,9 +922,9 @@ pub(crate) fn admin_setup(db: &dyn Db, settings: File) -> AdminSetup {
 /// of the admin class it is given for each model it is given, on whichever site
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct AdminInstances {
-    /// whether every registration that may run is read. one whose admin class can't be told, a
-    /// call that may register with any admin class, or a site whose `register` isn't django's may
-    /// make an instance of any admin class for any model
+    /// whether every registration that may run is read. one whose admin class may be any, a call
+    /// that may register with any admin class, or a site whose `register` isn't django's may make
+    /// an instance of any admin class for any model
     complete: bool,
     /// each admin class a registration names
     admins: Box<[RegisteredAdmin]>,
@@ -1020,7 +1020,20 @@ pub(crate) fn admin_instances(db: &dyn Db, settings: File) -> AdminInstances {
         let admin = match &registration.admin {
             AdminArgument::Default => continue,
             AdminArgument::Class(admin) => admin,
-            AdminArgument::Unreadable => {
+            // the registration makes an instance of one of them, for models it can't be told
+            // which is made for
+            AdminArgument::Unreadable { among: Some(among) } => {
+                for admin in among {
+                    match admins.iter_mut().find(|(known, _)| {
+                        known.file == admin.file && known.name_range == admin.name_range
+                    }) {
+                        Some((_, models)) => *models = None,
+                        None => admins.push((admin.clone(), None)),
+                    }
+                }
+                continue;
+            }
+            AdminArgument::Unreadable { among: None } => {
                 complete = false;
                 continue;
             }

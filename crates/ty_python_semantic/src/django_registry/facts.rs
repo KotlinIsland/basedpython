@@ -20,6 +20,7 @@
 use compact_str::{CompactString, ToCompactString};
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
+use ruff_db::source::source_text;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{self as ast, Expr, Stmt};
@@ -133,8 +134,11 @@ pub enum AdminArgument {
     /// none: django's own `ModelAdmin`
     Default,
     Class(AdminRef),
-    /// one that can't be read
-    Unreadable,
+    /// one that can't be read, with the admin classes it may be where it can only be one of those
+    /// it names
+    Unreadable {
+        among: Option<Box<[AdminRef]>>,
+    },
 }
 
 /// a call registering models with an admin site, or unregistering them
@@ -246,6 +250,42 @@ pub fn function_facts<'db>(db: &'db dyn Db, function: Definition<'db>) -> Facts 
     Facts {
         events: visitor.events.into_boxed_slice(),
     }
+}
+
+/// each name a function or a class of `file` declares `global` or `nonlocal`, which the code
+/// declaring it binds in an enclosing scope whenever it runs, out of the order of that scope's own
+/// statements
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+pub(super) fn declared_outer_names(db: &dyn Db, file: File) -> Box<[Name]> {
+    struct Declared(Vec<Name>);
+    impl<'ast> Visitor<'ast> for Declared {
+        fn visit_stmt(&mut self, statement: &'ast Stmt) {
+            match statement {
+                Stmt::Global(ast::StmtGlobal { names, .. })
+                | Stmt::Nonlocal(ast::StmtNonlocal { names, .. }) => {
+                    self.0.extend(names.iter().map(|name| name.id.clone()));
+                }
+                _ => ruff_python_ast::visitor::walk_stmt(self, statement),
+            }
+        }
+    }
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let mut declared = Declared(Vec::new());
+    declared.visit_body(parsed.suite());
+    declared.0.sort_unstable();
+    declared.0.dedup();
+    declared.0.into_boxed_slice()
+}
+
+/// whether what `definition` binds is what its name holds wherever the binding reaches: no code
+/// declares the name `global` or `nonlocal`, which may bind it again from a function as it runs
+fn binds_alone(db: &dyn Db, definition: Definition<'_>) -> bool {
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let source = source_text(db, definition.file(db));
+    let name = &source[definition.focus_range(db, &parsed).range()];
+    !declared_outer_names(db, definition.file(db))
+        .iter()
+        .any(|declared| declared.as_str() == name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -605,27 +645,6 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
         ModelRef::of(self.db, definition)
     }
 
-    /// the admin class `expr` names
-    fn admin_named(&self, expr: &Expr) -> Option<AdminRef> {
-        let ResolvedDefinition::Definition(definition) = single_definition(self.model, expr)?
-        else {
-            return None;
-        };
-        if !is_class_of(self.db, definition, MODEL_ADMIN) {
-            return None;
-        }
-        let file = definition.file(self.db);
-        let module = parsed_module(self.db, definition.python_file(self.db)).load(self.db);
-        Some(AdminRef {
-            file,
-            name: declaration(self.db, &ResolvedDefinition::Definition(definition))?
-                .name
-                .into(),
-            name_range: definition.focus_range(self.db, &module).range(),
-            full_range: definition.full_range(self.db, &module).range(),
-        })
-    }
-
     fn call(&mut self, call: &ast::ExprCall) {
         let called = called(self.db, self.model, &call.func, 0);
         let site = || {
@@ -690,9 +709,12 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
             .and_then(|models| self.models(std::slice::from_ref(models)));
         let admin = match call.arguments.find_argument_value("admin_class", 1) {
             None | Some(Expr::NoneLiteral(_)) => AdminArgument::Default,
-            Some(admin) => self
-                .admin_named(admin)
-                .map_or(AdminArgument::Unreadable, AdminArgument::Class),
+            Some(admin) => match admin_named(self.db, self.model, admin) {
+                Some(admin) => AdminArgument::Class(admin),
+                None => AdminArgument::Unreadable {
+                    among: admins_among(self.db, self.model, admin, 0).map(Vec::into_boxed_slice),
+                },
+            },
         };
         let has_unpacking = call.arguments.args.iter().any(Expr::is_starred_expr)
             || call
@@ -705,7 +727,7 @@ impl<'a, 'db> FactsVisitor<'a, 'db> {
             site,
             models: if has_unpacking { None } else { models },
             admin: if has_unpacking {
-                AdminArgument::Unreadable
+                AdminArgument::Unreadable { among: None }
             } else {
                 admin
             },
@@ -845,6 +867,214 @@ impl<'ast> Visitor<'ast> for FactsVisitor<'_, '_> {
         }
         walk_expr(self, expr);
     }
+}
+
+/// the admin class `expr` names
+fn admin_named(db: &dyn Db, model: &SemanticModel<'_>, expr: &Expr) -> Option<AdminRef> {
+    let ResolvedDefinition::Definition(definition) = single_definition(model, expr)? else {
+        return None;
+    };
+    if !is_class_of(db, definition, MODEL_ADMIN) || !binds_alone(db, definition) {
+        return None;
+    }
+    let file = definition.file(db);
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    Some(AdminRef {
+        file,
+        name: declaration(db, &ResolvedDefinition::Definition(definition))?
+            .name
+            .into(),
+        name_range: definition.focus_range(db, &module).range(),
+        full_range: definition.full_range(db, &module).range(),
+    })
+}
+
+/// each admin class `expr` may be, where it names none itself: what the value of a walrus or
+/// either arm of a conditional expression may be, `None`, which is django's own, and what a name
+/// may be by the statement binding it, an assignment, a walrus, or a loop over a display
+///
+/// `None` where it may be any admin class. reflection, `getattr(module, name)`, reaches a class
+/// without naming it, and a list or a dict held by a name may have had any class put in it by
+/// the time it is read, which its type doesn't tell: a value of type `Any` can be put in a list
+/// of any type
+fn admins_among(
+    db: &dyn Db,
+    model: &SemanticModel<'_>,
+    expr: &Expr,
+    depth: usize,
+) -> Option<Vec<AdminRef>> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    if let Some(admin) = admin_named(db, model, expr) {
+        return Some(vec![admin]);
+    }
+    match expr {
+        Expr::NoneLiteral(_) => Some(Vec::new()),
+        Expr::Named(named) => admins_among(db, model, &named.value, depth + 1),
+        Expr::If(conditional) => {
+            let mut among = admins_among(db, model, &conditional.body, depth + 1)?;
+            among.extend(admins_among(db, model, &conditional.orelse, depth + 1)?);
+            Some(among)
+        }
+        Expr::Name(_) => {
+            let ResolvedDefinition::Definition(definition) = single_definition(model, expr)? else {
+                return None;
+            };
+            if !binds_alone(db, definition) {
+                return None;
+            }
+            let file = definition.program_file(db);
+            let parsed = parsed_module(db, file.python_file(db)).load(db);
+            let model = SemanticModel::new(db, file);
+            let name = definition.focus_range(db, &parsed).range();
+            match definition.kind(db) {
+                DefinitionKind::NamedExpression(named) => {
+                    admins_among(db, &model, &named.node(&parsed).value, depth + 1)
+                }
+                DefinitionKind::Assignment(assignment)
+                    if matches!(assignment.target(&parsed), Expr::Name(_)) =>
+                {
+                    admins_among(db, &model, assignment.value(&parsed), depth + 1)
+                }
+                DefinitionKind::For(looped) => {
+                    let statement = looped.statement(&parsed);
+                    let path = unpacked_at(&statement.target, name)?;
+                    iterated_admins(db, &model, &statement.iter, &path, depth + 1)
+                }
+                DefinitionKind::Comprehension(looped) => {
+                    let clause = looped.comprehension(&parsed);
+                    let path = unpacked_at(&clause.target, name)?;
+                    iterated_admins(db, &model, &clause.iter, &path, depth + 1)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// where unpacking a value into `target` puts the part the name at `name` is bound to: the index
+/// of each tuple it is in, outermost first, with that tuple's length. `None` where a starred
+/// target makes the index depend on the value's length
+fn unpacked_at(target: &Expr, name: TextRange) -> Option<Vec<(usize, usize)>> {
+    match target {
+        Expr::Name(target) => (target.range() == name).then(Vec::new),
+        Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }) => {
+            if elts.iter().any(Expr::is_starred_expr) {
+                return None;
+            }
+            elts.iter().enumerate().find_map(|(index, element)| {
+                let mut path = unpacked_at(element, name)?;
+                path.insert(0, (index, elts.len()));
+                Some(path)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// each admin class a loop over `iterable` may bind the part at `path` of each item to, where the
+/// items are the elements of a display: a list, tuple or set display, the keys of a dict display
+/// or its `items()`, `keys()` or `values()`, or a tuple display a name is bound to, which nothing
+/// can change
+fn iterated_admins(
+    db: &dyn Db,
+    model: &SemanticModel<'_>,
+    iterable: &Expr,
+    path: &[(usize, usize)],
+    depth: usize,
+) -> Option<Vec<AdminRef>> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let mut among = Vec::new();
+    match iterable {
+        Expr::List(ast::ExprList { elts, .. })
+        | Expr::Tuple(ast::ExprTuple { elts, .. })
+        | Expr::Set(ast::ExprSet { elts, .. }) => {
+            for element in elts {
+                among.extend(admins_at(db, model, element, path, true, depth)?);
+            }
+        }
+        Expr::Dict(dict) => {
+            for item in &dict.items {
+                among.extend(admins_at(db, model, item.key.as_ref()?, path, true, depth)?);
+            }
+        }
+        Expr::Call(call) if call.arguments.is_empty() => {
+            let Expr::Attribute(method) = &*call.func else {
+                return None;
+            };
+            let Expr::Dict(dict) = &*method.value else {
+                return None;
+            };
+            for item in &dict.items {
+                let key = item.key.as_ref()?;
+                let (part, path) = match method.attr.as_str() {
+                    "keys" => (key, path),
+                    "values" => (&item.value, path),
+                    "items" => match path.split_first()? {
+                        ((0, 2), rest) => (key, rest),
+                        ((1, 2), rest) => (&item.value, rest),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                among.extend(admins_at(db, model, part, path, true, depth)?);
+            }
+        }
+        Expr::Name(_) => {
+            let ResolvedDefinition::Definition(definition) = single_definition(model, iterable)?
+            else {
+                return None;
+            };
+            if !binds_alone(db, definition) {
+                return None;
+            }
+            let file = definition.program_file(db);
+            let parsed = parsed_module(db, file.python_file(db)).load(db);
+            let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+                return None;
+            };
+            let (Expr::Name(_), Expr::Tuple(tuple)) =
+                (assignment.target(&parsed), assignment.value(&parsed))
+            else {
+                return None;
+            };
+            let model = SemanticModel::new(db, file);
+            for element in &tuple.elts {
+                among.extend(admins_at(db, &model, element, path, false, depth)?);
+            }
+        }
+        _ => return None,
+    }
+    Some(among)
+}
+
+/// each admin class the part at `path` of `element` may be, as unpacking takes it apart. `fresh`
+/// is whether the displays `element` is in are made where the loop reads them, which nothing else
+/// holds: a list held elsewhere may have changed
+fn admins_at(
+    db: &dyn Db,
+    model: &SemanticModel<'_>,
+    element: &Expr,
+    path: &[(usize, usize)],
+    fresh: bool,
+    depth: usize,
+) -> Option<Vec<AdminRef>> {
+    let Some(((index, length), rest)) = path.split_first() else {
+        return admins_among(db, model, element, depth + 1);
+    };
+    let elts = match element {
+        Expr::Tuple(tuple) => &tuple.elts,
+        Expr::List(list) if fresh => &list.elts,
+        _ => return None,
+    };
+    if elts.len() != *length || elts.iter().any(Expr::is_starred_expr) {
+        return None;
+    }
+    admins_at(db, model, &elts[*index], rest, fresh, depth)
 }
 
 /// the admin site `expr` is, following the names and assignments that make it

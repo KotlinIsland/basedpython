@@ -1535,6 +1535,269 @@ TagAdmin.list_display
 class TagChildAdmin(TagAdmin): ...
 ```
 
+## A model admin registered through a name bound to one of several
+
+a registration whose admin class is a name bound to one of several, by a loop over a display of
+them, a walrus or a conditional expression, registers one of those for a model it can't be told, so
+each of them stays as it is written. an admin class it can't be stays read at the models it is
+registered for:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+
+class Pot(models.Model):
+    size = models.IntegerField()
+
+class Jar(models.Model):
+    size = models.IntegerField()
+
+class Bin(models.Model):
+    size = models.IntegerField()
+
+class Lid(models.Model):
+    size = models.IntegerField()
+```
+
+`main/admin.py`:
+
+```py
+from django.contrib import admin
+from django.http import HttpRequest
+
+from main import chosen, keyed, paired, walrus
+from main.models import Cup
+
+class CupAdmin(admin.ModelAdmin):
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        reveal_type(self.model)  # revealed: type[Cup]
+        return True
+
+admin.site.register(Cup, CupAdmin)
+```
+
+a loop over a list display binds each of its elements, and over a tuple display a name is bound to
+each of that tuple's, which nothing can change:
+
+`main/paired.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Mug, Pot
+
+class MugAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+class PotAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+for model, admin_class in [(Mug, MugAdmin)]:
+    admin.site.register(model, admin_class)
+
+PAIRS = ((Pot, PotAdmin),)
+
+for pot, pot_admin in PAIRS:
+    admin.site.register(pot, pot_admin)
+```
+
+so does one over the items of a dict display:
+
+`main/keyed.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Jar
+
+class JarAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+for model, admin_class in {Jar: JarAdmin}.items():
+    admin.site.register(model, admin_class)
+```
+
+`main/walrus.py`:
+
+```py
+from django.contrib import admin
+
+from main.models import Bin
+
+class BinAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin.site.register(Bin, chosen_admin := BinAdmin)
+```
+
+`main/chosen.py`:
+
+```py
+import os
+
+from django.contrib import admin
+
+from main.models import Lid
+
+class LidAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+admin.site.register(Lid, LidAdmin if os.environ.get("LID") is not None else None)
+```
+
+## A model admin of a project registering an admin class taken from a list
+
+a list a name is bound to may have had any admin class added to it by the time a loop reads it, so a
+registration of what the loop binds may register any admin class for its model, and every admin
+class stays as it is written, one registered by its name too:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+```
+
+`main/admin.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+
+from main.models import Cup, Mug
+
+class CupAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+class MugAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+def found() -> Any: ...
+
+admin.site.register(Cup, CupAdmin)
+
+PAIRS = [(Mug, MugAdmin)]
+PAIRS.append(found())
+
+for model, admin_class in PAIRS:
+    admin.site.register(model, admin_class)
+```
+
+## A model admin of a project registering a name a function declares `global`
+
+a function that declares a name `global` binds it again whenever it is called, so a registration of
+the name may register any admin class, even where the name is the one of an admin class:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = [
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "main",
+]
+```
+
+`main/__init__.py`:
+
+```py
+```
+
+`main/models.py`:
+
+```py
+from django.db import models
+
+class Cup(models.Model):
+    size = models.IntegerField()
+
+class Mug(models.Model):
+    size = models.IntegerField()
+```
+
+`main/admin.py`:
+
+```py
+from typing import Any
+
+from django.contrib import admin
+
+from main.models import Cup, Mug
+
+class CupAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+class MugAdmin(admin.ModelAdmin): ...  # error: [missing-type-argument]
+
+def found() -> Any: ...
+def swap() -> None:
+    global MugAdmin
+    MugAdmin = found()
+
+admin.site.register(Cup, CupAdmin)
+swap()
+admin.site.register(Mug, MugAdmin)
+```
+
 ## A model admin whose base is handed each class made from it
 
 python hands a class it makes to its metaclass and to the `__init_subclass__` of the classes it

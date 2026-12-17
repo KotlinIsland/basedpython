@@ -729,12 +729,12 @@ impl<'db> Structure<'_, 'db> {
                         Registered::Not => match &registration.admin {
                             AdminArgument::Default => Registered::By(None),
                             AdminArgument::Class(admin) => Registered::By(Some(admin.clone())),
-                            AdminArgument::Unreadable => Registered::ByUnknown,
+                            AdminArgument::Unreadable { .. } => Registered::ByUnknown,
                         },
                     },
                 };
             }
-            if registration.admin == AdminArgument::Unreadable {
+            if matches!(registration.admin, AdminArgument::Unreadable { .. }) {
                 // which admin class registers the models can't be told, so whether another is
                 // registered can't either
                 registry.complete = false;

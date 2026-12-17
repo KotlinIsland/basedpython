@@ -1407,6 +1407,11 @@ impl<'db> ComprehensionDefinitionKind<'db> {
         &self.node.node(module).iter
     }
 
+    /// the `for` clause whose target binds the definition
+    pub fn comprehension<'ast>(&self, module: &'ast ParsedModuleRef) -> &'ast ast::Comprehension {
+        self.node.node(module)
+    }
+
     pub fn target_kind(&self) -> TargetKind<'db> {
         TargetKind::from_unpack(self.unpack, self.unpack_position)
     }
@@ -1790,6 +1795,11 @@ pub struct ForStmtDefinitionKind<'db> {
 impl<'db> ForStmtDefinitionKind<'db> {
     pub fn iterable<'ast>(&self, module: &'ast ParsedModuleRef) -> &'ast ast::Expr {
         &self.node.node(module).iter
+    }
+
+    /// the `for` statement whose target binds the definition
+    pub fn statement<'ast>(&self, module: &'ast ParsedModuleRef) -> &'ast ast::StmtFor {
+        self.node.node(module)
     }
 
     pub fn target_kind(&self) -> TargetKind<'db> {
