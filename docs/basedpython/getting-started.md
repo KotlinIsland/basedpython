@@ -5,23 +5,53 @@ minutes
 
 ## installation
 
-basedpython ships as the `basedpython` package, which installs two executables:
-`by`, the type checker and transpiler, and `buff`, the linter and formatter
+basedpython ships two executables: `by`, the type checker and transpiler, and `buff`, the linter
+and formatter
+
+!!! warning "pypi is behind"
+
+    new releases are not reaching pypi for now, so the `basedpython` package there is older than
+    the latest release. install from github to get it
+
+### from github
+
+each [github release](https://github.com/KotlinIsland/basedpython/releases) has an installer that
+puts `by` and `buff` in `~/.local/bin`
+
+on macos and linux:
+
+```sh
+curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.sh | sh
+```
+
+on windows:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
+```
+
+verify it works:
+
+```sh
+by --help
+```
+
+### from pypi
+
+the `basedpython` package installs the same two executables into a project's environment:
 
 ```sh
 uv add --dev basedpython
 ```
 
-a directory that has no `pyproject.toml` yet needs `uv init --bare` first
+a directory that has no `pyproject.toml` yet needs `uv init --bare` first. the executables are in
+the project's environment, so run them through `uv run`, or activate the environment
 
-verify it works:
+the package also carries what python itself imports: the [build backend](packaging.md) and
+[`basedpython.markers`](features/unused-return-value.md). a project that uses either takes them
+from pypi, at the version pypi has
 
-```sh
-uv run by --help
-```
-
-the executables are in the project's environment, so run them through `uv run`, or activate the
-environment. the rest of these docs write `by` on its own
+the rest of these docs write `by` on its own
 
 ## your first file
 

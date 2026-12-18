@@ -40,11 +40,24 @@ def main():
 
 ## installation
 
+new releases are not reaching pypi for now, so install the latest release from github:
+
 ```sh
-uv add --dev basedpython
-echo 'print("hello")' > main.by
-uv run by run main
+# macos and linux
+curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.sh | sh
 ```
+
+```powershell
+# windows
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
+```
+
+```sh
+echo 'print("hello")' > main.by
+by run main
+```
+
+the older release on pypi installs with `uv add --dev basedpython`
 
 ## documentation
 
