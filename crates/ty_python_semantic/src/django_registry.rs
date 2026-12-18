@@ -123,7 +123,7 @@ impl<'a, 'db: 'a> Settings<'a, 'db> {
     /// the string the setting `name` holds
     pub fn string(&self, name: &str) -> Option<String> {
         match self.value(name)? {
-            Value::Str(text) => Some(text.to_string()),
+            Value::Str(text, _) => Some(text.to_string()),
             _ => {
                 self.undecided(name);
                 None
@@ -151,7 +151,7 @@ impl<'a, 'db: 'a> Settings<'a, 'db> {
         let mut apps = Vec::new();
         for entry in entries {
             let app = match entry {
-                Value::Str(entry) => App::resolve(self.db, self.importing, entry),
+                Value::Str(entry, _) => App::resolve(self.db, self.importing, entry),
                 _ => None,
             };
             match app {

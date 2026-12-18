@@ -82,7 +82,7 @@ impl Kind {
     /// the kind of `value`, `None` for a list or a tuple and for a value whose kind can't be told
     fn of(value: &Value) -> Option<Self> {
         match value {
-            Value::Str(_) => Some(Self::Str),
+            Value::Str(..) => Some(Self::Str),
             Value::Path(_) => Some(Self::Path),
             Value::Int(_) => Some(Self::Int),
             Value::None => Some(Self::None),
@@ -120,7 +120,7 @@ fn refused_settings(db: &dyn Db, settings: File) -> Box<[RefusedSetting]> {
                 && urls.names.iter().any(|setting| setting == name)
             {
                 // django's check reads `value and not value.endswith("/")`
-                let Value::Str(url) = value else {
+                let Value::Str(url, _) = value else {
                     return None;
                 };
                 if url.is_empty()
@@ -132,7 +132,7 @@ fn refused_settings(db: &dyn Db, settings: File) -> Box<[RefusedSetting]> {
                 Refusal::NoTrailingSlash(urls.id.clone())
             } else if name == AUTH_USER_MODEL {
                 // `apps.get_model` reads `app_label, model_name = app_label.split(".")`
-                let Value::Str(label) = value else {
+                let Value::Str(label, _) = value else {
                     return None;
                 };
                 if label.split('.').count() == 2
@@ -180,7 +180,7 @@ fn silenced(own: &ModuleSettings, defaults: Option<&ModuleSettings>, id: &str) -
             let mut named = false;
             for item in items {
                 match item {
-                    Value::Str(text) => named |= text == id,
+                    Value::Str(text, _) => named |= text == id,
                     Value::Int(_) | Value::None => {}
                     _ => return None,
                 }
@@ -188,7 +188,7 @@ fn silenced(own: &ModuleSettings, defaults: Option<&ModuleSettings>, id: &str) -
             Some(named)
         }
         // `in` of a string is a substring test
-        SettingRead::Bound(Value::Str(text)) => Some(text.contains(id)),
+        SettingRead::Bound(Value::Str(text, _)) => Some(text.contains(id)),
         _ => None,
     }
 }

@@ -7875,8 +7875,8 @@ fn is_registered_as<'db>(
             }
             match swapped_for {
                 None | Some(SettingValue::None) => true,
-                Some(SettingValue::Str(swapped_for)) if swapped_for.is_empty() => true,
-                Some(SettingValue::Str(swapped_for)) => {
+                Some(SettingValue::Str(swapped_for, _)) if swapped_for.is_empty() => true,
+                Some(SettingValue::Str(swapped_for, _)) => {
                     swapped_for.split_once('.').is_some_and(|(own, object)| {
                         own == label && object.to_lowercase() == model.name(db).to_lowercase()
                     })

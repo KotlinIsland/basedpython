@@ -100,7 +100,8 @@ const MAX_DEPTH: usize = 64;
 /// a value a module's code makes, as far as it can be told
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub enum Value {
-    Str(CompactString),
+    /// a string, with the expression of the module's code that makes it, where one does
+    Str(CompactString, Option<Origin>),
     /// a filesystem path, as `pathlib` and `os.path` build one
     Path(CompactString),
     Int(i64),
@@ -122,6 +123,13 @@ pub struct Entry {
     pub key: CompactString,
     pub value: Value,
     pub written: Option<Written>,
+}
+
+/// the expression a string is the value of: a literal, or an operation on strings
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize)]
+pub struct Origin {
+    pub(crate) file: File,
+    pub(crate) range: TextRange,
 }
 
 /// where a dict's item is written: its key, and the key with its value
@@ -235,7 +243,7 @@ fn is_setting_name(name: &str) -> bool {
 /// name bound to it shares, so that a change through one is seen through all
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Slot {
-    Str(CompactString),
+    Str(CompactString, Option<Origin>),
     Path(SystemPathBuf),
     Int(i64),
     None,
@@ -256,13 +264,72 @@ enum Slot {
     Unknown,
 }
 
+impl Slot {
+    /// whether `self` and `other` are the same value to python, wherever each is written
+    fn same_value(&self, other: &Slot) -> bool {
+        self.agree(other).is_some()
+    }
+
+    /// the value `self` and `other` both are, where they are the same one: a string written in two
+    /// places is that string, written in neither
+    fn agree(&self, other: &Slot) -> Option<Slot> {
+        match (self, other) {
+            (Slot::Str(left, left_origin), Slot::Str(right, right_origin)) if left == right => {
+                let origin = if left_origin == right_origin {
+                    *left_origin
+                } else {
+                    None
+                };
+                Some(Slot::Str(left.clone(), origin))
+            }
+            (Slot::Tuple(left), Slot::Tuple(right)) if left.len() == right.len() => left
+                .iter()
+                .zip(right)
+                .map(|(left, right)| left.agree(right))
+                .collect::<Option<Vec<Slot>>>()
+                .map(Slot::Tuple),
+            (left, right) if left == right => Some(left.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// the items `left` and `right` both hold, in the same places, up to the first they differ on
+fn agreeing_prefix(left: &[Slot], right: &[Slot]) -> Vec<Slot> {
+    left.iter()
+        .zip(right)
+        .map_while(|(left, right)| left.agree(right))
+        .collect()
+}
+
+/// the items of two dicts, where both hold the same items written in the same places
+fn agreeing_entries(left: &[DictItem], right: &[DictItem]) -> Option<Vec<DictItem>> {
+    if left.len() != right.len() {
+        return None;
+    }
+    left.iter()
+        .zip(right)
+        .map(
+            |((key, left, written), (other_key, right, other_written))| {
+                if key != other_key || written != other_written {
+                    return None;
+                }
+                Some((key.clone(), left.agree(right)?, *written))
+            },
+        )
+        .collect()
+}
+
+/// an item of a dict: its key, its value, and where it is written
+type DictItem = (CompactString, Slot, Option<Written>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Object {
     List(Vec<Slot>),
     /// a list that starts with these items, and whose items after them can't be told: one that
     /// a branch whose test can't be told may have added to
     Prefix(Vec<Slot>),
-    Dict(Vec<(CompactString, Slot, Option<Written>)>),
+    Dict(Vec<DictItem>),
     /// a container whose items can't be told
     Unknown,
 }
@@ -356,7 +423,7 @@ impl State {
             return Value::Unknown;
         }
         match slot {
-            Slot::Str(text) => Value::Str(text.clone()),
+            Slot::Str(text, origin) => Value::Str(text.clone(), *origin),
             Slot::Path(path) => Value::Path(path.as_str().to_compact_string()),
             Slot::Int(value) => Value::Int(*value),
             Slot::None => Value::None,
@@ -422,7 +489,7 @@ impl State {
 
     fn set_item(&mut self, container: &Slot, key: &Slot, value: Slot, written: Option<Written>) {
         match (container, key) {
-            (Slot::Dict(id), Slot::Str(key)) => {
+            (Slot::Dict(id), Slot::Str(key, _)) => {
                 if let Object::Dict(entries) = &mut self.heap[*id] {
                     match entries.iter_mut().find(|(existing, _, _)| existing == key) {
                         // an item already in the dict keeps its place, and where its key is
@@ -454,7 +521,7 @@ impl State {
 
     fn remove_item(&mut self, container: &Slot, key: &Slot) {
         match (container, key) {
-            (Slot::Dict(id), Slot::Str(key)) => {
+            (Slot::Dict(id), Slot::Str(key, _)) => {
                 if let Object::Dict(entries) = &mut self.heap[*id] {
                     entries.retain(|(existing, _, _)| existing != key);
                 }
@@ -488,7 +555,7 @@ impl State {
         match entries {
             Some(entries) => {
                 for (key, value, written) in entries {
-                    self.set_item(&Slot::Dict(id), &Slot::Str(key), value, written);
+                    self.set_item(&Slot::Dict(id), &Slot::Str(key, None), value, written);
                 }
             }
             None => {
@@ -500,7 +567,7 @@ impl State {
 
     fn item(&self, container: &Slot, key: &Slot) -> Slot {
         match (container, key) {
-            (Slot::Dict(id), Slot::Str(key)) => match &self.heap[*id] {
+            (Slot::Dict(id), Slot::Str(key, _)) => match &self.heap[*id] {
                 Object::Dict(entries) => entries
                     .iter()
                     .find(|(existing, _, _)| existing == key)
@@ -542,7 +609,9 @@ impl State {
         for name in names {
             let merged = match (self.globals.get(&name), other.globals.get(&name)) {
                 (Some(left), Some(right)) if left == right => continue,
-                (Some(Binding::Bound(_)), Some(Binding::Bound(_))) => Binding::Bound(Slot::Unknown),
+                (Some(Binding::Bound(left)), Some(Binding::Bound(right))) => {
+                    Binding::Bound(left.agree(right).unwrap_or(Slot::Unknown))
+                }
                 _ => Binding::MaybeUnbound,
             };
             self.globals.insert(name, merged);
@@ -557,17 +626,22 @@ impl State {
             };
             if theirs != object {
                 *object = match (&*object, theirs) {
+                    (Object::List(ours), Object::List(theirs)) if ours.len() == theirs.len() => {
+                        let agreed = agreeing_prefix(ours, theirs);
+                        if agreed.len() == ours.len() {
+                            Object::List(agreed)
+                        } else {
+                            Object::Prefix(agreed)
+                        }
+                    }
                     // the items both start with stand, whatever may follow them
                     (
                         Object::List(ours) | Object::Prefix(ours),
                         Object::List(theirs) | Object::Prefix(theirs),
-                    ) => Object::Prefix(
-                        ours.iter()
-                            .zip(theirs)
-                            .take_while(|(ours, theirs)| ours == theirs)
-                            .map(|(item, _)| item.clone())
-                            .collect(),
-                    ),
+                    ) => Object::Prefix(agreeing_prefix(ours, theirs)),
+                    (Object::Dict(ours), Object::Dict(theirs)) => {
+                        agreeing_entries(ours, theirs).map_or(Object::Unknown, Object::Dict)
+                    }
                     _ => Object::Unknown,
                 };
             }
@@ -717,6 +791,14 @@ struct Runner<'a, 'db> {
 impl<'db> Runner<'_, 'db> {
     fn db(&self) -> &'db dyn Db {
         self.interpreter.db
+    }
+
+    /// the expression at `range` of the module, as what makes a string
+    fn origin(&self, range: TextRange) -> Origin {
+        Origin {
+            file: self.file,
+            range,
+        }
     }
 
     fn body(&mut self, state: &mut State, body: &[Stmt]) -> Ended {
@@ -1086,7 +1168,7 @@ impl<'db> Runner<'_, 'db> {
                             items
                                 .into_iter()
                                 .map(|item| match item {
-                                    Slot::Str(name) => Some(Name::new(name.as_str())),
+                                    Slot::Str(name, _) => Some(Name::new(name.as_str())),
                                     _ => None,
                                 })
                                 .collect::<Option<Vec<Name>>>()
@@ -1318,9 +1400,10 @@ impl<'db> Runner<'_, 'db> {
         expr: Option<&ast::ExprBinOp>,
     ) -> Slot {
         match (operator, left, right) {
-            (ast::Operator::Add, Slot::Str(left), Slot::Str(right)) => {
-                Slot::Str(format!("{left}{right}").into())
-            }
+            (ast::Operator::Add, Slot::Str(left, _), Slot::Str(right, _)) => Slot::Str(
+                format!("{left}{right}").into(),
+                expr.map(|expr| self.origin(expr.range())),
+            ),
             (ast::Operator::Add, Slot::Tuple(left), Slot::Tuple(right)) => {
                 Slot::Tuple(left.iter().chain(right).cloned().collect())
             }
@@ -1333,7 +1416,7 @@ impl<'db> Runner<'_, 'db> {
                     _ => Slot::Unknown,
                 }
             }
-            (ast::Operator::Div, Slot::Path(path), Slot::Str(part)) => {
+            (ast::Operator::Div, Slot::Path(path), Slot::Str(part, _)) => {
                 // `/` is `PurePath.__truediv__` only where the checker says it is
                 let divides = expr.is_some_and(|expr| {
                     definitions_for_bin_op(self.model, expr).is_some_and(|(definitions, _)| {
@@ -1406,9 +1489,9 @@ impl<'db> Runner<'_, 'db> {
                         let mut otherwise = state.clone();
                         let body = self.expr(state, &choice.body, depth);
                         let orelse = self.expr(&mut otherwise, &choice.orelse, depth);
-                        if body == orelse {
+                        if let Some(agreed) = body.agree(&orelse) {
                             *state = std::mem::take(state).merge(&otherwise);
-                            return body;
+                            return agreed;
                         }
                         // what the value can't be told of may be either, and be changed through
                         // whatever is bound to it
@@ -1483,7 +1566,7 @@ impl<'db> Runner<'_, 'db> {
         }
         // what the checker knows the expression to be, where it is a string
         match string_literal_value(self.model, expr) {
-            Some(text) => Slot::Str(text.into()),
+            Some(text) => Slot::Str(text.into(), Some(self.origin(expr.range()))),
             None => Slot::Unknown,
         }
     }
@@ -1525,9 +1608,9 @@ impl<'db> Runner<'_, 'db> {
             let value = self.expr(state, &item.value, depth);
             match key_slot {
                 // a key written twice keeps its first place, with its last value
-                Slot::Str(text) => state.set_item(
+                Slot::Str(text, _) => state.set_item(
                     &Slot::Dict(id),
-                    &Slot::Str(text),
+                    &Slot::Str(text, None),
                     value,
                     Some(Written {
                         file: self.file,
@@ -1613,9 +1696,9 @@ impl<'db> Runner<'_, 'db> {
                     return Slot::None;
                 }
                 (LIST_REMOVE, Some(Slot::List(id)), [item]) if plain => {
-                    let known = matches!(item, Slot::Str(_) | Slot::Int(_) | Slot::None);
+                    let known = matches!(item, Slot::Str(..) | Slot::Int(_) | Slot::None);
                     if let Object::List(items) | Object::Prefix(items) = &mut state.heap[*id] {
-                        match items.iter().position(|existing| existing == item) {
+                        match items.iter().position(|existing| existing.same_value(item)) {
                             Some(position) if known => {
                                 items.remove(position);
                             }
@@ -1632,7 +1715,7 @@ impl<'db> Runner<'_, 'db> {
                         match key {
                             Some(key) => state.set_item(
                                 &Slot::Dict(*id),
-                                &Slot::Str(key.as_str().into()),
+                                &Slot::Str(key.as_str().into(), None),
                                 value,
                                 None,
                             ),
@@ -1641,17 +1724,17 @@ impl<'db> Runner<'_, 'db> {
                     }
                     return Slot::None;
                 }
-                (setdefault, Some(Slot::Dict(id)), [Slot::Str(key), default])
+                (setdefault, Some(Slot::Dict(id)), [Slot::Str(key, _), default])
                     if plain && DICT_SETDEFAULT.contains(&setdefault) =>
                 {
-                    let existing = state.item(&Slot::Dict(*id), &Slot::Str(key.clone()));
+                    let existing = state.item(&Slot::Dict(*id), &Slot::Str(key.clone(), None));
                     if existing == Slot::Unknown {
                         if let Object::Dict(entries) = &state.heap[*id]
                             && !entries.iter().any(|(existing, _, _)| existing == key)
                         {
                             state.set_item(
                                 &Slot::Dict(*id),
-                                &Slot::Str(key.clone()),
+                                &Slot::Str(key.clone(), None),
                                 default.clone(),
                                 None,
                             );
@@ -1686,7 +1769,7 @@ impl<'db> Runner<'_, 'db> {
                         match key {
                             Some(key) => state.set_item(
                                 &Slot::Dict(id),
-                                &Slot::Str(key.as_str().into()),
+                                &Slot::Str(key.as_str().into(), None),
                                 value,
                                 None,
                             ),
@@ -1695,12 +1778,12 @@ impl<'db> Runner<'_, 'db> {
                     }
                     return Slot::Dict(id);
                 }
-                (STR, None, [value @ (Slot::Str(_) | Slot::Path(_))]) if plain => {
+                (STR, None, [value @ (Slot::Str(..) | Slot::Path(_))]) if plain => {
                     return value.clone();
                 }
-                (PATH_CLASS, None, [value @ (Slot::Str(_) | Slot::Path(_))]) if plain => {
+                (PATH_CLASS, None, [value @ (Slot::Str(..) | Slot::Path(_))]) if plain => {
                     return match value {
-                        Slot::Str(text) => Slot::Path(SystemPathBuf::from(text.as_str())),
+                        Slot::Str(text, _) => Slot::Path(SystemPathBuf::from(text.as_str())),
                         other => other.clone(),
                     };
                 }
@@ -1956,14 +2039,14 @@ fn os_path(db: &dyn Db, callee: &str, arguments: &[Slot]) -> Option<Slot> {
     }
     let path = |slot: &Slot| match slot {
         Slot::Path(path) => Some(path.clone()),
-        Slot::Str(text) => Some(SystemPathBuf::from(text.as_str())),
+        Slot::Str(text, _) => Some(SystemPathBuf::from(text.as_str())),
         _ => None,
     };
     let result = match (function, arguments) {
         ("join", [first, rest @ ..]) => {
             let mut joined = path(first)?;
             for part in rest {
-                let Slot::Str(part) = part else {
+                let Slot::Str(part, _) = part else {
                     return Some(Slot::Unknown);
                 };
                 joined.push(part.as_str());

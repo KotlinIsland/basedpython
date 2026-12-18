@@ -415,7 +415,7 @@ fn database(values: &Settings<'_, '_>, entry: &settings::Entry) -> Option<Django
     };
     // django takes an empty string for a setting left at its default
     let text = |name: &str| match setting(name) {
-        Some(Value::Str(text)) if !text.is_empty() => Some(text.to_string()),
+        Some(Value::Str(text, _)) if !text.is_empty() => Some(text.to_string()),
         _ => None,
     };
     let engine = text("ENGINE")?;
@@ -423,14 +423,14 @@ fn database(values: &Settings<'_, '_>, entry: &settings::Entry) -> Option<Django
         // a file, given where django finds it, or a database django's sqlite backend keeps
         // in memory, which `is_in_memory_db` tells by its name
         match setting("NAME") {
-            Some(Value::Str(name))
+            Some(Value::Str(name, _))
                 if name == SQLITE_IN_MEMORY || name.contains(SQLITE_MEMORY_MODE) =>
             {
                 Some(name.to_string())
             }
             // rooted, as a path of the system needs no working directory to be found: a test
             // system's `/src/db.sqlite3` is no absolute path on windows
-            Some(Value::Path(path) | Value::Str(path))
+            Some(Value::Path(path) | Value::Str(path, _))
                 if SystemPath::new(path.as_str()).as_std_path().has_root() =>
             {
                 Some(path.to_string())
