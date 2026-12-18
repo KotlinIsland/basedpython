@@ -1,0 +1,93 @@
+# build the `basedpython-extensions` distribution and publish it to pypi
+#
+# its version moves on its own, apart from basedpython's, so it is published by dispatching
+# this workflow on `main` rather than as part of `release.yml`. pypi trusts this workflow,
+# run in the `pypi` environment, as a publisher of the project
+name: "[basedpython] Publish basedpython-extensions"
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build the distribution without publishing it
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  UV_LOCKED: 1
+  ACTIONS_CACHE_MODE: none
+  # the released basedpython that transpiles the distribution's `.by` source: the build backend
+  # each wheel is built with is held to it. it is one `build-system.requires` allows
+  BASEDPYTHON_VERSION: "0.0.10b2"
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-ruff-workspace
+      - name: Refuse a version pypi already has
+        run: |
+          version="$(uv run --no-project --python 3.13 python -I -c 'import tomllib; print(tomllib.load(open("python/basedpython-extensions/pyproject.toml", "rb"))["project"]["version"])')"
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' "https://pypi.org/pypi/basedpython-extensions/${version}/json")"
+          if [ "$status" = 200 ]; then
+            echo "::error::basedpython-extensions ${version} is already on pypi: bump the version in python/basedpython-extensions/pyproject.toml" >&2
+            exit 1
+          fi
+          echo "publishing basedpython-extensions ${version}"
+      # a wheel for each python, lowered to it, so only the ones that need `typing_extensions`
+      # depend on it
+      - name: Build the wheels and sdist
+        working-directory: python/basedpython-extensions
+        env:
+          # basedpython's own index, which has the betas that aren't on pypi
+          UV_INDEX: "https://kotlinisland.github.io/basedpython/simple/"
+        run: |
+          echo "basedpython==${BASEDPYTHON_VERSION}" > "$RUNNER_TEMP/build-constraints.txt"
+          UV_BUILD_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt" \
+            uvx --from "basedpython==${BASEDPYTHON_VERSION}" by build --wheels
+      - name: Run the oldest and newest wheels
+        working-directory: python/basedpython-extensions
+        run: |
+          for python in 3.9 3.13; do
+            wheel="$(ls dist/*-py${python/./}-none-any.whl)"
+            uv run --no-project --isolated --python "$python" --with "$wheel" python -I -c '
+          import pickle
+          from basedpython_extensions import CallSite, Character, LiteralRange
+          assert isinstance(3, LiteralRange[0, 10]) and not isinstance(True, LiteralRange[0, 10])
+          c = Character("a")
+          assert c.character_count == 1 and type(pickle.loads(pickle.dumps(c))) is Character
+          assert CallSite.here().location.name is None
+          '
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: basedpython-extensions-dist
+          compression-level: 0
+          path: python/basedpython-extensions/dist
+
+  publish:
+    name: Upload to PyPI
+    needs: build
+    if: ${{ !inputs.dry-run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+    permissions:
+      # for pypi's trusted publishing
+      id-token: write
+    steps:
+      - uses: $/.github/actions/setup-ruff-workspace
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: basedpython-extensions-dist
+          path: dist
+      - name: Publish to PyPI
+        run: uv publish -v dist/*
