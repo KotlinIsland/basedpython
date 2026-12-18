@@ -4,6 +4,7 @@ use crate::lint::{LintRegistry, RuleSelection};
 use crate::{AnalysisSettings, ExperimentalSettings, PythonVersionWithSource};
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::File;
+use ruff_db::system::SystemPath;
 use ty_python_core::{Db as PythonCoreDb, ProgramFile};
 
 /// Database giving access to semantic information about a Python program.
@@ -83,6 +84,19 @@ pub trait Db: PythonCoreDb {
     /// everything that read this.
     fn project_files(&self) -> Option<&[File]> {
         None
+    }
+
+    /// basedpython: whether the project excludes the directory at `path`, or one of its
+    /// ancestors, from its source, by its `src.exclude` and the excludes it has by default. the
+    /// walk of the project for what the hooks of pytest's sessions add to the options pytest
+    /// collects tests by, which every module is checked against, does not descend into such a
+    /// directory.
+    ///
+    /// The implementation is expected to read the project's settings through Salsa, so that a
+    /// change to them is seen by everything that read this.
+    fn is_excluded_directory(&self, path: &SystemPath) -> bool {
+        let _ = path;
+        false
     }
 
     /// What the project `file` belongs to declares it depends on.

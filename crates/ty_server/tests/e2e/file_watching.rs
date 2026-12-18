@@ -279,6 +279,74 @@ fn writes_the_project_does_not_read_are_not_a_refresh() -> Result<()> {
     Ok(())
 }
 
+/// where pytest is installed, every module is checked against the patterns the hooks of the
+/// project's `conftest.py` files add to the options pytest collects tests by, which are read from
+/// the directories the project does not exclude, so a write into one it does exclude is still not
+/// a refresh
+#[cfg(unix)]
+#[test]
+fn writes_to_an_excluded_directory_are_not_a_refresh_where_pytest_is_installed() -> Result<()> {
+    let lib = SystemPath::new("project/src/lib.py");
+    let user = SystemPath::new("project/src/user.py");
+    let site_packages = "venv/lib/python3.14/site-packages";
+
+    let builder = TestServerBuilder::new()?;
+    let home = builder.file_path("base/bin");
+    let mut server = builder
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            "project/basedpython.toml",
+            "[src]\nexclude = [\"runs\"]\n\n[environment]\npython = \"../venv\"\n",
+        )?
+        .with_file(lib, LIB_INT)?
+        .with_file(user, USER)?
+        .with_file(
+            "project/src/conftest.py",
+            "def pytest_configure(config):\n    config.addinivalue_line(\"python_files\", \"check_*.py\")\n",
+        )?
+        .with_file("project/src/test_lib.py", "def test_lib() -> None: ...\n")?
+        .with_file("project/runs/0.trace", "")?
+        .with_file("base/bin/python", "")?
+        .with_file("venv/bin/python", "")?
+        .with_file(
+            "venv/pyvenv.cfg",
+            format!("home = {home}\nversion_info = 3.14.0\n"),
+        )?
+        .with_file(format!("{site_packages}/_pytest/__init__.py"), "")?
+        .with_file(
+            format!("{site_packages}/_pytest/config/__init__.py"),
+            "class Config:\n    def addinivalue_line(self, name: str, line: str) -> None: ...\n",
+        )?
+        .with_file(format!("{site_packages}/pytest/__init__.py"), "")?
+        .enable_pull_diagnostics(true)
+        .enable_workspace_diagnostic_refresh(true)
+        .watch_file_system()
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(user, USER, 1);
+    let before = diagnostic_messages(&mut server, user);
+    assert!(
+        before.iter().any(|message| message.contains("`int`")),
+        "{before:#?}"
+    );
+    assert_no_refresh(&mut server, "starting");
+
+    for round in 0..8 {
+        server.write_file(format!("project/runs/{round}.trace"), "")?;
+        server.write_file(format!("project/runs/check_{round}.py"), "")?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_no_refresh(&mut server, "writes to an excluded directory");
+
+    server.write_file(lib, LIB_STR)?;
+    diagnostics_after_change(&mut server, user, |messages| {
+        messages.iter().any(|message| message.contains("`str`"))
+    });
+
+    Ok(())
+}
+
 /// a file appearing and going away changes what an import resolves to, and each is a refresh,
 /// though no file the server had read was written
 #[test]

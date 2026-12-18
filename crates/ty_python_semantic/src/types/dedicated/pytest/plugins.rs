@@ -68,6 +68,7 @@ use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::{is_identifier_continuation, is_identifier_start};
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Component;
 use ty_module_resolver::{
@@ -76,9 +77,11 @@ use ty_module_resolver::{
     resolve_module, resolve_real_module_confident, resolve_real_module_with_sys_path_additions,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
-use ty_python_core::scope::ScopeId;
+use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
 use ty_python_core::symbol::Symbol;
-use ty_python_core::{Program, ProgramFile, global_scope, place_table, use_def_map};
+use ty_python_core::{
+    Program, ProgramFile, global_scope, place_table, semantic_index, use_def_map,
+};
 
 use super::COLLECTED_EXTENSIONS;
 use super::config::{
@@ -132,6 +135,15 @@ pub(super) struct SessionPlugins<'db> {
     conftests: Box<[ProgramFile<'db>]>,
     /// whether the session certainly loads each of `conftests`
     conftest_loading: ConftestLoading,
+    /// the plugins every run of the session registers before it imports the request file, but the
+    /// `conftest.py` files (see [`SessionPlugins::registered_before_import`])
+    before_import: Box<[PluginScope<'db>]>,
+    /// the plugins every run of the session registers as the request file's own `pytest_plugins`
+    /// names them, as it imports the file, that it has not registered before
+    at_import: Box<[PluginScope<'db>]>,
+    /// the plugins registered for a `pytest_plugins` the checker cannot tell pytest reads, with
+    /// the module and the range of its first binding (see [`pytest_plugins_unsure_at`])
+    unsure_listings: Box<[UnsureListing<'db>]>,
     /// the names the configuration's `usefixtures` option gives, which every test uses, or `None`
     /// when they are not known
     usefixtures: Option<Box<[Name]>>,
@@ -156,6 +168,17 @@ pub(super) struct SessionPlugins<'db> {
     before_pytest_9: bool,
     /// what the configuration says of the marks pytest refuses, `None` when it cannot be read
     marks: Option<ConfiguredMarks>,
+}
+
+/// a plugin registered for a `pytest_plugins` the checker cannot tell pytest reads, which may not
+/// be registered on every run (see [`SessionPlugins::unsure_listings`])
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct UnsureListing<'db> {
+    pub(super) plugin: PluginScope<'db>,
+    /// the module that binds the `pytest_plugins`
+    pub(super) file: ProgramFile<'db>,
+    /// where it first binds it
+    pub(super) range: TextRange,
 }
 
 /// plugins a session registers together: the entry points, or the plugins of the bindings of a
@@ -353,6 +376,36 @@ impl<'db> SessionPlugins<'db> {
     /// the groups of plugins, latest registration first
     pub(super) fn plugin_groups(&self) -> &[PluginGroup<'db>] {
         &self.groups
+    }
+
+    /// the plugins every run of the session has registered before it imports the request file: the
+    /// `conftest.py` files it loads, where it certainly loads each, and the plugins registered
+    /// otherwise but by the request file's own `pytest_plugins`, pytest's own among them. a plugin
+    /// only some bindings of a `pytest_plugins` register is not among them, nor one of an entry
+    /// point whose name another shares
+    pub(super) fn registered_before_import(&self) -> impl Iterator<Item = PluginScope<'db>> + '_ {
+        let conftests: &[ProgramFile<'db>] = match self.conftest_loading {
+            ConftestLoading::Certain => &self.conftests,
+            ConftestLoading::DependsOnInvocation => &[],
+        };
+        conftests
+            .iter()
+            .map(|conftest| PluginScope::Module(*conftest))
+            .chain(self.before_import.iter().copied())
+    }
+
+    /// the plugins every run of the session registers as it imports the request file, which its
+    /// own `pytest_plugins` names, that are not among [`Self::registered_before_import`]
+    pub(super) fn registered_at_import(&self) -> impl Iterator<Item = PluginScope<'db>> + '_ {
+        self.at_import.iter().copied()
+    }
+
+    /// the plugins the session registers for a `pytest_plugins` the checker cannot tell pytest
+    /// reads, each with the module that binds it and where it first does, which a plugin among
+    /// [`Self::registered_before_import`] and [`Self::registered_at_import`] is registered
+    /// otherwise too
+    pub(super) fn unsure_listings(&self) -> impl Iterator<Item = UnsureListing<'db>> + '_ {
+        self.unsure_listings.iter().copied()
     }
 
     /// whether `plugin` may not be registered though it is listed: it is the plugin of an entry
@@ -720,7 +773,9 @@ fn session<'db>(
     session.register_legacy_tmpdir_plugin();
     if !conftests.contains(&request_file) {
         session.import_path(request_file);
+        session.importing_request = true;
         session.consider_module(request_file);
+        session.importing_request = false;
     }
     session.register_legacy_testdir_plugin();
 
@@ -854,6 +909,11 @@ struct Registration<'db> {
     /// whether only some bindings of a module's `pytest_plugins` register it
     conditional: bool,
     provenance: Provenance,
+    /// whether the request file's own `pytest_plugins` registers it, as the file is imported
+    at_import: bool,
+    /// the module and the first binding of the `pytest_plugins` the checker cannot tell pytest
+    /// reads that registers it, where one does (see [`pytest_plugins_unsure_at`])
+    unsure_at: Option<(ProgramFile<'db>, TextRange)>,
 }
 
 /// where a registration comes from, as far as it decides what the plugin may do
@@ -881,6 +941,11 @@ struct Session<'db> {
     conditional: bool,
     /// where the registrations happening come from
     registering: Provenance,
+    /// whether the registrations happening are those of the request file's own `pytest_plugins`
+    importing_request: bool,
+    /// the module and the first binding of the `pytest_plugins` the checker cannot tell pytest
+    /// reads that the registrations happening are made for, where they are
+    unsure_listing: Option<(ProgramFile<'db>, TextRange)>,
     next_group: usize,
     /// the groups of entry points, registered in an order nothing records
     entry_point_groups: FxHashSet<usize>,
@@ -905,6 +970,8 @@ impl<'db> Session<'db> {
             shared_group: None,
             conditional: false,
             registering: Provenance::Other,
+            importing_request: false,
+            unsure_listing: None,
             next_group: 0,
             entry_point_groups: FxHashSet::default(),
             unreadable: None,
@@ -960,6 +1027,8 @@ impl<'db> Session<'db> {
             registered: true,
             conditional: self.conditional,
             provenance: self.registering,
+            at_import: self.importing_request,
+            unsure_at: self.unsure_listing,
         });
     }
 
@@ -1036,7 +1105,13 @@ impl<'db> Session<'db> {
                 self.mark_unreadable(UnreadablePlugin::GeneratesArguments(self.describe(file)));
             }
         }
-        match module_plugin_names(self.db, file) {
+        let names = module_plugin_names(self.db, file);
+        let outer = self.unsure_listing;
+        if outer.is_none() && names.is_some_and(|names| !names.is_empty()) {
+            self.unsure_listing =
+                pytest_plugins_unsure_at(self.db, file).map(|range| (file, range));
+        }
+        match names {
             Some([]) => {}
             Some([names]) => {
                 for name in names {
@@ -1048,6 +1123,7 @@ impl<'db> Session<'db> {
                 self.mark_unreadable(UnreadablePlugin::PluginsAttribute(self.describe(file)));
             }
         }
+        self.unsure_listing = outer;
     }
 
     fn describe(&self, file: ProgramFile<'db>) -> Box<str> {
@@ -1521,8 +1597,48 @@ impl<'db> Session<'db> {
             }
         }
 
+        // a plugin every run registers: not unregistered by a later block, nor registered for only
+        // some bindings of a `pytest_plugins` or as an entry point whose name another shares
+        let certain = |at_import: bool| {
+            let mut scopes: Vec<PluginScope<'db>> = Vec::new();
+            for registration in &self.registrations {
+                if registration.registered
+                    && !registration.conditional
+                    && registration.provenance != Provenance::SharedEntryPointName
+                    && registration.at_import == at_import
+                    && registration.unsure_at.is_none()
+                    && !scopes.contains(&registration.scope)
+                {
+                    scopes.push(registration.scope);
+                }
+            }
+            scopes
+        };
+        let mut unsure_listings: Vec<UnsureListing<'db>> = Vec::new();
+        for registration in &self.registrations {
+            if let Some((file, range)) = registration.unsure_at
+                && !unsure_listings
+                    .iter()
+                    .any(|listing| listing.plugin == registration.scope)
+            {
+                unsure_listings.push(UnsureListing {
+                    plugin: registration.scope,
+                    file,
+                    range,
+                });
+            }
+        }
+        let before_import = certain(false);
+        let at_import: Vec<PluginScope<'db>> = certain(true)
+            .into_iter()
+            .filter(|scope| !before_import.contains(scope))
+            .collect();
+
         SessionPlugins {
             groups: groups.into_boxed_slice(),
+            before_import: before_import.into_boxed_slice(),
+            at_import: at_import.into_boxed_slice(),
+            unsure_listings: unsure_listings.into_boxed_slice(),
             may_not_load: may_not_load.into_boxed_slice(),
             unreadable: self.unreadable,
             unread_plugin: self.unread_plugin,
@@ -1970,6 +2086,21 @@ fn module_plugin_names<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<B
     Some(bindings.into_boxed_slice())
 }
 
+/// where `file` first binds `pytest_plugins`, where it does not bind it once and for all (see
+/// [`binds_surely`]), so that pytest may read another binding of it, or none
+fn pytest_plugins_unsure_at<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<TextRange> {
+    let resolution = definitions_for_module_global(db, file, "pytest_plugins")?;
+    match resolution.definitions() {
+        [definition] if binds_surely(db, *definition) => None,
+        definitions => {
+            let module = parsed_module(db, file.python_file(db)).load(db);
+            definitions
+                .first()
+                .map(|definition| definition.focus_range(db, &module).range())
+        }
+    }
+}
+
 /// the plugin names one binding of `pytest_plugins` holds, `None` when they are not static
 ///
 /// a list anything else in the module refers to may have been changed since, so it is not static.
@@ -2133,6 +2264,13 @@ impl<'db> SpecnamedHooks<'db> {
         self.hooks.iter().map(|(_, definition)| *definition)
     }
 
+    /// every function registered under a hook, with the hook's name where it is a literal
+    pub(super) fn named(&self) -> impl Iterator<Item = (Option<&Name>, Definition<'db>)> + '_ {
+        self.hooks
+            .iter()
+            .map(|(hook, definition)| (hook.as_ref(), *definition))
+    }
+
     /// the functions that may implement the hook `hook`
     pub(super) fn implementing<'a>(
         &'a self,
@@ -2233,6 +2371,80 @@ pub(super) fn module_hook_definitions<'db>(
         }
     }
     Some(definitions)
+}
+
+/// whether `definition` is what its scope holds its name bound to once the scope has run, on every
+/// way it may run: a binding made by a statement at the top of the scope that makes it whenever it
+/// completes, an import, a `class`, a `def` or an assignment, rather than one inside an `if`, a
+/// `try`, a loop or a `with`, with no binding of the name below it, nothing that unbinds it, as a
+/// `del` does, and no other scope declaring it `global` or `nonlocal`. a function's scope binds the
+/// name nowhere else, as what reads it there may run before a later binding
+///
+/// which bindings the checker takes to run is not read: it takes `TYPE_CHECKING` to be true and the
+/// python version and platform to be the configured ones, which a run may not share
+pub(super) fn binds_surely<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let scope = definition.scope(db);
+    let file = definition.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let node = scope.node(db);
+    let body: &[ast::Stmt] = match node {
+        NodeWithScopeKind::Module => module.suite(),
+        NodeWithScopeKind::Class(class) => &class.node(&module).body,
+        NodeWithScopeKind::Function(function) => &function.node(&module).body,
+        _ => return false,
+    };
+    let place = definition.place(db);
+    let Some(symbol) = place.as_symbol() else {
+        return false;
+    };
+    let range = definition.full_range(db, &module).range();
+    let Some(statement) = body
+        .iter()
+        .find(|statement| statement.range().contains_range(range))
+    else {
+        return false;
+    };
+    if !matches!(
+        (definition.kind(db), statement),
+        (DefinitionKind::Import(_), ast::Stmt::Import(_))
+            | (DefinitionKind::ImportFrom(_), ast::Stmt::ImportFrom(_))
+            | (DefinitionKind::Class(_), ast::Stmt::ClassDef(_))
+            | (DefinitionKind::Function(_), ast::Stmt::FunctionDef(_))
+            | (DefinitionKind::Assignment(_), ast::Stmt::Assign(_))
+            | (
+                DefinitionKind::AnnotatedAssignment(_),
+                ast::Stmt::AnnAssign(_)
+            )
+    ) {
+        return false;
+    }
+    let use_def = use_def_map(db, scope);
+    if use_def.deletions().any(|(_, deleted)| deleted == place) {
+        return false;
+    }
+    let in_stub = definition.file(db).is_stub(db);
+    let in_function = matches!(node, NodeWithScopeKind::Function(_));
+    let rebound = use_def.definitions_with_usage().any(|(_, other, _)| {
+        other != definition
+            && other.place(db) == place
+            && other.kind(db).category(in_stub, &module).is_binding()
+            && (in_function
+                || other.full_range(db, &module).range().end() > statement.range().start())
+    });
+    if rebound {
+        return false;
+    }
+    let name = place_table(db, scope).symbol(symbol).name();
+    let file_scope = scope.file_scope_id(db);
+    let in_module = matches!(node, NodeWithScopeKind::Module);
+    !semantic_index(db, file).scope_ids().any(|other| {
+        let table = place_table(db, other);
+        other.file_scope_id(db) != file_scope
+            && table.symbol_id(name).is_some_and(|id| {
+                let declared = table.symbol(id);
+                (in_module && declared.is_global()) || (in_function && declared.is_nonlocal())
+            })
+    })
 }
 
 #[cfg(test)]

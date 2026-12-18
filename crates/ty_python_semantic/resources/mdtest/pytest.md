@@ -5426,6 +5426,1614 @@ class TestInt(Base[int]):
         reveal_type(yielded)  # revealed: int
 ```
 
+## A test a hook may name is checked where pytest collects it
+
+pytest collects tests by its `python_files`, `python_classes` and `python_functions` options, which
+a hook may add patterns to as pytest runs, through `config.addinivalue_line`. A test only such a
+pattern names is not a test where it is written, whose types are read off the configuration files,
+so its body is not typed with fixtures. pytest collects it all the same, and what it passes the test
+there is checked against the body's type.
+
+### A pattern written as a literal
+
+A literal pattern collects what it names, as the configuration's own patterns do:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+from _pytest.config import Config
+
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "check_")
+    config.addinivalue_line("python_classes", "Suite")
+    config.addinivalue_line("python_files", "check_*.py")
+    # the method called unbound, on the configuration's class
+    Config.addinivalue_line(config, "python_functions", "verify_")
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+`test_named.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`check_db` is collected under `test_named.py`, where `db` provides `str`, but its body was typed with `int`"
+def check_db(db: int) -> None: ...
+def check_str(db: str) -> None: ...  # ok
+def check_untyped(db) -> None:
+    reveal_type(db)  # revealed: db@check_untyped
+
+# error: [inconsistent-fixture-type] "`verify_db` is collected under `test_named.py`, where `db` provides `str`"
+def verify_db(db: int) -> None: ...
+
+class SuiteOfChecks:
+    # error: [inconsistent-fixture-type] "`test_method` is collected under `test_named.py::SuiteOfChecks`, where `db` provides `str`"
+    def test_method(self, db: int) -> None: ...
+
+def helper(db: int) -> None: ...  # ok
+```
+
+`check_module.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`test_in_module` is collected under `check_module.py`, where `db` provides `str`"
+def test_in_module(db: int) -> None: ...
+```
+
+`helpers.py`:
+
+```py
+def test_helper(db: int) -> None: ...  # ok
+```
+
+### A pattern that is one of several literals
+
+An argument whose type is a union of literals is one of them in each run, which may be any, so the
+call adds none of them, and is reported. A `for` over a display of literals passes each of them in
+turn, so a call in its body adds a pattern for each value the loop's name is bound to there, and one
+in the bodies of two such loops a pattern for each combination of their values:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+from typing import Literal
+
+import pytest
+
+def prefix() -> Literal["check_", "verify_"]:
+    return "check_"
+
+def option() -> Literal["python_functions", "markers"]:
+    return "markers"
+
+def pytest_configure(config):
+    # snapshot: unreadable-naming-pattern
+    config.addinivalue_line("python_functions", prefix())
+    # error: [unreadable-naming-pattern] "This passes one of several literals, so it adds no pattern"
+    config.addinivalue_line(option(), "check_")
+    for line in ("each_", "every_"):
+        config.addinivalue_line("python_functions", line)
+    else:
+        # the `else` runs once, with the last value
+        # error: [unreadable-naming-pattern] "This passes one of several literals, so it adds no pattern"
+        config.addinivalue_line("python_functions", line)
+    # error: [unreadable-naming-pattern] "This passes one of several literals, so it adds no pattern"
+    config.addinivalue_line("python_functions", line)
+    for name in ("python_functions", "python_classes"):
+        for line in ("Both", "both_"):
+            config.addinivalue_line(name, line)
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: This passes one of several literals, so it adds no pattern
+  --> src/conftest.py:13:5
+   |
+13 |     config.addinivalue_line("python_functions", prefix())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: a run passes one of the literals an argument's type may be; only a `for` over a display of literals passes each of them
+```
+
+`test_union.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+def verify_db(db: int) -> None: ...  # ok
+
+# error: [inconsistent-fixture-type] "`each_db` is collected under `test_union.py`, where `db` provides `str`"
+def each_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`every_db` is collected under `test_union.py`, where `db` provides `str`"
+def every_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`both_db` is collected under `test_union.py`, where `db` provides `str`"
+def both_db(db: int) -> None: ...
+
+class BothChecks:
+    # error: [inconsistent-fixture-type] "`test_method` is collected under `test_union.py::BothChecks`, where `db` provides `str`"
+    def test_method(self, db: int) -> None: ...
+```
+
+### A pattern names what pytest collects once it is added
+
+pytest collects a module, class or function by the patterns it has by then. It loads the
+`conftest.py` of a directory before it collects anything in that directory, so a pattern that
+conftest adds names what is in its directory and below. A module elsewhere may be collected before
+the conftest is loaded, as `a/` is before `b/` in a run of both, and its functions are not taken to
+be tests for that pattern:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+`b/conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "check_")
+```
+
+`b/test_b.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`check_late` is collected under `b/test_b.py`, where `db` provides `str`, but its body was typed with `int`"
+def check_late(db: int) -> None: ...
+```
+
+`a/test_a.py`:
+
+```py
+def check_early(db: int) -> None: ...  # ok
+```
+
+### A pattern that is not read is reported where it is written
+
+A pattern that is not a literal, the list `config.getini` returns for a naming option, which any
+pattern may be added to, either method read other than to call it, or a hook that cannot be read,
+adds nothing. Each such write is reported once, where it is written, and no function or class is
+taken to be a test for it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import os
+
+import pytest
+
+def pytest_configure(config):
+    # snapshot: unreadable-naming-pattern
+    config.addinivalue_line("python_functions", os.environ["PREFIX"])
+    # error: [unreadable-naming-pattern] "This may add a pattern to a naming option, which is not read"
+    config.addinivalue_line(os.environ["OPTION"], "check_")
+    # error: [unreadable-naming-pattern] "A method that adds to the naming options is read other than to call it"
+    add = config.addinivalue_line
+    add("python_functions", "check_")
+    # error: [unreadable-naming-pattern] "The `python_classes` patterns this returns may be added to"
+    config.getini("python_classes").append(os.environ["CLASSES"])
+    # error: [unreadable-naming-pattern] "This use of the configuration may change the naming options"
+    config.inicfg["python_functions"] = "verify_"
+
+def make_hook():
+    def hook(parser) -> None: ...
+    return hook
+
+# error: [unreadable-naming-pattern] "This hook is not read, and may add patterns to the naming options"
+pytest_addoption = make_hook()
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: The pattern this adds to `python_functions` is not read
+ --> src/conftest.py:7:5
+  |
+7 |     config.addinivalue_line("python_functions", os.environ["PREFIX"])
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: pytest may collect tests by such a pattern, and what it passes them is not checked
+```
+
+`test_unread.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+def helper(db: int) -> None: ...  # ok
+def other(missing: int) -> None: ...  # ok
+
+class Checks:
+    def method(self, db: int) -> None: ...  # ok
+```
+
+### A hook pytest may call after it collects adds nothing
+
+pytest calls the hooks a plugin declares historic, such as `pytest_configure`, as it registers the
+plugin, before it collects any test the plugin sees. It may call another hook only after it has
+collected the tests, as it does `pytest_sessionfinish`, or never, as it does the
+`pytest_load_initial_conftests` of a `conftest.py`. A pattern such a hook adds names no test, and
+the write is reported where it is made:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_sessionfinish(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+
+def pytest_sessionfinish(session):
+    # error: [unreadable-naming-pattern] "pytest may not call `pytest_sessionfinish` before it collects, so this adds no pattern"
+    session.config.addinivalue_line("python_functions", "late_")
+
+def pytest_load_initial_conftests(early_config):
+    # error: [unreadable-naming-pattern] "pytest may not call `pytest_load_initial_conftests` before it collects, so this adds no pattern"
+    early_config.addinivalue_line("python_functions", "early_")
+```
+
+A test module is not a plugin, so pytest calls none of its hooks:
+
+`test_hooks.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "check_")
+
+def check_db(db: int) -> None: ...  # ok
+def late_db(db: int) -> None: ...  # ok
+def early_db(db: int) -> None: ...  # ok
+```
+
+### A pattern added on only some ways through a hook adds nothing
+
+A hook adds a pattern only where it makes the call each time it runs. A call inside a branch of an
+`if`, a loop, the body of a `try` or a `with`, or an operand a boolean operation may not evaluate,
+or one a `return` before it may skip, adds its pattern in some runs alone, and names no test. Nor
+does one in a generator, a call of which runs none of its body. Each is reported where it is made. A
+`for` over a display of values runs its body once for each of them, so a call in it adds a pattern
+for each value, unless a `break`, a `continue` or a `return` may end the loop early:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import os
+
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+
+def add_checks(config):
+    config.addinivalue_line("python_functions", "check_")
+
+def add_lazily(config):
+    # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+    config.addinivalue_line("python_functions", "lazy_")
+    yield
+
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "first_")
+    if "CHECKS" in os.environ:
+        # snapshot: unreadable-naming-pattern
+        config.addinivalue_line("python_functions", "branch_")
+    # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+    "CHECKS" in os.environ and add_checks(config)
+    for _ in range(1):
+        # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+        config.addinivalue_line("python_functions", "loop_")
+    for prefix in ("each_", "every_"):
+        config.addinivalue_line("python_functions", prefix)
+    for prefix in ("once_", "twice_"):
+        # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+        config.addinivalue_line("python_functions", prefix)
+        break
+    try:
+        # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+        config.addinivalue_line("python_functions", "attempt_")
+    finally:
+        config.addinivalue_line("python_functions", "final_")
+    add_lazily(config)
+    if "ALL" not in os.environ:
+        return
+    # error: [unreadable-naming-pattern] "This may not run each time the hook does, so it adds no pattern"
+    config.addinivalue_line("python_functions", "late_")
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: This may not run each time the hook does, so it adds no pattern
+  --> src/conftest.py:21:9
+   |
+21 |         config.addinivalue_line("python_functions", "branch_")
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: a pattern is added only by a call made on every way through the hook: not by one inside an `if`, a `try`, a `with` or a loop that may not run once for each of its values, after a `return`, or in a generator
+```
+
+`test_ways.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`first_db` is collected under `test_ways.py`, where `db` provides `str`, but its body was typed with `int`"
+def first_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`final_db` is collected under `test_ways.py`, where `db` provides `str`, but its body was typed with `int`"
+def final_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`each_db` is collected under `test_ways.py`, where `db` provides `str`, but its body was typed with `int`"
+def each_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`every_db` is collected under `test_ways.py`, where `db` provides `str`, but its body was typed with `int`"
+def every_db(db: int) -> None: ...
+def once_db(db: int) -> None: ...  # ok
+def twice_db(db: int) -> None: ...  # ok
+def branch_db(db: int) -> None: ...  # ok
+def check_db(db: int) -> None: ...  # ok
+def loop_db(db: int) -> None: ...  # ok
+def attempt_db(db: int) -> None: ...  # ok
+def lazy_db(db: int) -> None: ...  # ok
+def late_db(db: int) -> None: ...  # ok
+```
+
+### A pattern is added only through the configuration
+
+A call of `addinivalue_line` adds a pattern only where it is called on the configuration: a value
+whose type is pytest's `Config`, as a hook's `config` is, or a parameter of a function every call it
+is read from passes the configuration to, as `add_verifies(config)` does. A value whose type the
+checker cannot see into may be anything with such a method, so a call on it adds nothing, and is
+reported. A call one caller makes on the configuration adds its pattern, whatever another caller
+passes:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+from typing import Any
+
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+
+class Recorder:
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+
+def add_verifies(c):
+    c.addinivalue_line("python_functions", "verify_")
+
+def add_checks(c):
+    # snapshot: unreadable-naming-pattern
+    c.addinivalue_line("python_functions", "check_")
+
+def add_probes(c):
+    c.addinivalue_line("python_functions", "probe_")
+
+def add_nested(config):
+    def nested():
+        # error: [unreadable-naming-pattern] "This may not be called on the configuration, so it adds no pattern"
+        config.addinivalue_line("python_functions", "nested_")
+    config = Recorder()
+    nested()
+
+def pytest_configure(config):
+    recorder: Any = Recorder()
+    # error: [unreadable-naming-pattern] "This may not be called on the configuration, so it adds no pattern"
+    recorder.addinivalue_line("python_functions", "any_")
+    add_verifies(config)
+    add_verifies(c=config)
+    add_checks(Recorder())
+    add_probes(Recorder())
+    add_probes(config)
+    add_nested(config)
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: This may not be called on the configuration, so it adds no pattern
+  --> src/conftest.py:17:5
+   |
+17 |     c.addinivalue_line("python_functions", "check_")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: a pattern is added only through what is the configuration: a value whose type is pytest's `Config`, or a parameter every call passes it to
+```
+
+`test_receivers.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`verify_db` is collected under `test_receivers.py`, where `db` provides `str`"
+def verify_db(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`probe_db` is collected under `test_receivers.py`, where `db` provides `str`"
+def probe_db(db: int) -> None: ...
+def check_db(db: int) -> None: ...  # ok
+def any_db(db: int) -> None: ...  # ok
+def nested_db(db: int) -> None: ...  # ok
+```
+
+### A write one plugin reads is still reported where another's is not read
+
+A function two plugins call adds its pattern only where the plugin whose call is read is registered.
+Here the `conftest.py` of `a/` passes `helper` the configuration, so `check_` names the tests of
+`a/`, but those of `b/` reach it through a value typed `Any` and through a hook pytest is not known
+to call before it collects. Neither adds the pattern for `b/`, so the write is reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`helpers.py`:
+
+```py
+def helper(c):
+    # error: [unreadable-naming-pattern] "This may not be called on the configuration, so it adds no pattern"
+    c.addinivalue_line("python_functions", "check_")
+
+def late(c):
+    # error: [unreadable-naming-pattern] "pytest may not call `pytest_sessionstart` before it collects, so this adds no pattern"
+    c.addinivalue_line("python_functions", "verify_")
+```
+
+`a/conftest.py`:
+
+```py
+import pytest
+
+from helpers import helper, late
+
+@pytest.fixture
+def db():
+    return "x"
+
+def pytest_configure(config):
+    helper(config)
+    late(config)
+```
+
+`a/test_a.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`check_a` is collected under `a/test_a.py`, where `db` provides `str`"
+def check_a(db: int) -> None: ...
+
+# error: [inconsistent-fixture-type] "`verify_a` is collected under `a/test_a.py`, where `db` provides `str`"
+def verify_a(db: int) -> None: ...
+```
+
+`b/conftest.py`:
+
+```py
+from typing import Any, cast
+
+import pytest
+
+from helpers import helper, late
+
+@pytest.fixture
+def db():
+    return "x"
+
+def pytest_configure(config):
+    helper(cast(Any, config))
+
+def pytest_sessionstart(session):
+    late(session.config)
+```
+
+`b/test_b.py`:
+
+```py
+def check_b(db: int) -> None: ...  # ok
+def verify_b(db: int) -> None: ...  # ok
+```
+
+### A hook bound where it may not run adds nothing
+
+pytest reads a hook from what its module holds once it is imported. A hook adds patterns only where
+the module binds its name once and for all: by a statement at the top of the module, outside any
+`if`, `try`, loop or `with`, with nothing binding or deleting the name after it. A hook bound in a
+branch, as under `if TYPE_CHECKING:` or a check of the platform, which a run may not take whatever
+the checker takes it to be, adds nothing, and is reported where it is bound:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+`platforms/conftest.py`:
+
+```py
+import sys
+
+if sys.platform == "win32":
+    # snapshot: unreadable-naming-pattern
+    def pytest_configure(config):
+        config.addinivalue_line("python_functions", "check_")
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: pytest may not read `pytest_configure` from this binding, so it adds no pattern
+ --> src/platforms/conftest.py:5:9
+  |
+5 |     def pytest_configure(config):
+  |         ^^^^^^^^^^^^^^^^
+info: a pattern is added only through a name bound once and for all: by a statement at the top of its module, class or function, outside any `if`, `try`, loop or `with`, with nothing binding or deleting the name after it
+```
+
+`platforms/test_platforms.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+```
+
+`checking/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # error: [unreadable-naming-pattern] "pytest may not read `pytest_configure` from this binding, so it adds no pattern"
+    def pytest_configure(config):
+        config.addinivalue_line("python_functions", "check_")
+```
+
+`checking/test_checking.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+```
+
+`branches/conftest.py`:
+
+```py
+import os
+
+if "FAST" in os.environ:
+    # error: [unreadable-naming-pattern] "pytest may not read `pytest_configure` from this binding, so it adds no pattern"
+    def pytest_configure(config):
+        config.addinivalue_line("python_functions", "fast_")
+
+else:
+    # error: [unreadable-naming-pattern] "pytest may not read `pytest_configure` from this binding, so it adds no pattern"
+    def pytest_configure(config):
+        config.addinivalue_line("python_functions", "slow_")
+```
+
+`branches/test_branches.py`:
+
+```py
+def fast_db(db: int) -> None: ...  # ok
+def slow_db(db: int) -> None: ...  # ok
+```
+
+`deleted/conftest.py`:
+
+```py
+# error: [unreadable-naming-pattern] "pytest may not read `pytest_configure` from this binding, so it adds no pattern"
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "check_")
+
+del pytest_configure
+```
+
+`deleted/test_deleted.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+```
+
+A binding at the top of the module that a later one replaces is not what pytest reads, and adds
+nothing either, without a report:
+
+`replaced/conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "first_")
+
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "second_")
+```
+
+`replaced/test_replaced.py`:
+
+```py
+def first_db(db: int) -> None: ...  # ok
+
+# error: [inconsistent-fixture-type] "`second_db` is collected under `replaced/test_replaced.py`, where `db` provides `str`"
+def second_db(db: int) -> None: ...
+```
+
+`unset/conftest.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "check_")
+
+pytest_configure = None  # error: [invalid-assignment]
+```
+
+`unset/test_unset.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+```
+
+### A function a hook may call another of adds nothing
+
+So with a function a hook calls: its patterns are added only where the name it is called by is bound
+to it alone, once and for all. A call whose name a branch or a `try` binds may call another
+function, or none, adds nothing, and is reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import os
+
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+
+if "FAST" in os.environ:
+    def add_checks(config):
+        config.addinivalue_line("python_functions", "fast_")
+
+else:
+    def add_checks(config):
+        config.addinivalue_line("python_functions", "slow_")
+
+def add_verifies(config):
+    pass
+
+if "VERIFY" in os.environ:
+    def add_verifies(config):
+        config.addinivalue_line("python_functions", "verify_")
+
+try:
+    def add_attempts(config):
+        config.addinivalue_line("python_functions", "attempt_")
+
+except Exception:
+    pass
+
+def add_always(config):
+    config.addinivalue_line("python_functions", "always_")
+
+def pytest_configure(config):
+    # snapshot: unreadable-naming-pattern
+    add_checks(config)
+    # error: [unreadable-naming-pattern] "The function called here may be another, so this adds no pattern"
+    add_verifies(config)
+    # error: [unreadable-naming-pattern] "The function called here may be another, so this adds no pattern"
+    add_attempts(config)
+    add = add_always
+    add(config)
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: The function called here may be another, so this adds no pattern
+  --> src/conftest.py:36:5
+   |
+36 |     add_checks(config)
+   |     ^^^^^^^^^^^^^^^^^^
+info: a pattern is added only through a name bound once and for all: by a statement at the top of its module, class or function, outside any `if`, `try`, loop or `with`, with nothing binding or deleting the name after it
+```
+
+`test_callees.py`:
+
+```py
+def fast_db(db: int) -> None: ...  # ok
+def slow_db(db: int) -> None: ...  # ok
+def verify_db(db: int) -> None: ...  # ok
+def attempt_db(db: int) -> None: ...  # ok
+
+# error: [inconsistent-fixture-type] "`always_db` is collected under `test_callees.py`, where `db` provides `str`"
+def always_db(db: int) -> None: ...
+```
+
+### A plugin registered on only some runs adds nothing
+
+A plugin's hooks add patterns only where every run registers the plugin: a hook registers it with a
+call it makes each time it runs, and a `pytest_plugins` names it that its module binds once and for
+all. A plugin registered otherwise adds nothing, and is reported where it is registered:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/pluggy/__init__.pyi`:
+
+```pyi
+class PluginManager:
+    def register(self, plugin: object, name: str | None = None) -> str | None: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+from pluggy import PluginManager
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class PytestPluginManager(PluginManager): ...
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    pluginmanager: PytestPluginManager
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+def pytest_configure(config: Config) -> None: ...
+```
+
+`conftest.py`:
+
+```py
+import os
+
+import pytest
+
+@pytest.fixture
+def db():
+    return "x"
+
+class Always:
+    def pytest_configure(self, config):
+        config.addinivalue_line("python_functions", "always_")
+
+class Checks:
+    def pytest_configure(self, config):
+        config.addinivalue_line("python_functions", "check_")
+
+class Verifies:
+    def pytest_configure(self, config):
+        config.addinivalue_line("python_functions", "verify_")
+
+def pytest_configure(config):
+    config.pluginmanager.register(Always())
+    if "CHECKS" in os.environ:
+        # snapshot: unreadable-naming-pattern
+        config.pluginmanager.register(Checks())
+    if "VERIFY" not in os.environ:
+        return
+    # error: [unreadable-naming-pattern] "This may not register the plugin on every run, so its hooks add no pattern"
+    config.pluginmanager.register(Verifies())
+
+if "EXTRA" in os.environ:
+    # error: [unreadable-naming-pattern] "This may not register the plugin on every run, so its hooks add no pattern"
+    pytest_plugins = ["extra"]
+```
+
+```snapshot
+warning[unreadable-naming-pattern]: This may not register the plugin on every run, so its hooks add no pattern
+  --> src/conftest.py:25:9
+   |
+25 |         config.pluginmanager.register(Checks())
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: a plugin's hooks add patterns only where every run registers it: by a call made on every way through a hook, or by a `pytest_plugins` its module binds once and for all
+```
+
+`extra.py`:
+
+```py
+def pytest_configure(config):
+    config.addinivalue_line("python_functions", "extra_")
+```
+
+`test_registered.py`:
+
+```py
+# error: [inconsistent-fixture-type] "`always_db` is collected under `test_registered.py`, where `db` provides `str`"
+def always_db(db: int) -> None: ...
+def check_db(db: int) -> None: ...  # ok
+def verify_db(db: int) -> None: ...  # ok
+def extra_db(db: int) -> None: ...  # ok
+```
+
+### Writes that name no test
+
+pytest reads its naming options from the configuration once it is configured, so an `-o` a hook
+writes to the options of the command line names nothing. Nor does a list `config.getini` returns
+that is only compared with a literal, tested, indexed, formatted, iterated over or handed to a
+builtin that only reads it, such as `len`, `sorted`, `print` or a string's `join`, which no code is
+handed to add to, nor one of an option that is not a naming option, whichever of several literals it
+is, nor `getattr` of a name that is not a literal on a value its type does not make the
+configuration. A list a hook pytest calls once it has collected hands to other code may be added to,
+but too late to name a test. pytest reads a hook only from a routine, so a module, a class or any
+other value whose type is not a routine's, bound to a name of a hook's form, adds nothing either:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable
+
+class FixtureFunctionDefinition: ...
+
+def fixture(function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+import argparse
+from typing import Any
+
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+
+class Config:
+    option: argparse.Namespace
+    inicfg: dict[str, Any]
+    def addinivalue_line(self, name: str, line: str) -> None: ...
+    def getini(self, name: str) -> Any: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/main.pyi`:
+
+```pyi
+from _pytest.config import Config
+
+class Session:
+    config: Config
+```
+
+`/.venv/<path-to-site-packages>/_pytest/hookspec.pyi`:
+
+```pyi
+from _pytest.config import Config
+from _pytest.main import Session
+
+def pytest_configure(config: Config) -> None: ...
+def pytest_sessionstart(session: Session) -> None: ...
+def pytest_load_initial_conftests(early_config: Config) -> None: ...
+def pytest_assertrepr_compare(config: Config, op: str, left: object, right: object) -> list[str] | None: ...
+```
+
+`conftest.py`:
+
+```py
+import json as pytest_json
+import os
+from typing import Literal
+
+import pytest
+
+class pytest_settings:
+    pass
+
+pytest_timeout = 5
+pytest_args = ("-x",)
+pytest_paths = ["tests"]
+pytest_options = {"verbose": True}
+pytest_environment = os.environ.get("PYTEST_ENVIRONMENT")
+pytest_nothing = None
+
+def is_auto(config, name):
+    return config.getini(name) == "auto"
+
+def non_naming() -> Literal["markers", "addopts"]:
+    return "markers"
+
+def pytest_configure(config):
+    config.option.override_ini = ["python_functions=check_"]
+    config.addinivalue_line("markers", "slow: a slow test")
+    config.getini(non_naming()).append("check_")
+    if is_auto(config, "mode") or not config.getini("python_functions"):
+        for pattern in config.getini("python_classes"):
+            print(pattern)
+    print(len(config.getini("python_files")), sorted(config.getini("python_classes")))
+    print(", ".join(config.getini("python_functions")))
+
+def pytest_assertrepr_compare(config, op, left, right):
+    assert config.getini("python_classes")
+    # pytest calls this hook once it has collected, so what it may write adds nothing either way
+    patterns = config.getini("python_files")
+    header = f"{config.getini('python_functions')} {config.getini('python_files')[0]}"
+    for key in config.inicfg:
+        print(key, config.inicfg[key])
+    return [header, str(getattr(left, op)), str(getattr(right, op))]
+
+@pytest.fixture
+def db():
+    return "x"
+```
+
+`test_options.py`:
+
+```py
+def check_db(db: int) -> None: ...  # ok
+```
+
 ## A binding of a dynamic value is passed beside the fixtures behind it
 
 A binding whose value has a dynamic type, as one `json.loads` gives, or `pytest.importorskip` of a
@@ -20036,7 +21644,7 @@ strict_markers = true
 
 ```py
 def pytest_configure(config):
-    add = config.addinivalue_line
+    add = config.addinivalue_line  # error: [unreadable-naming-pattern]
     add("markers", "network: tests that reach the network")
 ```
 
@@ -20163,7 +21771,7 @@ strict_markers = true
 
 ```py
 def pytest_configure(config):
-    getattr(config, "addinivalue_line")("markers", "network: tests that reach the network")
+    getattr(config, "addinivalue_line")("markers", "network: tests that reach the network")  # error: [unreadable-naming-pattern]
 ```
 
 `test_open.py`:
@@ -20417,6 +22025,7 @@ strict_markers = true
 import functools
 
 def pytest_configure(config):
+    # error: [unreadable-naming-pattern]
     functools.partial(config.addinivalue_line, "markers")("network: tests that reach the network")
 ```
 
@@ -21615,6 +23224,7 @@ strict_markers = true
 ```py
 def pytest_plugin_registered(plugin, plugin_name):
     if plugin_name == "pytestconfig":
+        # error: [unreadable-naming-pattern]
         getattr(plugin, "addinivalue_line")("markers", "network: tests that reach the network")
 ```
 

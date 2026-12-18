@@ -40,13 +40,15 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
     ImportingFile, KnownModule, ModuleName, file_to_module, resolve_module, resolve_real_module,
     resolve_real_module_confident,
 };
-use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
+use ty_python_core::definition::{
+    Definition, DefinitionKind, DefinitionState, ParameterDefinitionNodeKind,
+};
 
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::{
@@ -58,9 +60,11 @@ use super::applied::{AppliedMarks, decorator_applied, pytestmark_applied, scope_
 use super::arguments::decorators_may_mark;
 use super::closure::{ANYIO_BACKEND, MarkUses, mark_usefixtures, pytestmark_usefixtures};
 use super::collection::{
-    CollectionConventions, CollectionReading, PytestTestKind, TestFlag, assigned_test_flag,
-    class_collection_kind, collection_conventions, defined_test_flag, fnmatch,
-    is_excluded_test_function, is_pytest_test_file, merged_conventions,
+    CollectionConventions, CollectionReading, NamingOption, NamingPatterns, NamingSite,
+    NamingWidening, PytestTestKind, TestFlag, UnreadNaming, UnreadNamingWrite, assigned_test_flag,
+    class_collection_kind, class_collection_kind_named, collection_conventions, defined_test_flag,
+    fnmatch, is_excluded_test_function, is_pytest_test_file, merged_conventions,
+    sets_falsy_test_flag,
 };
 use super::config::{
     ConfiguredControls, LeftOut, PluginArgument, PluginControls, Positional, PytestConfiguration,
@@ -72,9 +76,9 @@ use super::fixtures::{
 };
 use super::generated::{AddedFixtureNames, HookEffects, class_hook_effects, module_hook_effects};
 use super::plugins::{
-    AsyncioItems, ITEM_HOOK, PluginScope, SessionPlugins, binds_symbol, implements_hook,
-    is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions, pluggy_class,
-    session_plugins, specnamed_hooks,
+    AsyncioItems, ITEM_HOOK, PluginScope, SessionPlugins, binds_surely, binds_symbol,
+    implements_hook, is_hookimpl_marker, is_instance_of, module_class, module_hook_definitions,
+    pluggy_class, session_plugins, specnamed_hooks,
 };
 use super::{COLLECTED_EXTENSIONS, decorator_direct_names, marking_classes_of, searched_conftests};
 use crate::place::definitions::DefinitionResolution;
@@ -186,7 +190,7 @@ pub(super) fn module_collection<'db>(
     heap_size = ruff_memory_usage::heap_size,
 )]
 fn module_collection_query<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleCollection<'db> {
-    if !is_pytest_test_file(db, file) {
+    if !is_pytest_test_file(db, file) && !is_widened_test_file(db, file) {
         return ModuleCollection::default();
     }
     collect_module(db, file)
@@ -198,7 +202,7 @@ pub(super) fn module_collection_when_named<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
 ) -> &'db ModuleCollection<'db> {
-    if is_pytest_test_file(db, file) {
+    if is_pytest_test_file(db, file) || is_widened_test_file(db, file) {
         module_collection(db, file)
     } else {
         unnamed_module_collection(db, file)
@@ -324,15 +328,21 @@ impl<'db> Collector<'db> {
         let classes = enclosing.classes;
         let db = self.db;
         let conventions = collection_conventions(db, self.module);
+        // a name a hook may add a pattern for is collected only maybe
         let is_function_name = conventions.collects_function_name(name);
+        let widened_function =
+            !is_function_name && widened_name(db, self.module, name, NameKind::Function);
         let is_class_name = conventions.collects_class_name(name);
+        let widened_class = !is_class_name && widened_name(db, self.module, name, NameKind::Class);
         let assigned_flag = bindings
             .first()
             .and_then(|binding| assigned_test_flag(db, binding.scope(db), name));
         // a value whose `__test__` is `True` is collected whatever its name: a function flagged
         // here or where it is defined, or a class
         if !is_function_name
+            && !widened_function
             && !is_class_name
+            && !widened_class
             && assigned_flag != Some(TestFlag::Collected)
             && !bindings.iter().any(|binding| {
                 matches!(
@@ -359,11 +369,14 @@ impl<'db> Collector<'db> {
         for (value, certain, binding) in values {
             match value {
                 Collected::Function(function) => {
-                    let collected =
+                    let (collected, certain) =
                         match assigned_flag.unwrap_or_else(|| defined_test_flag(db, function)) {
-                            TestFlag::Collected => true,
-                            TestFlag::LeftOut => false,
-                            TestFlag::ByName => is_function_name,
+                            TestFlag::Collected => (true, certain),
+                            TestFlag::LeftOut => (false, certain),
+                            TestFlag::ByName => (
+                                is_function_name || widened_function,
+                                certain && is_function_name,
+                            ),
                         };
                     if collected
                         && fixture_declaration(db, function).is_none()
@@ -387,9 +400,23 @@ impl<'db> Collector<'db> {
                     // that encloses it, and recurses until it fails with a `RecursionError`, so the
                     // walk is not taken again
                     if !classes.contains(&class)
-                        && class_collection_kind(db, class, name, CollectionReading::Check)
-                            == Some(PytestTestKind::Pytest)
+                        && class_collection_kind_named(
+                            db,
+                            class,
+                            is_class_name || widened_class,
+                            CollectionReading::Check,
+                        ) == Some(PytestTestKind::Pytest)
                     {
+                        // a class whose `__test__` is `True` itself is collected whatever its name
+                        let certain = certain
+                            && (is_class_name
+                                || class_collection_kind_named(
+                                    db,
+                                    class,
+                                    false,
+                                    CollectionReading::Check,
+                                )
+                                .is_some());
                         self.collect_class(class, binding, enclosing, certain);
                     }
                 }
@@ -400,7 +427,7 @@ impl<'db> Collector<'db> {
                         continue;
                     }
                     if !classes.contains(&class)
-                        && is_class_name
+                        && (is_class_name || widened_class)
                         && class_collection_kind(db, class, name, CollectionReading::Check)
                             != Some(PytestTestKind::StdlibUnittest)
                     {
@@ -801,9 +828,10 @@ fn project_collection_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Proj
     for module in modules {
         // a module a run may leave out is collected only maybe
         let configurations = module_configurations(db, *module);
-        let module_certain = configurations
-            .as_deref()
-            .is_some_and(|configurations| !module_may_be_left_out(db, *module, configurations));
+        let module_certain = is_pytest_test_file(db, *module)
+            && configurations
+                .as_deref()
+                .is_some_and(|configurations| !module_may_be_left_out(db, *module, configurations));
         let django_tags = DjangoTags::of(db, *module);
         let asyncio_items = session_plugins(db, *module)
             .iter()
@@ -924,7 +952,9 @@ fn asyncio_may_not_run<'db>(
 }
 
 /// the test modules a run of pytest with no path given finds below the project's first-party
-/// roots, in the order it finds them (see [`walks`])
+/// roots, in the order it finds them (see [`walks`]): those the configuration names (see
+/// [`configured_test_modules`]), and after them, of the other modules a walk finds, those a hook
+/// may name by a pattern it adds to `python_files` (see [`naming_widening`])
 pub(super) fn collected_test_modules<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
@@ -939,21 +969,62 @@ fn collected_test_modules_query<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
 ) -> Box<[ProgramFile<'db>]> {
+    let configured = configured_test_modules(db, program);
+    if naming_widening(db, program).patterns.files.is_empty() {
+        return configured.into();
+    }
+    let mut modules: FxIndexSet<ProgramFile<'db>> = configured.iter().copied().collect();
+    walked_files(db, program, WalkedTree::Source, |files| {
+        modules.extend(
+            files
+                .others
+                .iter()
+                .copied()
+                .filter(|file| is_widened_test_file(db, *file)),
+        );
+    });
+    modules.into_iter().collect()
+}
+
+/// the test modules a run of pytest with no path given finds below the project's first-party
+/// roots by the `python_files` of the configuration, in the order it finds them (see [`walks`])
+fn configured_test_modules<'db>(db: &'db dyn Db, program: Program<'db>) -> &'db [ProgramFile<'db>] {
+    super::project::assert_outside_home("pytest::nodes::configured_test_modules");
+    configured_test_modules_query(db, program)
+}
+
+/// see [`configured_test_modules`]
+#[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
+fn configured_test_modules_query<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> Box<[ProgramFile<'db>]> {
     let mut modules: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
+    walked_files(db, program, WalkedTree::Whole, |files| {
+        modules.extend(files.test_modules.iter().copied());
+    });
+    modules.into_iter().collect()
+}
+
+/// hands `found` what each walk of a run of pytest with no path given finds in `tree` below the
+/// project's first-party roots (see [`walks`] and [`collected_files`])
+fn walked_files<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    tree: WalkedTree,
+    mut found: impl FnMut(&CollectedFiles<'db>),
+) {
     for root in program.search_paths(db).first_party_roots() {
         for (start, norecursedirs) in walks(db, program, root) {
+            if tree == WalkedTree::Source && db.is_excluded_directory(&start) {
+                continue;
+            }
             let Ok(start) = system_path_to_directory(db, &start) else {
                 continue;
             };
-            modules.extend(
-                collected_files(db, program, start, norecursedirs)
-                    .test_modules
-                    .iter()
-                    .copied(),
-            );
+            found(collected_files(db, program, start, norecursedirs, tree));
         }
     }
-    modules.into_iter().collect()
 }
 
 /// the `conftest.py` files of the directories a run of pytest with no path given looks in for
@@ -973,19 +1044,9 @@ fn collected_conftests_query<'db>(
     program: Program<'db>,
 ) -> Box<[ProgramFile<'db>]> {
     let mut conftests: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
-    for root in program.search_paths(db).first_party_roots() {
-        for (start, norecursedirs) in walks(db, program, root) {
-            let Ok(start) = system_path_to_directory(db, &start) else {
-                continue;
-            };
-            conftests.extend(
-                collected_files(db, program, start, norecursedirs)
-                    .conftests
-                    .iter()
-                    .copied(),
-            );
-        }
-    }
+    walked_files(db, program, WalkedTree::Whole, |files| {
+        conftests.extend(files.conftests.iter().copied());
+    });
     conftests.into_iter().collect()
 }
 
@@ -1664,26 +1725,87 @@ impl<'db> DjangoTags<'db> {
 /// [`runtime_registrations`]), `None` when one of those is not read
 pub(super) fn with_registered<'db>(
     db: &'db dyn Db,
-    mut scopes: Vec<PluginScope<'db>>,
+    scopes: Vec<PluginScope<'db>>,
 ) -> Option<Vec<PluginScope<'db>>> {
+    let (scopes, unread) = with_registered_and_unread(db, scopes, Registering::Any);
+    unread.is_empty().then_some(scopes)
+}
+
+/// which of the hooks of a plugin the plugins it registers are read from
+#[derive(Clone, Copy)]
+enum Registering {
+    /// any hook
+    Any,
+    /// the hooks pytest calls as it registers the plugin, which it calls before it collects the
+    /// tests the plugin sees (see [`PRE_COLLECTION_HOOKS`])
+    BeforeCollection,
+}
+
+/// `scopes` with the plugins the modules among them register while pytest runs that are read
+/// (see [`runtime_registrations`]), in the hooks `registering` says, and the registrations that
+/// are not read where they are made: where each module that registers one that is not read first
+/// does, and, for the hooks pytest calls before it collects, where a plugin whose hooks add a
+/// pattern may not be registered on every run, which is not among those returned
+fn with_registered_and_unread<'db>(
+    db: &'db dyn Db,
+    mut scopes: Vec<PluginScope<'db>>,
+    registering: Registering,
+) -> (Vec<PluginScope<'db>>, Vec<UnreadNamingWrite<'db>>) {
+    let mut unread: Vec<UnreadNamingWrite<'db>> = Vec::new();
+    let mut uncertain = Vec::new();
     let mut index = 0;
     while let Some(scope) = scopes.get(index).copied() {
         index += 1;
         let PluginScope::Module(file) = scope else {
             continue;
         };
-        let registrations = runtime_registrations(db, file);
-        if registrations.unreadable {
-            return None;
+        let registrations = match registering {
+            Registering::Any => &runtime_registrations(db, file).any,
+            Registering::BeforeCollection => &runtime_registrations(db, file).before_collection,
+        };
+        if let Some(RegistrationSite { file, range }) = registrations.unreadable
+            && !unread
+                .iter()
+                .any(|write| write.file == file && write.range == range)
+        {
+            unread.push(UnreadNamingWrite {
+                file,
+                range,
+                unread: UnreadNaming::Plugin,
+            });
         }
         for class in &registrations.classes {
+            if let Registering::BeforeCollection = registering
+                && let Some(site) = registrations.uncertain_site(*class)
+            {
+                uncertain.push((*class, site));
+                continue;
+            }
             let class = PluginScope::Class(*class);
             if !scopes.contains(&class) {
                 scopes.push(class);
             }
         }
     }
-    Some(scopes)
+    for (class, RegistrationSite { file, range }) in uncertain {
+        let scope = PluginScope::Class(class);
+        if !scopes.contains(&scope)
+            && scope_hooks_naming(db, scope)
+                .written_sites()
+                .next()
+                .is_some()
+            && !unread
+                .iter()
+                .any(|write| write.file == file && write.range == range)
+        {
+            unread.push(UnreadNamingWrite {
+                file,
+                range,
+                unread: UnreadNaming::Registration,
+            });
+        }
+    }
+    (scopes, unread)
 }
 
 /// the `conftest.py` files that apply to `module` and the plugins of its sessions, pytest's own
@@ -1701,16 +1823,20 @@ pub(super) fn module_hook_scopes<'db>(
         .flat_map(SessionPlugins::groups)
         .flatten()
     {
-        let is_pytests_own = match scope {
-            PluginScope::Module(file) => file_to_module(db, file.resolver_file(db))
-                .is_some_and(|plugin| plugin.name(db).first_component() == "_pytest"),
-            PluginScope::Class(_) => false,
-        };
-        if !is_pytests_own && !scopes.contains(scope) {
+        if !is_pytests_own_scope(db, *scope) && !scopes.contains(scope) {
             scopes.push(*scope);
         }
     }
     scopes
+}
+
+/// whether `scope` is one of pytest's own plugins, a module of the `_pytest` package
+fn is_pytests_own_scope<'db>(db: &'db dyn Db, scope: PluginScope<'db>) -> bool {
+    match scope {
+        PluginScope::Module(file) => file_to_module(db, file.resolver_file(db))
+            .is_some_and(|plugin| plugin.name(db).first_component() == "_pytest"),
+        PluginScope::Class(_) => false,
+    }
 }
 
 /// the `conftest.py` files and plugins a session that collects the project's tests loads, with
@@ -1739,7 +1865,7 @@ fn session_hook_scopes_query<'db>(
 
 /// whether the hook `hook` one of `scopes` implements may skip, deselect or remove the tests it
 /// sees: a body that may, or a binding of it that is not read. a `pytest_configure` may when it
-/// may change the options that select tests (see [`function_may_change_options`]), and a
+/// may change the options that select tests (see [`function_option_writes`]), and a
 /// `pytest_make_collect_report` when it may return a report in place of pytest's
 fn hooks_may_affect<'db>(db: &'db dyn Db, scopes: &[PluginScope<'db>], hook: &str) -> bool {
     scopes.iter().any(|scope| {
@@ -1778,7 +1904,13 @@ fn hooks_may_affect<'db>(db: &'db dyn Db, scopes: &[PluginScope<'db>], hook: &st
             !matches!(definition.kind(db), DefinitionKind::Function(_))
                 || !hook_decorators_keep_function(db, *definition)
                 || if hook == CONFIGURE_HOOK {
-                    function_may_change_options(db, *definition, spec)
+                    function_option_writes(
+                        db,
+                        *definition,
+                        spec,
+                        ConfigurationParameters::default(),
+                    )
+                    .selection
                 } else {
                     function_may_affect_items(db, *definition, spec)
                         || (hook == REPORT_HOOK && function_may_return_value(db, *definition))
@@ -1898,24 +2030,80 @@ const SELECTION_OPTIONS: [&str; 18] = [
     "asyncio_mode",
 ];
 
-/// whether calling the `pytest_configure` the function `function` defines may change the options
-/// that select tests: its body writes one of [`SELECTION_OPTIONS`] of an `argparse` namespace, as
-/// `config.option.markexpr = ...` does, or an attribute pytest's `Config` has, such as `option`
-/// itself, or one of either whose name is not a literal through `setattr` or `delattr`, or hands
-/// one to `vars`, or calls a function of the project whose body may. an attribute `Config` does not
+/// what calling a hook may write to the configuration pytest collects and selects tests by
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct OptionWrites<'db> {
+    /// whether it may change the options that select tests (see [`function_option_writes`])
+    selection: bool,
+    /// what it may add to the options pytest names tests by
+    naming: NamingWidening<'db>,
+}
+
+/// the string literals a value of `ty` may be, `None` where it may be another string
+fn string_literals<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<&'db str>> {
+    if let Some(literal) = ty.as_string_literal() {
+        return Some(vec![literal.value(db)]);
+    }
+    let union = ty.as_union()?;
+    union
+        .elements(db)
+        .iter()
+        .map(|element| element.as_string_literal().map(|literal| literal.value(db)))
+        .collect()
+}
+
+/// what calling the hook the function `function` defines may write to the configuration (see
+/// [`OptionWrites`]). the hook's parameters hold what its specification, `spec`, says. a function
+/// with no source to read may change the options that select tests, and adds nothing that is read
+/// to the naming options
+///
+/// it may change the options that select tests where its body writes one of
+/// [`SELECTION_OPTIONS`] of an `argparse` namespace, as `config.option.markexpr = ...` does, or
+/// an attribute pytest's `Config` has, such as `option` itself, or one of either whose name is not
+/// a literal through `setattr` or `delattr`, or hands one to `vars`. an attribute `Config` does not
 /// have, such as `config._started`, and an option a plugin adds, which pytest's own selection does
-/// not read, change nothing: a hook that reads one is read itself. a function with no source to
-/// read may. the hook's parameters hold what its specification, `spec`, says
+/// not read, change nothing: a hook that reads one is read itself
+///
+/// pytest reads its naming options, `python_files`, `python_classes` and `python_functions`, from
+/// the list `Config.getini` caches for each, as it collects each module, class and function, and
+/// `Config.addinivalue_line` appends to that list. so a hook adds to one through a call of
+/// `addinivalue_line` on what may be the configuration, or unbound on `Config`, the pattern its
+/// line names, for each literal its arguments may be. these are writes that are not read (see
+/// [`UnreadNamingWrite`]):
+///
+/// - a call of `addinivalue_line` whose option or line may be another string
+/// - the list `getini` returns for a naming option, or for one that is not a literal, where it is
+///   handed to other code: not only tested, compared with literals, iterated over, indexed or
+///   formatted into an f-string
+/// - either method read other than to call it, of what may be the configuration, through
+///   `getattr` given a literal of its name among them, or `getattr` of what is the configuration
+///   by its type given a name that may be one of them
+/// - a write of either method of `Config`, by name or through `setattr` or `delattr`
+/// - a call of `addinivalue_line` that adds a pattern, or of a function that does, which the
+///   function may not make each time it runs (see [`calls_on_every_way`]), and every such call of
+///   a generator function or a coroutine function, whose call runs none of its body
+/// - `inicfg` of the configuration handed to other code or written, which pytest 8 reads an
+///   option from until it has cached it
+///
+/// the options of the command line are not read for them once pytest is configured, so
+/// `config.option.override_ini` changes none, and the rest of the configuration's private state,
+/// such as `_inicache`, is pytest's own, outside what is read
+///
+/// a function of the project or of an installed package it calls is read in turn, whose writes
+/// are its writes. one whose writes that are not read are in a module that is not checked has
+/// them reported at the call. a function of pytest's own adds nothing to the naming options, but
+/// through `addinivalue_line` and the list `getini` returns, which are read where they are called
 #[salsa::tracked(
-    returns(copy),
-    cycle_initial = |_, _, _, _, _| false,
+    returns(ref),
+    cycle_initial = |_, _, _, _, _, _| OptionWrites::default(),
     heap_size = ruff_memory_usage::heap_size,
 )]
-fn function_may_change_options<'db>(
+fn function_option_writes<'db>(
     db: &'db dyn Db,
     function: Definition<'db>,
     spec: Option<Definition<'db>>,
-) -> bool {
+    configuration: ConfigurationParameters,
+) -> OptionWrites<'db> {
     /// what an expression may hold, of what holds the options
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Holder {
@@ -1931,18 +2119,67 @@ fn function_may_change_options<'db>(
         db: &'db dyn Db,
         env: ProgramEnvironment<'db>,
         typing: HookTyping<'db>,
+        /// the module of the function
+        file: ProgramFile<'db>,
         /// the scope of the function's body
         scope: ScopeId<'db>,
         /// pytest's `Config`
         config: Option<ClassLiteral<'db>>,
         /// `argparse`'s `Namespace`
         namespace: Option<ClassLiteral<'db>>,
-        may: bool,
+        found: OptionWrites<'db>,
+        /// the calls the function makes each time it runs (see [`calls_on_every_way`])
+        made: FxHashSet<TextRange>,
+        /// the names of the parameters that hold the configuration (see
+        /// [`ConfigurationParameters`])
+        configuration_parameters: Vec<Name>,
+        /// the bodies of the `for` statements of the function that run them once for each value
+        /// they are given, each a literal string, by the range of the name the loop binds (see
+        /// [`literal_loops`])
+        literal_loops: FxHashMap<TextRange, TextRange>,
+        /// the expressions whose value is only tested, compared with literals or iterated over,
+        /// which no code is handed. an expression is recorded as its parent is visited, before
+        /// the expression itself is
+        confined: FxHashSet<TextRange>,
     }
 
-    impl Writes<'_> {
+    impl<'db> Writes<'db> {
+        /// records what the clauses `generators` iterate over and test as only iterated over and
+        /// tested
+        fn confine_generators(&mut self, generators: &[ast::Comprehension]) {
+            for generator in generators {
+                self.confine(&generator.iter);
+                for condition in &generator.ifs {
+                    self.confine(condition);
+                }
+            }
+        }
+
+        /// records `expression` as one whose value is only tested, and the operands of a boolean
+        /// operation it is, which are only tested too
+        fn confine(&mut self, expression: &ast::Expr) {
+            self.confined.insert(expression.range());
+            if let ast::Expr::BoolOp(operation) = expression {
+                for value in &operation.values {
+                    self.confine(value);
+                }
+            }
+        }
+
+        /// records a write to the naming options at `range` that is not read
+        fn unread(&mut self, range: TextRange, unread: UnreadNaming) {
+            self.found.naming.record_unread(UnreadNamingWrite {
+                file: self.file,
+                range,
+                unread,
+            });
+        }
+
         fn holder(&self, expression: &ast::Expr) -> Holder {
-            let ty = self.typing.type_of(expression);
+            self.holder_of(self.typing.type_of(expression))
+        }
+
+        fn holder_of(&self, ty: Type<'db>) -> Holder {
             let Some(class) = ty.nominal_class(self.db, &self.env) else {
                 return Holder::Neither;
             };
@@ -1958,45 +2195,360 @@ fn function_may_change_options<'db>(
             Holder::Neither
         }
 
-        /// whether writing the attribute `name` of what `holder` holds may change the options that
-        /// select tests, `None` for a name that is not known
-        fn writes_attribute(&self, holder: Holder, name: Option<&str>) -> bool {
+        /// whether `expression` may hold `Config` or a subclass of it, through which a method is
+        /// called unbound, as `Config.addinivalue_line(config, ...)` and
+        /// `type(config).addinivalue_line(config, ...)` call it: a class whose instances may be
+        /// the configuration (see [`super::markers::may_be_config`])
+        fn holds_config_class(&self, expression: &ast::Expr) -> bool {
+            let instance = match self.typing.type_of(expression) {
+                Type::ClassLiteral(class) => class.to_non_generic_instance(self.db, &self.env),
+                Type::SubclassOf(subclass) => subclass.to_instance(self.db, &self.env),
+                _ => return false,
+            };
+            super::markers::may_be_config(self.db, &self.env, instance, self.config)
+        }
+
+        /// whether the configuration's `Config` has the attribute `name`
+        fn config_has(&self, name: &str) -> bool {
+            self.config.is_some_and(|config| {
+                matches!(
+                    config
+                        .to_non_generic_instance(self.db, &self.env)
+                        .member(self.db, &self.env, name)
+                        .place,
+                    crate::place::Place::Defined(_)
+                )
+            })
+        }
+
+        /// reads a write at `range` of the attribute `name` of what `holder` holds, `None` for a
+        /// name that is not written as a literal
+        fn write_attribute(&mut self, holder: Holder, name: Option<&str>, range: TextRange) {
             match (holder, name) {
-                (Holder::Neither, _) => false,
-                (_, None) => true,
-                (Holder::Namespace, Some(name)) => SELECTION_OPTIONS.contains(&name),
-                (Holder::Config, Some(name)) => self.config.is_some_and(|config| {
-                    matches!(
-                        config
-                            .to_non_generic_instance(self.db, &self.env)
-                            .member(self.db, &self.env, name)
-                            .place,
-                        crate::place::Place::Defined(_)
-                    )
-                }),
+                (Holder::Neither, _) => {}
+                (Holder::Namespace, None) => self.found.selection = true,
+                (Holder::Config, None) => self.found.selection = true,
+                (Holder::Namespace, Some(name)) => {
+                    self.found.selection |= SELECTION_OPTIONS.contains(&name);
+                }
+                (Holder::Config, Some(name)) => {
+                    if self.config_has(name) {
+                        self.found.selection = true;
+                        if NAMING_METHODS.contains(&name) {
+                            self.unread(range, UnreadNaming::ConfigAttribute);
+                        }
+                    }
+                }
             }
         }
 
-        fn writes_options(&self, target: &ast::Expr) -> bool {
+        fn write(&mut self, target: &ast::Expr) {
             match target {
-                ast::Expr::Attribute(attribute) => self
-                    .writes_attribute(self.holder(&attribute.value), Some(attribute.attr.as_str())),
-                ast::Expr::Subscript(subscript) => self.holder(&subscript.value) != Holder::Neither,
+                ast::Expr::Attribute(attribute) => {
+                    let holder = self.holder(&attribute.value);
+                    self.write_attribute(holder, Some(attribute.attr.as_str()), attribute.range());
+                }
+                ast::Expr::Subscript(subscript) => {
+                    if self.holder(&subscript.value) != Holder::Neither {
+                        self.found.selection = true;
+                    }
+                }
                 ast::Expr::Tuple(ast::ExprTuple { elts, .. })
                 | ast::Expr::List(ast::ExprList { elts, .. }) => {
-                    elts.iter().any(|element| self.writes_options(element))
+                    for element in elts {
+                        self.write(element);
+                    }
                 }
-                ast::Expr::Starred(starred) => self.writes_options(&starred.value),
-                _ => false,
+                ast::Expr::Starred(starred) => self.write(&starred.value),
+                _ => {}
+            }
+        }
+
+        /// whether `expression` may hold the configuration, as a value whose type the checker
+        /// cannot see into may (see [`super::markers::may_be_config`])
+        fn may_be_config(&self, expression: &ast::Expr) -> bool {
+            super::markers::may_be_config(
+                self.db,
+                &self.env,
+                self.typing.type_of(expression),
+                self.config,
+            )
+        }
+
+        /// whether `expression` holds the configuration: a value its type makes pytest's `Config`
+        /// or a subclass of it, or a name whose only binding reaching it is one of the parameters
+        /// that hold the configuration
+        fn is_config(&self, expression: &ast::Expr) -> bool {
+            if self.holder(expression) == Holder::Config {
+                return true;
+            }
+            let ast::Expr::Name(name) = expression else {
+                return false;
+            };
+            let [definition] =
+                super::marks::statically_reaching_definitions(self.db, self.scope, name)[..]
+            else {
+                return false;
+            };
+            definition.scope(self.db) == self.scope
+                && matches!(
+                    definition.kind(self.db),
+                    DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(..))
+                )
+                && self.configuration_parameters.contains(&name.id)
+        }
+
+        /// the parameters of `callee`, the function `call` calls, that `call` passes the
+        /// configuration to (see [`ConfigurationParameters`]). a decorated function may be called
+        /// with other arguments than the call's
+        fn configuration_passed(
+            &self,
+            call: &ast::ExprCall,
+            callee: Definition<'db>,
+        ) -> ConfigurationParameters {
+            let DefinitionKind::Function(node) = callee.kind(self.db) else {
+                return ConfigurationParameters::default();
+            };
+            let parsed = parsed_module(self.db, callee.python_file(self.db)).load(self.db);
+            let node = node.node(&parsed);
+            if !node.decorator_list.is_empty() {
+                return ConfigurationParameters::default();
+            }
+            let parameters = &node.parameters;
+            let positional = parameters.posonlyargs.len() + parameters.args.len();
+            let mut passed = ConfigurationParameters::default();
+            for (index, argument) in call.arguments.args.iter().enumerate() {
+                // what an unpacked argument fills is not known, nor what any argument after it
+                // fills
+                if argument.is_starred_expr() || index >= positional {
+                    break;
+                }
+                if self.is_config(argument) {
+                    passed.add(index);
+                }
+            }
+            for keyword in &call.arguments.keywords {
+                if let Some(name) = &keyword.arg
+                    && let Some(index) = parameters
+                        .iter_non_variadic_params()
+                        .position(|parameter| parameter.name().id == name.id)
+                    && index >= parameters.posonlyargs.len()
+                    && self.is_config(&keyword.value)
+                {
+                    passed.add(index);
+                }
+            }
+            passed
+        }
+
+        /// how the argument `argument` of `call` passes the string literals `literals` its type
+        /// may be
+        fn passes(&self, call: &ast::ExprCall, argument: &ast::Expr, literals: &[&str]) -> Passed {
+            if literals.len() == 1 {
+                return Passed::One;
+            }
+            let ast::Expr::Name(name) = argument else {
+                return Passed::OneOf;
+            };
+            let [definition] =
+                super::marks::statically_reaching_definitions(self.db, self.scope, name)[..]
+            else {
+                return Passed::OneOf;
+            };
+            if definition.scope(self.db) != self.scope {
+                return Passed::OneOf;
+            }
+            let DefinitionKind::For(target) = definition.kind(self.db) else {
+                return Passed::OneOf;
+            };
+            let parsed = parsed_module(self.db, self.file.python_file(self.db)).load(self.db);
+            // the loop's `else` runs once, with the last value
+            match self.literal_loops.get(&target.target(&parsed).range()) {
+                Some(body) if body.contains_range(call.range()) => Passed::Each(*body),
+                _ => Passed::OneOf,
+            }
+        }
+
+        /// whether the attribute name `name`, an argument of `getattr`, `setattr` or `delattr`,
+        /// may be one of [`NAMING_METHODS`]: one of the literals its type may be, or a string that
+        /// is not a literal. a call missing it raises
+        fn may_name_naming_method(&self, name: Option<&ast::Expr>) -> bool {
+            name.is_some_and(|name| {
+                self.literals(name)
+                    .is_none_or(|names| names.iter().any(|name| NAMING_METHODS.contains(name)))
+            })
+        }
+
+        /// whether the attribute name `name` is a literal that may be one of [`NAMING_METHODS`]
+        fn names_naming_method(&self, name: Option<&ast::Expr>) -> bool {
+            name.and_then(|name| self.literals(name))
+                .is_some_and(|names| names.iter().any(|name| NAMING_METHODS.contains(name)))
+        }
+
+        /// the string literals the argument `expression` may be, `None` where it may be another
+        /// string
+        fn literals(&self, expression: &ast::Expr) -> Option<Vec<&'db str>> {
+            string_literals(self.db, self.typing.type_of(expression))
+        }
+
+        /// reads `receiver.addinivalue_line(name, line)`, which adds `line` to the option `name`
+        /// where `receiver` is the configuration, its arguments starting at the positional
+        /// argument `offset`, past the configuration a call of the unbound method is given, which
+        /// is then `receiver`
+        fn add_line(&mut self, call: &ast::ExprCall, receiver: Option<&ast::Expr>, offset: usize) {
+            let arguments = &call.arguments;
+            if arguments.args.iter().any(ast::Expr::is_starred_expr)
+                || arguments
+                    .keywords
+                    .iter()
+                    .any(|keyword| keyword.arg.is_none())
+            {
+                self.unread(call.range(), UnreadNaming::Line(None));
+                return;
+            }
+            // a call missing either argument raises, and adds nothing
+            let (Some(name), Some(line)) = (
+                arguments.find_argument_value("name", offset),
+                arguments.find_argument_value("line", offset + 1),
+            ) else {
+                return;
+            };
+            let Some(names) = self.literals(name) else {
+                self.unread(call.range(), UnreadNaming::Line(None));
+                return;
+            };
+            let options: Vec<NamingOption> = names
+                .iter()
+                .copied()
+                .filter_map(NamingOption::named)
+                .collect();
+            let Some(lines) = self.literals(line) else {
+                if let [option] = options.as_slice() {
+                    self.unread(call.range(), UnreadNaming::Line(Some(*option)));
+                } else if !options.is_empty() {
+                    self.unread(call.range(), UnreadNaming::Line(None));
+                }
+                return;
+            };
+            if options.is_empty() || lines.is_empty() {
+                return;
+            }
+            if !self.made.contains(&call.range()) {
+                self.unread(call.range(), UnreadNaming::Conditional);
+                return;
+            }
+            if !receiver.is_some_and(|receiver| self.is_config(receiver)) {
+                self.unread(call.range(), UnreadNaming::Receiver);
+                return;
+            }
+            // a run passes one of the literals an argument may be, but where a loop passes each,
+            // and two loops each combination of theirs
+            let each = match (
+                self.passes(call, name, &names),
+                self.passes(call, line, &lines),
+            ) {
+                (Passed::OneOf, _) | (_, Passed::OneOf) => false,
+                (Passed::Each(first), Passed::Each(second)) => first != second,
+                _ => true,
+            };
+            if !each {
+                self.unread(call.range(), UnreadNaming::OneOf);
+                return;
+            }
+            for option in &options {
+                for line in &lines {
+                    self.found.naming.patterns.option_mut(*option).add(line);
+                }
+            }
+            self.found.naming.record_written(NamingSite {
+                file: self.file,
+                range: call.range(),
+            });
+        }
+
+        /// reads `config.getini(name)`, whose list may be added to where `name` may be one of the
+        /// naming options or a string that is not a literal, its arguments starting at the
+        /// positional argument `offset` (see [`Self::add_line`])
+        fn get_option(&mut self, call: &ast::ExprCall, offset: usize) {
+            // a list no code is handed is not added to
+            if self.confined.contains(&call.range()) {
+                return;
+            }
+            let arguments = &call.arguments;
+            let names = arguments
+                .find_argument_value("name", offset)
+                .filter(|_| {
+                    !arguments.args.iter().any(ast::Expr::is_starred_expr)
+                        && arguments
+                            .keywords
+                            .iter()
+                            .all(|keyword| keyword.arg.is_some())
+                })
+                .and_then(|name| self.literals(name));
+            let Some(names) = names else {
+                self.unread(call.range(), UnreadNaming::List(None));
+                return;
+            };
+            let options: Vec<NamingOption> =
+                names.into_iter().filter_map(NamingOption::named).collect();
+            if let [option] = options.as_slice() {
+                self.unread(call.range(), UnreadNaming::List(Some(*option)));
+            } else if !options.is_empty() {
+                self.unread(call.range(), UnreadNaming::List(None));
+            }
+        }
+
+        /// reads what calling `callee` at `call` writes, one of `callees`, what the call resolves
+        /// to (see [`calls_alone`])
+        fn call_function(
+            &mut self,
+            call: &ast::ExprCall,
+            callee: Definition<'db>,
+            callees: &[Resolved<'db>],
+        ) {
+            let file = callee.program_file(self.db);
+            let configuration = self.configuration_passed(call, callee);
+            let writes = function_option_writes(self.db, callee, None, configuration);
+            self.found.selection |= writes.selection;
+            if super::markers::is_pytests_own(self.db, file) {
+                return;
+            }
+            let naming = &writes.naming;
+            // a write in a module that is not checked is reported where the call is
+            let is_checked = |file: ProgramFile<'db>| self.db.should_check_file(file.file(self.db));
+            if !self.made.contains(&call.range()) {
+                if naming.written_sites().next().is_some() {
+                    self.unread(call.range(), UnreadNaming::Conditional);
+                }
+            } else if naming.written_sites().next().is_some()
+                && !calls_alone(self.db, self.scope, &call.func, callees)
+            {
+                self.unread(call.range(), UnreadNaming::Callee);
+            } else {
+                self.found.naming.patterns.merge(&naming.patterns);
+                for site in naming.written_sites() {
+                    self.found.naming.record_written(if is_checked(site.file) {
+                        site
+                    } else {
+                        NamingSite {
+                            file: self.file,
+                            range: call.range(),
+                        }
+                    });
+                }
+            }
+            for write in &naming.unread {
+                if is_checked(write.file) {
+                    self.found.naming.record_unread(write.clone());
+                } else {
+                    self.unread(call.range(), UnreadNaming::Call);
+                }
             }
         }
     }
 
     impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Writes<'_> {
         fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
-            if self.may {
-                return;
-            }
             let written: Vec<&ast::Expr> = match statement {
                 ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => return,
                 ast::Stmt::Assign(assign) => assign.targets.iter().collect(),
@@ -2005,24 +2557,128 @@ fn function_may_change_options<'db>(
                 ast::Stmt::Delete(delete) => delete.targets.iter().collect(),
                 _ => Vec::new(),
             };
-            if written.iter().any(|target| self.writes_options(target)) {
-                self.may = true;
-                return;
+            for target in written {
+                self.write(target);
+            }
+            match statement {
+                ast::Stmt::For(statement) => self.confine(&statement.iter),
+                ast::Stmt::While(statement) => self.confine(&statement.test),
+                ast::Stmt::Assert(statement) => self.confine(&statement.test),
+                ast::Stmt::If(statement) => {
+                    self.confine(&statement.test);
+                    for clause in &statement.elif_else_clauses {
+                        if let Some(test) = &clause.test {
+                            self.confine(test);
+                        }
+                    }
+                }
+                _ => {}
             }
             ruff_python_ast::visitor::walk_stmt(self, statement);
         }
 
         fn visit_expr(&mut self, expression: &'ast ast::Expr) {
-            if self.may {
-                return;
+            match expression {
+                // either method read other than to call it, as `add = config.addinivalue_line`
+                // does, may be called with anything
+                ast::Expr::Attribute(attribute)
+                    if attribute.ctx.is_load()
+                        && NAMING_METHODS.contains(&attribute.attr.as_str())
+                        && (self.may_be_config(&attribute.value)
+                            || self.holds_config_class(&attribute.value)) =>
+                {
+                    self.unread(attribute.range(), UnreadNaming::Method);
+                }
+                // the mapping pytest reads an option from where it has not read it yet, which
+                // pytest 8 does for each option it is first asked for. reading an item of it or
+                // only testing or iterating over it changes nothing
+                ast::Expr::Attribute(attribute)
+                    if attribute.ctx.is_load()
+                        && attribute.attr.as_str() == CONFIG_FILE_OPTIONS
+                        && self.holder(&attribute.value) == Holder::Config
+                        && !self.confined.contains(&attribute.range()) =>
+                {
+                    self.unread(attribute.range(), UnreadNaming::ConfigAttribute);
+                }
+                // reading an item hands the value to no code but its type's, which for the list
+                // pytest keeps an option in is the builtin `list`'s
+                ast::Expr::Subscript(subscript) if subscript.ctx.is_load() => {
+                    self.confine(&subscript.value);
+                }
+                // a value formatted into an f-string is handed to its type's `__format__` alone
+                ast::Expr::FString(fstring) => {
+                    for element in fstring.value.elements() {
+                        if let ast::InterpolatedStringElement::Interpolation(interpolation) =
+                            element
+                        {
+                            self.confine(&interpolation.expression);
+                        }
+                    }
+                }
+                // a comparison with literals, or displays of them, hands the other operand to no
+                // code but theirs
+                ast::Expr::Compare(compare) => {
+                    let operands = &compare.operands;
+                    for (index, operand) in operands.iter().enumerate() {
+                        if operands
+                            .iter()
+                            .enumerate()
+                            .all(|(other, value)| other == index || is_inert_operand(value))
+                        {
+                            self.confine(operand);
+                        }
+                    }
+                }
+                ast::Expr::UnaryOp(operation) if operation.op == ast::UnaryOp::Not => {
+                    self.confine(&operation.operand);
+                }
+                ast::Expr::If(conditional) => self.confine(&conditional.test),
+                ast::Expr::ListComp(ast::ExprListComp { generators, .. })
+                | ast::Expr::SetComp(ast::ExprSetComp { generators, .. })
+                | ast::Expr::Generator(ast::ExprGenerator { generators, .. }) => {
+                    self.confine_generators(generators);
+                }
+                ast::Expr::DictComp(comprehension) => {
+                    self.confine_generators(&comprehension.generators);
+                }
+                _ => {}
             }
             if let ast::Expr::Call(call) = expression {
+                // pytest's own methods of the configuration that add to its naming options, read
+                // where they are called rather than through their bodies
+                if let ast::Expr::Attribute(attribute) = call.func.as_ref()
+                    && NAMING_METHODS.contains(&attribute.attr.as_str())
+                    && let Some(offset) = if self.may_be_config(&attribute.value) {
+                        Some(0)
+                    } else if self.holds_config_class(&attribute.value) {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                {
+                    if attribute.attr.as_str() == "addinivalue_line" {
+                        let receiver = if offset == 0 {
+                            Some(&*attribute.value)
+                        } else {
+                            call.arguments
+                                .args
+                                .first()
+                                .filter(|receiver| !receiver.is_starred_expr())
+                        };
+                        self.add_line(call, receiver, offset);
+                    } else {
+                        self.get_option(call, offset);
+                    }
+                    self.visit_expr(&attribute.value);
+                    ruff_python_ast::visitor::walk_arguments(self, &call.arguments);
+                    return;
+                }
                 let first = call.arguments.args.first();
                 // what is called is read through what the names it is spelled with resolve to,
                 // which types nothing, a name bound nowhere being a builtin
                 let mut visited = FxHashSet::default();
                 let callees = resolved_values(self.db, self.scope, &call.func, &mut visited);
-                let may = if callees.is_empty()
+                if callees.is_empty()
                     && let ast::Expr::Name(name) = call.func.as_ref()
                     && super::marks::statically_reaching_definitions(self.db, self.scope, name)
                         .is_empty()
@@ -2031,46 +2687,80 @@ fn function_may_change_options<'db>(
                     let holder = self.holder(first);
                     match name.id.as_str() {
                         "setattr" | "delattr" => {
-                            let attribute = match call.arguments.args.get(1) {
+                            let attribute = call.arguments.args.get(1);
+                            let written = match attribute {
                                 Some(ast::Expr::StringLiteral(literal)) => {
                                     Some(literal.value.to_str())
                                 }
                                 _ => None,
                             };
-                            self.writes_attribute(holder, attribute)
+                            self.write_attribute(holder, written, call.range());
+                            // the attribute's name is read by its type, a literal or any string
+                            if holder == Holder::Config && self.may_name_naming_method(attribute) {
+                                self.unread(call.range(), UnreadNaming::ConfigAttribute);
+                            }
                         }
-                        "vars" => holder != Holder::Neither,
-                        _ => false,
+                        "vars" => {
+                            if holder != Holder::Neither {
+                                self.found.selection = true;
+                            }
+                        }
+                        // either method read by its name, as reading the attribute is, of what
+                        // may be the configuration. a name that may be any attribute is read of
+                        // what is the configuration by its type, as `config` of a hook is
+                        "getattr"
+                            if (holder == Holder::Config
+                                && self.may_name_naming_method(call.arguments.args.get(1)))
+                                || (self.may_be_config(first)
+                                    && self.names_naming_method(call.arguments.args.get(1))) =>
+                        {
+                            self.unread(call.range(), UnreadNaming::Method);
+                        }
+                        name if READING_BUILTINS.contains(&name) => {
+                            for argument in &call.arguments.args {
+                                self.confine(argument);
+                            }
+                        }
+                        _ => {}
                     }
                 } else {
-                    callees.into_iter().any(|callee| match callee {
-                        Resolved::Definition(callee) => {
-                            matches!(callee.kind(self.db), DefinitionKind::Function(_))
-                                && !super::is_standard_library(
-                                    self.db,
-                                    callee.program_file(self.db),
-                                )
-                                && function_may_change_options(self.db, callee, None)
+                    for callee in &callees {
+                        let Resolved::Definition(callee) = callee else {
+                            continue;
+                        };
+                        if !matches!(callee.kind(self.db), DefinitionKind::Function(_))
+                            || super::is_standard_library(self.db, callee.program_file(self.db))
+                        {
+                            continue;
                         }
-                        Resolved::Module(..) => false,
-                    })
-                };
-                if may {
-                    self.may = true;
-                    return;
+                        self.call_function(call, *callee, &callees);
+                    }
+                }
+                // a string's `join` reads the strings it is given, and keeps none of what holds
+                // them
+                if let ast::Expr::Attribute(attribute) = call.func.as_ref()
+                    && attribute.attr.as_str() == "join"
+                    && attribute.value.is_string_literal_expr()
+                    && let [argument] = &call.arguments.args[..]
+                    && call.arguments.keywords.is_empty()
+                {
+                    self.confine(argument);
                 }
             }
             ruff_python_ast::visitor::walk_expr(self, expression);
         }
     }
 
-    let _home =
-        super::project::HomeComputation::enter("pytest::nodes::function_may_change_options");
+    let _home = super::project::HomeComputation::enter("pytest::nodes::function_option_writes");
+    let unreadable = OptionWrites {
+        selection: true,
+        naming: NamingWidening::default(),
+    };
     let DefinitionKind::Function(node) = function.kind(db) else {
-        return true;
+        return unreadable;
     };
     if function.file(db).is_stub(db) {
-        return true;
+        return unreadable;
     }
     let file = function.program_file(db);
     let class_of = |module: &str, name: &str| {
@@ -2085,19 +2775,822 @@ fn function_may_change_options<'db>(
     let namespace = class_of("argparse", "Namespace");
     let parsed = parsed_module(db, function.python_file(db)).load(db);
     let node = node.node(&parsed);
+    let index = semantic_index(db, file);
+    // pluggy calls a generator function or a coroutine function that is a hook without running its
+    // body, and refuses a wrapper, which it would run, for a historic hook, as each of
+    // `PRE_COLLECTION_HOOKS` is
+    let made = if node.is_async
+        || index
+            .node_scope(NodeWithScopeRef::Function(node))
+            .is_generator_function(index)
+    {
+        FxHashSet::default()
+    } else {
+        calls_on_every_way(&node.body)
+    };
+    let typing = HookTyping::new(db, function, node, spec);
+    let literal_loops = literal_loops(&typing, &node.body);
     let mut writes = Writes {
         db,
         env: ProgramEnvironment::from_file(file),
-        typing: HookTyping::new(db, function, node, spec),
+        typing,
+        file,
         scope: semantic_index(db, file)
             .node_scope(NodeWithScopeRef::Function(node))
             .to_scope_id(db, file),
         config,
         namespace,
-        may: false,
+        found: OptionWrites::default(),
+        made,
+        configuration_parameters: node
+            .parameters
+            .iter_non_variadic_params()
+            .enumerate()
+            .filter(|(index, _)| configuration.contains(*index))
+            .map(|(_, parameter)| parameter.name().id.clone())
+            .collect(),
+        literal_loops,
+        confined: FxHashSet::default(),
     };
     ruff_python_ast::visitor::Visitor::visit_body(&mut writes, &node.body);
-    writes.may
+    writes.found
+}
+
+/// the parameters of a function that hold pytest's configuration, by their index among the
+/// parameters that are not variadic, as every call reading the function passes it to them: a
+/// helper a hook calls as `helper(config)`. a parameter past the 64th is never one
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Hash, get_size2::GetSize)]
+pub(super) struct ConfigurationParameters(u64);
+
+impl ConfigurationParameters {
+    fn add(&mut self, index: usize) {
+        if let Some(bit) = u32::try_from(index)
+            .ok()
+            .and_then(|index| 1u64.checked_shl(index))
+        {
+            self.0 |= bit;
+        }
+    }
+
+    fn contains(self, index: usize) -> bool {
+        u32::try_from(index)
+            .ok()
+            .and_then(|index| 1u64.checked_shl(index))
+            .is_some_and(|bit| self.0 & bit != 0)
+    }
+}
+
+/// how a call passes an argument whose type is a union of literals (see
+/// [`function_option_writes`])
+#[derive(Clone, Copy)]
+enum Passed {
+    /// the one literal it is
+    One,
+    /// each of them, one in each run of the body of the `for` at the range
+    Each(TextRange),
+    /// one of them, which may be any
+    OneOf,
+}
+
+/// the builtins that read the list they are handed and keep nothing through which it can be added
+/// to
+const READING_BUILTINS: [&str; 17] = [
+    "len",
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "sorted",
+    "print",
+    "str",
+    "repr",
+    "bool",
+    "any",
+    "all",
+    "min",
+    "max",
+    "isinstance",
+    "id",
+    "type",
+];
+
+/// the bodies of the `for` statements of `body` that run them once for each value of a display of
+/// string literals, by the range of the name each binds (see [`runs_for_each_value`]), typed by
+/// `typing`. a nested function or class is not read
+fn literal_loops(typing: &HookTyping<'_>, body: &[ast::Stmt]) -> FxHashMap<TextRange, TextRange> {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+
+    struct Loops<'a, 'db> {
+        typing: &'a HookTyping<'db>,
+        found: FxHashMap<TextRange, TextRange>,
+    }
+
+    impl<'ast> StatementVisitor<'ast> for Loops<'_, '_> {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            match statement {
+                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => return,
+                ast::Stmt::For(ast::StmtFor {
+                    target, iter, body, ..
+                }) if target.is_name_expr() && runs_for_each_value(statement) => {
+                    let (ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+                    | ast::Expr::List(ast::ExprList { elts, .. })
+                    | ast::Expr::Set(ast::ExprSet { elts, .. })) = iter.as_ref()
+                    else {
+                        return;
+                    };
+                    if let (Some(first), Some(last)) = (body.first(), body.last())
+                        && elts.iter().all(|element| {
+                            self.typing.type_of(element).as_string_literal().is_some()
+                        })
+                    {
+                        self.found
+                            .insert(target.range(), TextRange::new(first.start(), last.end()));
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, statement);
+        }
+    }
+
+    let mut loops = Loops {
+        typing,
+        found: FxHashMap::default(),
+    };
+    loops.visit_body(body);
+    loops.found
+}
+
+/// whether the call of `callee`, written in `scope`, which resolves to `callees`, calls the one
+/// function it resolves to on every run: its name is bound to that function alone, and both what
+/// the name is bound by and the function's own binding are made once and for all (see
+/// [`binds_surely`]). an attribute is read through what its module binds
+fn calls_alone<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    callee: &ast::Expr,
+    callees: &[Resolved<'db>],
+) -> bool {
+    let [Resolved::Definition(function)] = callees else {
+        return false;
+    };
+    if !binds_surely(db, *function) {
+        return false;
+    }
+    match callee {
+        ast::Expr::Name(name) => matches!(
+            super::marks::statically_reaching_definitions(db, scope, name)[..],
+            [binding] if binds_surely(db, binding)
+        ),
+        _ => true,
+    }
+}
+
+/// the methods of pytest's `Config` through which a hook adds to its naming options
+const NAMING_METHODS: [&str; 2] = ["addinivalue_line", "getini"];
+
+/// the attribute of pytest's `Config` holding the options its configuration file sets
+const CONFIG_FILE_OPTIONS: &str = "inicfg";
+
+/// whether `expression` is a literal, or a display of literals, whose comparison with another
+/// value runs no code but its own type's
+fn is_inert_operand(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::List(ast::ExprList { elts, .. })
+        | ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+        | ast::Expr::Set(ast::ExprSet { elts, .. }) => elts.iter().all(is_inert_operand),
+        expression => expression.is_literal_expr(),
+    }
+}
+
+/// the calls a function whose body is `body` makes each time it runs: those no `return` before
+/// them may skip, outside what may not run each time the statement or expression holding it does:
+///
+/// - a branch of an `if`, the body and `else` of a loop, the case of a `match` and a conditional
+///   expression's branch. a `for` over a display of one or more values, none of them starred,
+///   whose body has no `break`, `continue` or `return`, runs its body and its `else` for each
+///   value, so that a call there is made with each value the loop's target may be
+/// - the body, handlers and `else` of a `try`, and the body of a `with`, whose context manager may
+///   suppress what a statement before the call raises, and an `assert`, which `-O` leaves out
+/// - an operand of a boolean operation past the first, a comparison's past its second, what a
+///   comprehension computes past its first iterable, and a `lambda`
+///
+/// a `raise` the function does not catch leaves the hook it is called from, which pytest does not
+/// catch, so that a run that collects any test made every call before it. a nested function or
+/// class is not read, as [`function_option_writes`] does not read it
+fn calls_on_every_way(body: &[ast::Stmt]) -> FxHashSet<TextRange> {
+    use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+
+    #[derive(Default)]
+    struct Calls {
+        /// how many of the parts that may not run enclose what is visited
+        conditional: usize,
+        /// whether a `return` has been visited, which may skip what follows it
+        returned: bool,
+        made: FxHashSet<TextRange>,
+    }
+
+    impl Calls {
+        /// visits what `visit` visits as what may not run. what is visited again here is first
+        /// visited as what always runs, and stays made
+        fn conditionally(&mut self, visit: impl FnOnce(&mut Self)) {
+            self.conditional += 1;
+            visit(self);
+            self.conditional -= 1;
+        }
+    }
+
+    impl<'ast> Visitor<'ast> for Calls {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            match statement {
+                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+                ast::Stmt::Return(_) => {
+                    walk_stmt(self, statement);
+                    self.returned = true;
+                }
+                ast::Stmt::If(ast::StmtIf { test, .. })
+                | ast::Stmt::While(ast::StmtWhile { test, .. }) => {
+                    self.visit_expr(test);
+                    self.conditionally(|calls| walk_stmt(calls, statement));
+                }
+                ast::Stmt::For(ast::StmtFor { iter, .. }) if !runs_for_each_value(statement) => {
+                    self.visit_expr(iter);
+                    self.conditionally(|calls| walk_stmt(calls, statement));
+                }
+                ast::Stmt::With(with) => {
+                    for item in &with.items {
+                        self.visit_expr(&item.context_expr);
+                    }
+                    self.conditionally(|calls| walk_stmt(calls, statement));
+                }
+                ast::Stmt::Match(ast::StmtMatch { subject, .. }) => {
+                    self.visit_expr(subject);
+                    self.conditionally(|calls| walk_stmt(calls, statement));
+                }
+                ast::Stmt::Try(ast::StmtTry { finalbody, .. }) => {
+                    self.conditionally(|calls| walk_stmt(calls, statement));
+                    self.visit_body(finalbody);
+                }
+                ast::Stmt::Assert(_) => self.conditionally(|calls| walk_stmt(calls, statement)),
+                _ => walk_stmt(self, statement),
+            }
+        }
+
+        fn visit_expr(&mut self, expression: &'ast ast::Expr) {
+            if expression.is_call_expr() && self.conditional == 0 && !self.returned {
+                self.made.insert(expression.range());
+            }
+            match expression {
+                ast::Expr::BoolOp(ast::ExprBoolOp { values, .. }) => {
+                    if let Some(first) = values.first() {
+                        self.visit_expr(first);
+                    }
+                }
+                ast::Expr::Compare(ast::ExprCompare { operands, .. }) => {
+                    for operand in operands.iter().take(2) {
+                        self.visit_expr(operand);
+                    }
+                }
+                ast::Expr::If(ast::ExprIf { test, .. }) => self.visit_expr(test),
+                ast::Expr::ListComp(ast::ExprListComp { generators, .. })
+                | ast::Expr::SetComp(ast::ExprSetComp { generators, .. })
+                | ast::Expr::Generator(ast::ExprGenerator { generators, .. }) => {
+                    if let Some(first) = generators.first() {
+                        self.visit_expr(&first.iter);
+                    }
+                }
+                ast::Expr::DictComp(comprehension) => {
+                    if let Some(first) = comprehension.generators.first() {
+                        self.visit_expr(&first.iter);
+                    }
+                }
+                ast::Expr::Lambda(_) => {}
+                _ => {
+                    walk_expr(self, expression);
+                    return;
+                }
+            }
+            self.conditionally(|calls| walk_expr(calls, expression));
+        }
+    }
+
+    let mut calls = Calls::default();
+    calls.visit_body(body);
+    calls.made
+}
+
+/// whether `statement` is a `for` that runs its body and its `else` once for each value it is
+/// given, on every way through it: a loop over a display of one or more values, none of them
+/// starred, whose body has no `break` or `continue` of the loop and no `return`
+fn runs_for_each_value(statement: &ast::Stmt) -> bool {
+    use ruff_python_ast::visitor::{Visitor, walk_stmt};
+
+    /// whether a statement visited may leave the loop before it has run for each value
+    #[derive(Default)]
+    struct Leaves {
+        /// how many loops inside the loop enclose what is visited, of which a `break` or a
+        /// `continue` leaves only the innermost
+        nested: usize,
+        leaves: bool,
+    }
+
+    impl<'ast> Visitor<'ast> for Leaves {
+        fn visit_stmt(&mut self, statement: &'ast ast::Stmt) {
+            match statement {
+                ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+                ast::Stmt::Return(_) => self.leaves = true,
+                ast::Stmt::Break(_) | ast::Stmt::Continue(_) => self.leaves |= self.nested == 0,
+                // a `break` in a loop's `else` leaves the loop around it
+                ast::Stmt::For(ast::StmtFor { body, orelse, .. })
+                | ast::Stmt::While(ast::StmtWhile { body, orelse, .. }) => {
+                    self.nested += 1;
+                    self.visit_body(body);
+                    self.nested -= 1;
+                    self.visit_body(orelse);
+                }
+                _ => walk_stmt(self, statement),
+            }
+        }
+    }
+
+    let ast::Stmt::For(ast::StmtFor {
+        is_async: false,
+        iter,
+        body,
+        ..
+    }) = statement
+    else {
+        return false;
+    };
+    let (ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+    | ast::Expr::List(ast::ExprList { elts, .. })
+    | ast::Expr::Set(ast::ExprSet { elts, .. })) = iter.as_ref()
+    else {
+        return false;
+    };
+    if elts.is_empty() || elts.iter().any(ast::Expr::is_starred_expr) {
+        return false;
+    }
+    let mut leaves = Leaves::default();
+    leaves.visit_body(body);
+    !leaves.leaves
+}
+
+/// the hooks pytest is sure to call for a plugin as it registers it, and so before it collects
+/// any test the plugin sees: the hooks `_pytest/hookspec.py` declares `historic=True` in pytest
+/// 8.0 to 9.2 whose historic call pytest makes before any plugin but its own is registered. pluggy
+/// calls a historic hook of a plugin registered after that call as it registers the plugin
+/// (`HookCaller._maybe_apply_history`), and pytest makes these calls before it collects
+/// (`Config.__init__` for `pytest_addoption`, `Config.parse` for `pytest_addhooks`,
+/// `PytestPluginManager.register` for `pytest_plugin_registered`, and `Config._do_configure`,
+/// which `wrap_session` calls before `pytest_collection`, for `pytest_configure`)
+///
+/// `pytest_warning_recorded` is historic too, but pytest calls it only once a warning is recorded,
+/// so a plugin may be registered before it is ever called. another hook, `pytest_sessionstart`
+/// among them, pytest calls for the plugins registered by then, which for a `conftest.py` depends
+/// on the arguments a run is given
+const PRE_COLLECTION_HOOKS: [&str; 4] = [
+    "pytest_addhooks",
+    "pytest_plugin_registered",
+    "pytest_addoption",
+    "pytest_configure",
+];
+
+/// whether pytest is sure to call the hook `hook` of a plugin before it collects the tests the
+/// plugin sees (see [`PRE_COLLECTION_HOOKS`])
+fn is_pre_collection_hook(hook: &Name) -> bool {
+    PRE_COLLECTION_HOOKS.contains(&hook.as_str())
+}
+
+/// whether a decorator of the function `definition` is called with a `specname`, which may register
+/// it under a hook other than the one it is named for, as `@pytest.hookimpl(specname="...")` does
+fn may_be_specnamed<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let DefinitionKind::Function(node) = definition.kind(db) else {
+        return false;
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    node.node(&parsed).decorator_list.iter().any(|decorator| {
+        matches!(&decorator.expression, ast::Expr::Call(call)
+            if call.arguments.find_keyword("specname").is_some())
+    })
+}
+
+/// whether a value of `ty` may be a routine, which pytest's plugin manager reads a hook from
+/// (`inspect.isroutine` of what the plugin's attribute holds): a function, a method, a builtin, a
+/// method wrapper, or an instance of a class with `__get__`. a class, a module and an instance of a
+/// class with neither of those types nor a `__get__` are not, as `pytest_args = ("-x",)` is not
+fn may_be_routine<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+    if ty.is_dynamic() {
+        return true;
+    }
+    match ty {
+        Type::Never => false,
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .any(|element| may_be_routine(db, env, *element)),
+        // `inspect.isclass` comes first
+        Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_) => false,
+        Type::ModuleLiteral(_) => false,
+        _ => {
+            [
+                KnownClass::FunctionType,
+                KnownClass::BuiltinFunctionType,
+                KnownClass::MethodType,
+                KnownClass::MethodWrapperType,
+            ]
+            .into_iter()
+            .any(|routine| !ty.is_disjoint_from(db, env, routine.to_instance(db, env)))
+                || !ty.class_member(db, env, "__get__").place.is_undefined()
+        }
+    }
+}
+
+/// adds to `widening` what the definitions of the hook `hook`, its name where it is known, may add
+/// to the naming options (see [`NamingWidening`]), each read as the hook `spec` specifies: a
+/// function whose decorators keep it is read, and a value that may be a routine but is not read
+/// is a write that is not read, reported at the binding, or where the hook is bound where it is
+/// in a module that is not checked
+///
+/// a hook that is not one of [`PRE_COLLECTION_HOOKS`] adds nothing, as pytest may not have called
+/// it by the time it collects the tests a pattern would name, and each write it makes is not read.
+/// nor do `definitions` add anything unless they are `surely` what pytest reads, a single binding
+/// made once and for all (see [`binds_surely`]): what one of them adds is a write that is not
+/// read, reported at the binding
+fn hooks_naming<'db>(
+    db: &'db dyn Db,
+    definitions: impl IntoIterator<Item = Definition<'db>>,
+    spec: Option<Definition<'db>>,
+    hook: Option<&Name>,
+    surely: bool,
+    widening: &mut NamingWidening<'db>,
+) {
+    let before_collection = hook.is_some_and(is_pre_collection_hook);
+    let mut visited = FxHashSet::default();
+    for binding in definitions {
+        // an import that does not resolve binds no hook: pytest fails to import its module
+        for value in definition_values(db, binding, &mut visited) {
+            let Resolved::Definition(definition) = value else {
+                // pluggy reads only a routine as a hook, which a module, as `import
+                // pytest_asyncio` binds, is not
+                continue;
+            };
+            if matches!(definition.kind(db), DefinitionKind::Function(_))
+                && !definition.file(db).is_stub(db)
+                && hook_decorators_keep_function(db, definition)
+            {
+                let writes = &function_option_writes(
+                    db,
+                    definition,
+                    spec,
+                    ConfigurationParameters::default(),
+                )
+                .naming;
+                if !before_collection {
+                    widening.merge_after_collection(writes, hook);
+                } else if surely {
+                    widening.merge(writes);
+                } else {
+                    let module = parsed_module(db, binding.python_file(db)).load(db);
+                    widening.merge_unread(
+                        writes,
+                        UnreadNamingWrite {
+                            file: binding.program_file(db),
+                            range: binding.focus_range(db, &module).range(),
+                            unread: UnreadNaming::Binding(hook.cloned()),
+                        },
+                    );
+                }
+                continue;
+            }
+            // what a hook pytest may call after it collects writes adds nothing, whatever it is
+            if !before_collection {
+                continue;
+            }
+            let file = definition.program_file(db);
+            // an assignment binds the value it is given, which the type a `def` of the name
+            // declares it to hold, its binding's type where the value is not one, is not
+            let bound = match definition.kind(db) {
+                DefinitionKind::Assignment(assignment) if assignment.unpack().is_none() => {
+                    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+                    crate::types::definition_expression_type(
+                        db,
+                        definition,
+                        assignment.value(&parsed),
+                    )
+                }
+                _ => binding_type(db, definition),
+            };
+            if !may_be_routine(db, &ProgramEnvironment::from_file(file), bound) {
+                continue;
+            }
+            let at = if db.should_check_file(file.file(db)) {
+                definition
+            } else {
+                binding
+            };
+            let module = parsed_module(db, at.python_file(db)).load(db);
+            widening.record_unread(UnreadNamingWrite {
+                file: at.program_file(db),
+                range: at.focus_range(db, &module).range(),
+                unread: UnreadNaming::Hook,
+            });
+        }
+    }
+}
+
+/// what the hooks the plugin module `file` binds may add to the naming options: every hook it
+/// binds, each under the name pytest registers it by (see [`hooks_naming`]). pytest reads what the
+/// module holds once it is imported, which is a binding of the name the module makes once and for
+/// all (see [`binds_surely`]); a name it binds otherwise is read through every binding of it, none
+/// of which adds a pattern
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn module_hooks_naming<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> NamingWidening<'db> {
+    let _home = super::project::HomeComputation::enter("pytest::nodes::module_hooks_naming");
+    let mut widening = NamingWidening::default();
+    let scope = global_scope(db, file);
+    let table = place_table(db, scope);
+    let specnamed = specnamed_hooks(db, file);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let in_stub = file.file(db).is_stub(db);
+    for symbol in table.symbols() {
+        let name = symbol.name();
+        if !super::markers::is_hook_name(name) || !symbol.is_bound() {
+            continue;
+        }
+        let symbol_id = table.symbol_id(name);
+        let bindings: Vec<Definition<'db>> = use_def_map(db, scope)
+            .definitions_with_usage()
+            .map(|(_, definition, _)| definition)
+            .filter(|definition| {
+                symbol_id.is_some()
+                    && definition.place(db).as_symbol() == symbol_id
+                    && definition.kind(db).category(in_stub, &module).is_binding()
+            })
+            .collect();
+        let (definitions, surely) =
+            match bindings.iter().find(|binding| binds_surely(db, **binding)) {
+                Some(binding) => (vec![*binding], true),
+                None => (bindings, false),
+            };
+        // a function a `hookimpl(specname=...)` decorator registers is read under that name
+        let definitions = definitions
+            .into_iter()
+            .filter(|definition| specnamed.implementing_any().all(|hook| hook != *definition));
+        hooks_naming(
+            db,
+            definitions,
+            hook_specification(db, file, name),
+            Some(name),
+            surely,
+            &mut widening,
+        );
+    }
+    for (hook, definition) in specnamed.named() {
+        hooks_naming(
+            db,
+            [definition],
+            hook.and_then(|hook| hook_specification(db, file, hook)),
+            hook,
+            binds_surely(db, definition),
+            &mut widening,
+        );
+    }
+    widening.finish();
+    widening
+}
+
+/// what the hooks of the plugin class `class`, a class or an instance of one, may add to the
+/// naming options. a base that is not statically known may bind any hook, which is a write that
+/// is not read, reported at the class where it is in a module that is checked
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn class_hooks_naming<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> NamingWidening<'db> {
+    let _home = super::project::HomeComputation::enter("pytest::nodes::class_hooks_naming");
+    let file = class.program_file(db);
+    let mut widening = NamingWidening::default();
+    let unread_class = |widening: &mut NamingWidening<'db>| {
+        widening.record_unread(UnreadNamingWrite {
+            file,
+            range: class.header_range(db),
+            unread: UnreadNaming::PluginClass,
+        });
+    };
+    let mut names: Vec<Name> = Vec::new();
+    for base in class.iter_mro(db) {
+        let base = match base {
+            ClassBase::Class(base) if base.is_object(db) => continue,
+            ClassBase::Class(base) => base,
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => {
+                unread_class(&mut widening);
+                continue;
+            }
+        };
+        let Some((base, _)) = base.static_class_literal_and_specialization(db) else {
+            unread_class(&mut widening);
+            continue;
+        };
+        for symbol in place_table(db, base.body_scope(db)).symbols() {
+            if super::markers::is_hook_name(symbol.name())
+                && symbol.is_bound()
+                && !names.contains(symbol.name())
+            {
+                names.push(symbol.name().clone());
+            }
+        }
+    }
+    for name in names {
+        let Some(definitions) = class_hook_definitions(db, class, &name) else {
+            unread_class(&mut widening);
+            continue;
+        };
+        let surely = matches!(definitions[..], [definition] if binds_surely(db, definition));
+        // a method a `hookimpl(specname=...)` decorator registers is registered under a hook
+        // whose name is not read
+        let (specnamed, definitions): (Vec<_>, Vec<_>) = definitions
+            .into_iter()
+            .partition(|definition| may_be_specnamed(db, *definition));
+        hooks_naming(
+            db,
+            definitions,
+            hook_specification(db, file, &name),
+            Some(&name),
+            surely,
+            &mut widening,
+        );
+        hooks_naming(db, specnamed, None, None, surely, &mut widening);
+    }
+    widening.finish();
+    widening
+}
+
+/// whether pytest is installed where `program` runs: its configuration's module resolves to a
+/// module with a source, which is what a run imports
+pub(super) fn pytest_is_installed<'db>(db: &'db dyn Db, program: Program<'db>) -> bool {
+    resolve_real_module_confident(
+        db,
+        program.resolver_environment(db),
+        &KnownModule::PytestConfig.name(),
+    )
+    .is_some_and(|module| module.is_known(db, KnownModule::PytestConfig))
+}
+
+/// what the hooks of the sessions that collect the project's tests may add to the naming options
+/// pytest collects tests by (see [`NamingWidening`]), and the writes they make that are not read:
+/// those of every `conftest.py` of the directories a run looks in, and of the plugins of the
+/// sessions of each of those, of every module the configuration names as a test module and of a
+/// module of each directory a run starts in, whose sessions load the `conftest.py` files above it,
+/// pytest's own left out, and of the plugins their hooks register before pytest collects. the
+/// directories the project excludes from its source are not read (see [`WalkedTree::Source`]).
+/// nothing where pytest is not installed, which runs no hook
+///
+/// a pattern among these names only the modules, classes and functions it is added for before
+/// pytest collects them, in every run that collects them (see [`module_naming`])
+pub(super) fn naming_widening<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+) -> &'db NamingWidening<'db> {
+    super::project::assert_outside_home("pytest::nodes::naming_widening");
+    naming_widening_query(db, program)
+}
+
+/// see [`naming_widening`]
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn naming_widening_query<'db>(db: &'db dyn Db, program: Program<'db>) -> NamingWidening<'db> {
+    let mut widening = NamingWidening::default();
+    if !pytest_is_installed(db, program) {
+        return widening;
+    }
+    let mut scopes: FxIndexSet<PluginScope<'db>> = FxIndexSet::default();
+    let mut modules: FxIndexSet<ProgramFile<'db>> = FxIndexSet::default();
+    walked_files(db, program, WalkedTree::Source, |files| {
+        scopes.extend(
+            files
+                .conftests
+                .iter()
+                .map(|conftest| PluginScope::Module(*conftest)),
+        );
+        // the plugins of a `conftest.py`'s sessions, as `-p` in `addopts` loads, are those of the
+        // modules beside it, which may be modules only such a plugin names
+        modules.extend(files.conftests.iter().chain(&files.test_modules).copied());
+        // a run loads the `conftest.py` files above the directory it starts in, which apply to
+        // every module below it, though none may be a test module but by a pattern they add
+        modules.extend(files.test_modules.first().or(files.others.first()).copied());
+    });
+    for module in &modules {
+        scopes.extend(module_hook_scopes(db, *module));
+    }
+    // a plugin only a `pytest_plugins` the checker cannot tell pytest reads names is not
+    // registered on every run
+    for module in &modules {
+        for session in session_plugins(db, *module) {
+            for listing in session.unsure_listings() {
+                if !session
+                    .registered_before_import()
+                    .chain(session.registered_at_import())
+                    .any(|registered| registered == listing.plugin)
+                    && scope_hooks_naming(db, listing.plugin)
+                        .written_sites()
+                        .next()
+                        .is_some()
+                {
+                    widening.record_unread(UnreadNamingWrite {
+                        file: listing.file,
+                        range: listing.range,
+                        unread: UnreadNaming::Registration,
+                    });
+                }
+            }
+        }
+    }
+    let (scopes, unread_registrations) = with_registered_and_unread(
+        db,
+        scopes.into_iter().collect(),
+        Registering::BeforeCollection,
+    );
+    for write in unread_registrations {
+        widening.record_unread(write);
+    }
+    for scope in scopes {
+        widening.merge(scope_hooks_naming(db, scope));
+    }
+    widening
+}
+
+/// what the hooks of the plugin `scope` may add to the naming options
+fn scope_hooks_naming<'db>(db: &'db dyn Db, scope: PluginScope<'db>) -> &'db NamingWidening<'db> {
+    match scope {
+        PluginScope::Module(file) => module_hooks_naming(db, file),
+        PluginScope::Class(class) => class_hooks_naming(db, class),
+    }
+}
+
+/// the patterns the hooks of `module`'s sessions add to the naming options that pytest has added
+/// by the time it collects `module`, in every run that collects it: what each session's plugins
+/// that it registers before it imports the module add in the hooks it calls as it registers them
+/// (see [`PRE_COLLECTION_HOOKS`]), and what the plugins of the module's own `pytest_plugins` add to
+/// `python_classes` and `python_functions`, which pytest reads once it has imported the module
+///
+/// those plugins are the session's `conftest.py` files, in the module's directory and those above
+/// it, which pytest loads before it collects anything in a directory (`pytest_make_collect_report`
+/// of a `Directory`), and the plugins it registers before the module is imported, with those their
+/// hooks register (see [`SessionPlugins::registered_before_import`]), pytest's own left out. a
+/// `conftest.py` of another directory may be loaded only after the module is collected
+#[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
+fn module_naming<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> NamingPatterns {
+    let _home = super::project::HomeComputation::enter("pytest::nodes::module_naming");
+    let registered = |scopes: Vec<PluginScope<'db>>| {
+        let scopes = scopes
+            .into_iter()
+            .filter(|scope| !is_pytests_own_scope(db, *scope))
+            .collect();
+        with_registered_and_unread(db, scopes, Registering::BeforeCollection).0
+    };
+    let mut every: Option<NamingPatterns> = None;
+    for session in session_plugins(db, module) {
+        let mut patterns = NamingPatterns::default();
+        let before_import = registered(session.registered_before_import().collect());
+        for scope in &before_import {
+            patterns.merge(&scope_hooks_naming(db, *scope).patterns);
+        }
+        for scope in registered(session.registered_at_import().collect()) {
+            if !before_import.contains(&scope) {
+                patterns.merge_after_import(&scope_hooks_naming(db, scope).patterns);
+            }
+        }
+        match &mut every {
+            Some(every) => every.intersect(&patterns),
+            None => every = Some(patterns),
+        }
+    }
+    every.unwrap_or_default()
+}
+
+/// whether `name` names a function, or a class, of `module` by a pattern a hook adds to
+/// `python_functions`, or `python_classes`, before pytest collects it (see [`module_naming`])
+fn widened_name<'db>(
+    db: &'db dyn Db,
+    module: ProgramFile<'db>,
+    name: &str,
+    kind: NameKind,
+) -> bool {
+    let added = |patterns: &NamingPatterns| match kind {
+        NameKind::Function => patterns.functions.may_name(name),
+        NameKind::Class => patterns.classes.may_name(name),
+    };
+    added(&naming_widening(db, module.program(db)).patterns) && added(module_naming(db, module))
+}
+
+/// whether pytest may collect tests from `file`, a module its configuration's `python_files` does
+/// not name, by a pattern a hook adds to it before pytest collects it (see [`module_naming`]),
+/// where it does not set a falsy `__test__`
+fn is_widened_test_file<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> bool {
+    naming_widening(db, file.program(db))
+        .patterns
+        .files
+        .may_name_file(db, file)
+        && module_naming(db, file).files.may_name_file(db, file)
+        && !sets_falsy_test_flag(db, file)
 }
 
 /// the plugins a module registers while pytest runs, through a `register` of pluggy's
@@ -2106,37 +3599,87 @@ fn function_may_change_options<'db>(
 struct RuntimeRegistrations<'db> {
     /// the classes of the plugins registered, a class itself or an instance of one
     classes: Box<[ClassLiteral<'db>]>,
-    /// whether one registered is neither, and so has hooks that are not read
-    unreadable: bool,
+    /// those of `classes` that may not be registered each time the hook runs, each with where
+    /// that is decided: the registration, or the call or the binding of the hook that may not
+    /// make it (see [`calls_on_every_way`] and [`binds_surely`])
+    uncertain: Box<[(ClassLiteral<'db>, RegistrationSite<'db>)]>,
+    /// where one registered is neither, and so has hooks that are not read, is registered: the
+    /// first such call found
+    unreadable: Option<RegistrationSite<'db>>,
+}
+
+/// the plugins a module registers while pytest runs (see [`runtime_registrations`])
+#[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+struct ModuleRegistrations<'db> {
+    /// those its hooks register
+    any: RuntimeRegistrations<'db>,
+    /// those the hooks pytest calls as it registers the module register (see
+    /// [`PRE_COLLECTION_HOOKS`])
+    before_collection: RuntimeRegistrations<'db>,
+}
+
+/// the call of `register` at `range` of `file` (see [`RuntimeRegistrations`])
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+struct RegistrationSite<'db> {
+    file: ProgramFile<'db>,
+    range: TextRange,
 }
 
 impl<'db> RuntimeRegistrations<'db> {
-    fn add_class(&mut self, class: ClassLiteral<'db>) {
-        if !self.classes.contains(&class) {
+    /// registers `class`, on every run where `uncertain` is `None`, and otherwise in some runs
+    /// alone, as decided at the site it holds
+    fn add_class(&mut self, class: ClassLiteral<'db>, uncertain: Option<RegistrationSite<'db>>) {
+        let known = self.classes.contains(&class);
+        if !known {
             let mut classes = std::mem::take(&mut self.classes).into_vec();
             classes.push(class);
             self.classes = classes.into_boxed_slice();
         }
+        match uncertain {
+            None => {
+                if self.uncertain_site(class).is_some() {
+                    let mut kept = std::mem::take(&mut self.uncertain).into_vec();
+                    kept.retain(|(registered, _)| *registered != class);
+                    self.uncertain = kept.into_boxed_slice();
+                }
+            }
+            Some(site) if !known => {
+                let mut kept = std::mem::take(&mut self.uncertain).into_vec();
+                kept.push((class, site));
+                self.uncertain = kept.into_boxed_slice();
+            }
+            Some(_) => {}
+        }
     }
 
-    fn add(&mut self, other: &Self) {
-        self.unreadable |= other.unreadable;
+    /// where it is decided that `class` may not be registered each time the hook runs, `None`
+    /// when it is
+    fn uncertain_site(&self, class: ClassLiteral<'db>) -> Option<RegistrationSite<'db>> {
+        self.uncertain
+            .iter()
+            .find(|(registered, _)| *registered == class)
+            .map(|(_, site)| *site)
+    }
+
+    /// registers what `other` registers, each time it runs where `uncertain` is `None`, and
+    /// otherwise in some runs alone, as decided at the site it holds
+    fn add(&mut self, other: &Self, uncertain: Option<RegistrationSite<'db>>) {
+        if self.unreadable.is_none() {
+            self.unreadable = other.unreadable;
+        }
         for class in &other.classes {
-            self.add_class(*class);
+            self.add_class(*class, uncertain.or_else(|| other.uncertain_site(*class)));
         }
     }
 }
 
-/// the plugins `file` registers while pytest runs (see [`RuntimeRegistrations`]): those the hooks it
+/// the plugins `file` registers while pytest runs (see [`ModuleRegistrations`]): those the hooks it
 /// binds at module level register when pytest calls them, a function a `hookimpl(specname=...)`
 /// decorator registers under a hook among them (see [`function_registrations`])
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
-fn runtime_registrations<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-) -> RuntimeRegistrations<'db> {
+fn runtime_registrations<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ModuleRegistrations<'db> {
     let _home = super::project::HomeComputation::enter("pytest::nodes::runtime_registrations");
-    let mut found = RuntimeRegistrations::default();
+    let mut found = ModuleRegistrations::default();
     let importing = ImportingFile::File(file.file(db), file.resolver_environment(db));
     let Some(hookspec) = ModuleName::new_static("_pytest.hookspec")
         .and_then(|module| resolve_module(db, importing, &module))
@@ -2147,7 +3690,12 @@ fn runtime_registrations<'db>(
     let hookspec = ProgramFile::new(db, hookspec, file.program(db));
     let scope = global_scope(db, file);
     let table = place_table(db, scope);
-    let mut hooks: Vec<Definition<'db>> = specnamed_hooks(db, file).implementing_any().collect();
+    let specnamed = specnamed_hooks(db, file);
+    // each function with the name of the hook pytest registers it under, where it is known
+    let mut hooks: Vec<(Definition<'db>, Option<&Name>)> = specnamed
+        .named()
+        .map(|(hook, definition)| (definition, hook))
+        .collect();
     for (symbol, bindings) in use_def_map(db, scope).all_end_of_scope_symbol_bindings() {
         let name = table.symbol(symbol).name();
         if !binds_symbol(db, hookspec, name) {
@@ -2156,18 +3704,28 @@ fn runtime_registrations<'db>(
         for binding in bindings {
             if let ty_python_core::definition::DefinitionState::Defined(definition) =
                 binding.binding
-                && !hooks.contains(&definition)
+                && !hooks.iter().any(|(hook, _)| *hook == definition)
             {
-                hooks.push(definition);
+                hooks.push((definition, Some(name)));
             }
         }
     }
-    for hook in hooks {
-        let spec = hook
-            .place(db)
-            .as_symbol()
-            .and_then(|symbol| hook_specification(db, file, table.symbol(symbol).name()));
-        found.add(function_registrations(db, hook, spec));
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    for (hook, name) in hooks {
+        let spec = name.and_then(|name| hook_specification(db, file, name));
+        let registrations = function_registrations(db, hook, spec);
+        found.any.add(registrations, None);
+        if name.is_some_and(is_pre_collection_hook) {
+            // what pytest reads may be another binding of the hook's name
+            let uncertain =
+                (!registrations.classes.is_empty() && !binds_surely(db, hook)).then(|| {
+                    RegistrationSite {
+                        file,
+                        range: hook.focus_range(db, &module).range(),
+                    }
+                });
+            found.before_collection.add(registrations, uncertain);
+        }
     }
     found
 }
@@ -2218,7 +3776,9 @@ fn constructed_class<'db>(
 /// read off the calls in its body of a method named `register` whose receiver may be a
 /// `PluginManager` of pluggy's, and of the functions it calls in turn, found through what the
 /// names they are spelled with resolve to. the hook's parameters hold what its specification,
-/// `spec`, says
+/// `spec`, says. a registration is made each time the function runs where the call making it is
+/// (see [`calls_on_every_way`]), and the function the call of a function that makes one calls is
+/// the only one it may call (see [`calls_alone`])
 #[salsa::tracked(
     returns(ref),
     cycle_initial = |_, _, _, _, _| RuntimeRegistrations::default(),
@@ -2240,19 +3800,42 @@ fn function_registrations<'db>(
         typing: Option<HookTyping<'db>>,
         /// the scope of the function's body
         scope: ScopeId<'db>,
+        /// the calls the function makes each time it runs (see [`calls_on_every_way`])
+        made: FxHashSet<TextRange>,
         found: RuntimeRegistrations<'db>,
     }
 
     impl<'db> Calls<'db, '_> {
-        /// registers a plugin of the type `plugin`: a class, or an instance of one
-        fn add_plugin(&mut self, plugin: Type<'db>) {
+        /// where `call` is, where it may not be made each time the function runs
+        fn uncertainty(&self, call: TextRange) -> Option<RegistrationSite<'db>> {
+            (!self.made.contains(&call)).then(|| RegistrationSite {
+                file: self.function.program_file(self.db),
+                range: call,
+            })
+        }
+
+        /// registers a plugin of the type `plugin`: a class, or an instance of one, at `call`
+        fn add_plugin(&mut self, plugin: Type<'db>, call: TextRange) {
+            let uncertain = self.uncertainty(call);
             match plugin {
-                Type::ClassLiteral(class) => self.found.add_class(class),
+                Type::ClassLiteral(class) => self.found.add_class(class, uncertain),
                 plugin if !plugin.is_dynamic() => match plugin.nominal_class(self.db, &self.env) {
-                    Some(class) => self.found.add_class(class.class_literal(self.db)),
-                    None => self.found.unreadable = true,
+                    Some(class) => self
+                        .found
+                        .add_class(class.class_literal(self.db), uncertain),
+                    None => self.unreadable(call),
                 },
-                _ => self.found.unreadable = true,
+                _ => self.unreadable(call),
+            }
+        }
+
+        /// registers a plugin at `call` that is not read
+        fn unreadable(&mut self, call: TextRange) {
+            if self.found.unreadable.is_none() {
+                self.found.unreadable = Some(RegistrationSite {
+                    file: self.function.program_file(self.db),
+                    range: call,
+                });
             }
         }
 
@@ -2291,7 +3874,8 @@ fn function_registrations<'db>(
                             .first()
                             .and_then(|plugin| constructed_class(self.db, self.scope, plugin));
                         if let Some(class) = structural {
-                            self.found.add_class(class);
+                            let uncertain = self.uncertainty(call.range());
+                            self.found.add_class(class, uncertain);
                             ruff_python_ast::visitor::walk_expr(self, expression);
                             return;
                         }
@@ -2304,24 +3888,37 @@ fn function_registrations<'db>(
                             // a union registers one of its members
                             Some(Type::Union(union)) => {
                                 for plugin in union.elements(self.db) {
-                                    self.add_plugin(*plugin);
+                                    self.add_plugin(*plugin, call.range());
                                 }
                             }
-                            Some(plugin) => self.add_plugin(plugin),
-                            None => self.found.unreadable = true,
+                            Some(plugin) => self.add_plugin(plugin, call.range()),
+                            None => self.unreadable(call.range()),
                         }
                     }
                 } else {
                     // the functions it calls are read through what their names resolve to, which
                     // types nothing
                     let mut visited = FxHashSet::default();
-                    for value in resolved_values(self.db, self.scope, &call.func, &mut visited) {
+                    let callees = resolved_values(self.db, self.scope, &call.func, &mut visited);
+                    for value in &callees {
                         if let Resolved::Definition(callee) = value
                             && matches!(callee.kind(self.db), DefinitionKind::Function(_))
                             && !super::is_standard_library(self.db, callee.program_file(self.db))
                         {
-                            let registered = function_registrations(self.db, callee, None);
-                            self.found.add(registered);
+                            let registered = function_registrations(self.db, *callee, None);
+                            if registered.classes.is_empty() {
+                                self.found.add(registered, None);
+                                continue;
+                            }
+                            let uncertain = self.uncertainty(call.range()).or_else(|| {
+                                (!calls_alone(self.db, self.scope, &call.func, &callees)).then(
+                                    || RegistrationSite {
+                                        file: self.function.program_file(self.db),
+                                        range: call.range(),
+                                    },
+                                )
+                            });
+                            self.found.add(registered, uncertain);
                         }
                     }
                 }
@@ -2343,6 +3940,18 @@ fn function_registrations<'db>(
     };
     let module = parsed_module(db, function.python_file(db)).load(db);
     let node = node.node(&module);
+    let index = semantic_index(db, file);
+    // pluggy calls a generator function or a coroutine function that is a hook without running
+    // its body
+    let made = if node.is_async
+        || index
+            .node_scope(NodeWithScopeRef::Function(node))
+            .is_generator_function(index)
+    {
+        FxHashSet::default()
+    } else {
+        calls_on_every_way(&node.body)
+    };
     let mut calls = Calls {
         db,
         env: ProgramEnvironment::from_file(file),
@@ -2351,9 +3960,10 @@ fn function_registrations<'db>(
         node,
         spec,
         typing: None,
-        scope: semantic_index(db, file)
+        scope: index
             .node_scope(NodeWithScopeRef::Function(node))
             .to_scope_id(db, file),
+        made,
         found: RuntimeRegistrations::default(),
     };
     ruff_python_ast::visitor::Visitor::visit_body(&mut calls, &node.body);
@@ -4025,6 +5635,7 @@ pub(super) fn run_may_collect<'db>(
     if ignore_hooks_may_decide(db, module) {
         return true;
     }
+    let widens_files = !naming_widening(db, program).patterns.files.is_empty();
     let canonical = db.system().canonicalize_path(path).ok();
     for configuration in pytest_configurations(db, invocation, Some(invocation)) {
         let given = if configuration.directory.as_deref() == Some(invocation) {
@@ -4046,12 +5657,30 @@ pub(super) fn run_may_collect<'db>(
         }
         let norecursedirs = configured_norecursedirs(&configuration);
         for paths in given {
-            for start in testpath_starts(db, invocation, &paths) {
-                let Ok(start) = system_path_to_directory(db, &start) else {
+            for start_path in testpath_starts(db, invocation, &paths) {
+                let Ok(start) = system_path_to_directory(db, &start_path) else {
                     continue;
                 };
-                let found =
-                    &collected_files(db, program, start, norecursedirs.clone()).test_modules;
+                let files =
+                    collected_files(db, program, start, norecursedirs.clone(), WalkedTree::Whole);
+                let mut found: Vec<ProgramFile<'db>> = files.test_modules.to_vec();
+                // a module the configuration does not name is collected where a hook names it
+                if widens_files && !db.is_excluded_directory(&start_path) {
+                    let source = collected_files(
+                        db,
+                        program,
+                        start,
+                        norecursedirs.clone(),
+                        WalkedTree::Source,
+                    );
+                    found.extend(
+                        source
+                            .others
+                            .iter()
+                            .copied()
+                            .filter(|file| is_widened_test_file(db, *file)),
+                    );
+                }
                 if found.contains(&module) {
                     return true;
                 }
@@ -4258,24 +5887,41 @@ fn glob_matches(pattern: &[&str], path: &[&str]) -> bool {
 /// the files pytest collects below a directory
 #[derive(Debug, Default, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 struct CollectedFiles<'db> {
-    /// the modules it collects tests from
+    /// the modules it collects tests from, by the configuration's `python_files`
     test_modules: Box<[ProgramFile<'db>]>,
+    /// the other modules it finds, which a pattern a hook adds to `python_files` may name. only
+    /// a walk of the [`WalkedTree::Source`] finds them
+    others: Box<[ProgramFile<'db>]>,
     /// the `conftest.py` files of the directories it looks in
     conftests: Box<[ProgramFile<'db>]>,
 }
 
-/// the files pytest collects below `directory`, at any depth, leaving out the directories pytest
-/// does not look in: a virtual environment, and those `norecursedirs` names, as
-/// `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the virtual
-/// environments are left out
+/// which of the directories pytest looks in a walk reads
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize)]
+enum WalkedTree {
+    /// every one of them
+    Whole,
+    /// those the project does not exclude from its source (see [`Db::is_excluded_directory`]),
+    /// read for what the hooks of the project's sessions add to the naming options and for the
+    /// modules only such a pattern names. it is read for every module of a project where pytest
+    /// is installed, as any module may be such a test module, so a directory it leaves out is one
+    /// whose writes change nothing the checker answers
+    Source,
+}
+
+/// the files pytest collects below `directory` in `tree`, at any depth, leaving out the
+/// directories pytest does not look in: a virtual environment, and those `norecursedirs` names,
+/// as `_pytest.pathlib.fnmatch_ex` matches them. with `norecursedirs` not known, only the
+/// virtual environments are left out
 fn collected_files<'db>(
     db: &'db dyn Db,
     program: Program<'db>,
     directory: File,
     norecursedirs: Option<Patterns>,
+    tree: WalkedTree,
 ) -> &'db CollectedFiles<'db> {
     super::project::assert_outside_home("pytest::nodes::collected_files");
-    collected_files_query(db, program, directory, norecursedirs)
+    collected_files_query(db, program, directory, norecursedirs, tree)
 }
 
 /// see [`collected_files`]
@@ -4289,8 +5935,10 @@ fn collected_files_query<'db>(
     program: Program<'db>,
     directory: File,
     norecursedirs: Option<Patterns>,
+    tree: WalkedTree,
 ) -> CollectedFiles<'db> {
     let mut modules = Vec::new();
+    let mut others = Vec::new();
     let mut conftests = Vec::new();
     let FilePath::System(path) = directory.path(db) else {
         return CollectedFiles::default();
@@ -4302,6 +5950,7 @@ fn collected_files_query<'db>(
         let child = path.join(name);
         if listing.entry_is_directory(db, path, name) {
             if name == "__pycache__"
+                || (tree == WalkedTree::Source && db.is_excluded_directory(&child))
                 || norecursedirs
                     .as_deref()
                     .is_some_and(|patterns| is_not_recursed_into(&child, patterns))
@@ -4312,8 +5961,9 @@ fn collected_files_query<'db>(
             let Ok(subdirectory) = system_path_to_directory(db, &child) else {
                 continue;
             };
-            let below = collected_files(db, program, subdirectory, norecursedirs.clone());
+            let below = collected_files(db, program, subdirectory, norecursedirs.clone(), tree);
             modules.extend(below.test_modules.iter().copied());
+            others.extend(below.others.iter().copied());
             conftests.extend(below.conftests.iter().copied());
         } else if child
             .extension()
@@ -4326,11 +5976,14 @@ fn collected_files_query<'db>(
             }
             if is_pytest_test_file(db, file) {
                 modules.push(file);
+            } else if tree == WalkedTree::Source {
+                others.push(file);
             }
         }
     }
     CollectedFiles {
         test_modules: modules.into_boxed_slice(),
+        others: others.into_boxed_slice(),
         conftests: conftests.into_boxed_slice(),
     }
 }
@@ -4500,9 +6153,14 @@ fn may_collect_name<'db>(
     kind: NameKind,
 ) -> bool {
     let conventions = project_conventions(db, program);
+    let widening = &naming_widening(db, program).patterns;
     match kind {
-        NameKind::Function => conventions.may_collect_function_name(name),
-        NameKind::Class => conventions.may_collect_class_name(name),
+        NameKind::Function => {
+            conventions.may_collect_function_name(name) || widening.functions.may_name(name)
+        }
+        NameKind::Class => {
+            conventions.may_collect_class_name(name) || widening.classes.may_name(name)
+        }
     }
 }
 
@@ -4580,11 +6238,13 @@ fn aliased_functions_query<'db>(db: &'db dyn Db, program: Program<'db>) -> Box<[
                             }
                             continue;
                         }
-                        Collected::Class(class) => {
-                            (class_collection_kind(db, class, name, CollectionReading::Check)
-                                == Some(PytestTestKind::Pytest))
-                            .then_some(class)
-                        }
+                        Collected::Class(class) => (class_collection_kind_named(
+                            db,
+                            class,
+                            is_class_name,
+                            CollectionReading::Check,
+                        ) == Some(PytestTestKind::Pytest))
+                        .then_some(class),
                         Collected::Subclass(class) => (is_class_name
                             && class_collection_kind(db, class, name, CollectionReading::Check)
                                 != Some(PytestTestKind::StdlibUnittest))

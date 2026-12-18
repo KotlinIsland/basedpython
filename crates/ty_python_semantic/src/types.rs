@@ -395,6 +395,9 @@ pub(crate) fn check_types_with(
     // basedpython: a `usefixtures` mark of a class or a module applies to tests it does not
     // decorate, each under the nodes it applies to them under
     dedicated::pytest::report_unknown_fixture_strings(db, file, &mut diagnostics);
+    // basedpython: a hook's write to the options pytest collects tests by may be made in any
+    // module whose code a hook runs, which only the project's sessions say
+    dedicated::pytest::report_unread_naming_patterns(db, file, &mut diagnostics);
     // basedpython: a fixture's requests are read for a cycle once every fixture is inferred, as
     // reading them may infer the fixture that asks
     dedicated::pytest::report_fixture_cycles(db, file, &mut diagnostics);

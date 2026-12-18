@@ -649,6 +649,18 @@ pub(super) fn class_collection_kind<'db>(
     name: &str,
     reading: CollectionReading,
 ) -> Option<PytestTestKind> {
+    let named = collection_conventions(db, definition.program_file(db)).collects_class_name(name);
+    class_collection_kind_named(db, definition, named, reading)
+}
+
+/// [`class_collection_kind`] where `named` says whether `python_classes` names the class by the
+/// name it is found under, as a name a hook may add to it does (see [`NamingWidening`])
+pub(super) fn class_collection_kind_named<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    named: bool,
+    reading: CollectionReading,
+) -> Option<PytestTestKind> {
     let class = original_class_type(db, definition)?;
     let env = ProgramEnvironment::from_file(definition.program_file(db));
     let test_flag = class
@@ -668,9 +680,7 @@ pub(super) fn class_collection_kind<'db>(
 
     // a class whose `__test__` is `True` itself is collected whatever its name
     // (`PyCollector.istestclass`)
-    if !collection_conventions(db, definition.program_file(db)).collects_class_name(name)
-        && place_value_type(db, test_flag).and_then(Type::as_bool_literal) != Some(true)
-    {
+    if !named && place_value_type(db, test_flag).and_then(Type::as_bool_literal) != Some(true) {
         return None;
     }
 
@@ -841,12 +851,13 @@ fn has_unittest_test_methods<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> 
 /// for it names it as a test module (see [`CollectionConventions`]), and it does not set a falsy
 /// `__test__`.
 pub(super) fn is_pytest_test_file(db: &dyn Db, file: ProgramFile<'_>) -> bool {
-    if !collection_conventions(db, file).collects_file(db, file) {
-        return false;
-    }
+    collection_conventions(db, file).collects_file(db, file) && !sets_falsy_test_flag(db, file)
+}
 
+/// whether the module `file` sets a falsy `__test__`, which has pytest collect nothing from it
+pub(super) fn sets_falsy_test_flag(db: &dyn Db, file: ProgramFile<'_>) -> bool {
     let env = ProgramEnvironment::from_file(file);
-    !place_value_type(
+    place_value_type(
         db,
         symbol(
             db,
@@ -991,29 +1002,15 @@ impl CollectionConventions {
     /// other against its whole path. A `.by` module transpiles to the `.py` of the same stem, which
     /// is the file pytest collects.
     pub(super) fn collects_file(&self, db: &dyn Db, file: ProgramFile<'_>) -> bool {
-        let Some(path) = file.file(db).path(db).as_system_path() else {
-            return false;
-        };
-        let path = match path.extension() {
-            Some("py") => path.to_path_buf(),
-            Some("by") => path.with_extension("py"),
-            _ => return false,
-        };
-        let Some(name) = path.file_name() else {
+        let Some(path) = collected_path(db, file) else {
             return false;
         };
         self.all(|naming| {
-            naming.files.iter().flatten().any(|pattern| {
-                if pattern.contains('/') {
-                    if path.is_absolute() && !pattern.starts_with('/') {
-                        fnmatch(path.as_str(), &format!("*/{pattern}"))
-                    } else {
-                        fnmatch(path.as_str(), pattern)
-                    }
-                } else {
-                    fnmatch(name, pattern)
-                }
-            })
+            naming
+                .files
+                .iter()
+                .flatten()
+                .any(|pattern| path_matches_file_pattern(&path, pattern))
         })
     }
 
@@ -1083,6 +1080,376 @@ pub(super) fn merged_conventions<'db>(
     }
     CollectionConventions {
         namings: namings.into_boxed_slice(),
+    }
+}
+
+/// the path pytest matches `python_files` against for `file`: its own for a `.py` file, and the
+/// `.py` it transpiles to for a `.by` module. `None` for any other file
+fn collected_path(db: &dyn Db, file: ProgramFile<'_>) -> Option<SystemPathBuf> {
+    let path = file.file(db).path(db).as_system_path()?;
+    match path.extension() {
+        Some("py") => Some(path.to_path_buf()),
+        Some("by") => Some(path.with_extension("py")),
+        _ => None,
+    }
+}
+
+/// whether `path` matches the `python_files` pattern `pattern`, as `_pytest.pathlib.fnmatch_ex`
+/// matches it: a pattern with no `/` against the file's name, any other against its whole path
+fn path_matches_file_pattern(path: &SystemPath, pattern: &str) -> bool {
+    if pattern.contains('/') {
+        if path.is_absolute() && !pattern.starts_with('/') {
+            fnmatch(path.as_str(), &format!("*/{pattern}"))
+        } else {
+            fnmatch(path.as_str(), pattern)
+        }
+    } else {
+        path.file_name().is_some_and(|name| fnmatch(name, pattern))
+    }
+}
+
+/// the patterns a hook of the session may add to one of pytest's naming options once the
+/// configuration file is read, as `config.addinivalue_line("python_functions", "check_")` adds
+/// `check_` (see [`NamingWidening`])
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize)]
+pub(super) struct AddedNames {
+    /// the patterns written, each as pytest matches an entry of the option
+    patterns: Box<[Box<str>]>,
+}
+
+impl AddedNames {
+    /// records `pattern`, a line written to the option
+    pub(super) fn add(&mut self, pattern: &str) {
+        if !self.patterns.iter().any(|added| &**added == pattern) {
+            let mut patterns = std::mem::take(&mut self.patterns).into_vec();
+            patterns.push(Box::from(pattern));
+            self.patterns = patterns.into_boxed_slice();
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for pattern in &other.patterns {
+            self.add(pattern);
+        }
+    }
+
+    /// keeps only the patterns `other` adds too
+    fn intersect(&mut self, other: &Self) {
+        if self
+            .patterns
+            .iter()
+            .all(|pattern| other.patterns.contains(pattern))
+        {
+            return;
+        }
+        self.patterns = std::mem::take(&mut self.patterns)
+            .into_iter()
+            .filter(|pattern| other.patterns.contains(pattern))
+            .collect();
+    }
+
+    /// whether a function or class bound to `name` may be collected by one of the patterns added
+    pub(super) fn may_name(&self, name: &str) -> bool {
+        matches_prefix_or_glob(&self.patterns, name)
+    }
+
+    /// whether a pattern was added
+    pub(super) fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// whether `file` matches one of the `python_files` patterns added
+    pub(super) fn may_name_file(&self, db: &dyn Db, file: ProgramFile<'_>) -> bool {
+        !self.patterns.is_empty()
+            && collected_path(db, file).is_some_and(|path| {
+                self.patterns
+                    .iter()
+                    .any(|pattern| path_matches_file_pattern(&path, pattern))
+            })
+    }
+}
+
+/// one of the options pytest names tests by
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize)]
+pub(super) enum NamingOption {
+    Files,
+    Classes,
+    Functions,
+}
+
+impl NamingOption {
+    /// the naming option `name` is, `None` for an option that is not one
+    pub(super) fn named(name: &str) -> Option<Self> {
+        match name {
+            "python_files" => Some(Self::Files),
+            "python_classes" => Some(Self::Classes),
+            "python_functions" => Some(Self::Functions),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Files => "python_files",
+            Self::Classes => "python_classes",
+            Self::Functions => "python_functions",
+        }
+    }
+}
+
+/// what a write to the naming options that is not read is (see [`UnreadNamingWrite`])
+#[derive(Debug, Clone, Eq, PartialEq, Hash, get_size2::GetSize)]
+pub(super) enum UnreadNaming {
+    /// a call of `addinivalue_line` whose line is not read, for the option it names, or one whose
+    /// option is not read, which may be a naming option
+    Line(Option<NamingOption>),
+    /// the list `getini` returns for a naming option, which code it is handed may add to, or for
+    /// an option that is not read, which may be one
+    List(Option<NamingOption>),
+    /// `addinivalue_line` or `getini` read other than to call it, as `add =
+    /// config.addinivalue_line` or `getattr(config, name)` does
+    Method,
+    /// a write of an attribute of the configuration, as `config.getini = ...` is, or of one whose
+    /// name may be either method, as `setattr(config, name, ...)` is, or a use of `inicfg` that
+    /// may write it, as `config.inicfg["python_files"] = ...` is
+    ConfigAttribute,
+    /// a binding of a hook that is not read: a value that may be a routine but whose code is not
+    /// read, as a function a decorator may replace is
+    Hook,
+    /// a plugin class whose bases are not known, which may bind any hook
+    PluginClass,
+    /// a plugin registered while pytest runs that is not read
+    Plugin,
+    /// a function called, of a module that is not checked, that makes such a write
+    Call,
+    /// a call that adds a pattern, of `addinivalue_line` or of a function that does, which may not
+    /// be made each time the function making it runs, as one in a branch of an `if` may not
+    Conditional,
+    /// a call of `addinivalue_line` on a value that may not be the configuration, as one whose
+    /// type the checker cannot see into may not
+    Receiver,
+    /// a call of `addinivalue_line` an argument of which may be one of several literals, of which
+    /// a run passes one
+    OneOf,
+    /// a call that adds a pattern through a function that may not be the one called: its name may
+    /// be bound to another, or bound where it may not run
+    Callee,
+    /// a binding of the hook, the hook's name where it is known, that may not be what pytest
+    /// reads: one of several, or one made where it may not run
+    Binding(Option<Name>),
+    /// a plugin whose hooks add a pattern registered where it may not be registered on every run
+    Registration,
+    /// a write made only by a hook pytest is not known to call before it collects the tests the
+    /// pattern would name, the hook's name where it is known
+    AfterCollection(Option<Name>),
+}
+
+/// where a hook writes to the naming options
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct NamingSite<'db> {
+    pub(super) file: ProgramFile<'db>,
+    pub(super) range: TextRange,
+}
+
+/// a write to one of the naming options a hook may make that is not read, where it is written. it
+/// adds no pattern (see [`NamingWidening`])
+#[derive(Debug, Clone, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct UnreadNamingWrite<'db> {
+    pub(super) file: ProgramFile<'db>,
+    pub(super) range: TextRange,
+    pub(super) unread: UnreadNaming,
+}
+
+impl<'db> UnreadNamingWrite<'db> {
+    fn site(&self) -> NamingSite<'db> {
+        NamingSite {
+            file: self.file,
+            range: self.range,
+        }
+    }
+}
+
+/// the patterns hooks add to each of the naming options pytest collects tests by, which it reads
+/// as it collects each module (`python_files`), class (`python_classes`) and function
+/// (`python_functions`): `config.addinivalue_line` appends a line to the list pytest caches
+///
+/// a module, class or function only these patterns collect is not a test at home, whose types
+/// are read off the configuration files alone. the check pass collects it maybe, and verifies the
+/// items it may make, as it does for a class whose abstractness is undetermined
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize)]
+pub(super) struct NamingPatterns {
+    pub(super) files: AddedNames,
+    pub(super) classes: AddedNames,
+    pub(super) functions: AddedNames,
+}
+
+impl NamingPatterns {
+    /// what the naming option `option` may be given
+    pub(super) fn option_mut(&mut self, option: NamingOption) -> &mut AddedNames {
+        match option {
+            NamingOption::Files => &mut self.files,
+            NamingOption::Classes => &mut self.classes,
+            NamingOption::Functions => &mut self.functions,
+        }
+    }
+
+    /// adds the patterns `other` adds
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.files.merge(&other.files);
+        self.classes.merge(&other.classes);
+        self.functions.merge(&other.functions);
+    }
+
+    /// adds the patterns `other` adds to the options pytest reads once a module is imported,
+    /// `python_classes` and `python_functions`
+    pub(super) fn merge_after_import(&mut self, other: &Self) {
+        self.classes.merge(&other.classes);
+        self.functions.merge(&other.functions);
+    }
+
+    /// keeps only the patterns `other` adds too
+    pub(super) fn intersect(&mut self, other: &Self) {
+        self.files.intersect(&other.files);
+        self.classes.intersect(&other.classes);
+        self.functions.intersect(&other.functions);
+    }
+}
+
+/// what hooks may add to the naming options pytest collects tests by (see [`NamingPatterns`]),
+/// and where they write to them
+///
+/// a write that is not read adds no pattern, and what it may name is not collected: it is reported
+/// where it is written instead. so is a write made only by a hook pytest is not known to call
+/// before it collects the tests the pattern would name
+#[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub(super) struct NamingWidening<'db> {
+    pub(super) patterns: NamingPatterns,
+    /// where the patterns that are read are written, each once
+    written: Box<[NamingSite<'db>]>,
+    /// the writes that are not read, each once, in the order they are found
+    pub(super) unread: Box<[UnreadNamingWrite<'db>]>,
+    /// the writes hooks pytest is not known to call before it collects make, each once, which
+    /// are not read where a hook of the same plugin it is known to call makes them too (see
+    /// [`Self::finish`])
+    after_collection: Box<[UnreadNamingWrite<'db>]>,
+}
+
+impl<'db> NamingWidening<'db> {
+    /// records that a pattern that is read is written at `site`
+    pub(super) fn record_written(&mut self, site: NamingSite<'db>) {
+        if !self.written.contains(&site) {
+            let mut written = std::mem::take(&mut self.written).into_vec();
+            written.push(site);
+            self.written = written.into_boxed_slice();
+        }
+    }
+
+    /// records a write that is not read
+    pub(super) fn record_unread(&mut self, write: UnreadNamingWrite<'db>) {
+        // a site is reported once, whatever it is taken for
+        if !self
+            .unread
+            .iter()
+            .any(|unread| unread.site() == write.site())
+        {
+            let mut unread = std::mem::take(&mut self.unread).into_vec();
+            unread.push(write);
+            self.unread = unread.into_boxed_slice();
+        }
+    }
+
+    fn record_after_collection(&mut self, write: UnreadNamingWrite<'db>) {
+        if !self
+            .after_collection
+            .iter()
+            .any(|late| late.site() == write.site())
+        {
+            let mut late = std::mem::take(&mut self.after_collection).into_vec();
+            late.push(write);
+            self.after_collection = late.into_boxed_slice();
+        }
+    }
+
+    /// where the patterns that are read are written
+    pub(super) fn written_sites(&self) -> impl Iterator<Item = NamingSite<'db>> + '_ {
+        self.written.iter().copied()
+    }
+
+    /// adds the patterns `other` adds, the sites it writes them at and the writes it does not read
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.patterns.merge(&other.patterns);
+        for site in &other.written {
+            self.record_written(*site);
+        }
+        for write in &other.unread {
+            self.record_unread(write.clone());
+        }
+        for write in &other.after_collection {
+            self.record_after_collection(write.clone());
+        }
+    }
+
+    /// adds the writes `other` does not read, and the write `write` in place of the patterns
+    /// `other` adds, where it adds any, which are not read
+    pub(super) fn merge_unread(&mut self, other: &Self, write: UnreadNamingWrite<'db>) {
+        if other.written_sites().next().is_some() {
+            self.record_unread(write);
+        }
+        for unread in &other.unread {
+            self.record_unread(unread.clone());
+        }
+        for write in &other.after_collection {
+            self.record_after_collection(write.clone());
+        }
+    }
+
+    /// records every write `other` makes that may add a pattern as one made by the hook `hook`,
+    /// which pytest is not known to call before it collects, so that it adds nothing
+    pub(super) fn merge_after_collection(&mut self, other: &Self, hook: Option<&Name>) {
+        // what may only change how the options are read adds no pattern either way
+        let adds = other
+            .unread
+            .iter()
+            .filter(|write| {
+                !matches!(
+                    write.unread,
+                    UnreadNaming::List(_) | UnreadNaming::Method | UnreadNaming::ConfigAttribute
+                )
+            })
+            .map(UnreadNamingWrite::site);
+        for site in other.written_sites().chain(adds) {
+            self.record_after_collection(UnreadNamingWrite {
+                file: site.file,
+                range: site.range,
+                unread: UnreadNaming::AfterCollection(hook.cloned()),
+            });
+        }
+        for write in &other.after_collection {
+            self.record_after_collection(write.clone());
+        }
+    }
+
+    /// settles the writes of one plugin's hooks, once they are all merged in: reports, as not
+    /// read, each write only hooks pytest is not known to call before it collects make, as one a
+    /// hook it is known to call makes too adds its pattern, and drops a call of `addinivalue_line`
+    /// on what may not be the configuration that is read where a caller passes the configuration,
+    /// which adds the pattern there. the plugin's hooks run together, so the write that is read
+    /// adds what the other would whenever it runs, which another plugin's write to the same site
+    /// does not: it adds its pattern only where that plugin is registered
+    pub(super) fn finish(&mut self) {
+        let unread = std::mem::take(&mut self.unread);
+        self.unread = unread
+            .into_vec()
+            .into_iter()
+            .filter(|write| {
+                write.unread != UnreadNaming::Receiver || !self.written.contains(&write.site())
+            })
+            .collect();
+        for write in std::mem::take(&mut self.after_collection) {
+            if !self.written.contains(&write.site()) {
+                self.record_unread(write);
+            }
+        }
     }
 }
 

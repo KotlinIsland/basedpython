@@ -173,7 +173,7 @@ impl Registrations {
 }
 
 /// whether `file` is one of pytest's own modules, of `_pytest` or of `pytest`
-fn is_pytests_own(db: &dyn Db, file: ProgramFile<'_>) -> bool {
+pub(super) fn is_pytests_own(db: &dyn Db, file: ProgramFile<'_>) -> bool {
     file_to_module(db, file.resolver_file(db))
         .is_some_and(|module| matches!(module.name(db).first_component(), "_pytest" | "pytest"))
 }
@@ -185,7 +185,7 @@ fn config_class<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> Option<ClassLit
 
 /// whether a value of `ty` may be pytest's `Config`: a type the checker cannot see into, `object`
 /// or a type variable may be one
-fn may_be_config<'db>(
+pub(super) fn may_be_config<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
@@ -1437,7 +1437,7 @@ impl Uses<'_, '_> {
 /// whether pytest takes the attribute `name` of a plugin for a hook: one whose name starts with
 /// `pytest_`, which `PytestPluginManager.parse_hookimpl_opts` requires, but for `pytest_plugins`,
 /// which names the plugins the module registers
-fn is_hook_name(name: &str) -> bool {
+pub(super) fn is_hook_name(name: &str) -> bool {
     name.starts_with("pytest_") && name != "pytest_plugins"
 }
 

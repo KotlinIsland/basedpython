@@ -246,6 +246,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INCONSISTENT_FIXTURE_TYPE);
     registry.register_lint(&UNVERIFIABLE_FIXTURE_TYPE);
     registry.register_lint(&UNTYPED_FIXTURE_REQUEST);
+    registry.register_lint(&UNREADABLE_NAMING_PATTERN);
     registry.register_lint(&INVALID_REGEX);
     registry.register_lint(&UNKNOWN_FIXTURE);
     registry.register_lint(&INVALID_PARAMETRIZE);
@@ -2667,6 +2668,47 @@ declare_lint! {
         summary: "detects an unannotated parameter of a pytest test collected only away from where it is written",
         status: LintStatus::stable("0.0.10"),
         default_level: Level::Ignore,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a write a pytest hook makes to one of the options pytest collects tests by,
+    /// `python_files`, `python_classes` and `python_functions`, whose pattern the checker cannot
+    /// read: a call of `config.addinivalue_line` whose option or line is not a literal, the list
+    /// `config.getini` returns for one of these options handed to other code, either method read
+    /// other than to call it, a hook that cannot be read, or a plugin registered at runtime
+    /// that cannot be read. A write made only by a hook pytest may call after it collects the
+    /// tests, such as `pytest_sessionfinish`, is reported too: only the hooks pytest calls as it
+    /// registers a plugin, such as `pytest_configure`, are known to run before. So is a write
+    /// some runs may not make: a call a hook may not make each time it runs, one on a value that
+    /// may not be the configuration, one passing one of several literals, and one made through a
+    /// hook, a function or a plugin a run may not read, as a hook defined under an `if` is.
+    ///
+    /// A pattern a hook adds that is read collects what it names, and what pytest passes the
+    /// tests it collects is checked. A pattern that cannot be read adds nothing: no function or
+    /// class is taken to be a test for it, and the tests it names are not checked.
+    ///
+    /// ## Why is this bad?
+    /// pytest may collect tests by the pattern, and what it passes them is not checked against
+    /// their bodies.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// # conftest.py
+    /// import os
+    ///
+    /// def pytest_configure(config):
+    ///     config.addinivalue_line("python_functions", os.environ["PREFIX"])  # warning
+    /// ```
+    ///
+    /// Write the pattern as a literal, or in the configuration file.
+    pub(crate) static UNREADABLE_NAMING_PATTERN = {
+        summary: "detects a pattern a pytest hook adds to the options tests are collected by that cannot be read",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }
 }

@@ -16999,6 +16999,37 @@ fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed()
     assert!(answers[0]["key"].is_string(), "{answers:?}");
 }
 
+/// what is made in a directory above the project leaves an earlier check answering, where pytest,
+/// which reads only the `test*` directories of each directory above a project that a run may be
+/// asked to collect, is installed: a `test*` directory made there makes it check again
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn retranspile_answers_from_an_earlier_check_while_what_is_made_above_the_project_is_no_test_directory()
+ {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "pytest") {
+        eprintln!("skipping: {python} cannot import pytest");
+        return;
+    }
+    let dir = tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    keep_marked(&run);
+    fs::write(dir.path().join("notes.txt"), "").unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(read_from_kept(&answers), "{answers:?}");
+
+    fs::create_dir(dir.path().join("tests")).unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
 /// a configuration file made above the project, where discovering the project would find it,
 /// makes an earlier check no answer: the project it configures may be another
 #[test]

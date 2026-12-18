@@ -38,7 +38,7 @@ use crate::types::context::{InferContext, LintDiagnosticGuardBuilder};
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
     CYCLIC_FIXTURE_DEPENDENCY, INVALID_PARAMETRIZE, MARKED_FIXTURE, TypeCheckDiagnostics,
-    UNKNOWN_FIXTURE, UNKNOWN_MARK,
+    UNKNOWN_FIXTURE, UNKNOWN_MARK, UNREADABLE_NAMING_PATTERN,
 };
 use crate::types::generics::Specialization;
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
@@ -4238,6 +4238,145 @@ pub(in crate::types) fn report_unknown_fixture_strings(
         if let Some(builder) = context.report_lint_in_any_code(&UNKNOWN_FIXTURE, string.range) {
             report_unknown_fixture(db, builder, &string.name, missing);
         }
+    }
+    diagnostics.extend(&context.finish().diagnostics);
+}
+
+/// reports in `file` each write a hook of the project's sessions makes to the options pytest
+/// collects tests by that is not read, as `unreadable-naming-pattern` (see
+/// [`nodes::naming_widening`])
+pub(in crate::types) fn report_unread_naming_patterns(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    diagnostics: &mut TypeCheckDiagnostics,
+) {
+    let program = file.program(db);
+    if !db.should_check_file(file.file(db)) || !nodes::pytest_is_installed(db, program) {
+        return;
+    }
+    let unread: Vec<_> = nodes::naming_widening(db, program)
+        .unread
+        .iter()
+        .filter(|write| write.file == file)
+        .collect();
+    if unread.is_empty() {
+        return;
+    }
+    let env = ProgramEnvironment::from_file(file);
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let context = InferContext::new(
+        db,
+        &env,
+        global_scope(db, file),
+        file.file(db),
+        file,
+        &parsed,
+    );
+    for write in unread {
+        // a hook runs code ty may take for unreachable
+        let Some(builder) =
+            context.report_lint_in_any_code(&UNREADABLE_NAMING_PATTERN, write.range)
+        else {
+            continue;
+        };
+        let message = match &write.unread {
+            collection::UnreadNaming::Line(Some(option)) => {
+                format!("The pattern this adds to `{}` is not read", option.name())
+            }
+            collection::UnreadNaming::Line(None) => {
+                "This may add a pattern to a naming option, which is not read".to_owned()
+            }
+            collection::UnreadNaming::List(Some(option)) => {
+                format!("The `{}` patterns this returns may be added to", option.name())
+            }
+            collection::UnreadNaming::List(None) => {
+                "The list this returns may hold the patterns of a naming option, and may be added to"
+                    .to_owned()
+            }
+            collection::UnreadNaming::Method => {
+                "A method that adds to the naming options is read other than to call it"
+                    .to_owned()
+            }
+            collection::UnreadNaming::ConfigAttribute => {
+                "This use of the configuration may change the naming options".to_owned()
+            }
+            collection::UnreadNaming::Hook => {
+                "This hook is not read, and may add patterns to the naming options".to_owned()
+            }
+            collection::UnreadNaming::PluginClass => {
+                "This plugin's hooks are not known, and may add patterns to the naming options"
+                    .to_owned()
+            }
+            collection::UnreadNaming::Plugin => {
+                "The plugin registered here is not read, and may add patterns to the naming options"
+                    .to_owned()
+            }
+            collection::UnreadNaming::Call => {
+                "The function called here adds patterns to the naming options that are not read"
+                    .to_owned()
+            }
+            collection::UnreadNaming::Conditional => {
+                "This may not run each time the hook does, so it adds no pattern".to_owned()
+            }
+            collection::UnreadNaming::Receiver => {
+                "This may not be called on the configuration, so it adds no pattern".to_owned()
+            }
+            collection::UnreadNaming::OneOf => {
+                "This passes one of several literals, so it adds no pattern".to_owned()
+            }
+            collection::UnreadNaming::Callee => {
+                "The function called here may be another, so this adds no pattern".to_owned()
+            }
+            collection::UnreadNaming::Binding(Some(hook)) => {
+                format!("pytest may not read `{hook}` from this binding, so it adds no pattern")
+            }
+            collection::UnreadNaming::Binding(None) => {
+                "pytest may not read the hook from this binding, so it adds no pattern".to_owned()
+            }
+            collection::UnreadNaming::Registration => {
+                "This may not register the plugin on every run, so its hooks add no pattern"
+                    .to_owned()
+            }
+            collection::UnreadNaming::AfterCollection(Some(hook)) => {
+                format!("pytest may not call `{hook}` before it collects, so this adds no pattern")
+            }
+            collection::UnreadNaming::AfterCollection(None) => {
+                "pytest may not call this hook before it collects, so this adds no pattern"
+                    .to_owned()
+            }
+        };
+        let info = match write.unread {
+            collection::UnreadNaming::AfterCollection(_) => {
+                "only a hook pytest calls as it registers a plugin, such as `pytest_configure`, is known to run before it collects"
+            }
+            collection::UnreadNaming::Conditional => {
+                "a pattern is added only by a call made on every way through the hook: not by one inside an `if`, a `try`, a `with` or a loop that may not run once for each of its values, after a `return`, or in a generator"
+            }
+            collection::UnreadNaming::Registration => {
+                "a plugin's hooks add patterns only where every run registers it: by a call made on every way through a hook, or by a `pytest_plugins` its module binds once and for all"
+            }
+            collection::UnreadNaming::Receiver => {
+                "a pattern is added only through what is the configuration: a value whose type is pytest's `Config`, or a parameter every call passes it to"
+            }
+            collection::UnreadNaming::OneOf => {
+                "a run passes one of the literals an argument's type may be; only a `for` over a display of literals passes each of them"
+            }
+            collection::UnreadNaming::Callee | collection::UnreadNaming::Binding(_) => {
+                "a pattern is added only through a name bound once and for all: by a statement at the top of its module, class or function, outside any `if`, `try`, loop or `with`, with nothing binding or deleting the name after it"
+            }
+            collection::UnreadNaming::Line(_)
+            | collection::UnreadNaming::List(_)
+            | collection::UnreadNaming::Method
+            | collection::UnreadNaming::ConfigAttribute
+            | collection::UnreadNaming::Hook
+            | collection::UnreadNaming::PluginClass
+            | collection::UnreadNaming::Plugin
+            | collection::UnreadNaming::Call => {
+                "pytest may collect tests by such a pattern, and what it passes them is not checked"
+            }
+        };
+        let mut diagnostic = builder.into_diagnostic(message);
+        diagnostic.info(info);
     }
     diagnostics.extend(&context.finish().diagnostics);
 }

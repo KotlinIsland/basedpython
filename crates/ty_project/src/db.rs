@@ -785,6 +785,11 @@ impl SemanticDb for ProjectDatabase {
         Some(project_file_list(self, self.project?))
     }
 
+    fn is_excluded_directory(&self, path: &SystemPath) -> bool {
+        self.project
+            .is_some_and(|project| !project.settings(self).src().is_directory_included(path))
+    }
+
     fn dependency_manifest(&self, file: File) -> Option<&DependencyManifest> {
         // a script carries its own requirements and is not covered by the
         // project's
@@ -1242,6 +1247,14 @@ pub(crate) mod testing {
 
         fn project_files(&self) -> Option<&[File]> {
             Some(super::project_file_list(self, self.project()))
+        }
+
+        fn is_excluded_directory(&self, path: &SystemPath) -> bool {
+            !self
+                .project()
+                .settings(self)
+                .src()
+                .is_directory_included(path)
         }
 
         fn django_settings_file(&self) -> Option<File> {
