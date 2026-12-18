@@ -22,11 +22,12 @@ use crate::Db;
 use crate::django_registry::settings::{
     Assignment, ModuleSettings, SettingRead, Value, module_settings,
 };
-use crate::django_registry::{GLOBAL_SETTINGS, resolve_real};
+use crate::django_registry::{GLOBAL_SETTINGS, Settings, qualified_name, resolve_real};
 use crate::lint::LintId;
 use crate::types::ProgramEnvironment;
 use crate::types::context::{InferContext, chosen_python_file};
 use crate::types::diagnostic::{INVALID_SETTING_VALUE, TypeCheckDiagnostics};
+use crate::types::ide_support::class_attribute_function;
 
 /// the module of the class that loads a settings module
 const CONF_MODULE: &str = "django.conf";
@@ -40,6 +41,12 @@ const URL_CHECKS_MODULE: &str = "django.core.checks.urls";
 const URL_SETTINGS_CHECK: &str = "check_url_settings";
 /// the setting naming the system checks whose messages django drops
 const SILENCED_SYSTEM_CHECKS: &str = "SILENCED_SYSTEM_CHECKS";
+/// the setting naming the user model, as `app_label.model_name`
+const AUTH_USER_MODEL: &str = "AUTH_USER_MODEL";
+/// the method that reads `AUTH_USER_MODEL` as django is set up: `AuthConfig.ready` calls
+/// `get_user_model()`, which raises `ImproperlyConfigured` where `apps.get_model` can't split the
+/// setting in two at a dot. django states this in code rather than data, so it is named here
+const AUTH_CONFIG_READY: &str = "django.contrib.auth.apps.AuthConfig.ready";
 
 /// a setting the settings module gives a value django refuses, with the assignment that gives it
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
@@ -56,6 +63,8 @@ enum Refusal {
     NotListOrTuple(Kind),
     /// the system check with this id requires a string that is empty or ends with a slash
     NoTrailingSlash(CompactString),
+    /// `django.contrib.auth` is installed, and the user model isn't named `app_label.model_name`
+    NotModelLabel,
 }
 
 /// a kind of value that is neither a list nor a tuple
@@ -121,6 +130,17 @@ fn refused_settings(db: &dyn Db, settings: File) -> Box<[RefusedSetting]> {
                     return None;
                 }
                 Refusal::NoTrailingSlash(urls.id.clone())
+            } else if name == AUTH_USER_MODEL {
+                // `apps.get_model` reads `app_label, model_name = app_label.split(".")`
+                let Value::Str(label) = value else {
+                    return None;
+                };
+                if label.split('.').count() == 2
+                    || !reads_user_model_on_setup(db, importing, settings)
+                {
+                    return None;
+                }
+                Refusal::NotModelLabel
             } else {
                 return None;
             };
@@ -131,6 +151,20 @@ fn refused_settings(db: &dyn Db, settings: File) -> Box<[RefusedSetting]> {
             })
         })
         .collect()
+}
+
+/// whether an installed app's config is set up by `AuthConfig.ready`, which reads
+/// `AUTH_USER_MODEL`, as `django.contrib.auth`'s own config is
+fn reads_user_model_on_setup<'db>(
+    db: &'db dyn Db,
+    importing: ImportingFile<'db>,
+    settings: File,
+) -> bool {
+    Settings::new(db, importing, settings)
+        .apps()
+        .iter()
+        .filter_map(|app| class_attribute_function(db, app.config?, "ready"))
+        .any(|ready| qualified_name(db, ready).as_deref() == Some(AUTH_CONFIG_READY))
 }
 
 /// whether `SILENCED_SYSTEM_CHECKS` names the check `id`, which makes django drop its messages:
@@ -465,6 +499,14 @@ pub(in crate::types) fn report_invalid_setting_values(
                 let mut diagnostic =
                     builder.into_diagnostic(format_args!("Setting `{name}` must end with a slash"));
                 diagnostic.info(format_args!("django's system checks refuse it as `{id}`"));
+            }
+            Refusal::NotModelLabel => {
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "Setting `{name}` must be of the form `app_label.model_name`"
+                ));
+                diagnostic.info(
+                    "django raises `ImproperlyConfigured` as it sets up `django.contrib.auth`",
+                );
             }
         }
     }

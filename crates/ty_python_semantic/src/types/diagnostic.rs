@@ -2113,11 +2113,14 @@ declare_lint! {
     ///   of the settings django's `Settings` requires to be a list or a tuple, given anything
     ///   else
     /// - `STATIC_URL` and `MEDIA_URL` given a url that doesn't end with a slash
+    /// - `AUTH_USER_MODEL` given a name not of the form `app_label.model_name`, where
+    ///   `django.contrib.auth` is installed
     ///
     /// ## Why is this bad?
-    /// django raises `ImproperlyConfigured` as it loads the settings for the first, so no
-    /// command, request or test runs. its system checks refuse the second as `urls.E006`,
-    /// which stops `manage.py`'s commands, unless `SILENCED_SYSTEM_CHECKS` names the check.
+    /// django raises `ImproperlyConfigured` as it loads the settings for the first, and as it
+    /// sets up `django.contrib.auth` for the third, so no command, request or test runs. its
+    /// system checks refuse the second as `urls.E006`, which stops `manage.py`'s commands,
+    /// unless `SILENCED_SYSTEM_CHECKS` names the check.
     ///
     /// Only a value the settings module certainly holds once it has run is checked, at the
     /// assignment that gives it: in the settings module, or in a module it takes the setting

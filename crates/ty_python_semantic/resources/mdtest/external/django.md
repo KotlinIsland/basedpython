@@ -10681,6 +10681,89 @@ STATIC_URL = "static"  # ok
 SILENCED_SYSTEM_CHECKS = os.environ.get("SILENCED_SYSTEM_CHECKS", "").split(",")
 ```
 
+## A user model setting django can't split
+
+django's `AuthConfig.ready` reads the user model through `get_user_model()`, which raises
+`ImproperlyConfigured` where `AUTH_USER_MODEL` isn't of the form `app_label.model_name`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.auth", "django.contrib.contenttypes"]
+AUTH_USER_MODEL = "User"  # snapshot: invalid-setting-value
+```
+
+```snapshot
+error[invalid-setting-value]: Setting `AUTH_USER_MODEL` must be of the form `app_label.model_name`
+ --> src/settings.py:2:19
+  |
+2 | AUTH_USER_MODEL = "User"  # snapshot: invalid-setting-value
+  |                   ^^^^^^
+info: django raises `ImproperlyConfigured` as it sets up `django.contrib.auth`
+```
+
+## A user model setting where `django.contrib.auth` isn't installed
+
+Nothing reads `AUTH_USER_MODEL` as django is set up without `django.contrib.auth`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.contenttypes"]
+AUTH_USER_MODEL = "User"  # ok
+```
+
+## A user model setting where a config inheriting `AuthConfig` is installed
+
+A config class of the project's that inherits django's `AuthConfig` inherits the `ready` that reads
+the user model.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/apps.py`:
+
+```py
+from django.contrib.auth.apps import AuthConfig
+
+class AccountsConfig(AuthConfig):
+    pass
+```
+
+`conf/settings.py`:
+
+```py
+INSTALLED_APPS = ["conf.apps.AccountsConfig", "django.contrib.contenttypes"]
+# error: [invalid-setting-value] "Setting `AUTH_USER_MODEL` must be of the form `app_label.model_name`"
+AUTH_USER_MODEL = "User"
+```
+
 ## A setting given a refused value by a split settings module
 
 A value the settings module takes by `from .base import *` is reported in the module whose

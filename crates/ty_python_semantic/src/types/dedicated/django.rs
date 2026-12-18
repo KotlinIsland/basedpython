@@ -3109,7 +3109,9 @@ enum EndOfBodyBinding<'db> {
 /// for a value it leaves out, says nothing of what the class binds it to, so
 /// that is read from the class the stub describes in the runtime module where
 /// it can be found there: django-stubs declare `abstract: ClassVar[bool]` on
-/// the `Meta` of `AbstractUser`, whose `Meta` in django says `abstract = True`
+/// the `Meta` of `AbstractUser`, whose `Meta` in django says `abstract = True`.
+/// a stub that doesn't declare the name says nothing of it either: django-stubs'
+/// `AuthConfig` declares no `name` or `ready`, which django's binds
 fn end_of_body_binding<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -3129,14 +3131,17 @@ fn end_of_body_binding<'db>(
 }
 
 /// the class the stub's `class` describes in the runtime module, where the stub
-/// leaves the value of `name` unsaid (see [`end_of_body_binding`]) and the
-/// runtime module has that class
+/// leaves the value of `name` unsaid or doesn't declare it (see
+/// [`end_of_body_binding`]) and the runtime module has that class
 fn runtime_class_for<'db>(
     db: &'db dyn Db,
     class: StaticClassLiteral<'db>,
     name: &str,
 ) -> Option<StaticClassLiteral<'db>> {
-    if !leaves_value_unsaid(db, class.body_scope(db), name) {
+    let body = class.body_scope(db);
+    let leaves_out = body.program_file(db).file(db).is_stub(db)
+        && place_table(db, body).symbol_id(name).is_none();
+    if !leaves_out && !leaves_value_unsaid(db, body, name) {
         return None;
     }
     runtime_class(db, class)
