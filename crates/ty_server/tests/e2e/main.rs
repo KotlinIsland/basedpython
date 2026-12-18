@@ -1204,6 +1204,10 @@ impl TestServer {
     }
 
     /// Send a `textDocument/diagnostic` request for the document at the given path.
+    ///
+    /// sent again when the server cancels it to take in a change, as
+    /// [`Self::workspace_diagnostic_request`] is
+    #[track_caller]
     pub(crate) fn document_diagnostic_request(
         &mut self,
         path: impl AsRef<SystemPath>,
@@ -1218,8 +1222,17 @@ impl TestServer {
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
         };
-        let id = self.send_request::<DocumentDiagnosticRequest>(params);
-        self.await_response::<DocumentDiagnosticRequest>(&id)
+
+        loop {
+            let id = self.send_request::<DocumentDiagnosticRequest>(params.clone());
+            match self.try_await_response::<DocumentDiagnosticRequest>(&id, None) {
+                Ok(report) => return report,
+                Err(AwaitResponseError::RequestFailed(error)) if asks_to_retrigger(&error) => {
+                    tracing::debug!("Retriggering document diagnostic request {id}");
+                }
+                Err(error) => panic!("Failed to receive response for request {id}: {error}"),
+            }
+        }
     }
 
     /// Send a `workspace/diagnostic` request with optional previous result IDs.

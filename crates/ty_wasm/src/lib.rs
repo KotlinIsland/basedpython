@@ -178,9 +178,9 @@ impl Workspace {
                 .map(|diagnostic| diagnostic.into_diagnostic(&self.db)),
         );
 
-        self.db
-            .project()
-            .reload(&mut self.db, project, Some(settings), settings_diagnostics);
+        let current = self.db.project();
+        current.update_settings_diagnostics(&mut self.db, settings_diagnostics);
+        current.reload(&mut self.db, project, Some(settings));
 
         Ok(())
     }

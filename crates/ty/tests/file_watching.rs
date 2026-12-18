@@ -1211,6 +1211,33 @@ fn a_change_that_changes_nothing_leaves_the_database_as_it_was() -> anyhow::Resu
     Ok(())
 }
 
+/// a change reported for a configuration file that reads as it did, as the operating system can
+/// report a write made just before the watch began, reloads the project to the configuration it
+/// had and changes nothing; a real change to the configuration does
+#[test]
+fn a_configuration_that_reads_as_it_did_changes_nothing() -> anyhow::Result<()> {
+    let mut case = setup([("ty.toml", ""), ("foo.py", "x: int = ''\n")])?;
+    let configuration = case.project_path("ty.toml");
+    let reported = [
+        ChangeEvent::Created {
+            path: configuration.clone(),
+            kind: CreatedKind::File,
+        },
+        ChangeEvent::Changed {
+            path: configuration.clone(),
+            kind: ChangedKind::FileContent,
+        },
+    ];
+
+    assert!(!case.apply_changes(&reported).database_changed());
+
+    update_file(&configuration, "[rules]\ninvalid-assignment = \"ignore\"\n")?;
+    assert!(case.apply_changes(&reported).database_changed());
+    assert_eq!(case.db().check().as_slice(), &[]);
+
+    Ok(())
+}
+
 /// a batch whose only effect is to clear a diagnostic the walk reported still changes what a
 /// check of the project says
 #[cfg(unix)]

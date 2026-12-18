@@ -474,13 +474,9 @@ impl ProjectDatabase {
                 }
                 Ok(metadata) => {
                     self.uv_environments().cancel_project_sync();
-                    // a rediscovery that leaves the metadata and settings as they were can still
-                    // replace the program settings or the settings diagnostics, and does not say
-                    // whether it did, so it is taken to have
-                    result.database_changed = true;
-                    if let ProjectReloadResult::Changed { files_changed } =
-                        project.apply_rediscovered_metadata(self, metadata)
-                    {
+                    let applied = project.apply_rediscovered_metadata(self, metadata);
+                    result.database_changed |= applied.database_changed;
+                    if let ProjectReloadResult::Changed { files_changed } = applied.reload {
                         result.project_changed = true;
                         result.changed_files.mark_unknown();
                         if files_changed {

@@ -537,33 +537,33 @@ impl Project {
         workspace: uv::UvWorkspace,
     ) -> Result<ProjectReloadResult, ProjectMetadataError> {
         let metadata = self.metadata(db).rediscover(db.system(), path, workspace)?;
-        Ok(self.apply_rediscovered_metadata(db, metadata))
+        Ok(self.apply_rediscovered_metadata(db, metadata).reload)
     }
 
+    /// applies the metadata and settings of the project as it was rediscovered, and says what
+    /// that changed
     fn apply_rediscovered_metadata(
         self,
         db: &mut dyn Db,
         metadata: ProjectMetadata,
-    ) -> ProjectReloadResult {
+    ) -> AppliedMetadata {
         metadata.try_add_project_root(db);
         let merged_options = metadata.to_merged_options();
 
-        let program_settings_diagnostics =
-            match merged_options.to_program_settings(db.system(), db.vendored(), &FallibleStrategy)
-            {
-                Ok((program_settings, diagnostics)) => {
-                    self.update_program(db, program_settings);
-                    diagnostics
-                }
-                Err(error) => {
-                    tracing::error!(
-                        "Failed to convert metadata to program settings, \
+        let (program_changed, program_settings_diagnostics) = match merged_options
+            .to_program_settings(db.system(), db.vendored(), &FallibleStrategy)
+        {
+            Ok((program_settings, diagnostics)) => {
+                (self.update_program(db, program_settings), diagnostics)
+            }
+            Err(error) => {
+                tracing::error!(
+                    "Failed to convert metadata to program settings, \
                          continuing without applying them: {error}"
-                    );
-                    self.update_environment_error(db, &error);
-                    Vec::new()
-                }
-            };
+                );
+                (self.update_environment_error(db, &error), Vec::new())
+            }
+        };
 
         let (settings, mut settings_diagnostics) =
             match merged_options.to_settings(db, &FallibleStrategy) {
@@ -582,8 +582,16 @@ impl Project {
                 .map(|diagnostic| diagnostic.into_diagnostic(db)),
         );
 
+        let diagnostics_changed = self.update_settings_diagnostics(db, settings_diagnostics);
+
         tracing::debug!("Reloading project after structural change");
-        self.reload(db, metadata, settings, settings_diagnostics)
+        let reload = self.reload(db, metadata, settings);
+        AppliedMetadata {
+            reload,
+            database_changed: program_changed
+                || diagnostics_changed
+                || matches!(reload, ProjectReloadResult::Changed { .. }),
+        }
     }
 
     /// Reload the project after its metadata or settings have changed.
@@ -592,7 +600,6 @@ impl Project {
         db: &mut dyn Db,
         metadata: ProjectMetadata,
         settings: Option<Settings>,
-        settings_diagnostics: Vec<OptionDiagnostic>,
     ) -> ProjectReloadResult {
         tracing::debug!("Reloading project");
         let metadata_changed = &metadata != self.metadata(db);
@@ -606,10 +613,6 @@ impl Project {
         } else {
             (false, root_changed)
         };
-
-        if self.settings_diagnostics(db) != settings_diagnostics {
-            self.set_settings_diagnostics(db).to(settings_diagnostics);
-        }
 
         if files_changed {
             // The project file set only depends on the project root, explicit check paths,
@@ -630,11 +633,9 @@ impl Project {
         }
     }
 
-    /// Replace stored settings diagnostics after recomputing program settings.
-    ///
-    /// This is used when a change affects [`ty_python_core::program::ProgramSettings`] without
-    /// reloading the full project. Returns whether the diagnostics changed.
-    fn update_settings_diagnostics(
+    /// Replace stored settings diagnostics after recomputing the settings or program settings.
+    /// Returns whether the diagnostics changed.
+    pub fn update_settings_diagnostics(
         self,
         db: &mut dyn Db,
         settings_diagnostics: Vec<OptionDiagnostic>,
@@ -1289,6 +1290,16 @@ fn should_check_system_file(db: &dyn Db, file: File) -> bool {
             should_check
         }
     }
+}
+
+/// what applying a rediscovered project's metadata changed
+struct AppliedMetadata {
+    /// what changed of the project's metadata and settings
+    reload: ProjectReloadResult,
+
+    /// whether anything the database answers from changed: the metadata and settings, the program
+    /// settings or the settings diagnostics
+    database_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
