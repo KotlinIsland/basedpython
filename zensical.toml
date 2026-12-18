@@ -120,6 +120,7 @@ features = [
     { "boolean conditions" = "features/conditions.md" },
     { "refutable unpacking" = "features/refutable-unpacking.md" },
     { "unused return value" = "features/unused-return-value.md" },
+    { "non-terminating functions" = "features/non-terminating-functions.md" },
     { "string formatting" = "features/string-formatting.md" },
     { "operator dispatch" = "features/operator-dispatch.md" },
   ] },

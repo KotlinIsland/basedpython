@@ -1707,7 +1707,7 @@ has nothing to do with whether the function around it happens to end in a `retur
 no end to read is asked for every declaration it reaches instead.
 
 ```py
-from typing import Final
+from typing import Final, NoReturn
 
 def f() -> int:
     x: Final[int]  # error: [final-without-value] "read-only symbol `x` is not assigned a value"
@@ -1717,7 +1717,7 @@ def g() -> int:
     y: Final[int] = 1
     return y
 
-def loops_forever() -> None:
+def loops_forever() -> NoReturn:
     z: Final[int]  # error: [final-without-value] "read-only symbol `z` is not assigned a value"
     while True:
         pass

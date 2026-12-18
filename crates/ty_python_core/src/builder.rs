@@ -1292,6 +1292,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let popped_scope_laziness = popped_scope.kind().laziness();
 
+        // a call to a generator returns before its body runs, so a loop in the body cannot keep
+        // the call from returning
+        if self.generator_functions.contains(&popped_scope_id) {
+            self.use_def_maps[popped_scope_id].clear_while_loops();
+        }
+
         if popped_scope_kind == ScopeKind::Class {
             self.resolve_instance_attribute_fluid_uses(popped_scope_id);
         }
@@ -7054,6 +7060,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 for continue_state in this_loop.continue_states {
                     self.flow_merge(continue_state);
                 }
+                let repeats = self.current_use_def_map().reachability;
 
                 // Collect all the loop-back bindings (including the `continue` states we just
                 // merged) and populate the `LoopHeader`.
@@ -7084,6 +7091,28 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 self.record_negated_reachability_constraint(later_reachability_constraint);
 
                 self.record_negated_narrowing_constraint(predicate, predicate_id);
+
+                // a loop can only contradict a return type a function declares
+                if self.scopes[self.current_scope()]
+                    .node()
+                    .as_function()
+                    .is_some_and(|function| function.node(self.module).returns.is_some())
+                {
+                    let use_def = self.current_use_def_map_mut();
+                    let exits = this_loop.break_states.iter().fold(
+                        use_def.reachability,
+                        |exits, break_state| {
+                            use_def
+                                .reachability_constraints
+                                .add_or_constraint(exits, break_state.reachability())
+                        },
+                    );
+                    use_def.record_while_loop(
+                        TextRange::at(while_stmt.start(), TextSize::of("while")),
+                        repeats,
+                        exits,
+                    );
+                }
 
                 self.visit_block_body(orelse);
 

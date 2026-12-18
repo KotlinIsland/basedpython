@@ -46,6 +46,7 @@ pub use use_def::{
     BindingsSnapshotId, DeclarationSources, DeclarationWithConstraint, DeclarationsIterator,
     ImportedFinalCandidate, ImportedFinalCandidatesIterator, LiveBinding, LoopHeaderId,
     NarrowingEvaluator, PredicateNarrowingTargets, ScopedDefinitionId, UseDefMap,
+    WhileLoopReachability,
 };
 use use_def::{EnclosingSnapshotKey, ScopedEnclosingSnapshotId};
 

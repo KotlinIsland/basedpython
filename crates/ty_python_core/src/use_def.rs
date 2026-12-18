@@ -784,6 +784,34 @@ struct UseDefMapExtra {
     /// basedpython: whether each `return` in this scope can be reached, sorted by range. a
     /// `return` that is always reachable is left out
     return_reachability: Box<[(TextRange, ScopedReachabilityConstraintId)]>,
+
+    /// basedpython: how control moves through each `while` loop of a function that declares a
+    /// return type and need not return, sorted by range
+    while_loops: Box<[WhileLoopReachability]>,
+}
+
+/// basedpython: whether a `while` loop goes round again, and whether control can leave it
+///
+/// a loop that can go round but never leave runs forever once it is entered:
+///
+/// ```python
+/// def serve() -> None:
+///     while True:
+///         handle()
+/// ```
+///
+/// only the loops of a function that declares a return type, is not a generator, and is not
+/// certain to return are recorded, since it is only there that a loop which never exits
+/// contradicts what the function declares
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
+pub struct WhileLoopReachability {
+    /// the range of the `while` keyword
+    pub keyword: TextRange,
+    /// whether control reaches the end of the body or a `continue`, and so tests the condition
+    /// again
+    pub repeats: ScopedReachabilityConstraintId,
+    /// whether control leaves the loop, through its condition testing false or a `break`
+    pub exits: ScopedReachabilityConstraintId,
 }
 
 /// basedpython: the state of a function's parameter places where a `return` leaves the body.
@@ -1581,6 +1609,15 @@ impl<'db> UseDefMap<'db> {
             })
     }
 
+    /// basedpython: each `while` loop of this function scope that may go round and may never
+    /// leave, in source order. a scope whose body is certain to return records none
+    pub fn while_loops(&self) -> &[WhileLoopReachability] {
+        self.extra
+            .as_deref()
+            .map(|extra| extra.while_loops.as_ref())
+            .unwrap_or_default()
+    }
+
     fn return_exit_records(&self) -> &[ReturnExit] {
         self.extra
             .as_deref()
@@ -2315,6 +2352,10 @@ pub(super) struct FlowSnapshot {
 impl FlowSnapshot {
     pub(super) fn is_always_unreachable(&self) -> bool {
         self.reachability == ScopedReachabilityConstraintId::ALWAYS_FALSE
+    }
+
+    pub(super) fn reachability(&self) -> ScopedReachabilityConstraintId {
+        self.reachability
     }
 }
 
@@ -3111,6 +3152,9 @@ pub(super) struct UseDefMapBuilder<'db> {
     /// reachable
     return_reachability_by_range: Vec<(TextRange, ScopedReachabilityConstraintId)>,
 
+    /// basedpython: each `while` loop of a function that declares a return type, recorded so far
+    while_loops: Vec<WhileLoopReachability>,
+
     /// basedpython: for each `finally` suite being visited, the reachability of its `try` statement
     ///
     /// the suite is visited once, in the state that finishing the `try` statement leaves (or, when
@@ -3196,6 +3240,7 @@ impl<'db> UseDefMapBuilder<'db> {
             reachability: ScopedReachabilityConstraintId::ALWAYS_TRUE,
             return_reachability: ScopedReachabilityConstraintId::ALWAYS_FALSE,
             return_reachability_by_range: Vec::new(),
+            while_loops: Vec::new(),
             try_entries_of_finally_suites: Vec::new(),
             range_reachability: Vec::new(),
             boolean_test_roots: Vec::new(),
@@ -4033,6 +4078,27 @@ impl<'db> UseDefMapBuilder<'db> {
         }
     }
 
+    /// basedpython: record how control moves through the `while` loop whose keyword is at
+    /// `keyword`
+    pub(super) fn record_while_loop(
+        &mut self,
+        keyword: TextRange,
+        repeats: ScopedReachabilityConstraintId,
+        exits: ScopedReachabilityConstraintId,
+    ) {
+        self.while_loops.push(WhileLoopReachability {
+            keyword,
+            repeats,
+            exits,
+        });
+    }
+
+    /// basedpython: forget the `while` loops recorded so far, for a scope none of whose loops
+    /// can keep it from returning
+    pub(super) fn clear_while_loops(&mut self) {
+        self.while_loops = Vec::new();
+    }
+
     /// basedpython: start visiting the `finally` suite of a `try` statement reached with
     /// `try_entry`; see [`Self::try_entries_of_finally_suites`]
     pub(super) fn enter_finally_suite(&mut self, try_entry: ScopedReachabilityConstraintId) {
@@ -4683,6 +4749,22 @@ impl<'db> UseDefMapBuilder<'db> {
             self.reachability_constraints.mark_used(reachability);
         }
         let return_reachability = return_reachability.into_boxed_slice();
+        // a loop can only keep a function from returning when the function need not return, and
+        // only when it may both go round and never leave
+        let mut while_loops = self.while_loops;
+        if normal_exit_reachability == ScopedReachabilityConstraintId::ALWAYS_TRUE {
+            while_loops.clear();
+        }
+        while_loops.retain(|while_loop| {
+            while_loop.repeats != ScopedReachabilityConstraintId::ALWAYS_FALSE
+                && while_loop.exits != ScopedReachabilityConstraintId::ALWAYS_TRUE
+        });
+        while_loops.sort_unstable_by_key(|while_loop| while_loop.keyword.start());
+        for while_loop in &while_loops {
+            self.reachability_constraints.mark_used(while_loop.repeats);
+            self.reachability_constraints.mark_used(while_loop.exits);
+        }
+        let while_loops = while_loops.into_boxed_slice();
         let mut boolean_test_roots = self.boolean_test_roots;
         // In `body if test else other`, we visit `test` before `body`, but node indices follow
         // source order. Sort the recorded IDs so root membership can use binary search.
@@ -4694,6 +4776,7 @@ impl<'db> UseDefMapBuilder<'db> {
             || !return_exits.is_empty()
             || !normal_exit.is_empty()
             || !return_reachability.is_empty()
+            || !while_loops.is_empty()
             || !boolean_test_roots.is_empty())
         .then(|| {
             Box::new(UseDefMapExtra {
@@ -4707,6 +4790,7 @@ impl<'db> UseDefMapBuilder<'db> {
                 return_exits,
                 normal_exit,
                 return_reachability,
+                while_loops,
             })
         });
         let predicates = self.predicates.build();

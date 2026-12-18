@@ -2690,6 +2690,16 @@
             }
           ]
         },
+        "non-terminating-function": {
+          "title": "detects a function with a return type that never returns because of a loop that never exits",
+          "description": "## What it does\nChecks for a function that declares a return type but can never return, because a\n`while` loop in its body has no way out: once it is entered, it goes round until\nsomething raises.\n\n## Why is this bad?\nA call to the function never finishes, but its signature says that it hands back a\nvalue, so every caller is written as if it continues after the call. `Never` is the\nreturn type of a function that does not return: with it, the code after a call is\nknown to be unreachable, and a loop that was meant to stop is told apart from one that\nwas meant to run forever.\n\nThe loop has to be able to go round: one whose body always raises is not what keeps\nthe function from returning, and a function that never returns because it always\nraises is not reported. Neither is a generator, whose call returns before its body\nruns.\n\n## Examples\n```python\ndef f() -> int:  # warning: `f` never returns\n    while True:\n        pass\n\ndef serve() -> Never:  # ok\n    while True:\n        handle()\n\ndef first_line() -> str:  # ok — the loop can be left through `return`\n    while True:\n        if line := input():\n            return line\n```",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "not-callable": {
           "title": "detects calls to non-callable objects",
           "description": "## What it does\n\nChecks for calls to non-callable objects.\n\n## Why is this bad?\n\nCalling a non-callable object will raise a `TypeError` at runtime.\n\n## Example\n\n```python\n# TypeError: 'int' object is not callable\n4()  # error\n```\n\n## See also\n\n- `abstract-class-instantiation` reports attempts to instantiate a protocol class or a class with\n    unimplemented abstract methods.\n\n## Rule history\n\n- v0.0.102: Renamed from `call-non-callable`, which remains as a deprecated alias for this rule.",

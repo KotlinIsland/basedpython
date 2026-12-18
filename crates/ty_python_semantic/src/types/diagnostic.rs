@@ -380,6 +380,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_FORMAT_SPEC);
     registry.register_lint(&IMPLICIT_OBJECT_REPR);
     registry.register_lint(&REDUNDANT_RETURN_ANNOTATION);
+    registry.register_lint(&NON_TERMINATING_FUNCTION);
     registry.register_lint(&SHADOWED_RECEIVER_MEMBER);
     registry.register_lint(&SHADOWED_FIRST_PARTY_MODULE);
     registry.register_lint(&UNSHIPPABLE_FIRST_PARTY_MODULE);
@@ -5494,6 +5495,47 @@ declare_lint! {
     pub(crate) static REDUNDANT_RETURN_ANNOTATION = {
         summary: "detects an explicit `-> None` that is already the default",
         status: LintStatus::stable("0.0.62"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a function that declares a return type but can never return, because a
+    /// `while` loop in its body has no way out: once it is entered, it goes round until
+    /// something raises.
+    ///
+    /// ## Why is this bad?
+    /// A call to the function never finishes, but its signature says that it hands back a
+    /// value, so every caller is written as if it continues after the call. `Never` is the
+    /// return type of a function that does not return: with it, the code after a call is
+    /// known to be unreachable, and a loop that was meant to stop is told apart from one that
+    /// was meant to run forever.
+    ///
+    /// The loop has to be able to go round: one whose body always raises is not what keeps
+    /// the function from returning, and a function that never returns because it always
+    /// raises is not reported. Neither is a generator, whose call returns before its body
+    /// runs.
+    ///
+    /// ## Examples
+    /// ```python
+    /// def f() -> int:  # warning: `f` never returns
+    ///     while True:
+    ///         pass
+    ///
+    /// def serve() -> Never:  # ok
+    ///     while True:
+    ///         handle()
+    ///
+    /// def first_line() -> str:  # ok — the loop can be left through `return`
+    ///     while True:
+    ///         if line := input():
+    ///             return line
+    /// ```
+    pub(crate) static NON_TERMINATING_FUNCTION = {
+        summary: "detects a function with a return type that never returns because of a loop that never exits",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }

@@ -4,7 +4,7 @@ use crate::types::any_over_type;
 use crate::types::passed_operand::passed_operand;
 use crate::{
     Db, DisplaySettings, FxIndexMap, ProgramEnvironment,
-    reachability::is_end_of_scope_reachable,
+    reachability::{is_end_of_scope_reachable, is_reachable},
     types::{
         Binding, Bindings, CallableBinding, CallableType, ClassBase, ClassLiteral, ClassType,
         DynamicType, IntersectionBuilder, KnownClass, KnownInstanceType, ParamSpecAttrKind,
@@ -19,13 +19,13 @@ use crate::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
             FINAL_ON_NON_METHOD, INEFFECTIVE_PRIVATE, INVALID_ARGUMENT_TYPE,
             INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef,
-            MISSING_ATTRIBUTE, REDUNDANT_CAST, REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD,
-            STATIC_ASSERT_ERROR, TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE,
-            TYPE_ASSERTION_FAILURE, UNSOUND_RETURN, USELESS_OVERLOAD_BODY,
-            add_type_expression_reference_link, check_runtime_checkable_argument,
-            is_invalid_typed_dict_literal, report_bad_argument_to_get_protocol_members,
-            report_bad_argument_to_protocol_interface, report_bool_as_int,
-            report_implicit_return_type, report_invalid_decorator_def,
+            MISSING_ATTRIBUTE, NON_TERMINATING_FUNCTION, REDUNDANT_CAST,
+            REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD, STATIC_ASSERT_ERROR,
+            TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE, TYPE_ASSERTION_FAILURE,
+            UNSOUND_RETURN, USELESS_OVERLOAD_BODY, add_type_expression_reference_link,
+            check_runtime_checkable_argument, is_invalid_typed_dict_literal,
+            report_bad_argument_to_get_protocol_members, report_bad_argument_to_protocol_interface,
+            report_bool_as_int, report_implicit_return_type, report_invalid_decorator_def,
             report_invalid_explicit_return, report_invalid_generator_function_return_type,
             report_invalid_repeated_underscore, report_invalid_total_ordering_call,
             report_issubclass_check_against_protocol_with_non_method_members,
@@ -357,6 +357,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // explicit `-> None` on a body that already hands back `None` is a word
         // with nothing behind it
         self.check_redundant_return_annotation(function);
+
+        // basedpython: a return type on a function that a loop with no way out keeps from ever
+        // returning describes calls that never finish
+        self.check_non_terminating_function(function);
 
         // basedpython: a `def` written with no body at all declares a signature. where the
         // position asks for an implementation, the missing body is the whole of the problem
@@ -973,6 +977,97 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let mut diagnostic = builder.into_diagnostic("Redundant `-> None` return annotation");
             diagnostic.info("a `def` that leaves out its return type already returns `None`");
             diagnostic.help("Remove the annotation");
+        }
+    }
+
+    /// basedpython: report a function that declares a return type other than `Never` but
+    /// never returns, because a `while` loop in its body can go round and can never be left
+    fn check_non_terminating_function(&self, function: &ast::StmtFunctionDef) {
+        let db = self.db();
+        let env = self.program_environment();
+
+        let Some(returns) = function.returns.as_deref() else {
+            return;
+        };
+        // an annotation the source does not write, such as the `-> None` of an `init(...)` or
+        // the type of a property declaration, cannot be changed to `Never`
+        if function.is_asserts_return
+            || returns.range().is_empty()
+            || function.property_construct_range().is_some()
+        {
+            return;
+        }
+        if !self.context.is_lint_enabled(&NON_TERMINATING_FUNCTION) {
+            return;
+        }
+
+        let scope_id = self.index.node_scope(NodeWithScopeRef::Function(function));
+        let use_def = self.index.use_def_map(db, scope_id);
+        if use_def.while_loops().is_empty() {
+            return;
+        }
+
+        let Some(function_type) = self.current_function_type() else {
+            return;
+        };
+        let declared = same_module_uncached_raw_signature(
+            db,
+            function_type,
+            ReturnCallableTypeVarScope::Public,
+        )
+        .return_ty;
+        if declared.is_unknown() || declared.is_equivalent_to(db, env, Type::Never) {
+            return;
+        }
+
+        if is_reachable(db, use_def, use_def.normal_exit_reachability()) {
+            return;
+        }
+        let mut endless_loops = use_def
+            .while_loops()
+            .iter()
+            .filter(|while_loop| {
+                is_reachable(db, use_def, while_loop.repeats)
+                    && !is_reachable(db, use_def, while_loop.exits)
+            })
+            .peekable();
+        if endless_loops.peek().is_none() {
+            return;
+        }
+
+        let Some(builder) = self.context.report_lint(&NON_TERMINATING_FUNCTION, returns) else {
+            return;
+        };
+        let mut diagnostic = if function.is_anonymous {
+            builder.into_diagnostic("Function never returns")
+        } else {
+            builder.into_diagnostic(format_args!(
+                "Function `{}` never returns",
+                function.name.id
+            ))
+        };
+        diagnostic.set_primary_annotation_message(format_args!(
+            "declared to return `{}`",
+            declared.display(db, env)
+        ));
+        for while_loop in endless_loops {
+            diagnostic.annotate(
+                self.context
+                    .secondary(while_loop.keyword)
+                    .message("this loop never exits"),
+            );
+        }
+        // the implementation of an overload group declares a return type that every overload's
+        // has to be assignable to, so `Never` there needs `Never` on each overload as well
+        if function_type.overloads_and_implementation(db).0.is_empty() {
+            diagnostic.help(
+                "Annotate the return type as `Never` if the function is meant to run forever",
+            );
+        } else {
+            diagnostic.help(
+                "Annotate the return type of each overload and of the implementation as `Never` \
+                if the function is meant to run forever",
+            );
         }
     }
 

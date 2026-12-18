@@ -92,6 +92,8 @@ type-checking improvements with no new syntax — they work in `.by` and `.py` f
 - [boolean conditions](conditions.md) — catch a test that conflates two members, or asks nothing
 - [refutable unpacking](refutable-unpacking.md) — catch `a, b = ...` over a value of unknown length
 - [unused return value](unused-return-value.md) — catch a call whose answer is thrown away
+- [non-terminating functions](non-terminating-functions.md) — catch a return type on a function
+    a loop keeps from ever returning
 - [string formatting](string-formatting.md) — check the format spec, and the value that has no
     rendering of its own
 - [operator dispatch](operator-dispatch.md) — an operand of the right class reaches the dunder,
