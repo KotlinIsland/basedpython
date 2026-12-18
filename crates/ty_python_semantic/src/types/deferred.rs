@@ -247,7 +247,60 @@ impl<'db> DeferredType<'db> {
     )]
     fn cached_reduced(self, db: &'db dyn Db, program: Program<'db>) -> Type<'db> {
         let env = &ProgramEnvironment::from_program(program);
-        reduce(db, env, self.operation(db), self.operands(db))
+        let reduced = reduce(db, env, self.operation(db), self.operands(db));
+        let itself = self.to_unpromotable(db);
+        let is_itself = |ty: &Type<'db>| matches!(ty, Type::Deferred(deferred) if deferred.to_unpromotable(db) == itself);
+        self.without_itself_at_top(db, program, env, &is_itself, reduced)
+    }
+
+    /// Replace each occurrence of this operation at the top of its own reduced form `reduced`
+    /// (`reduced` itself, a union arm, or a positive element of an intersection) with the reduced
+    /// form being computed. `is_itself` tells an occurrence of the operation, whichever flag it
+    /// carries.
+    ///
+    /// a call through a type parameter reduces to the callee's return type, and a method that
+    /// returns its own call has that call in its return type: `t.k(t)` inside `k` reduces to
+    /// `T.k(T)`, or to `1 | T.k(T)` when `k` also returns `1`. every reader of a reduced form
+    /// reads through the operations at its top, so a reduced form holding the operation would
+    /// be read again without end. reading the occurrence as the reduced form makes the query
+    /// depend on itself, a cycle salsa iterates to a fixed point: `1` for the method that also
+    /// returns `1`, `Divergent` for one that returns nothing but its own call.
+    ///
+    /// only the operation's own occurrence is replaced. any other operation stays where `reduce`
+    /// left it, since its reduced form can still say something its bounds cannot: `T.b`
+    /// reduces to `J + 1` for a `b: J + 1`. so a cycle through another operation, two methods
+    /// returning each other's call, is not cut here
+    fn without_itself_at_top(
+        self,
+        db: &'db dyn Db,
+        program: Program<'db>,
+        env: &ProgramEnvironment<'db>,
+        is_itself: &impl Fn(&Type<'db>) -> bool,
+        reduced: Type<'db>,
+    ) -> Type<'db> {
+        let holds_itself = |ty: &Type<'db>| {
+            is_itself(ty)
+                || match ty {
+                    Type::Union(union) => union.elements(db).iter().any(is_itself),
+                    Type::Intersection(intersection) => {
+                        intersection.positive(db).iter().any(is_itself)
+                    }
+                    _ => false,
+                }
+        };
+        let replace = |ty: &Type<'db>| self.without_itself_at_top(db, program, env, is_itself, *ty);
+        match reduced {
+            _ if is_itself(&reduced) => self.cached_reduced(db, program),
+            Type::Union(union) if union.elements(db).iter().any(holds_itself) => {
+                union.map(db, env, replace)
+            }
+            Type::Intersection(intersection)
+                if intersection.positive(db).iter().any(holds_itself) =>
+            {
+                intersection.map_positive(db, env, replace)
+            }
+            _ => reduced,
+        }
     }
 
     /// Re-evaluate the operation against operands to which a type-mapping has already

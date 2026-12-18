@@ -704,3 +704,45 @@ def until_zero[F: (int) -> int](f: F) -> str:
     # error: [invalid-explicit-return]
     return t
 ```
+
+## a method that returns its own call terminates
+
+a call through a type parameter reduces to the callee's return type. a method that returns its own
+call through one has that call in its return type, so inside `k`, `t.k(t)` would reduce to `T.k(T)`
+itself. it reduces to the method's return type instead, which is computed as a fixed point: with
+nothing else to return, `k` returns `Divergent`, the same as a method that returns its own call
+through a parameter that is not generic.
+
+```by
+class A:
+    def k[T: A](self, t: T):
+        x = t.k(t)
+        if x:
+            return x
+        return x
+
+    def plain(self, a: A):
+        return a.plain(a)
+
+# calling either method recurses without end, so the calls are only checked
+def calls(a: A):
+    reveal_type(a.k(a))  # revealed: Divergent
+    reveal_type(a.plain(a))  # revealed: Divergent
+```
+
+a method that also returns something else returns what its other returns give, and the recursive
+call inside it narrows as a value of that type.
+
+```by
+class B:
+    def k[T: B](self, t: T, n: int):
+        if n:
+            return 1
+        x = t.k(t, n - 1)
+        if x:
+            # error: [invalid-assignment]
+            s: str = x
+        return x
+
+reveal_type(B().k(B(), 3))  # revealed: 1
+```
