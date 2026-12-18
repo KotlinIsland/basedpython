@@ -705,33 +705,31 @@ def until_zero[F: (int) -> int](f: F) -> str:
     return t
 ```
 
-## a method that returns its own call terminates
+## a method's own call takes the value it returns
 
-a call through a type parameter reduces to the callee's return type. a method that returns its own
-call through one has that call in its return type, so inside `k`, `t.k(t)` would reduce to `T.k(T)`
-itself. it reduces to the method's return type instead, which is computed as a fixed point: with
-nothing else to return, `k` returns `Divergent`, the same as a method that returns its own call
-through a parameter that is not generic.
+a call through a type parameter is kept symbolic, except a call of a method whose return type is
+inferred from the body the call is in: that call is the return type being inferred, so it takes each
+value the return type passes through until the two agree, as it does for a method on a parameter
+that is not generic.
 
 ```by
 class A:
-    def k[T: A](self, t: T):
-        x = t.k(t)
-        if x:
-            return x
-        return x
+    def k[T: A](self, t: T, n: int):
+        if n:
+            return 1
+        return t.k(t, n - 1)
 
-    def plain(self, a: A):
-        return a.plain(a)
+    def plain(self, a: A, n: int):
+        if n:
+            return 1
+        return a.plain(a, n - 1)
 
-# calling either method recurses without end, so the calls are only checked
-def calls(a: A):
-    reveal_type(a.k(a))  # revealed: Divergent
-    reveal_type(a.plain(a))  # revealed: Divergent
+reveal_type(A().k(A(), 3))  # revealed: 1
+reveal_type(A().plain(A(), 3))  # revealed: 1
 ```
 
-a method that also returns something else returns what its other returns give, and the recursive
-call inside it narrows as a value of that type.
+so a narrowed `x` takes each value `k` returns, and the `x + 1` they lead to is part of `k`'s return
+type. `k` never returns `None`, so the `assert` narrows nothing, which is reported.
 
 ```by
 class B:
@@ -739,10 +737,117 @@ class B:
         if n:
             return 1
         x = t.k(t, n - 1)
+        # error: [non-overlapping-type-test]
+        assert x is not None
+        reveal_type(x + 1)  # revealed: LiteralRange[2, None]
+        if n == 2:
+            return x
+        return x + 1
+
+reveal_type(B().k(B(), 1))  # revealed: LiteralRange[1, None]
+# error: [invalid-assignment]
+one: 1 = B().k(B(), 0)
+```
+
+a call from a function nested in the method, or from a lambda, reads the return type being inferred
+the same way, as does a call of a classmethod or a staticmethod.
+
+```by
+class C:
+    def k[T: C](self, t: T, n: int):
+        if n:
+            return 1
+        def inner():
+            return t.k(t, n - 1)
+        x = inner()
+        # error: [non-overlapping-type-test]
+        assert x is not None
+        if n == 2:
+            return x
+        return x + 1
+
+    @classmethod
+    def m[T: C](cls, t: T, n: int):
+        if n:
+            return 1
+        f = lambda: t.m(t, n - 1)
+        x = f()
+        # error: [non-overlapping-type-test]
+        assert x is not None
+        if n == 2:
+            return x
+        return x + 1
+
+    @staticmethod
+    def s[T: C](t: T, n: int):
+        if n:
+            return 1
+        x = t.s(t, n - 1)
+        # error: [non-overlapping-type-test]
+        assert x is not None
+        if n == 2:
+            return x
+        return x + 1
+
+reveal_type(C().k(C(), 1))  # revealed: LiteralRange[1, None]
+reveal_type(C.m(C(), 1))  # revealed: LiteralRange[1, None]
+reveal_type(C.s(C(), 1))  # revealed: LiteralRange[1, None]
+```
+
+a method whose return type is annotated has nothing to infer, so its call stays symbolic, and stands
+for itself.
+
+```by
+class D:
+    def k[T: D](self, t: T, n: int) -> int:
+        if n:
+            x: T.k(T, int) = t.k(t, n - 1)
+            return x
+        return 1
+```
+
+## methods that return each other's call terminate
+
+a call of another method is kept symbolic, and it reduces to that method's return type. two methods
+that return each other's call make a cycle of reductions: `T.m(T)` reduces to `T.k(T)`, which
+reduces to `T.m(T)`. each call on the cycle is read as its own reduced form, until the cycle comes
+back to the call being reduced, which settles as the return type of a method returning its own call
+does without a type parameter.
+
+```by
+class A:
+    def k[T: A](self, t: T):
+        x = t.m(t)
         if x:
-            # error: [invalid-assignment]
-            s: str = x
+            pass
         return x
 
-reveal_type(B().k(B(), 3))  # revealed: 1
+    def m[T: A](self, t: T):
+        return t.k(t)
+
+# calling either method recurses without end, so the calls are only checked
+def calls(a: A):
+    reveal_type(a.k(a))  # revealed: Divergent
+```
+
+each call on the cycle keeps what else its method returns, so here which of the two is reduced first
+does not matter: both reduce to `1`, the only value either method returns.
+
+```by
+class B:
+    def k[T: B](self, t: T, n: int):
+        return t.m(t, n)
+
+    def m[T: B](self, t: T, n: int):
+        if n:
+            return 1
+        return t.k(t, n + 1)
+
+def calls[T: B](t: T):
+    # error: [invalid-assignment]
+    s: str = t.k(t, 0)
+    # error: [invalid-assignment]
+    u: str = t.m(t, 0)
+    i: int = t.k(t, 0)  # ok
+    j: int = t.m(t, 0)  # ok
 ```

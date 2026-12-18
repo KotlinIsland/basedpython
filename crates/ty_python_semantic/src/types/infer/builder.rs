@@ -136,7 +136,7 @@ use crate::types::extensions;
 use crate::types::format;
 use crate::types::fresh_generator::ItemCount;
 use crate::types::function::{
-    FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral,
+    FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral, infers_return_types,
     is_overload_or_abstractmethod, report_revealed_type, same_module_uncached_raw_signature,
 };
 use crate::types::generics::{
@@ -3035,6 +3035,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .node()
             .as_function()
             .map(|node_ref| node_ref.node(self.module()))
+    }
+
+    /// Whether `function` is one whose return type is inferred from its body, and whose body
+    /// holds the scope being inferred: the function's own body, or a function, lambda,
+    /// comprehension or class nested in it at any depth.
+    fn encloses_with_inferred_return(&self, function: FunctionType<'db>) -> bool {
+        let db = self.db();
+        let body_scope = function.literal(db).last_definition.body_scope(db);
+        if body_scope.file(db) != self.file() || !infers_return_types(db, self.file()) {
+            return false;
+        }
+        let body_scope = body_scope.file_scope_id(db);
+        self.index
+            .ancestor_scopes(self.scope().file_scope_id(db))
+            .any(|(id, scope)| {
+                id == body_scope
+                    && scope
+                        .node()
+                        .as_function()
+                        .is_some_and(|node| node.node(self.module()).returns.is_none())
+            })
     }
 
     fn function_type(&self, function: &ast::StmtFunctionDef) -> Option<FunctionType<'db>> {
@@ -13404,6 +13425,32 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             || receiver
                 .as_typevar()
                 .is_some_and(|typevar| typevar.typevar(self.db()).is_self(self.db()))
+        {
+            return return_type;
+        }
+
+        // a call of a function from its own body, or from a scope nested in it, when the
+        // function's return type is inferred, reads the return type being inferred, so it takes
+        // part in that inference as the cycle salsa iterates to a fixed point. a call of the
+        // function on a parameter that is not generic is read the same way. in
+        //
+        //     if n: return 1
+        //     x = t.k(t, n - 1)
+        //     return x + 1
+        //
+        // `x` takes each value `k` returns, and the `x + 1` arm they lead to is part of `k`'s
+        // return type. the call is no longer re-folded for each receiver: a subclass receiver
+        // whose override returns something else is read as returning this method's type, as it
+        // is when the method is not generic, and an override that annotates its return type is
+        // checked against this one. a function with an annotated return type has nothing to
+        // infer, and its call stays symbolic
+        let callee = match callable_type {
+            Type::BoundMethod(method) => method.function(self.db()),
+            Type::FunctionLiteral(function) => Some(function),
+            _ => None,
+        };
+        if let Some(function) = callee
+            && self.encloses_with_inferred_return(function)
         {
             return return_type;
         }
