@@ -188,21 +188,42 @@ expression: initialization_result
       }
     },
     "experimental": {
+      "build": {
+        "sourceRoot": true
+      },
+      "check": {
+        "sourceRoot": true
+      },
+      "collect-tests": {
+        "sourceRoot": true
+      },
       "collectTests": true,
+      "compile": {
+        "sourceRoot": true
+      },
       "repl": {
         "events": true,
         "inPlace": true,
         "module": true,
-        "sessionFile": true
+        "sessionFile": true,
+        "sourceRoot": true
+      },
+      "restage": {
+        "sourceRoot": true
       },
       "run": {
         "coverage": true,
         "inPlace": true,
         "launcher": true,
         "notes": true,
-        "profile": true
+        "profile": true,
+        "sourceRoot": true
       },
-      "testItemsChanged": true
+      "sourceRoots": true,
+      "testItemsChanged": true,
+      "transpile": {
+        "sourceRoot": true
+      }
     }
   },
   "serverInfo": {

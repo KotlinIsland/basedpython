@@ -341,9 +341,12 @@ fn resolve_script_program_settings(
     file: File,
     diagnostics: &mut ScriptConfigurationDiagnostics,
 ) -> ProgramSettings {
+    // a standalone script takes none of the project's first-party roots, so neither its uv
+    // workspace members' nor its source roots
     let (settings, settings_diagnostics) = match options.to_program_settings(
         context,
         project_name,
+        &[],
         &[],
         db.system(),
         db.vendored(),
@@ -366,6 +369,7 @@ fn resolve_script_program_settings(
             let Ok(settings) = options.to_program_settings(
                 context,
                 project_name,
+                &[],
                 &[],
                 db.system(),
                 db.vendored(),

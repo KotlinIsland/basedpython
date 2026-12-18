@@ -159,6 +159,8 @@ pub(crate) enum Command {
         /// exit 1
         #[arg(long, value_name = "PATH")]
         notes: Option<PathBuf>,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// start an interactive session in basedpython
@@ -212,6 +214,8 @@ pub(crate) enum Command {
         /// user cache directory, by the session and by every python it starts
         #[arg(long)]
         in_place: bool,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// Start a new project.
@@ -271,8 +275,9 @@ pub(crate) enum Command {
         /// Each wheel is lowered to the version it is tagged for, so an
         /// installer hands every interpreter the best wheel it can use rather
         /// than one lowered to the oldest python the project supports. Needs
-        /// `uv`, which does the packaging.
-        #[arg(long, conflicts_with_all = ["min_version", "print_manifest"])]
+        /// `uv`, which does the packaging. A wheel holds what the project's
+        /// configuration lays out, so it takes no `--source-root`.
+        #[arg(long, conflicts_with_all = ["min_version", "print_manifest", "roots"])]
         wheels: bool,
         /// Where to write the output [default: `build` in the project root, or `dist` with `--wheels`]
         #[arg(short = 'o', long, value_name = "DIR")]
@@ -302,6 +307,8 @@ pub(crate) enum Command {
         output_format: Option<OutputFormat>,
         #[command(flatten)]
         lowering: LoweringArgs,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// Recompute the slots of a set of edited files in a build tree that
@@ -332,6 +339,8 @@ pub(crate) enum Command {
         /// time answers with a map per file that each drop the others' entries.
         #[arg(value_name = "FILE", required = true)]
         files: Vec<PathBuf>,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// Transpile again the `.by` modules of a program `by run` runs that were saved
@@ -371,6 +380,8 @@ pub(crate) enum Command {
         /// is how a collection ends with the language server that runs it.
         #[arg(long)]
         until_stdin_closes: bool,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// Print, as json, the flags of the commands an editor starts `by` with that this `by`
@@ -472,6 +483,8 @@ pub(crate) enum Command {
         /// and are unaffected.
         #[command(flatten)]
         lowering: LoweringArgs,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
 
     /// Merge a file as git's merge driver, which `by init --git-merge` sets up.
@@ -540,7 +553,26 @@ pub(crate) enum Command {
         min_version: Option<String>,
         #[command(flatten)]
         lowering: LoweringArgs,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
     },
+}
+
+/// the directories a command resolves the project's modules from besides its own module roots,
+/// as an editor's source roots, shared by every command that reads the project's modules
+#[derive(Clone, Debug, Default, Parser)]
+pub(crate) struct SourceRootArgs {
+    /// a directory to resolve the project's modules from as one of its own, after the module roots
+    /// its configuration or its layout gives: a source root, as an editor marks one. repeatable
+    ///
+    /// a relative path is taken from the working directory, a directory that is already a module
+    /// root keeps its place, and a path that is no directory is skipped with a warning. a root
+    /// inside the project is laid out with it, so a program `by run` runs has it on its
+    /// `PYTHONPATH` after the project's module roots. one outside it is not, and an import from it
+    /// is reported as `shadowed-first-party-module`, or in `by repl`, which leaves it out, as
+    /// unresolved. a wheel and the project's `api.lock` hold only what its own module roots do
+    #[arg(long = "source-root", value_name = "DIR")]
+    pub(crate) roots: Vec<SystemPathBuf>,
 }
 
 /// How the transpiler lowers a program, shared by `run`, `build` and
@@ -579,6 +611,9 @@ pub(crate) struct CheckCommand {
         value_name = "PATH"
     )]
     pub paths: Vec<SystemPathBuf>,
+
+    #[command(flatten)]
+    pub(crate) source_roots: SourceRootArgs,
 
     /// Apply fixes to resolve errors.
     #[arg(long)]

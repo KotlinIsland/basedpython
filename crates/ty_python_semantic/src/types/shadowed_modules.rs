@@ -203,9 +203,10 @@ fn wheel_roots<'db>(
     if !db.packaged_as_wheel() {
         return None;
     }
+    // a source root's modules are the checker's, not the wheel's
     let first_party = resolver_environment
         .search_paths(db)
-        .first_party_roots()
+        .project_first_party_roots()
         .map(SystemPath::to_path_buf);
     Some(packaging_roots(first_party, project_root).into_boxed_slice())
 }

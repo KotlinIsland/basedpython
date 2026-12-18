@@ -166,18 +166,49 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
     assert_eq!(
         initialization_result.capabilities.experimental,
         Some(json!({
-            "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true },
+            "build": { "sourceRoot": true },
+            "check": { "sourceRoot": true },
+            "collect-tests": { "sourceRoot": true },
+            "compile": { "sourceRoot": true },
+            "repl": {
+                "events": true,
+                "inPlace": true,
+                "module": true,
+                "sessionFile": true,
+                "sourceRoot": true,
+            },
+            "restage": { "sourceRoot": true },
             "run": {
                 "coverage": true,
                 "inPlace": true,
                 "launcher": true,
                 "notes": true,
                 "profile": true,
+                "sourceRoot": true,
             },
+            "transpile": { "sourceRoot": true },
             "testItemsChanged": true,
             "collectTests": true,
+            "sourceRoots": true,
         }))
     );
+
+    Ok(())
+}
+
+/// an editor sends the `sourceRoots` option only to a server that says it takes it, with
+/// `sourceRoots` under `experimental`, since a server that does not warns of an unknown option
+#[test]
+fn initialization_says_the_server_takes_source_roots() -> Result<()> {
+    let server = TestServerBuilder::new()?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    let experimental = server
+        .initialization_result()
+        .and_then(|result| result.capabilities.experimental.clone())
+        .unwrap_or_default();
+    assert_eq!(experimental["sourceRoots"], json!(true));
 
     Ok(())
 }

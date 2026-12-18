@@ -53,6 +53,37 @@ fn a_project_without_a_lockfile_is_answered_with_the_lockfile_it_would_have() ->
     Ok(())
 }
 
+/// a source root's modules are no part of the project's api: the lockfile a server with `lib` a
+/// source root answers describes `app`'s `main` alone, as `by generate-api-file`, which takes no
+/// source root, writes it
+#[test]
+fn a_source_root_s_modules_are_not_in_the_lockfile() -> Result<()> {
+    let builder = TestServerBuilder::new()?;
+    let lib = builder.file_path("project/lib");
+    let mut server = builder
+        .with_raw_initialization_options(json!({ "sourceRoots": [lib] }))
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file(
+            SystemPath::new("project/pyproject.toml"),
+            "[tool.ty.environment]\nroot = [\"app\"]\n",
+        )?
+        .with_file(
+            SystemPath::new("project/app/main.py"),
+            "from helper import helper\n\nX: int = 1\n",
+        )?
+        .with_file(
+            SystemPath::new("project/lib/helper.py"),
+            "def helper() -> str:\n    return \"\"\n",
+        )?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    let answer = server.send_request_await::<ApiLock>(json!({}));
+    let text = answer["text"].as_str().unwrap_or_default();
+    assert!(text.contains("\n#modules:1\n"), "{text}");
+    assert!(!text.contains("helper.helper:d"), "{text}");
+    Ok(())
+}
+
 /// a file is answered with the lockfile of the project the server analyses it in, the innermost
 /// where projects nest, as the merge requests read that project's configuration for it
 #[test]

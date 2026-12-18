@@ -52,6 +52,7 @@ pub(crate) struct WorkspaceSettings {
     pub(super) configuration_file: Option<SystemPathBuf>,
     pub(super) override_options: Option<Box<Options>>,
     pub(super) fallback_options: Option<Box<Options>>,
+    pub(super) source_roots: Vec<SystemPathBuf>,
 }
 
 impl WorkspaceSettings {
@@ -69,6 +70,12 @@ impl WorkspaceSettings {
 
     pub(crate) fn fallback_options(&self) -> Option<&Options> {
         self.fallback_options.as_deref()
+    }
+
+    /// the source roots the editor names, as it names them: a relative one is relative to the
+    /// workspace folder, see [`ty_project::ProjectMetadata::set_source_roots`]
+    pub(crate) fn source_roots(&self) -> &[SystemPathBuf] {
+        &self.source_roots
     }
 
     pub(crate) fn inlay_hints(&self) -> &InlayHintSettings {

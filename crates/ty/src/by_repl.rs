@@ -44,7 +44,7 @@ use ruff_db::diagnostic::{
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::panic::PanicActivity;
 use ruff_db::source::source_text;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_diagnostics::SourceMap;
 use ruff_notebook::NotebookIndex;
 use ruff_python_ast::PySourceType;
@@ -78,6 +78,8 @@ pub(crate) struct ReplFlags<'a> {
     /// `--module`: the module of the project the session starts in, or the file it starts in as
     /// a script
     pub(crate) module: Option<&'a str>,
+    /// `--source-root`: directories the project's modules resolve from besides its own
+    pub(crate) source_roots: &'a [SystemPathBuf],
 }
 
 #[expect(clippy::exit, clippy::print_stderr)]
@@ -107,6 +109,7 @@ pub(crate) fn cmd_repl(
         false,
         RunTarget::Session(flags.module),
         CheckGate::AllErrors,
+        flags.source_roots,
     )? {
         Ok(run) => run,
         Err(status) => return Ok(status),

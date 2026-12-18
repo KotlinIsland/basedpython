@@ -329,6 +329,9 @@ struct ManageRun {
     trusted: bool,
     /// the environment the editor chose for the project, which `by run` cannot find for itself
     chosen_environment: Option<SystemPathBuf>,
+    /// the source roots the editor named for the project, which `by run` is told as it is
+    /// told the environment
+    source_roots: Vec<SystemPathBuf>,
     /// the `by` this server is, if it was started as one
     by: Option<std::path::PathBuf>,
     manage: SystemPathBuf,
@@ -369,6 +372,7 @@ impl ManageRun {
             arguments,
             trusted: session.is_workspace_trusted(),
             chosen_environment: chosen_environment(db),
+            source_roots: db.project().metadata(db).source_roots().to_vec(),
             by: session.by_executable().map(std::path::Path::to_path_buf),
             manage,
             script,
@@ -400,7 +404,7 @@ impl ManageRun {
         // beside `manage.py` makes a project of its own. what it cannot run it says, as the
         // command's outcome
         let chosen = self.chosen_environment.as_deref();
-        let command = by_run_command_line(chosen, script, &self.arguments);
+        let command = by_run_command_line(chosen, &self.source_roots, script, &self.arguments);
         let directory = &self.working_directory;
 
         if TERMINAL_COMMANDS.contains(&subcommand.as_str()) {
@@ -428,6 +432,9 @@ impl ManageRun {
         if let Some(chosen) = chosen {
             process.arg("--python").arg(chosen.as_std_path());
         }
+        for root in &self.source_roots {
+            process.arg("--source-root").arg(root.as_std_path());
+        }
         process
             .arg(self.manage.as_std_path())
             .args(&self.arguments)
@@ -446,18 +453,50 @@ impl ManageRun {
 
         Ok(Plan {
             process,
-            line: format!("{command} in {directory}"),
+            line: format!("{command} in {}", shell_word(directory.as_str())),
         })
     }
 }
 
 /// the command line `by run` runs a management command as, told the environment the editor chose
-/// when it chose one, which is what a log and a refusal name the command by
-fn by_run_command_line(chosen: Option<&SystemPath>, script: &str, arguments: &[String]) -> String {
-    let arguments = arguments.join(" ");
-    match chosen {
-        Some(chosen) => format!("by run --python {chosen} {script} {arguments}"),
-        None => format!("by run {script} {arguments}"),
+/// when it chose one and the source roots it named, which is what a log and a refusal name the
+/// command by
+fn by_run_command_line(
+    chosen: Option<&SystemPath>,
+    source_roots: &[SystemPathBuf],
+    script: &str,
+    arguments: &[String],
+) -> String {
+    let mut words: Vec<&str> = vec!["by", "run"];
+    if let Some(chosen) = chosen {
+        words.extend(["--python", chosen.as_str()]);
+    }
+    for root in source_roots {
+        words.extend(["--source-root", root.as_str()]);
+    }
+    words.push(script);
+    words.extend(arguments.iter().map(String::as_str));
+    words
+        .into_iter()
+        .map(shell_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `word` as a POSIX shell reads it back: as it is where it holds nothing a shell reads otherwise,
+/// and between single quotes where it does, so that a line with a path holding a space can be run
+/// as it is written
+fn shell_word(word: &str) -> std::borrow::Cow<'_, str> {
+    // `=` and `~` mean something to a shell at the start of a word alone
+    let plain = !word.is_empty()
+        && !word.starts_with(['=', '~'])
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=+@%,~".contains(c));
+    if plain {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''")).into()
     }
 }
 
@@ -681,6 +720,54 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stderr, b"warning\n");
         assert_eq!(summary.as_deref(), Some("No changes detected"));
+    }
+
+    /// a management command runs through `by run` told the environment the editor chose and the
+    /// source roots it named, and is named by that command line, a path with a space quoted
+    #[test]
+    fn a_management_command_runs_with_the_editor_s_environment_and_source_roots() {
+        let run = ManageRun {
+            arguments: vec!["migrate".to_owned()],
+            trusted: true,
+            chosen_environment: Some(SystemPathBuf::from("/app/.venv")),
+            source_roots: vec![
+                SystemPathBuf::from("/app/lib"),
+                SystemPathBuf::from("/my shared"),
+            ],
+            by: Some(std::path::PathBuf::from("/bin/by")),
+            manage: SystemPathBuf::from("/app/manage.py"),
+            script: "manage.py".to_owned(),
+            working_directory: SystemPathBuf::from("/app"),
+        };
+        let plan = run.plan().expect("an offered command is planned");
+        let arguments: Vec<_> = plan
+            .process
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            [
+                "run",
+                "--python",
+                "/app/.venv",
+                "--source-root",
+                "/app/lib",
+                "--source-root",
+                "/my shared",
+                "/app/manage.py",
+                "migrate",
+            ]
+        );
+        assert_eq!(
+            plan.line,
+            "by run --python /app/.venv --source-root /app/lib --source-root '/my shared' \
+             manage.py migrate in /app"
+        );
+        // what a shell reads otherwise at the start of a word, and a quote inside one
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        assert_eq!(shell_word("~/x"), "'~/x'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
     }
 
     fn round_tripped(add: &AddDependency) -> crate::Result<AddDependency> {

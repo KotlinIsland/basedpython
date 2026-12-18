@@ -405,10 +405,6 @@ impl Session {
         &mut self.request_queue
     }
 
-    fn initialization_options(&self) -> &InitializationOptions {
-        &self.initialization_options
-    }
-
     /// The session's revision: how many times it has changed in a way an answer could see.
     pub(crate) fn revision(&self) -> u64 {
         self.revision
@@ -750,6 +746,7 @@ impl Session {
                 by,
                 root: db.project().root(db).to_path_buf(),
                 python: chosen_environment(db),
+                source_roots: db.project().metadata(db).source_roots().to_vec(),
             };
             self.test_collections.start(starting, launch, client);
         }
@@ -1424,6 +1421,7 @@ impl Session {
         if let Some(fallback_options) = workspace.settings.fallback_options() {
             metadata.set_fallback_options(fallback_options.clone());
         }
+        metadata.set_source_roots(workspace.settings.source_roots(), workspace_directory);
 
         // Untrusted workspaces disable uv. In trusted workspaces, `TY_UV` takes precedence
         // over editor and project configuration. The editor's `project-manager` settings take
@@ -1547,11 +1545,15 @@ impl Session {
                 "Client does not support workspace configuration, initializing workspaces \
                  using the initialization options"
             );
+            // a workspace's own options are combined with the initialization options, which win
+            // over them, so a workspace with none of its own is given the default ones: the
+            // initialization options again would combine with themselves, and a list among them,
+            // `sourceRoots`, would be taken twice
             self.initialize_workspace_folders(
                 client,
                 uninit_workspace_uris
                     .into_iter()
-                    .map(|uri| (uri, self.initialization_options().options.clone()))
+                    .map(|uri| (uri, ClientOptions::default()))
                     .collect::<Vec<_>>(),
             );
             return;

@@ -510,6 +510,9 @@ pub(crate) struct Launch {
     pub(crate) root: SystemPathBuf,
     /// the environment the editor chose for the project, which `by` cannot find for itself
     pub(crate) python: Option<SystemPathBuf>,
+    /// the source roots the editor named for the project, which `by` is told as it is told the
+    /// environment
+    pub(crate) source_roots: Vec<SystemPathBuf>,
 }
 
 /// what a change on disk asks of a project
@@ -1171,6 +1174,9 @@ impl TestCollections {
             .arg("--until-stdin-closes");
         if let Some(python) = &launch.python {
             command.arg("--python").arg(python.as_std_path());
+        }
+        for root in &launch.source_roots {
+            command.arg("--source-root").arg(root.as_std_path());
         }
         let argv: Vec<String> = std::iter::once(command.get_program())
             .chain(command.get_args())

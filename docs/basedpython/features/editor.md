@@ -1334,6 +1334,63 @@ joined, the second table's entries before the first's. a `basedpython.toml` or
 from the options of the `by` answering, so it is never behind it, and a
 parameter it does not know is ignored
 
+## source roots
+
+an editor whose project model marks directories as source roots, as an IDE's
+"sources root" does, sends their paths as the `sourceRoots` setting
+(`ty.sourceRoots` in a workspace's configuration). imports resolve from them as
+first-party modules, as they do from the project's own roots, so with `lib` a
+source root, `from helper import helper` finds `lib/helper.py`:
+
+```json
+{ "sourceRoots": ["/home/me/project/lib"] }
+```
+
+they add to the project's roots rather than replace them: to those
+`environment.root` names, or, where it names none, to those its layout gives,
+its `src`, its own directory and its uv workspace members' layout directories.
+they come after them, so a module the project's own roots hold shadows one of
+the same name in a source root. a directory that is already a root keeps its
+place, and a path that is empty or no directory is skipped. a relative path is
+relative to the workspace folder, or, for a workspace that is a single file, to
+that file's directory. a PEP 723 script takes none of them, as it takes none of
+the project's roots
+
+the list in the initialization options applies to every workspace, and a
+workspace's configuration adds to it rather than replacing it, its own roots
+searched ahead of the initialization options'. the server reads both once, when
+it sets a workspace up, so a change to the source roots takes a restart of the
+server, or the workspace folder removed and added again, and so does a source
+root that was no directory then and is one now
+
+a source root's modules are the checker's, not the project's own: a wheel holds
+only what the project's own roots do, so an import from a source root in a
+module the wheel ships is reported as `unshippable-first-party-module`, and
+`api.lock` describes the project's own modules alone, as `by generate-api-file`,
+which takes no source root, writes it. what one of them takes from a source root,
+an annotation naming a source root's class, is read with the source root by the
+server and as unresolved by `by generate-api-file`, so the two lockfiles differ in
+those lines, and the server reports the other's as `stale-api-lock`: an api that
+reaches into a directory belongs in `environment.root`. a source root inside an
+excluded directory holds nothing the build lays out, so each import from it is
+reported as `shadowed-first-party-module`
+
+the commands the server starts itself are given them as `--source-root`, which
+[every command that reads the project's modules](../cli-reference.md#source-roots)
+takes: the test collection, and a django command a lens runs. an editor that starts
+`by` itself, for a run configuration or a console, passes them the same way, so the
+program has them on its `PYTHONPATH` as the check had them. a source root outside
+the project is resolved from like one inside it, but the build lays out only the
+project, so a program has none of its modules, and each import from it is reported
+as `shadowed-first-party-module`, as one from a configured root outside the project
+is
+
+`initialize` answers `"sourceRoots": true` under `experimental` from a `by` that
+takes the setting, and one from before it warns of an unknown option. the answer
+comes after the initialization options are sent, so an editor that has not
+started this `by` before sends the source roots in the workspace's
+configuration, which the server asks for once it has answered
+
 ## a console's input
 
 a console running [`by repl`](repl.md) asks `by/inputStatus`, with the text
@@ -1355,18 +1412,32 @@ camelCase, `true`
 
 ```json
 {
-  "repl": { "events": true, "inPlace": true, "module": true, "sessionFile": true },
+  "build": { "sourceRoot": true },
+  "check": { "sourceRoot": true },
+  "collect-tests": { "sourceRoot": true },
+  "compile": { "sourceRoot": true },
+  "repl": {
+    "events": true,
+    "inPlace": true,
+    "module": true,
+    "sessionFile": true,
+    "sourceRoot": true
+  },
+  "restage": { "sourceRoot": true },
   "run": {
     "coverage": true,
     "inPlace": true,
     "launcher": true,
     "notes": true,
-    "profile": true
-  }
+    "profile": true,
+    "sourceRoot": true
+  },
+  "transpile": { "sourceRoot": true }
 }
 ```
 
-`sessionFile` is `--session-file`, and `inPlace` is `--in-place`: a `by` that names
+`sessionFile` is `--session-file`, `sourceRoot` is
+[`--source-root`](../cli-reference.md#source-roots), and `inPlace` is `--in-place`: a `by` that names
 it runs every program, and every session, against the project's own directories (see
 [running a program in place](../development/how-transpilation-works.md#running-a-program-in-place)),
 taking the flag, which does nothing more, for the editors that pass it, and its server

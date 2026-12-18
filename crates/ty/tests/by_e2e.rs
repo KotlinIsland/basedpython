@@ -4198,6 +4198,206 @@ fn run_traceback_keeps_the_frames_of_a_py_entry() {
     assert_frames_of_a_py_entry(dir.path(), &stderr);
 }
 
+/// a project whose `lib` is a source root, as an editor marks one: `lib/helper.by` and
+/// `lib/tool.py` are first-party modules of it, which `src/main.py` imports
+fn project_with_a_source_root(dir: &Path) {
+    write_project(
+        dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"rooted\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n",
+            ),
+            ("src/util.py", "WORD = \"util\"\n"),
+            (
+                "lib/helper.by",
+                "def helper() -> str:\n    return \"helper\"\n",
+            ),
+            (
+                "lib/tool.py",
+                "from helper import helper\n\nprint(helper(), \"tool\")\n",
+            ),
+            (
+                "src/main.py",
+                "from helper import helper\nfrom util import WORD\n\nprint(helper(), WORD)\n",
+            ),
+        ],
+    );
+}
+
+/// `--source-root` makes a directory a module root of the project after its own, as `by check`
+/// reads it and as the program `by run` runs imports from it: `src/main.py` imports `helper` from
+/// `lib` and `util` from `src`, and `tool`, found in `lib`, runs by its name. without it, `by
+/// check` resolves no `helper`, and neither does the program, and a root that is no directory is
+/// warned of
+#[test]
+fn source_roots_resolve_modules_for_check_and_run() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    project_with_a_source_root(dir.path());
+
+    let check = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .arg("check")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = check(&["--source-root", "lib"]);
+    assert!(checked.status.success(), "{}", output_text(&checked.stdout));
+    let unrooted = check(&[]);
+    assert!(
+        output_text(&unrooted.stdout).contains("Cannot resolve imported module `helper`"),
+        "{}",
+        output_text(&unrooted.stdout)
+    );
+
+    let output = run_in_place(
+        dir.path(),
+        cache.path(),
+        &["--source-root", "lib", "src/main.py"],
+    );
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(output_text(&output.stdout), "helper util\n", "{stderr}");
+
+    let output = run_in_place(dir.path(), cache.path(), &["--source-root", "lib", "tool"]);
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(output_text(&output.stdout), "helper tool\n", "{stderr}");
+
+    let output = run_in_place(dir.path(), cache.path(), &["src/main.py"]);
+    assert!(!output.status.success());
+    let stderr = output_text(&output.stderr);
+    assert!(
+        stderr.contains("ModuleNotFoundError: No module named 'helper'"),
+        "{stderr}"
+    );
+
+    // a mistyped root is said to be skipped rather than resolving nothing without a word
+    let output = run_in_place(
+        dir.path(),
+        cache.path(),
+        &["--source-root", "lbi", "src/main.py"],
+    );
+    let stderr = output_text(&output.stderr);
+    assert!(
+        stderr.contains("warning: skipping source root `lbi`, which is no directory"),
+        "{stderr}"
+    );
+}
+
+/// a source root's modules are the checker's, not the wheel's: a project packaged with
+/// `basedpython.build` whose package imports from a source root checks with the import reported as
+/// `unshippable-first-party-module`, as the wheel `by build --wheels` makes holds no `helper`, and
+/// a tree laid out as that wheel refuses a source root
+#[test]
+fn a_source_root_is_no_part_of_the_wheel() {
+    let dir = tempdir().expect("tempdir");
+    write_project(
+        dir.path(),
+        &[
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"basedpython\"]\nbuild-backend = \"basedpython.build\"\n\n\
+                 [project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.13\"\n",
+            ),
+            (
+                "lib/helper/__init__.py",
+                "def helper() -> str:\n    return \"helper\"\n",
+            ),
+            (
+                "src/app/__init__.py",
+                "from helper import helper\n\nWORD = helper()\n",
+            ),
+        ],
+    );
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&[
+        "check",
+        "--output-format",
+        "concise",
+        "--source-root",
+        "lib",
+    ]);
+    let stdout = output_text(&checked.stdout);
+    assert!(
+        !checked.status.success()
+            && stdout.contains(
+                "error[unshippable-first-party-module] Module `helper` resolves to another \
+                 module once the project is installed from its wheel"
+            ),
+        "{checked:?}"
+    );
+
+    let built = by(&["build", "--layout", "wheel", "--source-root", "lib"]);
+    let stderr = output_text(&built.stderr);
+    assert!(
+        !built.status.success() && stderr.contains("`--layout wheel` lays the project out"),
+        "{built:?}"
+    );
+}
+
+/// a source root outside the project is no directory a session's python searches, as no build
+/// lays it out: what a session imports from it is reported unresolved, as python finds it, rather
+/// than passed by the checker and refused at runtime, while one inside the project is imported
+#[test]
+fn a_session_resolves_from_the_source_roots_python_has() {
+    let dir = tempdir().expect("tempdir");
+    let outside = tempdir().expect("tempdir");
+    project_with_a_source_root(dir.path());
+    fs::write(outside.path().join("shared.py"), "X = 1\n").unwrap();
+    let outside = outside.path().to_str().unwrap();
+
+    let (_, stdout, stderr) =
+        repl_session(dir.path(), "import shared\n", &["--source-root", outside]);
+    assert!(
+        format!("{stdout}{stderr}")
+            .contains("error[import-not-found]: Cannot resolve imported module `shared`"),
+        "{stdout}{stderr}"
+    );
+
+    let (status, stdout, stderr) = repl_session(
+        dir.path(),
+        "from helper import helper\nhelper()\n",
+        &["--source-root", "lib"],
+    );
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "'helper'\n", "{stderr}");
+}
+
+/// a module added while the program runs is checked with the source roots the run was given,
+/// which the run records, as the program imports it with them on its path
+#[test]
+fn run_in_place_checks_a_module_added_with_the_run_s_source_roots() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    project_with_a_source_root(dir.path());
+    write_project(
+        dir.path(),
+        &[(
+            "src/adds.by",
+            "import importlib\nimport pathlib\n\n\
+             pathlib.Path('src/added.by').write_text('from helper import helper\\n\\nVALUE = helper()\\n')\n\
+             importlib.invalidate_caches()\n\
+             print(importlib.import_module('added').VALUE)\n",
+        )],
+    );
+    let output = run_in_place(dir.path(), cache.path(), &["--source-root", "lib", "adds"]);
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    assert_eq!(output_text(&output.stdout), "helper\n", "{stderr}");
+}
+
 /// a src-layout project: a script at the root runs with its own directory at the head of
 /// `sys.path`, and imports `src/pkg` as `pkg`, as the checker reads it; a module of the package
 /// run by its name has the project root there, as `python -m` run there has, and `src` behind it.
@@ -16669,6 +16869,62 @@ fn retranspile_checks_a_module_with_the_python_path_the_run_recorded() {
     assert!(
         fs::read_to_string(key).unwrap().contains("base + 2"),
         "{answer}"
+    );
+}
+
+/// a module transpiled again is checked with the source roots the run's search paths took, not
+/// with those it was named: `lib2`, no directory as the run started, is on no path of the
+/// program's, so a module made since that imports from it is refused, as python would find no `m`,
+/// while `lib`, a directory then, resolves one
+#[test]
+fn retranspile_takes_only_the_source_roots_the_run_had() {
+    let dir = tempdir().expect("tempdir");
+    let project = dir.path().join("proj");
+    write_project(
+        &project,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"p\"\nversion = \"0\"\n",
+            ),
+            ("lib/k.py", "Z: int = 2\n"),
+            (
+                "main.py",
+                "import os\nimport sys\n\nprint(os.path.dirname(sys.modules['_by_project'].__file__))\n",
+            ),
+        ],
+    );
+    let output = in_place(&project, &dir.path().join("cache"))
+        .args(["--source-root", "lib", "--source-root", "lib2", "main.py"])
+        .output()
+        .expect("failed to spawn by");
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by run failed:\n{stderr}");
+    let run = PathBuf::from(output_text(&output.stdout).trim_end());
+
+    // asked of one at a time: a module that does not check refuses every one asked with it
+    write_project(
+        &project,
+        &[("from_lib.by", "from k import Z\n\nY: int = Z\n")],
+    );
+    let answers = retranspile_answers(&retranspile(&project, &run, &["from_lib.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+
+    write_project(
+        &project,
+        &[
+            ("lib2/m.py", "X: int = 1\n"),
+            ("from_lib2.by", "from m import X\n\nY: int = X\n"),
+        ],
+    );
+    let answers = retranspile_answers(&retranspile(&project, &run, &["from_lib2.by"]));
+    assert!(answers[0]["key"].is_null(), "{answers:?}");
+    assert_eq!(
+        answers[0]["diagnostics"],
+        serde_json::json!([
+            "from_lib2.by:1:6: error[import-not-found] Cannot resolve imported module `m`"
+        ]),
+        "{answers:?}"
     );
 }
 

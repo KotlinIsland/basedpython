@@ -67,6 +67,9 @@ pub struct RunRecord {
     /// none: a module transpiled again is checked with the configuration of that directory, and
     /// with none where the run had none, whatever the environment now says
     user_config_directory: Option<PathBuf>,
+    /// the source roots the run's search paths took, absolute: a module transpiled again is
+    /// checked with them, as a program it imports from them runs with them on its `PYTHONPATH`
+    source_roots: Vec<PathBuf>,
     /// how the program was started, which says the directory it has at the head of `sys.path`, the
     /// project root for a module and a script's own directory for a script: a module transpiled
     /// again is refused where python, searching it first, would import another module than the
@@ -127,6 +130,18 @@ impl RunRecord {
                 .filter(|(name, _)| name != EnvVars::PYTHONPATH)
                 .collect(),
             user_config_directory,
+            // the roots the run's search paths took rather than those it was named: a root that
+            // was no directory as the run started is on no path of the program's, and one made
+            // since would otherwise resolve an import of a module transpiled again that the
+            // program cannot make
+            source_roots: checked
+                .project()
+                .program(checked)
+                .search_paths(checked)
+                .source_roots()
+                .iter()
+                .map(|root| root.as_std_path().to_path_buf())
+                .collect(),
             start: start.clone(),
         })
     }
@@ -502,6 +517,14 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         environment,
         record.pinned()?,
         user_config_directory,
+        &record
+            .source_roots
+            .iter()
+            .map(|root| {
+                SystemPathBuf::from_path_buf(root.clone())
+                    .map_err(|root| anyhow::anyhow!("non-utf8 path: {}", root.display()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
     )?;
     let placement = record.build.placement(&db);
     let copies: Vec<String> = record

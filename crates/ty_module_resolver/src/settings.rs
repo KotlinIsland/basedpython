@@ -24,6 +24,11 @@ pub struct SearchPathSettings {
     /// The root of the project, used for finding first-party modules.
     pub src_roots: Vec<SystemPathBuf>,
 
+    /// first-party roots searched after [`Self::src_roots`] that are not the project's own: the
+    /// source roots an editor or `--source-root` names. modules for the checker, which no wheel
+    /// of the project packages
+    pub source_roots: Vec<SystemPathBuf>,
+
     /// Optional path to a "custom typeshed" directory on disk for us to use for standard-library types.
     /// If this is not provided, we will fallback to our vendored typeshed stubs for the stdlib,
     /// bundled as a zip file in the binary
@@ -58,6 +63,7 @@ impl SearchPathSettings {
     pub fn empty() -> Self {
         SearchPathSettings {
             src_roots: vec![],
+            source_roots: vec![],
             extra_paths: vec![],
             python_path: vec![],
             custom_typeshed: None,

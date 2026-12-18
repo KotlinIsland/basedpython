@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use by_stage::emit::CheckGate;
+use ruff_db::system::SystemPathBuf;
 
 use crate::ExitStatus;
 use crate::args::LoweringArgs;
@@ -60,6 +61,7 @@ pub(crate) fn cmd_collect_tests(
     out: &Path,
     python: Option<&Path>,
     until_stdin_closes: bool,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<ExitStatus> {
     let running: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     if until_stdin_closes {
@@ -103,6 +105,7 @@ pub(crate) fn cmd_collect_tests(
         false,
         RunTarget::Module(Some(COLLECT_MODULE)),
         CheckGate::ParseErrorsOnly,
+        source_roots,
     ) {
         Ok(Ok(run)) => run,
         // `by` refused to run the collection's own module, having said why, which is no fault of

@@ -809,6 +809,10 @@ pub struct SearchPaths {
     /// the extra search paths and then the first-party roots of the configuration, whatever
     /// `PYTHONPATH` repeats of them, which it would otherwise take the place of
     configured: Box<[SearchPath]>,
+
+    /// the first-party roots that are source roots rather than the project's own, see
+    /// [`SearchPathSettings::source_roots`]
+    source_roots: Box<[SystemPathBuf]>,
 }
 
 impl fmt::Debug for SearchPaths {
@@ -825,6 +829,7 @@ impl fmt::Debug for SearchPaths {
             namespace_packages,
             python_path,
             configured: _,
+            source_roots,
         } = self;
 
         f.debug_struct("SearchPaths")
@@ -835,6 +840,7 @@ impl fmt::Debug for SearchPaths {
             .field("package_roots", package_roots)
             .field("namespace_packages", namespace_packages)
             .field("python_path", python_path)
+            .field("source_roots", source_roots)
             .finish_non_exhaustive()
     }
 }
@@ -862,6 +868,7 @@ impl SearchPaths {
             extra_paths,
             python_path,
             src_roots,
+            source_roots,
             custom_typeshed: typeshed,
             site_packages_paths,
             real_stdlib_path,
@@ -903,7 +910,12 @@ impl SearchPaths {
             }
         }
 
-        for src_root in src_roots {
+        let mut added_source_roots = vec![];
+        for (src_root, source_root) in src_roots
+            .iter()
+            .map(|root| (root, false))
+            .chain(source_roots.iter().map(|root| (root, true)))
+        {
             tracing::debug!("Adding first-party search path `{src_root}`");
             let path = strategy.fallback_opt(
                 SearchPath::first_party(system, src_root.to_path_buf())
@@ -912,6 +924,13 @@ impl SearchPaths {
                     tracing::debug!("Skipping invalid first-party search-path: {err}");
                 },
             )?;
+            if source_root {
+                added_source_roots.extend(
+                    path.as_ref()
+                        .and_then(SearchPath::as_system_path)
+                        .map(SystemPath::to_path_buf),
+                );
+            }
             configured.extend(path.clone());
             static_paths.extend(path);
         }
@@ -1033,6 +1052,7 @@ impl SearchPaths {
             namespace_packages: namespace_packages.clone().into_boxed_slice(),
             python_path: python_path_directories.into_boxed_slice(),
             configured: configured.into_boxed_slice(),
+            source_roots: added_source_roots.into_boxed_slice(),
         })
     }
 
@@ -1050,6 +1070,7 @@ impl SearchPaths {
             namespace_packages: Box::default(),
             python_path: Box::default(),
             configured: Box::default(),
+            source_roots: Box::default(),
         }
     }
 
@@ -1071,6 +1092,25 @@ impl SearchPaths {
             .iter()
             .filter(|path| path.is_first_party())
             .filter_map(SearchPath::as_system_path)
+    }
+
+    /// the first-party roots the source roots an editor or `--source-root` names added, in the
+    /// order they are searched: those that were directories as the search paths were made, and not
+    /// already roots of the project's own, as they are spelled among the search paths
+    pub fn source_roots(&self) -> &[SystemPathBuf] {
+        &self.source_roots
+    }
+
+    /// the first-party roots that are the project's own, those its configuration or its layout
+    /// gives, leaving out the source roots an editor or `--source-root` adds: what a wheel of the
+    /// project packages, and what its public api is made of
+    pub fn project_first_party_roots(&self) -> impl Iterator<Item = &SystemPath> {
+        self.first_party_roots().filter(|root| {
+            !self
+                .source_roots
+                .iter()
+                .any(|source| source.as_path() == *root)
+        })
     }
 
     /// Registers file roots for all non-dynamically discovered search paths.

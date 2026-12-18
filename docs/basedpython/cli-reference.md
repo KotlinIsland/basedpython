@@ -22,6 +22,34 @@ in addition to the cli provided by `ty`, `by` includes:
 | `merge-driver`      | the merge driver git runs for python files and `api.lock`          |
 | `transpile`         | transpile a single file to stdout (reads stdin if no file)         |
 
+## source roots
+
+`--source-root DIR` makes `DIR` a module root of the project after the ones its
+configuration or its layout gives, as an editor's source root is one: `by check`,
+`by run`, `by repl`, `by build`, `by compile`, `by transpile`, `by restage` and the
+language server's `by collect-tests` all take it, as many times as there are roots,
+and resolve the project's modules from it as from `src`. with `lib` a source root,
+`src/main.py`'s `from helper import helper` finds `lib/helper.py`, and a program
+`by run` runs imports it from there, `lib` on its `PYTHONPATH` behind the project's
+own roots:
+
+```console
+$ by check --source-root lib
+All checks passed!
+```
+
+a relative path is taken from the working directory, a directory that is already a
+module root keeps its place, and a path that is no directory is skipped with a
+warning. a directory outside the project is a module root for the check, but no
+build lays it out, so the program does not have it, and each import from it is
+reported as `shadowed-first-party-module`, as one from a configured root outside the
+project is, and `by repl` leaves it out, so an import from it is unresolved there. a source root's modules are the checker's,
+not the project's own: `by build --wheels` takes none, as a wheel holds what the
+project's own roots do, and an import from one in a module the wheel ships is
+reported as `unshippable-first-party-module`, and `api.lock` describes the project's
+own modules alone, though what one takes from a source root is read with it. a root the project always has belongs in `environment.root`
+instead
+
 ## `by run`
 
 ```sh

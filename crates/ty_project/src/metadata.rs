@@ -69,6 +69,11 @@ pub struct ProjectMetadata {
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     fallback_options: Option<Box<Options>>,
 
+    /// first-party module roots named outside the project's configuration, such as the source
+    /// roots of an editor's project model, which [`Self::set_source_roots`] describes
+    #[cfg_attr(test, serde(skip_serializing_if = "Vec::is_empty"))]
+    source_roots: Vec<SystemPathBuf>,
+
     #[cfg_attr(test, serde(skip))]
     uv_workspace: UvWorkspace,
 
@@ -89,6 +94,7 @@ impl ProjectMetadata {
             override_options: None,
             user_configuration: None,
             fallback_options: None,
+            source_roots: Vec::new(),
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         }
@@ -120,6 +126,7 @@ impl ProjectMetadata {
             override_options: None,
             user_configuration: None,
             fallback_options: None,
+            source_roots: Vec::new(),
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -178,6 +185,7 @@ impl ProjectMetadata {
             override_options: None,
             user_configuration: None,
             fallback_options: None,
+            source_roots: Vec::new(),
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -408,6 +416,7 @@ impl ProjectMetadata {
     fn with_applied_options_from(mut self, previous: &Self) -> Self {
         self.override_options.clone_from(&previous.override_options);
         self.fallback_options.clone_from(&previous.fallback_options);
+        self.source_roots.clone_from(&previous.source_roots);
         self.user_configuration
             .clone_from(&previous.user_configuration);
         self
@@ -559,6 +568,40 @@ impl ProjectMetadata {
         self.fallback_options = Some(Box::new(options));
     }
 
+    /// sets the first-party module roots this project has besides its own, replacing any set
+    /// before: directories such as the source roots an editor's project model names, or that
+    /// `--source-root` names. a relative path is taken from `relative_to`, an empty one, which
+    /// names no directory, is left out, and one named again keeps the place it was first named at
+    ///
+    /// they add to the roots the project's `environment.root` names, or its layout has where it
+    /// names none, rather than replacing them, and come after them. a directory that is already a
+    /// root keeps its place, and a path that is no directory is skipped with a warning. they are
+    /// the checker's alone: what a wheel of the project packages and its `api.lock` describes are
+    /// what its own roots hold. a standalone script does not take them, as it takes none of the
+    /// project's roots
+    pub fn set_source_roots<P: AsRef<SystemPath>>(
+        &mut self,
+        roots: impl IntoIterator<Item = P>,
+        relative_to: &SystemPath,
+    ) {
+        self.source_roots.clear();
+        for root in roots {
+            if root.as_ref().as_str().is_empty() {
+                tracing::debug!("Skipping an empty source root");
+                continue;
+            }
+            let root = SystemPath::absolute(root, relative_to);
+            if !self.source_roots.contains(&root) {
+                self.source_roots.push(root);
+            }
+        }
+    }
+
+    /// the first-party module roots [`Self::set_source_roots`] set, absolute
+    pub fn source_roots(&self) -> &[SystemPathBuf] {
+        &self.source_roots
+    }
+
     /// Returns project or script option layers from highest to lowest precedence.
     ///
     /// `options` is the raw project or script configuration, and `uv_options` is its corresponding
@@ -693,6 +736,7 @@ impl MergedOptions<'_> {
             OptionsContext::Project(self.metadata.root()),
             self.metadata.name(),
             self.metadata.uv_workspace_members(),
+            &self.metadata.source_roots,
             system,
             vendored,
             strategy,
@@ -2610,6 +2654,176 @@ unclosed table, expected `]`
         assert_eq!(
             module_roots(&project, &system),
             (vec![root.clone()], vec![root.join("src")])
+        );
+
+        Ok(())
+    }
+
+    /// source roots add to a project's layout roots, after them and after its uv workspace
+    /// members' roots, rather than replacing them. one that is already a root keeps its place,
+    /// one outside the project counts all the same, and a path that is no directory is skipped
+    #[test]
+    fn source_roots_follow_the_layout_roots() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        write_uv_workspace_members(&system, &root, "")?;
+        system.memory_file_system().write_files_all([
+            (root.join("src/main.py"), ""),
+            (root.join("lib/helper.py"), ""),
+            (root.join("notes.txt"), ""),
+            (SystemPathBuf::from("/elsewhere/shared/shared.py"), ""),
+        ])?;
+
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.apply_uv_workspace(&system, uv_workspace_with_members(&root, &system)?)?;
+        project.set_source_roots(
+            [
+                root.join("lib"),
+                root.join("pkgs/n/n"),
+                root.join("src"),
+                root.join("missing"),
+                root.join("notes.txt"),
+                SystemPathBuf::from("/elsewhere/shared"),
+                root.join("lib"),
+            ],
+            &root,
+        );
+
+        let (first_party_roots, package_roots) = module_roots(&project, &system);
+        assert_eq!(
+            first_party_roots,
+            [
+                root.join("src"),
+                root.clone(),
+                root.join("pkgs/m/src"),
+                root.join("pkgs/n/n"),
+                root.join("pkgs/p/python"),
+                root.join("lib"),
+                SystemPathBuf::from("/elsewhere/shared"),
+            ]
+        );
+        // a source root is no package root
+        assert_eq!(package_roots, [root.join("src"), root.join("pkgs/m/src")]);
+
+        Ok(())
+    }
+
+    /// a configured `environment.root` names the project's own roots, and source roots still
+    /// add to them, as they do to a root configured outside the project's configuration
+    #[test]
+    fn source_roots_add_to_a_configured_root() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        system.memory_file_system().write_files_all([
+            (
+                root.join("pyproject.toml"),
+                "[tool.ty.environment]\nroot = [\"app\"]\n",
+            ),
+            (root.join("app/main.py"), ""),
+            (root.join("src/other.py"), ""),
+            (root.join("lib/helper.py"), ""),
+        ])?;
+
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.set_source_roots([root.join("lib")], &root);
+        assert_eq!(
+            module_roots(&project, &system).0,
+            [root.join("app"), root.join("lib")]
+        );
+
+        project.set_override_options(Options::from_toml_str(
+            &format!("[environment]\nroot = ['{}']", root.join("src")),
+            ValueSource::Editor,
+        )?);
+        assert_eq!(
+            module_roots(&project, &system).0,
+            [root.join("app"), root.join("src"), root.join("lib")]
+        );
+
+        Ok(())
+    }
+
+    /// a source root inside the project named through another spelling of its directory, a
+    /// symlink to the project or to the directory inside it, is the project's directory as the
+    /// project spells it, not a root outside it that no build lays out, and a second name for a
+    /// root it already has adds nothing
+    #[cfg(unix)]
+    #[test]
+    fn a_source_root_inside_the_project_is_spelled_from_its_root() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = SystemPath::from_std_path(temp.path())
+            .context("a utf-8 temporary directory")?
+            .to_path_buf();
+        let root = base.join("app");
+        std::fs::create_dir_all(root.join("lib").as_std_path())?;
+        std::fs::create_dir_all(root.join("gen").as_std_path())?;
+        std::fs::create_dir_all(root.join("src").as_std_path())?;
+        std::fs::write(root.join("pyproject.toml").as_std_path(), "[tool.ty]\n")?;
+        std::os::unix::fs::symlink(root.as_std_path(), base.join("alias").as_std_path())?;
+        std::os::unix::fs::symlink("gen", root.join("generated").as_std_path())?;
+        let system = OsSystem::new(&root);
+
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.set_source_roots(
+            [
+                base.join("alias/lib"),
+                base.join("alias/src"),
+                root.join("generated"),
+            ],
+            &root,
+        );
+        let db = ProjectDatabase::use_defaults(project, system);
+        let first_party_roots: Vec<SystemPathBuf> = db
+            .project()
+            .program_settings(&db)
+            .search_paths
+            .first_party_roots()
+            .map(SystemPath::to_path_buf)
+            .collect();
+        assert_eq!(
+            first_party_roots,
+            [
+                root.join("src"),
+                root.clone(),
+                root.join("lib"),
+                root.join("gen")
+            ]
+        );
+        Ok(())
+    }
+
+    /// a source root named twice, as a relative path and as the absolute one it is taken for, is
+    /// kept once, at the place it was first named at, and an empty one is left out
+    #[test]
+    fn a_source_root_named_twice_is_kept_once() {
+        let root = SystemPathBuf::from("/app");
+        let mut project = ProjectMetadata::new("app", root.clone());
+        project.set_source_roots(["lib", "gen", "", "/app/lib"], &root);
+        assert_eq!(project.source_roots(), [root.join("lib"), root.join("gen")]);
+    }
+
+    /// a project rediscovered after its configuration changes keeps the source roots it was given
+    #[test]
+    fn rediscovery_keeps_the_source_roots() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        system.memory_file_system().write_files_all([
+            (root.join("pyproject.toml"), "[project]\nname = \"app\"\n"),
+            (root.join("src/main.py"), ""),
+            (root.join("lib/helper.py"), ""),
+        ])?;
+
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.set_source_roots([root.join("lib")], &root);
+
+        system.memory_file_system().write_file(
+            root.join("pyproject.toml"),
+            "[project]\nname = \"app\"\n[tool.ty.environment]\nroot = [\"src\"]\n",
+        )?;
+        let project = project.rediscover(&system, &root, UvWorkspace::default())?;
+        assert_eq!(
+            module_roots(&project, &system).0,
+            [root.join("src"), root.join("lib")]
         );
 
         Ok(())

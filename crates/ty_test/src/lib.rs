@@ -300,6 +300,7 @@ fn run_test(
                         .collect()
                 },
             ),
+            source_roots: vec![],
             extra_paths,
             python_path: vec![],
             custom_typeshed: custom_typeshed_path.map(SystemPath::to_path_buf),

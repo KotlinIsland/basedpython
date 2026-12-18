@@ -126,19 +126,28 @@ impl Rebuilder {
     /// no build lays the session's module out, and python runs it as the session rather than
     /// importing it, so `shadowed-first-party-module`, which would report a module of a root no
     /// build lays out, is off. the session's module is the only module the session checks, and
-    /// its own name the only one the rule could report there
+    /// its own name the only one the rule could report there: a source root outside the
+    /// project, which the rule would report an import from, as no build lays it out either, is
+    /// left out, so that what the session imports from it is as unresolved as python finds it
     #[must_use]
     pub fn with_session_root(&self, extra: &SystemPath) -> Self {
         let db = self.rebuild_database();
-        let mut roots: Vec<RelativePathBuf> = db
-            .project()
-            .program(&db)
-            .search_paths(&db)
-            .first_party_roots()
+        let search_paths = db.project().program(&db).search_paths(&db);
+        let project_root = db.project().root(&db);
+        let mut roots: Vec<RelativePathBuf> = search_paths
+            .project_first_party_roots()
             .map(RelativePathBuf::cli)
             .collect();
         roots.push(RelativePathBuf::cli(extra));
+        // an added source root inside the project is spelled from its root
+        let laid_out_source_roots: Vec<SystemPathBuf> = search_paths
+            .source_roots()
+            .iter()
+            .filter(|root| root.starts_with(project_root))
+            .cloned()
+            .collect();
         let mut metadata = self.metadata.clone();
+        metadata.set_source_roots(laid_out_source_roots, project_root);
         metadata.apply_override_options(Options {
             environment: Some(EnvironmentOptions {
                 root: Some(roots),
@@ -291,6 +300,19 @@ impl DiscoveredProject {
         };
         let metadata = discover_project(&cwd, &system)?;
         Ok(Self { metadata, system })
+    }
+
+    /// the same project with the first-party module roots `roots` besides its own, as
+    /// `--source-root` names them, a relative one taken from `relative_to`, see
+    /// [`ProjectMetadata::set_source_roots`]
+    #[must_use]
+    pub fn with_source_roots<P: AsRef<SystemPath>>(
+        mut self,
+        roots: impl IntoIterator<Item = P>,
+        relative_to: &SystemPath,
+    ) -> Self {
+        self.metadata.set_source_roots(roots, relative_to);
+        self
     }
 
     pub fn metadata(&self) -> &ProjectMetadata {
@@ -651,23 +673,24 @@ pub fn build_run_project_db(
 }
 
 /// [`build_run_project_db`] as a run recorded it: the project `by run` started in `cwd` ran,
-/// checked against the python environment `python`, with the environment variables `pinned` and
-/// the user's configuration directory `user_config_directory`, `None` for none, as the run had
-/// them rather than as this process has them
+/// checked against the python environment `python`, with the environment variables `pinned`, the
+/// user's configuration directory `user_config_directory`, `None` for none, and the source roots
+/// `source_roots`, as the run had them rather than as this process has them
 pub(crate) fn build_recorded_run_project_db(
     cwd: &Path,
     python: Option<&SystemPath>,
     pinned: PinnedVariables,
     user_config_directory: Option<SystemPathBuf>,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<ProjectBuild> {
-    build_run_project_db(
-        &DiscoveredProject::discover_pinned(
-            cwd,
-            pinned,
-            &UserConfigDirectory::Pinned(user_config_directory),
-        )?,
-        python,
-    )
+    let project = DiscoveredProject::discover_pinned(
+        cwd,
+        pinned,
+        &UserConfigDirectory::Pinned(user_config_directory),
+    )?;
+    // the run recorded them absolute, so that no directory they are taken from changes them
+    let root = project.root().to_path_buf();
+    build_run_project_db(&project.with_source_roots(source_roots, &root), python)
 }
 
 /// The project's first-party module roots, longest first, as absolute paths.

@@ -328,6 +328,115 @@ fn conflicting_rule_alias_in_editor_settings() -> Result<()> {
     Ok(())
 }
 
+/// `sourceRoots` adds the directories an editor's project model names as source roots to the
+/// first-party roots a project's layout gives, rather than replacing them, so a src-layout
+/// project resolves modules from `src`, from its root and from the source roots alike. a source
+/// root outside the workspace counts too, though, as for a configured root outside the project,
+/// the build, which lays out only the project, leaves its modules out, and one that is not there
+/// is skipped
+#[test]
+fn source_roots_add_to_a_src_layout() -> Result<()> {
+    let main = SystemPath::new("project/src/main.py");
+    let content = "\
+from util import util
+from top import top
+from helper import helper
+from shared import shared
+import missing
+";
+    let builder = TestServerBuilder::new()?;
+    let options = ClientOptions {
+        workspace: WorkspaceOptions {
+            source_roots: Some(vec![
+                builder.file_path("project/lib"),
+                builder.file_path("shared"),
+                builder.file_path("project/absent"),
+            ]),
+            ..WorkspaceOptions::default()
+        },
+        ..ClientOptions::default()
+    };
+    let mut server = builder
+        .with_initialization_options(&options)
+        .with_workspace(SystemPath::new("project"), None)?
+        .with_file("project/pyproject.toml", "[project]\nname = \"app\"\n")?
+        .with_file("project/src/util.py", "util = 1\n")?
+        .with_file("project/top.py", "top = 1\n")?
+        .with_file("project/lib/helper.py", "helper = 1\n")?
+        .with_file("shared/shared.py", "shared = 1\n")?
+        .with_file(main, content)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(main, content, 1);
+    let diagnostics = server.document_diagnostic_request(main, None);
+    insta::assert_snapshot!(condensed_document_diagnostic_snapshot(diagnostics), @"
+    3:0..3:25[ERROR]: Module `shared` resolves to another module once the project is built
+
+    info: `by check` resolves `shared` to `<temp_dir>/shared/shared.py`
+    info: once `by build` or `by run` lays the project out, python finds no `shared` to import
+    info: python searches the directory at the head of `sys.path`, the project root for a module run, ahead of the project's search paths, which `by run` and the build's launcher put on `PYTHONPATH` in the order `by check` reads them, and in each directory it imports a package before a module of one name and a module before a namespace package, and never reads a stub
+    4:7..4:14[ERROR]: Cannot resolve imported module `missing`
+
+    info: Searched in the following paths during module resolution:
+    info:   1. <temp_dir>/project/src (first-party code)
+    info:   2. <temp_dir>/project (first-party code)
+    info:   3. <temp_dir>/project/lib (first-party code)
+    info:   4. <temp_dir>/shared (first-party code)
+    info:   5. vendored://stdlib (stdlib typeshed stubs vendored by ty)
+    info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
+    ");
+    Ok(())
+}
+
+/// a project that names its roots with `environment.root` keeps them, and `sourceRoots` given in
+/// the workspace configuration adds to them. the project's root, which only layout detection
+/// would make a root, stays none, a relative source root is relative to the workspace folder, and
+/// an empty one, which would name the workspace folder, is skipped
+#[test]
+fn source_roots_add_to_a_configured_root() -> Result<()> {
+    let main = SystemPath::new("project/app/main.py");
+    let content = "\
+from util import util
+from helper import helper
+from top import top
+";
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(
+            SystemPath::new("project"),
+            Some(ClientOptions {
+                workspace: WorkspaceOptions {
+                    source_roots: Some(vec!["lib".into(), "".into()]),
+                    ..WorkspaceOptions::default()
+                },
+                ..ClientOptions::default()
+            }),
+        )?
+        .with_file(
+            "project/pyproject.toml",
+            "[tool.ty.environment]\nroot = [\"app\"]\n",
+        )?
+        .with_file("project/app/util.py", "util = 1\n")?
+        .with_file("project/top.py", "top = 1\n")?
+        .with_file("project/lib/helper.py", "helper = 1\n")?
+        .with_file(main, content)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(main, content, 1);
+    let diagnostics = server.document_diagnostic_request(main, None);
+    insta::assert_snapshot!(condensed_document_diagnostic_snapshot(diagnostics), @"
+    2:5..2:8[ERROR]: Cannot resolve imported module `top`
+
+    info: Searched in the following paths during module resolution:
+    info:   1. <temp_dir>/project/app (first-party code)
+    info:   2. <temp_dir>/project/lib (first-party code)
+    info:   3. vendored://stdlib (stdlib typeshed stubs vendored by ty)
+    info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
+    ");
+    Ok(())
+}
+
 #[test]
 fn unsupported_editor_python_version() -> Result<()> {
     let _filter = filter_result_id();

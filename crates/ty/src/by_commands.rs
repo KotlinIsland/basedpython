@@ -186,6 +186,8 @@ pub(crate) struct RunFlags<'a> {
     /// `--notes`: where to write what `by run` says once the program has ended, rather than
     /// on stderr
     pub(crate) notes: Option<&'a Path>,
+    /// `--source-root`: directories the project's modules resolve from besides its own
+    pub(crate) source_roots: &'a [SystemPathBuf],
 }
 
 /// what a run is for
@@ -230,6 +232,7 @@ fn prepare_run(
     python_flag: Option<&Path>,
     run_target: RunTarget<'_>,
     out: &Path,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<Result<PreparedRun, ExitStatus>> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     // a script can be opened or it cannot, which needs nothing of the project: python says so
@@ -243,7 +246,7 @@ fn prepare_run(
     // one resolution of the project, for the environment and the target version
     // both: they are two readings of the same configuration and must not be able
     // to disagree
-    let project = ResolvedProject::discover(&cwd)?;
+    let project = ResolvedProject::discover(&cwd, source_roots)?;
     let interpreter = discover_interpreter(python_flag, project.metadata())?;
     let python = interpreter.path.clone();
     // `run` executes on a specific interpreter, so by default target *its*
@@ -369,6 +372,7 @@ pub(crate) fn stage_in_place(
     compiled: bool,
     run_target: RunTarget<'_>,
     gate: CheckGate,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<Result<InPlaceRun, ExitStatus>> {
     let cache_root = run_cache::cache_root(user_cache_dir().as_deref())?;
     let PreparedRun {
@@ -384,7 +388,14 @@ pub(crate) fn stage_in_place(
         entry,
         given_stamps,
         checked_against,
-    } = match prepare_run(min_version, lowering, python_flag, run_target, &cache_root)? {
+    } = match prepare_run(
+        min_version,
+        lowering,
+        python_flag,
+        run_target,
+        &cache_root,
+        source_roots,
+    )? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
@@ -800,6 +811,7 @@ pub(crate) fn cmd_run(
         coverage,
         profile,
         notes: notes_file,
+        source_roots,
     } = flags;
     if in_build {
         eprintln!(
@@ -827,6 +839,7 @@ pub(crate) fn cmd_run(
         compiled,
         RunTarget::Module(module),
         CheckGate::AllErrors,
+        source_roots,
     )? {
         Ok(run) => run,
         Err(status) => return Ok(status),
@@ -1277,6 +1290,19 @@ fn compiled_module_name(
     })
 }
 
+/// says on standard error which of the `--source-root` directories `roots`, a relative one taken
+/// from `cwd`, is no directory, and so is skipped: a command other than `by check` sets up no log
+/// that the checker's own warning would reach, and a mistyped root would otherwise resolve nothing
+/// without a word
+fn warn_of_missing_source_roots(roots: &[SystemPathBuf], cwd: &SystemPath) {
+    for root in roots {
+        let path = SystemPath::absolute(root, cwd);
+        if !path.as_std_path().is_dir() {
+            eprintln!("warning: skipping source root `{root}`, which is no directory");
+        }
+    }
+}
+
 /// the sources of `handles` `by compile` builds an extension of: every one but a stub
 ///
 /// a stub is no module python imports, so it never is one. the tree still writes a `.byi`, as the
@@ -1301,7 +1327,7 @@ pub(crate) fn default_project_python_version() -> PythonVersion {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     // `by init` runs before there is a project to resolve, so a failure here is
     // the ordinary case rather than a problem
-    let Ok(project) = ResolvedProject::discover(&cwd) else {
+    let Ok(project) = ResolvedProject::discover(&cwd, &[]) else {
         return latest_python_version();
     };
     let Ok(interpreter) = discover_interpreter(None, project.metadata()) else {
@@ -1339,8 +1365,14 @@ struct ResolvedProject {
 }
 
 impl ResolvedProject {
-    fn discover(cwd: &Path) -> anyhow::Result<Self> {
-        let discovered = DiscoveredProject::discover(cwd)?;
+    /// the project around `start`, with the source roots `source_roots`, a relative one taken
+    /// from the working directory, see [`DiscoveredProject::with_source_roots`]
+    fn discover(start: &Path, source_roots: &[SystemPathBuf]) -> anyhow::Result<Self> {
+        let cwd = std::env::current_dir().context("failed to get current directory")?;
+        let cwd = SystemPath::from_std_path(&cwd)
+            .with_context(|| format!("non-utf8 path: {}", cwd.display()))?;
+        warn_of_missing_source_roots(source_roots, cwd);
+        let discovered = DiscoveredProject::discover(start)?.with_source_roots(source_roots, cwd);
         let root = PathBuf::from(discovered.root().as_str());
         let options = discovered.metadata().to_merged_options().options().clone();
         Ok(Self {
@@ -1473,7 +1505,11 @@ fn probe_interpreter(python: &str) -> Option<Probed> {
 /// non-zero: a caller in a script should be able to read `$?` rather than parse
 /// to find out whether it got bytes.
 #[allow(clippy::print_stdout)]
-pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::Result<ExitStatus> {
+pub(crate) fn cmd_restage(
+    build_directory: &Path,
+    files: &[PathBuf],
+    source_roots: &[SystemPathBuf],
+) -> anyhow::Result<ExitStatus> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     let files: Vec<PathBuf> = files
         .iter()
@@ -1485,7 +1521,10 @@ pub(crate) fn cmd_restage(build_directory: &Path, files: &[PathBuf]) -> anyhow::
             }
         })
         .collect();
-    let project = DiscoveredProject::discover(&cwd)?;
+    let system_cwd = SystemPath::from_std_path(&cwd)
+        .with_context(|| format!("non-utf8 path: {}", cwd.display()))?;
+    warn_of_missing_source_roots(source_roots, system_cwd);
+    let project = DiscoveredProject::discover(&cwd)?.with_source_roots(source_roots, system_cwd);
     let (db, _, _, _) = build_project_db(&project, BY_SOURCES, Some(build_directory))?;
 
     let restaged = by_stage::restage::restage(&db, build_directory, &files)?;
@@ -1535,10 +1574,19 @@ pub(crate) fn cmd_build(
     print_manifest: bool,
     layout: Option<TreeLayout>,
     output_format: OutputFormat,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<ExitStatus> {
     let layout_of_tree = layout.unwrap_or_default();
+    // a tree laid out as a wheel installs the project holds what its own roots do, as the wheel
+    // `--wheels` builds does: a source root would put modules in it that no wheel ships
+    if layout_of_tree == TreeLayout::Wheel && !source_roots.is_empty() {
+        anyhow::bail!(
+            "`--layout wheel` lays the project out as its wheel installs it, which holds no source \
+             root: leave out `--source-root`, or name the directory in `environment.root`"
+        );
+    }
     let cwd = std::env::current_dir().context("failed to get current directory")?;
-    let project = ResolvedProject::discover(&cwd)?;
+    let project = ResolvedProject::discover(&cwd, source_roots)?;
     let mut config = version_config(min_version, Some(&project))?;
     lowering.apply_for_build(&mut config, &project)?;
     let target = config.min_version.to_string();
@@ -1795,6 +1843,8 @@ fn settled_output_dir(cwd: &Path, out: &Path) -> PathBuf {
 /// How `by compile` was invoked.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompileFlags {
+    /// `--source-root`: directories the project's modules resolve from besides its own
+    pub(crate) source_roots: Vec<SystemPathBuf>,
     pub(crate) verbose: bool,
     pub(crate) emit_c_only: bool,
     pub(crate) annotate: bool,
@@ -1815,6 +1865,7 @@ pub(crate) fn cmd_compile(
     flags: CompileFlags,
 ) -> anyhow::Result<ExitStatus> {
     let CompileFlags {
+        source_roots,
         verbose,
         emit_c_only,
         annotate,
@@ -1827,7 +1878,7 @@ pub(crate) fn cmd_compile(
     // transpiled with the same options a `transpile` of this module would use —
     // otherwise the compiled half and the interpreted half check different things
     let cwd = std::env::current_dir().context("failed to get current directory")?;
-    let project = ResolvedProject::discover(&cwd)?;
+    let project = ResolvedProject::discover(&cwd, &source_roots)?;
     let mut fallback = Config::default();
     lowering.apply(&mut fallback, Some(&project))?;
     // no target python: `by_build` transpiles the interpreted twin for whatever
@@ -2281,6 +2332,7 @@ pub(crate) fn cmd_transpile(
     reverse: bool,
     min_version: Option<&str>,
     lowering: &LoweringArgs,
+    source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<ExitStatus> {
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     // the project of what is transpiled, discovered once: the directory a directory argument
@@ -2294,7 +2346,7 @@ pub(crate) fn cmd_transpile(
         Some(p) if p.is_dir() => p.as_path(),
         _ => file_directory.as_deref().unwrap_or(&cwd),
     };
-    let project = ResolvedProject::discover(start);
+    let project = ResolvedProject::discover(start, source_roots);
     let mut config = version_config(min_version, project.as_ref().ok())?;
     lowering.apply(&mut config, project.as_ref().ok())?;
     let target = config.min_version.to_string();

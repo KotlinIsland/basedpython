@@ -297,6 +297,12 @@ pub struct WorkspaceOptions {
     ///
     /// This is relevant only for VS Code and is populated by the ty VS Code extension.
     pub python_extension: Option<PythonExtension>,
+
+    /// the directories an editor's project model names as source roots, which resolve imports as
+    /// first-party module roots after the project's own, see
+    /// [`ty_project::ProjectMetadata::set_source_roots`]. a relative path is relative to the
+    /// workspace folder
+    pub source_roots: Option<Vec<SystemPathBuf>>,
 }
 
 impl WorkspaceOptions {
@@ -387,6 +393,8 @@ impl WorkspaceOptions {
             }))
         };
 
+        let source_roots = self.source_roots.unwrap_or_default();
+
         WorkspaceSettings {
             disable_language_services: self.disable_language_services.unwrap_or_default(),
             inlay_hints: self
@@ -398,6 +406,7 @@ impl WorkspaceOptions {
             configuration_file,
             override_options,
             fallback_options,
+            source_roots,
         }
     }
 }

@@ -2063,6 +2063,45 @@ fn the_collection_output_is_what_it_wrote_in_order() -> Result<()> {
     Ok(())
 }
 
+/// the collection is told the source roots the editor named for the project, as `--source-root`,
+/// so that pytest imports from them what the server resolves from them, and each once, from a
+/// client that answers `workspace/configuration` and from one that sends its options only as it
+/// initializes
+#[test]
+fn the_collection_is_given_the_source_roots() -> Result<()> {
+    for workspace_configuration in [true, false] {
+        let builder = builder(&json!({}), Some(json!({ "sourceRoots": ["lib"] })))?
+            .enable_workspace_configuration(workspace_configuration)
+            .with_file(SystemPath::new("project/lib/helper.py"), "")?;
+        let answer = collected(&builder);
+        write(&builder, "by/answer.json", &answer)?;
+        let mut server = builder.build();
+        // a client without `workspace/configuration` is never asked for it
+        if workspace_configuration {
+            server = server.wait_until_workspaces_are_initialized();
+        }
+        settled(&mut server, &json!({}));
+
+        let output = collection_output(&mut server);
+        let command: Vec<&str> = output["command"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let lib = server.file_path("project/lib");
+        assert_eq!(
+            command
+                .windows(2)
+                .filter(|pair| *pair == ["--source-root", lib.as_str()])
+                .count(),
+            1,
+            "{workspace_configuration}: {output:#}"
+        );
+    }
+    Ok(())
+}
+
 /// before any collection has finished, `by/testCollectionOutput` answers `null`, and after a
 /// collection that found nothing to collect it answers what that one wrote
 #[test]

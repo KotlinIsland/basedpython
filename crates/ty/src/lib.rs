@@ -154,6 +154,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             coverage,
             profile,
             notes,
+            source_roots,
         } => by_commands::cmd_run(
             module.as_deref(),
             &args,
@@ -167,6 +168,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                 coverage: coverage.as_deref(),
                 profile: profile.as_deref(),
                 notes: notes.as_deref(),
+                source_roots: &source_roots.roots,
             },
         ),
         Command::Repl {
@@ -178,6 +180,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             module,
             // a session always runs in place: the flag is taken for the clients that pass it
             in_place: _,
+            source_roots,
         } => by_repl::cmd_repl(
             min_version.as_deref(),
             &lowering,
@@ -186,6 +189,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                 session_file: session_file.as_deref(),
                 events,
                 module: module.as_deref(),
+                source_roots: &source_roots.roots,
             },
         ),
         Command::Init {
@@ -227,14 +231,21 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
         Command::Restage {
             build_directory,
             files,
-        } => by_commands::cmd_restage(&build_directory, &files),
+            source_roots,
+        } => by_commands::cmd_restage(&build_directory, &files, &source_roots.roots),
         Command::Retranspile { run, files } => by_commands::cmd_retranspile(&run, &files),
         Command::Flags => by_commands::cmd_command_line_flags(),
         Command::CollectTests {
             out,
             python,
             until_stdin_closes,
-        } => by_collect::cmd_collect_tests(&out, python.as_deref(), until_stdin_closes),
+            source_roots,
+        } => by_collect::cmd_collect_tests(
+            &out,
+            python.as_deref(),
+            until_stdin_closes,
+            &source_roots.roots,
+        ),
         Command::Build {
             min_version,
             wheels,
@@ -243,6 +254,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             layout,
             output_format,
             lowering,
+            source_roots,
         } => {
             if wheels {
                 by_wheels::cmd_build_wheels(out.as_deref(), &lowering)
@@ -257,6 +269,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                         args::BuildLayout::Mirror => by_stage::staging::TreeLayout::Mirror,
                     }),
                     output_format.map(Into::into).unwrap_or_default(),
+                    &source_roots.roots,
                 )
             }
         }
@@ -272,10 +285,12 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             licence_recheck,
             output_format,
             lowering,
+            source_roots,
         } => by_commands::cmd_compile(
             &files,
             output.as_deref(),
             by_commands::CompileFlags {
+                source_roots: source_roots.roots,
                 verbose,
                 emit_c_only,
                 annotate,
@@ -299,7 +314,14 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             reverse,
             min_version,
             lowering,
-        } => by_commands::cmd_transpile(file.as_ref(), reverse, min_version.as_deref(), &lowering),
+            source_roots,
+        } => by_commands::cmd_transpile(
+            file.as_ref(),
+            reverse,
+            min_version.as_deref(),
+            &lowering,
+            &source_roots.roots,
+        ),
         Command::MergeDriver {
             base,
             ours,
@@ -526,6 +548,7 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
     };
 
     let no_server = args.no_server;
+    project_metadata.set_source_roots(&args.source_roots.roots, &cwd);
     let env_options = Options::from_uv_mode(use_uv.map(RangedValue::cli));
     project_metadata.set_override_options(env_options.combine(args.into_options()));
     if let [path] = check_paths.as_slice()

@@ -675,12 +675,13 @@ fn with_wheel<T>(
 /// the roots a wheel of the project `db` holds, rooted at `root`, ships packages from
 /// ([`packaging_roots`])
 fn wheel_packaging_roots(db: &ProjectDatabase, root: &SystemPath) -> Vec<SystemPathBuf> {
+    // a source root's modules are the checker's, not the wheel's
     packaging_roots(
         db.project()
             .program(db)
             .resolver_environment(db)
             .search_paths(db)
-            .first_party_roots()
+            .project_first_party_roots()
             .map(SystemPath::to_path_buf),
         root,
     )

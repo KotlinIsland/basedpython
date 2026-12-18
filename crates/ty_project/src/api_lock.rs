@@ -52,8 +52,12 @@ pub fn api_lock_target(
 
 /// the files the lockfile of `project` describes, in the order it walks them: the project's
 /// first-party modules. what a build wrote is not among the project's files: see
-/// [`crate::build_output`]
+/// [`crate::build_output`]. nor is a module of a source root an editor or `--source-root` adds,
+/// which `by generate-api-file` and the merge driver do not know of: the project's api is what
+/// its own roots hold, however it is checked. what an own module takes from a source root is still
+/// read with it, and so differs from what `by generate-api-file` writes, which reads it unresolved
 fn api_lock_files(db: &dyn Db, project: Project) -> Vec<File> {
+    let search_paths = project.program(db).search_paths(db);
     let mut files: Vec<(&SystemPath, File)> = project
         .files(db)
         .iter()
@@ -64,7 +68,14 @@ fn api_lock_files(db: &dyn Db, project: Project) -> Vec<File> {
         .filter(|(_, file)| {
             ty_module_resolver::file_to_module(db, db.program_file(*file).resolver_file(db))
                 .and_then(|module| module.search_path(db).cloned())
-                .is_some_and(|search_path| search_path.is_first_party())
+                .is_some_and(|search_path| {
+                    search_path.is_first_party()
+                        && search_path.as_system_path().is_some_and(|root| {
+                            search_paths
+                                .project_first_party_roots()
+                                .any(|own| own == root)
+                        })
+                })
         })
         .collect();
     files.sort_by_key(|(path, _)| *path);

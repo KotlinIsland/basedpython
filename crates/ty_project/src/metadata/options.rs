@@ -319,11 +319,17 @@ impl Options {
     /// `environment.root` is not configured, each member's layout directories (see
     /// [`layout_module_roots`]) follow the project's own first-party roots, and, where
     /// `environment.package-roots` is not configured either, each member's `src` is a package root
+    ///
+    /// `source_roots` are first-party roots named outside the configuration, such as an editor's
+    /// source roots. they follow every other first-party root, whether or not `environment.root`
+    /// is configured, and one that is already a root, or is no directory, is left out
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn to_program_settings<Strategy: MisconfigurationStrategy>(
         &self,
         context: OptionsContext<'_>,
         project_name: &str,
         workspace_members: &[WorkspaceMember],
+        source_roots: &[SystemPathBuf],
         system: &dyn System,
         vendored: &VendoredFileSystem,
         strategy: &Strategy,
@@ -494,6 +500,7 @@ impl Options {
                 context,
                 project_name,
                 workspace_members,
+                source_roots,
                 site_packages_paths,
                 real_stdlib_path,
                 package_roots.clone(),
@@ -512,7 +519,7 @@ impl Options {
         // is no directory below a package root would be one already
         for (configured, root) in &configured_package_roots {
             if !search_paths
-                .first_party_roots()
+                .project_first_party_roots()
                 .any(|module_root| module_root == root.as_path())
             {
                 diagnostics.push(ProgramSettingsDiagnostic::InvalidPackageRoot(
@@ -593,6 +600,7 @@ impl Options {
         context: OptionsContext<'_>,
         project_name: &str,
         workspace_members: &[WorkspaceMember],
+        source_roots: &[SystemPathBuf],
         site_packages_paths: SitePackagesPaths,
         real_stdlib_path: Option<SystemPathBuf>,
         package_roots: Vec<SystemPathBuf>,
@@ -632,6 +640,12 @@ impl Options {
             }
             roots
         };
+        let source_roots = added_source_roots(
+            &environment_roots,
+            source_roots,
+            context.configuration_root(),
+            system,
+        );
 
         // collect the existing site packages
         let extra_paths: Vec<SystemPathBuf> = environment
@@ -684,6 +698,7 @@ impl Options {
             extra_paths,
             python_path,
             src_roots: environment_roots,
+            source_roots,
             custom_typeshed: environment
                 .typeshed
                 .as_ref()
@@ -1877,6 +1892,56 @@ fn layout_module_roots(
     }
 
     roots
+}
+
+/// the first-party roots `source_roots` adds to the `roots` of the project rooted at
+/// `project_root`, searched after them, leaving out a directory that is already a root, under any of
+/// its names, and a path that is no directory, which is warned of
+///
+/// a source root inside the project is spelled from `project_root`, whatever name it was given:
+/// what lays the project out, and what tells its modules from another's, reads a root as the
+/// project's only where it is below the root as the project spells it
+fn added_source_roots(
+    roots: &[SystemPathBuf],
+    source_roots: &[SystemPathBuf],
+    project_root: &SystemPath,
+    system: &dyn System,
+) -> Vec<SystemPathBuf> {
+    let mut added = Vec::new();
+    if source_roots.is_empty() {
+        return added;
+    }
+    let canonical = |path: &SystemPath| {
+        system
+            .canonicalize_path(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let canonical_project_root = canonical(project_root);
+    let mut directories: Vec<SystemPathBuf> = roots.iter().map(|root| canonical(root)).collect();
+    for root in source_roots {
+        if !system.is_directory(root) {
+            tracing::warn!(
+                "Skipping source root `{root}` because the path doesn't exist or isn't a directory"
+            );
+            continue;
+        }
+        let directory = canonical(root);
+        if directories.contains(&directory) {
+            continue;
+        }
+        // the directory's own name below the project, as the disk has it, rather than the one it
+        // was given: a symlink inside the project, or another letter case on a disk that ignores
+        // case, names a directory of the project that `project_root` does not prefix
+        let root = match directory.strip_prefix(&canonical_project_root) {
+            Ok(below) if below.as_str().is_empty() => project_root.to_path_buf(),
+            Ok(below) => project_root.join(below),
+            Err(_) => root.clone(),
+        };
+        tracing::debug!("Including source root `{root}` in the first-party search paths");
+        directories.push(directory);
+        added.push(root);
+    }
+    added
 }
 
 /// the module root below which a directory holding a basedpython module is a package, unless
