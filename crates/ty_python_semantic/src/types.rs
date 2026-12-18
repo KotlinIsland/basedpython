@@ -266,6 +266,7 @@ mod protocol_class;
 pub(crate) mod range_object;
 pub(crate) mod receivers;
 mod recursive;
+pub(crate) mod required_init;
 pub mod return_value_markers;
 pub(crate) use recursive::RecursiveMapping;
 pub use recursive::{RecursiveType, RecursiveVar, UnfoldResult};

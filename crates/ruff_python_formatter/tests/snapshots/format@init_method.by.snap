@@ -39,6 +39,15 @@ class ChainedDefinitionModifiers:
         print(a)
 
 
+class RequiredConstructor:
+    required init(let a: int)
+
+
+class RequiredDunderConstructor:
+    required def __init__(self, a: int) -> None:
+        self.a = a
+
+
 class Defaults:
     init(self, let a: int = 0, var b: list[int] = [], *args: int, **kwargs: str)
 
@@ -113,6 +122,15 @@ class DefinitionModifiers:
 class ChainedDefinitionModifiers:
     private final init(self, let a: int):
         print(a)
+
+
+class RequiredConstructor:
+    required init(let a: int)
+
+
+class RequiredDunderConstructor:
+    required def __init__(self, a: int) -> None:
+        self.a = a
 
 
 class Defaults:

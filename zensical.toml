@@ -181,6 +181,7 @@ features = [
     { "sealed classes" = "features/sealed-classes.md" },
     { "module api enforcement" = "features/module-api.md" },
     { "init method shorthand" = "features/init-method.md" },
+    { "required init" = "features/required-init.md" },
     { "properties" = "features/properties.md" },
     { "empty declarations" = "features/empty-declarations.md" },
     { "main function" = "features/main-function.md" },

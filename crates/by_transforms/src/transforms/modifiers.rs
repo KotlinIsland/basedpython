@@ -524,6 +524,12 @@ impl<'src> Modifiers<'src> {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
                 }
+                "required" => {
+                    // a promise to the checker about the class's subclasses, with
+                    // nothing behind it at runtime
+                    self.edits
+                        .push(Fix::safe_edit(Edit::range_deletion(dec.range())));
+                }
                 "static" => {
                     self.edits.push(Fix::safe_edit(Edit::range_replacement(
                         format!("@{}\n{indent}", self.written.builtin("staticmethod")),

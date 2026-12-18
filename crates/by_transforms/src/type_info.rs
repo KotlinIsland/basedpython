@@ -450,11 +450,12 @@ pub(crate) trait TypeInfo {
         min_version: ruff_python_ast::PythonVersion,
     ) -> Option<SynthesizedType>;
 
-    /// whether `name` resolves to a basedpython return-value marker —
-    /// `ignorable_return_value` or `must_use_return_value`. both are pure
-    /// declarations about how a caller may treat a result, with nothing behind
-    /// them at runtime, so a decorator naming one is erased
-    fn is_return_value_marker(&self, name: &ExprName) -> bool;
+    /// whether `name` resolves to a basedpython checker marker — the return-value
+    /// markers `ignorable_return_value` and `must_use_return_value`, or
+    /// `required_init`. each is a pure declaration about what a caller or a subclass
+    /// is held to, with nothing behind it at runtime, so a decorator naming one is
+    /// erased
+    fn is_checker_marker(&self, name: &ExprName) -> bool;
 
     /// whether a subscript of `value` specializes a basedpython *reified* generic function (a
     /// pep 695 type parameter referenced in a value position), or a method bound to one. these
@@ -1317,10 +1318,10 @@ impl TypeInfo for LoweringModel<'_> {
         )
     }
 
-    fn is_return_value_marker(&self, name: &ExprName) -> bool {
+    fn is_checker_marker(&self, name: &ExprName) -> bool {
         name.inferred_type(self)
             .and_then(Type::as_function_literal)
-            .is_some_and(|function| function.is_return_value_marker(self.db()))
+            .is_some_and(|function| function.is_checker_marker(self.db()))
     }
 
     fn subscript_takes_type_arguments(

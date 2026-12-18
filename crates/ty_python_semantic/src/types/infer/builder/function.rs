@@ -18,8 +18,8 @@ use crate::{
         diagnostic::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
             FINAL_ON_NON_METHOD, INEFFECTIVE_PRIVATE, INVALID_ARGUMENT_TYPE,
-            INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_TYPE_FORM, InvalidDecoratorDef,
-            MISSING_ATTRIBUTE, NON_TERMINATING_FUNCTION, REDUNDANT_CAST,
+            INVALID_PARAMETER_DEFAULT, INVALID_PARAMSPEC, INVALID_REQUIRED_INIT, INVALID_TYPE_FORM,
+            InvalidDecoratorDef, MISSING_ATTRIBUTE, NON_TERMINATING_FUNCTION, REDUNDANT_CAST,
             REDUNDANT_RETURN_ANNOTATION, REIFIED_CLASSMETHOD, STATIC_ASSERT_ERROR,
             TRAILING_LAMBDA_PARAMETERS, TRAILING_LAMBDA_RETURN_TYPE, TYPE_ASSERTION_FAILURE,
             UNSOUND_RETURN, USELESS_OVERLOAD_BODY, add_type_expression_reference_link,
@@ -1122,6 +1122,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let mut function_decorators = FunctionDecorators::empty();
         let mut dataclass_transformer_params = None;
         let mut final_decorator = None;
+        let mut required_init_decorator = None;
         let mut visibility_modifier = None;
 
         // For `@lambda _: lambda: f`, we need to normalize after applying the decorator
@@ -1238,6 +1239,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         final_decorator = Some(decorator);
                         continue;
                     }
+                    Some(KnownFunction::RequiredInit) => {
+                        required_init_decorator = Some(decorator);
+                    }
                     _ => {}
                 },
                 Type::DataclassTransformer(params) => {
@@ -1289,6 +1293,48 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ));
             diagnostic.info("`@final` is only meaningful on methods and classes");
         }
+
+        // basedpython: `@required_init` promises what a class's subclasses take, so on a
+        // function it says something only on the constructor of the class it is defined in.
+        // an extension's members are added to a class that is already built, so a
+        // constructor written in one is never the one the class is built with. the `required`
+        // keyword's own placement is the parser's to report
+        let required_init_on_a_constructor = required_init_decorator.map(|decorator| {
+            let enclosing_class = self
+                .index
+                .scope(self.scope().file_scope_id(db))
+                .node()
+                .as_class()
+                .map(|class| class.node(self.module()));
+            let in_extension = enclosing_class.is_some_and(ast::StmtClassDef::is_extension);
+            let on_a_constructor = enclosing_class.is_some()
+                && !in_extension
+                && matches!(name.as_str(), "__init__" | "__new__");
+            let is_keyword = matches!(&decorator.expression, ast::Expr::Name(name)
+                if name.ctx == ast::ExprContext::Invalid);
+            if !on_a_constructor
+                && !is_keyword
+                && let Some(builder) = self
+                    .context
+                    .report_lint(&INVALID_REQUIRED_INIT, decorator)
+            {
+                let mut diagnostic = if in_extension {
+                    builder.into_diagnostic(format_args!(
+                        "`@required_init` cannot be applied to `{name}` in an extension, \
+                         which doesn't define its class's constructor",
+                    ))
+                } else {
+                    builder.into_diagnostic(format_args!(
+                        "`@required_init` cannot be applied to `{name}`, which is not a \
+                         constructor",
+                    ))
+                };
+                diagnostic.info(
+                    "`@required_init` marks a class, or the `__init__` or `__new__` a class defines",
+                );
+            }
+            (decorator, on_a_constructor)
+        });
 
         // basedpython: a visibility keyword the lowering cannot act on hides
         // nothing. it is reported here rather than left to the lowering, which can
@@ -1568,6 +1614,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .with_last_definition_metadata(db, function.literal(db).last_definition),
                 None,
             ));
+        }
+
+        // basedpython: the promise is read off the function the class ends up holding, so a
+        // decorator that turns the marked constructor into anything else leaves the class
+        // without it
+        if let Some((decorator, true)) = required_init_on_a_constructor
+            && !matches!(inferred_ty, Type::FunctionLiteral(function)
+                if function.has_known_decorator(db, FunctionDecorators::REQUIRED_INIT))
+            && let Some(builder) = self.context.report_lint(&INVALID_REQUIRED_INIT, decorator)
+        {
+            let mut diagnostic = builder.into_diagnostic(format_args!(
+                "the `required_init` promise is lost: another decorator turns `{name}` into \
+                 something other than a function",
+            ));
+            diagnostic.info("mark the class itself with `@required_init` instead");
         }
 
         if function.type_params.is_some() && self.scope().node(self.db()).as_class().is_some() {

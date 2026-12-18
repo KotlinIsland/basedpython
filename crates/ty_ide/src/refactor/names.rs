@@ -27,6 +27,7 @@ pub(crate) const BASEDPYTHON_WORDS: &[&str] = &[
     "sealed",
     "open",
     "override",
+    "required",
     "static",
     "export",
     "public",

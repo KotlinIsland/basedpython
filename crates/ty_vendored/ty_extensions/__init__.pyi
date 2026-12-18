@@ -62,6 +62,24 @@ def must_use_return_value[T](declaration: T, /) -> T:
     it was given.
     """
 
+# -------------------------------
+# Constructor promise (basedpython)
+# -------------------------------
+
+def required_init[T](declaration: T, /) -> T:
+    """every subclass of the class this marks can be built with the class's arguments.
+
+    a subclass may take more, a wider type for a parameter or a new optional
+    one, but never less: narrowing a parameter, adding a required one or
+    dropping one is reported as `incompatible-constructor-override`. that is the
+    promise a call through `type[A]`, `type(a)(...)`, `cls(...)` or
+    `dataclasses.replace(a, ...)` relies on, since any of them may be building a
+    subclass. the promise binds every descendant.
+
+    on a class it marks the class. on the class's own `__init__` or `__new__` it
+    marks the class too, the way the `required` keyword does in a `.by` file.
+    """
+
 # -------------
 # Special forms
 # -------------

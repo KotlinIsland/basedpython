@@ -56,6 +56,7 @@ use crate::{
         known_instance::{DeprecatedInstance, FieldInstance},
         member::{Member, class_member, class_member_with_symbol},
         mro::{Mro, MroIterator},
+        required_init::is_bound_by_required_init,
         signatures::CallableSignature,
         tuple::{FixedLengthTuple, Tuple},
         typed_dict::{TypedDictField, TypedDictParams, TypedDictType},
@@ -4773,7 +4774,9 @@ impl<'db> StaticClassLiteral<'db> {
     /// A method that contradicts the declared variance is reported against the method itself,
     /// which names it and points at the offending annotation. Counting methods here as well would
     /// report the same contradiction a second time against the class header, so this answers only
-    /// for the members nothing else covers.
+    /// for the members nothing else covers. a constructor counts where a `required init`
+    /// promise binds the class: nothing reports a constructor's parameters against the
+    /// declared variance on their own, since without the promise they don't count at all
     pub(crate) fn own_non_method_variance_of(
         self,
         db: &'db dyn Db,
@@ -5087,9 +5090,32 @@ impl<'db> StaticClassLiteral<'db> {
                 })
             });
 
+        // basedpython: a class bound by a `required init` promise is built through `type[...]`
+        // of its own type, so its constructor is no longer exempt the way the comment on
+        // `is_frozen` describes: what it takes is written into the class's type parameters,
+        // the way a method's parameters are, and a `Box[str]` that took a `str` can't stand in
+        // for a `Box[object]` that has to take any `object`
+        let constructor_variances: Vec<VarianceTerm<'db>> = if is_bound_by_required_init(db, self) {
+            let own = self.identity_specialization(db);
+            own.into_new_and_init_callable(db, Type::from(own))
+                .signatures(db)
+                .flat_map(|signature| signature.parameters().iter())
+                .map(|parameter| {
+                    parameter
+                        .annotated_type()
+                        .with_polarity(TypeVarVariance::Contravariant)
+                        .variance_of(db, env, typevar)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         VarianceTerm::join(
             db,
-            attribute_variances.chain(unfrozen_inherited_field_variances),
+            attribute_variances
+                .chain(unfrozen_inherited_field_variances)
+                .chain(constructor_variances),
         )
     }
 }

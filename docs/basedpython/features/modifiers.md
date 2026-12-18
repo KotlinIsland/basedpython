@@ -106,17 +106,21 @@ individual pydantic fields marked `Field(frozen=True)`
 
 ## function modifiers
 
-| basedpython      | Python output           |
-| ---------------- | ----------------------- |
-| `final def m`    | `@final def m`          |
-| `abstract def m` | `@abstractmethod def m` |
-| `override def m` | `@override def m`       |
-| `static def m`   | `@staticmethod def m`   |
-| `class def m`    | `@classmethod def m`    |
+| basedpython      | Python output                     |
+| ---------------- | --------------------------------- |
+| `final def m`    | `@final def m`                    |
+| `abstract def m` | `@abstractmethod def m`           |
+| `override def m` | `@override def m`                 |
+| `static def m`   | `@staticmethod def m`             |
+| `class def m`    | `@classmethod def m`              |
+| `required init`  | `def __init__` (keyword stripped) |
 
 `override` is sourced from `typing` on 3.12+ and `typing_extensions` below.
 `abstract def` with no body is filled in with `: raise NotImplementedError`
 instead of the usual `: ...`
+
+`required` goes on a constructor only, and promises every subclass can be built
+with its arguments — see [required init](required-init.md)
 
 `override`, `static` and `class` are *method* modifiers: they say how a class
 dispatches one of its members, or that the member replaces one it inherits. a

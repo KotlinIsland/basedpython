@@ -213,6 +213,8 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&SHADOWED_TYPE_VARIABLE);
     registry.register_lint(&SUBCLASS_OF_FINAL_CLASS);
     registry.register_lint(&SUBCLASS_OF_SEALED_CLASS);
+    registry.register_lint(&INCOMPATIBLE_CONSTRUCTOR_OVERRIDE);
+    registry.register_lint(&INVALID_REQUIRED_INIT);
     registry.register_lint(&PRIVATE_CONSTRUCTOR);
     registry.register_lint(&INEFFECTIVE_PRIVATE);
     registry.register_lint(&RUNTIME_CHECKABLE);
@@ -5212,6 +5214,75 @@ declare_lint! {
     pub(crate) static INCOMPATIBLE_METHOD_OVERRIDE = {
         summary: "detects method definitions that violate the Liskov Substitution Principle",
         status: LintStatus::stable("0.0.1-alpha.20"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a subclass whose constructor doesn't accept every call the constructor of a
+    /// `@required_init` ancestor accepts.
+    ///
+    /// ## Why is this bad?
+    /// A constructor is otherwise free to change in a subclass, which leaves every call that
+    /// builds through a class it can't name statically unsound: `t(...)` for a `t: type[A]`,
+    /// `type(a)(...)`, `cls(...)` in a classmethod, and `dataclasses.replace(a, ...)`, which
+    /// builds a `type(a)`. `@required_init` (the `required` keyword on an `init(...)` in a
+    /// basedpython file) promises those calls are safe, so a subclass that takes less breaks
+    /// the promise.
+    ///
+    /// A subclass may take more: a wider type for a parameter, or a new parameter with a
+    /// default. It may not narrow a parameter, require a new one, or drop one.
+    ///
+    /// ## Example
+    ///
+    /// ```python
+    /// from dataclasses import dataclass, replace
+    /// from basedpython.markers import required_init
+    ///
+    /// @required_init
+    /// @dataclass(frozen=True)
+    /// class A:
+    ///     a: int
+    ///
+    /// @dataclass(frozen=True)
+    /// class B(A):  # error: `B` can't be built with `A`'s arguments
+    ///     a: bool
+    ///
+    /// def bump(a: A) -> A:
+    ///     return replace(a, a=a.a + 1)  # would build a `B` holding an `int`
+    /// ```
+    pub(crate) static INCOMPATIBLE_CONSTRUCTOR_OVERRIDE = {
+        summary: "detects subclasses that break a `required init` promise",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Error,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for `@required_init` where it makes no promise: on a function that isn't a
+    /// class's own `__init__` or `__new__`, on a constructor another decorator turns into
+    /// something other than a function, on a protocol, a `TypedDict` or an enum, and on a class
+    /// whose constructor a dynamic base may supply.
+    ///
+    /// ## Why is this bad?
+    /// The marker promises that every subclass of a class can be built with its constructor's
+    /// arguments. It says that on the class, or on the class's own constructor; anywhere else
+    /// it promises nothing, and the subclasses it was meant to bind aren't held to anything.
+    ///
+    /// ## Example
+    ///
+    /// ```python
+    /// from basedpython.markers import required_init
+    ///
+    /// class A:
+    ///     @required_init  # error: not a constructor
+    ///     def build(self) -> None: ...
+    /// ```
+    pub(crate) static INVALID_REQUIRED_INIT = {
+        summary: "detects `@required_init` on something other than a class or its constructor",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Error,
     }
 }

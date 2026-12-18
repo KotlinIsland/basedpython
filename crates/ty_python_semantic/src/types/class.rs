@@ -2518,15 +2518,7 @@ impl<'db> ClassType<'db> {
         // consolidate the two? Can we invoke a class by upcasting the class into a Callable, and
         // then relying on the call binding machinery to Just Work™?
 
-        // Dynamic classes don't have a generic context.
-        let class_generic_context = self
-            .static_class_literal(db)
-            .and_then(|class_literal| class_literal.generic_context(db));
-
         let lookup_type = Type::from(self);
-        let instance_type = receiver
-            .to_instance_approximation(db, env)
-            .unwrap_or_else(Type::unknown);
 
         let metaclass_dunder_call = lookup_type
             .member_lookup_with_policy_and_receiver(
@@ -2561,6 +2553,33 @@ impl<'db> ClassType<'db> {
                 return callables;
             }
         }
+
+        self.into_new_and_init_callable(db, receiver)
+    }
+
+    /// basedpython: the constructor `__new__` and `__init__` make of this class, without the
+    /// metaclass `__call__` [`ClassType::into_callable_with_receiver`] puts ahead of them where
+    /// there is one: what a call is checked against downstream of a metaclass `__call__` that
+    /// returns the instance
+    #[salsa::tracked(
+        returns(clone),
+        cycle_initial=|db, _, _, _, _| CallableTypes::one(CallableType::bottom(db)),
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    pub(super) fn into_new_and_init_callable(
+        self,
+        db: &'db dyn Db,
+        receiver: Type<'db>,
+    ) -> CallableTypes<'db> {
+        let env = &ProgramEnvironment::from_file(self.class_literal(db).program_file(db));
+        // Dynamic classes don't have a generic context.
+        let class_generic_context = self
+            .static_class_literal(db)
+            .and_then(|class_literal| class_literal.generic_context(db));
+        let lookup_type = Type::from(self);
+        let instance_type = receiver
+            .to_instance_approximation(db, env)
+            .unwrap_or_else(Type::unknown);
 
         let dunder_new_callables = lookup_type
             .lookup_dunder_new(db, env, MemberLookupPolicy::INHERIT_GENERIC_CONTEXT)

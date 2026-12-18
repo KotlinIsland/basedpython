@@ -126,8 +126,13 @@ const TYPING_MODULES: &[KnownModule] = &[KnownModule::Typing, KnownModule::Typin
 /// the implicit names that are not `typing` members.
 const EXTRA_IMPLICIT_NAMES: &[&str] = &["dynamic", "Character", "Overlapping"];
 
-/// the return-value markers, which name themselves
-const RETURN_VALUE_MARKERS: &[&str] = &["ignorable_return_value", "must_use_return_value"];
+/// the checker markers, which name themselves: the return-value markers and
+/// `required_init`
+const CHECKER_MARKERS: &[&str] = &[
+    "ignorable_return_value",
+    "must_use_return_value",
+    "required_init",
+];
 
 /// what `name` means where nothing else claims it, if anything.
 ///
@@ -142,9 +147,9 @@ pub(crate) fn implicit_name(name: &str) -> Option<ImplicitName> {
             is_keyword: false,
         });
     }
-    // the return-value markers are decorators, so unlike the rest of this table
+    // the checker markers are decorators, so unlike the rest of this table
     // they are written where a *value* goes
-    if let Some(member) = RETURN_VALUE_MARKERS
+    if let Some(member) = CHECKER_MARKERS
         .iter()
         .find(|marker| **marker == name)
         .copied()
@@ -186,7 +191,7 @@ pub fn implicit_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .chain(EXTRA_IMPLICIT_NAMES.iter().copied())
-        .chain(RETURN_VALUE_MARKERS.iter().copied())
+        .chain(CHECKER_MARKERS.iter().copied())
 }
 
 #[cfg(test)]

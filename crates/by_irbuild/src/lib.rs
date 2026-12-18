@@ -6009,8 +6009,8 @@ fn function_modifier(
         // written with a keyword — is then decorated at init exactly as a hand-written
         // `@property` under the same keyword is
         "__property__" => Ok(Modifier::Apply(Decorator::name("property"))),
-        // neither reaches the interpreted twin as a decorator
-        "open" | "public" => Ok(Modifier::Erased),
+        // none reaches the interpreted twin as a decorator
+        "open" | "public" | "required" => Ok(Modifier::Erased),
         // `private` mangles the name the definition is bound under, which is a
         // rename rather than a decorator
         _ => Err(Decline::new(

@@ -100,6 +100,9 @@ pub(crate) struct Parser<'src> {
     /// basedpython: depth of nested class bodies currently being parsed.
     /// Used to recognise `init(...)` as a method shorthand only inside a class.
     class_body_depth: u32,
+    /// basedpython: the [`Parser::class_body_depth`] of the `extension` body being parsed,
+    /// if the innermost class-like body is one
+    extension_body_depth: Option<u32>,
     /// basedpython: the anonymous `def`s written as statements of their own (`def (x):`)
     /// whose value no statement expression has yet claimed as a branch's value
     unclaimed_anonymous_functions: Vec<TextRange>,
@@ -206,6 +209,7 @@ impl<'src> Parser<'src> {
             recursion_depth: 0,
             current_token_id: TokenId::default(),
             class_body_depth: 0,
+            extension_body_depth: None,
             unclaimed_anonymous_functions: Vec::new(),
             function_body_depth: 0,
             generated_names: GeneratedNames::default(),

@@ -231,6 +231,9 @@ bitflags! {
         /// later in the MRO of the class it is looked up on, so a class mixed in after the
         /// declaring one can implement it
         const ABSTRACT_FORWARDING = 1 << 16;
+        /// basedpython: `@required_init`, or the `required` keyword on an `init(...)` —
+        /// every subclass of the class this constructs can be built with its arguments
+        const REQUIRED_INIT = 1 << 17;
     }
 }
 
@@ -252,6 +255,7 @@ impl FunctionDecorators {
                 Some(KnownFunction::MustUseReturnValue) => {
                     FunctionDecorators::MUST_USE_RETURN_VALUE
                 }
+                Some(KnownFunction::RequiredInit) => FunctionDecorators::REQUIRED_INIT,
                 Some(KnownFunction::BasedpythonUiComposable) => FunctionDecorators::COMPOSABLE,
                 Some(KnownFunction::BasedpythonUiBuilder) => FunctionDecorators::UI_BUILDER,
                 _ => FunctionDecorators::empty(),
@@ -319,6 +323,7 @@ pub(crate) fn synthetic_decorator_target_type<'db>(
         ),
         "static" => (&[KnownModule::Builtins], "staticmethod"),
         "classmethod" => (&[KnownModule::Builtins], "classmethod"),
+        "required" => (&[KnownModule::TyExtensions], "required_init"),
         // basedpython: a property accessor block synthesizes a getter tagged with
         // this marker instead of a literal `@property`, since there is no `@` in
         // the surface syntax. resolving it to the builtin makes ty's existing
@@ -3405,16 +3410,21 @@ impl<'db> FunctionType<'db> {
         self.literal(db).has_known_decorator(db, decorator)
     }
 
-    /// basedpython: whether this function is one of the two return-value
-    /// markers, `ignorable_return_value` or `must_use_return_value`.
+    /// basedpython: whether this function is one of the checker markers: the
+    /// return-value markers `ignorable_return_value` and `must_use_return_value`,
+    /// and `required_init`.
     ///
-    /// Both are pure declarations — they say how a *caller* may treat a result
-    /// and do nothing themselves — so the transpiler drops the decorator rather
-    /// than emitting a call to a function that only exists as a stub.
-    pub fn is_return_value_marker(self, db: &'db dyn Db) -> bool {
+    /// Each is a pure declaration — it says what the checker holds a caller or a
+    /// subclass to and does nothing itself — so the transpiler drops the decorator
+    /// rather than emitting a call to a function that only exists as a stub.
+    pub fn is_checker_marker(self, db: &'db dyn Db) -> bool {
         matches!(
             self.known(db),
-            Some(KnownFunction::IgnorableReturnValue | KnownFunction::MustUseReturnValue)
+            Some(
+                KnownFunction::IgnorableReturnValue
+                    | KnownFunction::MustUseReturnValue
+                    | KnownFunction::RequiredInit
+            )
         )
     }
 
@@ -4160,6 +4170,8 @@ pub enum KnownFunction {
     IgnorableReturnValue,
     /// basedpython: `ty_extensions.must_use_return_value`
     MustUseReturnValue,
+    /// basedpython: `ty_extensions.required_init`
+    RequiredInit,
     /// `ty_extensions._internal.is_equivalent_to`
     IsEquivalentTo,
     /// `ty_extensions._internal.is_subtype_of`
@@ -4311,7 +4323,7 @@ impl KnownFunction {
             Self::TotalOrdering => module.is_functools(),
             Self::GetattrStatic => module.is_inspect(),
             Self::StaticAssert => module.is_ty_extensions(),
-            Self::IgnorableReturnValue | Self::MustUseReturnValue => {
+            Self::IgnorableReturnValue | Self::MustUseReturnValue | Self::RequiredInit => {
                 module.is_ty_extensions() || matches!(module, KnownModule::BasedpythonMarkers)
             }
             Self::IsAssignableTo
@@ -4490,7 +4502,8 @@ pub(crate) mod tests {
 
                 KnownFunction::StaticAssert
                 | KnownFunction::IgnorableReturnValue
-                | KnownFunction::MustUseReturnValue => KnownModule::TyExtensions,
+                | KnownFunction::MustUseReturnValue
+                | KnownFunction::RequiredInit => KnownModule::TyExtensions,
 
                 KnownFunction::IsSingleton
                 | KnownFunction::IsDeeplyImmutable

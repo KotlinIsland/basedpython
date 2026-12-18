@@ -99,6 +99,9 @@ fn is_modifier_kw(text: &str) -> bool {
             | "open"
             | "sealed"
             | "override"
+            // basedpython: `required init(...)` promises every subclass can be built with
+            // this constructor's arguments
+            | "required"
             | "static"
             | "data"
             | "frozen"
@@ -149,6 +152,14 @@ fn declares_a_name(kind: TokenKind) -> bool {
     kind == TokenKind::Identifier || kind.is_soft_keyword()
 }
 
+/// basedpython: the error for a `required` anywhere but a class's constructor
+const REQUIRED_PLACEMENT: &str =
+    "`required` is a modifier on a class's constructor: `init(...)`, `__init__` or `__new__`";
+
+/// basedpython: the error for a `required` in an `extension` body
+const REQUIRED_IN_EXTENSION: &str =
+    "`required` can't be used in an extension, which doesn't define its class's constructor";
+
 /// The marker a modifier keyword contributes to the `def` or `class` it
 /// precedes, as the id of the synthetic decorator the `modifiers` transform
 /// reads. `None` for a keyword [`is_modifier_kw`] admits that modifies no
@@ -160,6 +171,7 @@ fn definition_modifier_marker(kw: &str) -> Option<&'static str> {
         "final" => "final",
         "abstract" => "abstract",
         "override" => "override",
+        "required" => "required",
         "open" => "open",
         "sealed" => "sealed",
         "static" => "static",
@@ -185,7 +197,7 @@ enum ModifierTarget {
 /// [`definition_modifier_marker`], whose output it consumes.
 fn definition_modifier_target(marker: &str) -> ModifierTarget {
     match marker {
-        "override" | "static" | "classmethod" => ModifierTarget::Function,
+        "override" | "required" | "static" | "classmethod" => ModifierTarget::Function,
         "sealed" | "data_class" | "frozen_data_class" => ModifierTarget::Class,
         _ => ModifierTarget::Either,
     }
@@ -789,12 +801,20 @@ impl<'src> Parser<'src> {
     /// `Name` tokens — there is no fixed bound on chain length.
     fn try_parse_modifier_or_introducer(&mut self, start: TextSize) -> Option<Stmt> {
         let mut removed_exports = Vec::new();
-        let stmt = self.try_parse_modifier_chain(start, &mut removed_exports)?;
+        let mut required = Vec::new();
+        let stmt = self.try_parse_modifier_chain(start, &mut removed_exports, &mut required)?;
         // a `def` or a `class` reports an `export` as it reads its modifiers, which it does
-        // below decorators too
+        // below decorators too, and a `required` it is written with as it checks where the
+        // function is
         if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
             for range in removed_exports {
                 self.report_removed_export(range);
+            }
+            for range in required {
+                self.add_error(
+                    ParseErrorType::OtherError(REQUIRED_PLACEMENT.to_string()),
+                    range,
+                );
             }
         }
         Some(stmt)
@@ -829,11 +849,13 @@ impl<'src> Parser<'src> {
     }
 
     /// [`Parser::try_parse_modifier_or_introducer`], recording in `removed_exports` the range
-    /// of each `export` its modifier chain is written with
+    /// of each `export` its modifier chain is written with, and in `required` that of each
+    /// `required`
     fn try_parse_modifier_chain(
         &mut self,
         start: TextSize,
         removed_exports: &mut Vec<TextRange>,
+        required: &mut Vec<TextRange>,
     ) -> Option<Stmt> {
         let kw = self.src_text(self.current_token_range());
 
@@ -1100,6 +1122,9 @@ impl<'src> Parser<'src> {
                         has_context |= text == "context";
                         if text == "export" {
                             removed_exports.push(range);
+                        }
+                        if text == "required" {
+                            required.push(range);
                         }
                         idx += 1;
                         continue;
@@ -1490,19 +1515,25 @@ impl<'src> Parser<'src> {
                     range,
                 );
             }
-            return Stmt::FunctionDef(self.parse_init_method(start, decorators));
+            let function = self.parse_init_method(start, decorators);
+            self.check_required_placement(&function);
+            return Stmt::FunctionDef(function);
         }
 
         if self.at(TokenKind::Async) {
             // `abstract async def`, `final async def`, … — the modifier applies
             // to an async function
             self.bump(TokenKind::Async);
-            Stmt::FunctionDef(ast::StmtFunctionDef {
+            let function = ast::StmtFunctionDef {
                 is_async: true,
                 ..self.parse_function_definition(decorators, start)
-            })
+            };
+            self.check_required_placement(&function);
+            Stmt::FunctionDef(function)
         } else if self.at(TokenKind::Def) {
-            Stmt::FunctionDef(self.parse_function_definition(decorators, start))
+            let function = self.parse_function_definition(decorators, start);
+            self.check_required_placement(&function);
+            Stmt::FunctionDef(function)
         } else if self.at(TokenKind::Identifier)
             && self.src_text(self.current_token_range()) == "protocol"
             && self.peek_is_name(0)
@@ -1520,6 +1551,34 @@ impl<'src> Parser<'src> {
         } else {
             Stmt::ClassDef(self.parse_class_definition(decorators, start))
         }
+    }
+
+    /// basedpython: `required` promises a class's subclasses take its constructor's
+    /// arguments, so it says something only on a constructor of a class
+    fn check_required_placement(&mut self, function: &ast::StmtFunctionDef) {
+        let required = function.decorator_list.iter().find(|decorator| {
+            matches!(&decorator.expression, Expr::Name(name)
+                if name.ctx == ExprContext::Invalid && name.id.as_str() == "required")
+        });
+        // an extension's members are added to a class that is already built, so a
+        // constructor written there is never the one the class is built with
+        let in_extension = self.extension_body_depth == Some(self.class_body_depth);
+        let Some(required) = required else {
+            return;
+        };
+        let message = if in_extension {
+            REQUIRED_IN_EXTENSION
+        } else if self.class_body_depth == 0
+            || !matches!(function.name.as_str(), "__init__" | "__new__")
+        {
+            REQUIRED_PLACEMENT
+        } else {
+            return;
+        };
+        self.add_error(
+            ParseErrorType::OtherError(message.to_string()),
+            required.range,
+        );
     }
 
     /// Parses `class a = 1` → produces a synthetic `AnnAssign` that the
@@ -2198,7 +2257,9 @@ impl<'src> Parser<'src> {
             // an extension body is a class body: the depth-gated class-body forms
             // (property accessor blocks in particular) must fire inside it too
             self.class_body_depth += 1;
+            let enclosing_extension = self.extension_body_depth.replace(self.class_body_depth);
             let body = self.parse_body(Clause::Class);
+            self.extension_body_depth = enclosing_extension;
             self.class_body_depth -= 1;
             body
         } else {

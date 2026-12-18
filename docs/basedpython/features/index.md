@@ -178,6 +178,7 @@ the forms a class, function or binding can take
 - [sealed classes](sealed-classes.md)
 - [module api enforcement (`implements`)](module-api.md)
 - [init method shorthand](init-method.md)
+- [required init](required-init.md)
 - [properties](properties.md)
 - [empty declarations](empty-declarations.md)
 - [main function](main-function.md)

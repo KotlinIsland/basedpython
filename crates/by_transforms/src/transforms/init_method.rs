@@ -1005,6 +1005,23 @@ mod tests {
     }
 
     #[test]
+    fn a_required_constructor_lowers_to_a_plain_one() {
+        // `required` is a promise the checker holds subclasses to, with nothing
+        // behind it at runtime
+        check(
+            indoc! {"
+                class A:
+                    required init(let a: int)
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self, a: int):
+                        self.a: int = a
+            "},
+        );
+    }
+
+    #[test]
     fn init_call_inside_method_is_left_alone() {
         // `init(...)` is the method shorthand only *directly* in a class body.
         // a call to a function named `init` inside a method body (as in

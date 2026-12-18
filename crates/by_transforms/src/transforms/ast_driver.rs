@@ -40,21 +40,21 @@ use super::quotes::WrittenQuotes;
 use super::source_util::{expression_on_one_line, preamble_offset};
 use super::{
     annotation, anon_named_tuple, auto_quote, build_stamps, callable, character_type, checked_cast,
-    class_pattern_star, class_subscript, coalesce, compat, conformance, context_params, conversion,
-    debug_field, decl_site_variance, decorated_binding, decorator_keyword, dedent_string,
-    destructure, django_lookup, dunder_all, dynamic_keyword, empty_declarations, export_import,
-    extension, flexible_keyword, float_const, force_unwrap, frameworks, generic_call, generics,
-    grapheme_string, identity_swap, if_let, implicit_receiver, implicit_typing,
-    inferred_annotation, inferred_base_arguments, init_method, just_float, kw_subscript,
-    literal_string, literal_types, local_once, main_function, match_type, modifiers, module_api,
-    mutable_defaults, name_rewrites, none_chain, operand_guard, optional_type, overload,
-    parametric_is, postfix_await, propagate, properties, protocol_type, raises_clause,
-    reified_class, reified_generic, repeated_underscore, return_value_use, runtime_union,
-    runtime_variance, sentinel, some_ctor, soundness, statement_expression, static_resource,
-    string_tag, super_keyword, symbolic_type_op, synthesized_types, template_expression,
-    template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is, type_reification,
-    typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings, unpack,
-    use_site_variance, visibility_rename,
+    checker_markers, class_pattern_star, class_subscript, coalesce, compat, conformance,
+    context_params, conversion, debug_field, decl_site_variance, decorated_binding,
+    decorator_keyword, dedent_string, destructure, django_lookup, dunder_all, dynamic_keyword,
+    empty_declarations, export_import, extension, flexible_keyword, float_const, force_unwrap,
+    frameworks, generic_call, generics, grapheme_string, identity_swap, if_let, implicit_receiver,
+    implicit_typing, inferred_annotation, inferred_base_arguments, init_method, just_float,
+    kw_subscript, literal_string, literal_types, local_once, main_function, match_type, modifiers,
+    module_api, mutable_defaults, name_rewrites, none_chain, operand_guard, optional_type,
+    overload, parametric_is, postfix_await, propagate, properties, protocol_type, raises_clause,
+    reified_class, reified_generic, repeated_underscore, runtime_union, runtime_variance, sentinel,
+    some_ctor, soundness, statement_expression, static_resource, string_tag, super_keyword,
+    symbolic_type_op, synthesized_types, template_expression, template_type, top_star,
+    trailing_lambda, tuple_index, type_fn, type_is, type_reification, typed_dict_literal,
+    typed_lambda, typeof_keyword, unique_loop_bindings, unpack, use_site_variance,
+    visibility_rename,
 };
 use crate::Config;
 use crate::columns::Runs;
@@ -1997,9 +1997,9 @@ pub(crate) fn run_against_source<'a>(
     );
     let local_once_pass = local_once::LocalOncePass::new(source_ref);
     let raises_strip_pass = raises_clause::RaisesStripPass::new(source_ref);
-    let return_value_use_pass = return_value_use::ReturnValueUsePass::new(
+    let checker_markers_pass = checker_markers::CheckerMarkersPass::new(
         source_ref,
-        return_value_use::collect(parsed_handle.suite(), &semantic_model),
+        checker_markers::collect(parsed_handle.suite(), &semantic_model),
     );
     let raises_guard_pass =
         raises_clause::RaisesGuardPass::new(source_ref, written, config.runtime_raises_checks);
@@ -2171,9 +2171,9 @@ pub(crate) fn run_against_source<'a>(
         // delete `raises` clauses (a source-span deletion, like `local` / `once`
         // — must read ranges before any AST-mutation pass zeroes them)
         &raises_strip_pass,
-        // delete the return-value markers. it also strips them from the AST, so
+        // delete the checker markers. it also strips them from the AST, so
         // it has to run before any pass re-renders a statement one sits on
-        &return_value_use_pass,
+        &checker_markers_pass,
         // erase `type def` declarations; their applications were already folded to
         // the resolved type by the symbolic pass above
         &type_fn_pass,

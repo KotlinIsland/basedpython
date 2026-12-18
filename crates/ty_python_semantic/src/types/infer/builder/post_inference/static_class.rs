@@ -52,7 +52,7 @@ use crate::{
         infer_definition_types, inferred_declaration,
         member::class_member_with_symbol,
         mro::StaticMroErrorKind,
-        overrides,
+        overrides, required_init,
         special_form::TypeQualifier,
         tuple::Tuple,
         typevar::{TypeVarInstance, TypeVarKind},
@@ -1315,6 +1315,9 @@ pub(crate) fn check_static_class_definitions<'db>(
     // and for violations of other rules relating to invalid overrides of some sort.
     overrides::check_class(context, class, inconsistent_generic_bases);
 
+    // basedpython: a subclass of a `@required_init` class takes that class's arguments
+    required_init::check_class(context, class, class_node);
+
     // (14) Check compatibility between class namespace values and metaclass-populated attributes.
     check_class_namespace_against_metaclass_members(context, class, index);
 
@@ -1421,6 +1424,15 @@ fn check_declared_variance_usage<'db>(
             class.name(db),
             required_variance.as_str(),
         ));
+        // basedpython: the promise is the only reason a constructor's parameters count here,
+        // and nothing else in the diagnostic says so
+        if required_init::is_bound_by_required_init(db, class) {
+            diagnostic.info(format_args!(
+                "`{}` is bound by a `required init` promise, so the parameters its constructor \
+                 takes count toward its variance",
+                class.name(db),
+            ));
+        }
     }
 }
 

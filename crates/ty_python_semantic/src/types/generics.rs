@@ -669,7 +669,7 @@ impl<'db> GenericContext<'db> {
 
     /// basedpython: this context with only the variables `keep` answers `true` for, its `/` and
     /// `*` separators renumbered to match. `None` when none are kept
-    fn retaining(
+    pub(crate) fn retaining(
         self,
         db: &'db dyn Db,
         keep: impl Fn(BoundTypeVarInstance<'db>) -> bool,
