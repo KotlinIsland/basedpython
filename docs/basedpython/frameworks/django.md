@@ -231,6 +231,14 @@ ALLOWED_HOSTS = "*"  # error: django requires a list or a tuple
 
 the settings django's `Settings` requires to be a list or a tuple are read off the installed django (`ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS` and the rest), and a string, a path, a number, `None` or a dict given to one is reported. so is a `STATIC_URL` or `MEDIA_URL` that doesn't end with a slash, which django's system checks refuse as `urls.E006`, unless `SILENCED_SYSTEM_CHECKS` names the check. and so is an `AUTH_USER_MODEL` not of the form `app_label.model_name` where `django.contrib.auth`, or a config of the project's inheriting its `AuthConfig`, is installed, which raises `ImproperlyConfigured` as django sets the app up. only a value the module certainly holds once it has run is checked: one read from the environment, one python may or may not assign, and one an augmented assignment makes are left alone
 
+the dotted paths django imports are read as the code they name: in `MIDDLEWARE`, `INSTALLED_APPS`, `WSGI_APPLICATION`, `ROOT_URLCONF`, `AUTHENTICATION_BACKENDS`, `DEFAULT_AUTO_FIELD`, `PASSWORD_HASHERS`, `AUTH_PASSWORD_VALIDATORS`, the `BACKEND` of `TEMPLATES`, `CACHES` and `STORAGES`, and the other settings that name code by path. go to definition on a path goes to the class, function or module django imports, and on a segment before the last to that module. completion inside one offers the modules, and the members, that can follow the text before the cursor, and an `INSTALLED_APPS` entry offers a module's app configs. a path that names nothing python can import is `invalid-setting-value`:
+
+```py
+MIDDLEWARE = ["django.middleware.common.CorsMiddleware"]  # error: module `django.middleware.common` has no member `CorsMiddleware`
+```
+
+a path is resolved as python imports it in your environment, as `unresolved-import` resolves an import. a module with a module-level `__getattr__`, or one that writes its globals by any name, is left alone, and so are the `OPTIONS` of a template backend other than django's `DjangoTemplates` and `Jinja2`, which read them as they choose. `LOGGING` and `DATABASES` aren't read: the standard library's `dictConfig` resolves the classes of `LOGGING` by rules of its own, and django renames an `ENGINE` before it imports it
+
 these stay `Any` on purpose:
 
 - a setting whose value is a container. `DATABASES = {"default": {...}}` infers `dict[str, dict[str, str]]` from what one deployment happens to hold, and django's contract is that anything may read and write keys the literal never mentions — `settings.DATABASES[alias]["TEST"]["USER"]` is django's own code

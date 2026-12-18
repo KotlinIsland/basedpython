@@ -10432,6 +10432,12 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
 ```py
 ```
 
+`conf/urls.py`:
+
+```py
+urlpatterns = []
+```
+
 `conf/settings.py`:
 
 ```py
@@ -10536,6 +10542,12 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.local")
 `conf/__init__.py`:
 
 ```py
+```
+
+`conf/urls.py`:
+
+```py
+urlpatterns = []
 ```
 
 `conf/base.py`:
@@ -11188,6 +11200,220 @@ ALLOWED_HOSTS = "*"  # ok
 
 ```py
 INSTALLED_APPS = "django.contrib.auth"  # ok
+```
+
+## A dotted path that names nothing
+
+django imports the dotted paths of settings such as `MIDDLEWARE`, `INSTALLED_APPS` and
+`WSGI_APPLICATION`, and raises where one names nothing python can import. A path is reported at the
+string that gives it, with what can't be found.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/middleware/__init__.py`:
+
+```py
+from .timing import Timing
+
+class Tracing:
+    def __init__(self, get_response):
+        self.get_response = get_response
+```
+
+`conf/middleware/timing.py`:
+
+```py
+class Timing:
+    def __init__(self, get_response):
+        self.get_response = get_response
+```
+
+`shop/__init__.py`:
+
+```py
+```
+
+`shop/apps.py`:
+
+```py
+from django.apps import AppConfig
+
+class ShopConfig(AppConfig):
+    name = "shop"
+```
+
+`conf/settings.py`:
+
+```py
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",  # ok
+    "conf.middleware.Timnig",  # snapshot: invalid-setting-value
+    "conf.middleware.Timing",  # ok
+    "conf.middleware.timing.Timing",  # ok
+    "conf.middleware.Tracing",  # ok
+    # error: [invalid-setting-value] "Setting `MIDDLEWARE` names `debug_toolbar.middleware.DebugToolbarMiddleware`, which can't be imported"
+    "debug_toolbar.middleware.DebugToolbarMiddleware",
+    "Timing",  # error: [invalid-setting-value] "Setting `MIDDLEWARE` names `Timing`, which can't be imported"
+]
+INSTALLED_APPS = [
+    "django.contrib.auth",  # ok
+    "shop.apps.ShopConfig",  # ok
+    "shopp",  # error: [invalid-setting-value] "Setting `INSTALLED_APPS` names `shopp`, which can't be imported"
+]
+WSGI_APPLICATION = "conf.wsgi.application"  # error: [invalid-setting-value]
+ROOT_URLCONF = "conf.url"  # error: [invalid-setting-value] "Setting `ROOT_URLCONF` names `conf.url`, which can't be imported"
+
+# a setting of the project's own isn't one django imports
+EXTRA_MIDDLEWARE = ["conf.middleware.Timnig"]  # ok
+
+# django never sees a value a later assignment replaces
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoFieldd"  # ok
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+```
+
+```snapshot
+error[invalid-setting-value]: Setting `MIDDLEWARE` names `conf.middleware.Timnig`, which can't be imported
+ --> src/conf/settings.py:3:5
+  |
+3 |     "conf.middleware.Timnig",  # snapshot: invalid-setting-value
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^ module `conf.middleware` has no member `Timnig`
+info: django raises `ImportError` as it builds its request handler, before it serves a request
+```
+
+## A dotted path of a template engine's options
+
+The `OPTIONS` of django's own template backends name context processors, loaders and tag libraries
+by path. A backend of another's reads its options as it chooses, so they are left alone.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/backends.py`:
+
+```py
+from django.template.backends.django import DjangoTemplates
+
+class Engine(DjangoTemplates):
+    pass
+```
+
+`conf/settings.py`:
+
+```py
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",  # ok
+                # error: [invalid-setting-value] "Setting `TEMPLATES` names `django.template.context_processors.requestt`, which can't be imported"
+                "django.template.context_processors.requestt",
+            ],
+            "libraries": {"extra": "conf.templatetags.extra"},  # error: [invalid-setting-value]
+        },
+    },
+    {
+        "BACKEND": "conf.backends.Engine",
+        "OPTIONS": {"context_processors": ["django.template.context_processors.requestt"]},  # ok
+    },
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplatez",  # error: [invalid-setting-value]
+        "OPTIONS": {"context_processors": ["django.template.context_processors.requestt"]},  # ok
+    },
+]
+```
+
+## A dotted path a split settings module gives a setting
+
+A path the settings module takes by `from .base import *` is reported in the module that writes it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.local")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/base.py`:
+
+```py
+MIDDLEWARE = [
+    # error: [invalid-setting-value] "Setting `MIDDLEWARE` names `django.middleware.common.CommonMiddlewar`, which can't be imported"
+    "django.middleware.common.CommonMiddlewar",
+]
+PASSWORD_HASHERS = ["django.contrib.auth.hashers.PBKDF2PasswordHasherr"]  # ok
+```
+
+`conf/local.py`:
+
+```py
+from .base import *
+
+PASSWORD_HASHERS = ["django.contrib.auth.hashers.PBKDF2PasswordHasher"]
+```
+
+## A dotted path into a module that may bind any name
+
+A module with a module-level `__getattr__`, or one that writes its globals by any name, may hold an
+attribute no statement of it binds, so a path into it is left alone.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/lazy.py`:
+
+```py
+def __getattr__(name: str) -> type:
+    return object
+```
+
+`conf/generated.py`:
+
+```py
+globals()["Timing"] = object
+```
+
+`conf/settings.py`:
+
+```py
+MIDDLEWARE = ["conf.lazy.Timing", "conf.generated.Timing"]  # ok
 ```
 
 ## The user model `AUTH_USER_MODEL` names

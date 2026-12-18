@@ -2117,12 +2117,23 @@ declare_lint! {
     /// - `STATIC_URL` and `MEDIA_URL` given a url that doesn't end with a slash
     /// - `AUTH_USER_MODEL` given a name not of the form `app_label.model_name`, where
     ///   `django.contrib.auth` is installed
+    /// - a dotted path django imports, in `MIDDLEWARE`, `INSTALLED_APPS`, `WSGI_APPLICATION`,
+    ///   `TEMPLATES` and the other settings that name code by path, that names nothing python
+    ///   can import
     ///
     /// ## Why is this bad?
     /// django raises `ImproperlyConfigured` as it loads the settings for the first, and as it
     /// sets up `django.contrib.auth` for the third, so no command, request or test runs. its
     /// system checks refuse the second as `urls.E006`, which stops `manage.py`'s commands,
-    /// unless `SILENCED_SYSTEM_CHECKS` names the check.
+    /// unless `SILENCED_SYSTEM_CHECKS` names the check. django raises as it imports a path that
+    /// names nothing: as it is set up for `INSTALLED_APPS`, before it serves a request for
+    /// `MIDDLEWARE`, and only as the feature that reads it runs for some, such as
+    /// `EMAIL_BACKEND` as it sends mail.
+    ///
+    /// A path is resolved as python imports it in the project's environment, as
+    /// `unresolved-import` resolves an import. A module that may bind a name no statement of it
+    /// names, by a module `__getattr__` or by writing its globals by any name, is left alone, as
+    /// are the `OPTIONS` of a template backend other than django's own.
     ///
     /// Only a value the settings module certainly holds once it has run is checked, at the
     /// assignment that gives it: in the settings module, or in a module it takes the setting
@@ -2134,12 +2145,14 @@ declare_lint! {
     /// ```py
     /// # settings.py
     /// ALLOWED_HOSTS = "*"  # error: django requires a list or a tuple
+    /// MIDDLEWARE = ["django.middleware.common.CorsMiddleware"]  # error: names nothing
     /// ```
     ///
-    /// Use a list:
+    /// Use a list, and a path that names the class:
     ///
     /// ```py
     /// ALLOWED_HOSTS = ["*"]
+    /// MIDDLEWARE = ["corsheaders.middleware.CorsMiddleware"]
     /// ```
     pub(crate) static INVALID_SETTING_VALUE = {
         summary: "detects a django setting given a value django refuses",

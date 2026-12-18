@@ -387,6 +387,7 @@ pub(crate) fn check_types_with(
     // basedpython: the value a setting holds is the settings module's once it has run, which may
     // be the value an assignment of another module gives it
     dedicated::django::report_invalid_setting_values(db, file, &mut diagnostics);
+    dedicated::django::report_unimportable_setting_paths(db, file, &mut diagnostics);
 
     // basedpython: what pytest refuses as it collects a test module is read off every node it
     // collects a test under, which may be a class the test is not defined in
