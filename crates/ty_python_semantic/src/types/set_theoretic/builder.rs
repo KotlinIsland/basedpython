@@ -4415,11 +4415,12 @@ impl<'db> InnerIntersectionBuilder<'db> {
         // If any typevars are in `self.positive`, speculatively solve all bounded type variables
         // to their upper bound and all constrained type variables to the union of their constraints.
         // If that speculative intersection simplifies to `Never`, this intersection must also simplify
-        // to `Never`.
+        // to `Never`. basedpython: a deferred operation is likewise replaced by its reduced form, so
+        // `T.f() & ~str & ~None` is `Never` when `T.f()` reduces to `str | None`
         if self.positive.iter().any(|ty| {
             matches!(
                 ty.resolve_type_alias(db),
-                Type::TypeVar(_) | Type::NewTypeInstance(_)
+                Type::TypeVar(_) | Type::NewTypeInstance(_) | Type::Deferred(_)
             )
         }) {
             // Expansion can intern another intersection that shares this allocation.

@@ -1766,6 +1766,13 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             .any(|element| match element {
                 Type::TypeVar(tvar) => !tvar.is_inferable(db, self.inferable.explicit_typevars()),
                 Type::NewTypeInstance(newtype) => newtype.concrete_base_type(db).is_union(),
+                // a deferral reduces through the bounds of the type variables it mentions, so
+                // one that mentions an inferable variable is left to the solver as that variable is
+                Type::Deferred(_) => !any_over_type(db, self.env, *element, false, |ty| {
+                    ty.as_typevar().is_some_and(|tvar| {
+                        tvar.is_inferable(db, self.inferable.explicit_typevars())
+                    })
+                }),
                 _ => false,
             })
     }
@@ -2027,6 +2034,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             // there to be a newtype of a union, for an intersection to contain a newtype of a
             // union, or for a non-inferable typevar (possibly inside an intersection) to widen to a
             // bound or set of constraints that exposes a union; this requires special handling.
+            // basedpython: a deferred operation inside an intersection widens to its reduced form
+            // in the same way
             match source {
                 Type::TypeVar(typevar)
                     if !typevar.is_inferable(db, self.inferable.explicit_typevars())
@@ -2056,13 +2065,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                             .as_typevar()
                             .is_some_and(|variable| variable.domain(db) == TypeVarDomain::Type)
                     };
-                    let expand = || {
-                        self.check_type_pair(
-                            db,
-                            intersection.with_expanded_typevars_and_newtypes(db, self.env),
-                            target,
-                        )
-                    };
+                    let expand = || self.check_expanded_intersection(db, intersection, target);
                     if self.typevar_evaluation.is_lazy()
                         && elements.iter().copied().any(is_plain_typevar)
                     {
@@ -2338,6 +2341,28 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         }))
     }
 
+    /// Check whether `intersection`, with the type variables, newtypes and deferred operations
+    /// among its positive elements replaced by what bounds them, is related to `target`.
+    ///
+    /// basedpython: the replacement stands for every value the intersection may hold, so it
+    /// names none of them, and a checked deferral in `target` is never met by it. a gradual
+    /// bound would otherwise meet one: `(Gn: (...) -> Any)() & ~None` expands to `Any & ~None`
+    fn check_expanded_intersection(
+        &self,
+        db: &'db dyn Db,
+        intersection: IntersectionType<'db>,
+        target: Type<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let Some(target) = target.without_checked_deferrals(db) else {
+            return self.never();
+        };
+        self.check_type_pair(
+            db,
+            intersection.with_expanded_typevars_and_newtypes(db, self.env),
+            target,
+        )
+    }
+
     fn check_source_intersection(
         &self,
         db: &'db dyn Db,
@@ -2370,11 +2395,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             })
             .or(db, self.constraints, || {
                 if self.should_expand_intersection(db, intersection) {
-                    self.check_type_pair(
-                        db,
-                        intersection.with_expanded_typevars_and_newtypes(db, self.env),
-                        target,
-                    )
+                    self.check_expanded_intersection(db, intersection, target)
                 } else {
                     self.never()
                 }

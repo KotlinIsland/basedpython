@@ -1700,6 +1700,9 @@ impl<'db> IntersectionType<'db> {
     /// Return a version of this intersection type where any type variables in the positive elements
     /// have been replaced by their bounds or constraints, and where any newtypes in the positive elements
     /// have been replaced by their concrete base types.
+    ///
+    /// basedpython: a deferred operation in the positive elements is replaced by its reduced form,
+    /// the type every value of the operation belongs to
     pub(crate) fn with_expanded_typevars_and_newtypes(
         self,
         db: &'db dyn Db,
@@ -1811,6 +1814,7 @@ fn expand_intersection_typevars_and_newtypes<'db>(
             Type::NewTypeInstance(newtype) => {
                 builder.add_positive_in_place(newtype.concrete_base_type(db));
             }
+            Type::Deferred(deferred) => builder.add_positive_in_place(deferred.reduced(db, env)),
             _ => builder.add_positive_in_place(element),
         }
     }

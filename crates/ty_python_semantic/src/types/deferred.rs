@@ -53,7 +53,7 @@ use crate::types::type_fn::{
 };
 use crate::types::typevar::TypeVarSet;
 use crate::types::{KnownClass, KnownInstanceType, TypeContext};
-use crate::{Db, FxOrderMap};
+use crate::{Db, FxOrderMap, Program};
 
 /// The kind of a [`DeferredType`]'s pending operation. Each variant fixes how many
 /// operands the deferral carries and which value-level fold re-evaluates it.
@@ -163,6 +163,7 @@ pub(super) fn walk_deferred_type<'db, V: visitor::TypeVisitor<'db> + ?Sized>(
     }
 }
 
+#[salsa::tracked]
 impl<'db> DeferredType<'db> {
     /// Build the type of an operation in a type expression.
     ///
@@ -231,6 +232,21 @@ impl<'db> DeferredType<'db> {
     /// delegates here, so a deferred operation is indistinguishable from its reduced
     /// form everywhere except under type-mapping.
     pub(crate) fn reduced(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+        // an intersection holding the operation reduces it each time it is built, to see
+        // whether the reduced form leaves it empty
+        self.cached_reduced(db, env.program(db))
+    }
+
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=|_, id, _, _, _| Type::divergent(id),
+        cycle_fn=|db, cycle, previous: &Type<'db>, result: Type<'db>, _, program| {
+            result.cycle_normalized(db, &ProgramEnvironment::from_program(program), *previous, cycle)
+        },
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn cached_reduced(self, db: &'db dyn Db, program: Program<'db>) -> Type<'db> {
+        let env = &ProgramEnvironment::from_program(program);
         reduce(db, env, self.operation(db), self.operands(db))
     }
 
@@ -477,6 +493,22 @@ impl<'db> Type<'db> {
         match self {
             Type::Deferred(deferred) => Type::Deferred(deferred.to_promotable(db)),
             _ => self,
+        }
+    }
+
+    /// `self` as the target of a source whose type parameters and deferred operations were
+    /// replaced by what bounds them: the checked deferrals it is, or has among its union
+    /// arms, are left out, and `None` when nothing is left. such a deferral accepts only a
+    /// source that names its value, and a replaced source names none
+    pub(crate) fn without_checked_deferrals(self, db: &'db dyn Db) -> Option<Type<'db>> {
+        let is_checked =
+            |ty: &Type<'db>| matches!(ty, Type::Deferred(deferred) if deferred.is_checked(db));
+        match self {
+            Type::Union(union) if union.elements(db).iter().any(is_checked) => {
+                Some(union.filter(db, |arm| !is_checked(arm))).filter(|left| !left.is_never())
+            }
+            _ if is_checked(&self) => None,
+            _ => Some(self),
         }
     }
 

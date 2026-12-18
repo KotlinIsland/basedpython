@@ -408,6 +408,62 @@ def still_not_that_value[I: int](i: I) -> I + 1:
     return i or i + 1
 ```
 
+## a narrowed value is what its reduced form narrows to
+
+`t.f()` names the value the call returns, which is one of the `str | None` that `A.f` returns.
+narrowing it by `is not None` leaves `T.f() & not None`, which reduces as `T & not None` does: to
+the `str` that is left once `None` is excluded
+
+```by
+class A:
+    def f(self) -> str?:
+        return "a"
+
+def present[T: A](t: T) -> str:
+    x = t.f()
+    assert x is not None
+    reveal_type(x)  # revealed: T.f() & not None
+    y: str = x
+    return y
+
+def not_that_type[T: A](t: T) -> int:
+    x = t.f()
+    assert x is not None
+    # error: [invalid-explicit-return]
+    return x
+```
+
+a value excluded from every part of the reduced form leaves nothing
+
+```by
+def exhausted[T: A](t: T):
+    x = t.f()
+    if not isinstance(x, str) and x is not None:
+        reveal_type(x)  # revealed: Never
+```
+
+## a narrowed value meets a symbolic return type only by naming its value
+
+reading a narrowed value as its reduced form says which type it belongs to, not which value it
+names, so it does not meet a symbolic return type the value itself would not meet. a call whose
+callee returns `Any` still names its own value, not the one the annotation names
+
+```by
+from typing import Any
+
+def narrowed_other[I: int, J: int](i: I, j: J) -> I + 1:
+    if result := j + 1:
+        # error: [invalid-explicit-return]
+        return result
+    return i + 1
+
+def gradual_callee[A, Fn: (A) -> object, Gn: (A) -> Any](fn: Fn, gn: Gn, a: A) -> Fn(A):
+    if result := gn(a):
+        # error: [invalid-explicit-return]
+        return result
+    return fn(a)
+```
+
 ## a gradual value still satisfies a symbolic return type
 
 `Unknown` stands for anything, including the value the annotation names — rejecting it would make an
