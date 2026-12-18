@@ -236,6 +236,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&SLICED_QUERYSET_CHANGE);
     registry.register_lint(&UNNAMED_AGGREGATE);
     registry.register_lint(&INVALID_MODEL_DEFINITION);
+    registry.register_lint(&INVALID_SETTING_VALUE);
     registry.register_lint(&INVALID_SERIALIZER_FIELD);
     registry.register_lint(&INVALID_SIGNAL_RECEIVER);
     registry.register_lint(&SHARED_FIELD_DEFAULT);
@@ -2098,6 +2099,42 @@ declare_lint! {
     pub(crate) static INVALID_MODEL_DEFINITION = {
         summary: "detects a django model definition django refuses",
         status: LintStatus::stable("0.0.69"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks the project's django settings module for a setting it gives a value django
+    /// refuses as it loads the settings: `ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS`,
+    /// `SECRET_KEY_FALLBACKS` and the rest of the settings django's `Settings` requires to be
+    /// a list or a tuple.
+    ///
+    /// ## Why is this bad?
+    /// django raises `ImproperlyConfigured` as it loads the settings, so no command, request or
+    /// test runs.
+    ///
+    /// Only a value the settings module certainly holds once it has run is checked, at the
+    /// assignment that gives it: in the settings module, or in a module it takes the setting
+    /// from by `from .base import *`. A value read from the environment, given by a call that
+    /// can't be followed, or changed by an augmented assignment, is left alone.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// # settings.py
+    /// ALLOWED_HOSTS = "*"  # error: django requires a list or a tuple
+    /// ```
+    ///
+    /// Use a list:
+    ///
+    /// ```py
+    /// ALLOWED_HOSTS = ["*"]
+    /// ```
+    pub(crate) static INVALID_SETTING_VALUE = {
+        summary: "detects a django setting given a value django refuses",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

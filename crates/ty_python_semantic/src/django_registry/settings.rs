@@ -29,7 +29,7 @@ use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{
     ImportingFile, ModuleName, resolve_module, resolve_module_for_import_from, resolve_real_module,
 };
@@ -145,9 +145,19 @@ pub struct ModuleSettings {
 /// what a module binds a name to
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub enum Setting {
-    Bound(Value),
+    /// bound to the value, by the assignment that gives it where one does
+    Bound(Value, Option<Assignment>),
     /// it may or may not be bound
     MaybeUnbound,
+}
+
+/// an assignment of a module's top level, `name = value` or `(name := value)`: the value a global
+/// holds once the module has run, where that is the value this assignment gives it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
+pub struct Assignment {
+    pub(crate) file: File,
+    /// the assigned expression
+    pub(crate) value: TextRange,
 }
 
 /// what a module makes of a setting
@@ -162,11 +172,24 @@ pub(crate) enum SettingRead<'a> {
 impl ModuleSettings {
     pub(crate) fn read(&self, name: &str) -> SettingRead<'_> {
         match self.settings.iter().find(|(setting, _)| setting == name) {
-            Some((_, Setting::Bound(value))) => SettingRead::Bound(value),
+            Some((_, Setting::Bound(value, _))) => SettingRead::Bound(value),
             Some((_, Setting::MaybeUnbound)) => SettingRead::Unknown,
             None if self.open => SettingRead::Unknown,
             None => SettingRead::Unbound,
         }
+    }
+
+    /// each setting the module holds a value for that an assignment of its top level, or of a
+    /// module it takes the setting from by a star import, gives it, with that assignment
+    pub(crate) fn assigned(&self) -> impl Iterator<Item = (&str, &Value, Assignment)> {
+        self.settings
+            .iter()
+            .filter_map(|(name, setting)| match setting {
+                Setting::Bound(value, Some(assignment)) => {
+                    Some((name.as_str(), value, *assignment))
+                }
+                _ => None,
+            })
     }
 }
 
@@ -188,7 +211,9 @@ pub fn module_settings(db: &dyn Db, file: File) -> ModuleSettings {
         .filter(|(name, _)| is_setting_name(name))
         .map(|(name, slot)| {
             let setting = match slot {
-                Binding::Bound(slot) => Setting::Bound(state.value(slot, 0)),
+                Binding::Bound(slot) => {
+                    Setting::Bound(state.value(slot, 0), state.assigned.get(name).copied())
+                }
                 Binding::MaybeUnbound => Setting::MaybeUnbound,
             };
             (name.to_compact_string(), setting)
@@ -224,8 +249,9 @@ enum Slot {
         file: File,
         name: Name,
     },
-    /// a function the module defines
-    Function(TextRange),
+    /// a function or class the module makes, by the `def` or `class` statement or the `lambda`
+    /// at this range, whose code runs when it is called or subclassed
+    Code(TextRange),
     Other,
     Unknown,
 }
@@ -251,7 +277,12 @@ enum Binding {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct State {
     globals: FxHashMap<Name, Binding>,
+    /// the assignment that gives each of the globals it gives the value the global holds
+    assigned: FxHashMap<Name, Assignment>,
     heap: Vec<Object>,
+    /// the module's functions and classes handed to code not read here, which may run them
+    /// whenever it runs
+    released: Released,
     /// whether a name the globals don't hold may be bound all the same
     open: bool,
 }
@@ -274,11 +305,44 @@ impl State {
         self.globals
             .values_mut()
             .for_each(|binding| *binding = Binding::MaybeUnbound);
+        self.assigned.clear();
         self.open = true;
     }
 
+    /// binds `name` other than by an assignment of a value to it
     fn bind(&mut self, name: Name, slot: Slot) {
+        self.assigned.remove(&name);
         self.globals.insert(name, Binding::Bound(slot));
+    }
+
+    /// binds `name` by the assignment `assignment` of the value `slot`
+    fn assign(&mut self, name: Name, slot: Slot, assignment: Assignment) {
+        self.assigned.insert(name.clone(), assignment);
+        self.globals.insert(name, Binding::Bound(slot));
+    }
+
+    /// unbinds `name`, or makes it a name that may or may not be bound
+    fn unbind(&mut self, name: &Name, maybe: bool) {
+        self.assigned.remove(name);
+        if maybe {
+            self.globals.insert(name.clone(), Binding::MaybeUnbound);
+        } else {
+            self.globals.remove(name);
+        }
+    }
+
+    /// makes what each of the globals `names` holds one that can't be told, as code not read here
+    /// may change it
+    fn escape_globals(&mut self, names: Vec<Name>) {
+        for name in names {
+            match self.globals.get(&name).cloned() {
+                // what a later read copies from the module that binds it is shared with that
+                // module, and so may be changed too
+                Some(Binding::Bound(Slot::Imported { .. })) => self.bind(name, Slot::Unknown),
+                Some(Binding::Bound(slot)) => self.escape(&slot),
+                Some(Binding::MaybeUnbound) | None => {}
+            }
+        }
     }
 
     fn alloc(&mut self, object: Object) -> usize {
@@ -327,7 +391,7 @@ impl State {
                 ),
                 Object::Unknown => Value::Unknown,
             },
-            Slot::Module(_) | Slot::Function(_) | Slot::Other => Value::Other,
+            Slot::Module(_) | Slot::Code(_) | Slot::Other => Value::Other,
             Slot::Imported { .. } | Slot::Unknown => Value::Unknown,
         }
     }
@@ -348,6 +412,9 @@ impl State {
                     }
                 }
                 Slot::Tuple(items) => pending.extend(items),
+                Slot::Code(range) => {
+                    self.released.code.insert(range);
+                }
                 _ => {}
             }
         }
@@ -480,6 +547,10 @@ impl State {
             };
             self.globals.insert(name, merged);
         }
+        // the value is the one an assignment gives only where python ran that assignment either
+        // way
+        self.assigned
+            .retain(|name, assignment| other.assigned.get(name) == Some(assignment));
         for (id, object) in self.heap.iter_mut().enumerate() {
             let Some(theirs) = other.heap.get(id) else {
                 continue;
@@ -501,9 +572,30 @@ impl State {
                 };
             }
         }
+        self.released.code.extend(&other.released.code);
+        self.released.read.extend(&other.released.read);
+        self.released
+            .names
+            .extend(other.released.names.iter().cloned());
+        self.released
+            .rebinds
+            .extend(other.released.rebinds.iter().cloned());
         self.open |= other.open;
         self
     }
+}
+
+/// the module's functions and classes code not read here was handed, with what running them
+/// may change
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Released {
+    code: FxHashSet<TextRange>,
+    /// the code whose names `names` and `rebinds` hold
+    read: FxHashSet<TextRange>,
+    /// the globals the code names, whose objects it may change
+    names: FxHashSet<Name>,
+    /// the globals the code declares `global`, which it may bind
+    rebinds: FxHashSet<Name>,
 }
 
 /// how running a body ended
@@ -544,6 +636,7 @@ impl Interpreter<'_> {
             file,
             program_file,
             depth,
+            code: None,
         };
         // what the module binds past a statement that raises can't be told
         if !matches!(runner.body(&mut state, parsed.suite()), Ended::Normally) {
@@ -554,7 +647,7 @@ impl Interpreter<'_> {
             state.forget();
         }
         for name in writes.declared_global {
-            state.globals.insert(name, Binding::MaybeUnbound);
+            state.unbind(&name, true);
         }
         self.modules.insert(file, Some(state.clone()));
         state
@@ -616,6 +709,9 @@ struct Runner<'a, 'db> {
     file: File,
     program_file: ProgramFile<'db>,
     depth: usize,
+    /// what the code of each function, class and lambda of the module names, read once the
+    /// first time code runs
+    code: Option<FxHashMap<TextRange, Names>>,
 }
 
 impl<'db> Runner<'_, 'db> {
@@ -660,13 +756,14 @@ impl<'db> Runner<'_, 'db> {
             Stmt::Assign(assign) => {
                 let value = self.expr(state, &assign.value, 0);
                 for target in &assign.targets {
-                    self.assign(state, target, value.clone());
+                    self.assign_statement(state, target, &assign.value, value.clone());
                 }
             }
             Stmt::AnnAssign(assign) => {
+                self.unread(state, &assign.annotation);
                 if let Some(value) = &assign.value {
-                    let value = self.expr(state, value, 0);
-                    self.assign(state, &assign.target, value);
+                    let slot = self.expr(state, value, 0);
+                    self.assign_statement(state, &assign.target, value, slot);
                 }
             }
             Stmt::AugAssign(assign) => self.augmented(state, assign),
@@ -700,10 +797,21 @@ impl<'db> Runner<'_, 'db> {
             Stmt::If(branch) => return self.branch(state, branch),
             Stmt::For(ast::StmtFor {
                 target,
+                iter,
                 body,
                 orelse,
                 ..
             }) => {
+                let iterated = self.expr(state, iter, 0);
+                // the target is bound to each item in turn, through which the body may change it
+                match &iterated {
+                    // what iterating a dict binds is its keys, which are strings
+                    Slot::Dict(_) => {}
+                    iterated => match state.items(iterated) {
+                        Some(items) => items.iter().for_each(|item| state.escape(item)),
+                        None => state.escape(iterated),
+                    },
+                }
                 let mut loop_state = state.clone();
                 self.unknown_target(&mut loop_state, target);
                 self.body(&mut loop_state, body);
@@ -712,8 +820,14 @@ impl<'db> Runner<'_, 'db> {
                 self.body(&mut skipped, orelse);
                 *state = skipped.merge(&loop_state);
             }
-            Stmt::While(ast::StmtWhile { body, orelse, .. }) => {
+            Stmt::While(ast::StmtWhile {
+                test, body, orelse, ..
+            }) => {
+                let value = self.expr(state, test, 0);
+                state.escape(&value);
                 self.one_of(state, &[body, orelse], true);
+                // the test runs again each time round
+                self.unread(state, test);
             }
             Stmt::With(with) => {
                 for item in &with.items {
@@ -727,6 +841,20 @@ impl<'db> Runner<'_, 'db> {
             }
             Stmt::Try(attempt) => return self.attempt(state, attempt),
             Stmt::Match(matched) => {
+                // a pattern may bind a name to the subject or to an item of it, through which the
+                // case's body may change it
+                let subject = self.expr(state, &matched.subject, 0);
+                state.escape(&subject);
+                // which case matches can't be told, and one that doesn't match may have bound
+                // some of its names before it failed
+                for case in &matched.cases {
+                    for name in Captures::of(&case.pattern) {
+                        state.unbind(&name, true);
+                    }
+                    if let Some(guard) = &case.guard {
+                        self.unread(state, guard);
+                    }
+                }
                 let bodies: Vec<&[Stmt]> =
                     matched.cases.iter().map(|case| &case.body[..]).collect();
                 self.one_of(state, &bodies, true);
@@ -735,17 +863,59 @@ impl<'db> Runner<'_, 'db> {
                 for decorator in &function.decorator_list {
                     self.expr(state, &decorator.expression, 0);
                 }
-                state.bind(function.name.id.clone(), Slot::Function(function.range()));
+                self.parameters(state, &function.parameters);
+                if let Some(returns) = &function.returns {
+                    self.unread(state, returns);
+                }
+                let code = Slot::Code(function.range());
+                state.bind(function.name.id.clone(), code.clone());
+                // a decorator is handed the function
+                if !function.decorator_list.is_empty() {
+                    state.escape(&code);
+                    self.code_runs(state);
+                }
             }
             Stmt::ClassDef(class) => {
-                state.bind(class.name.id.clone(), Slot::Other);
+                for decorator in &class.decorator_list {
+                    self.expr(state, &decorator.expression, 0);
+                }
+                let mut bases = Vec::new();
+                for argument in class.arguments.iter().flat_map(|arguments| {
+                    arguments
+                        .args
+                        .iter()
+                        .chain(arguments.keywords.iter().map(|keyword| &keyword.value))
+                }) {
+                    bases.push(self.expr(state, argument, 0));
+                }
+                // the class body runs now, as do a base's `__init_subclass__` and its metaclass
+                let names = Names::of_body(&class.body);
+                state.escape_globals(names.names);
+                for name in names.rebinds {
+                    state.unbind(&name, true);
+                }
+                for base in &bases {
+                    state.escape(base);
+                }
+                self.code_runs(state);
+                let code = Slot::Code(class.range());
+                state.bind(class.name.id.clone(), code.clone());
+                if !class.decorator_list.is_empty() {
+                    state.escape(&code);
+                    self.code_runs(state);
+                }
+            }
+            // python runs an `assert` unless it is run with `-O`
+            Stmt::Assert(assert) => {
+                self.unread(state, &assert.test);
+                if let Some(message) = &assert.msg {
+                    self.unread(state, message);
+                }
             }
             Stmt::Delete(delete) => {
                 for target in &delete.targets {
                     match target {
-                        Expr::Name(name) => {
-                            state.globals.remove(&name.id);
-                        }
+                        Expr::Name(name) => state.unbind(&name.id, false),
                         Expr::Subscript(subscript) => {
                             let container = self.expr(state, &subscript.value, 0);
                             let key = self.expr(state, &subscript.slice, 0);
@@ -774,32 +944,35 @@ impl<'db> Runner<'_, 'db> {
                 .iter()
                 .map(|clause| (clause.test.as_ref(), &clause.body[..])),
         );
-        let mut undecided: Vec<&[Stmt]> = Vec::new();
-        for (test, body) in clauses {
-            let truth = match test {
-                None => Some(true),
-                Some(test) => {
-                    // the test runs, and may change what it is given
-                    let value = self.expr(state, test, 0);
-                    state.escape(&value);
-                    runtime_truthiness(self.model, test)
-                }
-            };
-            match truth {
-                Some(true) if undecided.is_empty() => return self.body(state, body),
-                Some(true) => {
-                    undecided.push(body);
-                    self.one_of(state, &undecided, false);
-                    return Ended::Normally;
-                }
-                Some(false) => {}
-                None => undecided.push(body),
+        self.clauses(state, &clauses)
+    }
+
+    /// runs the first of `clauses` whose test is true, each test running only where python
+    /// reaches it
+    fn clauses(&mut self, state: &mut State, clauses: &[(Option<&Expr>, &[Stmt])]) -> Ended {
+        let Some(((test, body), rest)) = clauses.split_first() else {
+            return Ended::Normally;
+        };
+        let truth = match test {
+            None => Some(true),
+            Some(test) => {
+                // the test runs, and may change what it is given
+                let value = self.expr(state, test, 0);
+                state.escape(&value);
+                runtime_truthiness(self.model, test)
+            }
+        };
+        match truth {
+            Some(true) => self.body(state, body),
+            Some(false) => self.clauses(state, rest),
+            None => {
+                let mut otherwise = state.clone();
+                self.body(state, body);
+                self.clauses(&mut otherwise, rest);
+                *state = std::mem::take(state).merge(&otherwise);
+                Ended::Normally
             }
         }
-        if !undecided.is_empty() {
-            self.one_of(state, &undecided, true);
-        }
-        Ended::Normally
     }
 
     /// a `try` statement, as it runs where nothing but an import can raise: an import of a
@@ -809,6 +982,12 @@ impl<'db> Runner<'_, 'db> {
         let ended = match self.body(state, &attempt.body) {
             Ended::Normally => self.body(state, &attempt.orelse),
             Ended::ImportFailed => {
+                for handler in &attempt.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if let Some(caught) = &handler.type_ {
+                        self.unread(state, caught);
+                    }
+                }
                 match attempt
                     .handlers
                     .iter()
@@ -888,23 +1067,64 @@ impl<'db> Runner<'_, 'db> {
                     continue;
                 };
                 let imported = self.interpreter.run(file, false, self.depth + 1);
-                if imported.open {
-                    state.forget();
-                }
-                let names: Vec<Name> = imported
-                    .globals
-                    .keys()
-                    .filter(|name| !name.starts_with('_'))
-                    .cloned()
-                    .collect();
-                for name in names {
-                    let binding = match &imported.globals[&name] {
-                        Binding::Bound(slot) => {
-                            Binding::Bound(copy_slot(&imported, slot, state, 0))
+                // the names the module's `__all__` lists, or else each of its globals not
+                // starting with an underscore
+                let names: Vec<Name> = match imported.globals.get("__all__") {
+                    None => {
+                        if imported.open {
+                            state.forget();
                         }
-                        Binding::MaybeUnbound => Binding::MaybeUnbound,
-                    };
-                    state.globals.insert(name, binding);
+                        imported
+                            .globals
+                            .keys()
+                            .filter(|name| !name.starts_with('_'))
+                            .cloned()
+                            .collect()
+                    }
+                    Some(Binding::Bound(all)) => {
+                        let listed = imported.items(all).and_then(|items| {
+                            items
+                                .into_iter()
+                                .map(|item| match item {
+                                    Slot::Str(name) => Some(Name::new(name.as_str())),
+                                    _ => None,
+                                })
+                                .collect::<Option<Vec<Name>>>()
+                        });
+                        let Some(listed) = listed else {
+                            state.forget();
+                            continue;
+                        };
+                        listed
+                    }
+                    Some(Binding::MaybeUnbound) => {
+                        state.forget();
+                        continue;
+                    }
+                };
+                for name in names {
+                    match imported.globals.get(&name) {
+                        Some(Binding::Bound(slot)) => {
+                            let slot = copy_slot(&imported, slot, state, 0);
+                            match imported.assigned.get(&name) {
+                                Some(assignment) => state.assign(name, slot, *assignment),
+                                None => state.bind(name, slot),
+                            }
+                        }
+                        Some(Binding::MaybeUnbound) => state.unbind(&name, true),
+                        None if imported.open => state.unbind(&name, true),
+                        // a name `__all__` lists that the module doesn't bind is imported as a
+                        // submodule of the package, and raises `ImportError` where there is none
+                        None => match ModuleName::new(&format!("{}.{name}", module.name(db)))
+                            .filter(|submodule| self.importable(submodule))
+                        {
+                            Some(submodule) => {
+                                let slot = self.module_slot(&submodule);
+                                state.bind(name, slot);
+                            }
+                            None => return Ended::Otherwise,
+                        },
+                    }
                 }
                 continue;
             }
@@ -974,6 +1194,27 @@ impl<'db> Runner<'_, 'db> {
         }
     }
 
+    /// assigns `value`, what `expression` evaluates to, to `target` of an assignment statement
+    fn assign_statement(
+        &mut self,
+        state: &mut State,
+        target: &Expr,
+        expression: &Expr,
+        value: Slot,
+    ) {
+        match target {
+            Expr::Name(name) => state.assign(
+                name.id.clone(),
+                value,
+                Assignment {
+                    file: self.file,
+                    value: expression.range(),
+                },
+            ),
+            target => self.assign(state, target, value),
+        }
+    }
+
     fn assign(&mut self, state: &mut State, target: &Expr, value: Slot) {
         match target {
             Expr::Name(name) => state.bind(name.id.clone(), value),
@@ -1007,6 +1248,10 @@ impl<'db> Runner<'_, 'db> {
                     entry: target.range(),
                 };
                 state.set_item(&container, &key, value, Some(written));
+            }
+            Expr::Attribute(attribute) => {
+                self.expr(state, &attribute.value, 0);
+                state.escape(&value);
             }
             _ => state.escape(&value),
         }
@@ -1138,15 +1383,39 @@ impl<'db> Runner<'_, 'db> {
                     return result;
                 }
             }
+            Expr::Named(named) => {
+                let value = self.expr(state, &named.value, depth);
+                if let Expr::Name(target) = named.target.as_ref() {
+                    state.assign(
+                        target.id.clone(),
+                        value.clone(),
+                        Assignment {
+                            file: self.file,
+                            value: named.value.range(),
+                        },
+                    );
+                }
+                return value;
+            }
             Expr::If(choice) => {
-                let truth = runtime_truthiness(self.model, &choice.test);
-                return match truth {
+                self.expr(state, &choice.test, depth);
+                return match runtime_truthiness(self.model, &choice.test) {
                     Some(true) => self.expr(state, &choice.body, depth),
                     Some(false) => self.expr(state, &choice.orelse, depth),
                     None => {
+                        let mut otherwise = state.clone();
                         let body = self.expr(state, &choice.body, depth);
-                        let orelse = self.expr(state, &choice.orelse, depth);
-                        if body == orelse { body } else { Slot::Unknown }
+                        let orelse = self.expr(&mut otherwise, &choice.orelse, depth);
+                        if body == orelse {
+                            *state = std::mem::take(state).merge(&otherwise);
+                            return body;
+                        }
+                        // what the value can't be told of may be either, and be changed through
+                        // whatever is bound to it
+                        state.escape(&body);
+                        otherwise.escape(&orelse);
+                        *state = std::mem::take(state).merge(&otherwise);
+                        Slot::Unknown
                     }
                 };
             }
@@ -1154,14 +1423,25 @@ impl<'db> Runner<'_, 'db> {
                 // `a or b` is `a` where `a` is true, `a and b` is `a` where `a` is false
                 let stops = operation.op == ast::BoolOp::Or;
                 for (index, value) in operation.values.iter().enumerate() {
-                    let last = index + 1 == operation.values.len();
-                    if last {
-                        return self.expr(state, value, depth);
+                    let slot = self.expr(state, value, depth);
+                    if index + 1 == operation.values.len() {
+                        return slot;
                     }
                     match runtime_truthiness(self.model, value) {
-                        Some(truth) if truth == stops => return self.expr(state, value, depth),
+                        Some(truth) if truth == stops => return slot,
                         Some(_) => {}
-                        None => return Slot::Unknown,
+                        None => {
+                            // python stops at any of the values that follow, or runs them all,
+                            // and the value can't be told of may be any of them
+                            state.escape(&slot);
+                            let mut ran = state.clone();
+                            for value in &operation.values[index + 1..] {
+                                let slot = self.expr(&mut ran, value, depth);
+                                ran.escape(&slot);
+                                *state = std::mem::take(state).merge(&ran);
+                            }
+                            return Slot::Unknown;
+                        }
                     }
                 }
             }
@@ -1174,7 +1454,8 @@ impl<'db> Runner<'_, 'db> {
                 }
             }
             Expr::Attribute(attribute) => {
-                if let Slot::Module(file) = self.expr(state, &attribute.value, depth) {
+                let object = self.expr(state, &attribute.value, depth);
+                if let Slot::Module(file) = object {
                     return self.resolve_imported(state, file, &attribute.attr.id);
                 }
                 if attribute.attr.as_str() == "parent"
@@ -1183,7 +1464,7 @@ impl<'db> Runner<'_, 'db> {
                         &definitions_for_attribute(self.model, attribute),
                         PATH_PARENT,
                     )
-                    && let Slot::Path(path) = self.expr(state, &attribute.value, depth)
+                    && let Slot::Path(path) = object
                 {
                     return path
                         .parent()
@@ -1191,9 +1472,14 @@ impl<'db> Runner<'_, 'db> {
                 }
             }
             Expr::Call(call) => return self.call(state, call, depth),
-            Expr::Lambda(_) => return Slot::Other,
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    self.parameters(state, parameters);
+                }
+                return Slot::Code(lambda.range());
+            }
             Expr::Starred(starred) => return self.expr(state, &starred.value, depth),
-            _ => {}
+            expr => self.unread(state, expr),
         }
         // what the checker knows the expression to be, where it is a string
         match string_literal_value(self.model, expr) {
@@ -1228,13 +1514,16 @@ impl<'db> Runner<'_, 'db> {
     fn dict(&mut self, state: &mut State, dict: &ast::ExprDict, depth: usize) -> Slot {
         let id = state.alloc(Object::Dict(Vec::new()));
         for item in &dict.items {
-            let value = self.expr(state, &item.value, depth);
             let Some(key) = &item.key else {
                 // `**other`
+                let value = self.expr(state, &item.value, depth);
                 state.update(id, &value);
                 continue;
             };
-            match self.expr(state, key, depth) {
+            // python evaluates the key first
+            let key_slot = self.expr(state, key, depth);
+            let value = self.expr(state, &item.value, depth);
+            match key_slot {
                 // a key written twice keeps its first place, with its last value
                 Slot::Str(text) => state.set_item(
                     &Slot::Dict(id),
@@ -1257,7 +1546,13 @@ impl<'db> Runner<'_, 'db> {
         let callee = callee(db, self.model, call);
         let receiver = match call.func.as_ref() {
             Expr::Attribute(attribute) => Some(self.expr(state, &attribute.value, depth)),
-            _ => None,
+            Expr::Name(_) => None,
+            // what is called is code not read here
+            func => {
+                let called = self.expr(state, func, depth);
+                state.escape(&called);
+                None
+            }
         };
         let mut arguments = Vec::new();
         for argument in &call.arguments.args {
@@ -1430,18 +1725,12 @@ impl<'db> Runner<'_, 'db> {
             }
         }
 
-        // a function of the module's own may change any global its body names
-        if let Some(Slot::Function(range)) = match call.func.as_ref() {
-            Expr::Name(name) => state
-                .globals
-                .get(&name.id)
-                .and_then(|binding| match binding {
-                    Binding::Bound(slot) => Some(slot.clone()),
-                    Binding::MaybeUnbound => None,
-                }),
-            _ => None,
-        } {
-            self.escape_globals_named_in(state, range);
+        // a function or class of the module's own may change any global its code names
+        if let Expr::Name(name) = call.func.as_ref()
+            && let Some(Binding::Bound(code @ Slot::Code(_))) = state.globals.get(&name.id)
+        {
+            let code = code.clone();
+            state.escape(&code);
         }
         // code not read here may change what it is handed
         if let Some(receiver) = &receiver {
@@ -1453,36 +1742,209 @@ impl<'db> Runner<'_, 'db> {
         for (_, value) in keywords {
             state.escape(&value);
         }
+        self.code_runs(state);
         Slot::Unknown
     }
 
-    /// makes every global the body of the function statement at `range` names one that can't
-    /// be told, with what it holds
-    fn escape_globals_named_in(&mut self, state: &mut State, range: TextRange) {
-        struct Names(Vec<Name>);
-        impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Names {
+    /// evaluates the defaults of a function's parameters, which are handed to its body whenever
+    /// a call leaves the argument out, and the annotations python may evaluate
+    fn parameters(&mut self, state: &mut State, parameters: &ast::Parameters) {
+        for parameter in parameters {
+            if let Some(default) = parameter.default() {
+                let value = self.expr(state, default, 0);
+                state.escape(&value);
+            }
+            if let Some(annotation) = parameter.annotation() {
+                self.unread(state, annotation);
+            }
+        }
+    }
+
+    /// what python may do running `expr`, which is not read here: a global its `:=` binds can't
+    /// be told, and where it calls something or binds a name, any global it names may be changed
+    fn unread(&mut self, state: &mut State, expr: &Expr) {
+        let mut unread = Unread::default();
+        ruff_python_ast::visitor::Visitor::visit_expr(&mut unread, expr);
+        if unread.runs_code {
+            state.escape_globals(unread.names);
+            self.code_runs(state);
+        }
+        for name in unread.bound {
+            state.unbind(&name, true);
+        }
+    }
+
+    /// what code not read here may do as it runs: run any function or class of the module's it
+    /// was handed, which may change any global their code names, and bind any it declares
+    /// `global`
+    fn code_runs(&mut self, state: &mut State) {
+        loop {
+            let unread: Vec<TextRange> = state
+                .released
+                .code
+                .difference(&state.released.read)
+                .copied()
+                .collect();
+            for range in unread {
+                state.released.read.insert(range);
+                if let Some(code) = self.code(range) {
+                    let (names, rebinds) = (code.names.clone(), code.rebinds.clone());
+                    state.released.names.extend(names);
+                    state.released.rebinds.extend(rebinds);
+                }
+            }
+            let released = state.released.code.len();
+            let names: Vec<Name> = state.released.names.iter().cloned().collect();
+            state.escape_globals(names);
+            // escaping a global may hand code not read here more of the module's code
+            if state.released.code.len() == released {
+                break;
+            }
+        }
+        let rebinds: Vec<Name> = state.released.rebinds.iter().cloned().collect();
+        for name in rebinds {
+            state.unbind(&name, true);
+        }
+    }
+
+    /// what the code of the function, class or lambda at `range` names
+    fn code(&mut self, range: TextRange) -> Option<&Names> {
+        /// each function, class and lambda of a module, by where it is, with what its code names
+        #[derive(Default)]
+        struct Codes(FxHashMap<TextRange, Names>);
+        impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Codes {
+            fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+                if let Stmt::FunctionDef(ast::StmtFunctionDef { body, .. })
+                | Stmt::ClassDef(ast::StmtClassDef { body, .. }) = stmt
+                {
+                    self.0.insert(stmt.range(), Names::of_body(body));
+                }
+                ruff_python_ast::visitor::walk_stmt(self, stmt);
+            }
+
             fn visit_expr(&mut self, expr: &'ast Expr) {
-                if let Expr::Name(name) = expr {
-                    self.0.push(name.id.clone());
+                if let Expr::Lambda(lambda) = expr {
+                    self.0.insert(lambda.range(), Names::of_expr(&lambda.body));
                 }
                 ruff_python_ast::visitor::walk_expr(self, expr);
             }
         }
-        let db = self.db();
-        let parsed = parsed_module(db, self.program_file.python_file(db)).load(db);
-        let Some(function) = parsed.suite().iter().find_map(|statement| match statement {
-            Stmt::FunctionDef(function) if function.range() == range => Some(function),
-            _ => None,
-        }) else {
-            return;
-        };
-        let mut names = Names(Vec::new());
-        ruff_python_ast::visitor::Visitor::visit_body(&mut names, &function.body);
-        for name in names.0 {
-            if let Some(Binding::Bound(slot)) = state.globals.get(&name).cloned() {
-                state.escape(&slot);
-            }
+        if self.code.is_none() {
+            let db = self.db();
+            let parsed = parsed_module(db, self.program_file.python_file(db)).load(db);
+            let mut codes = Codes::default();
+            ruff_python_ast::visitor::Visitor::visit_body(&mut codes, parsed.suite());
+            self.code = Some(codes.0);
         }
+        self.code.as_ref()?.get(&range)
+    }
+}
+
+/// every name an expression or a body reads or writes, wherever in it, and those it declares
+/// `global`
+#[derive(Default)]
+struct Names {
+    names: Vec<Name>,
+    rebinds: Vec<Name>,
+}
+
+impl Names {
+    fn of_body(body: &[Stmt]) -> Self {
+        let mut names = Self::default();
+        ruff_python_ast::visitor::Visitor::visit_body(&mut names, body);
+        names
+    }
+
+    fn of_expr(expr: &Expr) -> Self {
+        let mut names = Self::default();
+        ruff_python_ast::visitor::Visitor::visit_expr(&mut names, expr);
+        names
+    }
+}
+
+impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Names {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if let Stmt::Global(global) = stmt {
+            self.rebinds
+                .extend(global.names.iter().map(|name| name.id.clone()));
+        }
+        ruff_python_ast::visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Name(name) = expr {
+            self.names.push(name.id.clone());
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+/// what running an expression that is not read here may do
+#[derive(Default)]
+struct Unread {
+    /// every name it reads or writes
+    names: Vec<Name>,
+    /// the names its `:=` bind in the scope it runs in, which a comprehension's do too
+    bound: Vec<Name>,
+    /// whether it calls something, binds a name, or makes a function, which are what the
+    /// interpreter takes for running code
+    runs_code: bool,
+}
+
+impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Unread {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        match expr {
+            Expr::Name(name) => self.names.push(name.id.clone()),
+            Expr::Named(named) => {
+                self.runs_code = true;
+                if let Expr::Name(target) = named.target.as_ref() {
+                    self.bound.push(target.id.clone());
+                }
+            }
+            Expr::Call(_) => self.runs_code = true,
+            // a lambda's body runs whenever it is called, and its `:=` bind names of its own,
+            // while its defaults run as it is made
+            Expr::Lambda(lambda) => {
+                self.runs_code = true;
+                self.names.extend(Names::of_expr(expr).names);
+                if let Some(parameters) = &lambda.parameters {
+                    ruff_python_ast::visitor::Visitor::visit_parameters(self, parameters);
+                }
+                return;
+            }
+            _ => {}
+        }
+        ruff_python_ast::visitor::walk_expr(self, expr);
+    }
+}
+
+/// the names a pattern binds where it matches
+#[derive(Default)]
+struct Captures(Vec<Name>);
+
+impl Captures {
+    fn of(pattern: &ast::Pattern) -> Vec<Name> {
+        let mut captures = Self::default();
+        ruff_python_ast::visitor::Visitor::visit_pattern(&mut captures, pattern);
+        captures.0
+    }
+}
+
+impl<'ast> ruff_python_ast::visitor::Visitor<'ast> for Captures {
+    fn visit_pattern(&mut self, pattern: &'ast ast::Pattern) {
+        match pattern {
+            ast::Pattern::MatchAs(ast::PatternMatchAs {
+                name: Some(name), ..
+            })
+            | ast::Pattern::MatchStar(ast::PatternMatchStar {
+                name: Some(name), ..
+            })
+            | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
+                rest: Some(name), ..
+            }) => self.0.push(name.id.clone()),
+            _ => {}
+        }
+        ruff_python_ast::visitor::walk_pattern(self, pattern);
     }
 }
 
@@ -1569,7 +2031,7 @@ fn copy_slot(from: &State, slot: &Slot, to: &mut State, depth: usize) -> Slot {
                 .collect(),
         ),
         // a function is called in its own module, which this one does not run
-        Slot::Function(_) => Slot::Other,
+        Slot::Code(_) => Slot::Other,
         other => other.clone(),
     }
 }

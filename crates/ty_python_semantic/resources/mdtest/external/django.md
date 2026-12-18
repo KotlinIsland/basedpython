@@ -10563,6 +10563,380 @@ reveal_type(settings.ROOT_URLCONF)  # revealed: str
 reveal_type(settings.SECRET_KEY)  # revealed: str
 ```
 
+## A setting django requires to be a list or a tuple
+
+django's `Settings` raises `ImproperlyConfigured` as it loads the settings module where a setting
+its `tuple_settings` names holds anything but a list or a tuple. The value is reported at the
+assignment that gives it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/settings.py`:
+
+```py
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+ALLOWED_HOSTS = "*"  # snapshot: invalid-setting-value
+# error: [invalid-setting-value] "Setting `LOCALE_PATHS` must be a list or a tuple"
+LOCALE_PATHS = BASE_DIR / "locale"
+INSTALLED_APPS = ["django.contrib.auth"]  # ok
+SECRET_KEY_FALLBACKS = ()  # ok
+# a name django doesn't require a list of is the project's own setting
+HOSTS = "*"  # ok
+
+# django never sees a value a later assignment replaces
+TEMPLATE_DIRS = "templates"  # ok
+TEMPLATE_DIRS = ["templates"]
+```
+
+```snapshot
+error[invalid-setting-value]: Setting `ALLOWED_HOSTS` must be a list or a tuple
+ --> src/conf/settings.py:5:17
+  |
+5 | ALLOWED_HOSTS = "*"  # snapshot: invalid-setting-value
+  |                 ^^^ this is a `str`
+info: django raises `ImproperlyConfigured` as it loads the settings
+```
+
+## A setting given a refused value by a split settings module
+
+A value the settings module takes by `from .base import *` is reported in the module whose
+assignment gives it, unless the settings module replaces it.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.local")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/base.py`:
+
+```py
+ALLOWED_HOSTS = "*"  # error: [invalid-setting-value] "Setting `ALLOWED_HOSTS` must be a list or a tuple"
+INSTALLED_APPS = "django.contrib.auth"  # ok
+```
+
+`conf/local.py`:
+
+```py
+from .base import *
+
+INSTALLED_APPS = ["django.contrib.auth"]
+```
+
+## A setting a star import leaves out
+
+`from .base import *` brings in only the names `base.__all__` lists, where it lists them, and what
+it brings in from a module whose `__all__` can't be told can't be told either.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.local")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/base.py`:
+
+```py
+ALLOWED_HOSTS = "*"  # ok
+INSTALLED_APPS = "django.contrib.auth"  # error: [invalid-setting-value] "Setting `INSTALLED_APPS` must be a list or a tuple"
+
+__all__ = ["INSTALLED_APPS"]
+```
+
+`conf/shared.py`:
+
+```py
+import os
+
+LOCALE_PATHS = "locale"  # ok
+
+__all__ = os.environ["SHARED_SETTINGS"].split(",")
+```
+
+`conf/local.py`:
+
+```py
+from .shared import *
+from .base import *
+```
+
+## A star import of a package whose `__all__` lists a submodule
+
+`from .parts import *` imports a submodule `parts.__all__` lists where the package binds no such
+name.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/parts/__init__.py`:
+
+```py
+__all__ = ["hosts", "ALLOWED_HOSTS"]
+
+ALLOWED_HOSTS = "*"  # error: [invalid-setting-value] "Setting `ALLOWED_HOSTS` must be a list or a tuple"
+```
+
+`conf/parts/hosts.py`:
+
+```py
+```
+
+`conf/settings.py`:
+
+```py
+from .parts import *
+```
+
+## A setting whose value can't be told
+
+Only a value the settings module certainly holds once it has run is checked. A value read from the
+environment, one python may or may not assign, one a function the module calls may replace, and one
+an augmented assignment makes are left alone.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+import os
+
+ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost").split(",")  # ok
+
+if "TRANSLATED" in os.environ:
+    LOCALE_PATHS = "locale"  # ok
+
+def configure():
+    global TEMPLATE_DIRS
+    TEMPLATE_DIRS = ["templates"]
+
+TEMPLATE_DIRS = "templates"  # ok
+configure()
+
+SECRET_KEY_FALLBACKS = "old"
+SECRET_KEY_FALLBACKS += "-key"  # ok
+```
+
+## A setting a named expression rebinds
+
+A named expression at the top of the settings module binds the module's global, as one in a
+comprehension there does. A comprehension may run it any number of times, so what that leaves can't
+be told.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+ALLOWED_HOSTS = "*"  # ok
+(ALLOWED_HOSTS := ["localhost"])
+
+LOCALE_PATHS = "locale"  # ok
+if LOCALE_PATHS := ["locale"]:
+    pass
+
+TEMPLATE_DIRS = "templates"  # ok
+[(TEMPLATE_DIRS := ["templates"]) for _ in range(1)]
+
+# error: [invalid-setting-value] "Setting `SECRET_KEY_FALLBACKS` must be a list or a tuple"
+(SECRET_KEY_FALLBACKS := "old")
+```
+
+An `elif` test runs only where the tests before it are false, so whether one whose earlier test
+can't be told binds its name can't be told either.
+
+```py
+import os
+
+INSTALLED_APPS = ["django.contrib.auth"]
+if "DEBUG" in os.environ:
+    pass
+elif INSTALLED_APPS := "django.contrib.auth":  # ok
+    pass
+```
+
+## A setting a `match` statement rebinds
+
+A pattern binds the names it captures, as a named expression in a guard does, and which case matches
+can't be told.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+ALLOWED_HOSTS = "*"  # ok
+match ["localhost"]:
+    case ALLOWED_HOSTS:
+        pass
+
+LOCALE_PATHS = "locale"  # ok
+match ["locale"]:
+    case [*LOCALE_PATHS]:
+        pass
+
+TEMPLATE_DIRS = "templates"  # ok
+match ["templates"]:
+    case [str()] as TEMPLATE_DIRS:
+        pass
+
+SECRET_KEY_FALLBACKS = "old"  # ok
+match 1:
+    case _ if SECRET_KEY_FALLBACKS := ["old"]:
+        pass
+```
+
+## A setting assigned under `TYPE_CHECKING`
+
+`TYPE_CHECKING` is false as python runs the settings module, so what a branch it guards assigns
+never reaches django.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+import typing
+from typing import TYPE_CHECKING
+
+ALLOWED_HOSTS = []
+if TYPE_CHECKING:
+    ALLOWED_HOSTS = "*"  # ok
+
+LOCALE_PATHS = []
+if typing.TYPE_CHECKING:
+    LOCALE_PATHS = "locale"  # ok
+
+if TYPE_CHECKING:
+    TEMPLATE_DIRS = "templates"  # ok
+else:
+    TEMPLATE_DIRS = ["templates"]
+
+SECRET_KEY_FALLBACKS = "old" if TYPE_CHECKING else []  # ok
+```
+
+## A setting assigned under a `TYPE_CHECKING` of the module's own
+
+A `TYPE_CHECKING` the module binds itself holds what the module gives it, which the checker doesn't
+read.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+TYPE_CHECKING = False
+
+ALLOWED_HOSTS = []
+if TYPE_CHECKING:
+    ALLOWED_HOSTS = "*"  # ok
+```
+
+## A module django doesn't load the settings from
+
+A module that star-imports the settings module is not the module django loads, and neither is a
+module the settings module never imports.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "conf.settings")
+```
+
+`conf/__init__.py`:
+
+```py
+```
+
+`conf/settings.py`:
+
+```py
+ALLOWED_HOSTS = ["localhost"]
+```
+
+`conf/test_settings.py`:
+
+```py
+from .settings import *
+
+ALLOWED_HOSTS = "*"  # ok
+```
+
+`conf/other.py`:
+
+```py
+INSTALLED_APPS = "django.contrib.auth"  # ok
+```
+
 ## The user model `AUTH_USER_MODEL` names
 
 django-stubs spell the user model as an alias of `AbstractBaseUser` that their mypy plugin refines

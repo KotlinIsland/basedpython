@@ -13,13 +13,14 @@ use ty_module_resolver::{ImportingFile, file_to_module, resolve_module_for_impor
 use ty_python_core::definition::{Definition, DefinitionKind, DefinitionState};
 use ty_python_core::{ProgramFile, Truthiness, global_scope, place_table, use_def_map};
 
+use crate::declaration::declaration;
 use crate::place::{Place, place_from_bindings};
 use crate::semantic_model::HasType;
 use crate::types::dedicated::django::{
     self, ModelStructure, StructureMetaString, StructureRelationKind, StructureRelationTarget,
 };
 use crate::types::ide_support::{
-    ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_name,
+    ImportAliasResolution, definitions_for_attribute, definitions_for_name,
 };
 use crate::types::infer::original_class_type;
 use crate::types::{ClassBase, ClassLiteral, ProgramEnvironment, StaticClassLiteral, Type};
@@ -269,8 +270,9 @@ pub(crate) fn instance_class_definition<'db>(
 /// what `bool(expr)` gives as python runs the code, where the checker knows: `None` where it
 /// may be either
 ///
-/// the checker reads `TYPE_CHECKING` as true, which python never does: a test of it is false
-/// at run time, and its negation true
+/// the checker reads `TYPE_CHECKING` as true, which python never does: a test of `typing`'s is
+/// false at run time, and its negation true. it reads any other constant of that name as true
+/// too, whatever the module binds it to, so a test of one is left undecided
 pub(crate) fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<bool> {
     let db = model.db();
     if let ast::Expr::UnaryOp(ast::ExprUnaryOp {
@@ -281,8 +283,10 @@ pub(crate) fn runtime_truthiness(model: &SemanticModel<'_>, expr: &ast::Expr) ->
     {
         return runtime_truthiness(model, operand).map(|truth| !truth);
     }
-    if names_type_checking(model, expr) {
-        return Some(false);
+    match names_type_checking(model, expr) {
+        Some(true) => return Some(false),
+        Some(false) => return None,
+        None => {}
     }
     let ty = expr.inferred_type(model)?;
     match ty.bool(db, &model.program_environment()) {
@@ -304,35 +308,43 @@ pub(crate) fn may_be_anything(model: &SemanticModel<'_>, expr: &ast::Expr) -> bo
     }
 }
 
-/// whether `expr` is the `TYPE_CHECKING` constant of `typing` or `typing_extensions`
-fn names_type_checking(model: &SemanticModel<'_>, expr: &ast::Expr) -> bool {
+/// whether `expr` is the `TYPE_CHECKING` constant of `typing` or `typing_extensions`: `Some(true)`
+/// where it is, `Some(false)` where it is another name spelled `TYPE_CHECKING`, and `None` where it
+/// is neither
+fn names_type_checking(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<bool> {
     let db = model.db();
-    let definitions = match expr {
-        ast::Expr::Name(name) => definitions_for_name(
-            model,
-            &name.id,
-            name.into(),
-            ImportAliasResolution::ResolveAliases,
+    let (definitions, spelled) = match expr {
+        ast::Expr::Name(name) => (
+            definitions_for_name(
+                model,
+                &name.id,
+                name.into(),
+                ImportAliasResolution::ResolveAliases,
+            ),
+            name.id.as_str(),
         ),
-        ast::Expr::Attribute(attribute) => definitions_for_attribute(model, attribute),
-        _ => return false,
+        ast::Expr::Attribute(attribute) => (
+            definitions_for_attribute(model, attribute),
+            attribute.attr.as_str(),
+        ),
+        _ => return None,
     };
-    !definitions.is_empty()
+    let typing = !definitions.is_empty()
         && definitions.iter().all(|definition| {
-            let ResolvedDefinition::Definition(definition) = definition else {
-                return false;
-            };
-            definition
-                .name(db)
-                .is_some_and(|name| name == TYPE_CHECKING)
-                && file_to_module(db, definition.program_file(db).resolver_file(db))
-                    .is_some_and(|module| TYPE_CHECKING_MODULES.contains(&module.name(db).as_str()))
-        })
+            declaration(db, definition)
+                .and_then(|declaration| declaration.qualified_name)
+                .is_some_and(|name| TYPE_CHECKING.contains(&name.as_str()))
+        });
+    if typing {
+        Some(true)
+    } else {
+        (spelled == TYPE_CHECKING_NAME).then_some(false)
+    }
 }
 
-/// the modules that bind `TYPE_CHECKING`, false at run time
-const TYPE_CHECKING_MODULES: [&str; 2] = ["typing", "typing_extensions"];
-const TYPE_CHECKING: &str = "TYPE_CHECKING";
+const TYPE_CHECKING_NAME: &str = "TYPE_CHECKING";
+/// the constants that are `True` to a type checker and `False` at run time
+const TYPE_CHECKING: [&str; 2] = ["typing.TYPE_CHECKING", "typing_extensions.TYPE_CHECKING"];
 
 /// the `class` statements of the classes the globals of `file` hold once the module has run,
 /// with the global's name: `inspect.getmembers(module, inspect.isclass)` as far as the checker

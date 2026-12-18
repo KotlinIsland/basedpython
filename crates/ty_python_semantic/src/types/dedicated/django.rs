@@ -81,11 +81,13 @@ use crate::types::{
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
 mod field_strings;
+mod setting_values;
 
 pub(in crate::types) use field_strings::{
     FieldString, admin_unhashable_field_lists, class_attribute_field_strings, field_candidates,
     field_declaration, field_is_null, queryset_call_field_keywords, queryset_call_field_strings,
 };
+pub(in crate::types) use setting_values::report_invalid_setting_values;
 
 pub(in crate::types) fn is_model(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
     has_base(db, class, KnownClass::DjangoModel)

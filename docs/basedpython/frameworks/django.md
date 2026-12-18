@@ -219,9 +219,17 @@ settings.MY_OWN         # whatever your settings module assigns it
 
 the module comes from the `DJANGO_SETTINGS_MODULE` your own scripts assign — `manage.py` first, then `wsgi.py` or `asgi.py`. nothing is guessed: a project that configures settings with `settings.configure()`, or names the module only in its environment, gets today's `Any` for every setting
 
-a split-settings layout is read through its star import, so `from .base import *` in the module `manage.py` names brings `base`'s settings along
+a split-settings layout is read through its star import, so `from .base import *` in the module `manage.py` names brings `base`'s settings along, those its `__all__` lists where it has one
 
 hovering a setting, a name the settings module binds or `settings.NAME`, shows django's default for it from `django.conf.global_settings`, and whether the settings module sets it
+
+a value the settings module gives a setting that django refuses is reported as `invalid-setting-value`, at the assignment that gives it, in the settings module or in the module it takes the setting from by a star import:
+
+```py
+ALLOWED_HOSTS = "*"  # error: django requires a list or a tuple
+```
+
+the settings django's `Settings` requires to be a list or a tuple are read off the installed django (`ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS` and the rest), and a string, a path, a number, `None` or a dict given to one is reported. only a value the module certainly holds once it has run is checked: one read from the environment, one python may or may not assign, and one an augmented assignment makes are left alone
 
 these stay `Any` on purpose:
 

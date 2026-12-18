@@ -2040,6 +2040,16 @@
             }
           ]
         },
+        "invalid-setting-value": {
+          "title": "detects a django setting given a value django refuses",
+          "description": "## What it does\nChecks the project's django settings module for a setting it gives a value django\nrefuses as it loads the settings: `ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS`,\n`SECRET_KEY_FALLBACKS` and the rest of the settings django's `Settings` requires to be\na list or a tuple.\n\n## Why is this bad?\ndjango raises `ImproperlyConfigured` as it loads the settings, so no command, request or\ntest runs.\n\nOnly a value the settings module certainly holds once it has run is checked, at the\nassignment that gives it: in the settings module, or in a module it takes the setting\nfrom by `from .base import *`. A value read from the environment, given by a call that\ncan't be followed, or changed by an augmented assignment, is left alone.\n\n## Example\n\n```py\n# settings.py\nALLOWED_HOSTS = \"*\"  # error: django requires a list or a tuple\n```\n\nUse a list:\n\n```py\nALLOWED_HOSTS = [\"*\"]\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-signal-receiver": {
           "title": "detects a django signal receiver that takes no `**kwargs`",
           "description": "## What it does\nChecks a receiver connected to a django signal, by the `receiver` decorator or the\nsignal's `connect`, for a `**kwargs` parameter.\n\n## Why is this bad?\ndjango's `Signal.connect` raises `ValueError` for a receiver that takes no `**kwargs`\nunder `DEBUG`, and `send()` passes every receiver `signal=`, `sender=` and the signal's\nown arguments by keyword, so one that can't take them raises `TypeError` as the signal\nis sent.\n\n## Example\n\n```py\nfrom django.db.models.signals import post_save\nfrom django.dispatch import receiver\n\n@receiver(post_save)\ndef on_save(sender, instance):  # error: takes no `**kwargs`\n    ...\n```\n\nTake the rest of the arguments as `**kwargs`:\n\n```py\n@receiver(post_save)\ndef on_save(sender, instance, **kwargs):\n    ...\n```",
