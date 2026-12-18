@@ -87,6 +87,7 @@ pub use django_fields::{
 };
 
 mod data_flow;
+mod django_setting_paths;
 mod django_structure;
 mod unreachable_code;
 #[path = "ide_support/unused_bindings.rs"]
@@ -104,6 +105,10 @@ use crate::types::definition_resolution::{
 pub use crate::types::definition_resolution::{ImportAliasResolution, ResolvedDefinition};
 pub use crate::types::overrides::is_constructor_like_method;
 pub use data_flow::{ConditionVerdict, DataFlow, ValueVerdict, data_flow};
+pub use django_setting_paths::{
+    DjangoSettingPathAt, DjangoSettingPathCompletions, django_setting_path_at,
+    django_setting_path_completions_at,
+};
 pub use django_structure::{
     ClassAttributeValue, DjangoAccessorName, DjangoMetaString, DjangoModelField,
     DjangoModelStructure, DjangoRelation, DjangoRelationKind, DjangoRelationTarget,

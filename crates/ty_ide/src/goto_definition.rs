@@ -9,7 +9,7 @@ use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_text_size::{Ranged, TextSize};
 use ty_python_core::ProgramFile;
-use ty_python_semantic::types::ide_support::django_field_string_at;
+use ty_python_semantic::types::ide_support::{django_field_string_at, django_setting_path_at};
 use ty_python_semantic::{ImportAliasResolution, SemanticModel};
 
 /// Navigate to the definition of a symbol.
@@ -54,6 +54,15 @@ pub fn goto_definition(
         return Some(RangedValue {
             range: FileRange::new(file.file(db), field.range),
             value: definitions.map_stubs(db).into_navigation_targets(db),
+        });
+    }
+    // a dotted path of the settings module goes to what django imports for it
+    if let Some(path) = django_setting_path_at(&model, offset) {
+        return Some(RangedValue {
+            range: FileRange::new(file.file(db), path.range),
+            value: Definitions::new(path.targets)
+                .map_stubs(db)
+                .into_navigation_targets(db),
         });
     }
     let goto_target = find_goto_target(&model, &module, offset)?;
@@ -5364,6 +5373,303 @@ def q():
         .build();
 
         assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
+    /// a middleware's path goes to the class django imports
+    #[test]
+    fn goto_definition_django_middleware_path() {
+        let test = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "MIDDLEWARE = ['django.middleware.security.SecurityMid<CURSOR>dleware']\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:43
+          |
+        1 | MIDDLEWARE = ['django.middleware.security.SecurityMiddleware']
+          |                                           ^^^^^^^^^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/django/middleware/security.py:1:7
+          |
+        1 | class SecurityMiddleware: ...
+          |       ------------------
+        ");
+    }
+
+    /// a segment of a path before its last goes to the module the path names up to it
+    #[test]
+    fn goto_definition_django_middleware_path_module_segment() {
+        let test = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "MIDDLEWARE = ['django.middleware.secu<CURSOR>rity.SecurityMiddleware']\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:34
+          |
+        1 | MIDDLEWARE = ['django.middleware.security.SecurityMiddleware']
+          |                                  ^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/django/middleware/security.py:1:1
+          |
+        1 | class SecurityMiddleware: ...
+          | -
+        ");
+    }
+
+    /// an installed app's entry goes to its package, or to the config class it names
+    #[test]
+    fn goto_definition_django_installed_app_path() {
+        let sources = |entry: &'static str| {
+            [
+                ("project/settings.py", entry),
+                ("shop/__init__.py", ""),
+                (
+                    "shop/apps.py",
+                    "from django.apps import AppConfig\n\nclass ShopConfig(AppConfig):\n    name = 'shop'\n",
+                ),
+            ]
+        };
+        let package =
+            crate::tests::django_paths_test(&sources("INSTALLED_APPS = ['sh<CURSOR>op']\n"))
+                .build();
+        assert_snapshot!(package.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:20
+          |
+        1 | INSTALLED_APPS = ['shop']
+          |                    ^^^^ Clicking here
+        info: Found 1 definition
+         --> src/shop/__init__.py:1:1
+          |
+        1 |
+          | -
+        ");
+
+        let config = crate::tests::django_paths_test(&sources(
+            "INSTALLED_APPS = ['shop.apps.Shop<CURSOR>Config']\n",
+        ))
+        .build();
+        assert_snapshot!(config.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:30
+          |
+        1 | INSTALLED_APPS = ['shop.apps.ShopConfig']
+          |                              ^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/shop/apps.py:3:7
+          |
+        3 | class ShopConfig(AppConfig):
+          |       ----------
+        ");
+    }
+
+    /// `WSGI_APPLICATION` goes to the application of the project's module it names
+    #[test]
+    fn goto_definition_django_wsgi_application_path() {
+        let test = crate::tests::django_paths_test(&[
+            (
+                "project/settings.py",
+                "WSGI_APPLICATION = 'project.wsgi.appli<CURSOR>cation'\n",
+            ),
+            (
+                "project/wsgi.py",
+                "def get_application(): ...\n\napplication = get_application()\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:34
+          |
+        1 | WSGI_APPLICATION = 'project.wsgi.application'
+          |                                  ^^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/wsgi.py:3:1
+          |
+        3 | application = get_application()
+          | -----------
+        ");
+    }
+
+    /// `ROOT_URLCONF` names a module, all of it
+    #[test]
+    fn goto_definition_django_root_urlconf_path() {
+        let test = crate::tests::django_paths_test(&[
+            (
+                "project/settings.py",
+                "ROOT_URLCONF = 'project.ur<CURSOR>ls'\n",
+            ),
+            ("project/urls.py", "urlpatterns = []\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:25
+          |
+        1 | ROOT_URLCONF = 'project.urls'
+          |                         ^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/urls.py:1:1
+          |
+        1 | urlpatterns = []
+          | -
+        ");
+    }
+
+    /// a context processor of django's own template backend goes to its function
+    #[test]
+    fn goto_definition_django_context_processor_path() {
+        let test = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "TEMPLATES = [{\n    'BACKEND': 'django.template.backends.django.DjangoTemplates',\n    'OPTIONS': {'context_processors': ['django.template.context_processors.<CURSOR>request']},\n}]\n",
+        )])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:3:76
+          |
+        3 |     'OPTIONS': {'context_processors': ['django.template.context_processors.request']},
+          |                                                                            ^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/django/template/context_processors.py:3:5
+          |
+        3 | def request(request): ...
+          |     -------
+        ");
+    }
+
+    /// a template backend of another's reads its options as it chooses, so nothing in them is
+    /// taken for a path
+    #[test]
+    fn goto_definition_django_context_processor_of_another_backend() {
+        let test = crate::tests::django_paths_test(&[
+            (
+                "project/settings.py",
+                "TEMPLATES = [{\n    'BACKEND': 'project.backends.Engine',\n    'OPTIONS': {'context_processors': ['django.template.context_processors.<CURSOR>request']},\n}]\n",
+            ),
+            ("project/backends.py", "class Engine: ...\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"No goto target found");
+    }
+
+    /// a password validator's `NAME` goes to the class
+    #[test]
+    fn goto_definition_django_password_validator_path() {
+        let test = crate::tests::django_paths_test(&[
+            (
+                "project/settings.py",
+                "AUTH_PASSWORD_VALIDATORS = [{'NAME': 'project.validators.Stro<CURSOR>ng'}]\n",
+            ),
+            ("project/validators.py", "class Strong: ...\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:58
+          |
+        1 | AUTH_PASSWORD_VALIDATORS = [{'NAME': 'project.validators.Strong'}]
+          |                                                          ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/validators.py:1:7
+          |
+        1 | class Strong: ...
+          |       ------
+        ");
+    }
+
+    /// a path a split settings module gives the setting is the setting's
+    #[test]
+    fn goto_definition_django_path_of_split_settings() {
+        let test = crate::tests::django_paths_test(&[
+            ("project/settings.py", "from .base import *\n"),
+            (
+                "project/base.py",
+                "MIDDLEWARE = ['django.middleware.common.CommonMid<CURSOR>dleware']\n",
+            ),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/base.py:1:41
+          |
+        1 | MIDDLEWARE = ['django.middleware.common.CommonMiddleware']
+          |                                         ^^^^^^^^^^^^^^^^ Clicking here
+        info: Found 1 definition
+         --> site-packages/django/middleware/common.py:1:7
+          |
+        1 | class CommonMiddleware: ...
+          |       ----------------
+        ");
+    }
+
+    /// a class a package takes from its submodule is the class
+    #[test]
+    fn goto_definition_django_path_through_a_reexport() {
+        let test = crate::tests::django_paths_test(&[
+            (
+                "project/settings.py",
+                "MIDDLEWARE = ['project.middleware.Tim<CURSOR>ing']\n",
+            ),
+            (
+                "project/middleware/__init__.py",
+                "from .timing import Timing\n",
+            ),
+            ("project/middleware/timing.py", "class Timing: ...\n"),
+        ])
+        .build();
+
+        assert_snapshot!(test.goto_definition(), @"
+        info[goto-definition]: Go to definition
+         --> src/project/settings.py:1:35
+          |
+        1 | MIDDLEWARE = ['project.middleware.Timing']
+          |                                   ^^^^^^ Clicking here
+        info: Found 1 definition
+         --> src/project/middleware/timing.py:1:7
+          |
+        1 | class Timing: ...
+          |       ------
+        ");
+    }
+
+    /// a string django doesn't import is no path: a setting of the project's own, a value a later
+    /// assignment replaces, a module the settings module doesn't take its settings from
+    #[test]
+    fn goto_definition_django_path_django_does_not_import() {
+        for sources in [
+            vec![(
+                "project/settings.py",
+                "MY_MIDDLEWARE = ['django.middleware.security.SecurityMid<CURSOR>dleware']\n",
+            )],
+            vec![(
+                "project/settings.py",
+                "MIDDLEWARE = ['django.middleware.security.SecurityMid<CURSOR>dleware']\nMIDDLEWARE = []\n",
+            )],
+            vec![
+                ("project/settings.py", "MIDDLEWARE = []\n"),
+                (
+                    "project/other.py",
+                    "MIDDLEWARE = ['django.middleware.security.SecurityMid<CURSOR>dleware']\n",
+                ),
+            ],
+        ] {
+            let test = crate::tests::django_paths_test(&sources).build();
+            insta::allow_duplicates! {
+                assert_snapshot!(test.goto_definition(), @"No goto target found");
+            }
+        }
     }
 
     /// basedpython: the name of a keyword field of a subscript is the type parameter it gives a

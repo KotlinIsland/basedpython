@@ -624,6 +624,51 @@ mod tests {
         builder
     }
 
+    /// a django project whose `manage.py` names `project.settings` as its settings module, with
+    /// `sources` written into it, over a django whose `global_settings` gives the settings that
+    /// name code by dotted path, and the modules some of django's own paths name
+    pub(super) fn django_paths_test(sources: &[(&str, &str)]) -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .with_django_settings()
+            .site_packages("django/__init__.py", "")
+            .site_packages(
+                "django/conf/global_settings.py",
+                "INSTALLED_APPS = []\n\
+                 TEMPLATES = []\n\
+                 MIDDLEWARE = []\n\
+                 WSGI_APPLICATION = None\n\
+                 AUTH_PASSWORD_VALIDATORS = []\n",
+            )
+            .site_packages("django/apps/__init__.py", "from .config import AppConfig\n")
+            .site_packages("django/apps/config.py", "class AppConfig: ...\n")
+            .site_packages("django/middleware/__init__.py", "")
+            .site_packages(
+                "django/middleware/security.py",
+                "class SecurityMiddleware: ...\n",
+            )
+            .site_packages("django/middleware/common.py", "class CommonMiddleware: ...\n")
+            .site_packages("django/template/__init__.py", "")
+            .site_packages("django/template/backends/__init__.py", "")
+            .site_packages(
+                "django/template/backends/django.py",
+                "class DjangoTemplates: ...\n",
+            )
+            .site_packages(
+                "django/template/context_processors.py",
+                "def debug(request): ...\n\ndef request(request): ...\n",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')\n",
+            )
+            .source("project/__init__.py", "");
+        for (path, source) in sources {
+            builder.source(*path, *source);
+        }
+        builder
+    }
+
     pub(super) struct CursorTest {
         pub(super) db: ty_project::TestDb,
         pub(super) cursor: Cursor,

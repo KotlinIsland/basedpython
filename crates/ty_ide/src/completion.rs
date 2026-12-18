@@ -32,9 +32,9 @@ use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, Member
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
     ValueUse, call_result_assignable_to, class_binds_member, context_sensitive_members,
-    declared_assignment_type, django_field_string_completions_at, expected_return_type,
-    extension_members, is_awaitable, is_known_assignable_to, overridable_members,
-    takes_no_arguments, value_supports,
+    declared_assignment_type, django_field_string_completions_at,
+    django_setting_path_completions_at, expected_return_type, extension_members, is_awaitable,
+    is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
 };
 use ty_python_semantic::types::type_arguments::parameters_given_by_name;
 use ty_python_semantic::types::{SpecialFormType, UnionType};
@@ -140,6 +140,20 @@ pub fn completion<'db>(
                 );
             }
             return replacing(completions.into_completions(), field.range);
+        }
+
+        // a dotted path of the settings module django imports offers the modules, and the
+        // members, that can follow the segments before the cursor
+        if let Some(path) = django_setting_path_completions_at(&model, offset) {
+            let typed = TextRange::new(path.range.start(), offset.max(path.range.start()));
+            let mut completions = Completions::new(
+                db,
+                program_file,
+                CollectionContext::none(),
+                UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
+            );
+            completions.extend(path.candidates);
+            return replacing(completions.into_completions(), path.range);
         }
 
         let mut completions = Completions::new(
@@ -13649,6 +13663,130 @@ template_name = "<CURSOR>"
                 .skip_auto_import();
             test.build().not_contains("USE_TZ");
         }
+    }
+
+    /// a middleware's path offers the submodules of the package before the cursor
+    #[test]
+    fn django_middleware_path_offers_submodules() {
+        let builder = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "MIDDLEWARE = ['django.middleware.<CURSOR>']\n",
+        )])
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"
+        common
+        security
+        __annotate__
+        __annotations__
+        __class__
+        __delattr__
+        __dict__
+        __dir__
+        __doc__
+        __eq__
+        __file__
+        __format__
+        __getattr__
+        __getattribute__
+        __getstate__
+        __hash__
+        __init__
+        __init_subclass__
+        __loader__
+        __module__
+        __name__
+        __ne__
+        __new__
+        __package__
+        __path__
+        __reduce__
+        __reduce_ex__
+        __repr__
+        __setattr__
+        __sizeof__
+        __spec__
+        __str__
+        __subclasshook__
+        ");
+    }
+
+    /// a middleware's path offers the members of the module before the cursor, which django
+    /// imports the middleware from
+    #[test]
+    fn django_middleware_path_offers_module_members() {
+        let builder = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "MIDDLEWARE = ['django.middleware.security.Sec<CURSOR>']\n",
+        )])
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"
+        SecurityMiddleware
+        __spec__
+        ");
+    }
+
+    /// the first segment of a path offers the modules python can import
+    #[test]
+    fn django_path_first_segment_offers_modules() {
+        let builder = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "WSGI_APPLICATION = 'proj<CURSOR>'\n",
+        )])
+        .completion_test_builder();
+        let test = builder.build();
+
+        test.contains("project");
+    }
+
+    /// `ROOT_URLCONF` names a module, so a module's members are not offered
+    #[test]
+    fn django_root_urlconf_path_offers_only_modules() {
+        let builder = crate::tests::django_paths_test(&[
+            ("project/settings.py", "ROOT_URLCONF = 'project.<CURSOR>'\n"),
+            ("project/__init__.py", "VERSION = 1\n"),
+            ("project/urls.py", "urlpatterns = []\n"),
+        ])
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"
+        settings
+        urls
+        ");
+    }
+
+    /// an installed app's entry offers, of a module's members, the config classes django takes
+    #[test]
+    fn django_installed_app_path_offers_app_configs() {
+        let builder = crate::tests::django_paths_test(&[
+            ("project/settings.py", "INSTALLED_APPS = ['shop.apps.<CURSOR>']\n"),
+            ("shop/__init__.py", ""),
+            (
+                "shop/apps.py",
+                "from django.apps import AppConfig\n\nclass ShopConfig(AppConfig):\n    name = 'shop'\n\ndef helper(): ...\n",
+            ),
+        ])
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"ShopConfig");
+    }
+
+    /// a string django doesn't import offers no paths
+    #[test]
+    fn django_path_of_a_setting_django_does_not_import() {
+        let builder = crate::tests::django_paths_test(&[(
+            "project/settings.py",
+            "MY_MIDDLEWARE = ['django.middleware.<CURSOR>']\n",
+        )])
+        .completion_test_builder();
+        let test = builder.build();
+
+        test.not_contains("security");
     }
 
     #[test]

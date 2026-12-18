@@ -19,6 +19,7 @@
 
 mod admin_uses;
 pub mod facts;
+pub mod setting_paths;
 pub mod settings;
 
 use compact_str::CompactString;
@@ -52,7 +53,7 @@ pub(crate) const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
 
 /// the classes django gives a role to, by their qualified names
 pub(crate) const MODEL: &str = "django.db.models.base.Model";
-const APP_CONFIG: &str = "django.apps.config.AppConfig";
+pub(crate) const APP_CONFIG: &str = "django.apps.config.AppConfig";
 const ADMIN_CONFIG: &str = "django.contrib.admin.apps.AdminConfig";
 /// the config of the admin app whose `ready` registers the admin's checks
 const SIMPLE_ADMIN_CONFIG: &str = "django.contrib.admin.apps.SimpleAdminConfig";

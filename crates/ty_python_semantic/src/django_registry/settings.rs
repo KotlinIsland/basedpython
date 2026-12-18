@@ -728,6 +728,13 @@ impl Interpreter<'_> {
     }
 }
 
+/// whether `file` reads `globals()`, `vars()` or `locals()`, or runs `exec` or `eval`, any of which
+/// may bind a global of any name
+pub(crate) fn binds_globals_by_any_name(db: &dyn Db, file: File) -> bool {
+    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    DynamicWrites::of(parsed.suite()).by_any_name
+}
+
 /// the globals a module's code may bind other than by the statements of its top level, which the
 /// interpreter runs
 #[derive(Default)]
