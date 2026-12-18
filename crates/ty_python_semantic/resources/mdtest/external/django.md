@@ -10611,6 +10611,76 @@ error[invalid-setting-value]: Setting `ALLOWED_HOSTS` must be a list or a tuple
 info: django raises `ImproperlyConfigured` as it loads the settings
 ```
 
+## A url setting that doesn't end with a slash
+
+django's system checks refuse a `STATIC_URL` or `MEDIA_URL` that is not empty and doesn't end with a
+slash as `urls.E006`, which stops `manage.py`'s commands.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+STATIC_URL = "static"  # snapshot: invalid-setting-value
+MEDIA_URL = "https://cdn.example.com/media/"  # ok
+```
+
+```snapshot
+error[invalid-setting-value]: Setting `STATIC_URL` must end with a slash
+ --> src/settings.py:1:14
+  |
+1 | STATIC_URL = "static"  # snapshot: invalid-setting-value
+  |              ^^^^^^^^
+info: django's system checks refuse it as `urls.E006`
+```
+
+## A url setting whose check is silenced
+
+django drops the messages of a check `SILENCED_SYSTEM_CHECKS` names, so a url without its slash is
+reported only where the setting certainly doesn't name `urls.E006`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+STATIC_URL = "static"  # ok
+SILENCED_SYSTEM_CHECKS = ["urls.E006"]
+```
+
+## A url setting whose check may be silenced
+
+A `SILENCED_SYSTEM_CHECKS` whose checks can't all be told may name `urls.E006`.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+import os
+
+STATIC_URL = "static"  # ok
+SILENCED_SYSTEM_CHECKS = os.environ.get("SILENCED_SYSTEM_CHECKS", "").split(",")
+```
+
 ## A setting given a refused value by a split settings module
 
 A value the settings module takes by `from .base import *` is reported in the module whose
@@ -10897,6 +10967,106 @@ TYPE_CHECKING = False
 ALLOWED_HOSTS = []
 if TYPE_CHECKING:
     ALLOWED_HOSTS = "*"  # ok
+```
+
+## A check silenced by code in a comprehension
+
+A comprehension's code runs as the settings module runs, and may change what it is given.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+STATIC_URL = "static"  # ok
+SILENCED_SYSTEM_CHECKS = []
+[SILENCED_SYSTEM_CHECKS.append(check) for check in ["urls.E006"]]
+```
+
+## A url setting rebound as the settings module runs
+
+A function the module calls binds a global it declares `global`, and a dict display evaluates each
+key before its value.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+URL = "static"
+
+def serve_from_root():
+    global URL
+    URL = "/static/"
+
+serve_from_root()
+STATIC_URL = URL  # ok
+
+ROUTES = {(MEDIA_URL := "media"): (MEDIA_URL := "/media/")}  # ok
+```
+
+## A check silenced through a name an `or` picks
+
+What `[] or SILENCED_SYSTEM_CHECKS` gives may be the list `SILENCED_SYSTEM_CHECKS` holds, which a
+change through the name it is bound to changes too.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+STATIC_URL = "static"  # ok
+SILENCED_SYSTEM_CHECKS = []
+CHECKS = [] or SILENCED_SYSTEM_CHECKS
+CHECKS.append("urls.E006")
+```
+
+## Settings a class body or a function's default may change
+
+A class body runs as its `class` statement does, and a function's default is the object every call
+that leaves the argument out is given.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.auth", "django.contrib.contenttypes"]
+SILENCED_SYSTEM_CHECKS = []
+MEDIA_URL = "media"  # ok
+AUTH_USER_MODEL = "User"  # ok
+
+class Checks:
+    SILENCED_SYSTEM_CHECKS.append("urls.E006")
+
+def uninstall(app, apps=INSTALLED_APPS):
+    apps.remove(app)
+
+uninstall("django.contrib.auth")
 ```
 
 ## A module django doesn't load the settings from

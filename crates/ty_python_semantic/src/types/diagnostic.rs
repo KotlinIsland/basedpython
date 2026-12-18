@@ -2107,13 +2107,17 @@ declare_lint! {
 declare_lint! {
     /// ## What it does
     /// Checks the project's django settings module for a setting it gives a value django
-    /// refuses as it loads the settings: `ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS`,
-    /// `SECRET_KEY_FALLBACKS` and the rest of the settings django's `Settings` requires to be
-    /// a list or a tuple.
+    /// refuses:
+    ///
+    /// - `ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS`, `SECRET_KEY_FALLBACKS` and the rest
+    ///   of the settings django's `Settings` requires to be a list or a tuple, given anything
+    ///   else
+    /// - `STATIC_URL` and `MEDIA_URL` given a url that doesn't end with a slash
     ///
     /// ## Why is this bad?
-    /// django raises `ImproperlyConfigured` as it loads the settings, so no command, request or
-    /// test runs.
+    /// django raises `ImproperlyConfigured` as it loads the settings for the first, so no
+    /// command, request or test runs. its system checks refuse the second as `urls.E006`,
+    /// which stops `manage.py`'s commands, unless `SILENCED_SYSTEM_CHECKS` names the check.
     ///
     /// Only a value the settings module certainly holds once it has run is checked, at the
     /// assignment that gives it: in the settings module, or in a module it takes the setting

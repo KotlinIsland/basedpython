@@ -229,7 +229,7 @@ a value the settings module gives a setting that django refuses is reported as `
 ALLOWED_HOSTS = "*"  # error: django requires a list or a tuple
 ```
 
-the settings django's `Settings` requires to be a list or a tuple are read off the installed django (`ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS` and the rest), and a string, a path, a number, `None` or a dict given to one is reported. only a value the module certainly holds once it has run is checked: one read from the environment, one python may or may not assign, and one an augmented assignment makes are left alone
+the settings django's `Settings` requires to be a list or a tuple are read off the installed django (`ALLOWED_HOSTS`, `INSTALLED_APPS`, `LOCALE_PATHS` and the rest), and a string, a path, a number, `None` or a dict given to one is reported. so is a `STATIC_URL` or `MEDIA_URL` that doesn't end with a slash, which django's system checks refuse as `urls.E006`, unless `SILENCED_SYSTEM_CHECKS` names the check. only a value the module certainly holds once it has run is checked: one read from the environment, one python may or may not assign, and one an augmented assignment makes are left alone
 
 these stay `Any` on purpose:
 
