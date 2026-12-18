@@ -39,16 +39,18 @@ use crate::types::function::{FunctionDecorators, FunctionType, KnownFunction};
 use crate::types::generics::GenericContext;
 use crate::types::member::class_member;
 use crate::types::signatures::{CallableSignature, Parameter, Signature};
-use crate::types::{ClassBase, ClassType, ProgramEnvironment, StaticClassLiteral, Type};
+use crate::types::subclass_of::SubclassOfInner;
+use crate::types::{
+    ClassBase, ClassType, ProgramEnvironment, StaticClassLiteral, SubclassOfType, Type,
+};
 
 /// whether `class` itself makes the promise: it is marked, and is a class a promise can be made
 /// for (see [`unbindable_kind`])
 ///
-/// only the class that makes the promise answers `true`; it binds the classes below it through
-/// [`check_class`], which asks this of each of their ancestors. a marker [`check_class`] rejects
-/// makes no promise, so the classes below it aren't held to one as well
+/// only the class that makes the promise answers `true`. whether the promise binds the classes
+/// below it is [`holds_promise`], which also rules out a promise no subclass could keep
 #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
-pub(crate) fn makes_required_init<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+fn makes_required_init<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
     is_marked(db, class) && unbindable_kind(db, class).is_none()
 }
 
@@ -78,7 +80,7 @@ fn unbindable_kind<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
     }
 }
 
-/// whether `class` is bound by a promise: it makes one, or an ancestor of it does
+/// whether `class` is bound by a promise: it holds one, or an ancestor of it does
 ///
 /// a class bound by one is built through `type[...]` of its own type, so its constructor's
 /// parameters are positions its type parameters are written into, and count in its variance
@@ -90,7 +92,7 @@ pub(crate) fn is_bound_by_required_init<'db>(
     class.iter_mro(db, None).any(|base| {
         base.into_class()
             .and_then(|base| base.class_literal(db).as_static())
-            .is_some_and(|base| makes_required_init(db, base))
+            .is_some_and(|base| holds_promise(db, base))
     })
 }
 
@@ -136,6 +138,11 @@ struct Constructor<'db> {
 
 impl<'db> Constructor<'db> {
     fn of(db: &'db dyn Db, class: ClassType<'db>) -> Self {
+        Self::with_receiver(db, class, Type::from(class))
+    }
+
+    /// the constructor of `class` with `Self` bound to the instance of `receiver`
+    fn with_receiver(db: &'db dyn Db, class: ClassType<'db>, receiver: Type<'db>) -> Self {
         let literal = class.class_literal(db).as_static();
         let fixed = |constructor: CallableTypes<'db>| match literal
             .and_then(|literal| literal.generic_context(db))
@@ -144,8 +151,8 @@ impl<'db> Constructor<'db> {
             None => constructor,
         };
         Self {
-            through_metaclass: fixed(class.into_callable(db)),
-            downstream: fixed(class.into_new_and_init_callable(db, Type::from(class))),
+            through_metaclass: fixed(class.into_callable_with_receiver(db, receiver)),
+            downstream: fixed(class.into_new_and_init_callable(db, receiver)),
         }
     }
 
@@ -215,6 +222,82 @@ fn with_type_parameters_fixed<'db>(
             callable.kind(db),
         )
     })
+}
+
+/// why a subclass that inherits a promise's constructor unchanged can't be built with its
+/// arguments: the view of the constructor that breaks, and the parameter it breaks at where one
+/// can be named
+struct Unkeepable {
+    view: View,
+    parameter: Option<Name>,
+}
+
+/// why a subclass that inherits `class`'s constructor unchanged can't be built with the
+/// arguments it promises, if it can't
+///
+/// the constructor is read twice, with `Self` bound to `class` itself and with `Self` bound to a
+/// stand-in for any subclass of it. a `Self` a parameter takes narrows with the subclass
+/// (`other: Self`, `children: list[Self]`), so no class below can take what the promise does,
+/// and the promise is broken by the class that makes it, not by them. a `Self` that only widens
+/// (`visit: Callable[[Self], None]`) or is only returned leaves every argument the promise takes
+/// still accepted, and the promise stands
+fn unkeepable_promise<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: StaticClassLiteral<'db>,
+) -> Option<Unkeepable> {
+    let own = class.identity_specialization(db);
+    let Type::TypeVar(stand_in) = class.variance_receiver(db, env) else {
+        return None;
+    };
+    let promised = Constructor::of(db, own);
+    let inherited = Constructor::with_receiver(
+        db,
+        own,
+        SubclassOfType::from(db, env, SubclassOfInner::TypeVar(stand_in)),
+    );
+    let forwards = promised.forwards_downstream(db, env, own);
+    let view = [View::ThroughMetaclass, View::Downstream]
+        .into_iter()
+        .filter(|view| matches!(view, View::ThroughMetaclass) || forwards)
+        .find(|&view| {
+            !inherited.view(view).to_type(db, env).is_assignable_to(
+                db,
+                env,
+                promised.view(view).to_type(db, env),
+            )
+        })?;
+    let parameter = single_signature(db, inherited.view(view))
+        .zip(single_signature(db, promised.view(view)))
+        .and_then(|(inherited, promised)| {
+            promised.parameters().iter().find_map(|promised| {
+                let name = promised.name()?;
+                let inherited = inherited
+                    .parameters()
+                    .iter()
+                    .find(|inherited| inherited.name() == Some(name))?;
+                (!promised
+                    .annotated_type()
+                    .is_assignable_to(db, env, inherited.annotated_type()))
+                .then(|| name.clone())
+            })
+        });
+    Some(Unkeepable { view, parameter })
+}
+
+/// whether the promise `class` makes binds the classes below it: it makes one, and the promise
+/// can be kept, so it isn't reported where it is made
+///
+/// only a class that makes the promise reads its constructor here, so the classes variance
+/// inference asks this of without a marker stay as cheap as [`makes_required_init`]
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| false, heap_size=ruff_memory_usage::heap_size)]
+fn holds_promise<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> bool {
+    if !makes_required_init(db, class) {
+        return false;
+    }
+    let env = &ProgramEnvironment::from_file(class.program_file(db));
+    !constructor_is_unknown(db, env, class.identity_specialization(db))
+        && unkeepable_promise(db, env, class).is_none()
 }
 
 /// whether what `class` is built with can't be known: a dynamic class stands in its MRO ahead
@@ -292,7 +375,9 @@ pub(super) fn check_class<'db>(
         let Some(base_literal) = base.class_literal(db).as_static() else {
             continue;
         };
-        if !makes_required_init(db, base_literal) || constructor_is_unknown(db, env, base) {
+        // a promise that can't be held is reported once, where it is made, by
+        // `check_marker_placement`
+        if !holds_promise(db, base_literal) {
             continue;
         }
         let base_constructor = Constructor::of(db, base);
@@ -371,21 +456,56 @@ fn check_marker_placement<'db>(
         return;
     }
     let Some(kind) = unbindable_kind(db, class) else {
-        if constructor_is_unknown(
-            db,
-            context.program_environment(),
-            class.identity_specialization(db),
-        ) && let Some(builder) =
-            context.report_lint(&INVALID_REQUIRED_INIT, class_node.name.range())
+        let env = context.program_environment();
+        let own = class.identity_specialization(db);
+        if constructor_is_unknown(db, env, own) {
+            if let Some(builder) =
+                context.report_lint(&INVALID_REQUIRED_INIT, class_node.name.range())
+            {
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "`{}` can't promise what its subclasses are built with, because what it \
+                     is built with isn't known",
+                    class.name(db),
+                ));
+                diagnostic.info(
+                    "a base or metaclass whose type is only known at runtime may supply its \
+                     constructor",
+                );
+            }
+            return;
+        }
+        if let Some(unkeepable) = unkeepable_promise(db, env, class)
+            && let Some(builder) =
+                context.report_lint(&INVALID_REQUIRED_INIT, class_node.name.range())
         {
             let mut diagnostic = builder.into_diagnostic(format_args!(
-                "`{}` can't promise what its subclasses are built with, because what it is \
-                 built with isn't known",
+                "`{}` can't promise what its subclasses are built with, because a subclass \
+                 that inherits its constructor can't take its arguments",
                 class.name(db),
             ));
-            diagnostic.info(
-                "a base or metaclass whose type is only known at runtime may supply its \
-                 constructor",
+            if let Some(parameter) = &unkeepable.parameter {
+                diagnostic.info(format_args!(
+                    "`{parameter}` takes `Self`, which is each subclass's own type, so a \
+                     subclass takes only its own instances where the promise takes any \
+                     instance of `{}`",
+                    class.name(db),
+                ));
+            }
+            let behind = match unkeepable.view {
+                View::ThroughMetaclass => "",
+                View::Downstream => " behind its metaclass `__call__`",
+            };
+            diagnostic.info(format_args!(
+                "`{}` is built{behind} as `{}`",
+                class.name(db),
+                Constructor::of(db, own)
+                    .view(unkeepable.view)
+                    .to_type(db, env)
+                    .display(db, env),
+            ));
+            diagnostic.help(
+                "a parameter whose type doesn't narrow with `Self` takes the same arguments in \
+                 every subclass",
             );
         }
         return;

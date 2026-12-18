@@ -3428,6 +3428,12 @@ impl<'db> FunctionType<'db> {
         )
     }
 
+    /// basedpython: whether this function is the `required_init` checker marker, which the
+    /// reverse transpiler writes back as the `required` keyword on a constructor
+    pub fn is_required_init_marker(self, db: &'db dyn Db) -> bool {
+        self.known(db) == Some(KnownFunction::RequiredInit)
+    }
+
     /// basedpython: whether this function has reified type parameters (a pep
     /// 695 type parameter referenced in a value position in the body). a
     /// reified generic is structurally a two-step callable — `f[…]` then

@@ -2,10 +2,13 @@
 //!   `@abstractmethod\ndef f(self):` → `abstract def f(self):`, in a stub
 //!   `@final\nclass A:` → `final class A:`
 //!   `@dataclass(slots=True)\nclass A:` → `data class A:`
+//!   `@required_init\ndef __init__(self):`, on a class's own constructor → `required def __init__(self):`
 //!   etc.
 //!
 //! conservative: only fires on exact unqualified decorator names matching the
-//! precise signatures produced by the forward transform. does not reverse
+//! precise signatures produced by the forward transform, but for `required_init`,
+//! which is matched by what it resolves to, so an alias of the marker is folded and
+//! a decorator of the project's that shares its name isn't. does not reverse
 //! `abstract class` or `open class` since those produce no output decorator.
 
 use ruff_diagnostics::{Edit, Fix};
@@ -13,17 +16,21 @@ use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Decorator, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use crate::type_info::TypeInfo;
+
 pub(crate) struct ModifiersReverse<'src> {
     source: &'src str,
     is_stub: bool,
+    types: &'src dyn TypeInfo,
     pub(crate) edits: Vec<Fix>,
 }
 
 impl<'src> ModifiersReverse<'src> {
-    pub(crate) fn new(source: &'src str, is_stub: bool) -> Self {
+    pub(crate) fn new(source: &'src str, is_stub: bool, types: &'src dyn TypeInfo) -> Self {
         Self {
             source,
             is_stub,
+            types,
             edits: Vec::new(),
         }
     }
@@ -39,19 +46,24 @@ impl<'src> ModifiersReverse<'src> {
     /// Find the source position of the def/class header keyword that follows
     /// the decorator at `decorators[idx]`. Either the next decorator's start,
     /// or — if this is the last decorator — the keyword (`def`/`async`/`class`).
+    ///
+    /// the keyword is found back from the header's `name`, which only whitespace
+    /// separates it from, so a comment after the decorator that mentions the
+    /// keyword (`@final  # the def below`) isn't taken for it
     fn next_header_start(
         &self,
         decorators: &[Decorator],
         idx: usize,
+        name_start: TextSize,
         header_keyword: &str,
     ) -> Option<TextSize> {
         if let Some(next) = decorators.get(idx + 1) {
             return Some(next.range().start());
         }
-        let after_dec = usize::from(decorators[idx].range().end());
-        let rest = &self.source[after_dec..];
-        let offset = rest.find(header_keyword)?;
-        Some(TextSize::from(u32::try_from(after_dec + offset).ok()?))
+        let before_name =
+            &self.source[usize::from(decorators[idx].range().end())..usize::from(name_start)];
+        let offset = before_name.rfind(header_keyword)?;
+        Some(decorators[idx].range().end() + TextSize::try_from(offset).ok()?)
     }
 
     /// Pick the decorator to fold into a modifier keyword. The modifier
@@ -85,7 +97,8 @@ impl<'src> ModifiersReverse<'src> {
             return;
         }
         let header_keyword = if func.is_async { "async " } else { "def " };
-        let Some(next_start) = self.next_header_start(&func.decorator_list, idx, header_keyword)
+        let Some(next_start) =
+            self.next_header_start(&func.decorator_list, idx, func.name.start(), header_keyword)
         else {
             return;
         };
@@ -96,13 +109,53 @@ impl<'src> ModifiersReverse<'src> {
         );
     }
 
+    /// `@required_init` on the class's own `__init__` or `__new__` is the `required` keyword. the
+    /// marker is matched by what it resolves to, not by its name, so a decorator of the
+    /// project's that happens to be called `required_init` is kept; on the class itself it
+    /// stays the decorator, which a basedpython file has in scope without an import
+    fn process_constructors(&mut self, class: &StmtClassDef) {
+        for stmt in &class.body {
+            let Stmt::FunctionDef(function) = stmt else {
+                continue;
+            };
+            if function.is_async || !matches!(function.name.as_str(), "__init__" | "__new__") {
+                continue;
+            }
+            let Some(idx) = function.decorator_list.len().checked_sub(1) else {
+                continue;
+            };
+            let Expr::Name(name) = &function.decorator_list[idx].expression else {
+                continue;
+            };
+            if !self.types.is_required_init_marker(name) {
+                continue;
+            }
+            let Some(next_start) = self.next_header_start(
+                &function.decorator_list,
+                idx,
+                function.name.start(),
+                "def ",
+            ) else {
+                continue;
+            };
+            self.apply(
+                function.decorator_list[idx].range().start(),
+                next_start,
+                "required",
+            );
+        }
+    }
+
     fn process_class(&mut self, class: &StmtClassDef) {
+        self.process_constructors(class);
         let Some((idx, modifier)) =
             Self::last_modifier_decorator(&class.decorator_list, class_modifier)
         else {
             return;
         };
-        let Some(next_start) = self.next_header_start(&class.decorator_list, idx, "class ") else {
+        let Some(next_start) =
+            self.next_header_start(&class.decorator_list, idx, class.name.start(), "class ")
+        else {
             return;
         };
         self.apply(
@@ -305,6 +358,77 @@ mod tests {
         check(
             "@final\n@type_check_only\nclass C: ...\n",
             "@final\n@type_check_only\nclass C\n",
+        );
+    }
+
+    /// the marker on a class's own constructor is the `required` keyword
+    #[test]
+    fn required_init_on_a_constructor() {
+        check(
+            "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from ty_extensions import required_init\nclass A:\n    required def __init__(self, a: int) -> None:\n        self.a = a\n",
+        );
+    }
+
+    #[test]
+    fn required_init_on_new() {
+        check(
+            "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
+            "from ty_extensions import required_init\nclass A:\n    required def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
+        );
+    }
+
+    /// with pruning on, the import of the marker goes with it
+    #[test]
+    fn required_init_import_is_pruned() {
+        let config = Config {
+            prune_unused_imports_after_reverse: true,
+            ..Config::test_default()
+        };
+        assert_eq!(
+            reverse_transpile(
+                "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+                &config,
+            )
+            .unwrap(),
+            "class A:\n    required def __init__(self, a: int) -> None:\n        self.a = a\n",
+        );
+    }
+
+    /// on the class itself the marker stays a decorator: a data class has no constructor to put
+    /// the keyword on
+    #[test]
+    fn required_init_on_a_class_is_kept() {
+        check(
+            "from ty_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from ty_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+        );
+    }
+
+    /// a decorator of the module's own that is called `required_init` is not the marker
+    #[test]
+    fn a_decorator_named_required_init_is_kept() {
+        check(
+            "def required_init(f):\n    return f\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "def required_init(f):\n    return f\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+        );
+    }
+
+    /// the marker under another decorator isn't next to the `def`, so the keyword has nowhere to go
+    #[test]
+    fn required_init_under_another_decorator_is_kept() {
+        check(
+            "from ty_extensions import required_init\nclass A:\n    @required_init\n    @final\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from ty_extensions import required_init\nclass A:\n    @required_init\n    final def __init__(self, a: int) -> None:\n        self.a = a\n",
+        );
+    }
+
+    /// the keyword is found from the name back, so a comment naming it isn't taken for it
+    #[test]
+    fn a_comment_naming_the_keyword() {
+        check(
+            "class A:\n    @final  # the def below\n    def f(self) -> int: ...\n",
+            "class A:\n    final def f(self) -> int: ...\n",
         );
     }
 

@@ -459,6 +459,116 @@ class E(Enum):  # error: [invalid-required-init]
     def __init__(self, a: int) -> None: ...
 ```
 
+## a constructor that takes `Self`
+
+`Self` is each subclass's own type, so a subclass of `Node` that inherits its constructor takes only
+its own instances where the promise takes any `Node`. no class below it could keep the promise, so
+the promise is reported, and holds none of them to it
+
+```py
+from typing import Self
+from ty_extensions import required_init
+
+@required_init
+class Node:  # snapshot: invalid-required-init
+    def __init__(self, parent: Self | None = None) -> None: ...
+
+class Leaf(Node): ...  # ok
+```
+
+```snapshot
+error[invalid-required-init]: `Node` can't promise what its subclasses are built with, because a subclass that inherits its constructor can't take its arguments
+ --> src/mdtest_snippet.py:5:7
+  |
+5 | class Node:  # snapshot: invalid-required-init
+  |       ^^^^
+info: `parent` takes `Self`, which is each subclass's own type, so a subclass takes only its own instances where the promise takes any instance of `Node`
+info: `Node` is built as `(parent: Node | None = None) -> Node`
+help: a parameter whose type doesn't narrow with `Self` takes the same arguments in every subclass
+```
+
+a `Self` inside a container narrows too, and so does one in a constructor the class inherits
+
+```py
+class Base:
+    def __init__(self, children: list[Self]) -> None: ...
+
+@required_init
+class Tree(Base): ...  # error: [invalid-required-init]
+```
+
+## a dataclass field typed `Self`
+
+```py
+from dataclasses import dataclass
+from typing import Self
+from ty_extensions import required_init
+
+@required_init
+@dataclass(frozen=True)
+class Node:  # error: [invalid-required-init]
+    parent: Self | None = None
+
+@dataclass(frozen=True)
+class Leaf(Node): ...  # ok
+```
+
+## a `Self` that only widens keeps the promise
+
+a parameter that takes a callable of `Self` accepts more as `Self` narrows: a callback that takes
+any `Node` also takes a `Leaf`. so a subclass that inherits the constructor keeps the promise, and
+one that narrows the parameter breaks it
+
+```py
+from typing import Callable, Self
+from ty_extensions import required_init
+
+@required_init
+class Node:
+    def __init__(self, visit: Callable[[Self], None]) -> None: ...
+
+class Leaf(Node): ...  # ok
+
+class Narrow(Node):  # error: [incompatible-constructor-override]
+    def __init__(self, visit: int) -> None: ...
+```
+
+a `__new__` that returns `Self`, or takes `cls: type[Self]`, takes nothing that narrows
+
+```py
+@required_init
+class Built:
+    def __new__(cls: type[Self], a: int) -> Self:
+        return super().__new__(cls)
+
+class Narrower(Built):  # error: [incompatible-constructor-override]
+    def __new__(cls, a: bool) -> Self:
+        return super().__new__(cls, 0)
+```
+
+## a synthesized constructor shadows a base's `Self`
+
+what a dataclass is built with is the constructor its fields synthesize, whatever `__init__` a base
+defines, so its promise is read off that constructor
+
+```py
+from dataclasses import dataclass
+from typing import Self
+from ty_extensions import required_init
+
+class Base:
+    def __init__(self, other: Self | None = None) -> None: ...
+
+@required_init
+@dataclass(frozen=True)
+class D(Base):  # ok
+    a: int | str
+
+@dataclass(frozen=True)
+class E(D):  # error: [incompatible-constructor-override]
+    a: int
+```
+
 ## `required init` in a basedpython file
 
 the `required` keyword on an `init(...)` makes the promise, as the marker on the class does

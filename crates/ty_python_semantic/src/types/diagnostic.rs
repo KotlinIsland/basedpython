@@ -5276,8 +5276,9 @@ declare_lint! {
     /// ## What it does
     /// Checks for `@required_init` where it makes no promise: on a function that isn't a
     /// class's own `__init__` or `__new__`, on a constructor another decorator turns into
-    /// something other than a function, on a protocol, a `TypedDict` or an enum, and on a class
-    /// whose constructor a dynamic base may supply.
+    /// something other than a function, on a protocol, a `TypedDict` or an enum, on a class
+    /// whose constructor a dynamic base may supply, and on a class whose constructor takes a
+    /// parameter that narrows with `Self`, which no subclass can take as the promise does.
     ///
     /// ## Why is this bad?
     /// The marker promises that every subclass of a class can be built with its constructor's

@@ -457,6 +457,10 @@ pub(crate) trait TypeInfo {
     /// erased
     fn is_checker_marker(&self, name: &ExprName) -> bool;
 
+    /// whether `name` resolves to the `required_init` checker marker, from
+    /// `basedpython.markers` or `ty_extensions`, whatever it is bound as
+    fn is_required_init_marker(&self, name: &ExprName) -> bool;
+
     /// whether a subscript of `value` specializes a basedpython *reified* generic function (a
     /// pep 695 type parameter referenced in a value position), or a method bound to one. these
     /// are wrapped in the `generic` polyfill, so their specialized call sites (`f[int](…)`) must
@@ -1322,6 +1326,12 @@ impl TypeInfo for LoweringModel<'_> {
         name.inferred_type(self)
             .and_then(Type::as_function_literal)
             .is_some_and(|function| function.is_checker_marker(self.db()))
+    }
+
+    fn is_required_init_marker(&self, name: &ExprName) -> bool {
+        name.inferred_type(self)
+            .and_then(Type::as_function_literal)
+            .is_some_and(|function| function.is_required_init_marker(self.db()))
     }
 
     fn subscript_takes_type_arguments(

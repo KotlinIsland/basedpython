@@ -141,3 +141,17 @@ constructor is a syntax error. the same holds for each of these, which are
     marked function. mark the class instead
 - the marker on a class whose constructor a base only known at runtime (an
     `Any`) may supply, which can't say what its subclasses are built with
+- the marker on a class whose constructor takes a parameter that narrows with
+    `Self` (`parent: Self`, `children: list[Self]`). `Self` is each subclass's
+    own type, so no subclass takes what the promise does. a `Self` that only
+    widens, such as `visit: Callable[[Self], None]`, keeps the promise
+
+```by
+@required_init
+class Node:  # error: [invalid-required-init]
+    init(parent: Self? = None)
+```
+
+reverse transpiling a python module turns the marker on a class's own `__init__`
+or `__new__` into the `required` keyword, and leaves it a decorator on a class.
+a decorator that only shares the marker's name is left alone
