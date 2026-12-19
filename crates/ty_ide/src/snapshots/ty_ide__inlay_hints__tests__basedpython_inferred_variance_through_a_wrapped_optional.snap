@@ -1,0 +1,30 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: "test.inlay_hints_with_settings(&InlayHintSettings\n{ inferred_variance: true, ..InlayHintSettings::none() })"
+---
+
+class Box[[in out ]Element]:
+    def set(self, element: Element):
+        pass
+
+    def get(self) -> Element?:
+        pass
+
+class Source[[out ]Element]:
+    def get(self) -> Element?:
+        pass
+
+---------------------------------------------
+info[inlay-hint-edit]: Inlay hint edits
+--> main.by:1:1
+   |
+1  |
+   - class Box[Element]:
+2  + class Box[in out Element]:
+3  |     def set(self, element: Element):
+--------------------------------------------------------------------------------
+8  |
+   - class Source[Element]:
+9  + class Source[out Element]:
+10 |     def get(self) -> Element?:
+   |

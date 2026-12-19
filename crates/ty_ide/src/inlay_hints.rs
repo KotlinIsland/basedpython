@@ -13943,6 +13943,31 @@ Source with applied edits:
         }));
     }
 
+    /// a wrapped optional is read where it is returned, so a parameter it is optional over is
+    /// read too, and one also taken by a method varies both ways
+    #[test]
+    fn basedpython_inferred_variance_through_a_wrapped_optional() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            class Box[Element]:
+                def set(self, element: Element):
+                    pass
+
+                def get(self) -> Element?:
+                    pass
+
+            class Source[Element]:
+                def get(self) -> Element?:
+                    pass
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            inferred_variance: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
     /// ty infers the variance of a python type parameter as it does a basedpython one, but
     /// python has no keyword to write it with, so the hint only shows it
     #[test]
