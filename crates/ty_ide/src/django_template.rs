@@ -20,6 +20,7 @@ mod compile;
 mod completion;
 mod definitions;
 mod diagnostics;
+mod engines;
 mod folding;
 mod goto;
 mod hover;
@@ -227,7 +228,11 @@ fn ancestors<'db>(
 /// the type checker never sees a template — it is not python — so this is the
 /// whole of what a template document can report.
 pub fn django_template_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
-    if !project::has_django(db, db.project()) {
+    // a template is checked only where django's own engine renders it: a jinja one's correct
+    // `{% set %}` is no error to the engine that renders it
+    if !project::has_django(db, db.project())
+        || engines::rendering(db, file) != engines::Rendering::Django
+    {
         return Vec::new();
     }
 
@@ -560,6 +565,46 @@ pub(crate) mod tests {
         ),
     ];
 
+    /// what every mock django a test installs has beside what the test writes: django's default
+    /// `TEMPLATES`, which is no engine at all, and the backends an engine's language is told by,
+    /// `DjangoTemplates` and `Jinja2`
+    const DJANGO_TEMPLATE_BACKENDS: &[(&str, &str)] = &[
+        ("django/conf/__init__.py", ""),
+        ("django/conf/global_settings.py", "TEMPLATES = []"),
+        ("django/template/backends/__init__.py", ""),
+        (
+            "django/template/backends/base.py",
+            "
+            class BaseEngine:
+                def __init__(self, params): ...
+
+                def get_template(self, template_name): ...
+            ",
+        ),
+        (
+            "django/template/backends/django.py",
+            "
+            from django.template.backends.base import BaseEngine
+
+            class DjangoTemplates(BaseEngine):
+                app_dirname = 'templates'
+
+                def get_template(self, template_name): ...
+            ",
+        ),
+        (
+            "django/template/backends/jinja2.py",
+            "
+            from django.template.backends.base import BaseEngine
+
+            class Jinja2(BaseEngine):
+                app_dirname = 'jinja2'
+
+                def get_template(self, template_name): ...
+            ",
+        ),
+    ];
+
     /// a mock django whose model base and admin machinery are there to be
     /// resolved
     ///
@@ -619,6 +664,18 @@ pub(crate) mod tests {
         ),
     ];
 
+    /// write [`DJANGO_TEMPLATE_BACKENDS`] under `root` where `sources` write a django there, ahead
+    /// of them so that a test's own module of the same path stands
+    fn write_django_backends(db: &mut TestDb, root: &SystemPath, sources: &[(&str, &str)]) {
+        if !sources.iter().any(|(path, _)| path.starts_with("django/")) {
+            return;
+        }
+        for (path, contents) in DJANGO_TEMPLATE_BACKENDS {
+            db.write_file(root.join(path), dedent(contents).as_ref())
+                .unwrap();
+        }
+    }
+
     /// a project whose files are written out, with the cursor marked by
     /// `<CURSOR>` in at most one of them
     ///
@@ -646,6 +703,7 @@ pub(crate) mod tests {
             db.init_program_with_python_version(PythonVersion::latest_ty())
                 .unwrap();
 
+            write_django_backends(&mut db, SystemPath::new("/"), sources);
             Self::write(db, SystemPath::new("/"), sources)
         }
 
@@ -715,6 +773,7 @@ pub(crate) mod tests {
                 TestDb::new(metadata)
             };
 
+            write_django_backends(&mut db, &site_packages, installed);
             for (path, contents) in installed {
                 db.write_file(site_packages.join(path), dedent(contents).as_ref())
                     .unwrap();
@@ -747,6 +806,8 @@ pub(crate) mod tests {
             db.files()
                 .try_add_root(&db, &site_packages, FileRootKind::SearchPath);
 
+            // a django the project holds itself shadows the installed one
+            write_django_backends(&mut db, &root, sources);
             Self::write(db, &root, sources)
         }
 

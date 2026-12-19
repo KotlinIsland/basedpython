@@ -309,7 +309,7 @@ mod tests {
             "
             INSTALLED_APPS = ['blog']
 
-            TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+            TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
             ",
         ),
         ("blog/__init__.py", ""),

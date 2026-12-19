@@ -424,11 +424,12 @@ mod tests {
                 (
                     "project/settings.py",
                     "
-                    INSTALLED_APPS = []
+                    INSTALLED_APPS = ['app']
 
-                    TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
                     ",
                 ),
+                ("app/__init__.py", ""),
                 (
                     "app/templates/app/page.html",
                     r#"{{ value|shorten:"<CURSOR>" }}"#,

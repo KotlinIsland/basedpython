@@ -453,8 +453,13 @@ mod tests {
                 ("project/__init__.py", ""),
                 (
                     "project/settings.py",
-                    "INSTALLED_APPS = ['django.contrib.humanize']\n",
+                    "
+                    INSTALLED_APPS = ['django.contrib.humanize', 'blog']
+
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True}]
+                    ",
                 ),
+                ("blog/__init__.py", ""),
                 ("blog/templates/blog/post.html", template),
             ],
             &[

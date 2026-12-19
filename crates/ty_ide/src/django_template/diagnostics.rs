@@ -1723,7 +1723,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['django.contrib.humanize', 'blog']
 
-                    TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
 
                     ROOT_URLCONF = 'project.urls'
                     ",
@@ -2119,6 +2119,7 @@ mod tests {
 
                     TEMPLATES = [
                         {
+                            'BACKEND': 'django.template.backends.django.DjangoTemplates',
                             'APP_DIRS': True,
                             'OPTIONS': {'builtins': ['django.templatetags.static']},
                         }
@@ -2760,7 +2761,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['blog']
 
-                    TEMPLATES = [{'OPTIONS': {'loaders': ['project.loaders.Loader']}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'OPTIONS': {'loaders': ['project.loaders.Loader']}}]
                     ",
                 ),
                 ("blog/__init__.py", ""),
@@ -2808,7 +2809,7 @@ mod tests {
                 "
                 INSTALLED_APPS = ['blog']
 
-                TEMPLATES = [{'APP_DIRS': True}]
+                TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True}]
 
                 ROOT_URLCONF = 'project.urls'
                 ",
@@ -2849,11 +2850,12 @@ mod tests {
                 (
                     "project/settings.py",
                     "
-                    INSTALLED_APPS = []
+                    INSTALLED_APPS = ['app']
 
-                    TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
                     ",
                 ),
+                ("app/__init__.py", ""),
                 ("app/templates/app/page.html", template),
             ],
             DJANGO_BUILTINS,
@@ -2873,7 +2875,7 @@ mod tests {
     fn a_name_the_table_has_that_this_django_does_not_register_is_reported() {
         assert_eq!(
             with_djangos_own_builtins("{% lorem %}").diagnostics(),
-            ["unknown-template-tag Error: no template tag named `lorem` [lorem]"]
+            ["unknown-template-tag Error: no template tag named `lorem` [{% lorem %}]"]
         );
         assert_eq!(
             with_djangos_own_builtins("{{ x|slugify }}").diagnostics(),
@@ -3516,6 +3518,201 @@ mod tests {
                 "{% block a %}x{% endblock b %}"
             )
             .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// a jinja template: correct code to django's `Jinja2`, and two errors to `DjangoTemplates`
+    const JINJA_TEMPLATE: &str = "{% set total = 3 %}{{ total }}";
+
+    #[test]
+    fn a_template_a_jinja2_engine_loads_is_not_checked() {
+        let settings = "
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'APP_DIRS': True,
+                },
+                {
+                    'BACKEND': 'django.template.backends.jinja2.Jinja2',
+                    'DIRS': ['/src/jinja'],
+                },
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "jinja/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+        // the app's `templates` directory is the django engine's alone
+        assert_eq!(
+            compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            ["unknown-template-tag Error: no template tag named `set` [set]"]
+        );
+    }
+
+    #[test]
+    fn a_template_in_a_directory_both_engines_load_from_is_not_checked() {
+        let settings = "
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'DIRS': ['/src/shared'],
+                    'APP_DIRS': True,
+                },
+                {
+                    'BACKEND': 'django.template.backends.jinja2.Jinja2',
+                    'DIRS': ['/src/shared'],
+                },
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "shared/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_backend_of_the_projects_renders_as_the_django_class_it_changes_nothing_of() {
+        let settings = |backend: &str| {
+            format!(
+                "
+                INSTALLED_APPS = ['shop']
+
+                TEMPLATES = [
+                    {{'BACKEND': 'project.backends.{backend}', 'APP_DIRS': True}},
+                    {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['/src/jinja']}},
+                ]
+                "
+            )
+        };
+        let backends = "
+            from django.template.backends.django import DjangoTemplates
+
+            class ProjectTemplates(DjangoTemplates):
+                label = 'project'
+
+            class WrappedTemplates(DjangoTemplates):
+                def get_template(self, template_name):
+                    return super().get_template(template_name)
+            ";
+        let checked = |backend: &str| {
+            let mut test = compiled_at(
+                &settings(backend),
+                "shop/templates/shop/page.html",
+                JINJA_TEMPLATE,
+            );
+            test.rewrite("project/backends.py", backends);
+            test.diagnostics()
+        };
+
+        assert_eq!(
+            checked("ProjectTemplates"),
+            ["unknown-template-tag Error: no template tag named `set` [set]"]
+        );
+        // a backend that loads a template its own way may load any of them, jinja's among them
+        assert_eq!(checked("WrappedTemplates"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_template_is_not_checked_where_the_engines_cannot_be_read() {
+        // the `deepcopy` of an engine is not read, and the copy may load any template
+        let settings = "
+            from copy import deepcopy
+
+            INSTALLED_APPS = ['shop']
+
+            base = {'BACKEND': 'django.template.backends.jinja2.Jinja2'}
+            jinja = deepcopy(base)
+            jinja.update(DIRS=['/src/jinja'])
+
+            TEMPLATES = [
+                jinja,
+                {'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True},
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_template_is_checked_where_every_engine_is_djangos_whatever_their_directories() {
+        // `os.path.join` is not read, so where the engine loads from is not known, but no
+        // engine of another language is there to load the file instead
+        let settings = "
+            import os
+
+            BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'DIRS': [os.path.join(BASE_DIR, 'templates')],
+                    'APP_DIRS': True,
+                },
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+            ["unknown-template-tag Error: no template tag named `set` [{% set total = 3 %}]"]
+        );
+    }
+
+    #[test]
+    fn a_template_no_engine_is_seen_to_load_beside_a_jinja2_engine_is_not_checked() {
+        // the django engine's directory is not read, and the jinja one's doesn't hold the file:
+        // nothing says django loads it rather than nothing does
+        let settings = "
+            import os
+
+            BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'DIRS': [os.path.join(BASE_DIR, 'templates', 'django')],
+                },
+                {'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['/src/jinja']},
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_template_is_not_checked_where_a_jinja2_engine_loads_from_a_directory_nothing_reads() {
+        let settings = "
+            import os
+
+            BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.jinja2.Jinja2',
+                    'DIRS': [os.path.join(BASE_DIR, 'templates')],
+                },
+                {'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True},
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
             Vec::<String>::new()
         );
     }

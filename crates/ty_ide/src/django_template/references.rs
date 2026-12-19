@@ -122,7 +122,7 @@ mod tests {
                 "
                 INSTALLED_APPS = ['blog']
 
-                TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
 
                 ROOT_URLCONF = 'project.urls'
                 ",
@@ -264,7 +264,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['blog', 'widgets']
 
-                    TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
                     ",
                 ),
                 ("blog/__init__.py", ""),
@@ -274,6 +274,7 @@ mod tests {
                 ),
             ],
             &[
+                ("django/__init__.py", ""),
                 ("widgets/__init__.py", ""),
                 (
                     "widgets/templates/widgets/panel.html",

@@ -40,7 +40,14 @@ fn django_project(files: &[(&str, &str)]) -> anyhow::Result<CliTest> {
             r#"
             INSTALLED_APPS = ["blog"]
 
-            TEMPLATES = [{"DIRS": [], "APP_DIRS": True, "OPTIONS": {}}]
+            TEMPLATES = [
+                {
+                    "BACKEND": "django.template.backends.django.DjangoTemplates",
+                    "DIRS": [],
+                    "APP_DIRS": True,
+                    "OPTIONS": {},
+                }
+            ]
 
             ROOT_URLCONF = "project.urls"
             "#,
@@ -91,6 +98,19 @@ fn django_project(files: &[(&str, &str)]) -> anyhow::Result<CliTest> {
         &case,
         &[
             ("django/__init__.py", ""),
+            ("django/conf/__init__.py", ""),
+            ("django/conf/global_settings.py", "TEMPLATES = []\n"),
+            ("django/template/__init__.py", ""),
+            ("django/template/backends/__init__.py", ""),
+            (
+                "django/template/backends/base.py",
+                "class BaseEngine:\n    def __init__(self, params): ...\n",
+            ),
+            (
+                "django/template/backends/django.py",
+                "from django.template.backends.base import BaseEngine\n\n\n\
+                 class DjangoTemplates(BaseEngine):\n    app_dirname = 'templates'\n",
+            ),
             (
                 "django/urls/__init__.py",
                 "from django.urls.conf import include, path\n",
@@ -318,7 +338,14 @@ fn an_installed_apps_own_templates_are_not_the_projects_to_report() -> anyhow::R
             r#"
             INSTALLED_APPS = ["django.contrib.admin", "blog"]
 
-            TEMPLATES = [{"DIRS": [], "APP_DIRS": True, "OPTIONS": {}}]
+            TEMPLATES = [
+                {
+                    "BACKEND": "django.template.backends.django.DjangoTemplates",
+                    "DIRS": [],
+                    "APP_DIRS": True,
+                    "OPTIONS": {},
+                }
+            ]
 
             ROOT_URLCONF = "project.urls"
             "#,

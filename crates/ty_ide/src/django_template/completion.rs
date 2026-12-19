@@ -1035,7 +1035,7 @@ mod tests {
             "
             INSTALLED_APPS = ['django.contrib.humanize', 'blog']
 
-            TEMPLATES = [{{'APP_DIRS': True, 'OPTIONS': {{{options}}}}}]
+            TEMPLATES = [{{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True, 'OPTIONS': {{{options}}}}}]
             "
         );
 
@@ -1120,7 +1120,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['blog']
 
-                    TEMPLATES = [{'APP_DIRS': True, 'OPTIONS': {'context_processors': [
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True, 'OPTIONS': {'context_processors': [
                         'django.template.context_processors.request',
                         'django.contrib.auth.context_processors.auth',
                     ]}}]
@@ -1872,11 +1872,12 @@ mod tests {
                 (
                     "project/settings.py",
                     "
-                    INSTALLED_APPS = []
+                    INSTALLED_APPS = ['app']
 
-                    TEMPLATES = [{'APP_DIRS': True}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True}]
                     ",
                 ),
+                ("app/__init__.py", ""),
                 ("app/templates/app/page.html", template),
             ],
             DJANGO_BUILTINS,
@@ -1962,7 +1963,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['blog']
 
-                    TEMPLATES = [{'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True, 'OPTIONS': {}}]
                     ",
                 ),
                 ("blog/__init__.py", ""),

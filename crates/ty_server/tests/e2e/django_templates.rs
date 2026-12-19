@@ -40,6 +40,25 @@ urlpatterns = [path('books/', index, name='index')]
 
 const BASE: &str = "{% block content %}{% endblock %}\n";
 
+/// what a mock django needs beside what a test writes for its engines to be read: django's
+/// default `TEMPLATES`, and the backend `BACKEND` names
+const TEMPLATE_BACKENDS: &[(&str, &str)] = &[
+    ("src/django/conf/__init__.py", ""),
+    ("src/django/conf/global_settings.py", "TEMPLATES = []\n"),
+    ("src/django/template/backends/__init__.py", ""),
+    (
+        "src/django/template/backends/base.py",
+        "class BaseEngine:\n    def __init__(self, params): ...\n",
+    ),
+    (
+        "src/django/template/backends/django.py",
+        "from django.template.backends.base import BaseEngine\n\n\nclass DjangoTemplates(BaseEngine):\n    app_dirname = 'templates'\n",
+    ),
+];
+
+/// the engine of a settings module that renders every installed app's `templates` directory
+const DJANGO_ENGINE: &str = "TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]";
+
 /// a project with a view, a model, a url configuration and a base template, plus
 /// the template under test
 fn server(template: &str) -> Result<TestServer> {
@@ -499,7 +518,7 @@ fn whole_project(templates: &[(&str, &str)]) -> Result<TestServer> {
         .with_file(SystemPath::new("src/project/__init__.py"), "")?
         .with_file(
             SystemPath::new("src/project/settings.py"),
-            "INSTALLED_APPS = ['blog']\n\nTEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]\n\nROOT_URLCONF = 'project.urls'\n",
+            format!("INSTALLED_APPS = ['blog']\n\n{DJANGO_ENGINE}\n\nROOT_URLCONF = 'project.urls'\n"),
         )?
         .with_file(
             SystemPath::new("src/project/urls.py"),
@@ -516,6 +535,7 @@ fn whole_project(templates: &[(&str, &str)]) -> Result<TestServer> {
         )?
         .with_file(SystemPath::new("src/blog/views.py"), WHOLE_VIEWS)?
         .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_files(TEMPLATE_BACKENDS.iter().copied())?
         .with_file(
             SystemPath::new("src/django/urls/__init__.py"),
             "from .base import reverse\nfrom .conf import include, path\n",
@@ -1279,11 +1299,11 @@ fn runnable_project() -> Result<TestServer> {
         .with_file(SystemPath::new("src/project/__init__.py"), "")?
         .with_file(
             SystemPath::new("src/project/settings.py"),
-            "INSTALLED_APPS = ['blog']\n\nTEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]\n",
+            format!("INSTALLED_APPS = ['blog']\n\n{DJANGO_ENGINE}\n"),
         )?
         .with_file(SystemPath::new("src/blog/__init__.py"), "")?;
 
-    for (path, contents) in RUNNABLE_SOURCES {
+    for (path, contents) in RUNNABLE_SOURCES.iter().chain(TEMPLATE_BACKENDS) {
         builder = builder.with_file(SystemPath::new(path), contents)?;
     }
 
@@ -1604,6 +1624,7 @@ fn server_reversing_a_route() -> Result<TestServer> {
         )?
         .with_file(SystemPath::new("src/project/urls.py"), REVERSED_URLS)?
         .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_files(TEMPLATE_BACKENDS.iter().copied())?
         .with_file(
             SystemPath::new("src/django/urls/__init__.py"),
             "from .base import reverse\nfrom .conf import include, path\n",
@@ -1776,6 +1797,7 @@ fn server_compiling_a_template(template: &str) -> Result<TestServer> {
              ]\n",
         )?
         .with_file(SystemPath::new("src/django/__init__.py"), "")?
+        .with_files(TEMPLATE_BACKENDS.iter().copied())?
         .with_file(
             SystemPath::new("src/django/template/__init__.py"),
             "from django.template.library import Library\n",
