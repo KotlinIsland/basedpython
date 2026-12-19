@@ -12685,10 +12685,34 @@ impl<'db> Type<'db> {
             // specialization substitutes the type parameter, `Dim + 1` with `Dim = 5`
             // folds to `Literal[6]` (and stays symbolic while still unresolved).
             Type::Deferred(deferred) => {
+                let is_call = matches!(deferred.operation(db), DeferredOperation::Call);
                 let operands = deferred
                     .operands(db)
                     .iter()
-                    .map(|operand| {
+                    .enumerate()
+                    .map(|(position, operand)| {
+                        let is_callee = is_call && position == 0;
+                        // basedpython: a call's callee that is a method whose callable mentions
+                        // no type parameter of its own is the same callable bound to the mapped
+                        // receiver: mapping would change nothing in it but would still walk its
+                        // signature, and the return type there can hold this same call, `k`
+                        // returning `t.m(t)` and `m` returning `t.k(t)`. a callable that does
+                        // mention one, a method of a class specialized with a type parameter, is
+                        // mapped
+                        if is_callee
+                            && let Type::BoundMethod(method) = operand
+                            && matches!(method.func(db).free_typevars(db, env).0, TypeVarSet::None)
+                        {
+                            return Type::BoundMethod(method.map_receiver(db, |receiver| {
+                                receiver.apply_type_mapping_impl(
+                                    db,
+                                    env,
+                                    type_mapping,
+                                    tcx,
+                                    visitor,
+                                )
+                            }));
+                        }
                         operand.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
                     })
                     .collect();

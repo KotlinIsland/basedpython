@@ -172,6 +172,22 @@ impl<'db> BoundMethodType<'db> {
         )
     }
 
+    /// This method with each type of its receiver replaced by what `f` gives for it, bound to the
+    /// same callable.
+    pub(crate) fn map_receiver(
+        self,
+        db: &'db dyn Db,
+        f: impl FnMut(Type<'db>) -> Type<'db>,
+    ) -> Self {
+        Self::new_internal(
+            db,
+            self.func(db),
+            self.program(db),
+            self.class_method(db),
+            self.receiver(db).map(db, f),
+        )
+    }
+
     pub(crate) fn new(db: &'db dyn Db, function: FunctionType<'db>, receiver: Type<'db>) -> Self {
         Self::from_callable(
             db,

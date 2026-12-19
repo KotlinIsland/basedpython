@@ -38,6 +38,7 @@
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
+use salsa::plumbing::AsId;
 
 use super::Type;
 use super::infer::builder::binary_expressions::BinaryInferenceState;
@@ -238,8 +239,8 @@ impl<'db> DeferredType<'db> {
         self.cached_reduced(db, env.program(db))
     }
 
-    /// The reduced form of this operation, with each cycle of reductions through it cut, as
-    /// [`Cycle`] describes.
+    /// The reduced form of this operation, with a cycle of reductions through it solved as
+    /// [`solve_cycle`] describes.
     #[salsa::tracked(
         returns(copy),
         cycle_initial=|_, id, _, _, _| Type::divergent(id),
@@ -249,20 +250,52 @@ impl<'db> DeferredType<'db> {
         heap_size=ruff_memory_usage::heap_size
     )]
     fn cached_reduced(self, db: &'db dyn Db, program: Program<'db>) -> Type<'db> {
-        let env = &ProgramEnvironment::from_program(program);
         let itself = self.to_unpromotable(db);
-        let cycle = Cycle {
-            head: self,
-            itself,
-            leading_back: itself.operations_leading_back(db, program),
+        let component = itself.reduction_cycle(db, program);
+        if !component.contains(&itself) {
+            return itself.raw_reduced(db, program);
+        }
+        // every operation on the cycle solves the same equations, so they are solved once, under
+        // the member with the lowest id. a member re-entered while the solution is being computed
+        // finds none for it yet, and solves the equations itself
+        let representative = component
+            .iter()
+            .copied()
+            .min_by_key(AsId::as_id)
+            .unwrap_or(itself);
+        let lookup = |solution: &[(Self, Type<'db>)]| {
+            solution
+                .binary_search_by_key(&itself.as_id(), |(member, _)| member.as_id())
+                .ok()
+                .map(|position| solution[position].1)
         };
-        cycle.inline(
-            db,
-            program,
-            env,
-            &mut Vec::new(),
-            itself.raw_reduced(db, program),
-        )
+        let reduced = lookup(representative.solved_cycle(db, program))
+            .or_else(|| lookup(&solve_cycle(db, program, &component)));
+        match reduced {
+            Some(reduced) if !reduced.is_never() => reduced,
+            // a cycle that holds no value of its own gives its members none: `k` returning
+            // nothing but `m`'s call and `m` nothing but `k`'s, or a return type annotated as
+            // the call itself, `-> T.k(T)`. such a member reads as its own reduced form, the
+            // cycle salsa marks `Divergent`, as it marks the return type of a method returning
+            // its own call without a type parameter, rather than as `Never`, which would make
+            // the code after it unreachable when an annotated one returns
+            _ => self.cached_reduced(db, program),
+        }
+    }
+
+    /// The reduced form of each operation on the cycle of reductions through this one, as
+    /// [`solve_cycle`] gives it, in the order of the operations' ids.
+    #[salsa::tracked(
+        returns(ref),
+        cycle_initial=|_, _, _, _, _| Box::default(),
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn solved_cycle(
+        self,
+        db: &'db dyn Db,
+        program: Program<'db>,
+    ) -> Box<[(DeferredType<'db>, Type<'db>)]> {
+        solve_cycle(db, program, &self.reduction_cycle(db, program)).into_boxed_slice()
     }
 
     /// The reduced form of this operation as `reduce` gives it, before a cycle through the
@@ -280,16 +313,17 @@ impl<'db> DeferredType<'db> {
         reduce(db, env, self.operation(db), self.operands(db))
     }
 
-    /// The operations that lead back to this one: those from which reducing an operation at
-    /// the top of the reduced form, again and again, reaches this operation. this operation is
-    /// one of them when it is on such a cycle itself.
+    /// The operations on a cycle of reductions through this one: those reached from it, by
+    /// reducing an operation at the top of a reduced form again and again, from which it is
+    /// reached in turn. this operation is one of them when it is on a cycle at all; otherwise
+    /// the set is empty.
     ///
     /// a call through a type parameter reduces to the callee's return type, so two methods
     /// that return each other's call lead back to each other: `T.m(T)` reduces to `T.k(T)`,
     /// which reduces to `T.m(T)`. a method's call from a function nested in another method's
     /// body leads back the same way. the operations reachable from this one are visited once
     /// each, so a cycle that does not pass through this operation ends the search.
-    fn operations_leading_back(self, db: &'db dyn Db, program: Program<'db>) -> FxHashSet<Self> {
+    fn reduction_cycle(self, db: &'db dyn Db, program: Program<'db>) -> FxHashSet<Self> {
         let mut reached_from: FxHashMap<Self, Vec<Self>> = FxHashMap::default();
         let mut visited = FxHashSet::default();
         let mut pending = vec![self];
@@ -588,80 +622,90 @@ impl<'db> Type<'db> {
     }
 }
 
-/// The cycles through the operation `head` being reduced, cut so that the reduced form names no
-/// operation that leads back to `head`.
+/// The reduced form of each operation on a cycle of reductions, `component`, solved together.
 ///
-/// a reduced form is read through: every reader of one reads through the operations at its top,
-/// so a reduced form holding one that leads back to `head` would be read again without end. each
-/// such operation is replaced by its own reduced form, and so on around the cycle, until it comes
-/// back to `head`, which is read as the reduced form being computed. that makes the query depend
-/// on itself, a cycle salsa iterates to a fixed point: `1` for a pair of methods where one
-/// returns `1` or the other's call, `Divergent` for a pair that return nothing but each other's
-/// call. each operation on the way keeps what else it reduces to, rather than reading as the
-/// value of the head.
+/// a call through a type parameter reduces to the callee's return type, and every reader of a
+/// reduced form reads through the operations at its top, so a reduced form holding an operation
+/// on its own cycle would be read again without end: two methods returning each other's call,
+/// `T.m(T)` reducing to `T.k(T)`, which reduces to `T.m(T)`. each operation's reduced form is an
+/// equation over the others, and they are solved together as their least fixed point: every
+/// reduced form starts as `Never`, and an operation is reduced again, with each member at its top
+/// read as the value it has so far, until no value changes. a cycle where one method returns `1`
+/// reduces to `1` throughout, and one that holds no value of its own leaves its members `Never`,
+/// which [`DeferredType::cached_reduced`] reads as the cycle's `Divergent`. the solution doesn't
+/// depend on which member is reduced first. a value is only ever a union or intersection of the
+/// parts of the members' reduced forms that are not members, of which there are finitely many,
+/// and it only grows, so the values stop changing.
 ///
-/// an operation that does not lead back stays where `reduce` left it, since its reduced form can
+/// an operation that is not on the cycle stays where `reduce` left it, since its reduced form can
 /// still say something its bounds cannot: `T.b` reduces to `J + 1` for a `b: J + 1`.
-struct Cycle<'db> {
-    /// The operation being reduced, as `cached_reduced` was asked for it.
-    head: DeferredType<'db>,
-    /// The head without its flag, the form every other operation is compared in.
-    itself: DeferredType<'db>,
-    leading_back: FxHashSet<DeferredType<'db>>,
-}
-
-impl<'db> Cycle<'db> {
-    fn leads_back(&self, db: &'db dyn Db, operation: DeferredType<'db>) -> bool {
-        let operation = operation.to_unpromotable(db);
-        operation == self.itself || self.leading_back.contains(&operation)
+fn solve_cycle<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    component: &FxHashSet<DeferredType<'db>>,
+) -> Vec<(DeferredType<'db>, Type<'db>)> {
+    let env = &ProgramEnvironment::from_program(program);
+    let mut members: Vec<DeferredType<'db>> = component.iter().copied().collect();
+    members.sort_by_key(AsId::as_id);
+    let index: FxHashMap<DeferredType<'db>, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(position, member)| (*member, position))
+        .collect();
+    let raw: Vec<Type<'db>> = members
+        .iter()
+        .map(|member| member.raw_reduced(db, program))
+        .collect();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+    for (reader, reduced) in raw.iter().enumerate() {
+        for_each_top_level_deferral(db, *reduced, &mut |operation| {
+            if let Some(&read) = index.get(&operation.to_unpromotable(db)) {
+                readers[read].push(reader);
+            }
+        });
     }
 
-    /// Replace each operation at the top of `ty` that leads back to the head with its reduced
-    /// form, cut in turn. `inlining` holds the operations being replaced around the cycle: one
-    /// met again is read as its own reduced form, a cycle salsa iterates as it does the head.
-    fn inline(
-        &self,
-        db: &'db dyn Db,
-        program: Program<'db>,
-        env: &ProgramEnvironment<'db>,
-        inlining: &mut Vec<DeferredType<'db>>,
-        ty: Type<'db>,
-    ) -> Type<'db> {
-        let mut holds_one = false;
-        for_each_top_level_deferral(db, ty, &mut |operation| {
-            holds_one |= self.leads_back(db, operation);
+    let mut values = vec![Type::Never; members.len()];
+    let mut pending: Vec<usize> = (0..members.len()).rev().collect();
+    let mut queued = vec![true; members.len()];
+    while let Some(position) = pending.pop() {
+        queued[position] = false;
+        let value = substitute_top_level_deferrals(db, env, raw[position], &|operation| {
+            index
+                .get(&operation.to_unpromotable(db))
+                .map(|&read| values[read])
         });
-        if !holds_one {
-            return ty;
-        }
-        match ty {
-            Type::Deferred(operation) => {
-                let operation = operation.to_unpromotable(db);
-                if operation == self.itself {
-                    self.head.cached_reduced(db, program)
-                } else if inlining.contains(&operation) {
-                    operation.cached_reduced(db, program)
-                } else {
-                    inlining.push(operation);
-                    let inlined = self.inline(
-                        db,
-                        program,
-                        env,
-                        inlining,
-                        operation.raw_reduced(db, program),
-                    );
-                    inlining.pop();
-                    inlined
+        if value != values[position] {
+            values[position] = value;
+            for &reader in &readers[position] {
+                if !queued[reader] {
+                    queued[reader] = true;
+                    pending.push(reader);
                 }
             }
-            Type::Union(union) => {
-                union.map(db, env, |arm| self.inline(db, program, env, inlining, *arm))
-            }
-            Type::Intersection(intersection) => intersection.map_positive(db, env, |positive| {
-                self.inline(db, program, env, inlining, *positive)
-            }),
-            _ => ty,
         }
+    }
+    members.into_iter().zip(values).collect()
+}
+
+/// Replace each deferred operation at the top of `ty`, in the places
+/// [`for_each_top_level_deferral`] visits, with the type `value` gives for it, keeping each one
+/// it gives none for.
+fn substitute_top_level_deferrals<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    value: &impl Fn(DeferredType<'db>) -> Option<Type<'db>>,
+) -> Type<'db> {
+    match ty {
+        Type::Deferred(operation) => value(operation).unwrap_or(ty),
+        Type::Union(union) => union.map(db, env, |arm| {
+            substitute_top_level_deferrals(db, env, *arm, value)
+        }),
+        Type::Intersection(intersection) => intersection.map_positive(db, env, |positive| {
+            substitute_top_level_deferrals(db, env, *positive, value)
+        }),
+        _ => ty,
     }
 }
 
@@ -922,13 +966,12 @@ fn evaluate<'db>(
     }
 }
 
-/// Whether `ty` still mentions a free type parameter (or a nested deferred operation),
-/// meaning an operation over it cannot be evaluated yet.
+/// Whether `ty` still mentions a free type parameter, meaning an operation over it cannot be
+/// evaluated yet. a nested operation that mentions one makes `ty` mention it too.
 ///
 /// A type parameter the operand binds itself is not one a specialization substitutes: the
 /// `T` of a generic function `choose[T]` is solved by calling it, so the call `choose(None,
 /// B)` waits for `B` alone.
 fn operand_is_symbolic<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
     !matches!(ty.free_typevars(db, env).0, TypeVarSet::None)
-        || any_over_type(db, env, ty, false, |t| matches!(t, Type::Deferred(_)))
 }

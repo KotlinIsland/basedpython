@@ -808,16 +808,17 @@ class D:
 
 ## methods that return each other's call terminate
 
-a call of another method is kept symbolic, and it reduces to that method's return type. two methods
-that return each other's call make a cycle of reductions: `T.m(T)` reduces to `T.k(T)`, which
-reduces to `T.m(T)`. each call on the cycle is read as its own reduced form, until the cycle comes
-back to the call being reduced, which settles as the return type of a method returning its own call
-does without a type parameter.
+a call of another method is kept symbolic, and it reduces to that method's return type. methods that
+return each other's call make a cycle of reductions: `T.m(T)` reduces to `T.k(T)`, which reduces to
+`T.m(T)`. the calls on a cycle are solved together: each is given the least type that agrees with
+what the others are given. a pair that return nothing but each other's call settles on `Divergent`,
+as a method returning its own call does without a type parameter.
 
 ```by
 class A:
     def k[T: A](self, t: T):
         x = t.m(t)
+        # a test of the call reads its reduced form
         if x:
             pass
         return x
@@ -830,24 +831,121 @@ def calls(a: A):
     reveal_type(a.k(a))  # revealed: Divergent
 ```
 
-each call on the cycle keeps what else its method returns, so here which of the two is reduced first
-does not matter: both reduce to `1`, the only value either method returns.
+each call on the cycle keeps what else its method returns, and which of them is reduced first does
+not matter: here every call reduces to `"s"`, the only value any of the three methods returns, which
+`c` reaches through `a` alone.
 
 ```by
 class B:
-    def k[T: B](self, t: T, n: int):
-        return t.m(t, n)
+    def a[T: B](self, t: T, n: int):
+        if n == 0:
+            return "s"
+        return t.c(t, n)
 
-    def m[T: B](self, t: T, n: int):
-        if n:
-            return 1
-        return t.k(t, n + 1)
+    def b[T: B](self, t: T, n: int):
+        return t.c(t, n - 1)
+
+    def c[T: B](self, t: T, n: int):
+        if n == 0:
+            return t.a(t, n)
+        return t.b(t, n)
 
 def calls[T: B](t: T):
     # error: [invalid-assignment]
-    s: str = t.k(t, 0)
+    x: int = t.b(t, 1)
     # error: [invalid-assignment]
-    u: str = t.m(t, 0)
-    i: int = t.k(t, 0)  # ok
-    j: int = t.m(t, 0)  # ok
+    y: int = t.c(t, 1)
+    # error: [invalid-assignment]
+    z: int = t.a(t, 1)
+    s: str = t.b(t, 1)  # ok
+
+reveal_type(B().b(B(), 1))  # revealed: "s"
+reveal_type(B().a(B(), 1))  # revealed: "s"
+```
+
+a call with a concrete receiver evaluates the cycle the same way, as each value the methods return.
+
+```by
+class C:
+    def m0[T: C](self, t: T, n: int):
+        if n == 0:
+            return 0
+        return t.m1(t, n)
+
+    def m1[T: C](self, t: T, n: int):
+        if n == 1:
+            return 1
+        return t.m0(t, n)
+
+reveal_type(C().m0(C(), 1))  # revealed: 0 | 1
+# error: [invalid-assignment]
+zero: 0 = C().m0(C(), 1)
+```
+
+a cycle that holds no value of its own, such as a return type annotated as the call itself, settles
+on `Divergent` as well, so code after the call that runs is still checked.
+
+```by
+from typing import Any
+
+def load() -> Any:
+    return 1
+
+class D:
+    def k[T: D](self, t: T) -> T.k(T):
+        return load()
+
+def calls[T: D](t: T):
+    x = t.k(t)
+    if isinstance(x, int):
+        # error: [invalid-assignment]
+        y: str = 1
+```
+
+## a call through a type parameter keeps its method when it is mapped
+
+a call made in a generic function is made again with each receiver the function is called with. a
+receiver that is itself a type parameter keeps the method the call was made with: here `U.f()` is
+`B.f()` for a `B`, not each of the methods `U`'s bound could give it.
+
+```by
+from typing import override
+
+class A:
+    def f(self) -> int | str:
+        return 1
+
+class B(A):
+    @override
+    def f(self) -> int:
+        return 1
+
+class C(A):
+    @override
+    def f(self) -> str:
+        return "s"
+
+def h[T: A](t: T):
+    return t.f()
+
+def k[U: B | C](u: U):
+    return h(u)
+
+x: int = k(B())  # ok
+```
+
+## a loop over a call through a type parameter terminates
+
+```by
+class A:
+    def g[I: int](self, i: I) -> I + 1:
+        return i + 1
+
+def h[T: A, J: int](t: T, j: J):
+    acc = j
+    for _ in range(3):
+        acc = t.g(acc)
+    return acc
+
+reveal_type(h(A(), 1))  # revealed: int
 ```
