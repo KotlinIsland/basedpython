@@ -1040,6 +1040,67 @@ context manager suppresses exceptions only when its exit method returns `bool`.
 
 ---
 
+### `qualified-class-attribute-names`
+
+Whether a functional typing definition in a class body is expected to be named by the
+classes it stands in. This is a basedpython feature.
+
+pickle finds a class attribute by its path from the module, so that is the name the
+factory is expected to be passed:
+
+```python
+class Config:
+    UserId = NewType("Config.UserId", int)
+    T = TypeVar("Config.T")
+
+    class Inner:
+        MISSING = sentinel("Config.Inner.MISSING")
+```
+
+The path runs back to the nearest function or the module: pickle finds nothing among a
+function's locals, so a definition in a function is expected to be named by its own name,
+and one in a class the function defines by that class's path. A name the class body
+declares `global` or `nonlocal` binds elsewhere and is expected unqualified, and so is an
+enum given a `qualname`. It applies to
+[`mismatched-newtype-name`](rules.md#mismatched-newtype-name),
+[`mismatched-typevar-name`](rules.md#mismatched-typevar-name),
+[`mismatched-paramspec-name`](rules.md#mismatched-paramspec-name),
+[`mismatched-typevartuple-name`](rules.md#mismatched-typevartuple-name),
+[`mismatched-type-alias-name`](rules.md#mismatched-type-alias-name),
+[`mismatched-typeddict-name`](rules.md#mismatched-typeddict-name),
+[`mismatched-enum-name`](rules.md#mismatched-enum-name) and
+[`mismatched-sentinel-name`](rules.md#mismatched-sentinel-name).
+
+When set to `false`, the definition is expected to be named by the variable alone, and a
+sentinel by the variable alone or qualified by its classes. A `.by` file expects the
+qualified name either way, as that is the name its lowering writes.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Expect `N = NewType("N", int)` in a class body
+    qualified-class-attribute-names = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Expect `N = NewType("N", int)` in a class body
+    qualified-class-attribute-names = false
+    ```
+
+---
+
 ### `replace-imports-with-any`
 
 A list of module glob patterns whose imports should be replaced with `typing.Any`.
@@ -3441,6 +3502,73 @@ context manager suppresses exceptions only when its exit method returns `bool`.
     [overrides.analysis]
     # Track exceptions in basedpython files only
     python-exception-tracking = false
+    ```
+
+---
+
+#### `qualified-class-attribute-names`
+
+Whether a functional typing definition in a class body is expected to be named by the
+classes it stands in. This is a basedpython feature.
+
+pickle finds a class attribute by its path from the module, so that is the name the
+factory is expected to be passed:
+
+```python
+class Config:
+    UserId = NewType("Config.UserId", int)
+    T = TypeVar("Config.T")
+
+    class Inner:
+        MISSING = sentinel("Config.Inner.MISSING")
+```
+
+The path runs back to the nearest function or the module: pickle finds nothing among a
+function's locals, so a definition in a function is expected to be named by its own name,
+and one in a class the function defines by that class's path. A name the class body
+declares `global` or `nonlocal` binds elsewhere and is expected unqualified, and so is an
+enum given a `qualname`. It applies to
+[`mismatched-newtype-name`](rules.md#mismatched-newtype-name),
+[`mismatched-typevar-name`](rules.md#mismatched-typevar-name),
+[`mismatched-paramspec-name`](rules.md#mismatched-paramspec-name),
+[`mismatched-typevartuple-name`](rules.md#mismatched-typevartuple-name),
+[`mismatched-type-alias-name`](rules.md#mismatched-type-alias-name),
+[`mismatched-typeddict-name`](rules.md#mismatched-typeddict-name),
+[`mismatched-enum-name`](rules.md#mismatched-enum-name) and
+[`mismatched-sentinel-name`](rules.md#mismatched-sentinel-name).
+
+When set to `false`, the definition is expected to be named by the variable alone, and a
+sentinel by the variable alone or qualified by its classes. A `.by` file expects the
+qualified name either way, as that is the name its lowering writes.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Expect `N = NewType("N", int)` in a class body
+    qualified-class-attribute-names = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Expect `N = NewType("N", int)` in a class body
+    qualified-class-attribute-names = false
     ```
 
 ---

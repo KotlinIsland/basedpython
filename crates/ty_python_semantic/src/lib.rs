@@ -370,6 +370,16 @@ pub struct AnalysisSettings {
     /// `Never` whatever this says.
     pub precise_raising_literal_operations: bool,
 
+    /// Whether the name a functional typing definition in a class body passes its factory is
+    /// expected to be qualified by the classes it stands in, the name pickle finds a class
+    /// attribute by: `"A.N"` for `N = NewType(...)` in `class A`, rather than `"N"`.
+    ///
+    /// It decides what the `mismatched-*-name` rules expect of `NewType`, `TypeVar`,
+    /// `ParamSpec`, `TypeVarTuple`, `TypeAliasType`, functional `TypedDict`, functional `Enum` and
+    /// `sentinel`. A `.by` file expects the qualified name whatever this says, as that is the
+    /// name its lowering writes.
+    pub qualified_class_attribute_names: bool,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function.
     ///
@@ -515,6 +525,7 @@ impl AnalysisSettings {
             checked_operator_operands: basedpython,
             float_literal_types: basedpython,
             precise_raising_literal_operations: basedpython,
+            qualified_class_attribute_names: basedpython,
             lexical_return_callable_typevars: false,
             lexical_return_callable_typevars_in_typeshed: false,
             python_exception_tracking: basedpython,

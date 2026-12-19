@@ -14,7 +14,8 @@ use ty_python_semantic::types::NameResolution;
 use crate::config::Config;
 use crate::transforms::ast_driver::Fragment;
 use crate::transforms::callable::{TYPE_EXPRESSION, lower_type_expr_full, sweep_substitutions};
-use crate::transforms::modifiers::{ClassPlace, renamed_class};
+use crate::transforms::modifiers::ClassPlace;
+use crate::transforms::qualified_name::{QualifiedNames, class_written_as};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::RootKind;
@@ -32,6 +33,8 @@ pub(crate) struct GenericPolyfill<'src> {
     /// where a bound read through the classes it stands in is written as a string
     quotes: &'src WrittenQuotes,
     types: &'src dyn TypeInfo,
+    /// the name each declaration this pass writes passes its constructor
+    qualified_names: &'src QualifiedNames,
     config: Config,
     edits: Vec<Fix>,
     // Imports to inject at the top of the file.
@@ -210,22 +213,21 @@ struct ProcessedTypeParams {
 }
 
 impl<'src> GenericPolyfill<'src> {
-    /// the pass over a module, taking what the passes before it wrote from `ctx`
+    /// `pass` over a module, taking what the passes before it wrote from `ctx`
     fn new(
-        source: &'src str,
-        written: WrittenNames<'src>,
-        quotes: &'src WrittenQuotes,
+        pass: &GenericPolyfillPass<'src>,
         types: &'src dyn TypeInfo,
-        config: Config,
         ctx: &super::ast_driver::PassContext,
-        decided: Rc<PolyfilledTypeParams>,
     ) -> Self {
-        let constructors = Constructors::new(written, &config, &decided);
+        let config = pass.config.clone();
+        let decided = Rc::clone(&pass.decided);
+        let constructors = Constructors::new(pass.written, &config, &decided);
         Self {
-            source,
-            written,
-            quotes,
+            source: pass.source,
+            written: pass.written,
+            quotes: pass.quotes,
             types,
+            qualified_names: pass.qualified_names,
             config,
             edits: Vec::new(),
             needed_imports: ImportNeeds::default(),
@@ -507,11 +509,12 @@ impl<'src> GenericPolyfill<'src> {
         }
     }
 
-    /// write the declaration of a `ParamSpec` bound to `mangled`, with `default` as its
-    /// `default=` argument
+    /// write the declaration of a `ParamSpec` bound to `mangled` and named `qualified`, with
+    /// `default` as its `default=` argument
     fn declare_param_spec(
         &mut self,
         mangled: &str,
+        qualified: &str,
         default: Option<String>,
         defs: &mut Vec<String>,
     ) {
@@ -519,21 +522,23 @@ impl<'src> GenericPolyfill<'src> {
             .map(|default| format!(", default={default}"))
             .unwrap_or_default();
         defs.push(format!(
-            "{mangled} = {}(\"{mangled}\"{arguments})",
+            "{mangled} = {}(\"{qualified}\"{arguments})",
             self.constructors.param_spec
         ));
         self.needed_imports.paramspec = true;
     }
 
-    /// lower `params`, each declared under the name at the same position in `names`. `qualified`
-    /// is what each class-level name their bounds and defaults read is written as
+    /// lower `params`, each declared under the name at the same position in `names`, ahead of
+    /// the statement starting at `anchor`. `qualified` is what each class-level name their
+    /// bounds and defaults read is written as
     fn process_type_params(
         &mut self,
         params: &[TypeParam],
         names: &[String],
+        anchor: TextSize,
         qualified: &[(TextRange, String)],
     ) -> ProcessedTypeParams {
-        self.process_type_params_quoting(params, names, qualified, false)
+        self.process_type_params_quoting(params, names, anchor, qualified, false)
     }
 
     /// [`Self::process_type_params`], with each bound and default quoted where `quoted`
@@ -541,6 +546,7 @@ impl<'src> GenericPolyfill<'src> {
         &mut self,
         params: &[TypeParam],
         names: &[String],
+        anchor: TextSize,
         qualified: &[(TextRange, String)],
         quoted: bool,
     ) -> ProcessedTypeParams {
@@ -557,6 +563,7 @@ impl<'src> GenericPolyfill<'src> {
 
         for (param, mangled) in params.iter().zip(names) {
             let mangled = mangled.clone();
+            let name_arg = self.qualified_names.qualify(anchor, &mangled);
             match param {
                 TypeParam::TypeVar(tv) => {
                     // top-parameters bound → emit a ParamSpec rather than a TypeVar
@@ -568,7 +575,7 @@ impl<'src> GenericPolyfill<'src> {
                             .default
                             .as_deref()
                             .map(|default| self.param_spec_default(default));
-                        self.declare_param_spec(&mangled, default, &mut defs);
+                        self.declare_param_spec(&mangled, &name_arg, default, &mut defs);
                         param_names.push(mangled.clone());
                         generic_args.push(mangled);
                         continue;
@@ -623,7 +630,7 @@ impl<'src> GenericPolyfill<'src> {
                         None => {}
                     }
 
-                    let mut args: Vec<String> = vec![format!("\"{mangled}\"")];
+                    let mut args: Vec<String> = vec![format!("\"{name_arg}\"")];
                     args.extend(extra_args);
                     let def = format!(
                         "{mangled} = {}({})",
@@ -657,7 +664,7 @@ impl<'src> GenericPolyfill<'src> {
                         .map(|default| format!(", default={default}"))
                         .unwrap_or_default();
                     defs.push(format!(
-                        "{mangled} = {}(\"{mangled}\"{arguments})",
+                        "{mangled} = {}(\"{name_arg}\"{arguments})",
                         self.constructors.type_var_tuple
                     ));
                     self.needed_imports.typevar_tuple = true;
@@ -679,7 +686,7 @@ impl<'src> GenericPolyfill<'src> {
                         .default
                         .as_deref()
                         .map(|default| self.param_spec_default(default));
-                    self.declare_param_spec(&mangled, default, &mut defs);
+                    self.declare_param_spec(&mangled, &name_arg, default, &mut defs);
                     param_names.push(mangled.clone());
                     generic_args.push(mangled);
                 }
@@ -790,7 +797,7 @@ impl<'src> GenericPolyfill<'src> {
         let decided = Rc::clone(&self.decided);
         let ProcessedTypeParams {
             generic_args, defs, ..
-        } = self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
+        } = self.process_type_params(&tp.type_params, &names, anchor, decided.qualified(tp));
         let generic_str = format!("{}[{}]", self.constructors.generic, generic_args.join(", "));
         self.needed_imports.generic = true;
 
@@ -867,7 +874,7 @@ impl<'src> GenericPolyfill<'src> {
 
         let decided = Rc::clone(&self.decided);
         let ProcessedTypeParams { defs, .. } =
-            self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
+            self.process_type_params(&tp.type_params, &names, anchor, decided.qualified(tp));
 
         // the annotation of a `some T` parameter is a read of the type parameter it declares
         for (param, name) in tp.type_params.iter().zip(&names) {
@@ -923,8 +930,13 @@ impl<'src> GenericPolyfill<'src> {
         // declarations are written at module scope, for the protocol there, where a bound
         // naming a type parameter of a class's alias, `type Inner[U] = [T: U](t: T) -> T`, is
         // not yet bound
-        let ProcessedTypeParams { defs, .. } =
-            self.process_type_params_quoting(&tp.type_params, &names, decided.qualified(tp), true);
+        let ProcessedTypeParams { defs, .. } = self.process_type_params_quoting(
+            &tp.type_params,
+            &names,
+            anchor,
+            decided.qualified(tp),
+            true,
+        );
         Some((defs, anchor))
     }
 
@@ -940,11 +952,10 @@ impl<'src> GenericPolyfill<'src> {
             }
             return;
         }
-        let names = alias
+        let declared = alias
             .type_params
             .as_deref()
-            .and_then(|tp| self.decided.declared(tp))
-            .map(|(names, _)| names);
+            .and_then(|tp| self.decided.declared(tp));
 
         // this replacement subsumes `modifiers`' `private ` deletion and the
         // rename of the definition site, so the private name has to be applied
@@ -962,17 +973,18 @@ impl<'src> GenericPolyfill<'src> {
         } else {
             self.src(alias.name.range()).to_owned()
         };
+        let name_arg = self.qualified_names.qualify(alias.start(), &name_src);
         let raw_value_src = self.src(alias.value.range()).to_owned();
 
         let (type_params_arg, defs) = if let Some(tp) = &alias.type_params
-            && let Some(names) = names
+            && let Some((names, anchor)) = declared
         {
             let decided = Rc::clone(&self.decided);
             let ProcessedTypeParams {
                 param_names,
                 defs: type_defs,
                 ..
-            } = self.process_type_params(&tp.type_params, &names, decided.qualified(tp));
+            } = self.process_type_params(&tp.type_params, &names, anchor, decided.qualified(tp));
 
             // `type_params=` wants each parameter object itself, so a variadic
             // goes in bare — neither the `*_Ts` nor the `Unpack[_Ts]` spelling
@@ -997,7 +1009,7 @@ impl<'src> GenericPolyfill<'src> {
             let mut replacement = self.dedupe_defs(&defs, &indent);
             let _ = write!(
                 replacement,
-                "{indent}{name_src} = {}(\"{name_src}\", {}{type_params_arg})",
+                "{indent}{name_src} = {}(\"{name_arg}\", {}{type_params_arg})",
                 self.constructors.type_alias_type,
                 self.written.builtin("object")
             );
@@ -1035,7 +1047,7 @@ impl<'src> GenericPolyfill<'src> {
         let mut replacement = self.dedupe_defs(&defs, &indent);
         let _ = write!(
             replacement,
-            "{indent}{name_src} = {}(\"{name_src}\", {value_src}{type_params_arg})",
+            "{indent}{name_src} = {}(\"{name_arg}\", {value_src}{type_params_arg})",
             self.constructors.type_alias_type
         );
 
@@ -1491,8 +1503,7 @@ impl Decider<'_> {
             Some(scope) if scope.class.is_some() => ClassPlace::ClassBody,
             Some(_) => ClassPlace::Function,
         };
-        renamed_class(self.source, self.written, class, place)
-            .unwrap_or_else(|| self.written_as(&class.name.id, class.name.range()))
+        class_written_as(self.source, self.written, self.visibility, class, place)
     }
 
     /// what the name written `name` at `range` is written as, where a visibility keyword renames
@@ -1952,6 +1963,7 @@ pub(crate) struct GenericPolyfillPass<'src> {
     source: &'src str,
     written: WrittenNames<'src>,
     quotes: &'src WrittenQuotes,
+    qualified_names: &'src QualifiedNames,
     config: Config,
     decided: Rc<PolyfilledTypeParams>,
 }
@@ -1961,6 +1973,7 @@ impl<'src> GenericPolyfillPass<'src> {
         source: &'src str,
         written: WrittenNames<'src>,
         quotes: &'src WrittenQuotes,
+        qualified_names: &'src QualifiedNames,
         config: Config,
         decided: Rc<PolyfilledTypeParams>,
     ) -> Self {
@@ -1968,6 +1981,7 @@ impl<'src> GenericPolyfillPass<'src> {
             source,
             written,
             quotes,
+            qualified_names,
             config,
             decided,
         }
@@ -2015,15 +2029,7 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
         types: &dyn TypeInfo,
         ctx: &mut super::ast_driver::PassContext,
     ) {
-        let mut inner = GenericPolyfill::new(
-            self.source,
-            self.written,
-            self.quotes,
-            types,
-            self.config.clone(),
-            ctx,
-            Rc::clone(&self.decided),
-        );
+        let mut inner = GenericPolyfill::new(self, types, ctx);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
@@ -2625,6 +2631,37 @@ mod tests {
                 from typing_extensions import TypeAliasType
                 _T = TypeVar(\"_T\")
                 Vector = TypeAliasType(\"Vector\", list[_T], type_params=(_T,))
+            "},
+        );
+    }
+
+    /// pickle finds a class attribute by its path from the module, so an alias in a class body,
+    /// and each parameter declared beside it, is named by the classes it stands in
+    #[test]
+    fn type_alias_in_a_class_body_is_named_by_its_classes() {
+        check(
+            indoc! {"
+                class A:
+                    type X = int
+                    class B:
+                        type Vector[T] = list[T]
+                def f():
+                    class C:
+                        type Y = int
+                    type Z = int
+            "},
+            indoc! {"
+                from typing import TypeVar
+                from typing_extensions import TypeAliasType
+                class A:
+                    X = TypeAliasType(\"A.X\", int)
+                    class B:
+                        _T = TypeVar(\"A.B._T\")
+                        Vector = TypeAliasType(\"A.B.Vector\", list[_T], type_params=(_T,))
+                def f():
+                    class C:
+                        Y = TypeAliasType(\"C.Y\", int)
+                    Z = TypeAliasType(\"Z\", int)
             "},
         );
     }
@@ -3868,7 +3905,7 @@ mod tests {
         .unwrap();
         assert!(
             out.contains(
-                "    _s = TypeVar(\"_s\", bound=tuple[T, Literal[1]])\n    def f(self, s: _s)"
+                "    _s = TypeVar(\"C._s\", bound=tuple[T, Literal[1]])\n    def f(self, s: _s)"
             ),
             "{out}"
         );

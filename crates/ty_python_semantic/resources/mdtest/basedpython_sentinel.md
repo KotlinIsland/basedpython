@@ -124,11 +124,20 @@ def f(x: int | MISSING) -> int:
 
 ## in a class body
 
+a sentinel declared in a class body is named by the classes it stands in, the name pickle finds it
+by: `sentinel MISSING` in `C` lowers to `MISSING = sentinel("C.MISSING")`, and one in a class nested
+in `C` to `sentinel("C.Inner.UNSET")`, which `mismatched-sentinel-name` expects of those definitions
+written out
+
 ```by
 class C:
     sentinel MISSING
 
+    class Inner:
+        sentinel UNSET
+
 reveal_type(C.MISSING)  # revealed: MISSING
+reveal_type(C.Inner.UNSET)  # revealed: UNSET
 
 def f(x: int | C.MISSING) -> int:
     if x is C.MISSING:

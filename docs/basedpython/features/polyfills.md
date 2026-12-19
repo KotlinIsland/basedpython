@@ -506,6 +506,10 @@ Point = TypeAliasType("Point", tuple[float, float])
 Grid = TypeAliasType("Grid", list[list[T]])
 ```
 
+an alias in a class body, and a `TypeVar` declared beside it, is named by the classes it stands
+in, `TypeAliasType("Config.Point", ...)`, which is the name pickle finds it by. a `type` statement
+python runs itself names its alias `Point` alone
+
 ______________________________________________________________________
 
 ## import redirect summary

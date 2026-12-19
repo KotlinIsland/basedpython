@@ -193,7 +193,9 @@ stub: nothing a stub declares runs, so its `abstract def` is `@abstractmethod`
 class-variable form (distinct from the regular `let x = ...` which is `Final`).
 the initializer may be omitted: `let x: int` declares a read-only attribute and
 a bare `let x` an uninitialized `Final`, both bound by a single later assignment.
-`newtype` introduces a distinct `typing.NewType`-backed type at module scope
+`newtype` introduces a distinct `typing.NewType`-backed type at module scope. in a class body
+its name is qualified by the classes it stands in, `NewType("Config.UserId", int)`, which is the
+name pickle finds it by
 
 a `let` or `var` written inside a block — an `if` body, a loop body, a `try` clause —
 belongs to that block and is gone after it. see [block scoping](block-scoping.md)

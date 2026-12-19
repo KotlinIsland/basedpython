@@ -48,6 +48,24 @@ sentinel MISSING
 sentinel UNSET
 ```
 
+in a class body the string is qualified by the classes the sentinel stands in, which is the name
+pickle finds it by, so a pickled sentinel reads back as itself:
+
+```by
+class Config:
+    sentinel UNSET
+```
+
+transpiles to:
+
+```python
+class Config:
+    UNSET = sentinel("Config.UNSET")
+```
+
+python mangles the name of a `private` class in a class body, and pickle finds a mangled name
+from python 3.15 on, so before 3.15 a sentinel in a nested `private` class does not pickle
+
 a sentinel declared at module level or in a class body is a type of its own. one
 declared in a function is a new sentinel each time the function runs, so there
 the name is only known to hold an instance of `sentinel`, and names no type to

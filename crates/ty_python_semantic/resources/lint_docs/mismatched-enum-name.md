@@ -5,6 +5,13 @@ Checks whether the class name passed to a functional enum constructor, such as `
 
 This rule is only applied if ty infers a string literal type for the class name argument.
 
+In a class body, the expected name is the variable's name qualified by the names of the enclosing
+classes, back to the nearest function or the module: `"Config.Color"` for `Color` in `class Config`.
+That is the name pickle finds a class attribute by. A function's locals are found by no name, so in
+a function, and in a class a function defines, the path starts over. This applies under
+`analysis.qualified-class-attribute-names`, which the `ty-compatible` preset turns off, leaving the
+variable's name alone expected.
+
 ## Why is this bad?
 
 A mismatched name can be a typo and can make an enum's runtime representation confusing.
@@ -18,11 +25,28 @@ Enable this rule to enforce consistent enum naming.
 
 ## Examples
 
+```toml
+[analysis]
+qualified-class-attribute-names = true
+```
+
 ```python
 from enum import Enum
 
 # error: [mismatched-enum-name] "Expected "Color", got "Colour""
 Color = Enum("Colour", "RED BLUE")
+```
+
+In a class body, use the qualified name:
+
+```python
+from enum import Enum
+
+
+class Config:
+    # error: [mismatched-enum-name] "Expected "Config.Color", got "Color""
+    Color = Enum("Color", "RED BLUE")
+    Shade = Enum("Config.Shade", "LIGHT DARK")
 ```
 
 ## Fix safety

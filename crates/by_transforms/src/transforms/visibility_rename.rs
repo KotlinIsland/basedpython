@@ -704,11 +704,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            polyfilled.contains("    __Size = TypeAliasType(\"__Size\", int | str)\n"),
+            polyfilled.contains("    __Size = TypeAliasType(\"Shape.__Size\", int | str)\n"),
             "got:\n{polyfilled}"
         );
         assert!(
-            polyfilled.contains("    Sizes = TypeAliasType(\"Sizes\", list[_Shape__Size])\n"),
+            polyfilled.contains("    Sizes = TypeAliasType(\"Shape.Sizes\", list[_Shape__Size])\n"),
             "got:\n{polyfilled}"
         );
         assert!(

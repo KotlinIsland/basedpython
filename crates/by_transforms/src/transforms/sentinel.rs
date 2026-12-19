@@ -1,5 +1,7 @@
 //! lowers basedpython `sentinel A` to `A = sentinel("A")`, PEP 661's builtin, on python 3.15
-//! and later, and to `A = Sentinel("A")` from `typing_extensions` before it
+//! and later, and to `A = Sentinel("A")` from `typing_extensions` before it. in a class body
+//! the name passed is qualified by the classes, `sentinel("C.A")`, which is what pickle finds
+//! the sentinel by
 //!
 //! the parser emits the surface form as a synthetic
 //! `AnnAssign { target: A, annotation: __sentinel__, value: None }`.
@@ -15,22 +17,29 @@ use ruff_python_ast::{
 };
 use ruff_text_size::TextRange;
 
+use super::qualified_name::QualifiedNames;
 use super::repeated_underscore::WrittenNames;
 
-pub(crate) struct Sentinel {
+pub(crate) struct Sentinel<'a> {
     /// the name the constructor is written under
     constructor: String,
     /// the import that binds the constructor, `None` for the builtin. a module that binds
     /// `sentinel` itself reads the builtin under another name, which
     /// [`WrittenNames::builtin_imports`] imports
     import: Option<String>,
+    /// the name each declaration passes the constructor
+    qualified_names: &'a QualifiedNames,
     changed: Cell<bool>,
     ever_changed: Cell<bool>,
 }
 
-impl Sentinel {
+impl<'a> Sentinel<'a> {
     /// the lowering for a module that runs on `min_version` and later
-    pub(crate) fn new(written: WrittenNames, min_version: PythonVersion) -> Self {
+    pub(crate) fn new(
+        written: WrittenNames,
+        qualified_names: &'a QualifiedNames,
+        min_version: PythonVersion,
+    ) -> Self {
         let (constructor, import) = if min_version >= PythonVersion::PY315 {
             (written.builtin("sentinel"), None)
         } else {
@@ -42,6 +51,7 @@ impl Sentinel {
         Self {
             constructor,
             import,
+            qualified_names,
             changed: Cell::new(false),
             ever_changed: Cell::new(false),
         }
@@ -57,7 +67,7 @@ impl Sentinel {
     }
 }
 
-impl Transformer for Sentinel {
+impl Transformer for Sentinel<'_> {
     fn visit_stmt(&self, stmt: &mut Stmt) {
         if let Stmt::AnnAssign(node) = stmt
             && node.value.is_none()
@@ -66,6 +76,7 @@ impl Transformer for Sentinel {
             && let Expr::Name(target) = node.target.as_ref()
         {
             let name = target.id.as_str().to_owned();
+            let name_arg = self.qualified_names.qualify(node.range.start(), &name);
             let target_expr = Expr::Name(ExprName {
                 node_index: AtomicNodeIndex::NONE,
                 range: TextRange::default(),
@@ -90,7 +101,7 @@ impl Transformer for Sentinel {
                         value: StringLiteralValue::single(StringLiteral {
                             node_index: AtomicNodeIndex::NONE,
                             range: TextRange::default(),
-                            value: name.into_boxed_str(),
+                            value: name_arg.into_boxed_str(),
                             flags: StringLiteralFlags::empty()
                                 .with_quote_style(ruff_python_ast::str::Quote::Double),
                         }),
@@ -229,6 +240,118 @@ mod tests {
                 from builtins import sentinel as make
                 sentinel = 5
                 A = make(\"A\")
+            "},
+        );
+    }
+
+    /// pickle finds a class attribute by its path from the module, so a sentinel declared in a
+    /// class body is named by the classes it stands in
+    #[test]
+    fn qualified_by_the_classes_it_stands_in() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                class A:
+                    sentinel B
+                    class C:
+                        sentinel D
+                    if True:
+                        sentinel E
+            "},
+            indoc! {"
+                class A:
+                    B = sentinel(\"A.B\")
+                    class C:
+                        D = sentinel(\"A.C.D\")
+                    if True:
+                        E = sentinel(\"A.E\")
+            "},
+        );
+    }
+
+    /// a class is named in the path as the output spells it
+    #[test]
+    fn a_renamed_class_is_named_as_it_is_written() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                class A:
+                    protected class B:
+                        sentinel C
+            "},
+            indoc! {"
+                class A:
+                    class _B:
+                        C = sentinel(\"A._B.C\")
+            "},
+        );
+    }
+
+    /// nothing finds a function's locals by a path, so a function starts the path over
+    #[test]
+    fn a_function_starts_the_path_over() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                class A:
+                    def f(self):
+                        sentinel B
+                        class C:
+                            sentinel D
+            "},
+            indoc! {"
+                class A:
+                    def f(self):
+                        B = sentinel(\"B\")
+                        class C:
+                            D = sentinel(\"C.D\")
+            "},
+        );
+    }
+
+    #[test]
+    fn a_global_or_nonlocal_name_is_not_qualified() {
+        check_at(
+            PythonVersion::PY315,
+            indoc! {"
+                B = None
+                class A:
+                    global B
+                    sentinel B
+                    sentinel C
+                def f():
+                    D = None
+                    class E:
+                        nonlocal D
+                        sentinel D
+            "},
+            indoc! {"
+                B = None
+                class A:
+                    global B
+                    B = sentinel(\"B\")
+                    C = sentinel(\"A.C\")
+                def f():
+                    D = None
+                    class E:
+                        nonlocal D
+                        D = sentinel(\"D\")
+            "},
+        );
+    }
+
+    #[test]
+    fn qualified_by_the_polyfill_before_3_15() {
+        check_at(
+            PythonVersion::PY314,
+            indoc! {"
+                class A:
+                    sentinel B
+            "},
+            indoc! {"
+                from typing_extensions import Sentinel
+                class A:
+                    B = Sentinel(\"A.B\")
             "},
         );
     }

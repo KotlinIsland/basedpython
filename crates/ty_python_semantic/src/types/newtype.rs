@@ -25,7 +25,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 /// - `x`: `Type::NewTypeInstance(NewType { .. })`
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
 pub struct NewType<'db> {
-    /// The name of this NewType (e.g. `"Foo"`)
+    /// The name of this NewType (e.g. `"Foo"`), its runtime `__name__`
     #[returns(ref)]
     pub name: ast::name::Name,
 

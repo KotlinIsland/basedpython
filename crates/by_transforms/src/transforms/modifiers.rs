@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use ty_python_semantic::types::ide_support::SealedListing;
 
 use super::ast_driver::{AstPass, Fragment, PassContext, TextFunction};
+use super::qualified_name::QualifiedNames;
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
@@ -163,6 +164,8 @@ pub(crate) struct Modifiers<'src> {
     /// for each class statement that is a member of a `sealed` class, keyed by its range,
     /// the sealed classes it is a member of
     sealed_listings: &'src HashMap<TextRange, SealedListing>,
+    /// the name a `newtype` declaration passes `NewType`
+    qualified_names: &'src QualifiedNames,
     /// the classes declared `sealed`, in source order
     sealed_classes: Vec<DeclaredClass>,
     /// the members of sealed classes, in source order, each with the names of the sealed
@@ -185,6 +188,7 @@ impl<'src> Modifiers<'src> {
         source: &'src str,
         written: WrittenNames<'src>,
         sealed_listings: &'src HashMap<TextRange, SealedListing>,
+        qualified_names: &'src QualifiedNames,
         protocol_base: super::protocol_base::ProtocolBase,
     ) -> Self {
         Self {
@@ -208,6 +212,7 @@ impl<'src> Modifiers<'src> {
             needs_abstract_helper: false,
             protocol_base,
             sealed_listings,
+            qualified_names,
             sealed_classes: Vec::new(),
             sealed_members: Vec::new(),
             class_depth: 0,
@@ -780,10 +785,11 @@ impl<'src> Modifiers<'src> {
                     }
                     "__newtype__" => {
                         let value_src = self.src(value_range).to_owned();
+                        let name_arg = self.qualified_names.qualify(node.start(), &name);
                         self.needs_newtype = true;
                         self.edits.push(Fix::safe_edit(Edit::range_replacement(
                             format!(
-                                "{name} = {}(\"{name}\", {value_src})",
+                                "{name} = {}(\"{name_arg}\", {value_src})",
                                 self.written.imported("typing", "NewType")
                             ),
                             TextRange::new(stmt_start, value_range.end()),
@@ -994,6 +1000,7 @@ pub(crate) struct ModifiersPass<'src> {
     written: WrittenNames<'src>,
     /// see [`collect_sealed_listings`]
     sealed_listings: HashMap<TextRange, SealedListing>,
+    qualified_names: &'src QualifiedNames,
     is_stub: bool,
     /// whether the python the module targets has `dataclass(slots=True)`
     dataclass_slots: bool,
@@ -1009,12 +1016,14 @@ impl<'src> ModifiersPass<'src> {
         source: &'src str,
         written: WrittenNames<'src>,
         sealed_listings: HashMap<TextRange, SealedListing>,
+        qualified_names: &'src QualifiedNames,
         config: &Config,
     ) -> Self {
         Self {
             source,
             written,
             sealed_listings,
+            qualified_names,
             is_stub: config.is_stub,
             dataclass_slots: config.min_version >= PythonVersion::PY310,
             dataclass_slots_keep_class_cell: config.min_version >= PythonVersion::PY313,
@@ -1039,6 +1048,7 @@ impl AstPass for ModifiersPass<'_> {
             self.source,
             self.written,
             &self.sealed_listings,
+            self.qualified_names,
             self.protocol_base,
         );
         // a stub is never run, so it keeps the option a checker reads
@@ -2095,6 +2105,31 @@ mod tests {
         );
     }
 
+    /// pickle finds a class attribute by its path from the module, which a function's locals
+    /// have none of
+    #[test]
+    fn newtype_in_a_class_body_is_named_by_its_classes() {
+        check(
+            indoc! {"
+                class A:
+                    newtype N = int
+                    class B:
+                        newtype M = str
+                    def f(self):
+                        newtype L = int
+            "},
+            indoc! {"
+                from typing import NewType
+                class A:
+                    N = NewType(\"A.N\", int)
+                    class B:
+                        M = NewType(\"A.B.M\", str)
+                    def f(self):
+                        L = NewType(\"L\", int)
+            "},
+        );
+    }
+
     #[test]
     fn public_def() {
         check("public def foo(): ...\n", "def foo(): ...\n");
@@ -2275,8 +2310,8 @@ mod tests {
             indoc! {"
                 from typing_extensions import TypeAliasType
                 class A:
-                    __W = TypeAliasType(\"__W\", int)
-                    V = TypeAliasType(\"V\", list[_A__W])
+                    __W = TypeAliasType(\"A.__W\", int)
+                    V = TypeAliasType(\"A.V\", list[_A__W])
 
                     def f(self, w: _A__W) -> V:
                         return [w]

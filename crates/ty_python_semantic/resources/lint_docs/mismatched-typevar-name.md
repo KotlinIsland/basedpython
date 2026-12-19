@@ -3,11 +3,23 @@
 Checks whether the name passed to `TypeVar` differs from the assigned variable, or if ty cannot
 determine the value of a string passed to the `name` argument.
 
+In a class body, the expected name is the variable's name qualified by the names of the enclosing
+classes, back to the nearest function or the module: `"Config.T"` for `T` in `class Config`. That is
+the name pickle finds a class attribute by. A function's locals are found by no name, so in a
+function, and in a class a function defines, the path starts over. This applies under
+`analysis.qualified-class-attribute-names`, which the `ty-compatible` preset turns off, leaving the
+variable's name alone expected.
+
 ## Why is this bad?
 
 A mismatched name can be a typo and can make a `TypeVar`'s runtime representation confusing.
 
 ## Examples
+
+```toml
+[analysis]
+qualified-class-attribute-names = true
+```
 
 ```python
 from typing import TypeVar
@@ -19,6 +31,18 @@ T = TypeVar("U")
 def f(x: str):
     # error: "Cannot verify that a value of type `str` matches "U""
     U = TypeVar(x)
+```
+
+In a class body, use the qualified name:
+
+```python
+from typing import TypeVar
+
+
+class Config:
+    # error: "Expected "Config.T", got "T""
+    T = TypeVar("T")
+    U = TypeVar("Config.U")
 ```
 
 ## Fix safety

@@ -7,7 +7,7 @@ use crate::{
             DynamicNamedTupleAnchor, DynamicNamedTupleLiteral, NamedTupleField, NamedTupleSpec,
         },
         diagnostic::{
-            INVALID_ARGUMENT_TYPE, INVALID_NAMED_TUPLE, MISMATCHED_NAMEDTUPLE_NAME,
+            ExpectedName, INVALID_ARGUMENT_TYPE, INVALID_NAMED_TUPLE, MISMATCHED_NAMEDTUPLE_NAME,
             MISSING_ARGUMENT, PARAMETER_ALREADY_ASSIGNED, TOO_MANY_POSITIONAL_ARGUMENTS,
             UNKNOWN_ARGUMENT, report_mismatched_type_name,
         },
@@ -357,7 +357,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     &MISMATCHED_NAMEDTUPLE_NAME,
                     name_arg,
                     kind,
-                    &assigned_name,
+                    &ExpectedName::plain(&assigned_name),
                     Ok(actual_name),
                     is_identifier(&assigned_name).then_some(Applicability::Unsafe),
                 );

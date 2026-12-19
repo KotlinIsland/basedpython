@@ -329,14 +329,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         if valid_name_type
             && let Some(definition) = definition
             && let Some(assigned_name) = definition.name(db)
-            && Some(assigned_name.as_str()) != name
+            && let expected_name = self.expected_definition_name(definition, &assigned_name)
+            && Some(&*expected_name) != name
         {
             report_mismatched_type_name(
                 &self.context,
                 &MISMATCHED_TYPEDDICT_NAME,
                 name_arg,
                 "TypedDict",
-                &assigned_name,
+                &expected_name,
                 name.ok_or(name_type),
                 Some(Applicability::Safe),
             );

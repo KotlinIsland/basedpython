@@ -14,9 +14,9 @@ use crate::{
         constraints::ConstraintSetBuilder,
         context::InferContext,
         diagnostic::{
-            INVALID_ARGUMENT_TYPE, INVALID_BASE, MISMATCHED_ENUM_NAME, MISSING_ARGUMENT,
-            PARAMETER_ALREADY_ASSIGNED, TOO_MANY_POSITIONAL_ARGUMENTS, UNKNOWN_ARGUMENT,
-            report_mismatched_type_name,
+            ExpectedName, INVALID_ARGUMENT_TYPE, INVALID_BASE, MISMATCHED_ENUM_NAME,
+            MISSING_ARGUMENT, PARAMETER_ALREADY_ASSIGNED, TOO_MANY_POSITIONAL_ARGUMENTS,
+            UNKNOWN_ARGUMENT, report_mismatched_type_name,
         },
         enums::{EnumAutoHistory, enum_marker_class, enum_wrapper_value, is_enum_descriptor},
         infer::TypeInferenceBuilder,
@@ -387,17 +387,25 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             ));
         }
 
+        // basedpython: a `qualname` argument names the enum for pickle itself, which leaves
+        // the class its own name, as `Enum("Color", "RED", qualname="C.Color")` in `class C`
+        let has_qualname = call_expr.arguments.find_keyword("qualname").is_some();
         if let Some(actual_name) = name
             && let Some(definition) = definition
             && let Some(assigned_name) = definition.name(db)
-            && assigned_name.as_str() != actual_name
+            && let expected_name = if has_qualname {
+                ExpectedName::plain(&assigned_name)
+            } else {
+                self.expected_definition_name(definition, &assigned_name)
+            }
+            && *expected_name != *actual_name
         {
             report_mismatched_type_name(
                 &self.context,
                 &MISMATCHED_ENUM_NAME,
                 name_arg,
                 base_class.name(env.python_version(db)),
-                &assigned_name,
+                &expected_name,
                 Ok(actual_name),
                 Some(Applicability::Unsafe),
             );

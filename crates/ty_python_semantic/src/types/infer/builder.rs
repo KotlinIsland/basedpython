@@ -89,7 +89,7 @@ use crate::types::definition_resolution::AttributeRead;
 use crate::types::diagnostic::{
     self, ABSTRACT_CLASS_INSTANTIATION, AMBIGUOUS_CONVERSION, AMBIGUOUS_EXTENSION_MEMBER,
     AssignmentDeclaration, CONFLICTING_DECLARATIONS, CYCLIC_TYPE_ALIAS_DEFINITION,
-    DYNAMIC_FUNCTION_DECORATOR_RETURN, ERASED_CAST_ARGUMENT, FINAL_ON_VARIABLE,
+    DYNAMIC_FUNCTION_DECORATOR_RETURN, ERASED_CAST_ARGUMENT, ExpectedName, FINAL_ON_VARIABLE,
     GeneratorMismatchKind, IMPLICIT_DECLARATION, INACCESSIBLE_MEMBER, INEFFECTIVE_FINAL,
     INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS, INVALID_DECLARATION,
     INVALID_ENUM_MEMBER_ANNOTATION, INVALID_FIELD_LOOKUP, INVALID_MODEL_DEFINITION,
@@ -5358,13 +5358,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         };
 
-        if name != Some(target_name.as_str()) {
+        let expected_name = self.expected_definition_name(definition, target_name);
+        if name != Some(&*expected_name) {
             report_mismatched_type_name(
                 &self.context,
                 &MISMATCHED_NEWTYPE_NAME,
                 &arguments.args[0],
                 "NewType",
-                target_name,
+                &expected_name,
                 name.ok_or(name_param_ty),
                 Some(Applicability::Safe),
             );
@@ -5373,11 +5374,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Inference of `tp` must be deferred, to avoid cycles.
         self.deferred.insert(definition);
 
+        // basedpython: `NewType("A.N", int)` takes the qualified name pickle finds it by for its
+        // `__qualname__`, and the part after the last dot for its `__name__`, which is the name
+        // it is shown by
+        let name = name.unwrap_or(target_name.as_str());
+        let name = name.rsplit_once('.').map_or(name, |(_, name)| name);
         Type::KnownInstance(KnownInstanceType::NewType(NewType::new(
-            db,
-            name.unwrap_or(target_name.as_str()),
-            definition,
-            None,
+            db, name, definition, None,
         )))
     }
 
@@ -5443,16 +5446,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let name = name_literal.value.to_str();
-        let expected_name = self.expected_sentinel_name(name, target_name);
+        let expected_name = if self.expects_qualified_class_attribute_names() {
+            self.expected_definition_name(definition, target_name)
+        } else {
+            ExpectedName {
+                name: self.expected_sentinel_name(name, target_name),
+                qualified: false,
+            }
+        };
 
-        if name != expected_name
+        if name != &*expected_name
             && let Some(builder) = self
                 .context
                 .report_lint(&MISMATCHED_SENTINEL_NAME, name_arg)
         {
             let mut diagnostic = builder.into_diagnostic(format_args!(
-                "The name passed to `{}` does not match the variable it is assigned to",
+                "The name passed to `{}` does not match the variable it is assigned to{}",
                 KnownClass::Sentinel.name(self.program_environment().python_version(self.db())),
+                expected_name.qualification(),
             ));
             diagnostic.set_primary_annotation_message(format_args!(
                 "Expected \"{expected_name}\", got \"{name}\""
@@ -5478,11 +5489,76 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         )))
     }
 
-    /// Returns the expected name for a sentinel assigned to `target_name`. If the supplied name
-    /// contains a dot, prefix `target_name` with the names of all enclosing classes.
+    /// basedpython: the name a functional typing definition, `definition`, binding `target_name`
+    /// is expected to pass its factory: `target_name` qualified by the classes it is nested in,
+    /// back to the nearest function or the module. pickle finds a class attribute by that path
+    /// from its module and finds nothing in a function's locals, so a function starts it over
     ///
-    /// The caller checks [`Self::sentinel_definition_scope_is_supported`], so every scope
-    /// between the definition and the module is a class scope.
+    /// ```python
+    /// class A:
+    ///     class B:
+    ///         N = NewType("A.B.N", int)
+    ///
+    /// def f():
+    ///     class C:
+    ///         N = NewType("C.N", int)
+    ///     M = NewType("M", int)
+    /// ```
+    ///
+    /// a `global` or `nonlocal` name binds in the module or a function, wherever it is
+    /// assigned, so it is expected unqualified. so is every definition where the file doesn't
+    /// expect qualified names, which is a `.py` file without
+    /// `analysis.qualified-class-attribute-names`
+    fn expected_definition_name<'a>(
+        &self,
+        definition: Definition<'db>,
+        target_name: &'a str,
+    ) -> ExpectedName<'a> {
+        let db = self.db();
+        let file_scope = definition.file_scope(db);
+        if !self.expects_qualified_class_attribute_names()
+            || self
+                .index
+                .place_table(file_scope)
+                .place(definition.place(db))
+                .as_symbol()
+                .is_some_and(|symbol| symbol.is_global() || symbol.is_nonlocal())
+        {
+            return ExpectedName::plain(target_name);
+        }
+        let module = self.module();
+        // nesting deeper than `Outer.Middle.Inner.N` is rare, so four components are kept
+        // inline: three enclosing classes and the definition itself
+        let mut components = SmallVec::<[&str; 4]>::new();
+        for (_, scope) in self.index.ancestor_scopes(file_scope) {
+            match scope.node() {
+                NodeWithScopeKind::Class(class) => {
+                    components.push(class.node(module).name.as_str());
+                }
+                // the scope of a generic class's type parameters stands between its body and
+                // the scope the class is defined in
+                _ if scope.kind() == ScopeKind::TypeParams => {}
+                _ => break,
+            }
+        }
+        if components.is_empty() {
+            return ExpectedName::plain(target_name);
+        }
+        components.reverse();
+        components.push(target_name);
+        ExpectedName::qualified(components.join("."))
+    }
+
+    /// basedpython: whether a functional typing definition in a class body is expected to be
+    /// named by the classes it stands in: always in a `.by` file, whose lowering writes that
+    /// name, and in a `.py` file under `analysis.qualified-class-attribute-names`
+    fn expects_qualified_class_attribute_names(&self) -> bool {
+        self.is_basedpython_file() || self.settings().qualified_class_attribute_names
+    }
+
+    /// the name a sentinel binding `target_name` is expected to be passed, where the file
+    /// doesn't expect qualified names: `target_name`, or where the sentinel is passed a dotted
+    /// `name`, `target_name` qualified by the classes it is nested in
     fn expected_sentinel_name<'a>(&self, name: &str, target_name: &'a str) -> Cow<'a, str> {
         let scope = self.scope.file_scope_id(self.db());
         if !name.contains('.') || scope.is_global() {
@@ -5767,13 +5843,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             );
         };
 
-        if name != Some(target_name.as_str()) {
+        let expected_name = self.expected_definition_name(definition, target_name);
+        if name != Some(&*expected_name) {
             report_mismatched_type_name(
                 &self.context,
                 &MISMATCHED_TYPE_ALIAS_NAME,
                 name_arg,
                 "TypeAliasType",
-                target_name,
+                &expected_name,
                 name.ok_or(name_param_ty),
                 Some(Applicability::Safe),
             );

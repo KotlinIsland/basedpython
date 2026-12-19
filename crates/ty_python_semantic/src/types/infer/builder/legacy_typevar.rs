@@ -317,13 +317,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &MISMATCHED_TYPEVARTUPLE_NAME,
             ),
         };
-        if name_param != Some(target_name.id.as_str()) {
+        let expected_name = self.expected_definition_name(definition, &target_name.id);
+        if name_param != Some(&*expected_name) {
             report_mismatched_type_name(
                 &self.context,
                 mismatch_lint,
                 name_arg,
                 name,
-                &target_name.id,
+                &expected_name,
                 name_param.ok_or(name_param_ty),
                 Some(Applicability::Safe),
             );

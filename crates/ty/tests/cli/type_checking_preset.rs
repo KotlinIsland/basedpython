@@ -290,6 +290,54 @@ fn ty_compatible_disables_strict_generic_narrowing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `NewType` in a class body is expected to be named by its class by default, and by the
+/// variable alone under `ty-compatible`
+#[test]
+fn ty_compatible_expects_an_unqualified_class_attribute_name() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from typing import NewType
+
+            class C:
+                Id = NewType("Id", int)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    warning[mismatched-newtype-name]: The name passed to `NewType` must match the variable it is assigned to, qualified by its enclosing classes
+     --> test.py:5:18
+      |
+    5 |     Id = NewType("Id", int)
+      |                  ^^^^ Expected "C.Id", got "Id"
+    help: Use `"C.Id"` as the name
+      |
+    4 | class C:
+      -     Id = NewType("Id", int)
+    5 +     Id = NewType("C.Id", int)
+      |
+    note: This is an unsafe fix and may change runtime behavior
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    "#);
+
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// The `analysis` table still wins over the preset it started from
 #[test]
 fn analysis_beats_the_preset() -> anyhow::Result<()> {

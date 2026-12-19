@@ -1,8 +1,11 @@
 ## What it does
 
 Checks for `builtins.sentinel` and `typing_extensions.Sentinel` definitions whose `name` argument
-does not match the variable they are assigned to. In class scope, the name can be unqualified or
-include the full enclosing class path.
+does not match the variable they are assigned to. In a class body, the expected name is the
+variable's name qualified by the names of the enclosing classes, such as `"Container.UNSET"` for
+`UNSET` in `class Container`. That is the name pickle finds a class attribute by. This applies under
+`analysis.qualified-class-attribute-names`, which the `ty-compatible` preset turns off, leaving the
+variable's name alone or its full class path expected.
 
 ## Why is this bad?
 
@@ -18,13 +21,22 @@ Enable this rule to enforce consistent sentinel naming.
 
 ## Examples
 
+```toml
+[analysis]
+qualified-class-attribute-names = true
+```
+
 ```python
 from typing_extensions import Sentinel
 
 MISSING = Sentinel("OTHER")  # error: [mismatched-sentinel-name]
+
+
+class Container:
+    UNSET = Sentinel("UNSET")  # error: [mismatched-sentinel-name]
 ```
 
-Use a matching name instead:
+Use a matching name instead, qualified by the class path in a class body:
 
 ```python
 from typing_extensions import Sentinel

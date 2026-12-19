@@ -241,6 +241,7 @@ Settings: Settings {
         checked_operator_operands: true,
         float_literal_types: true,
         precise_raising_literal_operations: true,
+        qualified_class_attribute_names: true,
         lexical_return_callable_typevars: false,
         lexical_return_callable_typevars_in_typeshed: false,
         python_exception_tracking: true,

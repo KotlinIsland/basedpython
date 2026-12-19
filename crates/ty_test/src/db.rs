@@ -463,6 +463,9 @@ impl std::ops::Deref for MdtestRuleSelection {
 /// So is `bivariant-unused-type-parameters`: the files inherited from ty write a generic whose
 /// type parameter nothing mentions as a stand-in for any generic, and rely on the spec's
 /// covariance for it.
+///
+/// So is `qualified-class-attribute-names`: the files inherited from ty name a `NewType`, a
+/// `TypeVar` and the rest in a class body by the variable alone.
 fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
     AnalysisSettings {
         sound_types: false,
@@ -471,6 +474,7 @@ fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
         precise_raising_literal_operations: false,
         strict_generic_narrowing: false,
         bivariant_unused_type_parameters: false,
+        qualified_class_attribute_names: false,
         // upstream's python tests are about something else, and tracking would move what
         // they see after every `with` statement. a test asks for it in its own section
         python_exception_tracking: false,
@@ -504,6 +508,7 @@ fn mdtest_analysis_settings(
         checked_operator_operands: checked_operator_operands_default,
         float_literal_types: float_literal_types_default,
         precise_raising_literal_operations: precise_raising_literal_operations_default,
+        qualified_class_attribute_names: qualified_class_attribute_names_default,
         lexical_return_callable_typevars: lexical_return_callable_typevars_default,
         lexical_return_callable_typevars_in_typeshed:
             lexical_return_callable_typevars_in_typeshed_default,
@@ -597,6 +602,9 @@ fn mdtest_analysis_settings(
         precise_raising_literal_operations: options
             .precise_raising_literal_operations
             .unwrap_or(precise_raising_literal_operations_default),
+        qualified_class_attribute_names: options
+            .qualified_class_attribute_names
+            .unwrap_or(qualified_class_attribute_names_default),
         lexical_return_callable_typevars: options
             .lexical_return_callable_typevars
             .unwrap_or(lexical_return_callable_typevars_default),

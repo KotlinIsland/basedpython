@@ -72,6 +72,7 @@ pub(crate) mod properties;
 pub(crate) mod protocol_base;
 pub(crate) mod protocol_type;
 pub(crate) mod python_scopes;
+pub(crate) mod qualified_name;
 pub(crate) mod quotes;
 pub(crate) mod raises_clause;
 pub(crate) mod reified_class;

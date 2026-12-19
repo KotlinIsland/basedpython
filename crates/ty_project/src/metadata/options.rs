@@ -3327,6 +3327,51 @@ pub struct AnalysisOptions {
     )]
     pub precise_raising_literal_operations: Option<bool>,
 
+    /// Whether a functional typing definition in a class body is expected to be named by the
+    /// classes it stands in. This is a basedpython feature.
+    ///
+    /// pickle finds a class attribute by its path from the module, so that is the name the
+    /// factory is expected to be passed:
+    ///
+    /// ```python
+    /// class Config:
+    ///     UserId = NewType("Config.UserId", int)
+    ///     T = TypeVar("Config.T")
+    ///
+    ///     class Inner:
+    ///         MISSING = sentinel("Config.Inner.MISSING")
+    /// ```
+    ///
+    /// The path runs back to the nearest function or the module: pickle finds nothing among a
+    /// function's locals, so a definition in a function is expected to be named by its own name,
+    /// and one in a class the function defines by that class's path. A name the class body
+    /// declares `global` or `nonlocal` binds elsewhere and is expected unqualified, and so is an
+    /// enum given a `qualname`. It applies to
+    /// [`mismatched-newtype-name`](rules.md#mismatched-newtype-name),
+    /// [`mismatched-typevar-name`](rules.md#mismatched-typevar-name),
+    /// [`mismatched-paramspec-name`](rules.md#mismatched-paramspec-name),
+    /// [`mismatched-typevartuple-name`](rules.md#mismatched-typevartuple-name),
+    /// [`mismatched-type-alias-name`](rules.md#mismatched-type-alias-name),
+    /// [`mismatched-typeddict-name`](rules.md#mismatched-typeddict-name),
+    /// [`mismatched-enum-name`](rules.md#mismatched-enum-name) and
+    /// [`mismatched-sentinel-name`](rules.md#mismatched-sentinel-name).
+    ///
+    /// When set to `false`, the definition is expected to be named by the variable alone, and a
+    /// sentinel by the variable alone or qualified by its classes. A `.by` file expects the
+    /// qualified name either way, as that is the name its lowering writes.
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Expect `N = NewType("N", int)` in a class body
+        qualified-class-attribute-names = false
+        "#
+    )]
+    pub qualified_class_attribute_names: Option<bool>,
+
     /// Whether a type variable that only appears in a function's returned callable stays bound to
     /// the function, as it is written.
     ///
@@ -3703,6 +3748,7 @@ impl Combine for AnalysisOptions {
             checked_operator_operands,
             float_literal_types,
             precise_raising_literal_operations,
+            qualified_class_attribute_names,
             python_exception_tracking,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
@@ -3747,6 +3793,8 @@ impl Combine for AnalysisOptions {
         self.float_literal_types.combine_with(float_literal_types);
         self.precise_raising_literal_operations
             .combine_with(precise_raising_literal_operations);
+        self.qualified_class_attribute_names
+            .combine_with(qualified_class_attribute_names);
         self.python_exception_tracking
             .combine_with(python_exception_tracking);
         self.lexical_return_callable_typevars
@@ -3836,6 +3884,7 @@ impl AnalysisOptions {
             checked_operator_operands,
             float_literal_types,
             precise_raising_literal_operations,
+            qualified_class_attribute_names,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             python_exception_tracking,
@@ -3877,6 +3926,7 @@ impl AnalysisOptions {
             checked_operator_operands: checked_operator_operands_default,
             float_literal_types: float_literal_types_default,
             precise_raising_literal_operations: precise_raising_literal_operations_default,
+            qualified_class_attribute_names: qualified_class_attribute_names_default,
             lexical_return_callable_typevars: lexical_return_callable_typevars_default,
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed_default,
@@ -3955,6 +4005,8 @@ impl AnalysisOptions {
             float_literal_types: float_literal_types.unwrap_or(float_literal_types_default),
             precise_raising_literal_operations: precise_raising_literal_operations
                 .unwrap_or(precise_raising_literal_operations_default),
+            qualified_class_attribute_names: qualified_class_attribute_names
+                .unwrap_or(qualified_class_attribute_names_default),
             lexical_return_callable_typevars: lexical_return_callable_typevars
                 .unwrap_or(lexical_return_callable_typevars_default),
             lexical_return_callable_typevars_in_typeshed:

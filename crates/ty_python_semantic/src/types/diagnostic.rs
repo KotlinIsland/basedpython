@@ -68,6 +68,7 @@ use ruff_python_ast::{
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::fmt::{self, Formatter};
 use ty_module_resolver::{
     KnownModule, Module, ModuleName, SearchPath, file_to_module, resolve_real_shadowable_module,
@@ -6248,12 +6249,61 @@ fn erased_type_check_diagnostic<'ctx, 'db>(
 /// for example when the factory would reject `expected_name`. With `Some(applicability)`,
 /// [`add_mismatched_name_fix`] suggests replacing `name_arg` with a string literal containing
 /// `expected_name` and may mark the edit unsafe depending on the argument and its scope.
+/// basedpython: the name a `mismatched-*-name` rule expects a definition to pass its factory
+pub(crate) struct ExpectedName<'a> {
+    pub(crate) name: Cow<'a, str>,
+    /// whether `name` is the variable's name qualified by the classes the definition stands in,
+    /// which the diagnostic's message then says
+    pub(crate) qualified: bool,
+}
+
+impl<'a> ExpectedName<'a> {
+    /// the variable's name alone
+    pub(crate) fn plain(name: &'a str) -> Self {
+        Self {
+            name: Cow::Borrowed(name),
+            qualified: false,
+        }
+    }
+
+    /// the variable's name qualified by the classes the definition stands in
+    pub(crate) fn qualified(name: String) -> Self {
+        Self {
+            name: Cow::Owned(name),
+            qualified: true,
+        }
+    }
+
+    /// what a diagnostic's message adds after "the variable it is assigned to"
+    pub(crate) fn qualification(&self) -> &'static str {
+        if self.qualified {
+            ", qualified by its enclosing classes"
+        } else {
+            ""
+        }
+    }
+}
+
+impl fmt::Display for ExpectedName<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl std::ops::Deref for ExpectedName<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
 pub(crate) fn report_mismatched_type_name<'db>(
     context: &InferContext<'db, '_>,
     rule: &'static LintMetadata,
     name_arg: &ast::Expr,
     constructor: impl fmt::Display,
-    expected_name: &str,
+    expected_name: &ExpectedName<'_>,
     actual_name: Result<&str, Type<'db>>,
     fix_applicability: Option<Applicability>,
 ) {
@@ -6261,7 +6311,7 @@ pub(crate) fn report_mismatched_type_name<'db>(
     // for a matching literal. Check its value directly so applying the fix clears the diagnostic.
     if actual_name.is_err()
         && let ast::Expr::StringLiteral(literal) = name_arg
-        && literal.value == *expected_name
+        && literal.value == **expected_name
     {
         return;
     }
@@ -6270,7 +6320,8 @@ pub(crate) fn report_mismatched_type_name<'db>(
         return;
     };
     let mut diagnostic = builder.into_diagnostic(format_args!(
-        "The name passed to `{constructor}` must match the variable it is assigned to"
+        "The name passed to `{constructor}` must match the variable it is assigned to{}",
+        expected_name.qualification(),
     ));
     match actual_name {
         Ok(actual_name) => {
@@ -6322,8 +6373,9 @@ pub(super) fn add_mismatched_name_fix(
         ast::Expr::StringLiteral(literal) => !literal.value.is_implicit_concatenated(),
         _ => false,
     };
-    // Using the local name can break pickling when pickle needs a class-qualified name
-    // like "C.Id" or the module-level name bound to a factory function's return value.
+    // basedpython: outside module scope, changing the name changes what pickle looks the object
+    // up by: a class attribute's class-qualified name like "C.Id", or the module-level name a
+    // factory function's caller binds its return value to, which the local name is not
     let applicability = if simple_argument
         && (context.scope().file_scope_id(db).is_global() || context.in_stub())
     {

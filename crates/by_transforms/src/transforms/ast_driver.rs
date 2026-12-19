@@ -48,13 +48,13 @@ use super::{
     implicit_typing, inferred_annotation, inferred_base_arguments, init_method, just_float,
     kw_subscript, literal_string, literal_types, local_once, main_function, match_type, modifiers,
     module_api, mutable_defaults, name_rewrites, none_chain, operand_guard, optional_type,
-    overload, parametric_is, postfix_await, propagate, properties, protocol_type, raises_clause,
-    reified_class, reified_generic, repeated_underscore, runtime_union, runtime_variance, sentinel,
-    some_ctor, soundness, statement_expression, static_resource, string_tag, super_keyword,
-    symbolic_type_op, synthesized_types, template_expression, template_type, top_star,
-    trailing_lambda, tuple_index, type_fn, type_is, type_reification, typed_dict_literal,
-    typed_lambda, typeof_keyword, unique_loop_bindings, unpack, use_site_variance,
-    visibility_rename,
+    overload, parametric_is, postfix_await, propagate, properties, protocol_type, qualified_name,
+    raises_clause, reified_class, reified_generic, repeated_underscore, runtime_union,
+    runtime_variance, sentinel, some_ctor, soundness, statement_expression, static_resource,
+    string_tag, super_keyword, symbolic_type_op, synthesized_types, template_expression,
+    template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is, type_reification,
+    typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings, unpack,
+    use_site_variance, visibility_rename,
 };
 use crate::Config;
 use crate::columns::Runs;
@@ -1816,6 +1816,12 @@ pub(crate) fn run_against_source<'a>(
         &visibility_rewrites.names,
     ));
     written.bind_all(polyfilled.declared_names());
+    let qualified_names = qualified_name::QualifiedNames::collect(
+        source_ref,
+        written,
+        parsed_handle.suite(),
+        &visibility_rewrites.names,
+    );
     let name_rewrites = name_rewrites::NameRewrites::collect(
         parsed_handle.suite(),
         &semantic_model,
@@ -1933,7 +1939,7 @@ pub(crate) fn run_against_source<'a>(
 
     let decorated_binding_pass = decorated_binding::DecoratedBindingPass::new(source_ref, written);
 
-    let sentinel_inner = sentinel::Sentinel::new(written, config.min_version);
+    let sentinel_inner = sentinel::Sentinel::new(written, &qualified_names, config.min_version);
     let sentinel_pass = VisitorPass {
         inner: &sentinel_inner,
         changed_cell: sentinel_inner.changed_cell(),
@@ -2009,6 +2015,7 @@ pub(crate) fn run_against_source<'a>(
         source_ref,
         written,
         modifiers::collect_sealed_listings(parsed_handle.suite(), &semantic_model),
+        &qualified_names,
         config,
     );
     let dunder_all_pass = dunder_all::DunderAllPass::new(
@@ -2109,8 +2116,14 @@ pub(crate) fn run_against_source<'a>(
         optional_type::OptionalTypePass::new(source_ref, written, config.min_version);
     let runtime_union_pass =
         runtime_union::RuntimeUnionPass::new(written, config.min_version, config.float_literals);
-    let generics_pass =
-        generics::GenericPolyfillPass::new(source_ref, written, quotes, config.clone(), polyfilled);
+    let generics_pass = generics::GenericPolyfillPass::new(
+        source_ref,
+        written,
+        quotes,
+        &qualified_names,
+        config.clone(),
+        polyfilled,
+    );
     let soundness_pass = soundness::SoundnessPass::new(source_ref, written, config);
     let operand_guard_pass =
         operand_guard::OperandGuardPass::new(source_ref, written, &default_markers);
