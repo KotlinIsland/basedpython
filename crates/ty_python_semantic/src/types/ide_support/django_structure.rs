@@ -251,6 +251,18 @@ pub fn class_attribute_function<'db>(
     Some(function.definition(db))
 }
 
+/// the first of `bases`, by qualified name, that the class a `class` statement makes is or
+/// inherits every one of `members` from unchanged, as its index in `bases` (see
+/// [`django::inherited_unchanged`])
+pub(crate) fn class_inherits_unchanged<'db>(
+    db: &'db dyn Db,
+    class: Definition<'db>,
+    bases: &[&str],
+    members: &[&str],
+) -> Option<usize> {
+    django::inherited_unchanged(db, static_class(db, class)?, bases, members)
+}
+
 /// the `class` statement of the class what `expr` is an instance of, where the checker knows it
 pub(crate) fn instance_class_definition<'db>(
     model: &SemanticModel<'db>,

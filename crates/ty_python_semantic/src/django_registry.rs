@@ -21,6 +21,7 @@ mod admin_uses;
 pub mod facts;
 pub mod setting_paths;
 pub mod settings;
+pub mod template_engines;
 
 use compact_str::CompactString;
 use ruff_db::files::File;
@@ -47,7 +48,7 @@ use facts::{
 use settings::{SettingRead, Value, module_settings};
 
 /// the setting that lists the installed apps
-const INSTALLED_APPS: &str = "INSTALLED_APPS";
+pub(crate) const INSTALLED_APPS: &str = "INSTALLED_APPS";
 /// the module holding django's default for every setting
 pub(crate) const GLOBAL_SETTINGS: &str = "django.conf.global_settings";
 

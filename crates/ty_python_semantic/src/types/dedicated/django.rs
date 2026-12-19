@@ -37,7 +37,7 @@ use crate::django_registry::facts::{
 use crate::django_registry::settings::Value as SettingValue;
 use crate::django_registry::{
     InstalledAppLabels, MODELS_MODULE, Settings, admin_instances, admin_setup,
-    installed_app_labels, project_registry,
+    installed_app_labels, project_registry, qualified_name,
 };
 use crate::place::{
     ModuleGlobals, Place, imported_symbol, known_module_symbol, place_from_bindings,
@@ -14977,6 +14977,40 @@ pub(crate) fn class_attribute<'db>(
         }
     }
     Ok(None)
+}
+
+/// the first class along `class`'s mro that is one of `bases`, by qualified name, as its index in
+/// `bases`, where no class before it binds any of `members` in its body, so that `class` takes
+/// every one of them from that base. `None` where it is none of them, a class before it binds or
+/// may bind one, or the mro can't be read
+pub(crate) fn inherited_unchanged<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    bases: &[&str],
+    members: &[&str],
+) -> Option<usize> {
+    let env = &ProgramEnvironment::from_scope(class.body_scope(db));
+    for base in class.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base.class_literal(db).as_static()?,
+            ClassBase::Protocol | ClassBase::Generic | ClassBase::TypedDict(_) => continue,
+            _ => return None,
+        };
+        if let Some(name) = qualified_name(db, base.definition(db))
+            && let Some(found) = bases.iter().position(|known| *known == name)
+        {
+            return Some(found);
+        }
+        if members.iter().any(|member| {
+            !matches!(
+                end_of_body_binding(db, env, base, member),
+                EndOfBodyBinding::Unbound
+            )
+        }) {
+            return None;
+        }
+    }
+    None
 }
 
 /// what the `to` argument of the relation field `definition` assigns names, read
