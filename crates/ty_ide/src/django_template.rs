@@ -122,6 +122,15 @@ pub fn is_django_template_path(path: &SystemPath) -> bool {
             .any(|ancestor| ancestor.file_name() == Some(TEMPLATE_DIRECTORY))
 }
 
+/// whether the template services answer for `file` as for a django template
+///
+/// a file another engine renders, jinja's above all, is answered as nothing rather than as
+/// django: everything here reads django's tags and filters, which a jinja template's correct
+/// code does not use (see [`engines::rendering`])
+fn served(db: &dyn Db, file: File) -> bool {
+    engines::rendering(db, file).is_served()
+}
+
 /// the index of `file`, parsed as a django template
 ///
 /// the query is tracked so that the several ide features that need it — the
@@ -141,6 +150,9 @@ pub fn django_template_semantic_tokens(
     file: File,
     range: Option<TextRange>,
 ) -> SemanticTokens {
+    if !served(db, file) {
+        return SemanticTokens::new(Vec::new());
+    }
     let source = source_text(db, file);
     SemanticTokens::new(semantic_tokens::semantic_tokens(
         db,
@@ -156,6 +168,9 @@ pub fn django_template_goto_definition(
     file: File,
     offset: TextSize,
 ) -> Option<RangedValue<NavigationTargets>> {
+    if !served(db, file) {
+        return None;
+    }
     let source = source_text(db, file);
     goto::goto_definition(db, file, template_index(db, file), source.as_str(), offset)
 }
@@ -166,12 +181,18 @@ pub fn django_template_hover(
     file: File,
     offset: TextSize,
 ) -> Option<RangedValue<TemplateHover>> {
+    if !served(db, file) {
+        return None;
+    }
     let source = source_text(db, file);
     hover::hover(db, file, template_index(db, file), source.as_str(), offset)
 }
 
 /// the outline of `file`, read as a django template
 pub fn django_template_document_symbols(db: &dyn Db, file: File) -> Vec<TemplateSymbol> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     symbols::document_symbols(template_index(db, file))
 }
 
@@ -185,6 +206,9 @@ pub(crate) fn django_workspace_symbols(
 
 /// the foldable ranges of `file`, read as a django template
 pub fn django_template_folding_ranges(db: &dyn Db, file: File) -> Vec<FoldingRange> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     let source = source_text(db, file);
     folding::folding_ranges(template_index(db, file), source.as_str())
 }
@@ -324,6 +348,9 @@ pub(crate) fn django_template_code_actions(
     range: TextRange,
     lint: LintId,
 ) -> Vec<QuickFix> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     let source = source_text(db, file);
     diagnostics::code_actions(
         db,
@@ -347,6 +374,9 @@ pub fn django_prepare_rename(
     offset: TextSize,
     template: bool,
 ) -> Option<PreparedTemplateRename> {
+    if template && !served(db, file) {
+        return None;
+    }
     rename::prepare(db, file, offset, template)
 }
 
@@ -358,6 +388,9 @@ pub fn django_rename(
     new_name: &str,
     template: bool,
 ) -> Option<TemplateRenameOutcome> {
+    if template && !served(db, file) {
+        return None;
+    }
     rename::rename(db, file, offset, new_name, template)
 }
 
@@ -374,6 +407,9 @@ pub fn django_references(
     include_declaration: bool,
     template: bool,
 ) -> Option<Vec<ReferenceTarget>> {
+    if template && !served(db, file) {
+        return None;
+    }
     references::references(db, file, offset, include_declaration, template)
 }
 
@@ -385,6 +421,9 @@ pub fn django_template_signature_help(
     file: File,
     offset: TextSize,
 ) -> Option<TemplateSignature> {
+    if !served(db, file) {
+        return None;
+    }
     let source = source_text(db, file);
     signature_help::signature_help(db, env, template_index(db, file), source.as_str(), offset)
 }
@@ -397,6 +436,9 @@ pub fn django_template_inlay_hints(
     range: TextRange,
     settings: &InlayHintSettings,
 ) -> Vec<TemplateInlayHint> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     let source = source_text(db, file);
     inlay_hints::inlay_hints(
         db,
@@ -440,6 +482,9 @@ pub(crate) fn sets_django_up(db: &dyn Db, conftest: File) -> bool {
 /// this is the view side of the join: a template is told what renders it, which
 /// is the one thing about itself it cannot say.
 pub fn django_template_code_lenses(db: &dyn Db, file: File) -> Vec<DjangoCodeLens> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     code_lens::template_code_lenses(db, file)
 }
 
@@ -458,6 +503,9 @@ pub fn django_template_completions(
     file: File,
     offset: TextSize,
 ) -> Vec<TemplateCompletion> {
+    if !served(db, file) {
+        return Vec::new();
+    }
     let source = source_text(db, file);
     completion::completions(
         db,
@@ -498,7 +546,8 @@ pub(crate) mod tests {
         django_references, django_rename, django_template_code_lenses, django_template_completions,
         django_template_diagnostics, django_template_document_symbols,
         django_template_folding_ranges, django_template_goto_definition, django_template_hover,
-        django_template_inlay_hints, django_template_signature_help, is_django_template_path,
+        django_template_inlay_hints, django_template_semantic_tokens,
+        django_template_signature_help, is_django_template_path,
     };
 
     /// a mock django whose implicit builtins are there to be read
@@ -1326,6 +1375,57 @@ pub(crate) mod tests {
         assert!(!is_django_template_path(SystemPath::new(
             "/app/templates/views.py"
         )));
+    }
+
+    /// a project whose `shared/templates` directory `engines` loads, with `template` in it
+    fn shared_template(engines: &str, template: &str) -> TemplateTest {
+        let settings = format!(
+            "
+            INSTALLED_APPS = []
+
+            TEMPLATES = [{engines}]
+            "
+        );
+        TemplateTest::with_site_packages(
+            &[
+                (
+                    "manage.py",
+                    "
+                    import os
+
+                    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')
+                    ",
+                ),
+                ("project/__init__.py", ""),
+                ("project/settings.py", settings.as_str()),
+                ("shared/templates/page.html", template),
+            ],
+            DJANGO_BUILTINS,
+        )
+    }
+
+    #[test]
+    fn a_template_a_jinja2_engine_loads_is_answered_as_nothing() {
+        let django = "{'BACKEND': 'django.template.backends.django.DjangoTemplates', \
+                      'DIRS': ['/src/shared/templates']}";
+        let jinja = "{'BACKEND': 'django.template.backends.jinja2.Jinja2', \
+                     'DIRS': ['/src/shared/templates']}";
+        let template = "{% if x %}\n{{ x|upp<CURSOR>er }}\n{% endif %}\n";
+
+        let served = shared_template(django, template);
+        assert!(served.completions().contains(&"upper".to_string()));
+        assert!(!served.hover().is_empty());
+        assert!(!django_template_semantic_tokens(&served.db, served.file, None).is_empty());
+        assert!(!django_template_folding_ranges(&served.db, served.file).is_empty());
+
+        // jinja's `Jinja2` loads the file too, and renders it in a language of its own
+        let test = shared_template(&format!("{django}, {jinja}"), template);
+        assert_eq!(test.completions(), Vec::<String>::new());
+        assert_eq!(test.hover(), "");
+        assert!(django_template_semantic_tokens(&test.db, test.file, None).is_empty());
+        assert!(django_template_folding_ranges(&test.db, test.file).is_empty());
+        assert!(django_template_document_symbols(&test.db, test.file).is_empty());
+        assert_eq!(test.definitions(), Vec::<String>::new());
     }
 
     #[test]

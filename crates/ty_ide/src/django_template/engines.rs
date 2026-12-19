@@ -31,6 +31,17 @@ pub(crate) enum Rendering {
     Unconfigured,
 }
 
+impl Rendering {
+    /// whether the template services answer for the file as for a django template
+    ///
+    /// a project whose settings module can't be found configures no engine to read, so its
+    /// `templates` directories are served by the convention alone: nothing in them reports,
+    /// since every check reads the settings
+    pub(crate) fn is_served(self) -> bool {
+        matches!(self, Self::Django | Self::Unconfigured)
+    }
+}
+
 /// what renders `file`
 #[salsa::tracked(returns(copy))]
 pub(crate) fn rendering(db: &dyn Db, file: File) -> Rendering {
