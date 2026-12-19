@@ -442,6 +442,21 @@ def exhausted[T: A](t: T):
         reveal_type(x)  # revealed: Never
 ```
 
+a narrowed value joined with another is assignable to a union that takes both
+
+```by
+from pathlib import Path
+
+def save(x: str | Path): ...
+
+def joined[T: A](t: T, i: int):
+    x = t.f()
+    if x is None:
+        x = str(i)
+    reveal_type(x)  # revealed: (T.f() & not None) | final str
+    save(x)  # ok
+```
+
 ## a narrowed value meets a symbolic return type only by naming its value
 
 reading a narrowed value as its reduced form says which type it belongs to, not which value it
