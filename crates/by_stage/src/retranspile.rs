@@ -466,15 +466,42 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 .with_context(|| format!("non-utf8 path: {}", environment.display()))
         })
         .transpose()?;
+    let user_config_directory = record
+        .user_config_directory
+        .as_deref()
+        .and_then(SystemPath::from_std_path)
+        .map(SystemPath::to_path_buf);
+    // what discovering the project reads around the db, spelled before discovery reads it, so that
+    // a file changed while the check runs is found changed afterwards rather than taken for what
+    // the check read: the user's configuration, and the project's, from the project's directory
+    // up, where a configuration file made above it can make it another project. what uv reads
+    // beside them is kept only where uv turns out to manage the project
+    let discovered_from = dunce::canonicalize(&record.build.project_root)
+        .unwrap_or_else(|_| record.build.project_root.clone());
+    let discovered_from = SystemPath::from_std_path(&discovered_from)
+        .with_context(|| format!("non-utf8 path: {}", discovered_from.display()))?
+        .to_path_buf();
+    let around = OsSystem::new(&discovered_from)
+        .pinning_user_config_directory(user_config_directory.clone());
+    let configuration: Option<Vec<(PathBuf, String)>> =
+        ty_project::metadata::user_configuration_candidates(&around)
+            .into_iter()
+            .map(|candidate| SystemPath::absolute(candidate, &discovered_from))
+            .chain(ty_project::metadata::project_configuration_candidates(
+                &discovered_from,
+                true,
+            ))
+            .map(|candidate| {
+                let path = candidate.into_std_path_buf();
+                let found = lookups::found_in(&around, &path)?;
+                Some((path, found))
+            })
+            .collect();
     let (db, sources, rebuilder, _) = build_recorded_run_project_db(
         &record.build.project_root,
         environment,
         record.pinned()?,
-        record
-            .user_config_directory
-            .as_deref()
-            .and_then(SystemPath::from_std_path)
-            .map(SystemPath::to_path_buf),
+        user_config_directory,
     )?;
     let copies: Vec<String> = record
         .build
@@ -678,16 +705,26 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         let Some(mut inputs) = inputs else {
             return Ok(outcomes);
         };
-        // the user's configuration, which the db reads around itself, holds for as long as each
-        // file it is looked for in holds what it held, none of them among them
-        for candidate in ty_project::metadata::user_configuration_candidates(db.system()) {
-            let path = SystemPath::absolute(candidate, db.system().current_directory())
-                .into_std_path_buf();
-            let Some(found) = lookups::found_in(db.system(), &path) else {
-                return Ok(outcomes);
-            };
-            inputs.push((path, found));
-        }
+        let Some(configuration) = &configuration else {
+            return Ok(outcomes);
+        };
+        let uv_unused: Vec<PathBuf> = if db.project().metadata(&*db).project_uses_uv() {
+            Vec::new()
+        } else {
+            let read: Vec<SystemPathBuf> =
+                ty_project::metadata::project_configuration_candidates(&discovered_from, false);
+            ty_project::metadata::project_configuration_candidates(&discovered_from, true)
+                .into_iter()
+                .filter(|candidate| !read.contains(candidate))
+                .map(SystemPathBuf::into_std_path_buf)
+                .collect()
+        };
+        inputs.extend(
+            configuration
+                .iter()
+                .filter(|(path, _)| !uv_unused.contains(path))
+                .cloned(),
+        );
         check.inputs = inputs;
     }
     if fresh || added {

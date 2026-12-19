@@ -1,7 +1,8 @@
 use compact_str::CompactString;
 pub(crate) use configuration_file::CONFIG_FILE_NAMES;
-pub use configuration_file::user_configuration_candidates;
+pub(crate) use configuration_file::UV_WORKSPACE_FILE_NAMES;
 use configuration_file::{ConfigurationFile, ConfigurationFileError};
+pub use configuration_file::{project_configuration_candidates, user_configuration_candidates};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::files::FileRootKind;
 use ruff_db::files::system_path_to_file;

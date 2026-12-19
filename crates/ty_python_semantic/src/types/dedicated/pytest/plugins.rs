@@ -62,7 +62,7 @@
 //! by writing the fixture's definition, which is pytest's own state and outside what the checker
 //! reads
 
-use ruff_db::files::{File, directory_listing, system_path_to_file};
+use ruff_db::files::{File, directory_entries_starting_with, system_path_to_file};
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_python_ast as ast;
@@ -815,11 +815,10 @@ fn initial_conftest_elsewhere(
     bound: &ConftestBound,
 ) -> Option<Box<str>> {
     for ancestor in directory.ancestors() {
-        for (name, file_type) in directory_listing(db, ancestor).ok()?.iter() {
-            if !name.starts_with("test")
-                || file_type.is_file()
-                || !bound.admits(&ancestor.join(name))
-            {
+        // only the `test*` entries are read, so that what else is made in a directory above the
+        // project leaves what is found here as it was
+        for (name, file_type) in directory_entries_starting_with(db, ancestor, "test").ok()? {
+            if file_type.is_file() || !bound.admits(&ancestor.join(name)) {
                 continue;
             }
             for extension in COLLECTED_EXTENSIONS {

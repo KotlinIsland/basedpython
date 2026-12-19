@@ -76,12 +76,26 @@ impl From<std::io::Error> for DirectoryListingError {
 /// Interns a directory system path and returns a salsa `File` ingredient.
 ///
 /// Returns `Err` if the path doesn't exist, isn't accessible, or if the path doesn't point to a directory.
+///
+/// what reaches a directory this way may depend on its revision, which every entry made in it or
+/// taken from it changes, so its entries are recorded as all read (see
+/// [`Files::listing_prefixes`])
+///
+/// [`Files::listing_prefixes`]: super::Files::listing_prefixes
 #[inline]
 pub fn system_path_to_directory(
     db: &dyn Db,
     path: impl AsRef<SystemPath>,
 ) -> Result<File, DirectoryListingError> {
-    let file = db.files().system(db, path.as_ref());
+    let directory = unrecorded_directory(db, path.as_ref())?;
+    db.files().record_whole_listing(directory);
+    Ok(directory)
+}
+
+/// the directory at `path`, interned as [`system_path_to_directory`] interns it, without recording
+/// how its entries are read
+fn unrecorded_directory(db: &dyn Db, path: &SystemPath) -> Result<File, DirectoryListingError> {
+    let file = db.files().system(db, path);
 
     match file.status(db) {
         FileStatus::IsADirectory => Ok(file),
@@ -90,12 +104,51 @@ pub fn system_path_to_directory(
     }
 }
 
+/// the entries of the directory at `path`, recorded as all read, as reaching it records them (see
+/// [`system_path_to_directory`])
 #[inline]
 pub fn directory_listing<'db>(
     db: &'db dyn Db,
     path: &SystemPath,
 ) -> Result<&'db DirectoryListing, DirectoryListingError> {
     let directory = system_path_to_directory(db, path)?;
+    directory_listing_query(db, directory).map_err(Clone::clone)
+}
+
+/// the entries of the directory at `path` whose names start with `prefix`, in name order,
+/// recorded as the only ones read where no other read asks for more (see
+/// [`Files::listing_prefixes`]), so that what is computed from them depends on them alone
+///
+/// [`Files::listing_prefixes`]: super::Files::listing_prefixes
+pub fn directory_entries_starting_with<'db>(
+    db: &'db dyn Db,
+    path: &SystemPath,
+    prefix: &str,
+) -> Result<impl Iterator<Item = (&'db str, FileType)>, DirectoryListingError> {
+    debug_assert!(
+        !prefix.is_empty() && !prefix.contains('/'),
+        "a prefix of an entry's name is neither empty nor holds a `/`: {prefix:?}"
+    );
+    let directory = unrecorded_directory(db, path)?;
+    db.files().record_listing_prefix(directory, prefix);
+    let listing = directory_listing_query(db, directory).map_err(Clone::clone)?;
+    let start = listing
+        .0
+        .partition_point(|(name, _)| name.as_str() < prefix);
+    Ok(listing.0[start..]
+        .iter()
+        .take_while(move |(name, _)| name.starts_with(prefix))
+        .map(|(name, file_type)| (name.as_str(), *file_type)))
+}
+
+/// the entries of the directory at `path`, without recording them as read: for what reports how
+/// directories were read, which reading one this way does not change. what depends on the entries
+/// reads them with [`directory_listing`] instead
+pub fn unrecorded_directory_listing<'db>(
+    db: &'db dyn Db,
+    path: &SystemPath,
+) -> Result<&'db DirectoryListing, DirectoryListingError> {
+    let directory = unrecorded_directory(db, path)?;
     directory_listing_query(db, directory).map_err(Clone::clone)
 }
 
@@ -136,7 +189,7 @@ fn directory_listing_query(
 
 #[cfg(test)]
 mod tests {
-    use crate::files::{File, Files, directory_listing};
+    use crate::files::{File, Files, directory_entries_starting_with, directory_listing};
     use crate::system::{DbWithWritableSystem as _, SystemPath};
     use crate::tests::TestDb;
 
@@ -146,6 +199,23 @@ mod tests {
             .iter()
             .map(|(name, _)| name.to_string())
             .collect()
+    }
+
+    /// the entries starting with a prefix are those the sorted listing holds from the first name
+    /// the prefix starts, up to the first it does not
+    #[test]
+    fn the_entries_starting_with_a_prefix_are_those_whose_names_it_starts() -> std::io::Result<()> {
+        let mut db = TestDb::new();
+        for name in ["tesa", "test", "test_a.py", "tests", "testz", "tf", "Test"] {
+            db.write_file(format!("dir/{name}"), "")?;
+        }
+        let entries: Vec<&str> =
+            directory_entries_starting_with(&db, SystemPath::new("dir"), "test")
+                .unwrap()
+                .map(|(name, _)| name)
+                .collect();
+        assert_eq!(entries, ["test", "test_a.py", "tests", "testz"]);
+        Ok(())
     }
 
     /// a change is often reported for a file alone, as a client watching `**/*.py` reports it,

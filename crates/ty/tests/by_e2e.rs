@@ -16958,6 +16958,23 @@ fn retranspile_records_its_answer_beside_the_transpile() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
 }
 
+/// marks the check kept in the run directory `run`, so an answer read from it can be told apart
+/// from one checked again (see [`read_from_kept`])
+fn keep_marked(run: &Path) {
+    let check = run.join("_by_check.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&check).unwrap()).unwrap();
+    kept["blocking"] = serde_json::json!(["kept"]);
+    fs::write(&check, kept.to_string()).unwrap();
+}
+
+/// whether the first of `answers` was read from a check [`keep_marked`] marked
+fn read_from_kept(answers: &[serde_json::Value]) -> bool {
+    answers[0]["diagnostics"]
+        .as_array()
+        .is_some_and(|lines| lines.iter().any(|line| line == "kept"))
+}
+
 /// what `by retranspile` found is kept in the run directory, and answers whatever asks while
 /// everything it read is as it was: asked again, it checks nothing. a file the check read changed
 /// since, though no module was saved, and a source added since, each make it check again
@@ -16966,32 +16983,38 @@ fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed()
     let dir = tempdir().expect("tempdir");
     let (project, run) = run_in_place_with_python_path(dir.path());
     fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
-    let check = run.join("_by_check.json");
-    let refused = |answers: &[serde_json::Value]| {
-        answers[0]["diagnostics"]
-            .as_array()
-            .is_some_and(|lines| lines.iter().any(|line| line == "kept"))
-    };
-    // what an earlier check found, marked so an answer read from it can be told apart from one
-    // checked again
-    let keep_marked = || {
-        let mut kept: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&check).unwrap()).unwrap();
-        kept["blocking"] = serde_json::json!(["kept"]);
-        fs::write(&check, kept.to_string()).unwrap();
-    };
 
     let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
     assert!(answers[0]["key"].is_string(), "{answers:?}");
-    keep_marked();
+    keep_marked(&run);
     let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
-    assert!(refused(&answers), "{answers:?}");
+    assert!(read_from_kept(&answers), "{answers:?}");
 
     fs::write(dir.path().join("extra/extra.py"), "base = 50\n").unwrap();
     let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
     assert!(answers[0]["key"].is_string(), "{answers:?}");
-    keep_marked();
+    keep_marked(&run);
     fs::write(project.join("other.by"), "x: int = 1\n").unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
+/// a configuration file made above the project, where discovering the project would find it,
+/// makes an earlier check no answer: the project it configures may be another
+#[test]
+fn retranspile_checks_again_once_a_configuration_file_is_made_above_the_project() {
+    let dir = tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    keep_marked(&run);
+    fs::write(
+        dir.path().join("ty.toml"),
+        "[src]\nexclude = [\"cache\", \"extra\"]\n",
+    )
+    .unwrap();
     let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
     assert!(answers[0]["key"].is_string(), "{answers:?}");
 }

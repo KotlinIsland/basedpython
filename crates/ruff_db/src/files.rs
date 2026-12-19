@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::mapref::entry::Entry;
 pub use directory::{
-    DirectoryListing, DirectoryListingError, directory_listing, system_path_to_directory,
+    DirectoryListing, DirectoryListingError, directory_entries_starting_with, directory_listing,
+    system_path_to_directory, unrecorded_directory_listing,
 };
 pub use file_root::{FileRoot, FileRootKind};
 pub use path::FilePath;
@@ -82,6 +83,18 @@ struct FilesInner {
 
     /// Lookup table that maps file paths to their [`FileRoot`].
     roots: std::sync::RwLock<FileRoots>,
+
+    /// how the entries of each directory whose listing was read were read (see
+    /// [`Files::listing_prefixes`])
+    listing_reads: FxDashMap<File, ListingRead>,
+}
+
+/// how the entries of a directory were read: every one of them, or only those whose names start
+/// with one of `prefixes`, sorted
+#[derive(Debug, Clone)]
+enum ListingRead {
+    Whole,
+    Prefixes(Vec<compact_str::CompactString>),
 }
 
 impl Files {
@@ -162,6 +175,47 @@ impl Files {
 
                 builder.new(db)
             })
+    }
+
+    /// records that every entry of the directory `directory` was read
+    fn record_whole_listing(&self, directory: File) {
+        if let Some(read) = self.inner.listing_reads.get(&directory)
+            && matches!(*read, ListingRead::Whole)
+        {
+            return;
+        }
+        self.inner
+            .listing_reads
+            .insert(directory, ListingRead::Whole);
+    }
+
+    /// records that the entries of the directory `directory` whose names start with `prefix` were
+    /// read
+    fn record_listing_prefix(&self, directory: File, prefix: &str) {
+        match self.inner.listing_reads.entry(directory) {
+            Entry::Occupied(mut read) => {
+                if let ListingRead::Prefixes(prefixes) = read.get_mut()
+                    && let Err(at) = prefixes.binary_search_by(|known| known.as_str().cmp(prefix))
+                {
+                    prefixes.insert(at, prefix.into());
+                }
+            }
+            Entry::Vacant(read) => {
+                read.insert(ListingRead::Prefixes(vec![prefix.into()]));
+            }
+        }
+    }
+
+    /// the prefixes, sorted, that the names of the entries of the directory `directory` that were
+    /// read start with, where only such entries were read, by [`directory_entries_starting_with`].
+    /// `None` where the directory was reached otherwise, as [`system_path_to_directory`] and
+    /// [`directory_listing`] reach one, whose every entry what reached it may depend on, or not
+    /// read through any of them
+    pub fn listing_prefixes(&self, directory: File) -> Option<Box<[compact_str::CompactString]>> {
+        match &*self.inner.listing_reads.get(&directory)? {
+            ListingRead::Whole => None,
+            ListingRead::Prefixes(prefixes) => Some(prefixes.clone().into_boxed_slice()),
+        }
     }
 
     /// Every file looked up by a system path so far: one the file system had, a directory, or a

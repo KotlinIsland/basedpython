@@ -107,3 +107,34 @@ pub fn user_configuration_candidates(system: &dyn System) -> Vec<SystemPathBuf> 
         })
         .collect()
 }
+
+/// the files of a project's directories uv reads, beside each `pyproject.toml`, as it works out the
+/// workspace of a project it manages: its settings, its lock file and the python version it pins.
+/// what else uv reads, its user-level settings, its environment variables and the
+/// `pyproject.toml` of a workspace member that is no directory above the project, is not among
+/// them
+pub(crate) const UV_WORKSPACE_FILE_NAMES: [&str; 3] = ["uv.toml", "uv.lock", ".python-version"];
+
+/// every file the project of the directory `directory` may be configured by, as discovering it
+/// reads them: the `pyproject.toml` and each configuration file of `directory` and of every
+/// directory above it, and, where uv manages the project (`uses_uv`), the `uv.toml`, `uv.lock` and
+/// `.python-version` uv reads beside them
+pub fn project_configuration_candidates(
+    directory: &SystemPath,
+    uses_uv: bool,
+) -> Vec<SystemPathBuf> {
+    let uv: &[&str] = if uses_uv {
+        &UV_WORKSPACE_FILE_NAMES
+    } else {
+        &[]
+    };
+    directory
+        .ancestors()
+        .flat_map(|ancestor| {
+            std::iter::once("pyproject.toml")
+                .chain(CONFIG_FILE_NAMES)
+                .chain(uv.iter().copied())
+                .map(move |name| ancestor.join(name))
+        })
+        .collect()
+}

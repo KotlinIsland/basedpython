@@ -723,10 +723,9 @@ fn affects_uv_metadata(db: &dyn Db, change: &ChangeEvent) -> bool {
         ChangeEvent::Created { path, .. }
         | ChangeEvent::Changed { path, .. }
         | ChangeEvent::Deleted { path, .. }
-            if matches!(
-                path.file_name(),
-                Some("pyproject.toml" | "uv.lock" | "uv.toml" | ".python-version")
-            ) =>
+            if path.file_name().is_some_and(|name| {
+                name == "pyproject.toml" || crate::metadata::UV_WORKSPACE_FILE_NAMES.contains(&name)
+            }) =>
         {
             true
         }
