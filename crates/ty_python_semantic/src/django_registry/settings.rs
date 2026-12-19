@@ -105,6 +105,7 @@ pub enum Value {
     /// a filesystem path, as `pathlib` and `os.path` build one
     Path(CompactString),
     Int(i64),
+    Bool(bool),
     None,
     /// a list or a tuple
     Seq(Box<[Value]>),
@@ -246,6 +247,7 @@ enum Slot {
     Str(CompactString, Option<Origin>),
     Path(SystemPathBuf),
     Int(i64),
+    Bool(bool),
     None,
     Tuple(Vec<Slot>),
     List(usize),
@@ -267,7 +269,13 @@ enum Slot {
 impl Slot {
     /// whether `self` and `other` are the same value to python, wherever each is written
     fn same_value(&self, other: &Slot) -> bool {
-        self.agree(other).is_some()
+        match (self, other) {
+            // `True == 1`
+            (Slot::Bool(flag), Slot::Int(number)) | (Slot::Int(number), Slot::Bool(flag)) => {
+                i64::from(*flag) == *number
+            }
+            _ => self.agree(other).is_some(),
+        }
     }
 
     /// the value `self` and `other` both are, where they are the same one: a string written in two
@@ -426,6 +434,7 @@ impl State {
             Slot::Str(text, origin) => Value::Str(text.clone(), *origin),
             Slot::Path(path) => Value::Path(path.as_str().to_compact_string()),
             Slot::Int(value) => Value::Int(*value),
+            Slot::Bool(value) => Value::Bool(*value),
             Slot::None => Value::None,
             Slot::Tuple(items) => Value::Seq(
                 items
@@ -1448,6 +1457,7 @@ impl<'db> Runner<'_, 'db> {
         match expr {
             Expr::Name(name) => return self.global(state, name),
             Expr::NoneLiteral(_) => return Slot::None,
+            Expr::BooleanLiteral(literal) => return Slot::Bool(literal.value),
             Expr::NumberLiteral(ast::ExprNumberLiteral {
                 value: ast::Number::Int(value),
                 ..

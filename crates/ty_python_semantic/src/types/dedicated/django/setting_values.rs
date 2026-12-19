@@ -87,7 +87,9 @@ impl Kind {
             Value::Int(_) => Some(Self::Int),
             Value::None => Some(Self::None),
             Value::Dict(_) => Some(Self::Dict),
-            Value::Seq(_) | Value::Prefix(_) | Value::Other | Value::Unknown => None,
+            Value::Seq(_) | Value::Prefix(_) | Value::Bool(_) | Value::Other | Value::Unknown => {
+                None
+            }
         }
     }
 
@@ -181,7 +183,7 @@ fn silenced(own: &ModuleSettings, defaults: Option<&ModuleSettings>, id: &str) -
             for item in items {
                 match item {
                     Value::Str(text, _) => named |= text == id,
-                    Value::Int(_) | Value::None => {}
+                    Value::Int(_) | Value::Bool(_) | Value::None => {}
                     _ => return None,
                 }
             }
