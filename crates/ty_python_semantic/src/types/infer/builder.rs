@@ -494,6 +494,14 @@ pub(super) struct TypeInferenceBuilder<'db, 'ast> {
     /// bidirectional type context, the contextual type.
     fluid_adoptions: FxHashMap<ExpressionNodeKey, Type<'db>>,
 
+    /// basedpython: for each fluid specialization candidate, the adoptions in
+    /// [`Self::fluid_adoptions`] that fix its type, in the order its timeline takes them
+    fluid_locks: FxHashMap<Definition<'db>, Vec<fluid::FluidStatementLock<'db>>>,
+
+    /// basedpython: set while the call that creates a fluid candidate is read again under a view
+    /// it may widen to: the call as it is written, whose reads of fluid bindings this read takes
+    fluid_creation_as_written: Option<&'db fluid::FluidCreationAsWritten<'db>>,
+
     /// basedpython: what each call to a generic function solved that function's own type
     /// parameters to — see [`CallSolution`].
     call_solutions: FxHashMap<ExpressionNodeKey, CallSolution<'db>>,
@@ -925,6 +933,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags: FxHashMap::default(),
             collection_use_constraints: FxHashMap::default(),
             fluid_adoptions: FxHashMap::default(),
+            fluid_locks: FxHashMap::default(),
+            fluid_creation_as_written: None,
             call_solutions: FxHashMap::default(),
             basedpython_chain_present: FxHashMap::default(),
             basedpython_statement_expression_values: Vec::new(),
@@ -1104,7 +1114,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .or_insert(constraints.clone());
                     }
 
-                    self.fluid_adoptions.extend(extra.fluid_adoptions.iter());
+                    self.merge_fluid_adoptions(&extra.fluid_adoptions);
 
                     self.call_solutions.extend(extra.call_solutions.iter());
 
@@ -1253,7 +1263,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .or_insert(constraints.clone());
             }
 
-            self.fluid_adoptions.extend(extra.fluid_adoptions.iter());
+            self.merge_fluid_adoptions(&extra.fluid_adoptions);
 
             self.call_solutions.extend(extra.call_solutions.iter());
 
@@ -1308,8 +1318,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .or_insert(constraints.clone());
         }
 
-        self.fluid_adoptions
-            .extend(inference.fluid_adoptions.iter());
+        self.merge_fluid_adoptions(&inference.fluid_adoptions);
         self.call_solutions.extend(inference.call_solutions.iter());
         self.basedpython_chain_present
             .extend(inference.basedpython_chain_present.iter());
@@ -9522,7 +9531,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 && let Some(annotation) = tcx.expected_type()
                 && ty.is_assignable_to(self.db(), self.program_environment(), annotation)
             {
-                self.fluid_adoptions.insert(expression.into(), annotation);
+                self.record_fluid_context_adoption(candidate_def, expression, ty, annotation);
             }
         }
 
@@ -19706,6 +19715,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn into_expression_cache_entry(self) -> FullExpressionCacheEntry<'db> {
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks: _,
             legacy_aliases,
             context,
             expressions,
@@ -19785,6 +19796,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks: _,
             legacy_aliases,
             context,
             expressions,
@@ -19947,6 +19960,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks: _,
             legacy_aliases,
             context,
             expressions,
@@ -20018,6 +20033,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn finish_inferred_definition(self, definition: Definition<'db>) -> DefinitionInference<'db> {
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks: _,
             legacy_aliases,
             context,
             expressions,
@@ -20198,6 +20215,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks: _,
             legacy_aliases,
             context,
             string_annotations,
@@ -20301,6 +20320,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.reachability_cache();
         let Self {
             _home: _,
+            fluid_creation_as_written,
             region,
             index,
             cycle_recovery,
@@ -20311,6 +20331,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ref reachability_cache,
             ref return_types_and_ranges,
             ref dataclass_field_specifiers,
+            ref fluid_adoptions,
+            ref fluid_locks,
             slice_materialization: _,
 
             // These fields are type inference results, but do not affect the inference of a given
@@ -20319,7 +20341,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             context: _,
             fluid_creation: _,
             fluid_timeline: _,
-            fluid_adoptions: _,
             call_solutions: _,
             basedpython_chain_present: _,
             basedpython_statement_expression_values: _,
@@ -20355,6 +20376,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         builder.deferred_state = deferred_state;
         builder.specialization_evaluation_state = specialization_evaluation_state;
         builder.typevar_binding_context = typevar_binding_context;
+        builder.fluid_creation_as_written = fluid_creation_as_written;
         builder.context.inference_flags = self.inference_flags();
         if self.context.is_type_expression_explanation() {
             builder.context.collect_type_expression_diagnostics();
@@ -20367,6 +20389,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         builder
             .dataclass_field_specifiers
             .clone_from(dataclass_field_specifiers);
+        // basedpython: a use of a fluid binding reads what an earlier use in its statement fixed
+        // the binding's type to, see `fluid_statement_locks`
+        builder.fluid_adoptions.clone_from(fluid_adoptions);
+        builder.fluid_locks.clone_from(fluid_locks);
 
         builder
     }
@@ -20386,6 +20412,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn extend(&mut self, other: Self) {
         let Self {
             _home: _,
+            fluid_creation_as_written: _,
+            fluid_locks,
             legacy_aliases,
             context,
             expressions,
@@ -20459,7 +20487,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .extend(bindings.iter().map(|(def, ty)| (*def, *ty)));
         }
 
-        self.fluid_adoptions.extend(fluid_adoptions);
+        // a speculative builder starts with this builder's adoptions, and drops a lock a statement
+        // conflict rejects, see `speculate`
+        self.fluid_adoptions = fluid_adoptions;
+        self.fluid_locks = fluid_locks;
         self.call_solutions.extend(call_solutions);
 
         // adopting the speculative builder's expression types means adopting the optional-chain

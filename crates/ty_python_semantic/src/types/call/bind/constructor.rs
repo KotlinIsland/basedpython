@@ -967,7 +967,7 @@ impl<'db> Binding<'db> {
 
     /// Return the declared return type after constructor normalization, but before applying any
     /// specialization inferred for this overload.
-    pub(super) fn unspecialized_return_type(&self, db: &'db dyn Db) -> Type<'db> {
+    pub(crate) fn unspecialized_return_type(&self, db: &'db dyn Db) -> Type<'db> {
         self.normalized_constructor_return(db)
             .unwrap_or(self.signature.return_ty)
     }

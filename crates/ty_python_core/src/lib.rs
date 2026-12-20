@@ -775,7 +775,18 @@ impl<'db> SemanticIndex<'db> {
         Some((*candidate_def, fluid_use))
     }
 
-    /// Returns the classified uses of the given fluid specialization candidate, in source order.
+    /// Returns the position of a use of a fluid specialization candidate among the candidate's
+    /// uses, as [`Self::fluid_uses`] lists them.
+    pub fn fluid_use_position(&self, candidate_use: impl Into<ExpressionNodeKey>) -> Option<usize> {
+        self.fluid_candidates_by_use
+            .get(&candidate_use.into())
+            .map(|(_, position)| *position)
+    }
+
+    /// Returns the classified uses of the given fluid specialization candidate, in the order the
+    /// candidate's timeline takes them: a use in the flow of the binding's scope where python
+    /// evaluates it (the condition of `a if c else b` before `a`, an assignment's value before its
+    /// targets), and a use in a nested scope where that scope is created.
     pub fn fluid_uses(&self, candidate_def: Definition<'db>) -> &[fluid::FluidUse<'db>] {
         self.fluid_uses_by_candidate
             .get(&candidate_def)

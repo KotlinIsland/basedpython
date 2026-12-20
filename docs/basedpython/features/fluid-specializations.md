@@ -169,6 +169,33 @@ g(a)       # T does not occur in the return type: no surviving observer, no lock
 f(a)       # the result is discarded: the returned observer does not survive, no lock
 ```
 
+a constructor call's result is the instance it constructs, though its `__init__` returns `None`, so
+a constructor whose instance type shares a type variable with the parameter it's given the value
+through is such an observer:
+
+```python
+class Box[T]:
+    def __init__(self, items: list[T]):
+        self.items = items
+
+xs = [1]
+b = Box(xs)  # xs locks to list[int]: b holds the same list
+```
+
+the uses in one statement see the binding as it is before the statement, so when two of them each
+fix its type, the one python evaluates first fixes it and a later one is checked against that:
+
+```python
+def keep[T](t: list[T], other: object) -> list[T]:
+    return t
+
+def widen(a: list[int | str]) -> None:
+    a.append("s")
+
+ys = [1]
+kept = keep(ys, widen(ys))  # error: widen is given ys as the list[int] keep locks it to
+```
+
 a covariant observer is the exception: it only ever reads from the value, so its perspective
 stays valid under any future widening. the binding stays fluid, and the observer's type is
 solved against the binding's eventual specialization

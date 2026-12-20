@@ -3204,6 +3204,11 @@ bitflags::bitflags! {
         /// otherwise read with `IN_TYPE_EXPRESSION` set, for `dynamic`'s sake
         const READING_CLASS_BASE_NAME = 1 << 21;
 
+        /// basedpython: set while the call that creates a fluid candidate is read again, under a
+        /// view the candidate may widen to or as it is written, see `fluid_creation_admits`. the
+        /// call is read as an ordinary call, which creates no fluid candidate
+        const REREADING_FLUID_CREATION = 1 << 22;
+
         /// Whether the current method's explicit receiver annotation is incompatible with `Self`.
         const HAS_INCOMPATIBLE_SELF_RECEIVER = 1 << 14;
 

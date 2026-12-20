@@ -615,6 +615,90 @@ z[1] = z[0]
 reveal_type(z)  # revealed: dict[int, int]
 ```
 
+## two uses in one statement that each fix the type
+
+the uses of a statement are typed against the binding as it is before the statement, so two of them
+can each fix its type. the one python evaluates first fixes it, and a later one is checked against
+that, as it would be in a statement of its own
+
+```py
+def widen(a: list[int | str]) -> None:
+    a.append("s")
+
+def takes(a: list[int], b: object) -> None: ...
+
+xs = [1]
+takes(xs, widen(xs))  # error: [invalid-argument-type] "Expected `list[int | str]`, found `list[int]`"
+reveal_type(xs)  # revealed: list[int]
+```
+
+a call whose result keeps the binding fixes its type once its arguments are typed, so a use nested
+in them is checked against it too
+
+```py
+def keep[T](a: list[T], b: object) -> list[T]:
+    return a
+
+ys = [1]
+# error: [invalid-argument-type] "Argument is incorrect: Expected `list[int | str]`, found `list[int]`"
+kept = keep(ys, widen(ys))
+reveal_type(kept)  # revealed: list[int]
+
+nested = [1]
+# error: [invalid-argument-type] "Argument is incorrect: Expected `list[int | str]`, found `list[int]`"
+kept_twice = keep(nested, keep(nested, widen(nested)))
+
+received = [1]
+# error: [invalid-argument-type] "Expected `list[int | str]`, found `list[int]`"
+kept_inside = keep(keep(received, None), widen(received))
+```
+
+python evaluates the condition of a conditional expression before either branch, and a subscript
+assignment's value before its target
+
+```py
+def fits(a: list[int]) -> bool:
+    return True
+
+us = [1]
+picked = widen(us) if fits(us) else None  # error: [invalid-argument-type] "Expected `list[int | str]`, found `list[int]`"
+
+def key_of(a: list[int]) -> int:
+    return 0
+
+stored: dict[int, None] = {}
+vs = [1]
+# error: [invalid-argument-type] "Argument is incorrect: Expected `list[int]`, found `list[int | str]`"
+stored[key_of(vs)] = widen(vs)
+```
+
+a use evaluated after another fixed the type reads that type, so a constructor given the list after
+`widen` stores the wider list
+
+```py
+class Box[T]:
+    def __init__(self, other: object, items: list[T]):
+        self.items = items
+
+zs = [1]
+box = Box(widen(zs), zs)
+reveal_type(box)  # revealed: Box[int | str]
+
+def wide(a: list[int | str]) -> None: ...
+
+ts = [1]
+pair = (wide(ts), keep(ts, None))
+reveal_type(pair)  # revealed: tuple[None, list[int | str]]
+```
+
+a use that fixes nothing leaves the binding to the use that does
+
+```py
+ws = [1]
+print(ws, widen(ws))
+reveal_type(ws)  # revealed: list[int | str]
+```
+
 ## only inferred specializations are fluid
 
 an explicit specialization is a declaration, not an inference — it is checked as usual
@@ -790,6 +874,139 @@ reveal_type(b)  # revealed: list[int]
 
 b.append(2)
 reveal_type(b)  # revealed: list[int]
+```
+
+a constructor's result is the instance it constructs, though its `__init__` returns `None`, so a box
+that stores the list it is given is an observer of the list: the list locks, and neither can be
+widened apart from the other
+
+```py
+class Box[T]:
+    def __init__(self, items: list[T]):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+xs = [1]
+box = Box(xs)
+reveal_type(xs)  # revealed: list[int]
+
+# error: [invalid-argument-type] "Argument to bound method `list.append` is incorrect: Expected `int`, found `Literal["s"]`"
+xs.append("s")
+
+# error: [invalid-argument-type] "Argument to bound method `Box.add` is incorrect: Expected `int`, found `Literal["s"]`"
+box.add("s")
+reveal_type(box)  # revealed: Box[int]
+```
+
+a constructor whose parameter doesn't decide the list's type argument, as `list`'s `Iterable[T]`
+doesn't, leaves the list fluid
+
+```py
+ys = [1]
+copied = list(ys)
+ys.append("s")
+reveal_type(ys)  # revealed: list[int | str]
+```
+
+another argument the constructor is given doesn't let the box widen past the list it shares: the box
+is read again as the wider type it would widen to, and there the shared list is a `list[int]` the
+call rejects
+
+```py
+class Pair[T]:
+    def __init__(self, fresh: list[T], items: list[T]):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+zs = [1]
+pair = Pair([], zs)
+
+# error: [invalid-argument-type] "Argument to bound method `Pair.add` is incorrect: Expected `int`, found `Literal["s"]`"
+pair.add("s")
+reveal_type(zs)  # revealed: list[int]
+```
+
+a call that fails as it is written fails under every view it is read under, so its failure doesn't
+keep it from widening
+
+```py
+class Tagged[T]:
+    def __init__(self, items: list[T], tag: object):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+tagged = Tagged([], len(1))  # error: [invalid-argument-type]
+tagged.add(1)
+reveal_type(tagged)  # revealed: Tagged[int]
+```
+
+a list given to a parameter the call specializes nothing of is read as the creation reads it, so a
+wider parameter of its own doesn't make the call fail as written
+
+```py
+class Tray[T]:
+    def __init__(self, fresh: list[T], items: list[T], extra: list[int | str]):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+ws = [1]
+spare = [1]
+tray = Tray([], ws, spare)
+
+# error: [invalid-argument-type] "Argument to bound method `Tray.add` is incorrect: Expected `int`, found `Literal["s"]`"
+tray.add("s")
+reveal_type(spare)  # revealed: list[int | str]
+```
+
+a list the call types from another of its arguments is read under every view as the call types it as
+it is written, so it neither fails the call as written nor lets the call give a view it can't
+
+```py
+class Sorter[T]:
+    def __init__[K](self, fresh: list[T], items: list[T], keys: list[K], first: K):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+us = [1]
+keys = []
+sorter = Sorter([], us, keys, 1)
+
+# error: [invalid-argument-type] "Argument to bound method `Sorter.add` is incorrect: Expected `int`, found `Literal["s"]`"
+sorter.add("s")
+
+more_keys = []
+fresh_sorter = Sorter([], [1], more_keys, 1)
+fresh_sorter.add("s")  # ok
+reveal_type(fresh_sorter)  # revealed: Sorter[int | str]
+```
+
+a type argument a cycle through the call never settles is one the stored value relies on nothing
+for, so the list stays fluid
+
+```py
+from collections.abc import Callable
+
+class Lazy[T]:
+    def __init__(self, items: list[T], make: Callable[[], T]):
+        self.items = items
+
+    def get(self) -> T:
+        return self.items[-1]
+
+def lazy() -> None:
+    vs = [1]
+    lz = Lazy(vs, lambda: lz.get())
+    reveal_type(vs)  # revealed: list[int]
 ```
 
 ## typevar-blind observers don't lock
@@ -1077,6 +1294,83 @@ class Restartable:
 
     def wait(self) -> None:
         reveal_type(self.done)  # revealed: Cell[Unknown]
+```
+
+an attribute is read as its public type, which the uses of it in every method of the class decide,
+so a box created from it is the type the attribute ends up, and the box can't widen past it
+
+```py
+class Box[T]:
+    def __init__(self, items: list[T]):
+        self.items = items
+
+    def add(self, t: T):
+        self.items.append(t)
+
+class Holder:
+    def __init__(self) -> None:
+        self.xs = [1]
+        self.box = Box(self.xs)
+
+    def fill(self) -> None:
+        # error: [invalid-argument-type] "Argument to bound method `Box.add` is incorrect: Expected `int`, found `Literal["s"]`"
+        self.box.add("s")
+
+reveal_type(Holder().xs)  # revealed: list[int]
+reveal_type(Holder().box)  # revealed: Box[int]
+```
+
+a method that widens the attribute widens the box created from it with it
+
+```py
+class Widening:
+    def __init__(self) -> None:
+        self.xs = [1]
+        self.box = Box(self.xs)
+
+    def fill(self) -> None:
+        self.xs.append("s")
+
+reveal_type(Widening().xs)  # revealed: list[int | str]
+reveal_type(Widening().box)  # revealed: Box[int | str]
+```
+
+a method that widens the attribute before creating the box creates it from the wider type
+
+```py
+class Filled:
+    def __init__(self) -> None:
+        self.xs = [1]
+        self.xs.append("s")  # ok
+        self.box = Box(self.xs)
+
+    def fill(self) -> None:
+        self.box.add("t")
+
+reveal_type(Filled().xs)  # revealed: list[int | str]
+reveal_type(Filled().box)  # revealed: Box[int | str]
+```
+
+an attribute the class declares, or one an assignment outside the class rebinds, has the type the
+class gives it, and a collection assigned to it is that type
+
+```py
+class Declared:
+    xs: list[int]
+
+    def __init__(self) -> None:
+        self.xs = []
+        # error: [invalid-argument-type] "Argument to bound method `list.append` is incorrect: Expected `int`, found `Literal["s"]`"
+        self.xs.append("s")
+
+class Totals:
+    def __init__(self) -> None:
+        self.xs = [1]
+
+totals = Totals()
+totals.xs = []
+# error: [invalid-argument-type] "Argument to bound method `list.append` is incorrect: Expected `int`, found `Literal["s"]`"
+totals.xs.append("s")
 ```
 
 ## class attributes

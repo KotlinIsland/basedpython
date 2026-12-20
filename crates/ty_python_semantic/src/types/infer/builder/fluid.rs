@@ -35,10 +35,13 @@
 //! lives in `ty_python_core::fluid`
 
 use itertools::Itertools;
+use ruff_db::diagnostic::Annotation;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
 use ruff_python_ast::helpers::TypeModifier;
-use rustc_hash::FxHashSet;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_text_size::{Ranged, TextRange};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ty_python_core::ast_ids::ExpressionNodeKey;
 use ty_python_core::definition::{Definition, DefinitionNodeKey};
@@ -51,9 +54,10 @@ use crate::types::ProgramEnvironment;
 use crate::types::any_over_type;
 use crate::types::binding_type;
 use crate::types::constraints::{CandidateTypeVarSolution, ConstraintSetBuilder};
+use crate::types::diagnostic::INVALID_ARGUMENT_TYPE;
 use crate::types::generics::{GenericContext, SpecializationBuilder, SpecializationError};
 use crate::types::infer::{
-    InferenceRegion, ScopeInference, StatementInference, TypeContextKind, infer_expression_types,
+    InferenceFlags, InferenceRegion, ScopeInference, StatementInference, TypeContextKind,
     infer_expression_types_in, infer_scope_types, infer_statement_types,
 };
 use crate::types::member::inherited_class_body_declaration;
@@ -589,24 +593,138 @@ fn fluid_creation_admits<'db>(
         .apply_specialization(db, generic_context.specialize_partial(db, strict_arguments));
 
     let tcx = TypeContext::new(Some(strict), TypeContextKind::annotated_assignment());
-    // a call given a type context is not a fluid candidate, so inferring it builds no timeline
-    let created = if let Some(expression) = index.try_expression(value) {
-        infer_expression_types(db, expression, tcx).expression_type(value)
+    let as_written = fluid_creation_as_written(db, definition);
+    let FluidCreationReread {
+        created, failed, ..
+    } = reread_fluid_creation(db, &env, definition, value, Some((tcx, as_written)));
+    // a call whose arguments don't check gives a type it recovered to, which says nothing of what
+    // the call could have given: `Pair([], zs)` is a `Pair[int | str]` even though `zs` is a
+    // `list[int]` that `items: list[T]` rejects there. a call that fails as it is written, as
+    // `Box([], len(1))` does, fails under every view, and its failure says nothing of the view
+    (!failed || as_written.fails)
+        && created
+            .erase_restriction(db)
+            .is_assignable_to(db, &env, strict)
+}
+
+/// the call that creates a fluid candidate, read again as it is written
+#[derive(Debug, Default, PartialEq, Eq, salsa::SalsaValue, get_size2::GetSize)]
+pub(super) struct FluidCreationAsWritten<'db> {
+    /// whether any call in it fails
+    fails: bool,
+    /// the type each fluid binding the call is given is read as, keyed by the use that reads it
+    bindings: Box<[(ExpressionNodeKey, Type<'db>)]>,
+}
+
+impl<'db> FluidCreationAsWritten<'db> {
+    fn binding(&self, use_expr: ExpressionNodeKey) -> Option<Type<'db>> {
+        self.bindings
+            .iter()
+            .find_map(|(key, ty)| (*key == use_expr).then_some(*ty))
+    }
+}
+
+/// the call that creates the fluid candidate `definition` read again as it is written, with no view
+/// to read it under
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial=|_, _, _, _| FluidCreationAsWritten::default(),
+    heap_size=ruff_memory_usage::heap_size
+)]
+fn fluid_creation_as_written<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> FluidCreationAsWritten<'db> {
+    let program_file = definition.program_file(db);
+    let index = semantic_index(db, program_file);
+    let module = parsed_module(db, index.python_file).load(db);
+    let Some(assignment) = definition.kind(db).as_unannotated_assignment() else {
+        return FluidCreationAsWritten::default();
+    };
+    let env = ProgramEnvironment::from_scope(definition.scope(db));
+    let reread = reread_fluid_creation(db, &env, definition, assignment.value(&module), None);
+    FluidCreationAsWritten {
+        fails: reread.failed,
+        bindings: reread.bindings.into_boxed_slice(),
+    }
+}
+
+/// what reading the call that creates a fluid candidate again gives
+struct FluidCreationReread<'db> {
+    /// the type the call gives
+    created: Type<'db>,
+    /// whether any call in it fails
+    failed: bool,
+    /// read as it is written, the type each fluid binding the call is given is read as
+    bindings: Vec<(ExpressionNodeKey, Type<'db>)>,
+}
+
+/// reads the call `value` that creates the fluid candidate `definition` again, under `view` with
+/// the call as it is written, or as it is written with none
+///
+/// the call is read as an ordinary call, which creates no fluid candidate, so reading it builds no
+/// timeline. under a view, a fluid binding the call is given is read as the call reads it as it is
+/// written: only the values the call creates, as `[]` in `Box([])`, are read under the view
+fn reread_fluid_creation<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    value: &ast::Expr,
+    view: Option<(TypeContext<'db>, &'db FluidCreationAsWritten<'db>)>,
+) -> FluidCreationReread<'db> {
+    let program_file = definition.program_file(db);
+    let index = semantic_index(db, program_file);
+    let module = parsed_module(db, index.python_file).load(db);
+    let tcx = view.map(|(tcx, _)| tcx).unwrap_or_default();
+    let standalone = index.try_expression(value);
+    let region = match standalone {
+        Some(expression) => InferenceRegion::Expression(expression, tcx),
+        None => InferenceRegion::Definition(definition),
+    };
+    let mut builder = TypeInferenceBuilder::new(db, env, region, index, &module);
+    builder.context.suppress_diagnostics();
+    builder.context.inference_flags |= InferenceFlags::REREADING_FLUID_CREATION;
+    builder.fluid_creation_as_written = view.map(|(_, as_written)| as_written);
+    let created = if standalone.is_some() {
+        builder.infer_region();
+        builder.expression_type(value)
     } else {
-        let mut builder = TypeInferenceBuilder::new(
-            db,
-            &env,
-            InferenceRegion::Definition(definition),
-            index,
-            &module,
-        );
-        builder.context.defuse();
-        builder.context.suppress_diagnostics();
         builder.infer_expression(value, tcx)
     };
-    created
-        .erase_restriction(db)
-        .is_assignable_to(db, &env, strict)
+    let failed = builder.context.has_failed_call();
+    let mut bindings = Vec::new();
+    if view.is_none() {
+        let mut reads = FluidBindingReads {
+            index,
+            reads: Vec::new(),
+        };
+        reads.visit_expr(value);
+        bindings.extend(reads.reads.into_iter().filter_map(|read| {
+            let ty = builder.try_expression_type(read)?;
+            Some((ExpressionNodeKey::from(read), ty))
+        }));
+    }
+    builder.context.defuse();
+    FluidCreationReread {
+        created,
+        failed,
+        bindings,
+    }
+}
+
+/// collects the reads of fluid bindings in an expression
+struct FluidBindingReads<'db, 'a, 'ast> {
+    index: &'a ty_python_core::SemanticIndex<'db>,
+    reads: Vec<&'ast ast::Expr>,
+}
+
+impl<'ast> Visitor<'ast> for FluidBindingReads<'_, '_, 'ast> {
+    fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+        if self.index.fluid_use(expr).is_some() {
+            self.reads.push(expr);
+        }
+        walk_expr(self, expr);
+    }
 }
 
 fn is_contravariant_parameter<'db>(db: &'db dyn Db, typevar: BoundTypeVarInstance<'db>) -> bool {
@@ -824,7 +942,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
         let env = self.program_environment();
-        let fluid_def = if tcx.expected_type().is_none() && callable_type.is_class_literal() {
+        // a creation read again is read as an ordinary call, see `reread_fluid_creation`
+        let fluid_def = if tcx.expected_type().is_none()
+            && callable_type.is_class_literal()
+            && !self
+                .inference_flags()
+                .contains(InferenceFlags::REREADING_FLUID_CREATION)
+        {
             self.fluid_candidate_definition(ast::ExprRef::Call(call_expr))
         } else {
             None
@@ -915,7 +1039,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         continue;
                     };
 
-                    let return_ty = overload.signature.return_ty;
+                    // a constructor's result is the instance it constructs, which `Box(xs)` stores
+                    // `xs` in, though its `__init__` returns `None`. a value read through an
+                    // attribute (`self.xs`, `obj.xs`, `C.xs`) is read as the attribute's public
+                    // type, which a lock of it would decide, so `self.b = Box(self.xs)` doesn't
+                    // lock `self.xs`: the box is created from the type the attribute ends up, and
+                    // its creation check keeps it from widening past it
+                    let return_ty = if argument_value.is_attribute_expr() {
+                        overload.signature.return_ty
+                    } else {
+                        overload.unspecialized_return_type(db)
+                    };
                     let parameter_indices = matched.parameters.clone();
 
                     for matched_parameter in parameter_indices {
@@ -983,24 +1117,266 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         let adopted = parameter_ty.apply_specialization(db, specialization);
                         // unlike a declared context, the observer's view is solved, so a type
                         // argument the call left gradual is one it could not solve, and the
-                        // observer relies on nothing there
-                        if let Some((class_literal, _)) =
-                            self.fluid_class_specialization(self.expression_type(argument_value))
-                            && let Some(generic_context) = class_literal.generic_context(db)
-                            && !self.fluid_constraint_binds_typevars(
-                                Type::instance(db, env, class_literal.identity_specialization(db)),
-                                generic_context,
-                                adopted,
-                            )
-                        {
+                        // observer relies on nothing there. so is one a cycle through the call
+                        // hasn't settled, as `b = Lazy(xs, lambda: b.get())` with
+                        // `f: Callable[[], T]` leaves `T`
+                        if any_over_type(db, env, adopted, false, |ty| ty.is_divergent()) {
                             continue;
                         }
-                        self.fluid_adoptions
-                            .insert(ExpressionNodeKey::from(argument_value), adopted);
+                        let Some((class_literal, _)) =
+                            self.fluid_class_specialization(self.expression_type(argument_value))
+                        else {
+                            continue;
+                        };
+                        let Some(generic_context) = class_literal.generic_context(db) else {
+                            continue;
+                        };
+                        let identity_instance =
+                            Type::instance(db, env, class_literal.identity_specialization(db));
+                        if !self.fluid_constraint_binds_typevars(
+                            identity_instance,
+                            generic_context,
+                            adopted,
+                        ) {
+                            continue;
+                        }
+                        self.record_fluid_lock(
+                            candidate_def,
+                            ExpressionNodeKey::from(argument_value),
+                            argument_value.range(),
+                            adopted,
+                        );
                     }
                 }
             }
         }
+    }
+
+    /// records that `expression`, a use of the fluid candidate `candidate_def` whose type is `ty`,
+    /// adopts the declared type context `annotation` it is assignable to
+    ///
+    /// an adoption that fixes the binding's type is a lock, which is checked against the locks
+    /// the other uses of the binding in the statement put on it, see [`Self::record_fluid_lock`]
+    pub(super) fn record_fluid_context_adoption(
+        &mut self,
+        candidate_def: Definition<'db>,
+        expression: &ast::Expr,
+        ty: Type<'db>,
+        annotation: Type<'db>,
+    ) {
+        let key = ExpressionNodeKey::from(expression);
+        if self.fluid_adoption_locks(ty, annotation) {
+            self.record_fluid_lock(candidate_def, key, expression.range(), annotation);
+        } else {
+            self.insert_fluid_adoption(candidate_def, key, annotation, None);
+        }
+    }
+
+    /// whether a use of a fluid candidate of type `ty` that adopts `adopted` fixes the binding's
+    /// type: `adopted` is fully static and decides each of the class's type parameters
+    fn fluid_adoption_locks(&self, ty: Type<'db>, adopted: Type<'db>) -> bool {
+        let db = self.db();
+        let env = self.program_environment();
+        if adopted.has_unspecialized_type_var(db, env) {
+            return false;
+        }
+        let Some((class_literal, _)) = self.fluid_class_specialization(ty) else {
+            return false;
+        };
+        let Some(generic_context) = class_literal.generic_context(db) else {
+            return false;
+        };
+        let identity_instance = Type::instance(db, env, class_literal.identity_specialization(db));
+        self.fluid_context_binds_typevars(identity_instance, generic_context, adopted)
+    }
+
+    /// records that the use `use_key` of the fluid candidate `candidate_def` fixes the binding's
+    /// type to `locked`, unless another use of it in the statement fixes it to a different type,
+    /// which is reported
+    ///
+    /// a lock the report rejects adopts nothing, as a value its context rejects doesn't, so an
+    /// enclosing call doesn't report it again
+    fn record_fluid_lock(
+        &mut self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+        use_range: TextRange,
+        locked: Type<'db>,
+    ) {
+        let Some(position) = self.index.fluid_use_position(use_key) else {
+            self.insert_fluid_adoption(candidate_def, use_key, locked, None);
+            return;
+        };
+        match self.report_fluid_statement_lock_conflict(
+            candidate_def,
+            use_key,
+            use_range,
+            position,
+            locked,
+        ) {
+            Some(RejectedFluidLock::This) => return,
+            Some(RejectedFluidLock::Other(other)) => {
+                self.fluid_adoptions.remove(&other);
+                if let Some(locks) = self.fluid_locks.get_mut(&candidate_def) {
+                    locks.retain(|lock| lock.key != other);
+                }
+            }
+            None => {}
+        }
+        let lock = FluidStatementLock {
+            key: use_key,
+            position,
+            range: use_range,
+            ty: locked,
+        };
+        self.insert_fluid_adoption(candidate_def, use_key, locked, Some(lock));
+    }
+
+    /// records an adoption of the fluid candidate `candidate_def`, keeping the candidate's locks,
+    /// in [`Self::fluid_locks`], in step with it
+    fn insert_fluid_adoption(
+        &mut self,
+        candidate_def: Definition<'db>,
+        key: ExpressionNodeKey,
+        adopted: Type<'db>,
+        lock: Option<FluidStatementLock<'db>>,
+    ) {
+        self.fluid_adoptions.insert(key, adopted);
+        let locks = self.fluid_locks.entry(candidate_def).or_default();
+        locks.retain(|existing| existing.key != key);
+        if let Some(lock) = lock {
+            let at = locks.partition_point(|existing| existing.position <= lock.position);
+            locks.insert(at, lock);
+        }
+    }
+
+    /// merges the adoptions an inference of part of this region recorded, checking each lock
+    /// against the locks this region's other uses of the binding in the same statement put on it
+    ///
+    /// the part is read on its own, so its uses saw none of those: an assignment's target can be
+    /// inferred before its value, which python evaluates first
+    pub(super) fn merge_fluid_adoptions(
+        &mut self,
+        adoptions: &FxHashMap<ExpressionNodeKey, Type<'db>>,
+    ) {
+        let mut merged: Vec<_> = adoptions
+            .iter()
+            .filter(|(key, adopted)| self.fluid_adoptions.get(*key) != Some(*adopted))
+            .map(|(key, adopted)| (self.index.fluid_use_position(*key), *key, *adopted))
+            .collect();
+        merged.sort_unstable_by_key(|(position, _, _)| *position);
+        for (_, key, adopted) in merged {
+            let Some((candidate_def, fluid_use)) = self.index.fluid_use(key) else {
+                self.fluid_adoptions.insert(key, adopted);
+                continue;
+            };
+            let locks = self
+                .expressions
+                .get(key)
+                .is_some_and(|&use_ty| self.fluid_adoption_locks(use_ty, adopted));
+            if locks {
+                self.record_fluid_lock(candidate_def, key, fluid_use.range, adopted);
+            } else {
+                self.insert_fluid_adoption(candidate_def, key, adopted, None);
+            }
+        }
+    }
+
+    /// the locks the other uses of `candidate_def` in the statement of `use_key` put on the
+    /// binding in this inference, in the order the binding's timeline takes them
+    ///
+    /// a statement's uses are typed against the binding as it is before the statement, so two of
+    /// them can each fix its type. the one the timeline takes first fixes it, and a later one is
+    /// checked against that, as it would be in a statement of its own
+    fn fluid_statement_locks(
+        &self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+    ) -> impl Iterator<Item = &FluidStatementLock<'db>> {
+        let this_use = self
+            .index
+            .fluid_use(use_key)
+            .map(|(_, fluid_use)| fluid_use);
+        self.fluid_locks
+            .get(&candidate_def)
+            .into_iter()
+            .flatten()
+            .filter(move |lock| {
+                lock.key != use_key
+                    && this_use.is_some_and(|this_use| {
+                        self.index
+                            .fluid_use(lock.key)
+                            .is_some_and(|(_, other)| this_use.shares_statement_with(other))
+                    })
+            })
+    }
+
+    /// the type a use of `candidate_def` the timeline takes before `use_key`, in the same
+    /// statement, fixed the binding to in this inference
+    fn fluid_earlier_statement_lock(
+        &self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+    ) -> Option<Type<'db>> {
+        let position = self.index.fluid_use_position(use_key)?;
+        self.fluid_statement_locks(candidate_def, use_key)
+            .take_while(|lock| lock.position < position)
+            .next()
+            .map(|lock| lock.ty)
+    }
+
+    /// reports a lock the use `use_key` puts on the fluid binding that another use of it in the
+    /// statement fixes to a different type, at whichever of the two the timeline takes later, and
+    /// returns which of the two locks the report rejects
+    ///
+    /// the call records its lock once its arguments are typed, so a use nested in them was
+    /// typed without it: in `ident(xs, widen(xs))` with `def ident[T](a: list[T], b: None) ->
+    /// list[T]`, `widen` adopted `list[int | str]` for a binding `ident` locks to `list[int]`
+    fn report_fluid_statement_lock_conflict(
+        &self,
+        candidate_def: Definition<'db>,
+        use_key: ExpressionNodeKey,
+        use_range: TextRange,
+        position: usize,
+        locked: Type<'db>,
+    ) -> Option<RejectedFluidLock> {
+        let db = self.db();
+        let env = self.program_environment();
+        let other = self
+            .fluid_statement_locks(candidate_def, use_key)
+            .find(|lock| !lock.ty.is_equivalent_to(db, env, locked))?;
+        let (site, earlier, expected, found, rejected) = if other.position < position {
+            (
+                use_range,
+                other.range,
+                locked,
+                other.ty,
+                RejectedFluidLock::This,
+            )
+        } else {
+            (
+                other.range,
+                use_range,
+                other.ty,
+                locked,
+                RejectedFluidLock::Other(other.key),
+            )
+        };
+        if let Some(builder) = self.context.report_lint(&INVALID_ARGUMENT_TYPE, site) {
+            let mut diagnostic = builder.into_diagnostic("Argument is incorrect");
+            diagnostic.set_primary_annotation_message(format_args!(
+                "Expected `{}`, found `{}`",
+                expected.display(db, env),
+                found.display(db, env)
+            ));
+            diagnostic.annotate(Annotation::secondary(self.context.span(earlier)).message(
+                format_args!(
+                    "an earlier use in the same statement fixes its type to `{}`",
+                    found.display(db, env)
+                ),
+            ));
+        }
+        Some(rejected)
     }
 
     /// gather the constraining and locking events of a fluid candidate that can have
@@ -2037,10 +2413,25 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         if self.fluid_use_observes_public_type(candidate_def, use_expr.into()) {
             return fallback;
         }
+        // a creation read again under a view solves its parameters from the view, which the
+        // binding is never read as: `xs` in `Box(xs)` read as a `Box[int | str]` would adopt a
+        // `list[int | str]`. it reads the binding as the call reads it as it is written
+        if let Some(as_written) = self.fluid_creation_as_written {
+            return as_written.binding(use_expr.into()).unwrap_or(fallback);
+        }
         let Some(view) = self.fluid_use_view(candidate_def, use_expr, false) else {
             return fallback;
         };
         let restriction = view.restriction;
+
+        // a use the timeline takes before this one in the statement fixed the binding's type, and
+        // it is that type here, as in a statement of its own: `takes(xs, widen(xs))` hands `widen`
+        // the `list[int]` that `takes` fixed
+        if !view.gathered.locked
+            && let Some(locked) = self.fluid_earlier_statement_lock(candidate_def, use_expr.into())
+        {
+            return self.restore_fluid_restriction(restriction, locked);
+        }
 
         // A use with a bidirectional type context that constrains the specialization
         // adopts that context: this use is itself the locking event, and it observes
@@ -2115,6 +2506,26 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         self.fluid_view_adopting(&view, [], promote)
             .unwrap_or(fallback)
     }
+}
+
+/// a use of a fluid candidate that fixed the binding's type in the inference of its statement, see
+/// [`TypeInferenceBuilder::fluid_statement_locks`]
+#[derive(Debug, Clone)]
+pub(super) struct FluidStatementLock<'db> {
+    key: ExpressionNodeKey,
+    /// the use's position among the candidate's uses
+    position: usize,
+    range: TextRange,
+    ty: Type<'db>,
+}
+
+/// which of two locks of a fluid binding in one statement a conflict between them rejects, see
+/// [`TypeInferenceBuilder::report_fluid_statement_lock_conflict`]
+enum RejectedFluidLock {
+    /// the lock being recorded
+    This,
+    /// the lock recorded at this use
+    Other(ExpressionNodeKey),
 }
 
 /// what a use of a fluid candidate observes before adopting anything, see

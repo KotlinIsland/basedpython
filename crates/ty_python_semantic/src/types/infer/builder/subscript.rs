@@ -2824,7 +2824,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             };
         if adopt_bound {
-            self.fluid_adoptions.insert(object.into(), bound);
+            self.record_fluid_context_adoption(collection_def, object, object_ty, bound);
         }
     }
 
