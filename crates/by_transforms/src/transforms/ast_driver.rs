@@ -1216,7 +1216,8 @@ fn splice(
 /// elsewhere, as the class an anonymous named tuple is declared as does, which holds the types
 /// written in it. an edit accounts for one inside it when:
 ///
-/// - it deletes what it covers, so nothing inside is printed at all
+/// - it deletes what it covers, so nothing inside is printed at all, or writes only spacing in
+///   its place
 /// - it is at the same span and writes the same thing, as two lowerings of one construct
 ///   can
 /// - its pass writes the constructs of every pass the lost edit came from itself — see
@@ -1289,7 +1290,9 @@ fn lost_edits(
         };
         let accounts = |other: usize| {
             let patch = &sub_edits[other].2;
-            let deletes = matches!(patch, SubPatch::Text(text, _) if text.is_empty());
+            // a space that keeps the tokens on either side apart prints nothing of what it
+            // covers either
+            let deletes = matches!(patch, SubPatch::Text(text, _) if text.trim().is_empty());
             let same = (sub_edits[other].0, sub_edits[other].1) == (start, end)
                 && writes_the_same(patch, &sub_edits[index].2);
             let winner = match origins[other].as_slice() {
@@ -2127,7 +2130,10 @@ pub(crate) fn run_against_source<'a>(
     let soundness_pass = soundness::SoundnessPass::new(source_ref, written, config);
     let operand_guard_pass =
         operand_guard::OperandGuardPass::new(source_ref, written, &default_markers);
-    let checked_cast_pass = checked_cast::CheckedCastPass { written, quotes };
+    let checked_cast_pass = checked_cast::CheckedCastPass {
+        source: source_ref,
+        written,
+    };
     let module_api_pass = module_api::ModuleApiPass::new(source_ref);
     let trailing_lambda_pass = trailing_lambda::TrailingLambdaPass::new(source_ref);
     let if_let_pass = if_let::IfLetPass::new(source_ref);
@@ -4088,38 +4094,6 @@ mod subsumed_lowerings {
             |leaf| format!("def f(x: {{\"a\": {leaf}}}) -> None: ..."),
             |lowered| format!("a: {}", quoted(lowered)),
         ));
-        // a static cast keeps its target as written, so the target's own lowering passes through
-        // it. a checked one writes a check in its place, which stands for the lowered type too
-        let cast: Vec<Lowering> = super::super::callable::TYPE_EXPRESSION
-            .iter()
-            .copied()
-            .filter(|lowering| {
-                !matches!(
-                    lowering,
-                    Lowering::TypeIs
-                        | Lowering::TypeParameterName
-                        | Lowering::Unpack
-                        | Lowering::TopStar
-                )
-            })
-            .collect();
-        cases.extend(leaves(
-            "CheckedCastPass",
-            &cast,
-            |leaf| format!("def f(x: object) -> None:\n    z = x cast {leaf}"),
-            |lowered| format!("z = cast({lowered}, x)"),
-        ));
-        cases.push(case(
-            "CheckedCastPass",
-            &[
-                Lowering::AnonNamedTuple,
-                Lowering::ProtocolType,
-                Lowering::TypedDictLiteral,
-            ],
-            "def f(x: object) -> None:\n    a = x cast (p: int)\n    b = x cast protocol(n: int)\n    c = x cast {\"k\": int}\n",
-            &["a = cast(_AnonNamedTuple_", "b = cast(_Protocol_", "c = cast(_TypedDict_"],
-            &["(p: int", "protocol(n", "{\"k\""],
-        ));
         cases.push(case(
             "CallableSyntaxPass",
             &[Lowering::ProtocolType],
@@ -4469,6 +4443,30 @@ mod subsumed_lowerings {
             ),
             case(
                 "CheckedCastPass",
+                &[Lowering::ProtocolType],
+                &cast("object", "list[protocol(n: int)]"),
+                &["_parametric_is_lenient(_by_cast_value, list[_Protocol_"],
+                &["protocol(n"],
+            ),
+            case(
+                "CheckedCastPass",
+                &[Lowering::LiteralString],
+                &cast("object", "list[literal str]"),
+                &["_parametric_is_lenient(_by_cast_value, list[str], (0,))"],
+                &["literal str"],
+            ),
+            case(
+                "CheckedCastPass",
+                &[Lowering::KwSubscript],
+                &format!(
+                    "class Keyworded[T]: ...\n\n{}",
+                    cast("object", "list[Keyworded[T=1]]")
+                ),
+                &["_parametric_is_lenient(_by_cast_value, list[Keyworded[_by_lit(1)]], (0,))"],
+                &["T=1"],
+            ),
+            case(
+                "CheckedCastPass",
                 &[Lowering::TypedDictLiteral],
                 &cast("object", "{\"a\": int}"),
                 &["_checked_cast(x, dict)"],
@@ -4535,7 +4533,6 @@ mod subsumed_lowerings {
         "AnonNamedTuplePass",
         "ProtocolTypePass",
         "TypedDictLiteralPass",
-        "CheckedCastPass",
         "KwSubscriptPass",
     ];
 
@@ -4576,11 +4573,6 @@ mod subsumed_lowerings {
     #[test]
     fn a_type_expression_a_typed_dict_literal_moves_is_written_lowered() {
         check_type_expressions_of("TypedDictLiteralPass");
-    }
-
-    #[test]
-    fn a_type_expression_a_checked_cast_moves_is_written_lowered() {
-        check_type_expressions_of("CheckedCastPass");
     }
 
     /// a case for a pass with no test of its own would never run
@@ -4725,11 +4717,6 @@ mod subsumed_lowerings {
             "TypedDictLiteralPass",
             "def f(x: {\"OUTER\": HERE}): ...",
             "HERE",
-        ),
-        (
-            "CheckedCastPass",
-            "def f(x: object):\n    OUTER = x cast list[HERE]",
-            "list[HERE]",
         ),
         (
             "GenericPolyfillPass",
@@ -5487,12 +5474,6 @@ mod subsumed_lowerings {
 
     #[test]
     #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
-    fn every_type_in_a_cast_is_written_lowered_at_any_depth() {
-        check_every_nesting("CheckedCastPass");
-    }
-
-    #[test]
-    #[ignore = "too slow for an unoptimized build: ci runs it in `cargo test (heavy transpiler tests)`"]
     fn every_type_in_a_polyfilled_generic_is_written_lowered_at_any_depth() {
         check_every_nesting("GenericPolyfillPass");
     }
@@ -5525,11 +5506,6 @@ mod subsumed_lowerings {
     #[test]
     fn a_shadowed_name_in_a_typed_dict_literal_is_left() {
         check_every_shadow("TypedDictLiteralPass");
-    }
-
-    #[test]
-    fn a_shadowed_name_in_a_cast_is_left() {
-        check_every_shadow("CheckedCastPass");
     }
 
     #[test]

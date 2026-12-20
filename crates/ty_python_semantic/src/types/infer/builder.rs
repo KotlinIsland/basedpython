@@ -13132,7 +13132,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // checked structurally, so it never reaches here; only a protocol with a
         // member whose specialized type has no runtime spelling (a callable
         // attribute) does, and it has no runtime residue — the cast degrades to
-        // an unchecked `typing.cast`
+        // its value alone
         if cast_target_is_unverifiable_protocol(db, env, self.file(), target) {
             let Some(builder) = self.context.report_lint(&ERASED_CAST_ARGUMENT, type_arg) else {
                 return;

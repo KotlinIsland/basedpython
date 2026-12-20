@@ -46,7 +46,9 @@
 
 use ruff_python_ast::helpers::declaration_annotation_type;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{CmpOp, Expr, ExprCompare, Operator, Parameters, Stmt, TypeParam, UnaryOp};
+use ruff_python_ast::{
+    CastKind, CmpOp, Expr, ExprCompare, Operator, Parameters, Stmt, TypeParam, UnaryOp,
+};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::type_is::replaced_guard;
@@ -705,7 +707,16 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                     |types| types.is_typing_cast(&c.func),
                 )
             {
-                if let Some(t) = c.arguments.args.first() {
+                // a cast that checks nothing is its value alone, so its type is never
+                // written, and nothing lowers in it
+                let writes_its_type = match c.cast_kind {
+                    None => true,
+                    Some(CastKind::Static) => false,
+                    Some(_) => self
+                        .types
+                        .is_none_or(|types| super::checked_cast::checks_its_value(types, c)),
+                };
+                if writes_its_type && let Some(t) = c.arguments.args.first() {
                     self.visit_root(t, RootKind::Evaluated);
                 }
                 for arg in c.arguments.args.iter().skip(1) {

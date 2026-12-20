@@ -5,9 +5,9 @@
 //! them:
 //!
 //! - **[`CastKind::Static`]** — `<value> cast <type>`, a purely static
-//!   reinterpretation with no runtime residue, lowered to `typing.cast(type,
-//!   value)`. ty only accepts it when the value already is the target, so
-//!   there is nothing left to verify.
+//!   reinterpretation with no runtime residue, lowered to the value alone. ty
+//!   only accepts it when the value already is the target, so there is nothing
+//!   left to verify.
 //! - **[`CastKind::Checked`]** — `<value> cast! <type>`. Verifies the value at
 //!   runtime and raises a `TypeError` on a mismatch, so `"1" cast! int` errors.
 //!   Its type is `type`.
@@ -15,8 +15,8 @@
 //!   the value when the check holds and `None` otherwise, so its type is
 //!   `type | None`.
 //!
-//! Each is rewritten to a helper call (or plain `cast` when there is nothing to
-//! check). The value is a [`Fragment::Operand`] passthrough, so lowerings inside it
+//! Each is rewritten to a helper call, or to the value alone when there is
+//! nothing to check. The value is a [`Fragment::Operand`] passthrough, so lowerings inside it
 //! still compose and it is evaluated exactly once.
 //!
 //! How a *checked* form validates is decided by the **same engine that decides
@@ -38,21 +38,18 @@
 //!
 //! A target with **no parametric claim** keeps the compact shallow form
 //! (`_checked_cast(v, (int, str))`), and one the engine cannot check at all
-//! degrades to `typing.cast` and is reported by ty's `erased-cast-argument`.
-//!
-//! The unchecked `typing.cast` keeps the exact written type (it never reaches
-//! `isinstance`).
+//! degrades to the value alone and is reported by ty's `erased-cast-argument`.
 
 use std::collections::BTreeSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{CastKind, Expr, Stmt};
+use ruff_python_ast::{CastKind, Expr, ExprCall, Stmt};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::operand::Operand;
 use super::parametric_is::{Place, PredicateRuntime, ProbeStrictness, build_predicate};
-use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
 use crate::type_info::{CastCheck, SoundnessCheck, TypeInfo};
@@ -72,8 +69,6 @@ enum Helper {
     CheckedPredicate,
     /// `_try_cast_pred(value, pred)` — shared parametric predicate, yields `None`
     TryPredicate,
-    /// `cast(type, value)` — unchecked `typing.cast`
-    TypingCast,
 }
 
 impl Helper {
@@ -92,53 +87,48 @@ impl Helper {
         }
     }
 
-    /// the call this form opens, `typing.cast` written as `cast`
-    fn open_call(self, cast: &str) -> String {
+    /// the call this form opens
+    fn open_call(self) -> &'static str {
         match self {
-            Self::Checked => "_checked_cast(".to_owned(),
-            Self::Try => "_try_cast(".to_owned(),
-            Self::CheckedPredicate => "_checked_cast_pred(".to_owned(),
-            Self::TryPredicate => "_try_cast_pred(".to_owned(),
-            Self::TypingCast => format!("{cast}("),
+            Self::Checked => "_checked_cast(",
+            Self::Try => "_try_cast(",
+            Self::CheckedPredicate => "_checked_cast_pred(",
+            Self::TryPredicate => "_try_cast_pred(",
         }
     }
 
-    /// the preamble this helper's call needs
-    /// the runtime helper this form calls, or `None` for the one form that
-    /// calls nothing of ours — `typing.cast`, which is an import
-    fn runtime(self) -> Option<crate::runtime::Helper> {
+    /// the runtime helper this form calls
+    fn runtime(self) -> crate::runtime::Helper {
         match self {
-            Self::Checked => Some(crate::runtime::CHECKED_CAST),
-            Self::Try => Some(crate::runtime::TRY_CAST),
-            Self::CheckedPredicate => Some(crate::runtime::CHECKED_CAST_PRED),
-            Self::TryPredicate => Some(crate::runtime::TRY_CAST_PRED),
-            Self::TypingCast => None,
+            Self::Checked => crate::runtime::CHECKED_CAST,
+            Self::Try => crate::runtime::TRY_CAST,
+            Self::CheckedPredicate => crate::runtime::CHECKED_CAST_PRED,
+            Self::TryPredicate => crate::runtime::TRY_CAST_PRED,
         }
     }
 }
 
 struct CastLower<'a> {
+    source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
-    /// where a `typing.cast` target that names something not bound there is written as a
-    /// string
-    quotes: &'a WrittenQuotes,
-    /// the name `typing.cast` is written under
-    cast: String,
     edits: Vec<(TextRange, Vec<Fragment>)>,
+    /// the ` cast T` after the value of each cast that checks nothing, and what stands in its
+    /// place: nothing, or the space that keeps the tokens on either side apart
+    deletions: Vec<(TextRange, String)>,
     used: BTreeSet<Helper>,
     /// the runtime helpers the emitted predicates call
     runtimes: BTreeSet<PredicateRuntime>,
 }
 
 impl<'a> CastLower<'a> {
-    fn new(types: &'a dyn TypeInfo, written: WrittenNames<'a>, quotes: &'a WrittenQuotes) -> Self {
+    fn new(source: &'a str, types: &'a dyn TypeInfo, written: WrittenNames<'a>) -> Self {
         Self {
+            source,
             types,
             written,
-            quotes,
-            cast: written.imported("typing", "cast"),
             edits: Vec::new(),
+            deletions: Vec::new(),
             used: BTreeSet::new(),
             runtimes: BTreeSet::new(),
         }
@@ -203,35 +193,71 @@ impl<'a> CastLower<'a> {
         }
     }
 
+    /// `whole`, a cast of `value_arg` to `type_arg`, as a call of `helper` that checks the
+    /// value against the type
     fn emit(&mut self, whole: TextRange, type_arg: &Expr, value_arg: &Expr, helper: Helper) {
-        let value = Fragment::Operand(Operand::element(value_arg));
-        // unchecked `typing.cast(type, value)` keeps the exact written type (it
-        // never reaches `isinstance`) and takes the type first
-        //
-        // `typing.cast` never reads its type, but python evaluates it all the same, so a
-        // type naming something that does not hold there the binding the checker resolved —
-        // a class imported only under `if TYPE_CHECKING:`, or declared further on — is
-        // written as a string, as python's own spelling of such a cast is
-        let (helper, first, rest) = if helper == Helper::TypingCast {
-            let first = if self.types.reads_names_bound_where_written(type_arg) {
-                vec![Fragment::Operand(Operand::element(type_arg))]
-            } else {
-                vec![self.quotes.quote_span(type_arg.range())]
-            };
-            (helper, first, vec![value])
-        } else {
-            let (helper, rest) = self.target(value_arg, type_arg, helper);
-            (helper, vec![value], rest)
-        };
-
+        let (helper, rest) = self.target(value_arg, type_arg, helper);
         self.used.insert(helper);
-        let mut fragments = vec![Fragment::Lit(helper.open_call(&self.cast))];
-        fragments.extend(first);
-        fragments.push(Fragment::Lit(", ".to_owned()));
+        let mut fragments = vec![
+            Fragment::Lit(helper.open_call().to_owned()),
+            Fragment::Operand(Operand::element(value_arg)),
+            Fragment::Lit(", ".to_owned()),
+        ];
         fragments.extend(rest);
         fragments.push(Fragment::Lit(")".to_owned()));
         self.edits.push((whole, fragments));
     }
+
+    /// `call`, a cast with nothing to check at runtime, as its value alone: what follows the
+    /// value, from the parentheses it was written in to the end of the type, is deleted, so the
+    /// type isn't evaluated either, and what lowers inside it is gone with it. the value keeps
+    /// its parentheses, which `y = (x := f()) cast int` and `g((yield) cast int)` need, and a
+    /// comment or a backslash between the value and `cast` goes with the cast
+    fn emit_value(&mut self, call: &ExprCall) {
+        let [_, value] = &*call.arguments.args else {
+            return;
+        };
+        let mut start = value.end();
+        for token in SimpleTokenizer::starts_at(value.end(), self.source) {
+            match token.kind() {
+                SimpleTokenKind::RParen => start = token.end(),
+                kind if kind.is_trivia() => {}
+                _ => break,
+            }
+        }
+        // `[0x1 cast (int)for x in l]` is `[0x1 for x in l]`: the value's last token and the
+        // one after the type would otherwise run together, as `0x1for`
+        let joins = |before: Option<char>, after: Option<char>| {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            before.is_some_and(word) && after.is_some_and(|c| word(c) || c == '"' || c == '\'')
+        };
+        let before = self.source[..start.to_usize()].chars().next_back();
+        let after = self.source[call.end().to_usize()..].chars().next();
+        let replacement = if joins(before, after) { " " } else { "" };
+        self.deletions
+            .push((TextRange::new(start, call.end()), replacement.to_owned()));
+    }
+}
+
+/// whether `call`, a cast, checks its value at runtime, and so writes its type in the output.
+/// one that doesn't is its value alone, and the type it was written with isn't evaluated, so the
+/// lowerings of what is in the type (the class an anonymous named tuple is declared as, an inline
+/// protocol's) have nothing to write
+///
+/// a static `cast` never checks. a `cast!` or `cast?` of a value the checker proves is the target
+/// has nothing to check, as the check would always pass, and for a subscripted protocol or builtin
+/// target it can't even run. a method-bearing protocol target has no faithful check at all, so it
+/// degrades the same way rather than emit an `isinstance` against the protocol, which raises
+pub(crate) fn checks_its_value(types: &dyn TypeInfo, call: &ExprCall) -> bool {
+    let Some(cast_kind) = call.cast_kind else {
+        return false;
+    };
+    let [type_arg, value_arg] = &*call.arguments.args else {
+        return false;
+    };
+    cast_kind != CastKind::Static
+        && !types.cast_is_redundant(value_arg, type_arg)
+        && !types.cast_target_is_unverifiable(type_arg)
 }
 
 impl<'ast> Visitor<'ast> for CastLower<'_> {
@@ -244,38 +270,28 @@ impl<'ast> Visitor<'ast> for CastLower<'_> {
             && let Some(cast_kind) = call.cast_kind
             && let [type_arg, value_arg] = &*call.arguments.args
         {
-            // a statically-proven upcast needs no runtime check — the probe
-            // would always pass, and for a subscripted protocol or builtin
-            // target it cannot even run — so it degrades to a plain
-            // `typing.cast`, exactly as the static `cast` does. a
-            // method-bearing protocol target has no faithful runtime check at
-            // all, so it degrades the same way rather than emit an `isinstance`
-            // against the protocol (a runtime error)
-            let redundant = self.types.cast_is_redundant(value_arg, type_arg)
-                || self.types.cast_target_is_unverifiable(type_arg);
-            let helper = match cast_kind {
-                _ if redundant => Helper::TypingCast,
-                CastKind::Static => Helper::TypingCast,
-                CastKind::Checked => Helper::Checked,
-                CastKind::Try => Helper::Try,
-            };
-            self.emit(expr.range(), type_arg, value_arg, helper);
+            match cast_kind {
+                CastKind::Static => self.emit_value(call),
+                _ if !checks_its_value(self.types, call) => self.emit_value(call),
+                CastKind::Checked => self.emit(expr.range(), type_arg, value_arg, Helper::Checked),
+                CastKind::Try => self.emit(expr.range(), type_arg, value_arg, Helper::Try),
+            }
         }
         walk_expr(self, expr);
     }
 }
 
 pub(crate) struct CheckedCastPass<'src> {
+    pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
-    pub(crate) quotes: &'src WrittenQuotes,
 }
 
 impl TypeAwarePass for CheckedCastPass<'_> {
     /// a checked cast builds its runtime check from the checker's reading of the type it
     /// checks against, and leaves the type out where the checker settles the check without
     /// it (an operand whose type cannot hold the target), so it writes these lowerings of the
-    /// type as written itself. where it falls back to the type as written, the lowerings
-    /// inside pass through with it. the emitted name of a `private` class is included
+    /// type as written itself. the emitted name of a `private` class is included. a cast that
+    /// checks nothing deletes its type, which accounts for what lowers inside it
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         &[
             super::ast_driver::Lowering::AnonNamedTuple,
@@ -299,10 +315,11 @@ impl TypeAwarePass for CheckedCastPass<'_> {
     }
 
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut inner = CastLower::new(types, self.written, self.quotes);
+        let mut inner = CastLower::new(self.source, types, self.written);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
+        ctx.text_edits.extend(std::mem::take(&mut inner.deletions));
         if inner.edits.is_empty() {
             return;
         }
@@ -312,14 +329,7 @@ impl TypeAwarePass for CheckedCastPass<'_> {
             ctx.runtime.extend(runtime.helpers());
         }
         for helper in &inner.used {
-            match helper.runtime() {
-                Some(name) => {
-                    ctx.runtime.insert(name);
-                }
-                None => ctx
-                    .required_imports
-                    .push(self.written.import_from("typing", &["cast"])),
-            }
+            ctx.runtime.insert(helper.runtime());
         }
         ctx.template_edits.extend(inner.edits);
     }
@@ -345,16 +355,86 @@ mod tests {
     }
 
     /// the plain `cast` is a static reinterpretation — ty only accepts it where
-    /// the value already is the target, so it has no runtime residue at all
+    /// the value already is the target, so it has no runtime residue at all: no
+    /// call, no import, and no evaluation of the type
     #[test]
-    fn static_cast_is_typing_cast() {
+    fn static_cast_is_its_value() {
         let out = check("def f(a: int):\n    b = a cast object\n");
-        assert!(out.contains("b = cast(object, a)"), "got:\n{out}");
-        assert!(
-            out.contains("from typing import cast"),
-            "import injected:\n{out}"
+        assert!(out.contains("    b = a\n"), "got:\n{out}");
+        assert!(!out.contains("cast"), "got:\n{out}");
+    }
+
+    /// a type naming a class imported only for the checker is never evaluated, as the type
+    /// isn't written
+    #[test]
+    fn a_static_cast_to_a_class_imported_for_the_checker_writes_nothing_of_it() {
+        let out = check(
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from decimal import Decimal\n\n\
+             def f(d: Decimal):\n    return d cast Decimal | None\n",
         );
-        assert!(!out.contains("_checked_cast"), "got:\n{out}");
+        assert!(out.contains("    return d\n"), "got:\n{out}");
+    }
+
+    /// a cast that checks nothing loses the ` cast T` after its value, and the value keeps the
+    /// parentheses it was written in: `y = x := 1` and `g(yield)` aren't python
+    #[test]
+    fn a_value_keeps_the_parentheses_it_was_written_in() {
+        let out = check(
+            "def f(n: int):\n    a = (x := n) cast int\n    b = -n cast int\n    \
+             c = (n cast int).bit_length()\n    d = [n] cast list[int]\n    return a, b, c, d, x\n",
+        );
+        for line in [
+            "    a = (x := n)\n",
+            "    b = -n\n",
+            "    c = (n).bit_length()\n",
+            "    d = [n]\n",
+        ] {
+            assert!(out.contains(line), "`{line}` is missing from:\n{out}");
+        }
+    }
+
+    /// a comment or a backslash between the value and `cast` goes with the cast, which would
+    /// otherwise leave the rest of the line in the comment, or continue onto the next statement
+    #[test]
+    fn a_comment_or_a_backslash_before_the_cast_goes_with_it() {
+        let out = check(
+            "def f(a: int) -> object:\n    b = (a  # note\n    cast object)\n    \
+             c = a \\\n        cast object\n    return b, c\n",
+        );
+        assert!(out.contains("    b = (a)\n"), "got:\n{out}");
+        assert!(out.contains("    c = a\n    return b, c\n"), "got:\n{out}");
+    }
+
+    /// the value's last token and the one after the type are kept apart: `0x1for` is a
+    /// different number, and `xif` a different name
+    #[test]
+    fn the_tokens_either_side_of_a_cast_are_kept_apart() {
+        let out = check(
+            "def f(x: int, c: bool, l: list[int]) -> object:\n    a = [0x1 cast (int)for y in l]\n    \
+             b = x cast (int)if c else 0\n    return a, b\n",
+        );
+        assert!(out.contains("    a = [0x1 for y in "), "got:\n{out}");
+        assert!(out.contains("    b = x if c else 0\n"), "got:\n{out}");
+    }
+
+    /// the type of a cast that checks nothing isn't written, so no class is declared for an
+    /// anonymous named tuple, an inline protocol or a typed dict in it, and no runtime for one
+    #[test]
+    fn a_static_cast_declares_nothing_for_its_type() {
+        let out = check(
+            "def f(x: object):\n    a = x cast (p: int) | object\n    \
+             b = x cast protocol(n: int) | object\n    c = x cast {\"k\": int} | object\n    \
+             return a, b, c\n",
+        );
+        for absent in [
+            "_AnonNamedTuple_",
+            "_Protocol_",
+            "_TypedDict_",
+            "NamedTuple",
+            "_ByProtocol",
+        ] {
+            assert!(!out.contains(absent), "`{absent}` is in:\n{out}");
+        }
     }
 
     #[test]
@@ -544,13 +624,13 @@ mod tests {
     }
 
     /// the static `cast` never reaches a runtime probe, so a user generic
-    /// target stays a plain `typing.cast`
+    /// target is the value alone
     #[test]
-    fn user_generic_static_cast_is_typing_cast() {
+    fn user_generic_static_cast_is_its_value() {
         let out = check(
             "class A[T]:\n    t: T\n    def __init__(self, t: T): ...\n\ndef f(x: A[int]):\n    b = x cast A[int]\n",
         );
-        assert!(out.contains("b = cast(A[int], x)"), "got:\n{out}");
+        assert!(out.contains("    b = x\n"), "got:\n{out}");
         assert!(!out.contains("_parametric_is"), "got:\n{out}");
     }
 
@@ -580,13 +660,6 @@ mod tests {
     }
 
     #[test]
-    fn static_cast_keeps_written_type() {
-        // `typing.cast` never reaches `isinstance`, so the exact type is kept
-        let out = check("def f(a: list[object]):\n    b = a cast list[object]\n");
-        assert!(out.contains("b = cast(list[object], a)"), "got:\n{out}");
-    }
-
-    #[test]
     fn value_evaluated_once() {
         let out = check("def f():\n    b = g() cast! int\n");
         assert_eq!(out.matches("g()").count(), 1, "single evaluation:\n{out}");
@@ -612,36 +685,33 @@ mod tests {
     }
 
     /// a statically-proven upcast needs no runtime check: casting a value
-    /// already known to be the target degrades to a plain `typing.cast`, which
+    /// already known to be the target degrades to the value alone, which
     /// avoids a probe that (for a subscripted builtin) drops the argument claim
     /// and (for a subscripted protocol) would be a runtime error
     #[test]
-    fn redundant_upcast_is_typing_cast() {
+    fn redundant_upcast_is_its_value() {
         let out = check("class B[T](list[T]): ...\n\ndef f():\n    b = B[int]() cast! list[int]\n");
-        assert!(out.contains("b = cast(list[int], B[int]())"), "got:\n{out}");
+        assert!(out.contains("    b = B[int]()\n"), "got:\n{out}");
         assert!(!out.contains("_checked_cast"), "no runtime probe:\n{out}");
     }
 
     /// the same upcast through `cast?` also degrades — the value always matches,
     /// so no probe or `None` arm is needed at runtime
     #[test]
-    fn redundant_try_upcast_is_typing_cast() {
+    fn redundant_try_upcast_is_its_value() {
         let out = check("class B[T](list[T]): ...\n\ndef f():\n    b = B[int]() cast? list[int]\n");
-        assert!(out.contains("b = cast(list[int], B[int]())"), "got:\n{out}");
+        assert!(out.contains("    b = B[int]()\n"), "got:\n{out}");
         assert!(!out.contains("_try_cast"), "no runtime probe:\n{out}");
     }
 
     /// subclassing a subscripted protocol is a redundant upcast too — a bare
     /// `isinstance(v, Sequence[object])` would raise, so it must not be emitted
     #[test]
-    fn redundant_upcast_to_protocol_is_typing_cast() {
+    fn redundant_upcast_to_protocol_is_its_value() {
         let out = check(
             "from collections.abc import Sequence\n\nclass A[T](Sequence[T]):\n    def __getitem__(self, i): ...  # type: ignore\n    def __len__(self): ...\n\ndef f():\n    a = A[int]() cast! Sequence[object]\n",
         );
-        assert!(
-            out.contains("a = cast(Sequence[object], A[int]())"),
-            "got:\n{out}"
-        );
+        assert!(out.contains("    a = A[int]()\n"), "got:\n{out}");
         assert!(
             !out.contains("_checked_cast") && !out.contains("_parametric_is"),
             "no runtime probe:\n{out}"
@@ -702,14 +772,14 @@ mod tests {
     }
 
     /// a protocol whose member has no runtime spelling (a callable attribute)
-    /// still has no runtime residue, so the checked cast degrades to
-    /// `typing.cast` rather than an `isinstance` against the protocol
+    /// still has no runtime residue, so the checked cast degrades to its value
+    /// alone rather than an `isinstance` against the protocol
     #[test]
-    fn unspellable_protocol_cast_degrades_to_typing_cast() {
+    fn unspellable_protocol_cast_degrades_to_its_value() {
         let out = check(
             "from typing import Protocol\nfrom collections.abc import Callable\n\nclass M[T](Protocol):\n    cb: Callable[[T], T]\n\ndef f(x: object):\n    b = x cast! M[int]\n",
         );
-        assert!(out.contains("b = cast(M[int], x)"), "got:\n{out}");
+        assert!(out.contains("    b = x\n"), "got:\n{out}");
         assert!(
             !out.contains("_checked_cast") && !out.contains("_by_protocol_is"),
             "no runtime probe against an unspellable protocol:\n{out}"
@@ -718,22 +788,22 @@ mod tests {
 
     /// the same degradation applies to `cast?`
     #[test]
-    fn unspellable_protocol_try_cast_degrades_to_typing_cast() {
+    fn unspellable_protocol_try_cast_degrades_to_its_value() {
         let out = check(
             "from typing import Protocol\nfrom collections.abc import Callable\n\nclass M[T](Protocol):\n    cb: Callable[[T], T]\n\ndef f(x: object):\n    b = x cast? M[int]\n",
         );
-        assert!(out.contains("b = cast(M[int], x)"), "got:\n{out}");
+        assert!(out.contains("    b = x\n"), "got:\n{out}");
         assert!(!out.contains("_try_cast"), "no probe:\n{out}");
     }
 
     /// a static `cast` to a data-member protocol emits no structural probe —
     /// the value already conforms, so there is nothing to test
     #[test]
-    fn data_member_protocol_static_cast_is_typing_cast() {
+    fn data_member_protocol_static_cast_is_its_value() {
         let out = check(
             "from typing import Protocol\n\nclass A[T](Protocol):\n    a: T\n\ndef f(x: A[int]):\n    b = x cast A[int]\n",
         );
-        assert!(out.contains("b = cast(A[int], x)"), "got:\n{out}");
+        assert!(out.contains("    b = x\n"), "got:\n{out}");
         assert!(!out.contains("_by_protocol_is"), "got:\n{out}");
     }
 
@@ -758,6 +828,22 @@ mod tests {
             out.contains("@generic  # basedpython: reified"),
             "the parametric cast must reify T: {out}"
         );
+    }
+
+    /// a static cast reads nothing of its type when it runs, so a type parameter in it doesn't
+    /// make the function reified, which needs python 3.12
+    #[test]
+    fn a_static_cast_to_a_type_parameter_reifies_nothing() {
+        let out = transpile(
+            "def f[T](data: list[T]):\n    x = data cast list[T]\n    return x\n",
+            &Config {
+                min_version: PythonVersion::PY39,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("    x = data\n"), "got: {out}");
+        assert!(!out.contains("reified"), "got: {out}");
     }
 
     /// a union mixing a user generic with a plain class lowers each arm by its
@@ -794,7 +880,7 @@ mod tests {
         for line in [
             "    a = _checked_cast(o, (int, str))\n",
             "    b = _try_cast(o, (int, str))\n",
-            "cast(object, o)",
+            "return (o is None)",
         ] {
             assert!(out.contains(line), "`{line}` is missing from:\n{out}");
         }

@@ -471,6 +471,15 @@ struct ValuePositions<'a, 'src> {
 
 impl<'ast> Visitor<'ast> for ValuePositions<'_, '_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
+        // a cast that checks nothing is its value alone, so the type it names is never written
+        if let Expr::Call(call) = expr
+            && call.cast_kind.is_some()
+            && !super::checked_cast::checks_its_value(self.namer.types, call)
+            && let [_, value] = &*call.arguments.args
+        {
+            self.visit_expr(value);
+            return;
+        }
         let is_type = match expr {
             Expr::ProtocolType(_) => true,
             Expr::Tuple(tuple) => tuple.is_anon_named_tuple,

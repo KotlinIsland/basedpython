@@ -619,6 +619,16 @@ struct PendingConstruction {
 
 impl<'ast> Visitor<'ast> for AnonNamedTuple<'_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
+        // a cast that checks nothing is its value alone: the type it names is never written,
+        // so no class is declared for it
+        if let Expr::Call(call) = expr
+            && call.cast_kind.is_some()
+            && !super::checked_cast::checks_its_value(self.types, call)
+            && let [_, value] = &*call.arguments.args
+        {
+            self.visit_expr(value);
+            return;
+        }
         if let Expr::Tuple(tuple) = expr {
             if tuple.is_anon_named_tuple || tuple.is_anon_named_tuple_value {
                 // Walk children first so any nested anonymous-named-tuple

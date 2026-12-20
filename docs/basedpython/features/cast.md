@@ -7,7 +7,8 @@ b = a cast object
 ```
 
 `cast` is **static**: it reinterprets the value without looking at it, so it
-transpiles to a plain `typing.cast` and costs nothing at runtime.
+transpiles to the value alone, `b = a`. nothing is called and the type isn't
+evaluated, so it costs nothing at runtime.
 
 that only works when the claim is already true, so `cast` is limited to a
 **widening** — the value must already be the type it is being taken as. casting

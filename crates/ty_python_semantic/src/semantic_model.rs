@@ -3036,20 +3036,6 @@ impl<'db> LoweringModel<'db> {
         })
     }
 
-    /// basedpython: whether every name `expr` reads holds, where it is written, the binding the
-    /// checker resolved when the program runs — so writing `expr` into code that runs there
-    /// evaluates what the checker saw. a class imported only under `if TYPE_CHECKING:`, bound
-    /// only on some paths or only further on does not
-    pub fn reads_names_bound_where_written(&self, expr: &ast::Expr) -> bool {
-        crate::types::reified_infer::written_unbound_read(
-            self.db,
-            &self.program_environment(),
-            expr,
-            self.inferred_in_check_order(),
-        )
-        .is_none()
-    }
-
     /// basedpython: the runtime check a checked cast to `type_expr` applies where it is
     /// written, or `None` when the cast cannot check its value there
     pub fn checked_cast_plan(&self, type_expr: &ast::Expr) -> Option<CastCheck> {

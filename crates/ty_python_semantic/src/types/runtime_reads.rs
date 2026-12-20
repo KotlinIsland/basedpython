@@ -687,7 +687,7 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
         // target as written, so a target reading a name that does not hold there the binding
         // the checker resolved — a class imported only under `if TYPE_CHECKING:` — would
         // raise `NameError`, or test against another class. a cast that needs no check (a
-        // widening) is a plain `typing.cast`, whose target is written as a string
+        // widening) is its value alone, and its target isn't written at all
         if !reports || check.is_some() || cast_is_redundant(db, env, value_ty, target_ty) {
             return;
         }

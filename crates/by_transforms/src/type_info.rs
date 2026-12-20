@@ -678,10 +678,6 @@ pub(crate) trait TypeInfo {
     /// [`SemanticModel::is_read_as_type_form`]
     fn is_read_as_type_form(&self, expr: &Expr) -> bool;
 
-    /// whether every name `expr` reads holds, where it is written, the binding the checker
-    /// resolved when the program runs, so `expr` can be written into code that runs there
-    fn reads_names_bound_where_written(&self, expr: &Expr) -> bool;
-
     /// how a bare name in a class body is emitted, when it names a member the
     /// class declares with a visibility keyword — `y = x + 1` after `private x =
     /// 1`. `None` for any other name
@@ -945,8 +941,8 @@ pub(crate) trait TypeInfo {
     fn cast_is_redundant(&self, value: &Expr, target: &Expr) -> bool;
 
     /// whether a checked cast to this target has no faithful runtime residue —
-    /// a protocol with a method member — so it must degrade to an unchecked
-    /// `typing.cast` rather than an `isinstance` against the protocol, which
+    /// a protocol with a method member — so it must degrade to its value alone
+    /// rather than an `isinstance` against the protocol, which
     /// raises at runtime. a data-member protocol is checkable and returns `false`
     fn cast_target_is_unverifiable(&self, type_expr: &Expr) -> bool;
 
@@ -1952,10 +1948,6 @@ impl TypeInfo for LoweringModel<'_> {
 
     fn refers_to_own_underscore(&self, function: &StmtFunctionDef) -> bool {
         ty_python_semantic::types::ide_support::refers_to_own_underscore(self, function)
-    }
-
-    fn reads_names_bound_where_written(&self, expr: &Expr) -> bool {
-        LoweringModel::reads_names_bound_where_written(self, expr)
     }
 
     fn cast_check_plan(&self, type_expr: &Expr) -> Option<CastCheck> {

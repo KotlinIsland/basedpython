@@ -131,8 +131,8 @@ pub enum CastCheck {
     Protocol,
     /// a protocol target with no faithful runtime check — a member whose
     /// specialized type has no runtime spelling (a callable attribute). no sound
-    /// residue exists, so the checked cast degrades to an unchecked
-    /// `typing.cast` rather than a crashing `isinstance`
+    /// residue exists, so the checked cast degrades to its value alone rather
+    /// than a crashing `isinstance`
     Unchecked,
     /// basedpython: a `Literal` target, checked by *membership*. a `Literal` is
     /// a set of values rather than a class, so `isinstance` cannot test one at
@@ -270,7 +270,7 @@ fn cast_check_plan_anywhere<'db>(
 }
 
 /// whether a checked cast to `target` has no faithful runtime residue and must
-/// degrade to an unchecked `typing.cast`: a protocol target that
+/// degrade to its value alone, checking nothing: a protocol target that
 /// `cast_check_plan` cannot validate structurally. this is what stops the
 /// transpiler emitting `isinstance(value, <protocol>)`, which raises at runtime
 pub fn cast_target_is_unverifiable_protocol<'db>(

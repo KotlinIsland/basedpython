@@ -1,10 +1,10 @@
 # basedpython: `cast` keyword
 
 In basedpython, `<value> cast <type>` reinterprets the value as the target type. It is purely static
-— the transpiler lowers it to `typing.cast(<type>, <value>)`, with no runtime residue — so it is
-only accepted where the checker can already prove the value is the target. A cast that is not such a
-widening must say what happens when the claim turns out to be false: `cast!` raises, and `cast?`
-yields `None`. Those two are covered in `basedpython_checked_cast.md`.
+— the transpiler lowers it to the value alone, with no runtime residue — so it is only accepted
+where the checker can already prove the value is the target. A cast that is not such a widening must
+say what happens when the claim turns out to be false: `cast!` raises, and `cast?` yields `None`.
+Those two are covered in `basedpython_checked_cast.md`.
 
 ## simple cast
 

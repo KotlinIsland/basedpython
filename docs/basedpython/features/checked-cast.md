@@ -74,8 +74,8 @@ both forms:
         a union checks each arm's origin (`a cast? list[int] | None` →
         `isinstance(a, (list, type(None)))`)
 - skip the check entirely when it is provably redundant. if the value is already
-    the target, the probe would always pass, so the cast degrades to the same
-    plain `typing.cast` the unsuffixed `cast` emits
+    the target, the probe would always pass, so the cast is the value alone, as
+    the unsuffixed `cast` is
 - refuse a target naming a class the program does not have where the cast runs
     (`erased-type-check`), as a [type test](parametric-type-tests.md#the-erased-type-check-error)
     does: one imported only under `if TYPE_CHECKING:` (or past any other condition
