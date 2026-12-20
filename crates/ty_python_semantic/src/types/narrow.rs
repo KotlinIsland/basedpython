@@ -21,7 +21,7 @@ use crate::types::narrowing_guards::{
     GuardRoot, guard_root, guard_type_at_call, narrowed_place, narrowed_receiver_place,
     narrowed_scope_place, receiver_is_first_parameter,
 };
-use crate::types::place_stability::place_stability;
+use crate::types::place_stability::narrows_place;
 use crate::types::signatures::NarrowingGuardKind;
 use crate::types::special_form::TypeQualifier;
 use crate::types::tuple::{TupleElement, TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
@@ -124,14 +124,13 @@ pub(crate) fn infer_narrowing_constraints<'db>(
     Option<NarrowingConstraint<'db>>,
 ) {
     // basedpython: a place that may be rebound between the test and the read is narrowed only
-    // as far as `analysis.narrow-unstable` allows
-    if let Some(scope) = narrowing_predicate_scope(db, predicate.node) {
-        let narrow_unstable = db.analysis_settings(scope.file(db)).narrow_unstable;
-        if narrow_unstable != NarrowUnstable::All
-            && !narrow_unstable.narrows(place_stability(db, env, scope, place))
-        {
-            return (None, None);
-        }
+    // as far as `analysis.narrow-unstable` allows. the default narrows every place, and is
+    // checked first to spare the place table lookup
+    if let Some(scope) = narrowing_predicate_scope(db, predicate.node)
+        && db.analysis_settings(scope.file(db)).narrow_unstable != NarrowUnstable::All
+        && !narrows_place(db, env, scope, place_table(db, scope).place(place))
+    {
+        return (None, None);
     }
     let constraints = match predicate.node {
         PredicateNode::Expression(expression) => {

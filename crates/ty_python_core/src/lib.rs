@@ -366,6 +366,11 @@ pub struct SemanticIndex<'db> {
     /// Map of all of the enclosing snapshots that appear in this file.
     enclosing_snapshots: FrozenMap<EnclosingSnapshotKey, ScopedEnclosingSnapshotId>,
 
+    /// basedpython: for each lazy snapshot, and each read of an enclosing scope's name by a
+    /// generator expression, whether the enclosing scope binds the name again after the nested
+    /// scope is defined. see [`SemanticIndex::rebinds_after_nested_scope`]
+    rebound_after_nested_scope: FrozenMap<EnclosingSnapshotKey, bool>,
+
     /// List of all semantic syntax errors in this file.
     semantic_syntax_errors: Vec<SemanticSyntaxError>,
 
@@ -1107,6 +1112,39 @@ impl<'db> SemanticIndex<'db> {
         };
         self.use_def_map(db, enclosing_scope)
             .enclosing_snapshot(*id, key.nested_laziness)
+    }
+
+    /// basedpython: whether `enclosing_scope` binds `name` again after it defines
+    /// `nested_scope`, a lazy scope or a generator expression that reads the name from it.
+    /// `None` where the index has no record of that read: the nested scope doesn't read the
+    /// name itself, or `enclosing_scope` is the module.
+    ///
+    /// ```python
+    /// def outer(x: int | None):
+    ///     if x is None:
+    ///         x = 0  # before `inner`: not a rebinding after it
+    ///     def inner():
+    ///         return x
+    ///     x = None  # after `inner`: `inner` may run after it
+    /// ```
+    ///
+    /// the first binding of a name is no rebinding, whether it comes before the nested scope or
+    /// after it: the scope it binds the name in has given it no other value
+    pub fn rebinds_after_nested_scope(
+        &self,
+        enclosing_scope: FileScopeId,
+        name: &str,
+        nested_scope: FileScopeId,
+    ) -> Option<bool> {
+        let symbol = self.place_tables[enclosing_scope].symbol_id(name)?;
+        self.rebound_after_nested_scope
+            .get(&EnclosingSnapshotKey {
+                enclosing_scope,
+                enclosing_place: symbol.into(),
+                nested_scope,
+                nested_laziness: ScopeLaziness::Lazy,
+            })
+            .copied()
     }
 
     pub fn semantic_syntax_errors(&self) -> &[SemanticSyntaxError] {

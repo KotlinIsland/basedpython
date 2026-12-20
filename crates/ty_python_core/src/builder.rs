@@ -454,6 +454,15 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     eager_snapshots: Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>,
     /// A reassignment can update lazy snapshots of the same name in several nested scopes.
     lazy_snapshots: FxHashMap<Name, Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>>,
+    /// basedpython: the names a generator expression reads from the scopes enclosing it, keyed
+    /// as a lazy snapshot of them would be. a generator expression's body runs when it is
+    /// iterated, so a binding after it is seen as one after a lazy scope is, but its reads use
+    /// the eager snapshot taken where it is written, so it keeps no lazy snapshot to update
+    generator_captures: FxHashMap<Name, Vec<EnclosingSnapshotKey>>,
+    /// basedpython: for each lazy snapshot and generator capture, whether the enclosing scope
+    /// binds the name again after the nested scope is defined. see
+    /// [`SemanticIndex::rebinds_after_nested_scope`]
+    rebound_after_nested_scope: FxHashMap<EnclosingSnapshotKey, bool>,
     /// Errors collected by the `semantic_checker`.
     semantic_syntax_errors: RefCell<Vec<SemanticSyntaxError>>,
 
@@ -592,6 +601,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
             eager_snapshots: Vec::new(),
             lazy_snapshots: FxHashMap::default(),
+            generator_captures: FxHashMap::default(),
+            rebound_after_nested_scope: FxHashMap::default(),
 
             resolver_environment: file.resolver_environment(db),
             python_version: file.python_version(db),
@@ -1094,8 +1105,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
-    // Records snapshots of the place states visible from the current lazy scope.
-    fn record_lazy_snapshots(&mut self, popped_scope_id: FileScopeId) {
+    // Records snapshots of the place states visible from the current lazy scope. For a
+    // generator expression, `record_bindings` is false, and only the keys such snapshots would
+    // have are recorded, as its captures.
+    fn record_lazy_snapshots(&mut self, popped_scope_id: FileScopeId, record_bindings: bool) {
         for enclosing_scope_info in self.scope_stack.iter().rev() {
             let enclosing_scope_id = enclosing_scope_info.file_scope_id;
             let enclosing_scope_kind = self.scopes[enclosing_scope_id].kind();
@@ -1140,6 +1153,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     nested_scope: popped_scope_id,
                     nested_laziness: ScopeLaziness::Lazy,
                 };
+                self.rebound_after_nested_scope.insert(key, false);
+                if !record_bindings {
+                    self.generator_captures
+                        .entry(nested_symbol.name().clone())
+                        .or_default()
+                        .push(key);
+                    continue;
+                }
                 let lazy_snapshot = self.use_def_maps[enclosing_scope_id].snapshot_enclosing_state(
                     enclosed_symbol_id.into(),
                     enclosing_place.into(),
@@ -1187,30 +1208,52 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         if !symbol.is_reassigned() {
             return;
         }
-        let name = symbol.name();
-        let Some(snapshots) = self.lazy_snapshots.get(name) else {
-            return;
-        };
+        let name = symbol.name().clone();
         // Scope IDs are assigned on entry, and snapshots are appended on exit. While
         // the current scope is open, snapshots from its descendants form a suffix.
         // Earlier snapshots can't see a binding in this scope.
-        let start = snapshots.partition_point(|(key, _)| key.nested_scope < current_scope);
-        for &(key, snapshot_id) in &snapshots[start..] {
-            // A binding between the snapshot and this scope shadows the reassignment.
-            let first_binding =
-                self.visible_ancestor_scopes(key.enclosing_scope)
-                    .find(|(ancestor, _)| {
-                        let table = &self.place_tables[*ancestor];
-                        *ancestor == current_scope
-                            || table
-                                .symbol_id(name)
-                                .is_some_and(|id| table.symbol(id).is_bound())
-                    });
-            if first_binding.is_some_and(|(ancestor, _)| ancestor == current_scope) {
-                self.use_def_maps[key.enclosing_scope]
-                    .update_enclosing_snapshot(snapshot_id, key.enclosing_place.expect_symbol());
+        if let Some(snapshots) = self.lazy_snapshots.get(&name) {
+            let start = snapshots.partition_point(|(key, _)| key.nested_scope < current_scope);
+            for &(key, snapshot_id) in &snapshots[start..] {
+                if self.binding_reaches_nested_scope(key, &name, current_scope) {
+                    self.use_def_maps[key.enclosing_scope].update_enclosing_snapshot(
+                        snapshot_id,
+                        key.enclosing_place.expect_symbol(),
+                    );
+                    self.rebound_after_nested_scope.insert(key, true);
+                }
             }
         }
+        if let Some(captures) = self.generator_captures.get(&name) {
+            let start = captures.partition_point(|key| key.nested_scope < current_scope);
+            let rebound: Vec<_> = captures[start..]
+                .iter()
+                .copied()
+                .filter(|key| self.binding_reaches_nested_scope(*key, &name, current_scope))
+                .collect();
+            for key in rebound {
+                self.rebound_after_nested_scope.insert(key, true);
+            }
+        }
+    }
+
+    /// Whether a binding of `name` in `current_scope` is one the nested scope of `key` sees:
+    /// a binding between the snapshot's enclosing scope and this one shadows it.
+    fn binding_reaches_nested_scope(
+        &self,
+        key: EnclosingSnapshotKey,
+        name: &str,
+        current_scope: FileScopeId,
+    ) -> bool {
+        self.visible_ancestor_scopes(key.enclosing_scope)
+            .find(|(ancestor, _)| {
+                let table = &self.place_tables[*ancestor];
+                *ancestor == current_scope
+                    || table
+                        .symbol_id(name)
+                        .is_some_and(|id| table.symbol(id).is_bound())
+            })
+            .is_some_and(|(ancestor, _)| ancestor == current_scope)
     }
 
     fn finish_enclosing_snapshots(
@@ -1313,8 +1356,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         if popped_scope_laziness.is_eager() {
             self.record_eager_snapshots(popped_scope_id);
+            if matches!(
+                self.scopes[popped_scope_id].node(),
+                NodeWithScopeKind::GeneratorExpression(_)
+            ) {
+                self.record_lazy_snapshots(popped_scope_id, false);
+            }
         } else {
-            self.record_lazy_snapshots(popped_scope_id);
+            self.record_lazy_snapshots(popped_scope_id, true);
         }
 
         let unresolved_captures = self.finish_pending_captures(
@@ -5556,6 +5605,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             imported_modules: FrozenSet::from(self.imported_modules),
             has_future_annotations: self.has_future_annotations,
             enclosing_snapshots,
+            rebound_after_nested_scope: FrozenMap::from(self.rebound_after_nested_scope),
             semantic_syntax_errors,
             generator_functions: FrozenSet::from(self.generator_functions),
             statement_calls: FrozenSet::from(self.statement_calls),

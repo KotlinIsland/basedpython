@@ -221,8 +221,8 @@ pub struct AnalysisSettings {
     /// Whether narrowing with generic classes uses the top materialization.
     pub strict_generic_narrowing: bool,
 
-    /// basedpython: which places whose value can change behind a test's back a test still
-    /// narrows. See [`NarrowUnstable`].
+    /// basedpython: which places whose value can change behind a test's back a test or an
+    /// assignment still narrows. See [`NarrowUnstable`].
     pub narrow_unstable: NarrowUnstable,
 
     /// Whether ty should use conservative equality and inequality semantics.
@@ -604,18 +604,21 @@ impl ty_combine::Combine for ReturnTypeInference {
     fn combine_with(&mut self, _other: Self) {}
 }
 
-/// basedpython: which unstable places a test narrows.
+/// basedpython: which unstable places a test or an assignment narrows.
 ///
-/// A place is stable when nothing between a test of it and a later read can rebind it: a local
-/// variable no nested function rebinds through `nonlocal`, a free variable that an enclosing
-/// function binds once, outside any loop, and that none rebinds through `nonlocal`, and a name
-/// declared `Final` or `let`. Any other place is unstable. An attribute or a subscript reads
-/// whatever the object holds at the time, which a call in between may change, and so does a
-/// local another function rebinds through `nonlocal`. A free variable its owner binds again can
-/// change while the nested function runs, when the owner is a generator or a coroutine that
-/// resumes, or runs on another thread. A
-/// module-level name is unstable too, since any function may rebind it through `global`, but
-/// it is set apart because it is rebound much less often than an attribute.
+/// A test narrows the place it reads for the code it guards, and an assignment narrows the place it
+/// binds for the code after it. A place is stable when nothing between its narrowing and a later
+/// read can rebind it: a local variable no nested function rebinds through `nonlocal`, a free
+/// variable that the enclosing function doesn't bind again after it defines the nested function,
+/// nor in a loop, and that none rebinds through `nonlocal`, and a name declared `Final` or `let`.
+/// Any other place is unstable. An attribute or a subscript reads whatever the object holds at the
+/// time, which a call in between may change, and so does a local another function rebinds through
+/// `nonlocal`. A free variable its owner binds again after defining the nested function can change
+/// while the nested function runs, when the owner is a generator or a coroutine that resumes, or
+/// runs on another thread, though not while a list, set or dict comprehension or a class body in it
+/// runs, since those run where they are written. A module-level name is unstable too, since any
+/// function may rebind it through `global`, but it is set apart because it is rebound much less
+/// often than an attribute.
 ///
 /// ```python
 /// class A:
@@ -626,6 +629,11 @@ impl ty_combine::Combine for ReturnTypeInference {
 ///         reset(a)  # may set `a.x` back to `None`
 ///         return a.x  # `int` under `all`, `int | None` under `module-names` and `none`
 ///     return 0
+///
+/// def g(a: A) -> int | None:
+///     a.x = 1
+///     reset(a)
+///     return a.x  # `Literal[1]` under `all`, `int | None` under `module-names` and `none`
 /// ```
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -637,7 +645,7 @@ pub enum NarrowUnstable {
     All,
     /// Of the unstable places, only module-level names narrow.
     ModuleNames,
-    /// No unstable place narrows: a test narrows a stable place only.
+    /// No unstable place narrows: a test or an assignment narrows a stable place only.
     None,
 }
 

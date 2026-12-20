@@ -815,16 +815,22 @@ Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
 
 ### `narrow-unstable`
 
-Which unstable places a test narrows.
+Which unstable places a test or an assignment narrows.
 
-A test narrows the place it reads for the code it guards, which is sound only while the
-place still holds the value the test saw. A local variable keeps it, and so does a name
-declared `Final` or `let`. An attribute or a subscript may be changed by any call between
-the test and the read, as may a local that a nested function rebinds through `nonlocal`,
-and a module-level name may be rebound by any function through `global`. A nested
-function's free variable keeps its value when the enclosing function binds it once,
-outside any loop; otherwise the enclosing function may rebind it while the nested one
-runs, as a generator or a coroutine that resumes, or on another thread:
+A test narrows the place it reads for the code it guards, and an assignment narrows the
+place it binds for the code after it. Either is sound only while the place still holds the
+value it was narrowed to. A local variable keeps it, and so does a name declared `Final` or
+`let`. An attribute or a subscript may be changed by any call between the narrowing and the
+read, as may a local that a nested function rebinds through `nonlocal`, and a module-level
+name may be rebound by any function through `global`. A nested function's free variable
+keeps its value when the enclosing function doesn't bind it again after defining the nested
+function, nor in a loop; otherwise the enclosing function may rebind it while the nested one
+runs, as a generator or a coroutine that resumes, or on another thread. A list, set or dict
+comprehension and a class body run where they are written, so they read the enclosing
+function's locals as the function does.
+
+An attribute may change between a test and the read, and between an assignment and the
+read:
 
 ```python
 def f(a: A) -> int:
@@ -832,6 +838,11 @@ def f(a: A) -> int:
         reset(a)  # may set `a.x` back to `None`
         return a.x
     return 0
+
+def g(a: A) -> int | None:
+    a.x = 1
+    reset(a)
+    return a.x  # not `1`: `reset` may have set it back to `None`
 ```
 
 - `"all"`: every place narrows, stable or not.
@@ -839,8 +850,18 @@ def f(a: A) -> int:
 - `"none"`: only stable places narrow. Copy an attribute into a local to narrow it:
   `x = a.x`, or `let x = a.x` in a `.by` file.
 
-Only what a test narrows is affected: an assignment to an attribute narrows it under
-every setting.
+An attribute that doesn't narrow reads the type its class declares, or, where the class
+declares none, the type inferred from every assignment to it. A subscript that doesn't
+narrow reads what `__getitem__` returns. A name that doesn't narrow reads the type it has
+across all of its bindings, as another module sees it: the type it is declared with, or
+else every binding of it combined. Under `"none"`, that holds for a module-level name read
+at module level too:
+
+```python
+x = None
+x = f()
+x.attr  # `x` is `None` or what `f` returns, here as in any function that reads it
+```
 
 Defaults to `"all"`.
 
@@ -854,7 +875,8 @@ Defaults to `"all"`.
 
     ```toml
     [tool.ty.analysis]
-    # Narrow locals, `let` names and module-level names, but not attributes
+    # Narrow locals, `let` names and module-level names, but not attributes,
+    # subscripts or locals a nested function rebinds through `nonlocal`
     narrow-unstable = "module-names"
     ```
 
@@ -862,7 +884,8 @@ Defaults to `"all"`.
 
     ```toml
     [analysis]
-    # Narrow locals, `let` names and module-level names, but not attributes
+    # Narrow locals, `let` names and module-level names, but not attributes,
+    # subscripts or locals a nested function rebinds through `nonlocal`
     narrow-unstable = "module-names"
     ```
 
@@ -3306,16 +3329,22 @@ Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
 
 #### `narrow-unstable`
 
-Which unstable places a test narrows.
+Which unstable places a test or an assignment narrows.
 
-A test narrows the place it reads for the code it guards, which is sound only while the
-place still holds the value the test saw. A local variable keeps it, and so does a name
-declared `Final` or `let`. An attribute or a subscript may be changed by any call between
-the test and the read, as may a local that a nested function rebinds through `nonlocal`,
-and a module-level name may be rebound by any function through `global`. A nested
-function's free variable keeps its value when the enclosing function binds it once,
-outside any loop; otherwise the enclosing function may rebind it while the nested one
-runs, as a generator or a coroutine that resumes, or on another thread:
+A test narrows the place it reads for the code it guards, and an assignment narrows the
+place it binds for the code after it. Either is sound only while the place still holds the
+value it was narrowed to. A local variable keeps it, and so does a name declared `Final` or
+`let`. An attribute or a subscript may be changed by any call between the narrowing and the
+read, as may a local that a nested function rebinds through `nonlocal`, and a module-level
+name may be rebound by any function through `global`. A nested function's free variable
+keeps its value when the enclosing function doesn't bind it again after defining the nested
+function, nor in a loop; otherwise the enclosing function may rebind it while the nested one
+runs, as a generator or a coroutine that resumes, or on another thread. A list, set or dict
+comprehension and a class body run where they are written, so they read the enclosing
+function's locals as the function does.
+
+An attribute may change between a test and the read, and between an assignment and the
+read:
 
 ```python
 def f(a: A) -> int:
@@ -3323,6 +3352,11 @@ def f(a: A) -> int:
         reset(a)  # may set `a.x` back to `None`
         return a.x
     return 0
+
+def g(a: A) -> int | None:
+    a.x = 1
+    reset(a)
+    return a.x  # not `1`: `reset` may have set it back to `None`
 ```
 
 - `"all"`: every place narrows, stable or not.
@@ -3330,8 +3364,18 @@ def f(a: A) -> int:
 - `"none"`: only stable places narrow. Copy an attribute into a local to narrow it:
   `x = a.x`, or `let x = a.x` in a `.by` file.
 
-Only what a test narrows is affected: an assignment to an attribute narrows it under
-every setting.
+An attribute that doesn't narrow reads the type its class declares, or, where the class
+declares none, the type inferred from every assignment to it. A subscript that doesn't
+narrow reads what `__getitem__` returns. A name that doesn't narrow reads the type it has
+across all of its bindings, as another module sees it: the type it is declared with, or
+else every binding of it combined. Under `"none"`, that holds for a module-level name read
+at module level too:
+
+```python
+x = None
+x = f()
+x.attr  # `x` is `None` or what `f` returns, here as in any function that reads it
+```
 
 Defaults to `"all"`.
 
@@ -3348,7 +3392,8 @@ Defaults to `"all"`.
     include = ["src"]
 
     [tool.ty.overrides.analysis]
-    # Narrow locals, `let` names and module-level names, but not attributes
+    # Narrow locals, `let` names and module-level names, but not attributes,
+    # subscripts or locals a nested function rebinds through `nonlocal`
     narrow-unstable = "module-names"
     ```
 
@@ -3359,7 +3404,8 @@ Defaults to `"all"`.
     include = ["src"]
 
     [overrides.analysis]
-    # Narrow locals, `let` names and module-level names, but not attributes
+    # Narrow locals, `let` names and module-level names, but not attributes,
+    # subscripts or locals a nested function rebinds through `nonlocal`
     narrow-unstable = "module-names"
     ```
 

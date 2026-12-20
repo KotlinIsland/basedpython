@@ -238,6 +238,19 @@ impl<'db> ResolvedPlaceLoadSource<'_, 'db> {
     pub(crate) fn set_narrowed_type(&mut self, ty: Type<'db>) {
         self.place = self.place.map_type(|_| ty);
     }
+
+    /// basedpython: replaces the type the flow gives a name that doesn't narrow with
+    /// `unnarrowed_type`, the type the scope that owns the name gives a read from another scope,
+    /// keeping what the flow says of whether the name is bound. only the bindings that reach the
+    /// read follow the flow: the other sources, a nested scope's read of the owner's whole place
+    /// among them, already read past it
+    pub(crate) fn read_past_flow(&mut self, unnarrowed_type: Type<'db>) {
+        if matches!(self.kind, PlaceLoadSourceKind::Bindings(_))
+            && self.place.place.ignore_possibly_undefined().is_some()
+        {
+            self.set_narrowed_type(unnarrowed_type);
+        }
+    }
 }
 
 /// The combined result of resolving a place load.

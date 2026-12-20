@@ -35,6 +35,7 @@ use crate::types::ide_support::{
 };
 use crate::types::implicit_names::implicit_name;
 use crate::types::list_members::{MemberNames, all_members, reachable_members};
+use crate::types::place_stability::{narrows_place, unnarrowed_name_type};
 use crate::types::reified_infer::{
     ArgVariance, BareGenericCall, CallSpecialization, ForwardedTypeParams, WrittenTarget,
 };
@@ -1446,8 +1447,8 @@ impl<'db> SemanticModel<'db> {
 
     /// basedpython: what the name `name` holds where it is read, by the semantic index's record
     /// of the read rather than by inferring it: the place the checker would load there, before
-    /// any narrowing. it stores no type and reports nothing, so it answers for a name the checker
-    /// does not infer. `None` when the read is not indexed or the name is unbound there
+    /// any test narrows it. it stores no type and reports nothing, so it answers for a name the
+    /// checker does not infer. `None` when the read is not indexed or the name is unbound there
     fn type_of_name_load(&self, name: &ast::ExprName) -> Option<Type<'db>> {
         let db = self.db;
         let file = self.program_file();
@@ -1457,6 +1458,11 @@ impl<'db> SemanticModel<'db> {
         let scope = index.try_expression_scope_id(&expr)?.to_scope_id(db, file);
         let env = self.program_environment();
         let place_expr = PlaceExpr::from_expr_name(name);
+        // a name `analysis.narrow-unstable` keeps from narrowing reads past the flow here too,
+        // as the checker reads it
+        let unnarrowed_type = (!narrows_place(db, &env, scope, (&place_expr).into()))
+            .then(|| unnarrowed_name_type(db, scope, &name.id))
+            .flatten();
         let resolver = PlaceLoadResolver::new(
             db,
             &env,
@@ -1468,7 +1474,13 @@ impl<'db> SemanticModel<'db> {
         );
         // the resolver ends at the first source that binds the name definitely, and a name has
         // no prefix to condition its resolution on
-        let place = resolver.resolve(|_| {}).place;
+        let place = resolver
+            .resolve(|source| {
+                if let Some(unnarrowed_type) = unnarrowed_type {
+                    source.read_past_flow(unnarrowed_type);
+                }
+            })
+            .place;
         place.place.ignore_possibly_undefined()
     }
 

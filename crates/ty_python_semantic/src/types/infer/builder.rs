@@ -167,6 +167,7 @@ use crate::types::narrow::{
 use crate::types::newtype::NewType;
 use crate::types::operator_domain::OperandRejection;
 use crate::types::optional_chain::{force_unwrapped, optional_chain_present};
+use crate::types::place_stability::{narrows_place, unnarrowed_name_type};
 use crate::types::range_object::RangeInstance;
 use crate::types::receivers;
 use crate::types::regex;
@@ -16959,6 +16960,40 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.deferred_name_loads.insert(expr_ref.into());
         }
 
+        // basedpython: a test of a place narrows it, and so does an assignment to it, only where
+        // `analysis.narrow-unstable` lets the place narrow. under `none`, after `a.x = 1` and a
+        // call that may set `a.x` back to `None`, `a.x` is not `1`:
+        //
+        // ```python
+        // a.x = 1
+        // reset(a)
+        // a.x  # what `A` declares `x` as, whatever was assigned to it
+        // ```
+        //
+        // an attribute's or a subscript's bindings are what the assignments give it, and its
+        // narrowing constraints are what the tests say of it, so a read that resolves neither
+        // falls back to the type the attribute lookup or `__getitem__` gives. a name has nothing
+        // to fall back to, so it keeps what its bindings say of whether it is bound, and reads
+        // the type the scope that owns it gives a read from another scope
+        let load_scope = source_place.operand().map_or_else(
+            || self.scope(),
+            |operand| self.index.scope_id(operand.scope),
+        );
+        let narrows = narrows_place(
+            self.db(),
+            self.program_environment(),
+            load_scope,
+            source_place.place(),
+        );
+        if !narrows && !source_place.place().is_symbol() {
+            return (Place::Undefined.into(), ConstraintKeys::default());
+        }
+        let unnarrowed_type = source_place
+            .place()
+            .as_symbol()
+            .filter(|_| !narrows)
+            .map(|symbol| unnarrowed_name_type(self.db(), load_scope, symbol.name()));
+
         let resolver = PlaceLoadResolver::from_source(
             self.db(),
             self.program_environment(),
@@ -16983,7 +17018,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
 
             self.record_whole_scope_read(source.kind());
-            self.narrow_place_load_source(source_place.place(), source_place.operand(), source);
+            match unnarrowed_type {
+                None => {
+                    self.narrow_place_load_source(
+                        source_place.place(),
+                        source_place.operand(),
+                        source,
+                    );
+                }
+                Some(Some(unnarrowed_type)) => source.read_past_flow(unnarrowed_type),
+                Some(None) => {}
+            }
         });
 
         if let Some(ty) = resolved_load.deprecation_target.ignore_possibly_undefined() {
