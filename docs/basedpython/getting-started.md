@@ -11,7 +11,7 @@ and formatter
 !!! warning "pypi is behind"
 
     new releases are not reaching pypi for now, so the `basedpython` package there is older than
-    the latest release. install from github to get it
+    the latest release. install from github, or from basedpython's own package index, to get it
 
 ### from github
 
@@ -36,20 +36,43 @@ verify it works:
 by --help
 ```
 
-### from pypi
+### as a python package
 
-the `basedpython` package installs the same two executables into a project's environment:
+the `basedpython` package installs the same two executables into a project's environment. it also
+carries what python itself imports: the [build backend](packaging.md) and
+[`basedpython.markers`](features/unused-return-value.md)
+
+basedpython's package index lists the wheels of every github release. name it in the project's
+`pyproject.toml`:
+
+```toml
+[[tool.uv.index]]
+name = "basedpython"
+url = "https://kotlinisland.github.io/basedpython/simple/"
+explicit = true
+
+[tool.uv.sources]
+basedpython = { index = "basedpython" }
+```
+
+and add the package:
 
 ```sh
 uv add --dev basedpython
 ```
 
-a directory that has no `pyproject.toml` yet needs `uv init --bare` first. the executables are in
-the project's environment, so run them through `uv run`, or activate the environment
+uv takes `basedpython` from that index, and nothing else from it, for the project's dependencies
+and its `build-system.requires` alike. a directory that has no `pyproject.toml` yet needs
+`uv init --bare` first. the executables are in the project's environment, so run them through
+`uv run`, or activate the environment
 
-the package also carries what python itself imports: the [build backend](packaging.md) and
-[`basedpython.markers`](features/unused-return-value.md). a project that uses either takes them
-from pypi, at the version pypi has
+pip reads no index from `pyproject.toml`, so name it on the command line:
+
+```sh
+pip install --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
+```
+
+the older release on pypi still installs with `uv add --dev basedpython` and no index
 
 the rest of these docs write `by` on its own
 

@@ -64,8 +64,8 @@ name = "basedpython on GitHub"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/python"
-link = "https://pypi.org/project/basedpython/"
-name = "basedpython on PyPI"
+link = "https://kotlinisland.github.io/basedpython/simple/basedpython/"
+name = "basedpython's package index"
 
 [[project.nav]]
 basedpython = "index.md"

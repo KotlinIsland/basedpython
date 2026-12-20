@@ -74,6 +74,7 @@ jobs:
         with:
           name: wheels-sdist
           compression-level: 0
+          if-no-files-found: error
           path: dist
 
   macos-x86_64:
@@ -117,6 +118,7 @@ jobs:
         with:
           name: wheels-macos-x86_64
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -186,6 +188,7 @@ jobs:
         with:
           name: wheels-aarch64-apple-darwin
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -281,6 +284,7 @@ jobs:
         with:
           name: wheels-${{ matrix.platform.target }}
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -347,6 +351,7 @@ jobs:
         with:
           name: wheels-${{ matrix.target }}
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -405,6 +410,7 @@ jobs:
         with:
           name: wheels-aarch64-unknown-linux-gnu
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -475,6 +481,7 @@ jobs:
         with:
           name: wheels-${{ matrix.platform.target }}
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -523,6 +530,7 @@ jobs:
         with:
           name: wheels-${{ matrix.target }}
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash
@@ -575,6 +583,7 @@ jobs:
         with:
           name: wheels-${{ matrix.platform.target }}
           compression-level: 0
+          if-no-files-found: error
           path: dist
       - name: "Archive binaries"
         shell: bash

@@ -57,7 +57,8 @@ echo 'print("hello")' > main.by
 by run main
 ```
 
-the older release on pypi installs with `uv add --dev basedpython`
+as a python package, with the build backend, basedpython installs from its own package index:
+see [installation](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
 
 ## documentation
 

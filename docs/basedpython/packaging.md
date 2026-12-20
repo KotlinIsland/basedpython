@@ -7,7 +7,19 @@ backend in `pyproject.toml`:
 [build-system]
 requires = ["basedpython"]
 build-backend = "basedpython.build"
+
+[[tool.uv.index]]
+name = "basedpython"
+url = "https://kotlinisland.github.io/basedpython/simple/"
+explicit = true
+
+[tool.uv.sources]
+basedpython = { index = "basedpython" }
 ```
+
+the backend comes from basedpython's package index (see
+[installing basedpython as a python package](getting-started.md#as-a-python-package)), which
+`uv build` reads for `requires` as well
 
 and build it:
 
@@ -18,6 +30,12 @@ uv build
 that produces a wheel and a source distribution in `dist/`, publishable with
 `uv publish` and installable by anyone, whether or not they have ever heard of
 basedpython
+
+the wheel needs nothing of basedpython to install. building the source
+distribution needs the backend: uv finds it through the index the source
+distribution's `pyproject.toml` names, and pip when it is given the index, with
+`--extra-index-url https://kotlinisland.github.io/basedpython/simple/` or
+`PIP_EXTRA_INDEX_URL`
 
 ## starting from scratch
 

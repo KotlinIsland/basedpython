@@ -353,6 +353,18 @@ jobs:
           artifact-ids: ${{ needs.sign-release-binaries.outputs.github-archives }}
           path: target/distrib/
           merge-multiple: true
+      # basedpython: the wheels and sdist go on the github release, and to pypi while that is on.
+      # `announce` stages them, after the pypi upload, so check them here, before either
+      - name: "Download the wheels and sdist"
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: wheels-*
+          path: wheels
+          merge-multiple: true
+      - name: "Check the wheels and sdist"
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: uv run --locked scripts/package_index.py check --wheels wheels --manifest target/distrib/plan-dist-manifest.json --tag "$RELEASE_TAG"
       # This is a harmless no-op for GitHub Releases, hosting for that happens in "announce"
       - id: host
         shell: bash
@@ -380,7 +392,11 @@ jobs:
       - plan
       - host
       - release-gate
+    # basedpython: releases go to pypi only while the repository variable `PUBLISH_PYPI` is
+    # `true`. a skipped upload doesn't hold back `announce`, and the wheels reach the github
+    # release either way
     if: ${{ always()
+      && vars.PUBLISH_PYPI == 'true'
       && needs.host.result == 'success'
       && needs.release-gate.result == 'success'
       && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}
@@ -434,6 +450,12 @@ jobs:
       "contents": "write"
       "id-token": "write"
     steps:
+      # basedpython: the checkout is for `scripts/package_index.py`, which stages the wheels. it
+      # comes before the downloads, which a checkout would clean away
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-ruff-workspace
       # Create a GitHub Release while uploading all files to it
       - name: "Download GitHub Artifacts"
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -448,6 +470,18 @@ jobs:
           artifact-ids: ${{ needs.sign-release-binaries.outputs.github-archives }}
           path: artifacts
           merge-multiple: true
+      # basedpython: the release carries the wheels and sdist, which the package index on the
+      # pages site links to. they are unsigned off astral-sh/ruff, as `publish-pypi.yml` takes them
+      - name: "Download the wheels and sdist"
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: wheels-*
+          path: wheels
+          merge-multiple: true
+      - name: "Stage the wheels and sdist"
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: uv run --locked scripts/package_index.py stage --wheels wheels --artifacts artifacts --manifest artifacts/plan-dist-manifest.json --tag "$RELEASE_TAG"
       - name: Cleanup
         run: |
           # Remove the granular manifests
@@ -461,6 +495,8 @@ jobs:
             artifacts/*.ps1
             artifacts/*.zip
             artifacts/*.tar.gz
+            artifacts/*.whl
+            artifacts/*.metadata
       - name: Get release token
         id: release-token
         if: ${{ github.repository == 'astral-sh/ruff' }}
@@ -492,3 +528,22 @@ jobs:
             release_args+=("$PRERELEASE_FLAG")
           fi
           gh release create "${NEEDS_PLAN_OUTPUTS_TAG}" --target "$RELEASE_COMMIT" "${release_args[@]}" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+
+  # basedpython: the package index on the pages site is written from the releases, so a release
+  # redeploys the site to list its files. a release made with `GITHUB_TOKEN` triggers no
+  # workflow, so the docs workflow is called rather than left to a `release` event. it deploys
+  # `main` as it is now, as the release commit's docs would undo any that landed during the
+  # release
+  deploy-docs:
+    needs:
+      - announce
+    # a job's implicit `success()` asks it of every job upstream, and some of those are
+    # always skipped on the fork
+    if: ${{ always() && needs.announce.result == 'success' }}
+    uses: $/.github/workflows/basedpython-docs.yml
+    with:
+      ref: main
+    permissions:
+      "contents": "read"
+      "pages": "write"
+      "id-token": "write"

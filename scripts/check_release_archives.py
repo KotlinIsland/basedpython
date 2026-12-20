@@ -20,6 +20,11 @@ and uploads it as a release artifact, then runs the archive script against stand
 binaries placed where cargo builds them, and checks the archive's name, checksum sidecar
 and layout (one top-level directory in a `.tar.gz`, the binaries at the root of a `.zip`,
 which is what cargo-dist's installers unpack)
+
+the release also carries each target's wheel and the sdist, which the package index links to.
+so every archiving job must upload its wheel as a `wheels-*` artifact, and one job the sdist as
+`wheels-sdist`, each with `if-no-files-found: error`: an upload that found nothing would
+otherwise only warn, and the release would go out without that file
 """
 
 from __future__ import annotations
@@ -51,11 +56,17 @@ class PlannedArchive:
     binaries: tuple[str, ...]
 
 
+WHEELS_PREFIX = "wheels-"
+SDIST_ARTIFACT = "wheels-sdist"
+
+
 @dataclass(frozen=True)
 class ArchiveJob:
     job: str
     target: str
     upload_globs: tuple[str, ...]
+    # the `with:` of each step uploading a `wheels-*` artifact
+    wheel_uploads: tuple[dict[str, Any], ...]
 
 
 def planned_archives(manifest: dict[str, Any]) -> dict[str, PlannedArchive]:
@@ -85,6 +96,34 @@ def matrix_targets(job_name: str, job: dict[str, Any], expression: str) -> list[
     return [expression]
 
 
+def uploads(steps: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
+    """the `with:` of each step uploading an artifact whose name starts with `prefix`"""
+    return [
+        step.get("with", {})
+        for step in steps
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+        and str(step.get("with", {}).get("name", "")).startswith(prefix)
+    ]
+
+
+def check_wheel_upload(job: str, artifact: str, upload: dict[str, Any]) -> list[str]:
+    if upload.get("if-no-files-found") != "error":
+        return [f"`{job}` uploads `{artifact}` without `if-no-files-found: error`"]
+    return []
+
+
+def check_sdist_upload(workflow: dict[str, Any]) -> list[str]:
+    found = [
+        (job_name, upload)
+        for job_name, job in workflow["jobs"].items()
+        for upload in uploads(job.get("steps", []), SDIST_ARTIFACT)
+    ]
+    if len(found) != 1:
+        return [f"expected one job to upload `{SDIST_ARTIFACT}`, found {len(found)}"]
+    job_name, upload = found[0]
+    return check_wheel_upload(job_name, SDIST_ARTIFACT, upload)
+
+
 def archive_jobs(workflow: dict[str, Any]) -> list[ArchiveJob]:
     jobs = []
     for job_name, job in workflow["jobs"].items():
@@ -101,14 +140,13 @@ def archive_jobs(workflow: dict[str, Any]) -> list[ArchiveJob]:
             raise ValueError(f"job `{job_name}`: the archive step sets no `TARGET`")
         upload_globs = tuple(
             line.strip()
-            for step in steps
-            if step.get("uses", "").startswith("actions/upload-artifact@")
-            and str(step.get("with", {}).get("name", "")).startswith("artifacts-")
-            for line in str(step["with"].get("path", "")).splitlines()
+            for upload in uploads(steps, "artifacts-")
+            for line in str(upload.get("path", "")).splitlines()
             if line.strip()
         )
+        wheel_uploads = tuple(uploads(steps, WHEELS_PREFIX))
         jobs.extend(
-            ArchiveJob(job_name, target, upload_globs)
+            ArchiveJob(job_name, target, upload_globs, wheel_uploads)
             for target in matrix_targets(job_name, job, expression)
         )
     return jobs
@@ -181,12 +219,13 @@ def main():
     root = Path(__file__).resolve().parent.parent
 
     planned = planned_archives(json.loads(args.manifest.read_text(encoding="utf-8")))
+    workflow = yaml.safe_load(args.workflow.read_text(encoding="utf-8"))
     try:
-        jobs = archive_jobs(yaml.safe_load(args.workflow.read_text(encoding="utf-8")))
+        jobs = archive_jobs(workflow)
     except ValueError as error:
         sys.exit(str(error))
 
-    errors = []
+    errors = check_sdist_upload(workflow)
     built: dict[str, ArchiveJob] = {}
     for job in jobs:
         if job.target in built:
@@ -210,11 +249,24 @@ def main():
                 errors.append(
                     f"{target}: `{job.job}` does not upload `{name}` as an `artifacts-*` artifact"
                 )
+        if len(job.wheel_uploads) != 1:
+            errors.append(
+                f"{target}: `{job.job}` uploads {len(job.wheel_uploads)} `{WHEELS_PREFIX}*` artifacts, expected its wheel's one"
+            )
+        for upload in job.wheel_uploads:
+            errors.extend(
+                f"{target}: {error}"
+                for error in check_wheel_upload(
+                    job.job, str(upload.get("name")), upload
+                )
+            )
         errors.extend(check_archive(root, archive))
 
     if errors:
         sys.exit("\n".join(errors))
-    print(f"checked {len(planned)} planned archive(s) against {args.workflow}")
+    print(
+        f"checked {len(planned)} planned archive(s) and their wheels against {args.workflow}"
+    )
 
 
 if __name__ == "__main__":

@@ -1064,6 +1064,9 @@ jobs:
       # The build backend decides what the staged `pyproject.toml` says and where
       # a dynamic version comes from. Neither is reachable from the Rust tests.
       - run: uv run --no-project --with pytest pytest scripts/test_build_backend.py
+      # the package index is written on a pages deploy and its files staged in a release job,
+      # neither of which a pull request runs
+      - run: uv run --no-project --with pytest --with 'packaging>=24.2' pytest scripts/test_package_index.py
       # the header scoper decides which modules a `by.h` change can reach, and a
       # narrowing that is wrong hides a module from every behavioural sweep over the
       # native compiler. nothing in the rust tests runs it

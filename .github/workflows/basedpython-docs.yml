@@ -9,6 +9,16 @@ on:
         description: "ref to deploy (default: triggering ref)"
         type: string
         default: ""
+      allow-index-changes:
+        description: "deploy a package index that drops a file the deployed one lists, or changes its hash"
+        type: boolean
+        default: false
+  # a release calls this to list its files in the package index
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -37,7 +47,20 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # the package index is written by this workflow's own revision of the script, which a
+      # `ref` from before the index would not have
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: .package-index
+          sparse-checkout: |
+            scripts/package_index.py
+            scripts/package_index.py.lock
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+        id: pages
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -45,13 +68,28 @@ jobs:
           # renovate: datasource=github-release-attachments depName=astral-sh/uv
           version: "0.13.9"
           checksum: "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
-          enable-cache: true
+          # a release calls this workflow, and release jobs use no shared cache
+          enable-cache: ${{ github.event_name == 'push' }}
 
       - name: Install docs dependencies
         run: uv sync --group basedpython-docs --no-install-project --locked
 
       - name: Build site
         run: uv run --no-sync zensical build --clean --strict
+
+      # a deploy replaces the whole site, so the index of the wheels and sdists attached to the
+      # releases is written on every deploy, from github's record of the releases
+      - name: Write the package index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED: ${{ steps.pages.outputs.base_url }}/simple/basedpython/
+          ALLOW_CHANGES: ${{ inputs.allow-index-changes }}
+        run: |
+          args=(build --out site/simple --deployed "$DEPLOYED")
+          if [[ "$ALLOW_CHANGES" == "true" ]]; then
+            args+=(--allow-changes)
+          fi
+          uv run --locked .package-index/scripts/package_index.py "${args[@]}"
 
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:

@@ -5,8 +5,11 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
 ## 0.0.9
 
 ```sh
-uv add --dev "basedpython>=0.0.9"
+uv add --dev "basedpython>=0.0.9" --index basedpython=https://kotlinisland.github.io/basedpython/simple/
 ```
+
+0.0.9 is on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package),
+not pypi: pypi's size limit stopped its upload part way, and that partial 0.0.9 is yanked there
 
 basedpython is now beta
 

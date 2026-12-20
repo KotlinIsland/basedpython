@@ -298,6 +298,10 @@ def main():
     print(\"hello from basedpython\")
 ";
 
+/// The package index that lists the wheels attached to basedpython's github releases, where
+/// releases are published since they stopped reaching pypi.
+const PACKAGE_INDEX: &str = "https://kotlinisland.github.io/basedpython/simple/";
+
 fn render_pyproject(
     project_name: &str,
     package: &str,
@@ -327,7 +331,16 @@ description = \"\"
 readme = \"README.md\"
 requires-python = \">={python_version}\"
 dependencies = []
-{entry_point}"
+{entry_point}
+# the backend comes from basedpython's own package index, and nothing else does
+[[tool.uv.index]]
+name = \"basedpython\"
+url = \"{PACKAGE_INDEX}\"
+explicit = true
+
+[tool.uv.sources]
+basedpython = {{ index = \"basedpython\" }}
+"
     )
 }
 
@@ -411,5 +424,17 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("requires-python = \">=3.12\""));
+        // pinned to basedpython's package index, which uv reads for `build-system.requires`
+        // too, so the `uv sync` that follows finds the backend
+        assert!(
+            rendered.contains(&format!(
+                "[[tool.uv.index]]\nname = \"basedpython\"\nurl = \"{PACKAGE_INDEX}\"\nexplicit = true\n"
+            )),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("[tool.uv.sources]\nbasedpython = { index = \"basedpython\" }\n"),
+            "{rendered}"
+        );
     }
 }
